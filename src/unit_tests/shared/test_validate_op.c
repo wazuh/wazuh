@@ -1425,6 +1425,7 @@ static int setup_local_defines(void **state)
           "agent.huge_value=2147483648\n",
           fp);
     fclose(fp);
+    assert_int_equal(chmod("./local_internal_options.conf", 0640), 0); // whatever the umask
 
     return 0;
 }
@@ -1446,6 +1447,7 @@ static void write_local_defines_bytes(const char *data, size_t len)
     assert_non_null(fp);
     assert_int_equal(fwrite(data, 1, len, fp), len);
     fclose(fp);
+    assert_int_equal(chmod("./local_internal_options.conf", 0640), 0); // whatever the umask
 }
 
 #define LOCAL_DEFINES_MSG(n) "(1119): Invalid line " #n " on file './local_internal_options.conf'."
@@ -1719,6 +1721,144 @@ static void write_local_defines(const char *content)
     assert_non_null(fp);
     fputs(content, fp);
     fclose(fp);
+    assert_int_equal(chmod("./local_internal_options.conf", 0640), 0); // whatever the umask
+}
+
+/* A manager reads its internal options file only when it is a lone regular file that belongs to root or
+ * to the user reading it and that its group and others cannot write. Anything else is ignored, so the
+ * defaults apply, and reported once per process. */
+extern bool defines_refusal_reported;
+extern bool defines_open_error_reported;
+
+#define DEFINES_REFUSED_MSG                                                                                           \
+    "Ignoring './local_internal_options.conf': it must be a lone regular file owned by root, not writable by "       \
+    "group or others."
+
+static int setup_refused_defines(void **state)
+{
+    (void)state;
+    unlink("./local_internal_options.conf");
+    unlink("./internal_options.conf");
+    unlink("./defines_target.conf");
+    defines_refusal_reported = false;
+    defines_open_error_reported = false;
+    return 0;
+}
+
+static int teardown_refused_defines(void **state)
+{
+    (void)state;
+    rmdir("./local_internal_options.conf");
+    unlink("./local_internal_options.conf");
+    unlink("./defines_target.conf");
+    defines_refusal_reported = false;
+    defines_open_error_reported = false;
+    return 0;
+}
+
+static void write_defines_target(void)
+{
+    FILE *fp = fopen("./defines_target.conf", "w");
+    assert_non_null(fp);
+    fputs("agent.good_value=7\n", fp);
+    fclose(fp);
+    assert_int_equal(chmod("./defines_target.conf", 0640), 0);
+}
+
+void read_file_lone_regular_file_is_read(void **state)
+{
+    (void)state;
+    write_local_defines("agent.good_value=7\n");
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 7);
+    assert_false(defines_refusal_reported);
+}
+
+void read_file_symbolic_link_is_ignored(void **state)
+{
+    (void)state;
+    write_defines_target();
+    assert_int_equal(symlink("./defines_target.conf", "./local_internal_options.conf"), 0);
+
+    expect_string(__wrap__merror, formatted_msg, DEFINES_REFUSED_MSG);
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+
+    // Every option reads the file again: the refusal is reported once
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+}
+
+void read_file_hard_linked_file_is_ignored(void **state)
+{
+    (void)state;
+    write_defines_target();
+    assert_int_equal(link("./defines_target.conf", "./local_internal_options.conf"), 0);
+
+    expect_string(__wrap__merror, formatted_msg, DEFINES_REFUSED_MSG);
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+}
+
+void read_file_group_writable_file_is_ignored(void **state)
+{
+    (void)state;
+    write_local_defines("agent.good_value=7\n");
+    assert_int_equal(chmod("./local_internal_options.conf", 0660), 0);
+
+    expect_string(__wrap__merror, formatted_msg, DEFINES_REFUSED_MSG);
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+}
+
+void read_file_world_writable_file_is_ignored(void **state)
+{
+    (void)state;
+    write_local_defines("agent.good_value=7\n");
+    assert_int_equal(chmod("./local_internal_options.conf", 0646), 0);
+
+    expect_string(__wrap__merror, formatted_msg, DEFINES_REFUSED_MSG);
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+}
+
+/* A FIFO with no writer would block a plain open for ever: it is refused without waiting. */
+void read_file_fifo_is_ignored_without_blocking(void **state)
+{
+    (void)state;
+    assert_int_equal(mkfifo("./local_internal_options.conf", 0640), 0);
+
+    expect_string(__wrap__merror, formatted_msg, DEFINES_REFUSED_MSG);
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+}
+
+/* A directory at the name is not a file to refuse but an open that fails: reported once as well, not
+ * once per option. */
+void read_file_open_failure_is_reported_once(void **state)
+{
+    (void)state;
+    assert_int_equal(mkdir("./local_internal_options.conf", 0750), 0);
+
+    // Either outcome names the file once: a directory cannot be opened as the file on some systems
+    // and is opened and refused as not regular on others.
+    expect_any(__wrap__merror, formatted_msg);
+
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+    assert_true(defines_refusal_reported != defines_open_error_reported);
+}
+
+/* An option without a default has nothing to fall back to: with the file ignored it is not found. */
+void read_file_ignored_file_leaves_a_required_option_unset(void **state)
+{
+    (void)state;
+    write_local_defines("agent.good_value=7\n");
+    assert_int_equal(chmod("./local_internal_options.conf", 0660), 0);
+
+    expect_string(__wrap__merror, formatted_msg, DEFINES_REFUSED_MSG);
+    expect_string(__wrap__merror_exit, formatted_msg, "(2301): Definition not found for: 'agent.good_value'.");
+
+    expect_assert_failure(getDefine_Int("agent", "good_value", 0, 10));
 }
 
 static int setup_thread_stack_size_absent(void **state)
@@ -1896,6 +2036,23 @@ int main(void) {
         cmocka_unit_test_setup_teardown(getDefine_Int_nonfatal_invalid_value_is_reported, setup_local_defines,
                                         teardown_local_defines),
 #ifdef TEST_SERVER
+        // Test which internal options file a manager reads
+        cmocka_unit_test_setup_teardown(read_file_lone_regular_file_is_read, setup_refused_defines,
+                                        teardown_refused_defines),
+        cmocka_unit_test_setup_teardown(read_file_symbolic_link_is_ignored, setup_refused_defines,
+                                        teardown_refused_defines),
+        cmocka_unit_test_setup_teardown(read_file_hard_linked_file_is_ignored, setup_refused_defines,
+                                        teardown_refused_defines),
+        cmocka_unit_test_setup_teardown(read_file_group_writable_file_is_ignored, setup_refused_defines,
+                                        teardown_refused_defines),
+        cmocka_unit_test_setup_teardown(read_file_world_writable_file_is_ignored, setup_refused_defines,
+                                        teardown_refused_defines),
+        cmocka_unit_test_setup_teardown(read_file_fifo_is_ignored_without_blocking, setup_refused_defines,
+                                        teardown_refused_defines),
+        cmocka_unit_test_setup_teardown(read_file_open_failure_is_reported_once, setup_refused_defines,
+                                        teardown_refused_defines),
+        cmocka_unit_test_setup_teardown(read_file_ignored_file_leaves_a_required_option_unset,
+                                        setup_refused_defines, teardown_refused_defines),
         // Test w_thread_stack_size and w_validate_shared_internal_options
         cmocka_unit_test_setup_teardown(w_thread_stack_size_absent_is_default, setup_thread_stack_size_absent,
                                         teardown_local_defines),

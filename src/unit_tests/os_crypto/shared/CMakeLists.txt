@@ -14,7 +14,7 @@ list(APPEND os_crypto_shared_tests_flags "-Wl,--wrap,rbtree_get \
                                 -Wl,--wrap,fopen,--wrap,fclose,--wrap,fflush,--wrap,fgets,--wrap,fgetpos,--wrap,fread,--wrap,fseek,--wrap,fwrite,--wrap,remove,--wrap,fgetc,--wrap,fprintf \
                                 -Wl,--wrap,TempFile,--wrap,OS_MoveFile -Wl,--wrap,_merror -Wl,--wrap,wfopen \
                                 -Wl,--wrap,_mdebug2 -Wl,--wrap,unlink,--wrap,getpid -Wl,--wrap,OS_IsValidIP -Wl,--wrap,popen \
-                                -Wl,--wrap,File_DateofChange -Wl,--wrap,File_Inode -Wl,--wrap,rbtree_init -Wl,--wrap,_minfo")
+                                -Wl,--wrap,File_DateofChange -Wl,--wrap,File_Inode -Wl,--wrap,rbtree_init -Wl,--wrap,_minfo -Wl,--wrap,_mwarn")
 
 # Compiling tests
 list(LENGTH os_crypto_shared_tests_names count)

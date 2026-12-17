@@ -259,6 +259,7 @@ class AbstractServerHandler(c_common.Handler):
         """
         self._cancel_payload_deadline()
         self._cancel_handshake_deadline()
+        self.discard_incoming_transfers()
         if self._counted_connection:
             count = self.server.connection_counts.get(self.ip, 0)
             if count <= 1:

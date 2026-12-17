@@ -10,11 +10,16 @@
 # Drives the manager's wazuh-manager-control (wazuh-server.sh) start, restart and reload against a
 # throwaway install directory whose programs are stubs: each daemon starts a background sleep under
 # its own name and writes its pid file, as a daemon does once it is up, unless a fail-<daemon> file
-# asks it to exit 1 (with a deaf-<daemon> file the process it starts ignores SIGTERM); its -t passes
-# unless a testfail-<daemon> file holds the output it prints on stderr before exiting 1;
-# wazuh-manager-conf accepts the configuration (a master, authd enabled); the bundled interpreter
-# answers the engine readiness probe; there is no credential resolver, so the credential steps are
-# skipped. Checks which daemons are left running when one of them does not start.
+# asks it to exit 1 (with a deaf-<daemon> file the process it starts ignores SIGTERM, with a
+# termunlink-<daemon> file it is a process that, on SIGTERM, removes its pid file as clusterd does, adds a
+# line to sigterms-<daemon> and exits a second later: clusterd exits at once, the stub lingers so that
+# stop's signal still reaches it); its -t passes unless a testfail-<daemon> file holds the output it
+# prints on stderr before exiting 1; with a dies-<daemon> file its process exits a second after the launch,
+# its pid file written;
+# wazuh-manager-conf accepts the configuration (a master, authd enabled; logging.log_format is what the
+# log-format file holds, unset without one); the bundled interpreter answers the engine readiness probe; the
+# credential resolver is a stub that accepts everything. Checks which daemons are left running when one of
+# them does not start.
 #
 #   ./test_manager_control.sh
 
@@ -60,6 +65,15 @@ esac
 if [ -f "${dir}/deaf-${name}" ]; then
     # A subshell of this stub, so its command line names the daemon.
     (trap "" TERM; while :; do sleep 1; done) > /dev/null 2>&1 &
+elif [ -f "${dir}/termunlink-${name}" ]; then
+    # A subshell: its command line is this stub, which names the daemon.
+    (
+        trap "echo >> \"${dir}/sigterms-${name}\"; rm -f \"${dir}/var/run/${name}-\${BASHPID}.pid\"; kill \$!; sleep 1; exit 0" TERM
+        sleep 300 &
+        wait $!
+    ) > /dev/null 2>&1 &
+elif [ -f "${dir}/dies-${name}" ]; then
+    exec -a "${title}" sleep 1 > /dev/null 2>&1 &
 else
     exec -a "${title}" sleep 300 > /dev/null 2>&1 &
 fi
@@ -67,16 +81,59 @@ echo $! > "${dir}/var/run/${name}-$!.pid"
 exit 0
 '
 
-# validate succeeds; get answers the two keys the control script reads. A conf-invalid file makes it fail every
+# Put in PATH as sort, the command that reads each pid file the control script looks up, last.
+# Armed for one daemon by a file in the tree: sigterm-<daemon> sends that daemon SIGTERM right after a
+# lookup has read its pid file and returns once the pid file is gone; misread-<daemon> lets one read of
+# the pid file through and empties the next one, as a read racing a write of the file would. Anything
+# else runs the real command.
+SHIM='#!/bin/bash
+PATH=":${PATH}:"
+PATH="${PATH//:$(dirname "$0"):/:}"
+PATH="${PATH#:}"
+PATH="${PATH%:}"
+cmd=$(basename "$0")
+file="${!#}"
+dir="${file%/var/run/*}"
+base="${file##*/}"
+daemon="${base%-*}"
+pid="${base##*-}"
+pid="${pid%.pid}"
+if [ "${cmd} $1" = "sort -u" ] && [ -f "${dir}/sigterm-${daemon}" ]; then
+    rm -f "${dir}/sigterm-${daemon}"
+    sort "$@"
+    rc=$?
+    kill -TERM "${pid}"
+    for _ in {1..50}; do
+        [ -e "${file}" ] || break
+        sleep 0.1
+    done
+    exit ${rc}
+fi
+if [ "${cmd} $1" = "sort -u" ] && [ -f "${dir}/misread-${daemon}" ]; then
+    if [ -f "${dir}/misread-${daemon}.seen" ]; then
+        rm -f "${dir}/misread-${daemon}" "${dir}/misread-${daemon}.seen"
+        exit 0
+    fi
+    touch "${dir}/misread-${daemon}.seen"
+fi
+exec "${cmd}" "$@"
+'
+mkdir "${WORK}/shim"
+printf '%s' "${SHIM}" > "${WORK}/shim/sort"
+chmod +x "${WORK}/shim/sort"
+
+# validate succeeds; get answers the keys the control script reads. A conf-invalid file makes it fail every
 # command with no output, as the real CLI does on a configuration its validator refuses.
 CONF_STUB='#!/bin/sh
-[ -f "$(cd "$(dirname "$0")/.." && pwd)/conf-invalid" ] && exit 1
+dir="$(cd "$(dirname "$0")/.." && pwd)"
+[ -f "${dir}/conf-invalid" ] && exit 1
 for arg in "$@"; do
     case "${last}" in
         get)
             case "${arg}" in
                 cluster.node_type) echo master ;;
                 auth.disabled) echo false ;;
+                logging.log_format) cat "${dir}/log-format" 2>/dev/null ;;
             esac
             exit 0
             ;;
@@ -109,6 +166,7 @@ new_tree() {
         printf '%s' "${DAEMON_STUB}" > "${dir}/bin/${daemon}"
     done
     printf '%s' "${CONF_STUB}" > "${dir}/bin/wazuh-manager-conf"
+    printf '#!/bin/sh\nexit 0\n' > "${dir}/bin/wazuh-manager-resolve-credentials"
     # The engine probe passes; service_write's calls (-I -c <code> <path> <append|replace>) run the host's
     # interpreter, so the markers and log lines it writes are the real snippet's.
     printf '#!/bin/sh\ncase "$5" in append|replace) exec python3 "$@" ;; esac\nexit 0\n' \
@@ -469,6 +527,135 @@ check "restart does not print the linked file" "" \
 check "every daemon runs after that restart" "${DAEMONS}" "$(running planted_link)"
 kill "${victim}" 2>/dev/null
 wait "${victim}" 2>/dev/null
+
+# Prints gone once <pid> has exited, within 5 s, or alive. Nothing reaps a stub here, so a zombie is gone.
+gone() {
+
+    local tries
+
+    for tries in 1 2 3 4 5 6 7 8 9 10; do
+        case "$(ps -o stat= -p "$1")" in
+            ''|Z*) echo gone; return ;;
+        esac
+        sleep 0.5
+    done
+    echo alive
+
+}
+
+# clusterd removes its pid file on SIGTERM, before it exits: one that gets SIGTERM after stop has seen it
+# running and before stop signals it (as when it is listed twice) is still signalled, with its pid.
+new_tree stop_term_unlink
+touch "${WORK}/stop_term_unlink/termunlink-wazuh-manager-clusterd"
+control stop_term_unlink start > /dev/null
+clusterd_pid=$(cat "${WORK}/stop_term_unlink/var/run/wazuh-manager-clusterd-"*.pid)
+touch "${WORK}/stop_term_unlink/sigterm-wazuh-manager-clusterd"
+check "stop succeeds when clusterd removes its pid file meanwhile" "0" \
+    "$(PATH="${WORK}/shim:${PATH}" control stop_term_unlink stop)"
+check "clusterd got SIGTERM between stop's lookup and its signal" "no" \
+    "$([ -e "${WORK}/stop_term_unlink/sigterm-wazuh-manager-clusterd" ] && echo yes || echo no)"
+check "stop does not run kill without a pid" "" \
+    "$(grep -i 'kill: usage' "${WORK}/stop_term_unlink/out" "${WORK}/stop_term_unlink/err")"
+check "stop leaves clusterd stopped" "gone" "$(gone "${clusterd_pid}")"
+check "stop signals clusterd after the lookup's SIGTERM" "2" \
+    "$(grep -c '' "${WORK}/stop_term_unlink/sigterms-wazuh-manager-clusterd")"
+check "stop stops every daemon" "" "$(running stop_term_unlink)"
+
+# A launcher that exits 0 and never writes a pid file: the daemon is never seen running, so the last
+# look after the wait fails the start.
+new_tree start_no_pid
+printf '#!/bin/sh\nexit 0\n' > "${WORK}/start_no_pid/bin/wazuh-manager-clusterd"
+check "start fails when clusterd never writes a pid file" "1" "$(control start_no_pid start)"
+check "the daemon that was never seen running is named" "1" \
+    "$(grep -c 'wazuh-manager-clusterd did not start correctly' "${WORK}/start_no_pid/out")"
+
+# A lookup of a running daemon's pid file can come back empty once: a daemon seen running after its launch
+# has left only when two lookups in a row miss it.
+new_tree start_misread
+touch "${WORK}/start_misread/misread-wazuh-manager-clusterd"
+check "start succeeds when a lookup misses clusterd after it was seen running" "0" \
+    "$(PATH="${WORK}/shim:${PATH}" control start_misread start)"
+check "every daemon runs after that start" "${DAEMONS}" "$(running start_misread)"
+check "a lookup of that start came back empty" "no" \
+    "$([ -e "${WORK}/start_misread/misread-wazuh-manager-clusterd" ] && echo yes || echo no)"
+
+# A daemon that writes its pid file and exits right after (a listener port that is taken) fails the start,
+# although it was seen running.
+new_tree start_dies
+touch "${WORK}/start_dies/dies-wazuh-manager-clusterd"
+check "start fails when a daemon exits after it was seen running" "1" "$(control start_dies start)"
+check "the daemon that left is named" "1" \
+    "$(grep -c 'wazuh-manager-clusterd did not start correctly' "${WORK}/start_dies/out")"
+check "the stop that follows lists the daemon that left once" "1" \
+    "$(grep -c 'wazuh-manager-clusterd not running' "${WORK}/start_dies/out")"
+check "the daemon that left is marked" "start" "$(cat "${WORK}/start_dies/var/run/wazuh-manager-clusterd.failed")"
+check "the daemons that start brought up are stopped too" "" "$(running start_dies)"
+
+# With -j the document is printed once, when the start is over: the daemon that left is an error, listed once.
+ALL_BUT_CLUSTERD='{"daemon":"wazuh-manager-apid","status":"running"},{"daemon":"wazuh-manager-authd","status":"running"},{"daemon":"wazuh-manager-db","status":"running"},{"daemon":"wazuh-manager-analysisd","status":"running"},{"daemon":"wazuh-manager-remoted","status":"running"},{"daemon":"wazuh-manager-modulesd","status":"running"}'
+new_tree start_dies_json
+touch "${WORK}/start_dies_json/dies-wazuh-manager-clusterd"
+check "start -j fails when a daemon exits after it was seen running" "1" "$(control start_dies_json -j start)"
+check "start -j reports the daemon that left as an error, once" \
+    '{"error":0,"data":['"${ALL_BUT_CLUSTERD}"',{"daemon":"wazuh-manager-clusterd","status":"error"}]}' \
+    "$(cat "${WORK}/start_dies_json/out")"
+
+new_tree start_no_pid_json
+printf '#!/bin/sh\nexit 0\n' > "${WORK}/start_no_pid_json/bin/wazuh-manager-clusterd"
+check "start -j fails when clusterd never writes a pid file" "1" "$(control start_no_pid_json -j start)"
+check "start -j reports the daemon never seen running as an error, once" \
+    '{"error":0,"data":['"${ALL_BUT_CLUSTERD}"',{"daemon":"wazuh-manager-clusterd","status":"error"}]}' \
+    "$(cat "${WORK}/start_no_pid_json/out")"
+
+new_tree start_ok_json
+check "start -j succeeds" "0" "$(control start_ok_json -j start)"
+check "start -j reports every daemon running" \
+    '{"error":0,"data":['"${ALL_BUT_CLUSTERD}"',{"daemon":"wazuh-manager-clusterd","status":"running"}]}' \
+    "$(cat "${WORK}/start_ok_json/out")"
+check "start -j on a running manager reports every daemon running too" \
+    '0 {"error":0,"data":['"${ALL_BUT_CLUSTERD}"',{"daemon":"wazuh-manager-clusterd","status":"running"}]}' \
+    "$(control start_ok_json -j start) $(cat "${WORK}/start_ok_json/out")"
+
+# A refusal is logged in the configured formats: the JSON file gets the object the daemons write.
+REFUSAL='wazuh-manager-analysisd: Configuration error: a "quoted" reason with a \ in it'
+JSON_REFUSAL='"tag":"wazuh-manager-control","level":"error","description":"wazuh-manager-analysisd: Configuration error: a \"quoted\" reason with a \\ in it"}'
+for format in '["json"]' '["plain","json"]' '["plain"]' ''; do
+    case "${format}" in
+        '["json"]') tree=log_json; plain=no; json=yes ;;
+        '["plain","json"]') tree=log_both; plain=yes; json=yes ;;
+        '["plain"]') tree=log_plain; plain=yes; json=no ;;
+        *) tree=log_unset; plain=yes; json=no ;;
+    esac
+    new_tree ${tree}
+    [ -z "${format}" ] || printf '%s\n' "${format}" > "${WORK}/${tree}/log-format"
+    printf 'a "quoted" reason with a \\ in it\n' > "${WORK}/${tree}/testfail-wazuh-manager-analysisd"
+    check "check is refused (${tree})" "1" "$(control ${tree} check)"
+    check "the plain log gets the refusal: ${plain} (${tree})" \
+        "$([ ${plain} = yes ] && echo "wazuh-manager-control: ERROR: ${REFUSAL}")" \
+        "$(sed 's/^[^ ]* [^ ]* //' "${WORK}/${tree}/logs/wazuh-manager.log" 2>/dev/null)"
+    check "the JSON log gets the refusal: ${json} (${tree})" \
+        "$([ ${json} = yes ] && echo "${JSON_REFUSAL}")" \
+        "$(sed 's/^{"timestamp":"[0-9/]* [0-9:]*",//' "${WORK}/${tree}/logs/wazuh-manager.json" 2>/dev/null)"
+done
+
+# Without the credential resolver the credential steps are skipped, and the log says so.
+new_tree no_resolver
+rm -f "${WORK}/no_resolver/bin/wazuh-manager-resolve-credentials"
+check "check passes without the resolver" "0" "$(control no_resolver check)"
+check "the skipped credential steps are logged" \
+    "wazuh-manager-control: WARNING: bin/wazuh-manager-resolve-credentials is missing or not executable: the credentials are neither checked nor resolved" \
+    "$(sed 's/^[^ ]* [^ ]* //' "${WORK}/no_resolver/logs/wazuh-manager.log")"
+
+# The debug switch is one line of bin/.process_list, however often it is set; other lines stay.
+new_tree debug_toggle
+printf 'OTHER="kept"\n' > "${WORK}/debug_toggle/bin/.process_list"
+control debug_toggle enable debug > /dev/null
+control debug_toggle enable debug > /dev/null
+check "enable debug twice records it once" 'OTHER="kept"
+DEBUG_CLI="-d"' "$(cat "${WORK}/debug_toggle/bin/.process_list")"
+control debug_toggle disable debug > /dev/null
+check "disable debug replaces the line" 'OTHER="kept"
+DEBUG_CLI=""' "$(cat "${WORK}/debug_toggle/bin/.process_list")"
 
 echo
 echo "${checks} checks, ${failures} failed"

@@ -30,7 +30,7 @@ with patch('wazuh.common.wazuh_uid'):
 
         wazuh.rbac.decorators.expose_resources = RBAC_bypasser
         from wazuh.core.cluster.dapi.dapi import DistributedAPI, APIRequestQueue, SendSyncRequestQueue, \
-            WazuhRequestQueue
+            WazuhRequestQueue, is_coroutine_function
         from wazuh.core.manager import get_manager_status
         from wazuh.core.results import WazuhResult, AffectedItemsWazuhResult
         from wazuh import agent, cluster, manager, WazuhError, WazuhInternalError
@@ -215,10 +215,13 @@ def test_DistributedAPI_distribute_function_exception():
         with pytest.raises(WazuhError, match='.* 4001 .*'):
             dapi.get_error_info(Exception("testing"))
 
+    # A node that cannot read its own configuration still reports the error it was asked about, under the name it
+    # read when it started.
     with patch("wazuh.core.cluster.dapi.dapi.get_node_wrapper", return_value=NodeWrapper()):
         dapi = DistributedAPI(f=agent.get_agents_summary_status, logger=logger_)
-        with pytest.raises(Exception, match='.*test_get_error_info.*'):
-            dapi.get_error_info(Exception("testing"))
+        get_error_result = dapi.get_error_info(WazuhError(3006))
+        assert list(get_error_result) == [dapi.node_info['node']]
+        assert get_error_result[dapi.node_info['node']]['error'] == WazuhError(3006).message
 
 
 @patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.execute_local_request',
@@ -330,6 +333,67 @@ def test_DistributedAPI_local_request_replaces_a_broken_pool(mock_status, raised
         assert dapi_module.pools == {'process_pool': created}
         broken.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
         logger_.warning.assert_called_once()
+
+
+@pytest.mark.parametrize('function', [
+    agent.assign_agents_to_group, agent.get_agents_summary, agent.reload_agents, agent.reload_agents_by_group,
+    agent.remove_agent_from_group, agent.remove_agent_from_groups, agent.remove_agents_from_group,
+    agent.restart_agents, agent.restart_agents_by_group, cluster.get_health_nodes, cluster.get_nodes_info
+])
+def test_is_coroutine_function_knows_the_functions_requested_as_async(function):
+    """Every SDK function the API and the scripts request with `is_async` is seen as a coroutine function."""
+    assert is_coroutine_function(function)
+
+
+def test_is_coroutine_function():
+    """A coroutine function is recognised through a decorator, a partial and a bound method; nothing else is."""
+    from functools import partial, wraps
+
+    async def coroutine_function():
+        pass
+
+    def plain_function():
+        pass
+
+    @wraps(coroutine_function)
+    def decorated(*args, **kwargs):
+        return coroutine_function(*args, **kwargs)
+
+    class Holder:
+        async def method(self):
+            pass
+
+    assert is_coroutine_function(coroutine_function)
+    assert is_coroutine_function(decorated)
+    assert is_coroutine_function(partial(decorated))
+    assert is_coroutine_function(Holder().method)
+    assert not is_coroutine_function(plain_function)
+    assert not is_coroutine_function(partial(plain_function))
+    assert not is_coroutine_function(agent.get_agents_summary_status)
+    assert not is_coroutine_function(MagicMock())
+
+
+@patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.check_wazuh_status', side_effect=None)
+def test_DistributedAPI_local_request_runs_only_coroutine_functions_on_the_loop(mock_check_status):
+    """`is_async` comes with the request: a plain function requested with it still runs off the event loop."""
+    import threading
+    ran_in = {}
+
+    def plain_function():
+        ran_in['plain'] = threading.get_ident()
+        return WazuhResult({'data': 'plain'})
+
+    async def coroutine_function():
+        ran_in['coroutine'] = threading.get_ident()
+        return WazuhResult({'data': 'coroutine'})
+
+    for function in (plain_function, coroutine_function):
+        dapi = DistributedAPI(f=function, logger=logger, is_async=True)
+        result = loop.run_until_complete(dapi.execute_local_request())
+        assert result == WazuhResult({'data': function.__name__.split('_')[0]})
+
+    assert ran_in['plain'] != threading.get_ident()
+    assert ran_in['coroutine'] == threading.get_ident()
 
 
 @patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.check_wazuh_status', side_effect=None)
@@ -463,6 +527,29 @@ def test_DistributedAPI_forward_request_errors(mock_client_execute, mock_get_sol
     # Test forward_request when it raises a JSONDecodeError
     dapi_kwargs = {'f': agent.get_agents, 'logger': logger, 'request_type': 'distributed_master'}
     raise_if_exc_routine(dapi_kwargs=dapi_kwargs, expected_error=3036)
+
+
+def test_DistributedAPI_forward_request_one_unreadable_answer_among_several():
+    """When several nodes are asked, an answer that is not JSON fails its own node and keeps the others' answers."""
+    good = AffectedItemsWazuhResult(affected_items=[{'name': 'worker1', 'status': 'OK'}])
+
+    async def execute(command, data):
+        return 'not json' if data.startswith(b'worker2 ') else json.dumps(good, cls=WazuhJSONEncoder)
+
+    nodes_info = AffectedItemsWazuhResult(affected_items=[{'name': 'worker1'}, {'name': 'worker2'}])
+    with patch('wazuh.core.cluster.dapi.dapi.node_info', {'type': 'master', 'node': 'master-node'}), \
+            patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.get_solver_node',
+                  new=AsyncMock(return_value={'worker1': [], 'worker2': []})), \
+            patch('wazuh.core.cluster.dapi.dapi.get_nodes_info', new=AsyncMock(return_value=nodes_info)), \
+            patch('wazuh.core.cluster.local_client.LocalClient.execute', side_effect=execute):
+        dapi = DistributedAPI(f=manager.validation, logger=logger, request_type='distributed_master',
+                              f_kwargs={'node_list': ['worker1', 'worker2']}, nodes=['master-node', 'worker1', 'worker2'])
+        result = loop.run_until_complete(dapi.distribute_function())
+
+    assert isinstance(result, AffectedItemsWazuhResult)
+    assert result.affected_items == [{'name': 'worker1', 'status': 'OK'}]
+    (error, ids), = result.failed_items.items()
+    assert error.code == 3036 and ids == {'worker2'}
 
 
 @patch('wazuh.core.cluster.dapi.dapi.DistributedAPI.execute_local_request',
@@ -1065,6 +1152,41 @@ async def test_APIRequestQueue_process(loop_mock, import_module_mock):
                         apirequest.logger = logging.getLogger("apirequest")
                         with pytest.raises(Exception):
                             await apirequest.process(await apirequest.request_queue.get())
+
+
+@pytest.mark.parametrize('raised, code', [(WazuhError(3006, extra_message='bogus_option'), 3006),
+                                         (ValueError('boom'), 1000)])
+@patch("asyncio.get_running_loop")
+async def test_APIRequestQueue_process_answers_an_error_as_json(loop_mock, raised, code):
+    """A request that fails on this node is answered with an error the requester can load, which keeps its code."""
+    sent = []
+
+    class NodeMock:
+        async def send_request(self, command, data):
+            sent.append((command, data))
+
+    class ServerMock:
+        def __init__(self):
+            self.clients = {'wazuh': NodeMock()}
+            self.configuration = {'node_type': 'master'}
+
+    class FailingDistributedAPI:
+        async def distribute_function(self):
+            raise raised
+
+    request = 'wazuh*request_queue*test ' + json.dumps({'f': manager.validation}, cls=WazuhJSONEncoder)
+    with patch("wazuh.core.cluster.dapi.dapi.DistributedAPI", return_value=FailingDistributedAPI()):
+        apirequest = APIRequestQueue(server=ServerMock())
+        apirequest.logger = MagicMock()
+        await apirequest.process(request)
+
+    (command, data), = sent
+    assert command == b'dapi_err'
+    client, answer = data.decode().split(' ', 1)
+    assert client == 'request_queue*test'
+    error = json.loads(answer, object_hook=as_wazuh_object)
+    assert isinstance(error, WazuhException)
+    assert error.code == code
 
 
 @patch("wazuh.core.cluster.dapi.dapi.contextlib.suppress", side_effect=Exception())

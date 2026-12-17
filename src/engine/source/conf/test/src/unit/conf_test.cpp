@@ -4,6 +4,7 @@
 
 #include <conf/conf.hpp>
 #include <conf/keys.hpp>
+#include <iockvdb/types.hpp>
 
 #include "mockFileLoader.hpp"
 #include "utils.hpp"
@@ -628,6 +629,7 @@ TEST(ConfRange, EngineKeysHaveTheirDocumentedRanges)
     expectRange(conf::key::AGENT_METADATA_CACHE_TTL, 1, 86400);
     expectRange(conf::key::SERVER_API_TIMEOUT, 1, std::numeric_limits<int>::max());
     expectRange(conf::key::STREAMLOG_COMPRESSION_LEVEL, 1, 9);
+    expectRange(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES, 0, int64_t {4} << 30);
 }
 
 TEST(ConfRange, OrchestratorThreadsOutOfRangeFailsTheLoad)
@@ -637,6 +639,21 @@ TEST(ConfRange, OrchestratorThreadsOutOfRangeFailsTheLoad)
 
     conf::Conf conf(conf::mocks::createMockFileLoader({{std::string(conf::key::ORCHESTRATOR_THREADS), "999"}}));
     EXPECT_THROW(conf.load(), std::runtime_error);
+}
+
+TEST(ConfRange, IocKvdbBlockCacheOutOfRangeFailsTheLoad)
+{
+    unsetenv(base::process::ENV_ENGINE_STANDALONE);
+    ScopedEnv cacheEnv("WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES");
+
+    // 4 GiB is the inclusive upper bound
+    conf::Conf atLimit(
+        conf::mocks::createMockFileLoader({{std::string(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), "4294967296"}}));
+    EXPECT_NO_THROW(atLimit.load());
+
+    conf::Conf overLimit(
+        conf::mocks::createMockFileLoader({{std::string(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), "4294967297"}}));
+    EXPECT_THROW(overLimit.load(), std::runtime_error);
 }
 
 /************************************************************************
@@ -778,6 +795,33 @@ TEST(ConfTest, AgentCacheDefaultsAndOverrides)
     EXPECT_EQ(configured.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), 16384u);
     EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 23u);
     EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), 16384u);
+}
+
+TEST(ConfTest, IocKvdbBlockCacheDefaultsAndOverrides)
+{
+    SKIP_UNLESS_FILE_IS_LOADED();
+    logging::testInit();
+    ScopedEnv cacheEnv("WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES");
+    conf::Conf defaults(std::make_shared<conf::mocks::MockFileLoader>());
+    EXPECT_EQ(defaults.get<size_t>(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), 67108864u);
+
+    conf::Conf configured(
+        conf::mocks::createMockFileLoader({{std::string(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), "8388608"}}));
+    configured.load();
+    EXPECT_EQ(configured.get<size_t>(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), 8388608u);
+    setEnv("WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES", "0");
+    EXPECT_EQ(configured.get<size_t>(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), 0u);
+}
+
+TEST(ConfTest, IocKvdbBlockCacheDefaultIsTheManagerDefault)
+{
+    ScopedEnv cacheEnv("WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES");
+    // The documented key and default: an operator sets this name, and 64 MiB is what the docs promise
+    EXPECT_EQ(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES, "analysisd.ioc_kvdb_block_cache_bytes");
+    EXPECT_EQ(ioc::kvdb::kDefaultBlockCacheBytes, 64ULL * 1024 * 1024);
+
+    conf::Conf defaults(std::make_shared<conf::mocks::MockFileLoader>());
+    EXPECT_EQ(defaults.get<size_t>(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), ioc::kvdb::kDefaultBlockCacheBytes);
 }
 
 TEST(ConfTest, IngestServerDefaultsAndOverrides)

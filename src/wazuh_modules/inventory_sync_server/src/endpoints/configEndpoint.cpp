@@ -12,6 +12,7 @@
 
 #include "common/agentId.hpp"
 #include "common/jsonNestingDepth.hpp"
+#include "common/reportFieldBounds.hpp"
 #include "endpoints/reportedAgentMetadata.hpp"
 #include "loggerHelper.h"
 #include "sync/stateIndexAllowlist.hpp" // AGENT_CONFIG_INDEX -- shared with the deletion scope
@@ -78,8 +79,9 @@ namespace
      * within a known module) is mapped by a dynamic template from the type of its first value. A
      * value whose type conflicts with the existing mapping makes the indexer reject the whole
      * document, and the previous one stays. Nothing here validates individual `config` fields, only
-     * that every module's value is an object, so a module that changes the type of a field it
-     * reports stops its agent's document from being updated.
+     * that every module's value is an object and that the fields the report names fit the mapping
+     * (common/reportFieldBounds.hpp), so a module that changes the type of a field it reports stops
+     * its agent's document from being updated.
      *
      * An empty `modules` object is rejected: every push replaces the agent's document whole (its
      * `_id` is the agent id), so indexing an empty report would erase the last good configuration.
@@ -111,6 +113,14 @@ namespace
                 reason = "Each module's configuration must be a JSON object";
                 return std::nullopt;
             }
+        }
+
+        // The fields the report names are the ones the index maps; one the mapping could not hold is
+        // refused here, because the indexer's own refusal of an asynchronous write never reaches the agent.
+        if (const auto* violation = invsync::common::reportFieldsViolation(*modulesIt))
+        {
+            reason = violation;
+            return std::nullopt;
         }
 
         return *modulesIt;

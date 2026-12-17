@@ -13,8 +13,8 @@ indexer.
 
 | Data | Outcome | How |
 |---|---|---|
-| Agent identities: ids, names, keys (`client.keys`) | Kept. Agents reconnect without re-enrolling. | Step 3 |
-| Agent registry: registration date, last known version and OS, group membership (`global.db`) | Kept, including assignments made from the manager or the API that never reached the agent's `ossec.conf`. | Step 3 |
+| Agent identities: ids, names, keys (`client.keys`) | Kept. Agents reconnect without re-enrolling, except, when you use the migration tool, those with an id above `9999999` ([re-enroll them](#if-you-re-enroll-instead)). | Step 3 |
+| Agent registry: registration date, last known version and OS, group membership (`global.db`) | Kept, including assignments made from the manager or the API that never reached the agent's `ossec.conf`, except for agents with an id above `9999999` when you use the migration tool. | Step 3 |
 | Group folders (`/etc/wazuh-manager/shared/<group>/`) | Kept. `agent.conf` files must be valid for 5.0; settings 5.0 agents ignore are listed in [Groups](#groups). SCA policies shipped in a group folder still work. | Step 3 |
 | The `default` group's `agent.conf` | Not overwritten: the 5.0 package ships its own. A customized 4.x one is appended to it, or its settings stop applying to every agent. | [Step 1](#1-back-up-the-4x-manager), [Step 3](#groups) |
 | Enrollment password (`authd.pass`) | Kept on the manager only if 4.x agents still have to enroll. 5.0 agents enroll with a token; the 5.0 package upgrade deletes the endpoint's default copy, and an agent uses a password only from a file placed there by hand. | [Step 3](#enrollment-password) |
@@ -65,7 +65,9 @@ Steps 1, 3 and 5 are what
 [`tools/migration/wazuh-migrate-identity.py`](https://github.com/wazuh/wazuh/blob/5.0.1/tools/migration/wazuh-migrate-identity.py)
 automates. It reads the same data out of the 4.x files, and recreates it on the 5.0 manager through
 the manager's own API rather than by writing its files, so the manager validates every agent and
-group and writes `client.keys` and the registry itself. One difference from the manual procedure
+group and writes `client.keys` and the registry itself. It warns, before writing anything, about the
+agents with an id above `9999999` and skips them, since a 5.0.1 or later manager refuses to insert them (see
+[If you re-enroll instead](#if-you-re-enroll-instead)). One difference from the manual procedure
 follows from that: the tool needs the 5.0 manager **running**, where the steps below need it
 stopped. Installing it out of the fleet's reach, as [Step 2](#2-install-the-50-manager) describes,
 gives you both at once — the API answers on loopback while no agent can reach the manager.
@@ -383,7 +385,9 @@ manager: INFO: Invalid password provided by 192.0.2.15. Closing connection.
 ```
 
 Its identity is safe because the passwords differ. Do not carry the 4.x `authd.pass` into the new
-manager before its registry: from then on such an agent enrolls again, and takes a new id.
+manager before its registry: from then on such an agent enrolls again, and takes a new id. An agent
+with an id above `9999999` is the exception: the migration tool cannot insert it, so it has to enroll
+again and takes a new id (see [If you re-enroll instead](#if-you-re-enroll-instead)).
 
 It stops being harmless the second time. This procedure is also what a restore comes down to, and a
 manager rebuilt after the fleet has been upgraded meets **5.0 agents**. A 5.0 agent told its key is
@@ -489,6 +493,11 @@ install -m 660 -o wazuh-manager -g wazuh-manager /root/wazuh-4x-backup/client.ke
 The file format is unchanged and the 4.x key is exactly the key the 5.0 protocol uses, so no agent
 has to re-enroll (see [Agent-manager protocol](agent-manager-protocol.md#authentication)).
 
+This copy also keeps agents with an id above `9999999`, which `POST /agents/insert` refuses: authd
+loads `client.keys` without checking the range, and its id counter continues after the highest id.
+Once that counter reaches `99999999`, no automatic id is left and every enrollment is refused with
+`9033 No agent ID left` (`1778` through the server API).
+
 ### Agent registry
 
 The 4.x `global.db` cannot be copied over: 5.0 tracks the schema with `PRAGMA user_version` and
@@ -586,8 +595,9 @@ manager and on every agent or deployment script that still enrolls with it befor
 
 **This step is conditional.** Carry the password only if 4.x agents will still have to enroll
 against the 5.0 manager during the migration window — a rebuilt host, an agent whose `client.keys`
-was lost, a 4.x agent installed after the cutover. If every agent keeps its key, as the rest of this
-guide arranges, nothing enrolls and the file buys you nothing.
+was lost, a 4.x agent installed after the cutover, an agent with an id above `9999999` when you use
+the migration tool. If every agent keeps its key, as the rest of this guide arranges, nothing enrolls
+and the file buys you nothing.
 
 The asymmetry is the reason to think about it rather than copy it by reflex:
 
@@ -740,16 +750,19 @@ curl -sk "https://localhost:55000/groups" -H "Authorization: Bearer $TOKEN"
 ```
 
 Every agent appears with its 4.x id, name, version, groups and registration date, as
-`disconnected` until it reconnects. If you used the migration tool instead of the SQL in Step 3, three of
-those differ: `dateAdd` is the moment the tool inserted the agent (`POST /agents/insert` accepts no
-registration date), version and OS stay empty until the agent's first keepalive, and the status until
+`disconnected` until it reconnects. The exception is an agent with an id above `9999999` when you
+used the migration tool: the tool skips it, since a 5.0.1 or later manager refuses to insert it. If
+you used the migration tool instead of the SQL in Step 3, three of those differ: `dateAdd` is the moment the tool inserted the agent
+(`POST /agents/insert` accepts no registration date), version and OS stay empty until the agent's first keepalive, and the status until
 then is `never_connected`. After an `import --with-rbac` the API answers to the 4.x passwords as soon as
 the import ends, so `check` is refused with the published one: run the two `rbac_control` commands of
 [Step 3](#api-users-roles-and-policies) first, or give it the 4.x password with `--api-password-file`. Its `check`
 command compares the manager against the bundle and names any agent missing, renamed, present
 without having been in the bundle, or whose groups differ from the 4.x ones (a group missing, an
 extra one such as `default`, or a different order). It also checks that the `default` group holds
-the 4.x settings the bundle carried and that every carried SCA policy is in its group folder.
+the 4.x settings the bundle carried and that every carried SCA policy is in its group folder. An agent
+with an id above `9999999` counts as missing until it re-enrolls under the same name; from then on
+`check` only verifies that it is in the groups the bundle lists for it.
 
 ## 6. Reconnect the 4.x agents
 
@@ -757,6 +770,10 @@ If the manager kept its address, there is nothing to do: each agent reconnects o
 retry, authenticates with its existing key and is marked `active`. Otherwise edit
 `<client><server><address>` in each agent's `ossec.conf` and restart it. Do not remove
 `client.keys` on the agents.
+
+The exception is an agent with an id above `9999999`, which the migration tool skips: its
+key is unknown to the manager, so it keeps logging `(1216)` and retrying until you re-enroll it (see
+[If you re-enroll instead](#if-you-re-enroll-instead)).
 
 A 4.x agent on the legacy channel keeps:
 
@@ -767,7 +784,9 @@ A 4.x agent on the legacy channel keeps:
   [unclassified events](../../ref/modules/engine/README.md#unclassified-events) are indexed;
 - keepalives, so version, OS and status stay current in the agent list;
 - centralized configuration (`agent.conf` of its groups);
-- remote upgrade through the manager.
+- remote upgrade through the manager, when the agent is connected over TCP (an agent connected
+  over UDP is not served, see
+  [Remote agent upgrade](remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)).
 
 It does not get active response, inventory or FIM state synchronization, or vulnerability
 detection: 5.0's `wazuh-states-*` indices stay empty for it until it runs 5.0. Nor does it keep the
@@ -802,8 +821,10 @@ migrated fleet:
     [Trust anchor delivery](remote-agent-upgrade.md#trust-anchor-delivery-to-legacy-agents).
     A 4.x agent does not fetch its task: `wazuh-manager-remoted` hands it over on its next poll of
     the pending tasks, every `remoted.legacy_task_polling_interval` seconds (default `900`), so an
-    upgrade that shows no activity for a quarter of an hour is waiting, not failing. The two lines
-    to look for, in that order:
+    upgrade that shows no activity for a quarter of an hour is waiting, not failing. An agent
+    connected over UDP is the exception: its task is never handed over (see
+    [Confirm the agents connect over TCP](remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)).
+    The two lines to look for, in that order:
 
     ```console
     wazuh-manager-remoted: INFO: legacy_task_delivery: agent '003': delivered the manager CA as 'root-ca.pem' for task '...'; the agent can verify this manager after the upgrade
@@ -850,9 +871,9 @@ it holds on disk still changes, and it is worth knowing before you upgrade a fle
    package manager's own output:
 
    ```console
-   wazuh-agent: removed the fleet-wide enrollment password at /var/ossec/etc/authd.pass. 5.0 enrols
-   with an enrollment token (WAZUH_ENROLLMENT_TOKEN); an agent enrolled before the upgrade holds no
-   re-enrollment secret and must be re-pointed with a token if the manager stops recognising its key.
+   wazuh-agent: removed the shared enrollment password at /var/ossec/etc/authd.pass. Wazuh 5.0 agents
+   enroll with an enrollment token (WAZUH_ENROLLMENT_TOKEN). An agent enrolled before this upgrade has
+   no re-enrollment secret: if the manager stops recognizing its key, enroll it again with a token.
    ```
 
 4. The agent restarts, reads the manager address out of its legacy `<client>` block, and connects
@@ -938,11 +959,12 @@ described in
 
 ## After the migration: enrolling new agents
 
-Migrated agents keep their 4.x identity and never enroll again. An agent installed from scratch
-against the 5.0 manager does, and 5.0 enrolls it with an **enrollment token**: one value carrying
-the manager address, a pin of `root-ca.pem` and the enrollment credential, so the agent verifies the
-manager on its first connection instead of trusting it. Mint one on the master, with an address
-covered by the listener certificate's SAN:
+Migrated agents keep their 4.x identity and never enroll again, except agents with an id above
+`9999999` migrated with the tool. An agent installed from scratch against the 5.0 manager does, and
+5.0 enrolls it with an **enrollment token**: one value carrying the manager address, a pin of
+`root-ca.pem` and the enrollment credential, so the agent verifies the manager on its first
+connection instead of trusting it. Mint one on the master, with an address covered by the listener
+certificate's SAN:
 
 ```bash
 sudo /var/wazuh-manager/bin/wazuh-manager-authd --create-enrollment-token --address mgr.example.com --ttl 30d
@@ -980,13 +1002,17 @@ was renamed to `WAZUH_SSL_VERIFICATION` with no alias, and the old spelling is r
   indexer the two generations sit side by side under one pattern: 4.x appends its cluster name to
   the index, 5.0 does not. Check the suffix before concluding an index is current, or restore them
   under another name.
-- **Agent ids.** Because ids are preserved, historical documents in the 4.x indices and new
-  documents in the 5.0 ones refer to the same agent by the same id. Re-enrolling agents instead
+- **Agent ids.** Because ids are preserved (except for agents above `9999999` migrated with the
+  tool), historical documents in the 4.x indices and new
+  documents in the 5.0 ones refer to the same agent by the same id. The agents above `9999999`
+  that the tool skips do not keep theirs: they re-enroll under new ids, after the highest id the
+  manager holds, which in 4.x may have belonged to other agents. Re-enrolling agents instead
   of carrying `client.keys` breaks that: ids are reassigned in enrollment order.
 
 ## If you re-enroll instead
 
 If you cannot carry `client.keys` and `global.db`, agents get new ids and only the groups they
-declare in `<enrollment><groups>` on their own `ossec.conf`; every assignment made from the
-manager side is lost and has to be redone. [Agent groups migration](agent-groups-migration.md)
-covers that path.
+declare in `<enrollment><groups>` on their own `ossec.conf`; every assignment made from the manager
+side is lost and has to be redone. Agents with an id above `9999999` need this path when you use the
+migration tool: the manager refuses to insert them, and they get a new id on enrollment. [Agent
+groups migration](agent-groups-migration.md) covers that path.

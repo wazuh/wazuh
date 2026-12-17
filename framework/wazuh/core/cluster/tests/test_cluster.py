@@ -2,8 +2,10 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import asyncio
 import os
 import sys
+import time as time_module
 import zlib
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
@@ -116,6 +118,22 @@ def test_get_node():
         assert get_node["node"] == test_dict["node_name"]
         assert get_node["cluster"] == test_dict["name"]
         assert get_node["type"] == test_dict["node_type"]
+
+
+def test_get_known_node():
+    """The node information survives a configuration that can no longer be read; it is an error only when it never
+    was read."""
+    test_dict = {"node_name": "worker1", "name": "wazuh", "node_type": "worker"}
+    expected = {"node": "worker1", "cluster": "wazuh", "type": "worker"}
+
+    with patch('wazuh.core.cluster.cluster.read_config', return_value=test_dict):
+        assert cluster.get_known_node() == expected
+
+    with patch('wazuh.core.cluster.cluster.read_config', side_effect=WazuhError(3006)):
+        assert cluster.get_known_node() == expected
+        with patch('wazuh.core.cluster.cluster._known_node', None):
+            with pytest.raises(WazuhError, match='.* 3006 .*'):
+                cluster.get_known_node()
 
 
 @pytest.mark.parametrize('filename, expected', [
@@ -448,6 +466,28 @@ async def test_async_decompress_files(decompress_files_mock):
     output = await cluster.async_decompress_files(zip_path=zip_path)
     assert output == decompress_files_mock.return_value
     decompress_files_mock.assert_called_once_with(zip_path, 'files_metadata.json')
+
+
+@pytest.mark.asyncio
+async def test_async_decompress_files_does_not_block_the_loop():
+    """While an archive is decompressed, the other tasks of the loop keep running."""
+    ticks = 0
+
+    async def ticker():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0.01)
+            ticks += 1
+
+    def slow_decompress(zip_path, ko_files_name):
+        time_module.sleep(0.5)
+        return 'OK'
+
+    with patch('wazuh.core.cluster.cluster.decompress_files', side_effect=slow_decompress):
+        task = asyncio.create_task(ticker())
+        assert await cluster.async_decompress_files(zip_path='/foo/bar/') == 'OK'
+        task.cancel()
+    assert ticks >= 10
 
 
 @pytest.mark.asyncio

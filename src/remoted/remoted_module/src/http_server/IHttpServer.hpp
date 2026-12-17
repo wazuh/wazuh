@@ -71,6 +71,10 @@ namespace remoted::http
                               ///< are unmapped to plain IPv4 first). The auth gateway hands it to
                               ///< AuthMiddleware, which matches it against the agent's authorized
                               ///< address (client.keys' third column) before verifying the token.
+        /// Set by the transport; called by the auth layer when this request carried a valid bearer, so
+        /// the transport knows the connection it came on belongs to an agent. Thread-safe, cheap, and
+        /// may be empty (a request that did not come from the transport).
+        std::function<void()> onAuthenticated;
     };
 
     /**
@@ -375,6 +379,14 @@ namespace remoted::http
         /// Connections closed at once because their address already had maxHandshakesPerSource
         /// handshakes in progress, cumulative.
         std::uint64_t handshakeRejectedPerSourceTotal {0};
+        /// Of connectionsOpen, those on which no request has carried a valid bearer yet (the ones
+        /// still in the handshake included). They may hold half of connectionsMax.
+        std::size_t connectionsUnauthenticated {0};
+        /// Handshakes closed, after a second or more, to admit another from the same address, cumulative.
+        std::uint64_t handshakeEvictedPerSourceTotal {0};
+        /// Connections that had not authenticated for a second or more, closed to make room under
+        /// connectionsMax, cumulative.
+        std::uint64_t connectionsEvictedUnauthenticatedTotal {0};
     };
 
     /**

@@ -184,14 +184,23 @@ public:
      *
      * @param trustedAgentId Canonical identity supplied by the authenticated or local producer.
      * @param headerStr Raw JSON after "H " in the NDJson batch.
+     * @param registryMetadata What the producer's own agent registry holds for the agent, as the JSON object
+     * `{"name": string, "groups": [string...]}` with either member optional, or nullopt when the producer
+     * authored the header itself. When given, `wazuh.agent.name` and `wazuh.agent.groups` of the returned
+     * header are the object's members, and a member it lacks is absent from the header: the header's own
+     * values for those two fields are never used (see applyRegistryMetadata()). A hit also requires the same
+     * bytes here.
      * @return Parsed header and Retrieved, Inserted, Updated or BypassedCapacity outcome.
      * Capacity bypass still parses and validates identity; it never returns an older header.
      * @throws IdentityError On a non-canonical ID or an absent, ambiguous, non-string or mismatched
-     *         identity in the header, including dotted aliases, or a dotted member name that would expand
-     *         into `wazuh.*` (see dottedNameReachesWazuh()). Existing entries remain unchanged.
+     *         identity in the header, including dotted aliases, a dotted member name that would expand
+     *         into `wazuh.*` (see dottedNameReachesWazuh()), or registry metadata that is not the object
+     *         described above. Existing entries remain unchanged.
      * @throws std::runtime_error On invalid JSON.
      */
-    GetResult getOrParse(std::string_view trustedAgentId, std::string_view headerStr)
+    GetResult getOrParse(std::string_view trustedAgentId,
+                         std::string_view headerStr,
+                         std::optional<std::string_view> registryMetadata = std::nullopt)
     {
         if (!isCanonicalAgentId(trustedAgentId))
         {
@@ -203,7 +212,7 @@ public:
         {
             std::shared_lock lock(m_mutex);
             auto it = m_byId.find(agentId);
-            if (it != m_byId.end() && std::string_view(it->second->headerStr) == headerStr)
+            if (it != m_byId.end() && it->second->matches(headerStr, registryMetadata))
             {
                 it->second->lastUsed.store(nowRep(), std::memory_order_relaxed);
                 m_hitsCounter->add(1);
@@ -239,15 +248,26 @@ public:
 
         // The header is merged into every event of its batches: only what describes the agent may get there. The
         // identity rules above judged the header as received; what is kept is what the events will carry.
-        if (const auto dropped = keepAllowedMembers(document); dropped != 0)
+        const auto dropped = keepAllowedMembers(document);
+        if (dropped != 0)
         {
             m_droppedMembersCounter->add(dropped);
             reportDroppedMembers(dropped);
+        }
+        if (registryMetadata)
+        {
+            applyRegistryMetadata(document, *registryMetadata);
+        }
+        if (dropped != 0 || registryMetadata)
+        {
             document = document.compact();
         }
         auto parsed = std::make_shared<const json::Json>(std::move(document));
 
-        const auto candidateBytes = entryBytes(headerStr.size(), agentId.size(), parsed->getAllocatedMemory());
+        const auto registryBytes = registryMetadata ? registryMetadata->size() : std::size_t {0};
+        const auto keyBytes = checkedAdd(headerStr.size(), registryBytes);
+        const auto candidateBytes =
+            keyBytes ? entryBytes(*keyBytes, agentId.size(), parsed->getAllocatedMemory()) : std::nullopt;
 
         // An agent that is not cached cannot be admitted while the cache is full, and nothing would
         // change: decide that under the shared lock, so the batches of agents left out do not serialise
@@ -279,7 +299,7 @@ public:
         std::unique_lock lock(m_mutex);
         auto it = m_byId.find(agentId);
         // Another thread may have admitted the same pair while this call parsed it.
-        if (it != m_byId.end() && std::string_view(it->second->headerStr) == headerStr)
+        if (it != m_byId.end() && it->second->matches(headerStr, registryMetadata))
         {
             it->second->lastUsed.store(nowRep(), std::memory_order_relaxed);
             m_hitsCounter->add(1);
@@ -312,7 +332,8 @@ public:
 
         // Prepare all potentially throwing state before publishing a replacement. Failed allocation
         // or clock evaluation must leave the old entry and running total intact.
-        auto entry = std::make_shared<CacheEntry>(std::move(parsed), headerStr, *candidateBytes, nowRep());
+        auto entry =
+            std::make_shared<CacheEntry>(std::move(parsed), headerStr, registryMetadata, *candidateBytes, nowRep());
         if (agentExisted)
         {
             it->second = entry;
@@ -497,6 +518,93 @@ private:
         return dropped;
     }
 
+    /**
+     * @brief Makes `wazuh.agent.name` and `wazuh.agent.groups` of @p header what the producer's registry holds.
+     *
+     * The two fields say who the agent is to whoever reads its events, so when the producer names its registry's
+     * values they are the only source: each member of @p registryMetadata replaces the header's, and a member
+     * it lacks removes the header's (the registry vouches for nothing there, so the events carry nothing). The
+     * rest of `wazuh.agent` (version, host) describes the endpoint as the agent reports it and is left as
+     * received.
+     *
+     * @param registryMetadata JSON object with an optional string `name` and an optional array of strings
+     * `groups`; other members are ignored.
+     * @pre keepAllowedMembers() ran on @p header, so `wazuh.agent` is an object.
+     * @throws IdentityError When @p registryMetadata is not such an object.
+     */
+    static void applyRegistryMetadata(json::Json& header, std::string_view registryMetadata)
+    {
+        constexpr std::string_view NAME_PATH {"/wazuh/agent/name"};
+        constexpr std::string_view GROUPS_PATH {"/wazuh/agent/groups"};
+        static const json::PointerPath registryNamePath {"/name"};
+
+        std::optional<json::Json> registry;
+        try
+        {
+            registry.emplace(json::Json::compact(registryMetadata));
+        }
+        catch (const std::exception&)
+        {
+            throw IdentityError("AgentMetadataCache: the registry metadata is not valid JSON");
+        }
+        if (!registry->isObject())
+        {
+            throw IdentityError("AgentMetadataCache: the registry metadata must be a JSON object");
+        }
+
+        std::optional<std::string> name;
+        if (registry->exists("/name"))
+        {
+            std::string_view value;
+            if (registry->getUniqueString(value, registryNamePath) != json::RetGet::Success)
+            {
+                throw IdentityError("AgentMetadataCache: 'name' in the registry metadata must be one string");
+            }
+            name.emplace(value);
+        }
+
+        std::optional<std::vector<std::string>> groups;
+        if (registry->exists("/groups"))
+        {
+            const auto elements = registry->getArray("/groups");
+            if (!elements)
+            {
+                throw IdentityError("AgentMetadataCache: 'groups' in the registry metadata must be an array");
+            }
+            groups.emplace();
+            groups->reserve(elements->size());
+            for (const auto& element : *elements)
+            {
+                std::string group;
+                if (element.getString(group) != json::RetGet::Success)
+                {
+                    throw IdentityError("AgentMetadataCache: 'groups' in the registry metadata must hold only strings");
+                }
+                groups->push_back(std::move(group));
+            }
+        }
+
+        // Erased first, so a repeated member name in the header leaves no second copy behind.
+        while (header.erase(NAME_PATH))
+        {
+        }
+        while (header.erase(GROUPS_PATH))
+        {
+        }
+        if (name)
+        {
+            header.setString(*name, NAME_PATH);
+        }
+        if (groups)
+        {
+            header.setArray(GROUPS_PATH);
+            for (const auto& group : *groups)
+            {
+                header.appendString(group, GROUPS_PATH);
+            }
+        }
+    }
+
     /// Shortest gap between two warnings about members dropped from a header.
     static constexpr std::chrono::seconds DROPPED_MEMBERS_REPORT_INTERVAL {90};
 
@@ -675,17 +783,30 @@ private:
     {
         CacheEntry(std::shared_ptr<const json::Json> parsed,
                    std::string_view raw,
+                   std::optional<std::string_view> registry,
                    std::size_t bytes,
                    std::chrono::steady_clock::rep lastAccess)
             : header(std::move(parsed))
             , headerStr(raw)
+            , registryStr(registry)
             , lastUsed(lastAccess)
             , accountedBytes(bytes)
         {
         }
 
+        /// Whether this entry was built from exactly these header bytes and this registry metadata.
+        bool matches(std::string_view raw, const std::optional<std::string_view>& registry) const
+        {
+            if (std::string_view {headerStr} != raw || registryStr.has_value() != registry.has_value())
+            {
+                return false;
+            }
+            return !registry || std::string_view {*registryStr} == *registry;
+        }
+
         std::shared_ptr<const json::Json> header;
         std::string headerStr;
+        std::optional<std::string> registryStr; ///< Registry metadata the header was built with, if any.
         std::atomic<std::chrono::steady_clock::rep> lastUsed;
         const std::size_t accountedBytes;
     };

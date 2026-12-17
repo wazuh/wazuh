@@ -22,6 +22,11 @@ using namespace hlp::parser;
 
 constexpr std::string_view LOG_MODULE_NAME = "hlp::timezone"; ///< Log module name for timezone parser
 
+/// The dates the parser writes: the years 0000 to 9999, the ones a four-digit year can spell and the range
+/// epoch_to_date() and date_to_epoch() convert. END_DATE is the first instant after it.
+const date::sys_days MIN_DATE {date::year {0} / date::January / 1};
+const date::sys_days END_DATE {date::year {10000} / date::January / 1};
+
 Mapper getMapper(std::string&& parsed, std::string_view targetField)
 {
     return [parsed = std::move(parsed), targetField](json::Json& event)
@@ -50,42 +55,52 @@ SemParser getSemParser(std::string_view targetField,
             ymd = ny / fds.ymd.month() / fds.ymd.day();
         }
 
-        auto tp = date::sys_days(ymd) + fds.tod.to_duration();
+        // Milliseconds are the precision of the output. A nanosecond time point only holds the years 1677 to 2262,
+        // so a date outside them would wrap into another date instead of failing.
+        const auto tms = date::sys_days(ymd) + date::floor<std::chrono::milliseconds>(fds.tod.to_duration());
+
+        // If we have a time zone name (%Z), the parsed fields are a local time in that zone: transform it to UTC.
+        // Else, subtract the parsed UTC offset (%z), which defaults to 0 (UTC).
+        date::sys_time<std::chrono::milliseconds> utc {};
+        if (!abbrev.empty())
+        {
+            // TODO: evaluate this function as it can be expensive
+            // we might consider restrict the abbrev supported
+            try
+            {
+                const auto* tz = date::locate_zone(abbrev);
+                // A local time in a DST gap or fold resolves to the earliest instant instead of failing
+                utc = tz->to_sys(date::local_time<std::chrono::milliseconds> {tms.time_since_epoch()},
+                                 date::choose::earliest);
+            }
+            catch (std::exception& e)
+            {
+                if (enableTrace)
+                {
+                    return base::Error {fmt::format("{} failed to set timezone: {}", name, e.what())};
+                }
+                return base::Error {};
+            }
+        }
+        else
+        {
+            utc = tms - offset;
+        }
+
+        if (utc < MIN_DATE || utc >= END_DATE)
+        {
+            if (enableTrace)
+            {
+                return base::Error {
+                    fmt::format("{} date out of the range [0000-01-01T00:00:00Z, 9999-12-31T23:59:59.999Z]", name)};
+            }
+            return base::Error {};
+        }
 
         // Format to strict_date_optional_time
         std::ostringstream out {};
         out.imbue(outputLocale);
-
-        // If we have a time zone name (%Z), the parsed fields are a local time in that zone: transform it to UTC.
-        // Else, subtract the parsed UTC offset (%z), which defaults to 0 (UTC).
-        {
-            auto tms = date::floor<std::chrono::milliseconds>(tp);
-            if (!abbrev.empty())
-            {
-                // TODO: evaluate this function as it can be expensive
-                // we might consider restrict the abbrev supported
-                try
-                {
-                    const auto* tz = date::locate_zone(abbrev);
-                    // A local time in a DST gap or fold resolves to the earliest instant instead of failing
-                    const auto utc = tz->to_sys(date::local_time<std::chrono::milliseconds> {tms.time_since_epoch()},
-                                                date::choose::earliest);
-                    date::to_stream(out, "%Y-%m-%dT%H:%M:%SZ", utc);
-                }
-                catch (std::exception& e)
-                {
-                    if (enableTrace)
-                    {
-                        return base::Error {fmt::format("{} failed to set timezone: {}", name, e.what())};
-                    }
-                    return base::Error {};
-                }
-            }
-            else
-            {
-                date::to_stream(out, "%Y-%m-%dT%H:%M:%SZ", tms - offset);
-            }
-        }
+        date::to_stream(out, "%Y-%m-%dT%H:%M:%SZ", utc);
 
         if (targetField.empty())
         {

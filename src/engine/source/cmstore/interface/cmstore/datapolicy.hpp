@@ -93,6 +93,9 @@ private:
     bool m_indexDiscardedEvents;    ///< Flag to control discarded event indexing
     bool m_cleanupDecoderVariables; ///< Flag to control cleanup of temporary decoder variables
 
+    /// A space name is also the name of a tester session and a namespace, which is a directory of the store.
+    static constexpr std::size_t MAX_ORIGIN_SPACE_LENGTH {255};
+
     void validateOriginSpace(std::string_view value) const
     {
         // Linear scan instead of std::regex_match: libstdc++'s regex recurses per character, so an
@@ -106,6 +109,12 @@ private:
             throw std::runtime_error(fmt::format(
                 "'origin_space' contains invalid characters: '{}'. Only alphanumeric and underscores are allowed.",
                 base::utils::string::truncateForMessage(value)));
+        }
+        if (value.size() > MAX_ORIGIN_SPACE_LENGTH)
+        {
+            throw std::runtime_error(fmt::format("'origin_space' is too long: {} characters. At most {} are allowed.",
+                                                 value.size(),
+                                                 MAX_ORIGIN_SPACE_LENGTH));
         }
     }
 

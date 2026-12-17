@@ -24,8 +24,9 @@ on:
       - "src/ci/*.py"
       - "src/ci/input/astyle.config"
       - "src/ci/input/test_tool_config.json"
-      # pytest suite build.py runs after the Windows test tool (run_check.py runTestToolCheck,
-      # syscheckd + winagent only)
+      # pytest suite build.py runs on the test tool outputs (run_check.py runTestToolCheck: file
+      # cases after the ASAN run on agent, registry cases after the Wine run on winagent); a failure
+      # fails the job
       - "src/ci/tests/**"
       # --- Configure path and dependency inputs of `make deps` + `make TARGET=agent|winagent TEST=1`
       # (src/ci/build_tools.py makeDeps/makeTarget). The build compiles the whole agent, but only the
@@ -99,22 +100,26 @@ jobs:
     timeout-minutes: 60
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: ./.github/actions/install_build_deps
         with:
           target: ${{ matrix.target }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version-file: ".github/workflows/.python-version"
           architecture: x64
+
+      # run_check.py runTestToolCheck checks the test tool results with pytest
+      - name: Install pytest
+        run: python -m pip install pytest==8.3.4
 
       - uses: ./.github/actions/reinstall_cmake
       # Compilation cache. Skipped on fork PRs (no credentials).
       - name: "Configure AWS credentials for the compilation cache"
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ secrets.CI_OIDC_ROLE_ARN }}
           aws-region: ${{ secrets.CI_AWS_REGION }}

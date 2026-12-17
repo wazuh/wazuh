@@ -90,10 +90,14 @@ OutcomeClass classifyOutcome(const HttpResponse& response)
         return OutcomeClass::BackPressure;
     }
 
-    // 403: the manager's source-address ACL (client.keys) refused this peer, or an intermediary
-    // (reverse proxy, WAF, mTLS gateway) blocked it; 426 only from an intermediary. Transient so the
-    // batch is retried and kept (not dropped) rather than consumed as Permanent, and not Unreachable
-    // because something answered.
+    // 403: the manager's transport refused the connection itself (verification_mode "full" and a
+    // client certificate that does not list the address the peer connects from), a route refused
+    // something that is not this agent's own (/stateful, /download), or an intermediary (reverse
+    // proxy, WAF, mTLS gateway) blocked it; 426 only from an intermediary. The client.keys
+    // source-address ACL is not among them: it answers 401. Transient so the batch is retried and
+    // kept (not dropped) rather than consumed as Permanent, and not Unreachable because something
+    // answered. ControlStream tells a 403 on /control apart by its status, to report it and pause
+    // the producers, without changing this class for the streams that only retry it.
     if (code == 403 || code == 426)
     {
         return OutcomeClass::ServerError;

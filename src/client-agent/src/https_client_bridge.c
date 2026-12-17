@@ -242,7 +242,7 @@ void *bridge_reenroll_thread(void *arg)
         return NULL;
     }
 
-    minfo("https_client: re-enrollment succeeded; reloading the signing identity.");
+    minfo("https_client: re-enrollment succeeded; the agent now uses its new key.");
     /* #38465: /enroll can hand back a different numeric id along with the new
      * key (the manager is expected to preserve it for an already-known
      * identity, but the module must not assume that -- signing with a stale
@@ -1777,20 +1777,52 @@ static bool bridge_create_and_start(const hc_config_t *config, const hc_callback
     return true;
 }
 
-static void bridge_on_producer_pause(bool paused, const char *reason, void *user_data)
+/* The pause line for each cause: only HC_PAUSE_UNREACHABLE means the manager
+ * did not answer, so the answered refusals must not be logged as "unreachable". */
+static const char *bridge_pause_message(hc_pause_cause_t cause)
+{
+    switch (cause) {
+    case HC_PAUSE_CREDENTIAL_REJECTED:
+        return SERVER_CRED_REJECTED;
+    case HC_PAUSE_VERSION_REJECTED:
+        return SERVER_VERSION_REJECTED;
+    case HC_PAUSE_FORBIDDEN:
+        return SERVER_FORBIDDEN;
+    case HC_PAUSE_UNREACHABLE:
+    case HC_PAUSE_NONE:
+    default:
+        return SERVER_UNAV;
+    }
+}
+
+/* The cause of the pause being lifted, for the release line: the manager answered all along in
+ * every pause but an unreachable one, so "reachable again" would be wrong there. Written and read
+ * only on the module's dispatcher thread, which runs these callbacks one at a time. */
+static hc_pause_cause_t g_bridge_pause_cause = HC_PAUSE_NONE;
+
+static void bridge_on_producer_pause(bool paused, hc_pause_cause_t cause, const char *reason, void *user_data)
 {
     (void)user_data;
 
     if (paused) {
+        const char *message = bridge_pause_message(cause);
+
+        g_bridge_pause_cause = cause;
+
         if (reason && *reason) {
-            mwarn(SERVER_UNAV " Reason: %s", reason);
+            mwarn("%s Reason: %s", message, reason);
         } else {
-            mwarn(SERVER_UNAV);
+            mwarn("%s", message);
         }
         os_setwait();
         w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_NACTIVE);
     } else {
-        minfo(SERVER_UP);
+        const bool answered = g_bridge_pause_cause == HC_PAUSE_CREDENTIAL_REJECTED ||
+                              g_bridge_pause_cause == HC_PAUSE_VERSION_REJECTED ||
+                              g_bridge_pause_cause == HC_PAUSE_FORBIDDEN;
+
+        g_bridge_pause_cause = HC_PAUSE_NONE;
+        minfo("%s", answered ? SERVER_ACCEPTED : SERVER_UP);
         os_delwait();
         w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_ACTIVE);
     }
@@ -2470,6 +2502,9 @@ void w_https_client_stop(void)
         hc_destroy(g_https_client); /* Implies stop + join. */
         g_https_client = NULL;
     }
+
+    /* After the join: no callback is left to race. A client started again starts unpaused. */
+    g_bridge_pause_cause = HC_PAUSE_NONE;
 }
 
 void w_https_client_notify_config_reload_completed(void)

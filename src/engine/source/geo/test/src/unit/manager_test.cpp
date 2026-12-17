@@ -6,6 +6,10 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string>
+#include <string_view>
+
+#include <gmock/gmock.h>
 
 #include <base/logging.hpp>
 #include <base/syncStatus.hpp>
@@ -22,6 +26,71 @@ using namespace store::mocks;
 namespace
 {
 const std::string g_maxmindDbPath {MMDB_PATH_TEST};
+
+const std::string g_manifestUrl {"https://example.com/manifest.json"};
+const std::string g_cityUrl {"https://example.com/city.tar.gz"};
+const std::string g_asnUrl {"https://example.com/asn.tar.gz"};
+
+// Engine log lines of a call: INFO/DEBUG go to stdout, WARNING and above to stderr (base::logging CustomSink)
+struct CapturedLogs
+{
+    std::string info;
+    std::string warn;
+};
+
+template<typename Fn>
+CapturedLogs captureLogs(Fn&& fn)
+{
+    testing::internal::CaptureStdout();
+    testing::internal::CaptureStderr();
+    fn();
+    return {testing::internal::GetCapturedStdout(), testing::internal::GetCapturedStderr()};
+}
+
+// Number of captured lines logged at `level` ("debug", "info", "warning", "error") whose message contains `text`.
+// The level is read from the test log header (base::logging DEFAULT_LOG_HEADER):
+// "<date> <time> <pid>:<tid> <level>: <message>". stdout mixes INFO and DEBUG, stderr WARNING and ERROR, so the
+// stream alone does not tell the level.
+std::size_t countAtLevel(const std::string& output, std::string_view level, std::string_view text)
+{
+    std::size_t count {0};
+    std::istringstream lines {output};
+    for (std::string line; std::getline(lines, line);)
+    {
+        std::size_t levelStart {0};
+        for (auto field = 0; field < 3 && levelStart != std::string::npos; ++field)
+        {
+            levelStart = line.find(' ', levelStart);
+            if (levelStart != std::string::npos)
+            {
+                ++levelStart;
+            }
+        }
+        if (levelStart == std::string::npos)
+        {
+            continue;
+        }
+        const auto levelEnd = line.find(": ", levelStart);
+        if (levelEnd != std::string::npos && std::string_view(line).substr(levelStart, levelEnd - levelStart) == level
+            && line.find(text, levelEnd + 2) != std::string::npos)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+// Manifest with a CITY entry and, optionally, an ASN entry (empty url/md5 otherwise, so ASN is skipped)
+json::Json makeManifest(const std::string& cityMd5, bool withAsn)
+{
+    json::Json manifest;
+    manifest.setInt64(1769111225, "/generated_at");
+    manifest.setString(g_cityUrl, "/city/url");
+    manifest.setString(cityMd5, "/city/md5");
+    manifest.setString(withAsn ? g_asnUrl : "", "/asn/url");
+    manifest.setString(withAsn ? "asnhash" : "", "/asn/md5");
+    return manifest;
+}
 } // namespace
 
 class GeoManagerTest : public ::testing::Test
@@ -40,6 +109,8 @@ protected:
 
     void TearDown() override
     {
+        // Cases that raise the level to Debug may stop early on an ASSERT: always restore the testInit() level
+        logging::setLevel(logging::Level::Warn);
         for (const auto& file : tmpFiles)
         {
             std::filesystem::remove(file);
@@ -575,6 +646,352 @@ TEST_F(GeoManagerTest, InitializeIncompleteStoreDoc)
     ASSERT_NO_THROW(manager = std::make_shared<Manager>(mockStore, mockDownloader));
     ASSERT_NE(manager, nullptr);
     ASSERT_EQ(manager->listDbs().size(), 0);
+}
+
+/**************************************************************************
+ * Log levels and shutdown behaviour of remoteUpsert
+ *************************************************************************/
+
+// A retry that succeeds afterwards is DEBUG only, both for a transfer error and for an MD5 mismatch
+TEST_F(GeoManagerTest, RemoteUpsertRetryLogsAtDebug)
+{
+    auto runSubCase = [this](base::RespOrError<std::string> firstAttempt)
+    {
+        auto manager = getEmptyManager();
+
+        auto cityFile = getTmpDb();
+        auto cityPath = std::filesystem::path(cityFile).string();
+        auto cityContent = getContentDb(cityFile);
+        auto cityHash = base::utils::hash::md5(cityContent);
+
+        EXPECT_CALL(*mockDownloader, downloadManifest(g_manifestUrl))
+            .WillOnce(testing::Return(base::RespOrError<json::Json>(makeManifest(cityHash, false))));
+        EXPECT_CALL(*mockDownloader, downloadHTTPS(g_cityUrl))
+            .WillOnce(testing::Return(firstAttempt))
+            .WillOnce(testing::Return(base::RespOrError<std::string>(cityContent)));
+        EXPECT_CALL(*mockDownloader, extractMmdbFromGz(testing::_, cityPath + ".tmp"))
+            .WillOnce(testing::Invoke(
+                [cityContent, cityPath](const std::string&, const std::string&) -> base::OptError
+                {
+                    std::ofstream ofs(cityPath + ".tmp", std::ios::binary);
+                    ofs.write(cityContent.c_str(), cityContent.size());
+                    ofs.close();
+                    return base::noError();
+                }));
+        EXPECT_CALL(*mockStore, upsertDoc(base::Name(INTERNAL_NAME), testing::_))
+            .WillRepeatedly(testing::Return(storeOk()));
+
+        auto logs = captureLogs([&]() { manager.remoteUpsert(g_manifestUrl, cityPath, "/tmp/asn.mmdb"); });
+
+        EXPECT_EQ(countAtLevel(logs.warn, "warning", "Download attempt"), 0U);
+        EXPECT_EQ(countAtLevel(logs.info, "debug", "Download attempt"), 1U);
+        auto status = manager.getGeoStatus();
+        ASSERT_EQ(status.size(), 2U);
+        EXPECT_EQ(status[0].status, base::SyncStatus::READY);
+
+        testing::Mock::VerifyAndClearExpectations(mockDownloader.get());
+        testing::Mock::VerifyAndClearExpectations(mockStore.get());
+    };
+
+    logging::setLevel(logging::Level::Debug);
+
+    // a) Transfer error on the first attempt
+    runSubCase(base::Error {"connection reset"});
+
+    // b) Corrupt file (MD5 mismatch) on the first attempt
+    runSubCase(base::RespOrError<std::string>(std::string {"corrupt gz content"}));
+
+    logging::setLevel(logging::Level::Warn);
+}
+
+// When every attempt fails, the only WARNING is the final one; the intermediate retries are DEBUG
+TEST_F(GeoManagerTest, RemoteUpsertExhaustedRetriesWarnOnce)
+{
+    auto manager = getEmptyManager();
+
+    auto cityFile = getTmpDb();
+    auto cityPath = std::filesystem::path(cityFile).string();
+    auto cityHash = base::utils::hash::md5(getContentDb(cityFile));
+
+    EXPECT_CALL(*mockDownloader, downloadManifest(g_manifestUrl))
+        .WillOnce(testing::Return(base::RespOrError<json::Json>(makeManifest(cityHash, false))));
+    EXPECT_CALL(*mockDownloader, downloadHTTPS(g_cityUrl))
+        .WillRepeatedly(testing::Return(base::RespOrError<std::string>(base::Error {"connection refused"})));
+
+    logging::setLevel(logging::Level::Debug);
+    auto logs = captureLogs([&]() { manager.remoteUpsert(g_manifestUrl, cityPath, "/tmp/asn.mmdb"); });
+
+    EXPECT_EQ(countAtLevel(logs.warn, "warning", "Failed to process CITY"), 1U);
+    EXPECT_EQ(countAtLevel(logs.warn, "warning", "Download attempt"), 0U);
+    EXPECT_EQ(countAtLevel(logs.info, "debug", "Download attempt"), 2U);
+    auto status = manager.getGeoStatus();
+    ASSERT_EQ(status.size(), 2U);
+    EXPECT_EQ(status[0].status, base::SyncStatus::FAILED);
+
+    logging::setLevel(logging::Level::Warn);
+}
+
+// A shutdown during the manifest download is not a failure: no WARNING and no status change
+TEST_F(GeoManagerTest, RemoteUpsertShutdownDuringManifest)
+{
+    auto runSubCase = [this](base::RespOrError<json::Json> manifestResp)
+    {
+        auto manager = getEmptyManager();
+
+        // First sync: the manifest cannot be downloaded, both types end FAILED (its WARNING is expected, not captured)
+        EXPECT_CALL(*mockDownloader, downloadManifest(g_manifestUrl))
+            .WillOnce(testing::Return(base::RespOrError<json::Json>(base::Error {"connection refused"})))
+            .WillOnce(testing::Invoke(
+                [&manager, manifestResp](const std::string&) -> base::RespOrError<json::Json>
+                {
+                    manager.requestShutdown();
+                    return manifestResp;
+                }));
+        EXPECT_CALL(*mockDownloader, downloadHTTPS(testing::_)).Times(0);
+        manager.remoteUpsert(g_manifestUrl, "/tmp/city.mmdb", "/tmp/asn.mmdb");
+
+        auto logs = captureLogs([&]() { manager.remoteUpsert(g_manifestUrl, "/tmp/city.mmdb", "/tmp/asn.mmdb"); });
+
+        EXPECT_EQ(countAtLevel(logs.warn, "warning", ""), 0U);
+        EXPECT_EQ(countAtLevel(logs.info, "debug", "after the manifest download"), 1U);
+        auto status = manager.getGeoStatus();
+        ASSERT_EQ(status.size(), 2U);
+        for (const auto& s : status)
+        {
+            EXPECT_EQ(s.status, base::SyncStatus::FAILED);
+            EXPECT_FALSE(s.available);
+        }
+
+        testing::Mock::VerifyAndClearExpectations(mockDownloader.get());
+        testing::Mock::VerifyAndClearExpectations(mockStore.get());
+    };
+
+    logging::setLevel(logging::Level::Debug);
+
+    // a) The interrupted transfer surfaces as a download error
+    runSubCase(base::Error {"The document is empty"});
+
+    // b) The manifest arrived complete just before the shutdown
+    runSubCase(base::RespOrError<json::Json>(makeManifest("cityhash", true)));
+
+    logging::setLevel(logging::Level::Warn);
+}
+
+// A shutdown during the CITY download (partial body) keeps the previous FAILED status untouched
+TEST_F(GeoManagerTest, RemoteUpsertShutdownDuringDatabaseKeepsFailed)
+{
+    auto manager = getEmptyManager();
+
+    auto cityFile = getTmpDb();
+    auto cityPath = std::filesystem::path(cityFile).string();
+    auto cityContent = getContentDb(cityFile);
+    auto cityHash = base::utils::hash::md5(cityContent);
+
+    // First sync: the manifest cannot be downloaded, both types end FAILED (its WARNING is expected, not captured)
+    EXPECT_CALL(*mockDownloader, downloadManifest(g_manifestUrl))
+        .WillOnce(testing::Return(base::RespOrError<json::Json>(base::Error {"connection refused"})))
+        .WillOnce(testing::Return(base::RespOrError<json::Json>(makeManifest(cityHash, true))));
+    manager.remoteUpsert(g_manifestUrl, cityPath, "/tmp/asn.mmdb");
+    const auto before = manager.getGeoStatus();
+    ASSERT_EQ(before.size(), 2U);
+    ASSERT_EQ(before[0].status, base::SyncStatus::FAILED);
+    ASSERT_EQ(before[1].status, base::SyncStatus::FAILED);
+
+    // Second sync: the shutdown arrives while CITY is being transferred; ASN is never downloaded
+    EXPECT_CALL(*mockDownloader, downloadHTTPS(testing::_)).Times(0);
+    EXPECT_CALL(*mockDownloader, downloadHTTPS(g_cityUrl))
+        .WillOnce(testing::Invoke(
+            [&manager, cityContent](const std::string&) -> base::RespOrError<std::string>
+            {
+                manager.requestShutdown();
+                return cityContent.substr(0, cityContent.size() / 2);
+            }));
+
+    logging::setLevel(logging::Level::Debug);
+    auto logs = captureLogs([&]() { manager.remoteUpsert(g_manifestUrl, cityPath, "/tmp/asn.mmdb"); });
+
+    EXPECT_EQ(countAtLevel(logs.warn, "warning", ""), 0U);
+    EXPECT_EQ(countAtLevel(logs.info, "debug", "while updating"), 1U);
+    EXPECT_EQ(countAtLevel(logs.info, "debug", "Download attempt"), 0U);
+    auto status = manager.getGeoStatus();
+    ASSERT_EQ(status.size(), 2U);
+    EXPECT_EQ(status[0].status, base::SyncStatus::FAILED);
+    EXPECT_EQ(status[0].available, before[0].available);
+    EXPECT_EQ(status[0].hash, before[0].hash);
+    EXPECT_EQ(status[1].status, base::SyncStatus::FAILED);
+
+    logging::setLevel(logging::Level::Warn);
+}
+
+// With no shutdown requested, a manifest download error is still a WARNING and marks both types FAILED
+TEST_F(GeoManagerTest, RemoteUpsertManifestErrorStillWarns)
+{
+    auto manager = getEmptyManager();
+
+    EXPECT_CALL(*mockDownloader, downloadManifest(g_manifestUrl))
+        .WillOnce(testing::Return(base::RespOrError<json::Json>(base::Error {"connection refused"})));
+
+    logging::setLevel(logging::Level::Debug);
+    auto logs = captureLogs([&]() { manager.remoteUpsert(g_manifestUrl, "/tmp/city.mmdb", "/tmp/asn.mmdb"); });
+
+    EXPECT_EQ(countAtLevel(logs.warn, "warning", "Cannot download manifest"), 1U);
+    auto status = manager.getGeoStatus();
+    ASSERT_EQ(status.size(), 2U);
+    for (const auto& s : status)
+    {
+        EXPECT_EQ(s.status, base::SyncStatus::FAILED);
+    }
+
+    logging::setLevel(logging::Level::Warn);
+}
+
+// A shutdown that makes the CITY transfer fail keeps the previous FAILED status without a WARNING
+TEST_F(GeoManagerTest, RemoteUpsertShutdownDuringDatabaseErrorKeepsFailed)
+{
+    auto manager = getEmptyManager();
+
+    auto cityFile = getTmpDb();
+    auto cityPath = std::filesystem::path(cityFile).string();
+    auto cityHash = base::utils::hash::md5(getContentDb(cityFile));
+
+    // First sync: the manifest cannot be downloaded, both types end FAILED (its WARNING is expected, not captured)
+    EXPECT_CALL(*mockDownloader, downloadManifest(g_manifestUrl))
+        .WillOnce(testing::Return(base::RespOrError<json::Json>(base::Error {"connection refused"})))
+        .WillOnce(testing::Return(base::RespOrError<json::Json>(makeManifest(cityHash, true))));
+    manager.remoteUpsert(g_manifestUrl, cityPath, "/tmp/asn.mmdb");
+    ASSERT_EQ(manager.getGeoStatus()[0].status, base::SyncStatus::FAILED);
+
+    // Second sync: the shutdown aborts the CITY transfer with an error
+    EXPECT_CALL(*mockDownloader, downloadHTTPS(testing::_)).Times(0);
+    EXPECT_CALL(*mockDownloader, downloadHTTPS(g_cityUrl))
+        .WillOnce(testing::Invoke(
+            [&manager](const std::string&) -> base::RespOrError<std::string>
+            {
+                manager.requestShutdown();
+                return base::Error {"Operation was aborted by an application callback"};
+            }));
+
+    logging::setLevel(logging::Level::Debug);
+    auto logs = captureLogs([&]() { manager.remoteUpsert(g_manifestUrl, cityPath, "/tmp/asn.mmdb"); });
+
+    EXPECT_EQ(countAtLevel(logs.warn, "warning", ""), 0U);
+    EXPECT_EQ(countAtLevel(logs.info, "debug", "while updating"), 1U);
+    EXPECT_EQ(countAtLevel(logs.info, "debug", "Download attempt"), 0U);
+    auto status = manager.getGeoStatus();
+    ASSERT_EQ(status.size(), 2U);
+    EXPECT_EQ(status[0].status, base::SyncStatus::FAILED);
+
+    logging::setLevel(logging::Level::Warn);
+}
+
+// A shutdown between the update check and the first download attempt keeps CITY READY
+TEST_F(GeoManagerTest, RemoteUpsertShutdownBeforeDatabaseDownloadKeepsReady)
+{
+    auto manager = getEmptyManager();
+
+    // Newest expectation wins: the 1st read is needsUpdate() in remoteUpsert, the 2nd the one in processDbEntry()
+    EXPECT_CALL(*mockStore, readDoc(base::Name(INTERNAL_NAME)))
+        .WillOnce(testing::Invoke(
+            [&manager](const base::Name&) -> base::RespOrError<store::Doc>
+            {
+                manager.requestShutdown();
+                return storeReadError<store::Doc>();
+            }))
+        .WillOnce(testing::Return(storeReadError<store::Doc>()));
+    EXPECT_CALL(*mockDownloader, downloadManifest(g_manifestUrl))
+        .WillOnce(testing::Return(base::RespOrError<json::Json>(makeManifest("cityhash", false))));
+    EXPECT_CALL(*mockDownloader, downloadHTTPS(testing::_)).Times(0);
+
+    logging::setLevel(logging::Level::Debug);
+    auto logs = captureLogs([&]() { manager.remoteUpsert(g_manifestUrl, "/tmp/city.mmdb", "/tmp/asn.mmdb"); });
+
+    EXPECT_EQ(countAtLevel(logs.warn, "warning", ""), 0U);
+    EXPECT_EQ(countAtLevel(logs.info, "debug", "while updating"), 1U);
+    auto status = manager.getGeoStatus();
+    ASSERT_EQ(status.size(), 2U);
+    EXPECT_EQ(status[0].status, base::SyncStatus::READY);
+    EXPECT_FALSE(status[0].available);
+    EXPECT_TRUE(status[0].hash.empty());
+
+    logging::setLevel(logging::Level::Warn);
+}
+
+// A shutdown that arrives after the database was downloaded and validated does not undo the update
+TEST_F(GeoManagerTest, RemoteUpsertShutdownAfterDownloadKeepsTheUpdate)
+{
+    auto manager = getEmptyManager();
+
+    auto cityFile = getTmpDb();
+    auto cityPath = std::filesystem::path(cityFile).string();
+    auto cityContent = getContentDb(cityFile);
+    auto cityHash = base::utils::hash::md5(cityContent);
+
+    EXPECT_CALL(*mockDownloader, downloadManifest(g_manifestUrl))
+        .WillOnce(testing::Return(base::RespOrError<json::Json>(makeManifest(cityHash, false))));
+    EXPECT_CALL(*mockDownloader, downloadHTTPS(g_cityUrl))
+        .WillOnce(testing::Return(base::RespOrError<std::string>(cityContent)));
+    EXPECT_CALL(*mockDownloader, extractMmdbFromGz(testing::_, cityPath + ".tmp"))
+        .WillOnce(testing::Invoke(
+            [&manager, cityContent, cityPath](const std::string&, const std::string&) -> base::OptError
+            {
+                manager.requestShutdown();
+                std::ofstream ofs(cityPath + ".tmp", std::ios::binary);
+                ofs.write(cityContent.c_str(), cityContent.size());
+                ofs.close();
+                return base::noError();
+            }));
+    EXPECT_CALL(*mockStore, upsertDoc(base::Name(INTERNAL_NAME), testing::_))
+        .WillRepeatedly(testing::Return(storeOk()));
+
+    logging::setLevel(logging::Level::Debug);
+    auto logs = captureLogs([&]() { manager.remoteUpsert(g_manifestUrl, cityPath, "/tmp/asn.mmdb"); });
+
+    EXPECT_EQ(countAtLevel(logs.warn, "warning", ""), 0U);
+    EXPECT_EQ(countAtLevel(logs.info, "debug", "while updating"), 0U);
+    EXPECT_EQ(countAtLevel(logs.info, "info", "Successfully updated CITY"), 1U);
+    auto status = manager.getGeoStatus();
+    ASSERT_EQ(status.size(), 2U);
+    EXPECT_EQ(status[0].status, base::SyncStatus::READY);
+    EXPECT_TRUE(status[0].available);
+    EXPECT_EQ(status[0].hash, cityHash);
+
+    logging::setLevel(logging::Level::Warn);
+}
+
+// A shutdown during the CITY download (partial body) keeps the default READY status: never FAILED
+TEST_F(GeoManagerTest, RemoteUpsertShutdownDuringDatabaseKeepsReady)
+{
+    auto manager = getEmptyManager();
+
+    auto cityFile = getTmpDb();
+    auto cityPath = std::filesystem::path(cityFile).string();
+    auto cityContent = getContentDb(cityFile);
+    auto cityHash = base::utils::hash::md5(cityContent);
+
+    EXPECT_CALL(*mockDownloader, downloadManifest(g_manifestUrl))
+        .WillOnce(testing::Return(base::RespOrError<json::Json>(makeManifest(cityHash, true))));
+    EXPECT_CALL(*mockDownloader, downloadHTTPS(testing::_)).Times(0);
+    EXPECT_CALL(*mockDownloader, downloadHTTPS(g_cityUrl))
+        .WillOnce(testing::Invoke(
+            [&manager, cityContent](const std::string&) -> base::RespOrError<std::string>
+            {
+                manager.requestShutdown();
+                return cityContent.substr(0, cityContent.size() / 2);
+            }));
+
+    logging::setLevel(logging::Level::Debug);
+    auto logs = captureLogs([&]() { manager.remoteUpsert(g_manifestUrl, cityPath, "/tmp/asn.mmdb"); });
+
+    EXPECT_EQ(countAtLevel(logs.warn, "warning", ""), 0U);
+    EXPECT_EQ(countAtLevel(logs.info, "debug", "while updating"), 1U);
+    EXPECT_EQ(countAtLevel(logs.info, "debug", "Download attempt"), 0U);
+    auto status = manager.getGeoStatus();
+    ASSERT_EQ(status.size(), 2U);
+    EXPECT_EQ(status[0].status, base::SyncStatus::READY);
+    EXPECT_FALSE(status[0].available);
+    EXPECT_TRUE(status[0].hash.empty());
+
+    logging::setLevel(logging::Level::Warn);
 }
 
 /**************************************************************************

@@ -573,7 +573,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_Success_UpdatesHashAndClearsError)
     // Setup mocks - exists returns false for temp DBs, true for production DBs
     EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(isProdDB);
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(1));
-    EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt)); // IOCs are new
+    EXPECT_CALL(*m_kvdbManager, getForLoad(_, _)).WillRepeatedly(Return(std::nullopt)); // IOCs are new
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(AtLeast(1));
     EXPECT_CALL(*m_kvdbManager, hotSwap(_, _)).Times(AtLeast(1));
 
@@ -821,7 +821,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_SemaphoreReleasedAfterExecution)
 
     // Setup minimal mocks
     EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(Return(true));
-    EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt));
+    EXPECT_CALL(*m_kvdbManager, getForLoad(_, _)).WillRepeatedly(Return(std::nullopt));
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(AtLeast(0));
     EXPECT_CALL(*m_kvdbManager, hotSwap(_, _)).Times(AtLeast(0));
     EXPECT_CALL(*m_store, upsertDoc(_, _)).WillOnce(Return(store::mocks::storeOk()));
@@ -907,7 +907,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_MixedValidInvalid_ProcessesValid)
     // Setup mocks - expect processing of valid IOCs
     EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(isProdDB);
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(1));
-    EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt));
+    EXPECT_CALL(*m_kvdbManager, getForLoad(_, _)).WillRepeatedly(Return(std::nullopt));
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(AtLeast(3)); // 3 valid IOCs
     EXPECT_CALL(*m_kvdbManager, hotSwap(_, _)).Times(AtLeast(1));
 
@@ -955,7 +955,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_MultipleTypes_CreatesMultipleDatabases
     EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(isProdDB);
 
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(6));
-    EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt));
+    EXPECT_CALL(*m_kvdbManager, getForLoad(_, _)).WillRepeatedly(Return(std::nullopt));
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(6);  // 6 IOCs
     EXPECT_CALL(*m_kvdbManager, hotSwap(_, _)).Times(6); // 6 hot-swaps
 
@@ -986,7 +986,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_ProductionDbNotExist_CleansUpTemp)
     // Setup mocks - exists returns false for ALL databases (including production)
     EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(Return(false));
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(1));
-    EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt));
+    EXPECT_CALL(*m_kvdbManager, getForLoad(_, _)).WillRepeatedly(Return(std::nullopt));
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(AtLeast(1));
 
     // Expect NO hot-swap since production DB doesn't exist
@@ -1036,7 +1036,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_DuplicateIOCs_AppendsToArray)
     storedValue2.appendJson(storedValue1);
     storedValue2.appendJson(json::Json(R"({"type":"connection","name":"192.168.1.1","source":"source2"})"));
 
-    EXPECT_CALL(*m_kvdbManager, get(_, _))
+    EXPECT_CALL(*m_kvdbManager, getForLoad(_, _))
         .WillOnce(Return(std::nullopt))  // First IOC - not found
         .WillOnce(Return(storedValue1))  // Second IOC - found first
         .WillOnce(Return(storedValue2)); // Third IOC - found array

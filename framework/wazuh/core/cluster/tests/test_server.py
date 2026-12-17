@@ -343,6 +343,19 @@ async def test_AbstractServerHandler_process_response(process_response_mock, eve
     process_response_mock.assert_called_once_with(b"else", b"test")
 
 
+def test_AbstractServerHandler_connection_lost_discards_incoming_transfers(event_loop):
+    """A client that disconnects leaves nothing of the files and strings it was sending."""
+    with patch("logging.getLogger", return_value=Logger("test_connection_lost")):
+        handler = AbstractServerHandler(server="Test", loop=event_loop, fernet_key=fernet_key,
+                                        cluster_items={"test": "server"})
+    handler.ip = "1.2.3.4"
+    handler.in_str[b"1"] = "pending"
+    with patch.object(handler, "discard_incoming_transfers", wraps=handler.discard_incoming_transfers) as discard:
+        handler.connection_lost(exc=None)
+    discard.assert_called_once_with()
+    assert handler.in_str == {}
+
+
 @pytest.mark.asyncio
 async def test_AbstractServerHandler_connection_lost(event_loop):
     """Check that the process of client disconnection is done correctly. Removing all the information of this one."""

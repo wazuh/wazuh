@@ -71,7 +71,8 @@ Two details worth knowing:
 - The report is stored as it arrives. The module renames no metric and reshapes no module body, so the
   field names in the index are the ones the agent emits, and a metric the agent adds needs no change
   here, nor in the index template. This is by design, and it means the module does not restrict which
-  module names or keys an agent reports: `wazuh-agent-stats` is mapped `dynamic: strict_allow_templates`, so a
+  module names or keys an agent reports, only their number, length and depth
+  (see [Field bounds](#field-bounds-stats-and-config)): `wazuh-agent-stats` is mapped `dynamic: strict_allow_templates`, so a
   module or metric it does not declare under `statistics` is mapped by a dynamic template from the type
   of its first value. A metric whose type later changes makes the indexer reject the whole document,
   and the previous one stays; the write is fire-and-forget, so the agent is still answered `200`,
@@ -91,6 +92,38 @@ levels deep, counting the root as level 1. This check runs on the raw bytes befo
 body never reaches the indexer. It protects modulesd: the JSON serializer recurses once per level, and a
 deep enough report would overflow the stack and crash the process. A report under the limit can still
 fail the indexer's own `index.mapping.depth.limit`, which is much lower.
+
+### Field bounds (`/stats` and `/config`)
+
+The member names below `modules` become fields of an index that holds every agent's report under one
+mapping, so both routes check them before accepting a report. A report outside these bounds is
+answered `400` and nothing is written:
+
+| Bound | Limit | `error` |
+|---|---|---|
+| Distinct fields below `modules`, objects included | 1000 | `Report names more fields than the allowed limit` |
+| Levels of member names below `modules` (the module name is level 1) | 16 | `Report nests its fields deeper than the allowed limit` |
+| Bytes in one member name, dots included | 255 | `Report holds a member name longer than the allowed limit` |
+| Control characters in a member name (a byte below `0x20`, or `0x7F`) | none | `Report holds a member name with a control character` |
+| Empty member name | none | `Report holds an empty member name` |
+| Empty dotted segment in a member name (`a..b`, `.a`, `a.`) | none | `Report holds a member name with an empty dotted segment` |
+
+A field is a path of member names, counted the way the indexer maps it: a name is split at each `.`
+(`{"a.b": 1}` and `{"a": {"b": 1}}` are the same field, and both count `a` and `a.b`), an array adds no
+level, and the elements of an array share the fields of the member that holds it, so a list of a
+thousand entries with the same five members names five fields. The first two limits are the index's
+own (`index.mapping.total_fields.limit` and `index.mapping.depth.limit` less the levels `modules` is
+mounted at): a report beyond them could not be stored whole whatever the mapping already held. The limits are
+fixed; the reports the agent's modules build stay well inside them.
+
+The bounds are per report. They do not reserve room in the mapping: the fields the index template
+declares and every field any agent has added count against the same limit, so a report inside the
+bounds — one naming close to 1000 new fields always — can still be accepted with `200` and then refused
+by the indexer, as described under [`POST /stats`](#post-stats).
+
+Through remoted the agent does not see which bound a report broke: remoted answers every refusal of
+this server with one fixed body (`Invalid stats document` / `Invalid config document`). The `error`
+values above are this server's own answer on its socket.
 
 ## Request headers
 
@@ -149,7 +182,8 @@ rather than being allowed to break the serialization of every request.
 Like `/stats`, the body is a `modules`-keyed object -- `{"modules": {"<module>": <config>, ...}}`,
 one entry per agent module (e.g. `fim`, `logcollector`). A module is unique per report by construction
 (object keys cannot repeat). Each module's `config` must be a JSON object (anything else is `400`), but
-its fields are never validated against a schema here -- it is copied through as is into
+its fields are never validated against a schema here, only against the
+[field bounds](#field-bounds-stats-and-config) -- it is copied through as is into
 `configuration.content`; per-module field typing lives entirely in the `wazuh-agent-config` index
 mapping. An empty `modules` object is rejected, for the same reason `/stats` rejects an empty report.
 

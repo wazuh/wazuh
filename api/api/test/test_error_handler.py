@@ -13,10 +13,10 @@ from connexion.exceptions import HTTPException, ProblemException, Unauthorized
 from connexion.lifecycle import ConnexionRequest
 from api.error_handler import _cleanup_detail_field, \
     http_error_handler, problem_error_handler, unauthorized_error_handler, \
-    expect_failed_error_handler, recursion_error_handler, unicode_decode_error_handler, ERROR_CONTENT_TYPE
+    expect_failed_error_handler, recursion_error_handler, unicode_decode_error_handler, wazuh_error_handler, ERROR_CONTENT_TYPE
 from api.middlewares import LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT, RATE_LIMIT_CODE_KEY, general_request_stats
 from api.api_exception import ExpectFailedException
-from wazuh.core.exception import WazuhException, WazuhInternalError
+from wazuh.core.exception import WazuhError, WazuhException, WazuhInternalError
 
 
 @pytest.fixture
@@ -398,3 +398,22 @@ async def test_unicode_decode_error_handler(query_params):
     assert response.content_type == ERROR_CONTENT_TYPE
     assert json.loads(response.body) == {'title': 'Bad Request', 'detail': 'Error parsing body request to UTF-8',
                                          'error': 1911}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('exc, status', [(WazuhInternalError(3009, 'Connection refused'), 500),
+                                         (WazuhError(1017), 400)])
+async def test_wazuh_error_handler(exc, status):
+    """A framework error raised outside the usual path is answered in the problem shape, with its code, and logged."""
+    request = MagicMock(spec=ConnexionRequest)
+    request.query_params = {}
+
+    with patch('api.error_handler.logger') as mock_logger:
+        response = await wazuh_error_handler(request, exc)
+
+    body = json.loads(response.body)
+    assert response.status_code == status
+    assert response.content_type == ERROR_CONTENT_TYPE
+    assert body['error'] == exc.code
+    assert body['detail'] == exc.message
+    mock_logger.error.assert_called_once()

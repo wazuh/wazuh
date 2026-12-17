@@ -330,6 +330,11 @@ REMOTED_MODULE_SCALARS: tuple[tuple[str, str], ...] = (
     ("remoted.server.connections.handshaking", "server_connections_handshaking"),
     ("remoted.server.handshake.timeouts.total", "server_handshake_timeouts_total"),
     ("remoted.server.handshake.rejected_per_source.total", "server_handshake_rejected_per_source_total"),
+    # Making room: open connections no request has authenticated on, and what was closed, after a
+    # second or more, to admit a new connection.
+    ("remoted.server.connections.unauthenticated", "server_connections_unauthenticated"),
+    ("remoted.server.handshake.evicted_per_source.total", "server_handshake_evicted_per_source_total"),
+    ("remoted.server.connections.evicted_unauthenticated.total", "server_connections_evicted_unauthenticated_total"),
     # The served TLS certificate: days to expiry (the catalog's one signed value -- negative once
     # expired; _as_int keeps the sign) and whether remote.https.ca_certificate signs it (0/1; 0
     # also while the listener is down). Levels, re-evaluated by remoted daily.

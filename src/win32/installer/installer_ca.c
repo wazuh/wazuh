@@ -303,12 +303,22 @@ CUSTOM_ACTION CreateDumpRegistryKey(MSIHANDLE h)
     HKEY key;
 
     (void)h;
-    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
-                        L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps\\wazuh-agent.exe", 0, NULL,
-                        0, KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &key, NULL) == ERROR_SUCCESS) {
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &key,
+                        NULL) == ERROR_SUCCESS) {
         RegSetValueExW(key, L"DumpFolder", 0, REG_EXPAND_SZ, (const BYTE *)folder, sizeof(folder));
         RegSetValueExW(key, L"DumpType", 0, REG_DWORD, (const BYTE *)&type, sizeof(type));
         RegCloseKey(key);
+    }
+    return ERROR_SUCCESS;
+}
+
+CUSTOM_ACTION RemoveDumpRegistryKey(MSIHANDLE h)
+{
+    long rc = installer_delete_dump_key();
+
+    if (rc != ERROR_SUCCESS) {
+        SetLastError(rc);
+        log_failure(h, L"Wazuh: could not delete the crash dump registry key");
     }
     return ERROR_SUCCESS;
 }

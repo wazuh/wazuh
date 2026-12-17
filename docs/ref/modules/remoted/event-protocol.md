@@ -28,6 +28,13 @@ outside the `H` line, and remoted always writes it itself:
 - A dispatcher batch whose stored id is not a valid agent id is discarded; warnings are limited to
   one every 90 seconds across dispatcher threads.
 
+The HTTPS path sends one more header it writes itself, `X-Wazuh-Agent-Metadata`: the agent's name and
+groups as the manager's own registry holds them, as a compact JSON object
+(`{"name":"web-01","groups":["default","dmz"]}`). There the agent writes the `H` line, so the engine
+takes `wazuh.agent.name` and `wazuh.agent.groups` from this header instead (see
+[Which fields the manager vouches for](#which-fields-the-manager-vouches-for)). The classic C
+dispatcher does not send it: it writes the `H` line itself, from the same records.
+
 ## Message Format
 
 Batch structure:
@@ -102,6 +109,42 @@ The header is a JSON object with every field under `wazuh`; `wazuh.agent.host.os
 | `wazuh.cluster.name` | string | No | Cluster name | `"production"` |
 | `wazuh.cluster.node` | string | No | Manager node | `"master-node"` |
 
+### Which fields the manager vouches for
+
+An event's `wazuh.agent.*` fields do not all have the same origin. Use the ones the manager vouches
+for to decide which agent, and which group of agents, an event belongs to; treat the others as a
+description the endpoint gives of itself.
+
+| Field | 5.x agent (`POST /stateless`) | 4.x agent (legacy channel) |
+|-------|-------------------------------|----------------------------|
+| `wazuh.agent.id` | **Manager**: must equal the id of the verified token, or the batch is refused | **Manager**: the id of the key that decrypted the message |
+| `wazuh.agent.name` | **Manager**: the name in `client.keys`; the header's value is discarded | **Manager**: the name in `client.keys` |
+| `wazuh.agent.groups` | **Manager**: the membership in the agent database, the one `/control` and `/download` work from; the header's value is discarded | **Manager**: the membership the manager assigned |
+| `wazuh.agent.version` | Agent-reported, from the `H` line | Agent-reported, from the keep-alive |
+| `wazuh.agent.host.*` | Agent-reported, from the `H` line | Agent-reported, from the keep-alive |
+| `wazuh.cluster.name`, `wazuh.cluster.node` | **Manager**: the engine writes its own node's values over the header's | **Manager**: same |
+
+On `POST /stateless`:
+
+- remoted sends the registry's values beside the batch (`X-Wazuh-Agent-Metadata`) and the engine
+  writes them over `wazuh.agent.name` and `wazuh.agent.groups` of the header. The agent still sends
+  both fields; they are never used.
+- A value the manager cannot state is **left out of the events**, not taken from the header. The
+  groups are the membership the node that received the batch holds in memory; a batch never waits
+  for the agent database and is never refused for it. They are left out while that node holds no
+  membership for the agent: right after remoted starts, on a node the agent's keepalives do not
+  reach until it has read the membership once (about a second, in the background), while its agent
+  database has no row for the agent yet (a worker that has not synchronized a new enrollment) or
+  does not answer, and for a moment after the membership changes. The batch is processed all the
+  same. An agent with no group of its own is a member of `default`.
+- After a group change the events carry the previous groups until the node learns of it: on a worker
+  that is the cluster synchronization (a few seconds), and on a node that receives the agent's
+  batches but not its keepalives up to 60 seconds.
+- The groups are also left out when the list does not fit the header (4 KiB as JSON), and the name
+  as well if it alone does not fit.
+- `wazuh.agent.version` and `wazuh.agent.host.*` come from the agent. The manager holds no record of
+  its own to compare them with: what it stores for them is what the agent last reported.
+
 ### Rules
 
 The engine requires exactly one locally authored `X-Wazuh-Agent-Id`. It must be canonical
@@ -127,6 +170,11 @@ server-side identity. See the [ingestion specification](../engine/spec-events.ya
   every event of the batch and drops any other member of the header, at the root or under `wazuh`,
   without rejecting the batch. A header cannot set a field the manager sets on an event, such as
   `wazuh.protocol.queue` or `wazuh.integration.category`.
+- **With `X-Wazuh-Agent-Metadata`, `wazuh.agent.name` and `wazuh.agent.groups` come from it alone.**
+  Each member of that JSON object replaces the header's field and a member it lacks removes it. The
+  header must appear at most once and be an object whose `name`, if present, is a string and whose
+  `groups`, if present, is an array of strings; anything else is answered `400 Invalid event batch`.
+  Without it the engine keeps the two fields as the local producer wrote them.
 - **`wazuh.agent.id` is a JSON string equal, byte for byte, to the authenticated agent's id** on
   `POST /stateless` (`"001"`, not `"1"` or `1`); anything else is answered `400 Invalid event batch`.
 - **No dotted member names that reach `wazuh.*`.** The indexer expands a dotted name into a field
@@ -162,7 +210,9 @@ The whole payload comes from the sender and neither channel rewrites it: the 5.x
 event line from its local message queue, which already carries this format, and remoted forwards the
 `/stateless` body to the engine byte for byte; the legacy dispatcher posts each 4.x message as it was
 decrypted. What remoted adds is the header line on the legacy channel only — on `/stateless` the agent
-writes the header too, and remoted only checks its `wazuh.agent.id` against the authenticated agent.
+writes the header too; its `wazuh.agent.id` must equal the authenticated agent's, and its name and
+groups are replaced by the manager's (see
+[Which fields the manager vouches for](#which-fields-the-manager-vouches-for)).
 
 The engine checks only the header and the batch framing when it accepts a request: it answers `200`
 (remoted then answers the agent `202`) before it parses the event lines. A line that is not a valid

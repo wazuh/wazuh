@@ -137,11 +137,17 @@ since the last warning.`), under the same once-a-minute limit. Size it as
 `peak EPS × required outage window`: the default tolerates ≈100 s at 20 eps (measured: 33% of a
 3-minute outage's events lost).
 
-The same queue also overflows on a read burst, with no outage at all. Each input thread reads
-everything new in its files once per `logcollector.loop_timeout` (2 s) and queues it at once, so
-size it for `peak lines/s for the target × loop_timeout` as well (see
-[`logcollector.queue_size`](../logcollector/configuration.md#logcollectorqueue_size)). Measured on
-a macOS agent at about 1,000 lines/s for 7 minutes (about 420,000 lines): the default queue lost
+Files read as `syslog`, `json`, `multi-line` or `snort-full` do not lose lines to a full queue: they
+wait in the file until the queue has room (see
+[`logcollector.queue_size`](../logcollector/configuration.md#logcollectorqueue_size)), so the
+sizing above applies to the inputs that cannot wait (commands, `journald`, macOS unified logging,
+the other file formats and `<socket>` targets).
+
+The same queue also overflowed on a read burst, with no outage at all, before files waited. Each
+input thread reads everything new in its files once per `logcollector.loop_timeout` (2 s) and
+queues it at once, so an input that cannot wait still needs `peak lines/s for the target ×
+loop_timeout` of queue. Measured on a macOS agent at about 1,000 lines/s for 7 minutes (about
+420,000 lines) on 5.0.0, where every file input dropped on a full queue: the default queue lost
 1,511 to 23,621 lines in 7 of 7 runs, `logcollector.queue_size=32768` lost 0 in 3 of 3 runs, and
 `logcollector.loop_timeout=1` lost 0 in 2 of 2 runs.
 

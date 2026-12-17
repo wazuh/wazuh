@@ -633,6 +633,63 @@ static void test_wait_exit(void **state)
     assert_int_equal(gone, 0);
 }
 
+static void test_delete_dump_key(void **state)
+{
+    HKEY key;
+
+    (void)state;
+    assert_int_equal(RegCreateKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                                     NULL, &key, NULL), ERROR_SUCCESS);
+    RegCloseKey(key);
+
+    assert_int_equal(installer_delete_dump_key(), ERROR_SUCCESS);
+    assert_int_equal(RegOpenKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &key),
+                     ERROR_FILE_NOT_FOUND);
+    assert_int_equal(RegOpenKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &key),
+                     ERROR_FILE_NOT_FOUND);
+    assert_int_equal(installer_delete_dump_key(), ERROR_SUCCESS);
+}
+
+static void test_delete_dump_key_keeps_used_parent(void **state)
+{
+    HKEY key;
+    DWORD count = 5;
+
+    (void)state;
+    assert_int_equal(RegCreateKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                                     NULL, &key, NULL), ERROR_SUCCESS);
+    RegCloseKey(key);
+    assert_int_equal(RegCreateKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY, 0, NULL, 0,
+                                     KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &key, NULL), ERROR_SUCCESS);
+    assert_int_equal(RegSetValueExW(key, L"DumpCount", 0, REG_DWORD, (const BYTE *)&count, sizeof(count)),
+                     ERROR_SUCCESS);
+    RegCloseKey(key);
+
+    assert_int_equal(installer_delete_dump_key(), ERROR_SUCCESS);
+    assert_int_equal(RegOpenKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &key),
+                     ERROR_FILE_NOT_FOUND);
+    assert_int_equal(RegOpenKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY, 0, KEY_READ | KEY_WOW64_64KEY, &key),
+                     ERROR_SUCCESS);
+    RegCloseKey(key);
+
+    assert_int_equal(RegCreateKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, 0, NULL, 0, KEY_SET_VALUE | KEY_WOW64_64KEY,
+                                     NULL, &key, NULL), ERROR_SUCCESS);
+    RegCloseKey(key);
+    assert_int_equal(RegCreateKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY L"\\other.exe", 0, NULL, 0,
+                                     KEY_SET_VALUE | KEY_WOW64_64KEY, NULL, &key, NULL), ERROR_SUCCESS);
+    RegCloseKey(key);
+    assert_int_equal(RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY, L"DumpCount"), ERROR_SUCCESS);
+
+    assert_int_equal(installer_delete_dump_key(), ERROR_SUCCESS);
+    assert_int_equal(RegOpenKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY L"\\other.exe", 0,
+                                   KEY_READ | KEY_WOW64_64KEY, &key), ERROR_SUCCESS);
+    RegCloseKey(key);
+
+    assert_int_equal(RegDeleteKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY L"\\other.exe", KEY_WOW64_64KEY, 0),
+                     ERROR_SUCCESS);
+    assert_int_equal(RegDeleteKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY, KEY_WOW64_64KEY, 0), ERROR_SUCCESS);
+}
+
 int main(int argc, char **argv)
 {
     const struct CMUnitTest tests[] = {
@@ -660,6 +717,8 @@ int main(int argc, char **argv)
         cmocka_unit_test(test_is_drive_root),
         cmocka_unit_test(test_remove_all),
         cmocka_unit_test(test_wait_exit),
+        cmocka_unit_test(test_delete_dump_key),
+        cmocka_unit_test(test_delete_dump_key_keeps_used_parent),
     };
 
     run_as_agent_stub(argc, argv);

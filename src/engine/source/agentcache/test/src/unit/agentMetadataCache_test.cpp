@@ -341,6 +341,116 @@ TEST_F(AgentMetadataCacheTest, AHeaderWithDroppedMembersStillHitsByItsBytes)
     EXPECT_LE(first.first->getAllocatedMemory(), json::Json::COMPACT_INITIAL_CAPACITY);
 }
 
+TEST_F(AgentMetadataCacheTest, RegistryMetadataReplacesNameAndGroups)
+{
+    // The name and the groups of the events are the registry's; version and host stay as the agent reported them.
+    const auto result =
+        cache.getOrParse("001",
+                         R"({"wazuh":{"agent":{"id":"001","name":"reported","version":"v5.0.0","groups":["reported"],)"
+                         R"("host":{"hostname":"web01"}}}})",
+                         R"({"name":"web-01","groups":["default","dmz"]})");
+
+    ASSERT_NE(result.first, nullptr);
+    EXPECT_EQ(result.second, Op::Inserted);
+    EXPECT_EQ(json::Json {result.first->str().c_str()},
+              json::Json {R"({"wazuh":{"agent":{"id":"001","version":"v5.0.0","host":{"hostname":"web01"},)"
+                          R"("name":"web-01","groups":["default","dmz"]}}})"});
+    EXPECT_LE(result.first->getAllocatedMemory(), json::Json::COMPACT_INITIAL_CAPACITY);
+}
+
+TEST_F(AgentMetadataCacheTest, RegistryMetadataAddsWhatTheHeaderLacks)
+{
+    const auto result =
+        cache.getOrParse("001", R"({"wazuh":{"agent":{"id":"001"}}})", R"({"name":"web-01","groups":["default"]})");
+
+    ASSERT_NE(result.first, nullptr);
+    EXPECT_EQ(result.first->str(), R"({"wazuh":{"agent":{"id":"001","name":"web-01","groups":["default"]}}})");
+}
+
+TEST_F(AgentMetadataCacheTest, AMemberTheRegistryMetadataLacksIsRemoved)
+{
+    // The registry vouches for nothing there, so the events carry nothing: the header's value is never used.
+    const std::string header = R"({"wazuh":{"agent":{"id":"001","name":"reported","groups":["reported"]}}})";
+
+    EXPECT_EQ(cache.getOrParse("001", header, R"({"name":"web-01"})").first->str(),
+              R"({"wazuh":{"agent":{"id":"001","name":"web-01"}}})");
+    EXPECT_EQ(cache.getOrParse("001", header, R"({"groups":["default"]})").first->str(),
+              R"({"wazuh":{"agent":{"id":"001","groups":["default"]}}})");
+    EXPECT_EQ(cache.getOrParse("001", header, "{}").first->str(), R"({"wazuh":{"agent":{"id":"001"}}})");
+}
+
+TEST_F(AgentMetadataCacheTest, RegistryMetadataRemovesEveryCopyOfARepeatedMember)
+{
+    const auto result = cache.getOrParse(
+        "001", R"({"wazuh":{"agent":{"id":"001","name":"a","name":"b","groups":["x"],"groups":["y"]}}})", "{}");
+
+    ASSERT_NE(result.first, nullptr);
+    EXPECT_EQ(result.first->str(), R"({"wazuh":{"agent":{"id":"001"}}})");
+}
+
+TEST_F(AgentMetadataCacheTest, WithoutRegistryMetadataTheHeaderIsKeptAsAuthored)
+{
+    // A producer that builds the header from its own registry sends no metadata beside it.
+    const std::string header = R"({"wazuh":{"agent":{"id":"001","name":"web-01","groups":["default"]}}})";
+
+    EXPECT_EQ(cache.getOrParse("001", header).first->str(), header);
+}
+
+TEST_F(AgentMetadataCacheTest, AHitRequiresTheSameRegistryMetadata)
+{
+    const std::string header = R"({"wazuh":{"agent":{"id":"001","name":"reported"}}})";
+
+    const auto first = cache.getOrParse("001", header, R"({"name":"web-01"})");
+    const auto same = cache.getOrParse("001", header, R"({"name":"web-01"})");
+    const auto renamed = cache.getOrParse("001", header, R"({"name":"web-02"})");
+    const auto authored = cache.getOrParse("001", header);
+    const auto again = cache.getOrParse("001", header, R"({"name":"web-02"})");
+
+    EXPECT_EQ(first.second, Op::Inserted);
+    EXPECT_EQ(same.second, Op::Retrieved);
+    EXPECT_EQ(same.first.get(), first.first.get());
+    EXPECT_EQ(renamed.second, Op::Updated);
+    EXPECT_EQ(renamed.first->str(), R"({"wazuh":{"agent":{"id":"001","name":"web-02"}}})");
+    EXPECT_EQ(authored.second, Op::Updated);
+    EXPECT_EQ(authored.first->str(), header);
+    EXPECT_EQ(again.second, Op::Updated);
+    EXPECT_EQ(again.first->str(), R"({"wazuh":{"agent":{"id":"001","name":"web-02"}}})");
+    EXPECT_EQ(cache.size(), 1u);
+    EXPECT_TRUE(AgentMetadataCacheTestAccess::consistent(cache));
+}
+
+TEST_F(AgentMetadataCacheTest, RegistryMetadataBytesAreAccounted)
+{
+    const std::string header = R"({"wazuh":{"agent":{"id":"001"}}})";
+    const std::string registry = R"({"name":"web-01","groups":["default"]})";
+
+    const auto result = cache.getOrParse("001", header, registry);
+
+    EXPECT_EQ(
+        cache.accountedBytes(),
+        *AgentMetadataCacheTestAccess::cost(header.size() + registry.size(), 3, result.first->getAllocatedMemory()));
+}
+
+TEST_F(AgentMetadataCacheTest, RejectsMalformedRegistryMetadata)
+{
+    const std::string header = R"({"wazuh":{"agent":{"id":"001","name":"reported"}}})";
+    for (const auto registry : {"",
+                                "not json",
+                                "[]",
+                                R"("web-01")",
+                                R"({"name":1})",
+                                R"({"name":["web-01"]})",
+                                R"({"name":"a","name":"b"})",
+                                R"({"groups":"default"})",
+                                R"({"groups":["default",1]})",
+                                R"({"groups":[["default"]]})"})
+    {
+        SCOPED_TRACE(registry);
+        EXPECT_THROW(cache.getOrParse("001", header, registry), IdentityError);
+        EXPECT_EQ(cache.size(), 0u);
+    }
+}
+
 TEST_F(AgentMetadataCacheTest, GetOrParse_DotsInValues_Accepted)
 {
     // Only member names are expanded by the indexer; dotted values are ordinary data.

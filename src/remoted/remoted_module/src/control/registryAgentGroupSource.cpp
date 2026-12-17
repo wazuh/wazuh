@@ -104,4 +104,67 @@ namespace remoted::control
                 }
             });
     }
+
+    std::optional<std::string> RegistryAgentGroupSource::knownSelector(const std::string& agentId) const
+    {
+        AgentId id = 0;
+        if (m_registry == nullptr || !parseAgentId(agentId, id))
+        {
+            return std::nullopt;
+        }
+
+        const auto now = static_cast<uint64_t>(std::time(nullptr));
+        const auto entry = m_registry->get(id);
+
+        // Established once is enough here, whatever its age: an invalidation (a membership push, a
+        // "no row" answer) zeroes the stamp, so what is left is the last membership nobody has
+        // contradicted.
+        if (entry == nullptr || entry->groupsRefreshedAtSec == 0)
+        {
+            refreshInBackground(id, now, kKnownRetrySec);
+            return std::nullopt;
+        }
+
+        // A clock stepping back makes the difference wrap: one extra read, as in groupsFresh().
+        if (now - entry->groupsRefreshedAtSec >= kKnownRefreshSec)
+        {
+            refreshInBackground(id, now, kKnownRefreshSec);
+        }
+        return makeConfigToken(toGroupsCsv(entry->groups));
+    }
+
+    void RegistryAgentGroupSource::refreshInBackground(AgentId id, uint64_t nowSec, uint64_t minIntervalSec) const
+    {
+        if (m_lookup == nullptr)
+        {
+            return;
+        }
+
+        {
+            const std::lock_guard<std::mutex> lock(m_refreshMutex);
+            const auto it = m_lastRefreshSec.find(id);
+            if (it != m_lastRefreshSec.end())
+            {
+                if (nowSec - it->second < minIntervalSec)
+                {
+                    return;
+                }
+                it->second = nowSec;
+            }
+            else
+            {
+                // Forgetting everything costs one extra read per agent, and keeps the map bounded
+                // by a constant instead of by the ids ever seen.
+                if (m_lastRefreshSec.size() >= kKnownRefreshMaxAgents)
+                {
+                    m_lastRefreshSec.clear();
+                }
+                m_lastRefreshSec.emplace(id, nowSec);
+            }
+        }
+
+        // Nobody waits for it: the lookup writes what it reads into the registry, which is where the
+        // next call finds it. A lookup refused by a bound answers inline and is retried later.
+        m_lookup->lookup(id, nowSec, [](LookupOutcome) {});
+    }
 } // namespace remoted::control

@@ -10,6 +10,7 @@ import json
 import jwt
 import logging
 import os
+import stat
 import time
 from typing import Union
 
@@ -288,7 +289,7 @@ def generate_keypair():
         # Try to acquire lock file (best-effort, only if security dir exists)
         try:
             if os.path.isdir(os.path.dirname(_keypair_lock_path)):
-                lock_file = open(_keypair_lock_path, 'a+')
+                lock_file = _open_keypair_lock()
         except (OSError, IOError):
             pass  # Continue without locking
 
@@ -387,6 +388,29 @@ def generate_keypair():
 # Kept as an attribute so that the callers written against `functools.cache` (`change_keypair` and
 # the inotify watcher in `api.signals`) keep working unchanged.
 generate_keypair.cache_clear = _clear_keypair_cache
+
+
+def _open_keypair_lock():
+    """Open the key pair lock file, creating it for the service user and its group only.
+
+    Returns
+    -------
+    file object
+        The lock file, opened for appending.
+
+    Raises
+    ------
+    OSError
+        If the file cannot be opened or created.
+    """
+    fd = os.open(_keypair_lock_path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC, 0o640)
+    try:
+        if stat.S_IMODE(os.fstat(fd).st_mode) != 0o640:
+            os.fchmod(fd, 0o640)
+    except OSError:
+        # Another user's file: it still serves as a lock.
+        pass
+    return os.fdopen(fd, 'a+')
 
 
 def _read_keypair_locked(lock_file):
@@ -538,7 +562,7 @@ def change_keypair():
         # Try to acquire lock file (best-effort, only if security dir exists)
         try:
             if os.path.isdir(os.path.dirname(_keypair_lock_path)):
-                lock_file = open(_keypair_lock_path, 'a+')
+                lock_file = _open_keypair_lock()
                 # Acquire exclusive lock for writing
                 try:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)

@@ -92,6 +92,25 @@ namespace
         EXPECT_EQ(key->size(), 32u);
     }
 
+    // The name column is the manager's record of what the agent is called: it is returned as
+    // written, follows a reload, and an id the table does not hold has none.
+    TEST_F(KeystoreTest, NameIsTheRegisteredOneAndFollowsAReload)
+    {
+        writeFile("3824 debian10 any ab3193e717865907fc0d347fe49f854699d497e441dd7f4d4c48052334363751\n"
+                  "3825 short-key any abcd\n"
+                  "3826 !removed any ab3193e717865907fc0d347fe49f854699d497e441dd7f4d4c48052334363751\n");
+        Keystore keystore(m_path);
+
+        EXPECT_EQ(keystore.name(3824), std::optional<std::string> {"debian10"});
+        EXPECT_EQ(keystore.name(3825), std::optional<std::string> {"short-key"}); // same entries as lookup()
+        EXPECT_EQ(keystore.name(3826), std::nullopt);
+        EXPECT_EQ(keystore.name(1), std::nullopt);
+
+        writeFile("3824 renamed any ab3193e717865907fc0d347fe49f854699d497e441dd7f4d4c48052334363751\n");
+        ASSERT_GE(keystore.reload(), 0);
+        EXPECT_EQ(keystore.name(3824), std::optional<std::string> {"renamed"});
+    }
+
     // The health counters behind the remoted.auth.keystore.* pulls: the LEVEL follows each
     // successful load, the totals accumulate successes and failures separately, and a failed
     // reload keeps the previous level (the table is untouched). GE where the background watcher

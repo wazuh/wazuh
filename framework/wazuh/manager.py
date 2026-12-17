@@ -21,7 +21,8 @@ from wazuh.core.manager import status, get_api_conf, get_wazuh_logs, \
     get_logs_summary, validate_manager_conf, WAZUH_LOG_FIELDS
 from wazuh.core.results import AffectedItemsWazuhResult
 from wazuh.core.manager_conf import load_manager_conf, load_manager_conf_text, write_manager_conf
-from wazuh.core.manager_conf_policy import SECRET_SECTIONS, check_protected_sections, check_secret_sections
+from wazuh.core.manager_conf_policy import (SECRET_SECTIONS, check_protected_sections, check_secret_sections,
+                                            check_upload_without_current)
 from wazuh.core.utils import process_array, safe_move, full_copy
 from wazuh.rbac.decorators import (MASK_DEFAULT, can_read_secrets, expose_resources, mask_sensitive_config,
                                    unmask_xml_by_path)
@@ -722,6 +723,10 @@ def update_manager_conf(new_conf: str = None) -> AffectedItemsWazuhResult:
     `cluster:read_secrets`, keeps its current value; changing it to anything else requires that action. So does
     changing the indexer section: its hosts receive the manager's indexer credential.
 
+    When the file on disk is not a valid configuration there is nothing to compare the new one with: the upload is
+    then accepted only from a caller holding `cluster:read_secrets`, with every `upload_configuration` protection
+    allowed, and a masked secret is refused by the schema.
+
     Parameters
     ----------
     new_conf: str
@@ -750,16 +755,29 @@ def update_manager_conf(new_conf: str = None) -> AffectedItemsWazuhResult:
 
         # A secret sent back masked keeps the current value: the mask would not even pass the schema. It is parsed
         # behind a placeholder and restored only where the parser puts the option itself.
-        current_document = load_manager_conf()
-        new_conf, placeholders = _placeholder_masked_secrets(new_conf, current_document)
+        try:
+            current_document = load_manager_conf()
+        except WazuhError as e:
+            if e.code not in (1130, 1131):
+                raise
+            # The file on disk is not a valid configuration, and this upload is how it is repaired through the
+            # API. There is nothing to compare the new text with, so it is accepted only from a caller who could
+            # change every protected and secret option anyway; a masked secret has no value to be restored to.
+            check_upload_without_current(can_read_secrets())
+            current_document = None
+
+        placeholders = {}
+        if current_document is not None:
+            new_conf, placeholders = _placeholder_masked_secrets(new_conf, current_document)
 
         # XML syntax (1131), schema (1130), protected sections (1127/1129) and secret options (1132), before
         # touching the file. One CLI call parses, validates and applies the defaults (the certificate files it
         # names are not required to exist yet: validate_manager_conf() checks them against the written file).
         new_document = load_manager_conf_text(new_conf)
         new_conf = _restore_masked_secrets(new_conf, new_document, placeholders)
-        check_protected_sections(new_document, current_document)
-        check_secret_sections(new_document, current_document, can_read_secrets())
+        if current_document is not None:
+            check_protected_sections(new_document, current_document)
+            check_secret_sections(new_document, current_document, can_read_secrets())
 
         # Create a backup of the current configuration before attempting to replace it
         try:
