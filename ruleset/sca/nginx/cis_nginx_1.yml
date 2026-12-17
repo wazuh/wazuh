@@ -129,7 +129,8 @@ checks:
       - http://nginx.org/en/docs/configure.html
     condition: all
     rules:
-      - 'c:sh -c "nginx -V 2>&1 | grep \"http_gzip_module\|http_gzip_static_module\"" -> r:^$'
+      - 'c:nginx -V -> r:--without-http_gzip_module'
+      - 'not c:nginx -V -> r:--with-http_gzip_static_module'
 
   # 2.1.4 Ensure the autoindex module is disabled (Scored)
   - id: 23002

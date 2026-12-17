@@ -6443,7 +6443,8 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:sh -c "find /etc/ssh -xdev -type f -name ''ssh_host_*_key.pub'' -exec stat {} \;" -> r:Access:\s*\( && !r:-rw-r--r--'
+      - 'c:sh -c "find /etc/ssh -xdev -type f -name ''ssh_host_*_key.pub'' -exec stat {} +" -> r:Access:\s*\('
+      - 'not c:sh -c "find /etc/ssh -xdev -type f -name ''ssh_host_*_key.pub'' -exec stat {} +" -> r:Access:\s*\( && !r:Access:\s*\(0[0246][04][04]/[\w-]+\)\s+Uid:\s*\(\s*0/\s*root\)\s+Gid:\s*\(\s*0/\s*root\)'
 
   # 4.2.4 Ensure SSH access is limited. (Automated)
   - id: 19111
@@ -11553,7 +11554,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:sh -c "grep -iEh ''^\s*\t*-e 2\s*$'' /etc/audit/rules.d/*.rules | tail -1" -> r:^\s*\t*-e 2\s*$'
+      - 'c:sh -c "grep -iEh ''^[[:space:]]*-e 2[[:space:]]*$'' /etc/audit/rules.d/*.rules | tail -1" -> r:^\s*\t*-e 2\s*$'
 
   # 5.2.3.21 Ensure the running and on disk configuration is the same. (Manual)
   - id: 19187

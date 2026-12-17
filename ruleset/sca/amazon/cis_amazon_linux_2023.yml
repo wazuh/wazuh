@@ -6256,7 +6256,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'c:sh -c "grep -iEh ''^\s*\t*-e 2\s*$'' /etc/audit/rules.d/*.rules | tail -1" -> r:^\s*\t*-e 2\s*$'
+      - 'c:sh -c "grep -iEh ''^[[:space:]]*-e 2[[:space:]]*$'' /etc/audit/rules.d/*.rules | tail -1" -> r:^\s*\t*-e 2\s*$'
 
   # 4.1.3.21 Ensure the running and on disk configuration is the same. (Manual)
   - id: 31106
@@ -6406,7 +6406,7 @@ checks:
     condition: all
     rules:
       - 'f:/etc/audit/auditd.conf -> r:^\s*\t*log_group\s*\t*=\s*\t*adm|^\s*\t*log_group\s*\t*=\s*\t*root'
-      - 'c:sh -c "DIR_NAME=$(awk -F\"=\" ''/^\s*\t*log_file\s*\t*/ {print $2}'' /etc/audit/auditd.conf); stat -c \"%G\" $DIR_NAME" -> r:adm|root'
+      - 'c:sh -c "DIR_NAME=$(awk -F\"=\" ''/^[[:space:]]*log_file[[:space:]]*/ {print $2}'' /etc/audit/auditd.conf); stat -c \"%G\" $DIR_NAME" -> r:adm|root'
 
   # 4.1.4.4 Ensure the audit log directory is 0750 or more restrictive (Automated) - Not Implemented
 
