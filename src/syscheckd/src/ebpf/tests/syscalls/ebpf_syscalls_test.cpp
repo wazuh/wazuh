@@ -493,6 +493,59 @@ int main(int argc, char** argv)
             checks++;
         }
 
+        /* The counterpart, and the case the first version of this filter got
+         * wrong. A new mount namespace inherits a COPY of the mount table, so
+         * without a mount of its own the very same path is the very same file:
+         * `unshare -m` writing /etc/passwd changes the real one. Those events
+         * must still be reported, or whodata is bypassed by one command. */
+        const fs::path inherited = dir / "inherited-ns-file";
+        fs::remove(inherited);
+        const pid_t inherited_pid = fork();
+        if (inherited_pid == 0)
+        {
+            if (unshare(CLONE_NEWNS) != 0 || mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0)
+            {
+                _exit(DECOY_NO_NAMESPACE);
+            }
+            /* No mount over `dir`: the namespace keeps the host's view of it. */
+            _exit(close(open(inherited.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0644)) == 0 ? DECOY_OK
+                                                                                        : DECOY_WRITE_FAILED);
+        }
+        int inherited_status = 0;
+        pid_t inherited_waited = -1;
+        while (inherited_pid > 0 &&
+                (inherited_waited = waitpid(inherited_pid, &inherited_status, 0)) == -1 && errno == EINTR)
+        {
+        }
+
+        const bool inherited_reaped =
+            inherited_pid > 0 && inherited_waited == inherited_pid && WIFEXITED(inherited_status);
+        const int inherited_result = inherited_reaped ? WEXITSTATUS(inherited_status) : DECOY_WRITE_FAILED;
+
+        if (inherited_reaped && inherited_result == DECOY_NO_NAMESPACE)
+        {
+            printf("skipped: this runner could not create a private mount namespace\n");
+        }
+        else if (inherited_result != DECOY_OK)
+        {
+            errors.emplace_back("the write from an inherited mount namespace could not be performed");
+        }
+        else
+        {
+            /* It is the host's own file: it is still here after the child exited. */
+            if (!fs::exists(inherited))
+            {
+                errors.emplace_back("the inherited-namespace write did not land on the host filesystem");
+            }
+            else if (!wait_event(inherited_pid, inherited.native()))
+            {
+                errors.emplace_back("a real change to a monitored host file was dropped because the writer "
+                                    "was in another mount namespace");
+            }
+            checks++;
+        }
+        fs::remove(inherited);
+
         checks += 2 + static_cast<int>(decoy_ran);
         failures += static_cast<int>(errors.size());
         for (const auto& error : errors)

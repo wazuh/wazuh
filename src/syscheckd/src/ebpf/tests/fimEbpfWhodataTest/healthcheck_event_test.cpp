@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <fstream>
 #include <optional>
 #include <vector>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include "ebpf_mock_utils.hpp"
 
 namespace
@@ -425,10 +427,10 @@ TEST_F(HealthcheckEventTest, RenameHalvesAreIndependentInEitherOrder)
     EXPECT_EQ(copied->filename, "/source");
 }
 
-/* A path string from another mount namespace is resolved against that
- * namespace's mounts, so it can equal a monitored host path while naming a
- * different file. See issue #42610. */
-TEST_F(HealthcheckEventTest, ForeignMountNamespaceEventIsDropped)
+/* A path from another mount namespace that names nothing here: the file lives
+ * on a mount this agent does not have, so the event is not about anything it
+ * watches. See issue #42610. */
+TEST_F(HealthcheckEventTest, ForeignNamespaceEventNamingNoFileHereIsDropped)
 {
     const unsigned int own = own_mnt_ns();
 
@@ -446,7 +448,7 @@ TEST_F(HealthcheckEventTest, ForeignMountNamespaceEventIsDropped)
     notices = 0;
     fimebpf::instance().m_loggingFunction = [](modules_log_level_t level, const char* message)
     {
-        if (level == LOG_INFO && strstr(message, "other mount namespaces"))
+        if (level == LOG_INFO && strstr(message, "(6059)"))
         {
             ++notices;
         }
@@ -583,7 +585,7 @@ TEST_F(HealthcheckEventTest, UnreadableNamespaceReadsAsZeroAndWarns)
     warnings = 0;
     fimebpf::instance().m_loggingFunction = [](modules_log_level_t level, const char* message)
     {
-        if (level == LOG_WARNING && strstr(message, "mount namespace"))
+        if (level == LOG_WARNING && strstr(message, "(6994)"))
         {
             ++warnings;
         }
@@ -596,4 +598,48 @@ TEST_F(HealthcheckEventTest, UnreadableNamespaceReadsAsZeroAndWarns)
      * failure and not the lookup being broken outright. */
     EXPECT_NE(read_mnt_ns("/proc/self/ns/mnt"), 0U);
     EXPECT_EQ(warnings, 1) << "a successful read reported a failure";
+}
+
+
+/* The case dropping on the namespace alone got wrong, and the reason this
+ * filter compares files instead. A new mount namespace inherits a copy of the
+ * mount table, so unless something was mounted over the path it names the very
+ * file being monitored -- `unshare -m` appending to /etc/passwd changes the
+ * real one. Those events must survive. */
+TEST_F(HealthcheckEventTest, ForeignNamespaceEventNamingTheSameFileIsKept)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    /* A real file, so the event can carry its real identity. */
+    const std::string path = "/tmp/wz-inherited-ns-test";
+    std::ofstream(path) << "data";
+    struct stat st = {};
+    ASSERT_EQ(stat(path.c_str(), &st), 0);
+
+    rt_file_event event {};
+    strcpy(event.filename, path.c_str());
+    event.event_type = RT_EV_FILE_OPEN;
+    event.mnt_ns = own + 1U;
+    event.inode = st.st_ino;
+    /* The engine reports the kernel's encoded s_dev; the parent directory is
+     * what get_st_dev() reads, and it is the same filesystem. */
+    event.dev = (major(st.st_dev) << 20) | minor(st.st_dev);
+    handle_event(&event, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0))
+            << "a real change to a monitored file was dropped because the writer was in another namespace";
+    EXPECT_EQ(copied->filename, path);
+
+    /* The same path, but naming a different file: that one is not ours. */
+    event.inode = st.st_ino + 1U;
+    handle_event(&event, nullptr);
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "an event naming a different file was reported";
+
+    std::remove(path.c_str());
 }

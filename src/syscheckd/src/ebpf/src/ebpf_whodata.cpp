@@ -301,9 +301,16 @@ static void apply_monitored_dirs()
  * performed the operation, so a process in another namespace -- a container,
  * or anything under `unshare -m` -- can emit a path string textually
  * identical to a monitored host path while naming a completely different
- * file. Host whodata's scope is the namespace its configured paths resolve
- * in, which is this agent's own, so an event from any other namespace is
- * dropped before the path is looked at.
+ * file.
+ *
+ * A different namespace is NOT on its own a reason to drop the event. A new
+ * mount namespace inherits a copy of the mount table, so its paths normally
+ * resolve to the very files being monitored: `unshare -m` appending to
+ * /etc/passwd changes the real one, and a systemd unit with ProtectSystem=
+ * writing /etc is the same story. Dropping on the namespace alone threw those
+ * away and handed root a one-command way past whodata. So the namespace only
+ * decides whether the question is worth asking; what answers it is the file's
+ * identity.
  *
  * `stat()` on the nsfs symlink yields the same inode number the BPF side
  * reads as `mnt_namespace.ns.inum`, truncated to the contract's width on
@@ -354,19 +361,38 @@ bool is_foreign_mount_namespace(unsigned int event_mnt_ns, unsigned int own_mnt_
 /* Only ever touched from the single thread inside rt_poll(), like g_pending. */
 static bool foreign_mnt_ns_reported = false;
 
-/* Whether this event belongs to another mount namespace, and so is not about
- * a file host whodata is watching.
+/* Whether the event's path names something other than the file it would be
+ * reported as. Only ever asked of an event from another mount namespace, so
+ * the lstat() costs nothing on the ordinary path.
  *
- * Says so once per run. Dropping silently would leave an operator unable to
- * tell "nothing changed" from "we discarded it", and the drop is not always
- * a false positive: a path bind-mounted from the host resolves to the very
- * file being monitored, so a write to it from another namespace is a real
- * change to a real monitored file and is dropped with the rest. Telling the
- * two apart would need the file's identity, not its name, which is a
- * different change; until then this line is the only trace they leave. */
+ * The event is built at an entry hook, before the operation, so even an
+ * unlink's target is still there to be identified. Nothing of ours at the
+ * path means the event is about a file this agent does not have, which is the
+ * case the filter exists for -- a container writing its own /etc/passwd over
+ * a private mount.
+ *
+ * The device comes from the parent directory, as every other device this file
+ * reports does, because the kernel's s_dev and the st_dev userspace sees are
+ * not the same number on a btrfs subvolume. */
+static bool names_another_file(const struct rt_file_event* e)
+{
+    struct stat st = {};
+
+    if (lstat(e->filename, &st) != 0)
+    {
+        return true;
+    }
+
+    return st.st_ino != e->inode || st.st_dev != get_st_dev(e->filename, e->dev);
+}
+
+/* Whether this event is about a file host whodata is not watching.
+ *
+ * Says so once per run: dropping silently would leave an operator unable to
+ * tell "nothing changed" from "we discarded it". */
 static bool drop_foreign_namespace(const struct rt_file_event* e)
 {
-    if (!is_foreign_mount_namespace(e->mnt_ns, agent_mnt_ns()))
+    if (!is_foreign_mount_namespace(e->mnt_ns, agent_mnt_ns()) || !names_another_file(e))
     {
         return false;
     }
@@ -405,8 +431,9 @@ void handle_event(const struct rt_file_event* e, void* ctx)
 
     /* After the completion branch on purpose. A completion is expanded from a
      * much smaller record with everything else zeroed (rt_engine.c), so it
-     * carries no namespace of its own and must never be judged on one --
-     * dropping it would strand the pending event it was coming to release. */
+     * carries neither a namespace nor a path and must never be judged on
+     * either -- dropping it would strand the pending event it came to
+     * release. */
     if (drop_foreign_namespace(e))
     {
         return;
@@ -471,9 +498,10 @@ void healthcheck_event(const struct rt_file_event* e, void* ctx)
         return;
     }
 
-    /* The probe path is matched on the string alone, so a foreign namespace
-     * could otherwise satisfy an action the agent never performed, or claim
-     * the op_id the real probe's completion is waited on. */
+    /* The probe path is matched on the string alone, so another namespace's
+     * file of the same name could otherwise satisfy an action the agent never
+     * performed, or claim the op_id the real probe's completion is waited
+     * on. */
     if (drop_foreign_namespace(e))
     {
         return;
