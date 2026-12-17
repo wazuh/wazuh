@@ -21,6 +21,7 @@
 #include <json.hpp>
 
 #include <map>
+#include <string_view>
 #include <utility>
 
 namespace
@@ -86,6 +87,18 @@ namespace task_manager::upgrade
         // Directly inside, not in a subdirectory: the delivery paths join a bare name to the
         // directory and would not find anything deeper.
         if (relative.empty() || relative.find('/') != std::string::npos)
+        {
+            return UpgradeError::WpkFileDoesNotExist;
+        }
+
+        // Both delivery paths refuse any other name as a permanent failure, once the task is already
+        // with the agent. Their 255-character limit needs no check here: it is NAME_MAX, which the
+        // name of a file realpath() found cannot exceed.
+        constexpr std::string_view EXTENSION {".wpk"};
+        if (relative.front() == '.' || relative.size() <= EXTENSION.size() ||
+            relative.compare(relative.size() - EXTENSION.size(), EXTENSION.size(), EXTENSION) != 0 ||
+            relative.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
+                std::string::npos)
         {
             return UpgradeError::WpkFileDoesNotExist;
         }
