@@ -19,7 +19,7 @@ The following operating systems are recommended for Wazuh 5.x:
 
 #### Storage Requirements
 
-Right after installation, before any agent connects, each manager node takes about 8 GB under `/var/wazuh-manager` (measured on 5.0.0 with the default configuration). Almost all of it is the vulnerability detection feed in `queue/vd/feed`, about 7.6 GB: every node downloads its own copy from the indexer once the indexer's vulnerability feed is ready, and it grows as the feed does. Count it on top of the operating system and keep free space for logs and agent data.
+Right after installation, before any agent connects, each manager node takes about 2 GB under `/var/wazuh-manager` (measured on 5.0.1 with the default configuration and the vulnerability feed of December 2026). More than half of it is the vulnerability detection feed in `queue/vd/feed`, about 1.1 GB stored with zstd: every node downloads its own copy from the indexer once the indexer's vulnerability feed is ready, and it grows as the feed does. A node upgraded from 5.0.0 keeps its uncompressed feed, about 8.5 GB (about 9.5 GB under `/var/wazuh-manager`), until its first feed update on 5.0.1 completes, which runs at the first start even when the feed has not changed. The manager then rewrites the feed compressed in about a minute, which briefly needs a few hundred MB of free space on top (about 150 MB was measured). Count it on top of the operating system and keep free space for logs and agent data.
 
 Beyond that baseline, disk space requirements depend on:
 - Alert generation rate
