@@ -4,16 +4,50 @@
 #include <dirent.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <set>
 #include <sstream>
+#include <tuple>
 #include <unordered_map>
 
 namespace wazuh::container_baseline {
 
 namespace {
+
+// The kernel's lower bound for a new network namespace, used when the
+// container's own value cannot be read.
+constexpr int64_t kDefaultEphemeralLow = 32768;
+
+std::atomic<bool> g_report_all_sockets{false};
+
+bool IsUdp(const PortBaselineRow& row)
+{
+    return row.network_transport == "udp" || row.network_transport == "udp6";
+}
+
+// UDP rows go through TcpStateToString() too: an unconnected socket is st 07.
+bool IsUnconnectedUdp(const PortBaselineRow& row)
+{
+    return IsUdp(row) && row.interface_state == "close";
+}
+
+// Net sysctls answer for the reader's network namespace, so reading
+// /proc/<pid>/root/proc/sys/... from here would return the host's range.
+int64_t ReadEphemeralPortLow(pid_t pid)
+{
+    std::string range;
+    RunInNetns(pid, [&range] {
+        std::ifstream f("/proc/sys/net/ipv4/ip_local_port_range");
+        std::getline(f, range);
+    });
+    return ParseEphemeralPortLow(range, kDefaultEphemeralLow);
+}
 
 struct OwnerInfo
 {
@@ -116,6 +150,43 @@ void ParseNetFile(const std::string&               path,
 
 } // namespace
 
+void SetReportAllContainerSockets(bool all)
+{
+    g_report_all_sockets.store(all);
+}
+
+bool IsListeningRow(const PortBaselineRow& row, int64_t ephemeral_low)
+{
+    if (IsUdp(row)) return IsUnconnectedUdp(row) && row.source_port < ephemeral_low;
+    return row.interface_state == "listen";
+}
+
+bool IsKeptWithAllSockets(const PortBaselineRow& row)
+{
+    return IsUdp(row) || row.interface_state != "time_wait";
+}
+
+void DropDuplicateKeys(std::vector<PortBaselineRow>& rows)
+{
+    std::set<std::tuple<uint64_t, std::string, std::string, int64_t>> seen;
+    std::vector<PortBaselineRow> kept;
+    kept.reserve(rows.size());
+    for (auto& row : rows) {
+        if (seen.emplace(row.file_inode, row.network_transport, row.source_ip, row.source_port).second) {
+            kept.push_back(std::move(row));
+        }
+    }
+    rows.swap(kept);
+}
+
+int64_t ParseEphemeralPortLow(const std::string& range, int64_t fallback)
+{
+    char*      end = nullptr;
+    const long low = std::strtol(range.c_str(), &end, 10);
+    if (end == range.c_str() || low <= 0 || low > 65535) return fallback;
+    return low;
+}
+
 bool DecodeHexAddress(const std::string& hex_addr_port, bool is_ipv6, std::string& ip_out, int64_t& port_out)
 {
     const auto colon = hex_addr_port.find(':');
@@ -203,6 +274,24 @@ std::vector<PortBaselineRow> ScanContainerNetwork(const std::string&        cont
     ParseNetFile(net_dir + "/udp",  "udp",  false, owners, netns_shared, rows);
     ParseNetFile(net_dir + "/udp6", "udp6", true,  owners, netns_shared, rows);
 
+    if (g_report_all_sockets.load()) {
+        rows.erase(std::remove_if(rows.begin(), rows.end(),
+                                  [](const PortBaselineRow& row) { return !IsKeptWithAllSockets(row); }),
+                   rows.end());
+    } else {
+        // The range matters only for unconnected UDP, so skip the namespace hop
+        // when there is none.
+        const int64_t ephemeral_low = std::any_of(rows.begin(), rows.end(), IsUnconnectedUdp)
+                                          ? ReadEphemeralPortLow(pids.front())
+                                          : kDefaultEphemeralLow;
+        rows.erase(std::remove_if(rows.begin(), rows.end(),
+                                  [ephemeral_low](const PortBaselineRow& row) {
+                                      return !IsListeningRow(row, ephemeral_low);
+                                  }),
+                   rows.end());
+    }
+
+    DropDuplicateKeys(rows);
     for (auto& row : rows) row.container_id = container_id;
     return rows;
 }

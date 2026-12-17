@@ -266,17 +266,23 @@ class LockHolders
         }
 
         /// A watched file behind `classes` changed or is about to. Later events
-        /// before the wait ends are read by the same refresh.
-        void fileChanged(const std::string& containerId, unsigned classes, Clock::time_point currentTime)
+        /// before the wait ends are read by the same refresh. A table not yet
+        /// waiting restarts the wait, so its change gets the whole wait too;
+        /// one already waiting does not, so a stream of events cannot postpone
+        /// the refresh. False when nothing changed: the wait already covers
+        /// these tables, so whoever waits on nextDeadline() need not wake.
+        bool fileChanged(const std::string& containerId, unsigned classes, Clock::time_point currentTime)
         {
             auto& entry = m_entries[containerId];
 
-            if (!entry.changeAt)
+            if (entry.changeAt && (classes & ~entry.waiting) == 0)
             {
-                entry.changeAt = currentTime + m_fileWait;
+                return false;
             }
 
+            entry.changeAt = currentTime + m_fileWait;
             entry.waiting |= classes;
+            return true;
         }
 
         /// Due on the next take for `classes`, whoever holds the lock.

@@ -37,10 +37,12 @@
 #include <pthread.h>
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 /* filter_cfg slots, mirroring the same names in bpf/rt_file.bpf.c. The two
  * must stay in step: the BPF side reads these keys. */
@@ -118,6 +120,13 @@ struct libbpf_api
 
     /* Optional: only used to name the missing feature when nothing loads. */
     int (*probe_map_type)(int, const void*);
+
+    /* Optional, resolved as a set: lets a handle leave out the maps its event
+     * types never use, see configure_maps(). Without them every handle creates
+     * every map of the object. */
+    struct bpf_map* (*find_map_by_name)(const struct bpf_object*, const char*);
+    int (*map_set_autocreate)(struct bpf_map*, bool);
+    int (*map_set_max_entries)(struct bpf_map*, unsigned int);
 };
 
 static struct libbpf_api g_libbpf;
@@ -250,6 +259,14 @@ static int resolve_libbpf(const struct rt_log_target* log, const char* libbpf_pa
     *(void**)(&g_libbpf.map_lookup_and_delete_elem) = dlsym(mod, "bpf_map_lookup_and_delete_elem");
     *(void**)(&g_libbpf.probe_map_type) = dlsym(mod, "libbpf_probe_bpf_map_type");
 
+    *(void**)(&g_libbpf.find_map_by_name) = dlsym(mod, "bpf_object__find_map_by_name");
+    *(void**)(&g_libbpf.map_set_autocreate) = dlsym(mod, "bpf_map__set_autocreate");
+    *(void**)(&g_libbpf.map_set_max_entries) = dlsym(mod, "bpf_map__set_max_entries");
+    if (!g_libbpf.find_map_by_name || !g_libbpf.map_set_autocreate || !g_libbpf.map_set_max_entries)
+    {
+        g_libbpf.find_map_by_name = NULL;
+    }
+
     /* Also optional, and for a different reason: these are a correctness
      * improvement on one rare class of host, not a requirement anywhere. A
      * libbpf too old to have them leaves the engine exactly as capable as it
@@ -325,7 +342,7 @@ struct rt_engine_handle
 {
     struct bpf_object* obj;
     struct ring_buffer* rb;
-    rt_sink_fn current_sink;
+    struct rt_sinks current_sinks;
     void* current_user;
 
     /* Every link returned by bpf_program__attach. These were previously
@@ -421,6 +438,11 @@ static unsigned int type_bit_for_section(const char* sec)
     {
         return RT_FILE_RENAME_BIT;
     }
+    if (strstr(sec, "inet_csk_listen_") || strstr(sec, "inet_bind") || strstr(sec, "inet6_bind") ||
+        strstr(sec, "udp_lib_unhash"))
+    {
+        return RT_SOCKET_LISTEN_BIT;
+    }
     return 0;
 }
 
@@ -485,48 +507,83 @@ static void select_programs(struct bpf_object* obj, unsigned int type_mask, int 
     }
 }
 
+/* This build's record for an event type, by size; 0 for a type it does not
+ * know. */
+static size_t record_size(unsigned int event_type)
+{
+    switch (event_type)
+    {
+        case RT_EV_FILE_OPEN:
+        case RT_EV_FILE_ATTR:
+        case RT_EV_FILE_UNLINK:
+        case RT_EV_FILE_RENAME: return sizeof(struct rt_file_event);
+        case RT_EV_SOCKET_LISTEN: return sizeof(struct rt_socket_event);
+        default: return 0;
+    }
+}
+
 static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
 {
     struct rt_engine_handle* h = (struct rt_engine_handle*)ctx;
-    if (!h->current_sink || !data)
+    if (!data)
     {
         return 0;
     }
 
-    const struct rt_file_event* ev = (const struct rt_file_event*)data;
+    /* Every record starts with the same header, so it is read before knowing
+     * which record this is. */
+    unsigned short abi_major = 0;
+    unsigned short event_type = 0;
+    if (size >= offsetof(struct rt_file_event, event_type) + sizeof(event_type))
+    {
+        memcpy(&abi_major, (const char*)data + offsetof(struct rt_file_event, abi_major), sizeof(abi_major));
+        memcpy(&event_type, (const char*)data + offsetof(struct rt_file_event, event_type), sizeof(event_type));
+    }
+    const size_t expected = record_size(event_type);
 
     /* ABI guard. The BPF object is a separate build artefact from this
      * library, so a stale .bpf.o against a newer contract is a real
      * possibility — and the record is exchanged by raw memory
      * reinterpretation, which makes such a mismatch silent and its effects
-     * arbitrary. Two independent checks:
+     * arbitrary. Three independent checks:
      *
      *   abi_major   the object stamps its own RT_ABI_MAJOR into every event;
      *               a difference means fields moved or changed size.
+     *   type        a type this build has no record for cannot be read.
      *   size        per ADR-003 a MINOR bump appends fields, so an object
      *               built against an older MINOR emits a SHORTER record than
-     *               this build's struct — reading our tail fields would run
-     *               off the end of the record. The reverse (a newer object,
-     *               longer record) is fine and is what "old consumers ignore
-     *               the tail" means.
+     *               this build's struct for that type — reading our tail
+     *               fields would run off the end of the record. The reverse
+     *               (a newer object, longer record) is fine and is what "old
+     *               consumers ignore the tail" means.
      *
      * Rejected records are dropped rather than passed on, and reported once. */
-    if (ev->abi_major != RT_ABI_MAJOR || size < sizeof(struct rt_file_event))
+    if (abi_major != RT_ABI_MAJOR || expected == 0 || size < expected)
     {
         ++h->rejected;
         if (!h->rejected_reported)
         {
             h->rejected_reported = 1;
             rt_log(&h->log, RT_LOG_ERROR,
-                   "rejecting events from an incompatible BPF object: got abi_major=%u record=%zu bytes, "
-                   "this build expects abi_major=%d record>=%zu bytes. Rebuild rt_file.bpf.o. "
-                   "Further occurrences will not be logged.",
-                   (unsigned)ev->abi_major, size, RT_ABI_MAJOR, sizeof(struct rt_file_event));
+                   "rejecting events from an incompatible BPF object: got abi_major=%u type=%u record=%zu "
+                   "bytes, this build expects abi_major=%d, a known type and that type's full record. "
+                   "Rebuild rt_file.bpf.o. Further occurrences will not be logged.",
+                   (unsigned)abi_major, (unsigned)event_type, size, RT_ABI_MAJOR);
         }
         return 0;
     }
 
-    h->current_sink(ev, h->current_user);
+    if (event_type == RT_EV_SOCKET_LISTEN)
+    {
+        if (h->current_sinks.socket)
+        {
+            h->current_sinks.socket((const struct rt_socket_event*)data, h->current_user);
+        }
+    }
+    else if (h->current_sinks.file)
+    {
+        h->current_sinks.file((const struct rt_file_event*)data, h->current_user);
+    }
     return 0;
 }
 
@@ -635,6 +692,73 @@ static const char* file_hooks_name(int prefer_lsm, int prefer_dpath)
     return prefer_dpath ? "LSM d_path" : "LSM walk";
 }
 
+/* What the logs call this handle's hooks: the file hooks variant, or the socket
+ * kprobes when it has no file event type. */
+static const char* hooks_name(unsigned int type_mask, int prefer_lsm, int prefer_dpath)
+{
+    if ((type_mask & RT_FILE_ALL_BITS) == 0)
+    {
+        return "socket kprobe";
+    }
+    return file_hooks_name(prefer_lsm, prefer_dpath);
+}
+
+/* Ring size for a handle with no file event type. A socket record is 72 bytes,
+ * so this holds about 200; an overflow is counted per cgroup like any other
+ * drop. */
+#define RT_SOCKET_RING_SIZE (16 * 1024)
+
+static void skip_maps(struct rt_engine_handle* h, const char* const* names, size_t count)
+{
+    for (size_t i = 0; i < count; ++i)
+    {
+        struct bpf_map* map = g_libbpf.find_map_by_name(h->obj, names[i]);
+        if (map && g_libbpf.map_set_autocreate(map, false) != 0)
+        {
+            rt_log(&h->log, RT_LOG_DEBUG, "could not leave map '%s' out; it will be created", names[i]);
+        }
+    }
+}
+
+/* Every handle loads its own copy of the object, and by default that creates
+ * every map in it. This leaves out the maps no program of the handle's event
+ * types uses, so a socket-only handle does not carry the file programs' per-CPU
+ * path buffers or an 8 MiB ring, and a file handle does not carry the socket
+ * programs' map. A program that is loaded must not use a map left out here. */
+static void configure_maps(struct rt_engine_handle* h, unsigned int type_mask)
+{
+    static const char* const file_maps[] = {"heaps_map", "dpath_map", "write_mnt_map", "name_filter_map"};
+    static const char* const socket_maps[] = {"socket_call_map"};
+    const int files = (type_mask & RT_FILE_ALL_BITS) != 0;
+
+    if (!g_libbpf.find_map_by_name)
+    {
+        rt_log(&h->log, RT_LOG_DEBUG, "this libbpf cannot leave maps out: the handle creates every map");
+        return;
+    }
+    if (!files)
+    {
+        skip_maps(h, file_maps, sizeof(file_maps) / sizeof(file_maps[0]));
+
+        /* A ring is a power-of-two multiple of the page size. */
+        const long page = sysconf(_SC_PAGESIZE);
+        unsigned int size = RT_SOCKET_RING_SIZE;
+        if (page > 0 && (unsigned long)page > size)
+        {
+            size = (unsigned int)page;
+        }
+        struct bpf_map* rb = g_libbpf.find_map_by_name(h->obj, "rb");
+        if (rb && g_libbpf.map_set_max_entries(rb, size) != 0)
+        {
+            rt_log(&h->log, RT_LOG_DEBUG, "could not shrink the ring buffer to %u bytes", size);
+        }
+    }
+    if ((type_mask & RT_SOCKET_LISTEN_BIT) == 0)
+    {
+        skip_maps(h, socket_maps, sizeof(socket_maps) / sizeof(socket_maps[0]));
+    }
+}
+
 /* On an attach failure, the program's name is copied into failed_prog
  * (RT_PROG_NAME_MAX bytes): the object that owns it is closed before return. */
 static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, int prefer_dpath, int* failure, char* failed_prog)
@@ -646,7 +770,7 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
         log.user = filter->log_user;
     }
 
-    if (!filter || (filter->type_mask & RT_FILE_ALL_BITS) == 0)
+    if (!filter || (filter->type_mask & (RT_FILE_ALL_BITS | RT_SOCKET_LISTEN_BIT)) == 0)
     {
         rt_log(&log, RT_LOG_ERROR, "rt_open: empty/invalid filter");
         return NULL;
@@ -655,6 +779,11 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
     const int filter_names = count_filter_names(filter, &log);
     if (filter_names < 0)
     {
+        return NULL;
+    }
+    if (filter_names > 0 && (filter->type_mask & RT_FILE_ALL_BITS) == 0)
+    {
+        rt_log(&log, RT_LOG_ERROR, "rt_open: a name filter needs a file event type");
         return NULL;
     }
 
@@ -719,12 +848,13 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
     }
 
     select_programs(h->obj, filter->type_mask, prefer_lsm, prefer_dpath, &h->log);
+    configure_maps(h, filter->type_mask);
 
     if (g_libbpf.load(h->obj))
     {
         *failure = 1;
         rt_log(&h->log, RT_LOG_DEBUG, "the kernel did not load the %s programs",
-               file_hooks_name(prefer_lsm, prefer_dpath));
+               hooks_name(filter->type_mask, prefer_lsm, prefer_dpath));
         abort_open(h);
         return NULL;
     }
@@ -831,11 +961,22 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
             const char* name = g_libbpf.prog_name(prog);
             snprintf(failed_prog, RT_PROG_NAME_MAX, "%s", name ? name : "?");
             rt_log(&h->log, RT_LOG_DEBUG, "failed to attach '%s' (%s programs)", failed_prog,
-                   file_hooks_name(prefer_lsm, prefer_dpath));
+                   hooks_name(filter->type_mask, prefer_lsm, prefer_dpath));
             abort_open(h);
             return NULL;
         }
         h->links[h->link_count++] = link;
+    }
+
+    /* An object built before an event type existed has no programs for it, and
+     * would otherwise give a handle that never delivers anything. */
+    if (h->link_count == 0)
+    {
+        rt_log(&h->log, RT_LOG_ERROR,
+               "BPF object '%s' has no programs for event type mask 0x%x. Rebuild rt_file.bpf.o.", obj_path,
+               filter->type_mask);
+        abort_open(h);
+        return NULL;
     }
 
     int rb_fd = g_libbpf.find_map_fd_by_name(h->obj, "rb");
@@ -866,9 +1007,9 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
     }
 
     rt_log(&h->log, RT_LOG_INFO,
-           "eBPF engine ready: %u program(s) attached, file hooks %s, ABI %d.%d, cgroup filter %s, skip mask 0x%x, "
+           "eBPF engine ready: %u program(s) attached, %s hooks, ABI %d.%d, cgroup filter %s, skip mask 0x%x, "
            "name filter %d name(s)",
-           h->link_count, file_hooks_name(prefer_lsm, prefer_dpath), RT_ABI_MAJOR, RT_ABI_MINOR,
+           h->link_count, hooks_name(filter->type_mask, prefer_lsm, prefer_dpath), RT_ABI_MAJOR, RT_ABI_MINOR,
            filter->cgroup_mode == RT_CGROUP_MODE_ALLOWLIST ? "allowlist" : "off", filter->skip_mask, filter_names);
     return (rt_handle_t)h;
 }
@@ -923,7 +1064,8 @@ rt_handle_t rt_open(const struct rt_filter* filter)
 {
     int failure = 0;
     char failed_prog[RT_PROG_NAME_MAX] = "";
-    const int use_lsm = is_bpf_lsm_active();
+    /* The socket programs are kprobes, so only file event types try the LSM hooks. */
+    const int use_lsm = filter && (filter->type_mask & RT_FILE_ALL_BITS) && is_bpf_lsm_active();
     rt_handle_t handle = open_attempt(filter, use_lsm, use_lsm, &failure, failed_prog);
 
     if (!handle && use_lsm && failure)
@@ -1289,12 +1431,25 @@ int rt_deny_cgroup(rt_handle_t handle, unsigned long long cgroup_id)
 
 int rt_poll(rt_handle_t handle, rt_sink_fn sink, void* user, int timeout_ms)
 {
+    const struct rt_sinks sinks = {sink, NULL};
+    return rt_poll_events(handle, &sinks, user, timeout_ms);
+}
+
+int rt_poll_events(rt_handle_t handle, const struct rt_sinks* sinks, void* user, int timeout_ms)
+{
     struct rt_engine_handle* h = (struct rt_engine_handle*)handle;
     if (!h)
     {
         return -1;
     }
-    h->current_sink = sink;
+    if (sinks)
+    {
+        h->current_sinks = *sinks;
+    }
+    else
+    {
+        memset(&h->current_sinks, 0, sizeof(h->current_sinks));
+    }
     h->current_user = user;
     return g_libbpf.rb_poll(h->rb, timeout_ms);
 }

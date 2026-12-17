@@ -1,22 +1,18 @@
 #include "interface_scanner.hpp"
 
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <ifaddrs.h>
 #include <linux/if_link.h>
 #include <linux/if_packet.h>
 #include <net/if.h>
-#include <sched.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cstdio>
 #include <map>
-#include <thread>
 
 namespace wazuh::container_baseline {
 
@@ -147,37 +143,8 @@ InterfaceScan ScanContainerInterfaces(pid_t pid, const ContainerScope& scope)
         return collapsed;
     }
 
-    // The target netns is already the calling thread's: collect directly. No
-    // setns hop, so this path needs no privilege at all. (Reached by a unit
-    // test scanning its own PID; a host-network container is caught by the
-    // scope check above before getting here.)
-    if (SharesNamespace(pid, ::getpid(), "net")) return CollectCurrentNetns();
-
-    const int ns_fd = open(("/proc/" + std::to_string(pid) + "/ns/net").c_str(), O_RDONLY | O_CLOEXEC);
-    if (ns_fd < 0)
-    {
-        InterfaceScan failed;
-        failed.setns_failed = true;
-        return failed;
-    }
-
-    // setns(CLONE_NEWNET) moves only the calling thread, so a joined
-    // throw-away thread leaves the rest of the process untouched — no
-    // restore step, the thread just exits inside the container netns.
     InterfaceScan result;
-    bool          entered = false;
-    std::thread   worker([&]
-    {
-        // Raw syscall, not setns(): the wrapper only arrived in glibc 2.14 and
-        // the oldest packaging image (Debian 7) ships 2.13.
-        if (syscall(SYS_setns, ns_fd, CLONE_NEWNET) == 0)
-        {
-            entered = true;
-            result  = CollectCurrentNetns();
-        }
-    });
-    worker.join();
-    close(ns_fd);
+    const bool    entered = RunInNetns(pid, [&result] { result = CollectCurrentNetns(); });
 
     result.setns_failed = !entered;
     return result;
