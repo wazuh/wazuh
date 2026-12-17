@@ -1597,8 +1597,8 @@ nlohmann::json Syscollector::ecsBrowserExtensionsData(const nlohmann::json& orig
     setJsonField(ret, originalData, "/package/from_webstore", "package_from_webstore", createFields, true);
     setJsonField(ret, originalData, "/package/id", "package_id", createFields);
 
-    // package_installed is kept as the raw collector string through dbsync (TEXT column,
-    // compared/stored as-is) and only converted to an epoch integer here, for ECS compatibility.
+    // The collector sends an ISO 8601 date. Rows stored by older agents hold epoch seconds, which
+    // the index would read as milliseconds, so those are converted here.
     if (createFields || originalData.contains("package_installed"))
     {
         const nlohmann::json::json_pointer pointer("/package/installed");
@@ -1606,17 +1606,17 @@ nlohmann::json Syscollector::ecsBrowserExtensionsData(const nlohmann::json& orig
 
         if (originalData.contains("package_installed") && originalData["package_installed"].is_string())
         {
-            const auto& timestampStr = originalData["package_installed"].get<std::string>();
+            const auto& timestampStr = originalData["package_installed"].get_ref<const std::string&>();
 
             if (!timestampStr.empty() && timestampStr != " " && timestampStr != "0")
             {
-                try
+                // Anything else must already be an ISO 8601 date: the index rejects the whole document otherwise
+                const auto converted {Utils::isNumber(timestampStr) ? Utils::rawTimestampToISO8601(std::string_view {timestampStr})
+                                      : Utils::normalizeTimestampISO8601(timestampStr)};
+
+                if (!converted.empty())
                 {
-                    installed = std::stoll(timestampStr);
-                }
-                catch (const std::exception&)
-                {
-                    installed = nullptr;
+                    installed = converted;
                 }
             }
         }
