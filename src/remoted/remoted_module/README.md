@@ -271,7 +271,10 @@ src/http_server/
   (`<remote><https><global_prefix>`, schema default `/wazuh-manager/`; `/` means no prefix — the
   transport also treats `""` so, but the config reader rejects an empty value). With a prefix in effect the
   unprefixed paths answer `404`, and the health route `"/"` is registered as the bare prefix so
-  `GET /<prefix>` and `GET /<prefix>/` both answer. `request.target` is **never rewritten** — the
+  `GET /<prefix>` and `GET /<prefix>/` both answer. That route alone also answers `HEAD` (a
+  balancer's default health-check method): the transport runs the same handler and sends its status
+  line and headers, `Content-Length` included, without the body (`RestinioHeadResponder`); any other
+  method on a known path stays a `404`. `request.target` is **never rewritten** — the
   router matches the raw (prefixed) target, so agents send the full prefixed path and proxies must
   forward it untouched (the bearer token does not bind it: a mismatch is a `404`). Matching is
   exact: routes are registered case-sensitive (`path2regex::options_t::sensitive(true)`), and a

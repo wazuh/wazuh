@@ -508,6 +508,7 @@ def _prepare_start(apid):
     apid.AsyncApp = MagicMock()
     apid.SwaggerUIOptions = MagicMock()
     apid.lifespan_handler = MagicMock()
+    apid.signals = MagicMock()
     apid.APIUriParser = MagicMock()
     apid.WazuhParameterValidator = MagicMock()
     apid.setup_middlewares = MagicMock()
@@ -584,6 +585,20 @@ def test_start_hands_the_bound_sockets_to_uvicorn(apid):
     assert calls.index('Config().load') < calls.index('Server')
     apid.uvicorn.Server.assert_called_once_with(apid.uvicorn.Config.return_value)
     apid.uvicorn.Server.return_value.run.assert_called_once_with(sockets=bound)
+
+
+def test_start_reports_the_addresses_it_bound(apid):
+    """The startup line lists the addresses of the bound sockets, not the configured ones: one of
+    those may have been skipped, and two may be the same address."""
+    _prepare_start(apid)
+    bound = [MagicMock(), MagicMock(), MagicMock()]
+    for sock, address in zip(bound, ('0.0.0.0', '::1', '::1')):  # nosec B104
+        sock.getsockname.return_value = (address, 55000)
+    params = {'host': ['0.0.0.0', '192.0.2.1', 'localhost'], 'port': 55000}  # nosec B104
+    with patch.object(apid, '_bind_listening_sockets', return_value=bound):
+        apid.start(params)
+
+    assert apid.signals.listening_hosts == ['0.0.0.0', '::1']  # nosec B104
 
 
 def test_start_serves_the_security_headers_from_the_first_connection(apid):
@@ -1397,3 +1412,34 @@ def test_test_config_reads_an_existing_file(apid, tmp_path, named):
 
     assert exc.value.code == 0
     apid.read_yaml_config.assert_called_once_with(config_file=config_file)
+
+
+@pytest.mark.parametrize('testing, prefix', [
+    (True, 'Configuration not valid. ERROR: '),
+    (False, 'Error when trying to start the Wazuh API. '),
+], ids=['-t', 'start'])
+def test_load_read_yaml_config_reports_a_refused_installed_file_on_one_line(apid, tmp_path, capsys, testing,
+                                                                           prefix):
+    """An installed api.yaml the schema refuses is read while `api.configuration` loads: the launcher
+    prints the reason on one line and exits 1, instead of leaving the exception unhandled."""
+    import sys
+
+    config = tmp_path / 'api.yaml'
+    config.write_text('not_an_option: 1\n')
+
+    with patch.dict(sys.modules), patch('api.constants.CONFIG_FILE_PATH', str(config)):
+        sys.modules.pop('api.configuration', None)
+        with pytest.raises(SystemExit) as exc:
+            apid.load_read_yaml_config(testing)
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert out.startswith(prefix + '2000 - ') and out.count('\n') == 1
+    assert str(config) in out and 'Traceback' not in out
+
+
+def test_load_read_yaml_config_returns_the_reader_of_a_valid_configuration(apid):
+    """With nothing to refuse, the launcher gets `api.configuration.read_yaml_config` itself."""
+    from api.configuration import read_yaml_config
+
+    assert apid.load_read_yaml_config(True) is read_yaml_config

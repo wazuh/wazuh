@@ -203,6 +203,19 @@ def test_keystore_get_of_an_unset_key_exits_non_zero():
     assert value == ""
 
 
+@pytest.mark.parametrize("args", [["-g"], ["-v", "something"]])
+def test_keystore_version_key_is_reserved(args):
+    """ `version` is the keystore's own format stamp: reading or writing it is refused by name. """
+    set_password("any")
+    command = " ".join([KEYSTORE_BINARY, "-f", "indexer", "-k", "version"] + args)
+    with Popen(command, stdout=PIPE, stderr=PIPE, shell=True) as process:
+        stdout, stderr = process.communicate()
+        clear_password()
+        assert process.returncode == 1
+        assert stdout.decode().strip() == ""
+        assert "The key 'version' is reserved by the keystore" in stderr.decode()
+
+
 def test_keystore_get_rejects_a_value_argument():
     """ `-g` reads; combining it with a value to write is a usage error rather than a silent write. """
     command = " ".join([KEYSTORE_BINARY, "-f", "indexer", "-k", "password", "-g", "-v", "something"])

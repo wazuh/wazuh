@@ -4031,6 +4031,36 @@ TEST_F(GlobalPrefixTransportTest, HealthAnswersBothSpellingsUnderPrefix)
     EXPECT_EQ(statusOf(remoted::test::sendGetRequest(m_port, "/wazuh-manager?probe=1")), 200);
 }
 
+TEST_F(GlobalPrefixTransportTest, HealthAnswersHeadWithoutABody)
+{
+    startServer("/wazuh-manager/");
+
+    const auto head = [this](const std::string& target)
+    {
+        return remoted::test::sendRawOverTls(
+            m_port, "HEAD " + target + " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    };
+
+    // A balancer's HEAD check gets the GET's status line and headers -- Content-Length included,
+    // stating the size of the body a GET returns -- and no body.
+    for (const auto* target : {"/wazuh-manager", "/wazuh-manager/"})
+    {
+        const auto response = head(target);
+        EXPECT_EQ(statusOf(response), 200) << response;
+        EXPECT_NE(response.find("Content-Length: 15\r\n"), std::string::npos) << response;
+        EXPECT_NE(response.find("application/json"), std::string::npos) << response;
+        const auto headersEnd = response.find("\r\n\r\n");
+        ASSERT_NE(headersEnd, std::string::npos) << response;
+        EXPECT_EQ(response.size(), headersEnd + 4) << response;
+    }
+
+    // Only the health probe answers HEAD: on any other route, and for any other method on the
+    // probe, no route matches.
+    EXPECT_EQ(statusOf(head("/wazuh-manager/echo")), 404);
+    EXPECT_EQ(statusOf(head("/")), 404);
+    EXPECT_EQ(statusOf(post("/wazuh-manager/")), 404);
+}
+
 TEST_F(GlobalPrefixTransportTest, CaseVariantIs404)
 {
     startServer("/wazuh-manager/");

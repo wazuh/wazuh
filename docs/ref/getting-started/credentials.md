@@ -95,7 +95,8 @@ expanded or unescaped. No whitespace is allowed around the `=`:
 
 | Line | Result |
 |------|--------|
-| `NAME = value`, `export NAME=value`, `NAME='value` (unbalanced quote), `NAME= 'value'`, a name given twice, a line that is not UTF-8 | the whole file is rejected: `INVALID /etc/wazuh-manager/local.env:<line>: not a NAME=value line` — the same message for every case, naming the line |
+| `NAME = value`, `export NAME=value`, `NAME='value` (unbalanced quote), `NAME= 'value'`, a line that is not UTF-8 | the whole file is rejected: `INVALID /etc/wazuh-manager/local.env:<line>: not a NAME=value line` — the same message for every case, naming the line |
+| a name given twice (appending the same variable again, for example) | the whole file is rejected, naming the second line and the first: `INVALID /etc/wazuh-manager/local.env:<line>: NAME is already set in line <first line>` — keep one of the two lines |
 | `NAME= value` | accepted, and the space is part of the value: a password then breaks the rule, `INVALID NAME: may only use A-Z a-z 0-9 and . , _ + : @ % ^ = ~ - (set in /etc/wazuh-manager/local.env:<line>)` |
 
 ```bash

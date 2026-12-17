@@ -156,6 +156,10 @@ wazuh-indexer:
   `wazuh-events-v5-${wazuh.integration.category}-custom`. A name that breaks these rules makes the asset fail to build.
   A name outside the default data streams must also be prepared on the indexer, or every event sent to it is dropped:
   see [Data streams the manager can write to](#data-streams-the-manager-can-write-to).
+- Something must follow the prefix: the bare `wazuh-events-v5-` makes the asset fail to build.
+- The characters written outside the placeholders may add up to at most 255, since they are part of the name of every
+  event; more makes the asset fail to build
+  (`Stage 'wazuh-indexer' expects an index name of at most 255 characters but got <n> characters outside placeholders`).
 - Each `${field}` placeholder is replaced, for every event, with the value of that event field. The field must exist and
   hold a string; otherwise the event is not indexed and the operation fails (trace:
   `write.output(wazuh-indexer/<index>) -> Couldn't get field ${field} from event`).

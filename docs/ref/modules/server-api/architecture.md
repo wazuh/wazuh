@@ -100,7 +100,7 @@ This layer implements the **HTTP server** that exposes the REST API.
 | `util.py` | Shared helpers, including the mapping of framework exceptions to HTTP status codes |
 | `validator.py` | Regex-based validation for API input parameters, and the JSON schemas of `api.yaml` and `security.yaml` |
 | `parameter_validator.py` | Connexion parameter validator wiring |
-| `signals.py` | ASGI lifespan: the `Listening on ...` line and background tasks (JWT key rotation watch, rate-limit counters cleanup) |
+| `signals.py` | ASGI lifespan: the `Listening on ...` line and background tasks (JWT key rotation watch, rate-limit counters cleanup). The watch is an inotify one and the API runs without it: when the host has no inotify instance or watch left, `api.log` gets one `WARNING` (`Could not watch '<path>' for changes of the JWT key pair: ...`) and a changed key pair is still detected when it is next used |
 | `constants.py` | API filesystem paths (`/api/configuration`, `/api/security`, etc.) |
 | `encoder.py` | Custom JSON serialization |
 | `uri_parser.py` | URI parsing utilities |
@@ -253,7 +253,7 @@ A bind that fails with `EADDRINUSE` is retried 7 times on top of the first attem
 - Any other `OSError` (for example `EACCES` on a privileged port) is not retried: retrying cannot change the outcome. The exception is an address family that isn't available on this host (see above), which is tolerated by skipping that address rather than by retrying -- it only reaches this retry/exit logic if it leaves every address skipped.
 - Exhausting every attempt logs error `2010` at `ERROR` level, and the process exits: `Error when trying to start the Wazuh API. 2010 - Error while attempting to bind on address: address already in use: port <port> is held by a listener or by a connection that uses it as its local port, such as an outbound one; 'ss -tan' shows both, 'ss -ltn' only listeners.` **This failure is only visible in `api.log`**: it is not written to `logs/wazuh-manager.log`, and it does not change `wazuh-manager.service`'s own unit state, which stays `active` because the other manager daemons are still running.
 
-Because the bind succeeds before uvicorn is started, the `Listening on ...` line emitted from the ASGI lifespan startup hook (`api/api/signals.py`) can only be logged once a real socket exists. uvicorn's own `Uvicorn running on http://...` line is not logged at all when it is given pre-bound sockets.
+Because the bind succeeds before uvicorn is started, the `Listening on ...` line emitted from the ASGI lifespan startup hook (`api/api/signals.py`) can only be logged once a real socket exists. It lists the addresses that were bound, as the sockets report them: a configured address that was skipped is not in it, and a host name appears as the addresses it resolved to. uvicorn's own `Uvicorn running on http://...` line is not logged at all when it is given pre-bound sockets.
 
 The process daemonizes and writes its PID files before it reaches this point, so for as long as the retry loop keeps waiting the daemon exists and `wazuh-manager-control status` reports `wazuh-manager-apid is running...` while nothing is bound and the API answers nothing. `api.log`'s retry warnings are what distinguish that window from a served API.
 

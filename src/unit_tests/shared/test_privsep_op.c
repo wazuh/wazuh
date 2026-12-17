@@ -12,6 +12,7 @@
 #include <setjmp.h>
 #include <cmocka.h>
 
+#include <errno.h>
 #include <pwd.h>
 #include <grp.h>
 
@@ -35,8 +36,11 @@ static void test_GetUser_success_extend(void ** state) {
 
 static void test_GetUser_failure(void ** state) {
     will_return(__wrap_sysconf, 1024);
+    errno = 0;
     uid_t uid = Privsep_GetUser("other");
     assert_int_equal(uid, (uid_t)-1);
+    // An unknown name is reported as such, never as errno 0 ("Success")
+    assert_int_equal(errno, ENOENT);
 }
 
 static void test_GetGroup_success(void ** state) {
@@ -53,8 +57,10 @@ static void test_GetGroup_success_extend(void ** state) {
 
 static void test_GetGroup_failure(void ** state) {
     will_return(__wrap_sysconf, 1024);
+    errno = 0;
     uid_t uid = Privsep_GetGroup("other");
     assert_int_equal(uid, (uid_t)-1);
+    assert_int_equal(errno, ENOENT);
 }
 
 static void expect_getrlimit(const struct rlimit *inherited, int ret) {

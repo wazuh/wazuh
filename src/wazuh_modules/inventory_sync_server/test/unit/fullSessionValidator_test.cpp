@@ -252,6 +252,42 @@ TEST(FullSessionValidatorTest, TheModeXPayloadMatrixIsEnforced)
     }
 }
 
+TEST(FullSessionValidatorTest, AnOptionOutsideTheEnumIs400LikeAModeOutsideIt)
+{
+    namespace fb = invsync::schema::fb;
+
+    for (const auto option : {fb::Option_Sync, fb::Option_VDFirst, fb::Option_VDSync})
+    {
+        SessionSpec spec;
+        spec.option = option;
+        const auto valid = invsync::test::buildSyncDataSession(spec, {invsync::test::ValueSpec {}});
+        EXPECT_TRUE(std::holds_alternative<ValidatedSession>(validateFullSession(valid, "001", CLUSTER)))
+            << "option " << static_cast<int>(option);
+    }
+
+    for (const int raw : {static_cast<int>(fb::Option_MAX) + 1, 127, -1})
+    {
+        SessionSpec spec;
+        spec.option = static_cast<fb::Option>(raw);
+        const auto failure = failureOf(validateFullSession(
+            invsync::test::buildSyncDataSession(spec, {invsync::test::ValueSpec {}}), "001", CLUSTER));
+        EXPECT_EQ(400, failure.status) << "option " << raw;
+        EXPECT_EQ("Invalid option", failure.reason);
+
+        // The same answer whatever the payload: the option is a Start field.
+        SessionSpec metadata;
+        metadata.mode = fb::Mode_MetadataDelta;
+        metadata.option = static_cast<fb::Option>(raw);
+        EXPECT_EQ(400, failureOf(validateFullSession(invsync::test::buildBareSession(metadata), "001", CLUSTER)).status)
+            << "option " << raw;
+    }
+
+    // The neighbouring refusal, for the symmetry this test is named after.
+    SessionSpec badMode;
+    badMode.mode = static_cast<fb::Mode>(static_cast<int>(fb::Mode_MAX) + 1);
+    EXPECT_EQ(400, failureOf(validateFullSession(invsync::test::buildBareSession(badMode), "001", CLUSTER)).status);
+}
+
 TEST(FullSessionValidatorTest, SyncDataWithoutValuesIs400EvenWithContexts)
 {
     // D8: contexts cannot stand alone; values >= 1 is the shape contract.

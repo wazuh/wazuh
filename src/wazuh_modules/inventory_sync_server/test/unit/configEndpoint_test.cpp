@@ -489,6 +489,18 @@ TEST(ConfigEndpointTest, AMissingAgentIdHeaderIsRejected)
     EXPECT_NE(response.body.find("agent id"), std::string::npos) << response.body;
 }
 
+/// The faults this route shares with /stats are answered with the same bytes there: one reason per
+/// fault, in the documented {"error":...,"code":...} order.
+TEST(ConfigEndpointTest, TheSharedFaultsAreAnsweredWithTheCommonBodies)
+{
+    EXPECT_EQ(R"({"error":"Missing agent id header","code":400})",
+              run(makeRequest(R"({"modules":{"fim":{}}})", "", /*withAgentHeader=*/false)).body);
+    EXPECT_EQ(R"({"error":"Agent id header must be a canonical agent id","code":400})",
+              run(makeRequest(R"({"modules":{"fim":{}}})", "1")).body);
+    EXPECT_EQ(R"({"error":"Malformed JSON body","code":400})", run(makeRequest("{not json", "001")).body);
+    EXPECT_EQ(R"({"error":"Malformed JSON body","code":400})", run(makeRequest("", "001")).body);
+}
+
 TEST(ConfigEndpointTest, AnEmptyAgentIdHeaderIsRejected)
 {
     const auto response = run(makeRequest(R"({"modules":{"fim":{}}})", ""));

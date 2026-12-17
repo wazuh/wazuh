@@ -470,6 +470,100 @@ void test_wdb_parse_global_insert_agent_compliant_error(void **state)
     assert_int_equal(ret, OS_INVALID);
 }
 
+/* A request the database constraints accept but no agent can have: refused before the insert (no
+ * wdb_global_insert_agent expectation is queued, so a call to it fails the test). */
+static void assert_insert_agent_refused(test_struct_t *data, char *query, const char *debug, const char *answer)
+{
+    will_return(__wrap_wdb_open_global, data->wdb);
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent (arguments not logged: they carry credentials)");
+    expect_string(__wrap__mdebug1, formatted_msg, debug);
+
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+    expect_function_call(__wrap_w_inc_global_agent_insert_agent);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_agent_insert_agent_time);
+
+    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
+    will_return(__wrap_w_is_file, 1);
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    assert_int_equal(wdb_parse(query, data->output, 0), OS_INVALID);
+    assert_string_equal(data->output, answer);
+}
+
+void test_wdb_parse_global_insert_agent_id_not_positive(void **state)
+{
+    test_struct_t *data  = (test_struct_t *)*state;
+    char manager_id[OS_BUFFER_SIZE] = "global insert-agent {\"id\":0,\"name\":\"test_name\",\"date_add\":123}";
+    char negative_id[OS_BUFFER_SIZE] = "global insert-agent {\"id\":-1,\"name\":\"test_name\",\"date_add\":123}";
+
+    assert_insert_agent_refused(data, manager_id, "Global DB Invalid agent id when inserting agent.",
+                                "err Invalid JSON data, 'id' must be greater than 0");
+    assert_insert_agent_refused(data, negative_id, "Global DB Invalid agent id when inserting agent.",
+                                "err Invalid JSON data, 'id' must be greater than 0");
+}
+
+void test_wdb_parse_global_insert_agent_name_too_long(void **state)
+{
+    test_struct_t *data  = (test_struct_t *)*state;
+    char name[130];
+    char query[OS_BUFFER_SIZE];
+
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    snprintf(query, sizeof(query), "global insert-agent {\"id\":1,\"name\":\"%s\",\"date_add\":123}", name);
+
+    assert_insert_agent_refused(data, query,
+                                "Global DB Invalid agent name when inserting agent: longer than 128 characters.",
+                                "err Invalid JSON data, 'name' must not exceed 128 characters");
+}
+
+void test_wdb_parse_global_insert_agent_name_at_limit(void **state)
+{
+    int ret = 0;
+    test_struct_t *data  = (test_struct_t *)*state;
+    char name[129];
+    char query[OS_BUFFER_SIZE];
+
+    memset(name, 'a', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    snprintf(query, sizeof(query), "global insert-agent {\"id\":1,\"name\":\"%s\",\"date_add\":123}", name);
+
+    will_return(__wrap_wdb_open_global, data->wdb);
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent (arguments not logged: they carry credentials)");
+    expect_value(__wrap_wdb_global_insert_agent, id, 1);
+    expect_string(__wrap_wdb_global_insert_agent, name, name);
+    expect_value(__wrap_wdb_global_insert_agent, ip, NULL);
+    expect_value(__wrap_wdb_global_insert_agent, register_ip, NULL);
+    expect_value(__wrap_wdb_global_insert_agent, internal_key, NULL);
+    expect_value(__wrap_wdb_global_insert_agent, reenroll_secret, NULL);
+    expect_value(__wrap_wdb_global_insert_agent, group, NULL);
+    expect_value(__wrap_wdb_global_insert_agent, date_add, 123);
+    will_return(__wrap_wdb_global_insert_agent, OS_SUCCESS);
+
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+    expect_function_call(__wrap_w_inc_global_agent_insert_agent);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_agent_insert_agent_time);
+
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    ret = wdb_parse(query, data->output, 0);
+
+    assert_string_equal(data->output, "ok");
+    assert_int_equal(ret, OS_SUCCESS);
+}
+
 void test_wdb_parse_global_insert_agent_query_error(void **state)
 {
     int ret = 0;
@@ -4300,6 +4394,9 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_invalid_json, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_compliant_error, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_id_not_positive, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_name_too_long, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_name_at_limit, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_query_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_success, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_success_with_reenroll_secret, test_setup, test_teardown),

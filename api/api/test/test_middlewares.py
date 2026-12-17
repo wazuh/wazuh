@@ -43,7 +43,7 @@ from api.middlewares import fail_login_attempt, charge_unauthenticated_request, 
     CheckAuthenticatedRateLimitMiddleware, WazuhAccessLoggerMiddleware, CheckBlockedIP, SecureH11Protocol, \
     CheckExpectHeaderMiddleware, secure_headers, access_log, get_declared_content_length, read_capped_body, \
     CACHED_BODY_KEY, AUTH_CONTEXT_NOT_LOGGED, warn_rate_limited, RATE_LIMIT_WARNING_INTERVAL_SECONDS, \
-    RATE_LIMIT_CODE_KEY
+    RATE_LIMIT_CODE_KEY, RETRY_AFTER_HEADER, rate_limited
 from api.alogging import MAX_LOGGED_BODY_SIZE
 from api.api_exception import ExpectFailedException, MaxRequestsException, PayloadTooLargeException
 
@@ -903,6 +903,41 @@ async def test_check_rate_limits_middleware_leaves_other_rate_refusals_alone(moc
 
     assert exc_info.value is refusal
     mock_charge.assert_not_awaited()
+
+
+@freeze_time(datetime(1970, 1, 1, 0, 1, 5))
+@pytest.mark.parametrize('code, stats, expected', [
+    # 40.5 s of the window are left: rounded up
+    (6001, {'ip': {'authenticated': {'count': 301, 'window_start': 45.5}}}, '41'),
+    (6005, {'ip': {'unauthenticated': {'count': 11, 'window_start': 45.5}}}, '41'),
+    # Never less than a second, although the window is about to end
+    (6001, {'ip': {'authenticated': {'count': 301, 'window_start': 5.5}}}, '1'),
+    # Each limit reads its own bucket
+    (6005, {'ip': {'authenticated': {'count': 301, 'window_start': 45.5}}}, None),
+    (6001, {}, None),
+    # The login queue has no window
+    (6006, {'ip': {'authenticated': {'count': 301, 'window_start': 45.5},
+                   'unauthenticated': {'count': 11, 'window_start': 45.5}}}, None),
+])
+def test_rate_limited_sets_retry_after(mock_req, code, stats, expected):
+    """A request refused by a request limit is told the seconds left of its bucket's window."""
+    mock_req.scope = {'extensions': {}}
+    with patch('api.middlewares.general_request_stats', new=stats):
+        exc = rate_limited(mock_req, code)
+
+    assert exc.status == 429
+    assert exc.ext.get('code') == code
+    assert mock_req.scope['extensions'][RATE_LIMIT_CODE_KEY] == code
+    assert exc.headers == ({RETRY_AFTER_HEADER: expected} if expected else None)
+
+
+@freeze_time(datetime(1970, 1, 1, 0, 1, 5))
+def test_rate_limited_retry_after_uses_the_client_key():
+    """The unauthenticated bucket of an IPv6 client is the one of its /64."""
+    request = SimpleNamespace(client=SimpleNamespace(host='2001:db8::2'), scope={})
+    stats = {'2001:db8::/64': {'unauthenticated': {'count': 11, 'window_start': 35}}}
+    with patch('api.middlewares.general_request_stats', new=stats):
+        assert rate_limited(request, 6005).headers == {RETRY_AFTER_HEADER: '30'}
 
 
 @pytest.mark.asyncio

@@ -104,8 +104,16 @@ uid_t Privsep_GetUser(const char *name)
         result = w_getpwnam(name, &pw, buffer, len);
     } while (result == NULL && errno == ERANGE && (len *= 2) <= OS_MAXSTR);
 
+    /* An unknown name is not an error for getpwnam_r(): it leaves errno at 0, which a caller would report
+     * as "Success". */
+    const int lookup_errno = result ? 0 : (errno != 0 ? errno : ENOENT);
+
     pw_uid = result ? result->pw_uid : (uid_t)OS_INVALID;
     os_free(buffer);
+
+    if (result == NULL) {
+        errno = lookup_errno;
+    }
 
     return pw_uid;
 }
@@ -125,8 +133,15 @@ gid_t Privsep_GetGroup(const char *name)
         result = w_getgrnam(name, &grp, buffer, len);
     } while (result == NULL && errno == ERANGE && (len *= 2) <= OS_MAXSTR);
 
+    /* As in Privsep_GetUser(): an unknown name leaves errno at 0. */
+    const int lookup_errno = result ? 0 : (errno != 0 ? errno : ENOENT);
+
     gr_gid = result ? result->gr_gid : (uid_t)OS_INVALID;
     os_free(buffer);
+
+    if (result == NULL) {
+        errno = lookup_errno;
+    }
 
     return gr_gid;
 }

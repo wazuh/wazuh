@@ -43,11 +43,12 @@ group. The paths are `CONTROL_SOCK` in `src/shared/include/defs.h`; the framewor
 | `restart` / `reload` | `err Service control rejected action` | Without systemd: the helper refused the request, or did not confirm it within 5 seconds |
 | `restart` / `reload` | `err Cannot create service control pipe`, `err Cannot fork` | Without systemd: modulesd could not start the helper |
 | `<command> <args>` | `err Unexpected arguments` | Any argument after the command is rejected (logged as a warning, `Unexpected arguments for command: '<command>'`) |
-| anything else | `Err` | Unknown command, including a message too long to be a command (logged as `Unknown command: '<command>'` at `ERROR` level) |
+| anything else | `Err` | Unknown command, including a message too long to be a command or one that starts with a space (logged as `Unknown command: '<command>'` at `ERROR` level) |
 
-The command is compared byte for byte and read with a single receive: a trailing newline
-(`echo restart | nc -U …`) makes it an unknown command answered `Err`, so send the bare word. The
-comparison stops at the first NUL byte: `restart\0`, and whatever follows the NUL, is accepted as `restart`.
+The command is the whole message, compared byte for byte and read with a single receive: a trailing newline
+(`echo restart | nc -U …`) makes it an unknown command answered `Err`, so send the bare word. A NUL byte
+anywhere in the message does too — `restart\0` is not `restart` — and is logged as
+`Unknown command: '<command>' followed by a NUL byte`, where `<command>` is the text before the NUL.
 
 A `<command>` is logged as the client sent it, made safe for a one-line log: `\n`, `\r`, `\t` and `\\` stand
 for a newline, carriage return, tab and backslash, any other control or non-ASCII byte is written `\xHH`, and only

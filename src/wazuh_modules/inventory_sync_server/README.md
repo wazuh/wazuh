@@ -374,7 +374,7 @@ Runs entirely on the connection strand — CPU-only, O(body bytes), no I/O — i
 every rejection is deterministic: FlatBuffers verifier → root must be `FullSession` → shape
 (start present, module non-empty) → identity (the claimed agent id byte-equal to the authenticated
 header value — both must be canonical, `400` otherwise; cluster name byte-equal to the manager's →
-`403`) → mode × payload matrix →
+`403`) → mode × payload matrix → `Start.option` inside its enum →
 per-payload rules (`SyncData` needs ≥ 1 value, `Cleans` ≥ 1 item, `ChecksumModule` an allowlisted
 index and a checksum) → `Start` string caps (D39) and list caps (D26) → reachable-bytes budget (D25: the whole message
 may not reach more bytes than the body holds, which is how an aliased offset is caught) → the

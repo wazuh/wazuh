@@ -232,7 +232,7 @@ namespace remoted::control
                 request["agent_id"] = oss.str();
                 const auto requestStr {std::make_shared<const std::string>(request.dump())};
 
-                LOGFN_DEBUG2(logFn(), "Fetching pending tasks for agent %u.", req.id);
+                LOGFN_DEBUG2(logFn(), "Fetching pending tasks for agent %03u.", req.id);
 
                 remoted::downstream::DownstreamRequest downstream;
                 downstream.socketPath = m_taskSocketPath;

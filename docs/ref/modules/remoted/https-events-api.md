@@ -528,8 +528,8 @@ Everything below the `401` rows keeps a numeric `code` equal to the HTTP status.
 | `verification_mode full` and the client certificate does not carry the connecting peer's address                                                                                       | `403` | `Client certificate does not match the peer address` |
 
 A path that matches no route, or a known path with a method it is not registered for (no route
-answers `405`), is answered `404` with `{"error":"not_found"}` (no `code`) and the connection is
-closed. The `429` bodies of the rate-limited routes are documented with each route.
+answers `405`, and only the health probe answers `HEAD`), is answered `404` with
+`{"error":"not_found"}` (no `code`) and the connection is closed. The `429` bodies of the rate-limited routes are documented with each route.
 
 Before forwarding, remoted checks only the literal `H ` prefix and the 8 KiB limit on the
 following bytes before the first LF (or end of body). It does not parse JSON. A missing prefix or
@@ -627,7 +627,9 @@ manager-local Unix socket (`GET /`, `GET /metrics`, `GET /status`, `GET /tls` on
 [Certificate validity](certificate-validity.md) (`GET /tls`).
 
 - **`GET /`** — unauthenticated health probe. Returns `200` with
-  `{"status":"ok","module":"remoted"}`.
+  `{"status":"ok","module":"remoted"}`. `HEAD` on the same path answers the same status line and
+  headers without the body, for a balancer whose health check sends `HEAD`; any other method there
+  is a `404`, as on every route.
 - **`GET /cacerts`** — unauthenticated CA distribution: the PEM configured as
   [`remote.https.ca_certificate`](configuration.md#httpsca_certificate) (the CA that signs the
   listener certificate), served as re-serialised certificates with
