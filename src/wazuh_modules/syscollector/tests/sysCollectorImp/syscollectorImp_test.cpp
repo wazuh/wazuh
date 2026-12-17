@@ -2591,19 +2591,15 @@ TEST_F(SyscollectorImpTest, PackagesDuplicated)
     }
 }
 
-static void runPortsDuplicatedScan(const bool portsAll, const std::vector<std::string>& expectedPorts)
+static void runPortsScan(const bool portsAll,
+                         const nlohmann::json& ports,
+                         const std::vector<std::string>& expectedPorts,
+                         const char* dbPath = SYSCOLLECTOR_DB_PATH)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
     EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
-    EXPECT_CALL(*spInfoWrapper, ports()).WillRepeatedly(Return(nlohmann::json::parse(
-                                                                   R"([{"file_inode":10,"source_ip":"127.0.0.1","source_port":631,"process_pid":0,"process_name":"cupsd","network_transport":"tcp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0},
-                                                                       {"file_inode":10,"source_ip":"127.0.0.1","source_port":631,"process_pid":0,"process_name":"cupsd-dup","network_transport":"tcp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0},
-                                                                       {"file_inode":11,"source_ip":"10.0.0.1","source_port":22,"process_pid":0,"process_name":"sshd","network_transport":"tcp","destination_ip":"10.0.0.2","destination_port":5000,"host_network_ingress_queue":0,"interface_state":"established","host_network_egress_queue":0},
-                                                                       {"file_inode":11,"source_ip":"10.0.0.1","source_port":22,"process_pid":0,"process_name":"sshd-dup","network_transport":"tcp","destination_ip":"10.0.0.2","destination_port":5000,"host_network_ingress_queue":0,"interface_state":"established","host_network_egress_queue":0},
-                                                                       {"file_inode":20,"source_ip":"127.0.0.53","source_port":53,"process_pid":0,"process_name":"resolved","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0},
-                                                                       {"file_inode":20,"source_ip":"127.0.0.53","source_port":53,"process_pid":0,"process_name":"resolved-dup","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0},
-                                                                       {"file_inode":21,"source_ip":"0.0.0.0","source_port":5353,"process_pid":0,"process_name":"avahi","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0}])")));
+    EXPECT_CALL(*spInfoWrapper, ports()).WillRepeatedly(Return(ports));
 
     CallbackMock wrapper;
     std::function<void(const std::string&)> callbackData
@@ -2628,6 +2624,8 @@ static void runPortsDuplicatedScan(const bool portsAll, const std::vector<std::s
         [](const std::string&, Operation_t, const std::string&, const std::string&, uint64_t) {}
     };
 
+    EXPECT_CALL(wrapper, callbackMock(testing::_)).Times(0);
+
     for (const auto& expected : expectedPorts)
     {
         EXPECT_CALL(wrapper, callbackMock(expected)).Times(1);
@@ -2651,13 +2649,13 @@ static void runPortsDuplicatedScan(const bool portsAll, const std::vector<std::s
 
     std::thread t
     {
-        [&spInfoWrapper, &callbackData, &callbackDataPersist, &logCallback, portsAll]()
+        [&spInfoWrapper, &callbackData, &callbackDataPersist, &logCallback, portsAll, dbPath]()
         {
             Syscollector::instance().init(spInfoWrapper,
                                           callbackData,
                                           callbackDataPersist,
                                           logCallback,
-                                          SYSCOLLECTOR_DB_PATH,
+                                          dbPath,
                                           "",
                                           "",
                                           3600, true, false, false, false, false, true, portsAll, false, false, false, false, false, false, true);
@@ -2677,14 +2675,84 @@ static void runPortsDuplicatedScan(const bool portsAll, const std::vector<std::s
     ASSERT_EQ(std::future_status::ready, scanResult);
 }
 
+static const auto DUPLICATED_PORTS = nlohmann::json::parse(
+                                         R"([{"file_inode":10,"source_ip":"127.0.0.1","source_port":631,"process_pid":0,"process_name":"cupsd","network_transport":"tcp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0},
+                                                                       {"file_inode":10,"source_ip":"127.0.0.1","source_port":631,"process_pid":0,"process_name":"cupsd-dup","network_transport":"tcp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0},
+                                                                       {"file_inode":11,"source_ip":"10.0.0.1","source_port":22,"process_pid":0,"process_name":"sshd","network_transport":"tcp","destination_ip":"10.0.0.2","destination_port":5000,"host_network_ingress_queue":0,"interface_state":"established","host_network_egress_queue":0},
+                                                                       {"file_inode":11,"source_ip":"10.0.0.1","source_port":22,"process_pid":0,"process_name":"sshd-dup","network_transport":"tcp","destination_ip":"10.0.0.2","destination_port":5000,"host_network_ingress_queue":0,"interface_state":"established","host_network_egress_queue":0},
+                                                                       {"file_inode":20,"source_ip":"127.0.0.53","source_port":53,"process_pid":0,"process_name":"resolved","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0},
+                                                                       {"file_inode":20,"source_ip":"127.0.0.53","source_port":53,"process_pid":0,"process_name":"resolved-dup","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0},
+                                                                       {"file_inode":21,"source_ip":"0.0.0.0","source_port":5353,"process_pid":0,"process_name":"avahi","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0}])");
+
 TEST_F(SyscollectorImpTest, PortsDuplicated)
 {
-    runPortsDuplicatedScan(false, {"created:tcp:631:cupsd", "created:udp:53:resolved", "created:udp:5353:avahi"});
+    runPortsScan(false, DUPLICATED_PORTS, {"created:tcp:631:cupsd", "created:udp:53:resolved", "created:udp:5353:avahi"});
 }
 
 TEST_F(SyscollectorImpTest, PortsAllDuplicated)
 {
-    runPortsDuplicatedScan(true, {"created:tcp:631:cupsd", "created:tcp:22:sshd", "created:udp:53:resolved", "created:udp:5353:avahi"});
+    runPortsScan(true, DUPLICATED_PORTS, {"created:tcp:631:cupsd", "created:tcp:22:sshd", "created:udp:53:resolved", "created:udp:5353:avahi"});
+}
+
+static nlohmann::json tcpPortRow(const int64_t inode, const int port, const int remotePort, const std::string& state,
+                                 const std::string& process)
+{
+    return nlohmann::json
+    {
+        {"file_inode", inode}, {"source_ip", "10.0.0.1"}, {"source_port", port}, {"process_pid", 0},
+        {"process_name", process}, {"network_transport", "tcp"}, {"destination_ip", "10.0.0.2"},
+        {"destination_port", remotePort}, {"host_network_ingress_queue", 0}, {"interface_state", state},
+        {"host_network_egress_queue", 0}
+    };
+}
+
+TEST_F(SyscollectorImpTest, PortsAllSkipsTimeWait)
+{
+    auto ports = nlohmann::json::array();
+    ports.push_back(tcpPortRow(10, 80, 0, "listening", "nginx"));
+    ports.push_back(tcpPortRow(11, 22, 5000, "established", "sshd"));
+    ports.push_back(tcpPortRow(12, 40001, 443, "syn_sent", "curl"));
+    ports.push_back(tcpPortRow(13, 40002, 443, "close_wait", "java"));
+    ports.push_back(tcpPortRow(14, 40003, 443, "fin_wait2", "python"));
+    ports.push_back(tcpPortRow(0, 40004, 443, "time_wait", "outbound"));
+    ports.push_back(tcpPortRow(0, 80, 50000, "time_wait", "inbound"));
+    // Windows reports inode 0: a TIME_WAIT row listed first must not hide the live session sharing its key.
+    ports.push_back(tcpPortRow(0, 445, 50001, "time_wait", "smb-closed"));
+    ports.push_back(tcpPortRow(0, 445, 50002, "established", "smb"));
+    ports.push_back(nlohmann::json::parse(
+                        R"({"file_inode":20,"source_ip":"127.0.0.53","source_port":53,"process_pid":0,"process_name":"resolved","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0})"));
+
+    runPortsScan(true, ports,
+    {
+        "created:tcp:80:nginx", "created:tcp:22:sshd", "created:tcp:40001:curl", "created:tcp:40002:java",
+        "created:tcp:40003:python", "created:tcp:445:smb", "created:udp:53:resolved"
+    });
+}
+
+TEST_F(SyscollectorImpTest, PortsListeningOnlySkipsTimeWait)
+{
+    auto ports = nlohmann::json::array();
+    ports.push_back(tcpPortRow(10, 80, 0, "listening", "nginx"));
+    ports.push_back(tcpPortRow(11, 22, 5000, "established", "sshd"));
+    ports.push_back(tcpPortRow(0, 40004, 443, "time_wait", "outbound"));
+
+    runPortsScan(false, ports, {"created:tcp:80:nginx"});
+}
+
+TEST_F(SyscollectorImpTest, PortsAllNewTimeWaitSetReportsNoChange)
+{
+    auto firstWalk = nlohmann::json::array();
+    firstWalk.push_back(tcpPortRow(11, 22, 5000, "established", "sshd"));
+    firstWalk.push_back(tcpPortRow(0, 40001, 443, "time_wait", "outbound"));
+    firstWalk.push_back(tcpPortRow(0, 40002, 443, "time_wait", "outbound"));
+
+    auto secondWalk = nlohmann::json::array();
+    secondWalk.push_back(tcpPortRow(11, 22, 5000, "established", "sshd"));
+    secondWalk.push_back(tcpPortRow(0, 40003, 443, "time_wait", "outbound"));
+    secondWalk.push_back(tcpPortRow(0, 40004, 443, "time_wait", "outbound"));
+
+    runPortsScan(true, firstWalk, {"created:tcp:22:sshd"}, SYSCOLLECTOR_TEST_DB_PATH);
+    runPortsScan(true, secondWalk, {}, SYSCOLLECTOR_TEST_DB_PATH);
 }
 
 TEST_F(SyscollectorImpTest, sanitizeJsonValues)
