@@ -1,0 +1,20 @@
+- sections:
+    - section: container_security
+      elements:
+        - images:
+            value: ''
+
+    - section: syscheck
+      elements:
+        - disabled:
+            value: 'yes'
+
+    - section: rootcheck
+      elements:
+        - disabled:
+            value: 'yes'
+
+    - section: sca
+      elements:
+        - enabled:
+            value: 'no'

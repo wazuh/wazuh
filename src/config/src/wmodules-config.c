@@ -286,6 +286,103 @@ int Read_SCA(const OS_XML *xml, xml_node *node, void *d1, void *d2)
     return 0;
 }
 
+/* The images module is the one wmodule an <images> section feeds. Repeated sections, in ossec.conf
+ * and in agent.conf, reach the same one. */
+static wmodule *get_container_images_module(wmodule **wmodules)
+{
+    wmodule *cur_wmodule = *wmodules;
+
+    while (cur_wmodule) {
+        if (cur_wmodule->tag && strcmp(cur_wmodule->tag, WM_CONTAINER_IMAGES_CONTEXT.name) == 0) {
+            return cur_wmodule;
+        }
+
+        if (!cur_wmodule->next) {
+            break;
+        }
+
+        cur_wmodule = cur_wmodule->next;
+    }
+
+    if (cur_wmodule) {
+        os_calloc(1, sizeof(wmodule), cur_wmodule->next);
+        return cur_wmodule->next;
+    }
+
+    os_calloc(1, sizeof(wmodule), *wmodules);
+    return *wmodules;
+}
+
+/* Reads the <images> section of <container_security>. The children runtime security reads belong to it
+ * and are stepped over (it only runs on Linux agents and parses its own half of the element); any other
+ * child is reported as an unknown tag, on every platform. */
+int Read_ContainerSecurityImages(const OS_XML *xml, xml_node *node, void *d1, void *d2)
+{
+    wmodule **wmodules = (wmodule**)d1;
+    int agent_cfg = d2 ? *(int *)d2 : 0;
+#ifdef CLIENT
+    (void)agent_cfg;
+#endif
+#ifdef __linux__
+    const bool runtime_supported = true;
+#else
+    const bool runtime_supported = false;
+#endif
+    xml_node **children = OS_GetElementsbyNode(xml, node);
+    int retval = 0;
+
+    if (!children) {
+        return 0;
+    }
+
+    for (int i = 0; children[i]; i++) {
+        wmodule *cur_wmodule;
+        xml_node **images = NULL;
+        int first_reference;
+
+        if (!children[i]->element) {
+            merror(XML_ELEMNULL);
+            retval = OS_INVALID;
+            break;
+        }
+
+        if (strcmp(children[i]->element, "images") != 0) {
+            wm_container_images_skip_security_tag(children[i]->element, runtime_supported);
+            continue;
+        }
+
+        cur_wmodule = get_container_images_module(wmodules);
+        images = OS_GetElementsbyNode(xml, children[i]);
+        first_reference = cur_wmodule->data ? ((wm_container_images_t *)cur_wmodule->data)->references_count : 0;
+#ifdef CLIENT
+        if (wm_container_images_read(xml, images, cur_wmodule) < 0) {
+            retval = OS_INVALID;
+        } else {
+            wm_container_images_bind_local(xml, children, cur_wmodule->data, first_reference);
+        }
+#else
+        // The manager does not run the module, but it must still validate a block pushed
+        // through a shared agent.conf instead of accepting it and letting the agent be
+        // the one to reject it.
+        if (agent_cfg) {
+            if (wm_container_images_read(xml, images, cur_wmodule) < 0) {
+                retval = OS_INVALID;
+            } else {
+                wm_container_images_bind_local(xml, children, cur_wmodule->data, first_reference);
+            }
+        }
+#endif
+        OS_ClearNode(images);
+
+        if (retval == OS_INVALID) {
+            break;
+        }
+    }
+
+    OS_ClearNode(children);
+    return retval;
+}
+
 int Read_AGENT_INFO(const OS_XML* xml, xml_node* node, void* d1)
 {
     mdebug1("Read_AGENT_INFO: Starting to read configuration for node '%s'", node->element);

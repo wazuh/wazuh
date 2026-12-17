@@ -1,7 +1,9 @@
 full_filename,owner_name,group_name,mode,type,prot_permissions,size_bytes,size_error
 /var/ossec/var/selinux/wazuh.pp,root,wazuh,640,file,-rw-r-----,3199,0.1
+/var/ossec/bin/wazuh-syscheckd,root,root,750,file,-rwxr-x---,800232,0.1
 /var/ossec/bin/wazuh-syscheckd,root,root,750,file,-rwxr-x---,809272,0.1
-/var/ossec/bin/wazuh-execd,root,root,750,file,-rwxr-x---,586440,0.1
+/var/ossec/bin/wazuh-execd,root,root,750,file,-rwxr-x---,645392,0.1
+/var/ossec/bin/wazuh-agent-keystore,root,root,750,file,-rwxr-x---,182400,0.1
 /var/ossec/bin/wazuh-logcollector,root,root,750,file,-rwxr-x---,686520,0.1
 /var/ossec/bin/wazuh-control,root,root,750,file,-rwxr-x---,31609,0.1
 /var/ossec/bin/manage_agents,root,root,750,file,-rwxr-x---,194680,0.1
@@ -20,6 +22,7 @@ full_filename,owner_name,group_name,mode,type,prot_permissions,size_bytes,size_e
 /var/ossec/lib/rt_file.bpf.o,root,wazuh,750,file,-rwxr-x---,1562584,0.1
 /var/ossec/lib/libstdc++.so.6,root,wazuh,750,file,-rwxr-x---,2530376,0.1
 /var/ossec/lib/libsyscollector.so,root,wazuh,750,file,-rwxr-x---,1213288,0.1
+/var/ossec/lib/libcontainer_images.so,root,wazuh,750,file,-rwxr-x---,2182800,0.5
 /var/ossec/lib/libsca.so,root,wazuh,750,file,-rwxr-x---,972792,0.1
 /var/ossec/lib/libagent_info.so,root,wazuh,750,file,-rwxr-x---,415824,0.1
 /var/ossec/lib/libagent_metadata.so,root,wazuh,750,file,-rwxr-x---,14224,0.1
