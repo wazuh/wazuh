@@ -18,7 +18,8 @@
                 "permissions": "-rw-rw-r--",
                 "size": 1500,
                 "uid": "0",
-                "owner": "fakeUserModified"
+                "owner": "fakeUserModified",
+                "container_id": ""
             }
         ]
     }

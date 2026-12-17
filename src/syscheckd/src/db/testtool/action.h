@@ -153,7 +153,7 @@ struct UpdateFileAction final : public IAction
         catch (const std::exception& e)
         {
             std::cout << "Error updating file: "
-                      << value.at("data").get_ref<const std::string&>() << std::endl;
+                      << e.what() << std::endl;
         }
 
         std::stringstream oFileName;
