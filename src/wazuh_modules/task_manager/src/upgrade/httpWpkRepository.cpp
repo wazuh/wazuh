@@ -89,6 +89,50 @@ namespace task_manager::upgrade
         return userAgent;
     }
 
+    std::string
+    HttpWpkRepository::describeFailure(const std::string& url, const std::string& reason, const long httpStatus)
+    {
+        std::string text {"Request to the WPK repository failed for '" + url + "'"};
+        if (httpStatus >= 100)
+        {
+            text.append(": HTTP ").append(std::to_string(httpStatus));
+        }
+        else if (!reason.empty())
+        {
+            text.append(": ").append(reason);
+        }
+        else
+        {
+            text.append(": no answer");
+        }
+        return text.append(".");
+    }
+
+    bool HttpWpkRepository::mayReportFailure()
+    {
+        const auto now {
+            std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count()};
+        auto next {m_nextFailureLog.load()};
+        return now >= next && m_nextFailureLog.compare_exchange_strong(next, now + FAILURE_LOG_INTERVAL.count());
+    }
+
+    void HttpWpkRepository::reportFailure(const std::string& url, const std::string& reason, const long httpStatus)
+    {
+        const auto text {describeFailure(url, reason, httpStatus)};
+        if (mayReportFailure())
+        {
+            LOGFN_WARN(upgradeLogFn(),
+                       "%s Further failures are not reported for %jd seconds.",
+                       text.c_str(),
+                       static_cast<std::intmax_t>(FAILURE_LOG_INTERVAL.count()));
+        }
+        else
+        {
+            LOGFN_DEBUG1(upgradeLogFn(), "%s", text.c_str());
+        }
+    }
+
     bool HttpWpkRepository::hasCaBundle() const
     {
         return !m_caBundle.empty();
@@ -107,6 +151,7 @@ namespace task_manager::upgrade
         {
             // Refused rather than sent unverified. See the header: the digest this file carries is
             // the only thing standing between us and an attacker-supplied WPK.
+            reportFailure(url, "no CA bundle was found on this host to verify the repository with", 0);
             return result;
         }
 
@@ -114,6 +159,7 @@ namespace task_manager::upgrade
         const HttpURL target {url};
 
         std::string received;
+        std::string reason;
         bool failed {false};
 
         HTTPRequest::instance().get(
@@ -121,9 +167,10 @@ namespace task_manager::upgrade
             PostRequestParameters {
                 .onSuccess = [&received](const std::string& response) { received = response; },
                 .onError =
-                    [&failed, &result](const std::string&, const long responseCode, const std::string&)
+                    [&failed, &result, &reason](const std::string& cause, const long responseCode, const std::string&)
                 {
                     failed = true;
+                    reason = cause;
                     result.httpStatus = static_cast<int>(responseCode);
                 }},
             ConfigurationParameters {.timeout = static_cast<long>(m_options.versionsTimeout.count()),
@@ -145,6 +192,10 @@ namespace task_manager::upgrade
             // not spend a retry, or log an error, for the former.
             result.aborted = true;
         }
+        else
+        {
+            reportFailure(url, reason, result.httpStatus);
+        }
 
         return result;
     }
@@ -161,12 +212,14 @@ namespace task_manager::upgrade
 
         if (m_caBundle.empty())
         {
+            reportFailure(url, "no CA bundle was found on this host to verify the repository with", 0);
             return result;
         }
 
         const auto secure {SecureCommunication::builder().caRootCertificate(m_caBundle)};
         const HttpURL target {url};
 
+        std::string reason;
         bool failed {false};
 
         // download() writes straight to outputFile and reports nothing on success, so "no error was
@@ -175,9 +228,10 @@ namespace task_manager::upgrade
             RequestParameters {.url = target, .secureCommunication = secure},
             PostRequestParameters {
                 .onError =
-                    [&failed, &result](const std::string&, const long responseCode, const std::string&)
+                    [&failed, &result, &reason](const std::string& cause, const long responseCode, const std::string&)
                 {
                     failed = true;
+                    reason = cause;
                     result.httpStatus = static_cast<int>(responseCode);
                 },
                 .outputFile = destPath},
@@ -215,6 +269,10 @@ namespace task_manager::upgrade
         else if (!shouldRunFlag().load() || stop.stopRequested())
         {
             result.aborted = true;
+        }
+        else
+        {
+            reportFailure(url, reason, result.httpStatus);
         }
 
         return result;

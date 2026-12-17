@@ -50,6 +50,9 @@ int main(int argc, char **argv)
     /* Set the name */
     OS_SetName(ARGV0);
 
+    /* The findings are for whoever runs the tool, not for the manager's log */
+    w_logging_stderr_only();
+
     /* Define current working directory */
     char * home_path = w_homedir(argv[0]);
     if (chdir(home_path) == -1) {

@@ -546,6 +546,26 @@ static void test_show_token_from_arg_file_and_stdin(void **state) {
     streams_close(&s);
     assert_frozen_description(s.out_buf);
     streams_free(&s);
+
+    // A relative --token-file is read from the directory the command was run in, not from the
+    // one the process changed to.
+    char *relative[] = {"authd", "--show-token", "--token-file", path + strlen("/tmp/")};
+    streams_open(&s);
+    assert_int_equal(parse_argv(&opts, s.err, 4, relative), 1);
+    opts.caller_cwd = "/tmp";
+    assert_int_equal(w_token_cli_run(&opts, stdin, s.out, s.err), 0);
+    streams_close(&s);
+    assert_frozen_description(s.out_buf);
+    streams_free(&s);
+
+    // Without that directory the path is tried as given, and the failure names it.
+    streams_open(&s);
+    assert_int_equal(parse_argv(&opts, s.err, 4, relative), 1);
+    opts.caller_cwd = "/nonexistent-directory";
+    assert_int_equal(w_token_cli_run(&opts, stdin, s.out, s.err), 1);
+    streams_close(&s);
+    assert_non_null(strstr(s.err_buf, "cannot read"));
+    streams_free(&s);
     unlink(path);
 
     // stdin (a pipe): the same.

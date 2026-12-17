@@ -68,6 +68,7 @@ typedef struct {
     /* --show-token */
     const char *token_text;        /**< --show-token=<token> */
     const char *token_file;        /**< --token-file <path>; when neither is given, stdin */
+    const char *caller_cwd;        /**< Directory a relative --token-file is read from; NULL: the process's own */
 } token_cli_opts_t;
 
 /** The long options main() appends to its getopt_long() table. Ids start at 256. */

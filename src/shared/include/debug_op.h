@@ -100,6 +100,14 @@ void _mlerror_exit(const int level, const char * file, int line, const char * fu
  */
 void w_logging_init();
 
+/**
+ * @brief Send every log line of this process to stderr only.
+ *
+ * For command-line tools that report to their caller: the log files are neither opened nor
+ * written, and the logging configuration is not read. Call it before the first log line.
+ */
+void w_logging_stderr_only(void);
+
 /* Function to read the logging format configuration */
 void os_logging_config();
 cJSON *getLoggingConfig(void);

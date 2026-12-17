@@ -346,6 +346,10 @@ int main(int argc, char **argv)
     // Define current working directory
     char * home_path = w_homedir(argv[0]);
 
+    /* The directory the command was run in: a relative --token-file is read from it. */
+    static char caller_cwd[PATH_MAX + 1];
+    bool caller_cwd_known = getcwd(caller_cwd, sizeof(caller_cwd)) != NULL;
+
     /* Change working directory */
     if (chdir(home_path) == -1) {
         merror_exit(CHDIR_ERROR, home_path, errno, strerror(errno));
@@ -480,6 +484,7 @@ int main(int argc, char **argv)
          * drops privileges. Access to the socket is what authorises the caller, and the cwd is
          * already the manager home (chdir above), so the relative socket path resolves. */
         if (token_opts.requested) {
+            token_opts.caller_cwd = caller_cwd_known ? caller_cwd : NULL;
             exit(w_token_cli_run(&token_opts, stdin, stdout, stderr));
         }
 
