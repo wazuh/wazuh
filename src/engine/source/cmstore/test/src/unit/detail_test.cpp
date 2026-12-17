@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <gtest/gtest.h>
 
+#include <string>
+
+#include <fmt/format.h>
+
 #include <base/utils/generator.hpp>
 #include <cmstore/detail.hpp>
 
@@ -154,4 +158,120 @@ TEST(DetailTest, DecoderNormalizeBlockWithOneParseKeyIsKept)
     EXPECT_TRUE(adapted.exists("/normalize/0/parse|event.original"));
     EXPECT_TRUE(adapted.exists("/normalize/0/map"));
     EXPECT_TRUE(adapted.exists("/normalize/0/check"));
+}
+
+namespace
+{
+// Runs an adapter and returns what it refused with, or an empty string when it accepted the document
+template<typename Adapter>
+std::string refusal(Adapter&& adapter)
+{
+    try
+    {
+        adapter();
+    }
+    catch (const std::runtime_error& e)
+    {
+        return e.what();
+    }
+    return {};
+}
+} // namespace
+
+// A key the asset type does not take is refused instead of dropped: the stored asset would do less than
+// the one that was written.
+TEST(DetailTest, FilterWithAStageItDoesNotTakeIsRefused)
+{
+    for (const auto* stage : {R"s("normalize": [{"map": [{"event.kind": "event"}]}])s",
+                              R"s("parse|event.original": ["<event.action>"])s",
+                              R"s("chek": "exists($event.original)")s"})
+    {
+        const json::Json filter {fmt::format(R"json({{
+            "name": "filter/extra/0", "id": "f1", "enabled": true, "type": "pre-filter",
+            "metadata": {{"title": "t"}}, "check": "exists($event.original)", {}
+        }})json",
+                                             stage)
+                                     .c_str()};
+
+        const auto error = refusal([&]() { cm::store::detail::adaptFilter(filter); });
+        EXPECT_NE(error.find("Filter document has the unsupported key"), std::string::npos) << stage << ": " << error;
+        EXPECT_NE(error.find("supported: name, id, enabled, type, metadata, parents, definitions, check"),
+                  std::string::npos)
+            << error;
+    }
+}
+
+TEST(DetailTest, FilterWithItsOwnKeysIsKept)
+{
+    const json::Json filter {R"json({
+        "name": "filter/plain/0", "id": "f1", "enabled": true, "type": "post-filter",
+        "metadata": {"title": "t"}, "definitions": {"A": "b"}, "check": "exists($event.original)"
+    })json"};
+
+    json::Json adapted;
+    ASSERT_NO_THROW(adapted = cm::store::detail::adaptFilter(filter));
+    EXPECT_TRUE(adapted.exists("/check"));
+    EXPECT_FALSE(adapted.exists("/metadata"));
+}
+
+TEST(DetailTest, DecoderWithAnUnknownKeyIsRefused)
+{
+    const json::Json topLevel {R"json({
+        "name": "decoder/extra/0", "enabled": true, "outputs": [{"file": {}}]
+    })json"};
+    EXPECT_NE(refusal([&]() { cm::store::detail::adaptDecoder(topLevel); })
+                  .find("Decoder document has the unsupported key 'outputs'"),
+              std::string::npos);
+
+    const json::Json block {R"json({
+        "name": "decoder/extra/0", "enabled": true,
+        "normalize": [{"map": [{"event.kind": "event"}], "mapp": [{"event.type": "info"}]}]
+    })json"};
+    const auto error = refusal([&]() { cm::store::detail::adaptDecoder(block); });
+    EXPECT_NE(error.find("Decoder normalize block has the unsupported key 'mapp'"), std::string::npos) << error;
+    EXPECT_NE(error.find("supported: check, map, parse|<field>"), std::string::npos) << error;
+}
+
+TEST(DetailTest, OutputWithAnUnknownKeyIsRefused)
+{
+    const json::Json topLevel {R"json({
+        "name": "output/extra/0", "enabled": true, "check": "exists($event.original)",
+        "outputs": [{"file": {"path": "/tmp/x"}}]
+    })json"};
+    EXPECT_NE(refusal([&]() { cm::store::detail::adaptOutput(topLevel); })
+                  .find("Output document has the unsupported key 'check'"),
+              std::string::npos);
+
+    const json::Json branch {R"json({
+        "name": "output/extra/0", "enabled": true,
+        "outputs": [{"first_of": [{"check": "exists($a)", "then": [{"file": {}}], "else": [{"file": {}}]}]}]
+    })json"};
+    EXPECT_NE(refusal([&]() { cm::store::detail::adaptOutput(branch); })
+                  .find("Output first_of branch has the unsupported key 'else'"),
+              std::string::npos);
+}
+
+// Content synchronized from the indexer and the output files keep the tolerant reading
+TEST(DetailTest, TolerantReadingDropsTheUnknownKey)
+{
+    const json::Json filter {R"json({
+        "name": "filter/extra/0", "id": "f1", "enabled": true, "type": "pre-filter",
+        "check": "exists($event.original)", "date": "2025-10-06T13:32:19Z"
+    })json"};
+    json::Json adapted;
+    ASSERT_NO_THROW(adapted = cm::store::detail::adaptFilter(filter, /*strictKeys:*/ false));
+    EXPECT_FALSE(adapted.exists("/date"));
+
+    const json::Json decoder {R"json({
+        "name": "decoder/extra/0", "enabled": true, "author": "a",
+        "normalize": [{"map": [{"event.kind": "event"}], "note": "n"}]
+    })json"};
+    ASSERT_NO_THROW(adapted = cm::store::detail::adaptDecoder(decoder, /*strictKeys:*/ false));
+    EXPECT_FALSE(adapted.exists("/author"));
+    EXPECT_FALSE(adapted.exists("/normalize/0/note"));
+
+    const json::Json output {R"json({
+        "name": "output/extra/0", "enabled": true, "check": "exists($a)", "outputs": [{"file": {}}]
+    })json"};
+    EXPECT_NO_THROW(cm::store::detail::adaptOutput(output, /*strictKeys:*/ false));
 }

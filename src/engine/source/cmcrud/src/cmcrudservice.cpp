@@ -433,7 +433,8 @@ void CrudService::importNamespace(const cm::store::NamespaceId& nsId,
 
     for (const auto& jdec : decoders)
     {
-        auto assetJson = store::detail::adaptDecoder(jdec);
+        // A synchronized space (soft validation) keeps the tolerant reading: an unknown key is dropped
+        auto assetJson = store::detail::adaptDecoder(jdec, /*strictKeys:*/ !softValidation);
         auto name = assetNameFromJson(assetJson);
         const auto resourceStr = cm::store::resourceTypeToString(cm::store::ResourceType::DECODER);
 
@@ -452,7 +453,7 @@ void CrudService::importNamespace(const cm::store::NamespaceId& nsId,
 
     for (const auto& jfilt : filters)
     {
-        auto assetJson = store::detail::adaptFilter(jfilt);
+        auto assetJson = store::detail::adaptFilter(jfilt, /*strictKeys:*/ !softValidation);
         auto name = assetNameFromJson(assetJson);
         const auto resourceStr = cm::store::resourceTypeToString(cm::store::ResourceType::FILTER);
 
