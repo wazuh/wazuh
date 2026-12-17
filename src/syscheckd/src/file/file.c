@@ -261,6 +261,10 @@ STATIC void transaction_callback(ReturnTypeCallback resultType,
 
     callback_ctx *txn_context = (callback_ctx *) user_data;
 
+    if (resultType == MAX_ROWS) {
+        __atomic_store_n(&txn_context->max_rows_hit, true, __ATOMIC_RELAXED);
+    }
+
     // In case of deletions, entry is NULL, so we need to get the path from the json event
     if (txn_context->entry == NULL) {
         if (json_path = cJSON_GetObjectItem(result_json, "path"), json_path == NULL) {
@@ -1652,9 +1656,9 @@ STATIC void reconcile_failed_paths_with_pending_sync(OSList *failed_paths, OSLis
     free(nodes_to_remove);
 }
 
-void fim_file_scan() {
+bool fim_file_scan() {
     if (fim_shutdown_process_on()) {
-        return;
+        return false;
     }
 
     OSListNode *node_it;
@@ -1664,7 +1668,7 @@ void fim_file_scan() {
     // but we have data in the database, we need to send DataClean for files index
     if (syscheck.directories == NULL || OSList_GetFirstNode(syscheck.directories) == NULL) {
         if (fim_shutdown_process_on()) {
-            return;
+            return false;
         }
 
         int files_count = fim_db_get_count_file_entry();
@@ -1702,24 +1706,25 @@ void fim_file_scan() {
                 mdebug1("Sync protocol not initialized, cannot send DataClean notification for files.");
             }
         }
-        return;
+        return false;
     }
 
     OSList* failed_paths = OSList_Create();
     if (!failed_paths) {
         merror("Failed to create failed_paths list for schema validation cleanup");
-        return;
+        return false;
     }
     OSList_SetFreeDataPointer(failed_paths, (void (*)(void *))free);
 
     event_data_t evt_data = { .report_event = true, .mode = FIM_SCHEDULED, .w_evt = NULL };
+    bool files_refused = false;
 
     // Initialize pending sync updates list for sync flag updates after transaction commit
     OSList *pending_sync_updates = OSList_Create();
     if (!pending_sync_updates) {
         merror("Failed to create pending sync updates list");
         OSList_Destroy(failed_paths);
-        return;
+        return false;
     }
     OSList_SetFreeDataPointer(pending_sync_updates, free_pending_sync_item);
 
@@ -1741,7 +1746,7 @@ void fim_file_scan() {
         w_mutex_unlock(&syscheck.fim_scan_mutex);
         OSList_Destroy(failed_paths);
         OSList_Destroy(pending_sync_updates);
-        return;
+        return false;
     }
 
     TXN_HANDLE db_transaction_handle = fim_db_transaction_start(FIMDB_FILE_TXN_TABLE, transaction_callback, &txn_ctx);
@@ -1750,7 +1755,7 @@ void fim_file_scan() {
         w_mutex_unlock(&syscheck.fim_scan_mutex);
         OSList_Destroy(failed_paths);
         OSList_Destroy(pending_sync_updates);
-        return;
+        return false;
     }
 
     w_rwlock_rdlock(&syscheck.directories_lock);
@@ -1793,6 +1798,9 @@ void fim_file_scan() {
     } else {
         fim_db_transaction_deleted_rows(db_transaction_handle, transaction_callback, &txn_ctx);
 
+        // Read once deleted_rows has drained the pending row callbacks
+        files_refused = __atomic_load_n(&txn_ctx.max_rows_hit, __ATOMIC_RELAXED);
+
         // #38608: see reconcile_failed_paths_with_pending_sync()'s doc comment for why this
         // has to run before either list is consumed below.
         reconcile_failed_paths_with_pending_sync(failed_paths, pending_sync_updates);
@@ -1812,4 +1820,6 @@ void fim_file_scan() {
 
     // Cleanup pending sync updates list
     OSList_Destroy(pending_sync_updates);
+
+    return files_refused;
 }
