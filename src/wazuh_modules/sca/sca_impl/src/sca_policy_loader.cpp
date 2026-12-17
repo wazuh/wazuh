@@ -48,6 +48,7 @@ std::vector<std::unique_ptr<ISCAPolicy>> SCAPolicyLoader::LoadPolicies(const int
     nlohmann::json policiesAndChecks;
     policiesAndChecks["policies"] = nlohmann::json::array();
     policiesAndChecks["checks"] = nlohmann::json::array();
+    bool hasFailedPolicy = false;
 
     for (const auto& pol : m_customPoliciesPaths)
     {
@@ -65,11 +66,13 @@ std::vector<std::unique_ptr<ISCAPolicy>> SCAPolicyLoader::LoadPolicies(const int
                 }
                 else if (!parser.SkippedAsDuplicate())
                 {
+                    hasFailedPolicy = true;
                     LoggingHelper::getInstance().log(LOG_WARNING, "Failed to parse policy from  " + pol.path);
                 }
             }
             catch (const std::exception& e)
             {
+                hasFailedPolicy = true;
                 LoggingHelper::getInstance().log(LOG_WARNING, "Failed to parse policy from  " + pol.path + ": " + e.what());
             }
         }
@@ -81,7 +84,7 @@ std::vector<std::unique_ptr<ISCAPolicy>> SCAPolicyLoader::LoadPolicies(const int
 
     if (!policiesAndChecks["policies"].empty() && !policiesAndChecks["checks"].empty())
     {
-        SyncPoliciesAndReportDelta(policiesAndChecks, createEvents);
+        SyncPoliciesAndReportDelta(policiesAndChecks, createEvents, !hasFailedPolicy);
     }
     else
     {
@@ -91,14 +94,16 @@ std::vector<std::unique_ptr<ISCAPolicy>> SCAPolicyLoader::LoadPolicies(const int
     return policies;
 }
 
-void SCAPolicyLoader::SyncPoliciesAndReportDelta(const nlohmann::json& data, const CreateEventsFunc& createEvents) const
+void SCAPolicyLoader::SyncPoliciesAndReportDelta(const nlohmann::json& data,
+                                                 const CreateEventsFunc& createEvents,
+                                                 const bool pruneDeleted) const
 {
     std::unordered_map<std::string, nlohmann::json> modifiedPoliciesMap;
     std::unordered_map<std::string, nlohmann::json> modifiedChecksMap;
 
     if (data.contains("policies") && data.at("policies").is_array())
     {
-        modifiedPoliciesMap = SyncWithDBSync(data["policies"], SCA_POLICY_TABLE_NAME);
+        modifiedPoliciesMap = SyncWithDBSync(data["policies"], SCA_POLICY_TABLE_NAME, pruneDeleted);
     }
     else
     {
@@ -108,7 +113,7 @@ void SCAPolicyLoader::SyncPoliciesAndReportDelta(const nlohmann::json& data, con
 
     if (data.contains("checks") && data.at("checks").is_array())
     {
-        modifiedChecksMap = SyncWithDBSync(data["checks"], SCA_CHECK_TABLE_NAME);
+        modifiedChecksMap = SyncWithDBSync(data["checks"], SCA_CHECK_TABLE_NAME, pruneDeleted);
 
         for (auto& check : modifiedChecksMap)
         {
@@ -181,7 +186,8 @@ void SCAPolicyLoader::SyncPoliciesAndReportDelta(const nlohmann::json& data, con
 }
 
 std::unordered_map<std::string, nlohmann::json> SCAPolicyLoader::SyncWithDBSync(const nlohmann::json& data,
-                                                                                const std::string& tableName) const
+                                                                                const std::string& tableName,
+                                                                                const bool pruneDeleted) const
 {
     static std::unordered_map<std::string, nlohmann::json> modifiedDataMap;
     modifiedDataMap.clear();
@@ -255,7 +261,11 @@ std::unordered_map<std::string, nlohmann::json> SCAPolicyLoader::SyncWithDBSync(
             input["options"]["return_old_data"] = true;
 
             txn.syncTxnRow(input);
-            txn.getDeletedRows(callback);
+
+            if (pruneDeleted)
+            {
+                txn.getDeletedRows(callback);
+            }
         }
 
         // LCOV_EXCL_STOP
