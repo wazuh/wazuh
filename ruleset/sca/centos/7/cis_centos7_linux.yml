@@ -7761,10 +7761,10 @@ checks:
         name:
           - "Disable or Modify Linux Audit System Log"
           - "Clear Linux or Mac System Logs"
-    condition: all
+    condition: any
     rules:
-      - 'f:/etc/rsyslog.conf -> r:^\[^#\]\s*\S+.\\*\s+@'
-      - 'd:/etc/rsyslog.d/ -> r:.*\.conf -> r:^\[^#\]\s*\S+.\*\s+@'
+      - 'f:/etc/rsyslog.conf -> r:^[^#]\s*\S+\s+@'
+      - 'd:/etc/rsyslog.d -> r:\.conf$ -> r:^[^#]\s*\S+\s+@'
 
   # 4.2.1.6 Ensure remote rsyslog messages are only accepted on designated log hosts. (Manual)
   - id: 6138
@@ -7840,10 +7840,10 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'not f:/etc/rsyslog.conf -> r:^#$ModLoad\s*\t*imtcp'
-      - 'not d:/etc/rsyslog.d/*.conf -> r:^#$ModLoad\s*\t*imtcp'
-      - 'not f:/etc/rsyslog.conf -> r:^#$InputTCPServerRun\s*\t*514'
-      - 'not d:/etc/rsyslog.d/*.conf -> r:^#$InputTCPServerRun\s*\t*514'
+      - 'not f:/etc/rsyslog.conf -> r:^\s*\$ModLoad\s+imtcp'
+      - 'not d:/etc/rsyslog.d -> r:\.conf$ -> r:^\s*\$ModLoad\s+imtcp'
+      - 'not f:/etc/rsyslog.conf -> r:^\s*\$InputTCPServerRun\s+514'
+      - 'not d:/etc/rsyslog.d -> r:\.conf$ -> r:^\s*\$InputTCPServerRun\s+514'
 
   ###############################################
   # 4.2 Configure journald

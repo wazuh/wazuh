@@ -4051,7 +4051,7 @@ checks:
     condition: all
     rules:
       - "f:/usr/lib/ntp/ntp-systemd-wrapper -> r:^RUNASUSER=ntp"
-      - "c:ps -ef -> r: ^ntp"
+      - "c:ps -ef -> r:^ntp"
 
   # 2.1.4.4 Ensure ntp is enabled and running. (Automated)
   - id: 2562
@@ -7994,7 +7994,7 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> r:^\s*maxstartups\s+10:30:60'
-      - 'not f:/etc/ssh/sshd_config -> r:^\s*maxstartups\s+(((1\[1-9\]|\[1-9\]\[0-9\]\[0-9\]\+):(\[0-9\]\+):(\[0-9\]\+))|((\[0-9\]\+):(3\[1-9\]|\[4-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+):(\[0-9\]\+))|((\[0-9\]\+):(\[0-9\]\+):(6\[1-9\]|\[7-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+)))'
+      - 'not f:/etc/ssh/sshd_config -> r:^\s*maxstartups\s+(((1[1-9]|[1-9][0-9][0-9]+):([0-9]+):([0-9]+))|(([0-9]+):(3[1-9]|[4-9][0-9]|[1-9][0-9][0-9]+):([0-9]+))|(([0-9]+):([0-9]+):(6[1-9]|[7-9][0-9]|[1-9][0-9][0-9]+)))'
 
   # 4.2.20 Ensure SSH LoginGraceTime is set to one minute or less. (Automated)
   - id: 2634
@@ -8043,7 +8043,7 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:logingracetime\s*\t*(\d+) compare <= 60 && n:LoginGraceTime\s*\t*(\d+) compare != 0'
-      - 'not f:/etc/ssh/sshd_config -> r:\s*LoginGraceTime\s+(0|6\[1-9\]|\[7-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+|\[^1\]m)'
+      - 'not f:/etc/ssh/sshd_config -> r:^\s*LoginGraceTime\s+(0|6[1-9]|[7-9][0-9]|[1-9][0-9][0-9]+|[^1]m)'
 
   # 4.2.21 Ensure SSH MaxSessions is set to 10 or less. (Automated)
   - id: 2635
@@ -8088,7 +8088,7 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:^\s*maxsessions\s+(\d+) compare <= 10'
-      - 'not f:/etc/ssh/sshd_config -> r:^\s*MaxSessions\s+(1\[1-9\]|\[2-9\]\[0-9\]|\[1-9\]\[0-9\]\[0-9\]\+)'
+      - 'not f:/etc/ssh/sshd_config -> r:^\s*MaxSessions\s+(1[1-9]|[2-9][0-9]|[1-9][0-9][0-9]+)'
 
   # 4.2.22 Ensure SSH Idle Timeout Interval is configured. (Automated)
   - id: 2636

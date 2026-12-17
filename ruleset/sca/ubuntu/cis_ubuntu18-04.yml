@@ -1513,8 +1513,8 @@ checks:
           - "Modify Authentication Process"
     condition: all
     rules:
-      - 'f:/usr/sbin/grub-mkconfig -> r:if \[ "x${grub_cfg}" != "x" \]; then'
-      - "f:/usr/sbin/grub-mkconfig -> r:chmod 400 ${grub_cfg}\\.new && r:true"
+      - 'f:/usr/sbin/grub-mkconfig -> r:if \[ "x\$\{grub_cfg\}" != "x" \]; then'
+      - "f:/usr/sbin/grub-mkconfig -> r:chmod 400 \\$\\{grub_cfg\\}\\.new && r:true"
 
   # 1.4.2 Ensure bootloader password is set (Automated)
   - id: 18528
