@@ -30,7 +30,13 @@ test_configuration = load_configuration_template(config_path, test_configuration
 
 daemons_handler_configuration = {'all_daemons': True}
 
-local_internal_options = {REMOTED_DEBUG: '2'}
+# Interval in seconds between two scans of the shared files, set on the manager under test.
+shared_reload = 10
+# The lines remoted logs, at debug level 2, when a scan of the shared files starts and when it ends.
+scan_start_log = b'Updating shared files.'
+scan_end_log = b'End updating shared files.'
+
+local_internal_options = {REMOTED_DEBUG: '2', 'remoted.shared_reload': str(shared_reload)}
 
 # Variables
 group_path = os.path.join(SHARED_CONFIGURATIONS_PATH, 'same_second_group')
@@ -38,8 +44,6 @@ agent_conf_path = os.path.join(group_path, 'agent.conf')
 merged_mg_path = os.path.join(group_path, 'merged.mg')
 agent_conf_template = ('<agent_config><localfile><log_format>syslog</log_format>'
                        '<location>/tmp/same-second-{marker}.log</location></localfile></agent_config>\n')
-# Interval between two scans of the shared files: the default of remoted.shared_reload.
-shared_reload = 10
 # Two scans of the shared files, plus a margin.
 merged_timeout = 3 * shared_reload
 
@@ -109,7 +113,7 @@ def scans_in_log():
     """Count, in one reading of the log, the scans of the shared files remoted started and finished."""
     with open(WAZUH_LOG_PATH, 'rb') as f:
         log = f.read()
-    return log.count(b'Updating shared files.'), log.count(b'End updating shared files.')
+    return log.count(scan_start_log), log.count(scan_end_log)
 
 
 def wait_between_two_scans():
@@ -188,7 +192,9 @@ def test_merged_mg_same_second_rewrite(test_configuration, test_metadata, config
     # scan finishes, so the next one is a whole remoted.shared_reload away and only sees the file in its final
     # state; the log tells whether one started in between anyway.
     scans_started = wait_between_two_scans()
-    assert scans_started is not None, 'remoted did not log another scan of the shared files'
+    assert scans_started is not None, \
+        (f'remoted logged no scan of the shared files in {merged_timeout} s: the test reads the lines '
+         f'"{scan_start_log.decode()}" and "{scan_end_log.decode()}", written with {REMOTED_DEBUG}=2')
     one_second = 1_000_000_000
     second_content = agent_conf_template.format(marker='2' if test_metadata['same_size'] else '2-longer')
     second_mtime_ns = first.st_mtime_ns

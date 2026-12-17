@@ -3386,6 +3386,15 @@ void test_validate_shared_files_invalid_not_modified(void **state)
     assert_int_equal(validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1), 1);
 }
 
+static file_time *added_file;
+
+/* For expect_check() on the data of a hash table insertion: keeps it for the test to look at */
+static int keep_added_file(const LargestIntegralType value, const LargestIntegralType check_data) {
+    (void) check_data;
+    added_file = (file_time *)(uintptr_t) value;
+    return 1;
+}
+
 void test_validate_shared_files_valid_file(void **state)
 {
     FILE * finalfp = (FILE *)5;
@@ -3400,7 +3409,10 @@ void test_validate_shared_files_valid_file(void **state)
     expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
-    struct stat stat_buf = { .st_mode = S_IFREG };
+    struct stat stat_buf = { .st_mode = S_IFREG,
+                             .st_mtim = { .tv_sec = 10000, .tv_nsec = 500 },
+                             .st_size = 20,
+                             .st_ino = 7 };
     expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
@@ -3416,14 +3428,27 @@ void test_validate_shared_files_valid_file(void **state)
     expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
-    OSHash_Add_ex_check_data = 0;
+    added_file = NULL;
+    OSHash_Add_ex_check_data = 1;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
     expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-file");
-    will_return(__wrap_OSHash_Add_ex, 1);
-
-    expect_any(__wrap__merror, formatted_msg);
+    expect_check(__wrap_OSHash_Add_ex, data, keep_added_file, 0);
+    will_return(__wrap_OSHash_Add_ex, 2);
 
     validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
+
+    OSHash_Add_ex_check_data = 0;
+
+    // The group's file is recorded with the whole stamp the next scan compares
+    assert_non_null(added_file);
+    assert_string_equal(added_file->name, SHAREDCFG_DIR "/test_default/test-file");
+    assert_int_equal(added_file->stamp.m_time.tv_sec, 10000);
+    assert_int_equal(added_file->stamp.m_time.tv_nsec, 500);
+    assert_int_equal(added_file->stamp.size, 20);
+    assert_int_equal(added_file->stamp.inode, 7);
+
+    os_free(added_file->name);
+    os_free(added_file);
 }
 
 void test_validate_shared_files_stat_error(void **state)
@@ -3641,15 +3666,6 @@ void test_validate_shared_files_invalid_file_recorded(void **state)
 
     os_free(recorded);
     teardown_hashmap(NULL);
-}
-
-static file_time *added_file;
-
-/* For expect_check() on the data of a hash table insertion: keeps it for the test to look at */
-static int keep_added_file(const LargestIntegralType value, const LargestIntegralType check_data) {
-    (void) check_data;
-    added_file = (file_time *)(uintptr_t) value;
-    return 1;
 }
 
 void test_ftime_add_stores_name_and_stamp(void **state)
