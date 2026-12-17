@@ -197,7 +197,9 @@ SQLite's temporary files (large sorts, `VACUUM`) go to the installation director
 
 Each backup is written with SQLite's `VACUUM INTO` after committing the open transaction, then
 gzip-compressed, as `backup/db/global.db-backup-<YYYY-MM-DD-hh:mm:ss>.gz`. A backup taken before a
-restore has the suffix `-pre_restore` before `.gz`.
+restore has the suffix `-pre_restore` before `.gz`. A backup taken in the same second as an existing
+one keeps its own file: a counter is added before `.gz` (`…-14:46:18-1.gz`, `-2`, …), and the answer
+of `global backup create` names the file written.
 
 The first periodic backup is due `interval` seconds after the modification time of the newest file
 already in `backup/db/` (right after start when there is none). A successful backup is logged at debug

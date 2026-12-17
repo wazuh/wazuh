@@ -1819,6 +1819,9 @@ cJSON* wdb_global_get_agents_by_connection_status (wdb_t *wdb, int last_agent_id
     return result;
 }
 
+// How many backups of one second keep their own name; a later one replaces the last of them.
+#define WDB_BACKUP_SAME_SECOND_MAX 1000
+
 int wdb_global_create_backup(wdb_t* wdb, char* output, const char* tag) {
     char path[PATH_MAX-3] = {0};
     char path_compressed[PATH_MAX] = {0};
@@ -1861,7 +1864,13 @@ int wdb_global_create_backup(wdb_t* wdb, char* output, const char* tag) {
     sqlite3_finalize(stmt);
 
     if (OS_SUCCESS == result) {
+        // The name carries the second it was taken at: another backup of the same second keeps its own
+        // file under a counter, so no snapshot is overwritten.
+        struct stat existing;
         snprintf(path_compressed, PATH_MAX, "%s.gz", path);
+        for (int n = 1; n < WDB_BACKUP_SAME_SECOND_MAX && stat(path_compressed, &existing) == 0; n++) {
+            snprintf(path_compressed, PATH_MAX, "%s-%d.gz", path, n);
+        }
         result = w_compress_gzfile(path, path_compressed);
         unlink(path);
         if(OS_SUCCESS == result) {

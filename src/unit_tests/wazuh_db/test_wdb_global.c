@@ -6124,6 +6124,60 @@ void test_wdb_global_create_backup_success(void **state) {
     __real_cJSON_Delete(j_path);
 }
 
+void test_wdb_global_create_backup_same_second(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    int result = OS_INVALID;
+    char* test_date = strdup("2015/11/23 12:00:00");
+
+    will_return(__wrap_time, (time_t)0);
+    expect_value(__wrap_w_get_timestamp, time, 0);
+    will_return(__wrap_w_get_timestamp, test_date);
+    will_return(__wrap_wdb_commit2, OS_SUCCESS);
+    expect_function_call(__wrap_wdb_finalize_all_statements);
+    will_return(__wrap_sqlite3_prepare_v2, 1);
+    will_return(__wrap_sqlite3_prepare_v2, SQLITE_OK);
+
+    expect_value(__wrap_sqlite3_bind_text, pos, 1);
+    expect_string(__wrap_sqlite3_bind_text, buffer, "backup/db/global.db-backup-2015-11-23-12:00:00-tag");
+    will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
+    will_return(__wrap_wdb_exec_stmt_silent, OS_SUCCESS);
+    will_return(__wrap_sqlite3_finalize, SQLITE_OK);
+
+    // Two backups of this second exist already: the third takes the next counter.
+    struct stat file_info = {0};
+    test_mode = 1;
+    expect_string(__wrap_stat, __file, "backup/db/global.db-backup-2015-11-23-12:00:00-tag.gz");
+    will_return(__wrap_stat, &file_info);
+    will_return(__wrap_stat, OS_SUCCESS);
+    expect_string(__wrap_stat, __file, "backup/db/global.db-backup-2015-11-23-12:00:00-tag-1.gz");
+    will_return(__wrap_stat, &file_info);
+    will_return(__wrap_stat, OS_SUCCESS);
+    expect_string(__wrap_stat, __file, "backup/db/global.db-backup-2015-11-23-12:00:00-tag-2.gz");
+    will_return(__wrap_stat, NULL);
+    will_return(__wrap_stat, OS_INVALID);
+
+    expect_string(__wrap_w_compress_gzfile, filesrc, "backup/db/global.db-backup-2015-11-23-12:00:00-tag");
+    expect_string(__wrap_w_compress_gzfile, filedst, "backup/db/global.db-backup-2015-11-23-12:00:00-tag-2.gz");
+    will_return(__wrap_w_compress_gzfile, OS_SUCCESS);
+    expect_string(__wrap_unlink, file, "backup/db/global.db-backup-2015-11-23-12:00:00-tag");
+    will_return(__wrap_unlink, OS_SUCCESS);
+    expect_string(__wrap__mdebug1, formatted_msg, "Created Global database backup \"backup/db/global.db-backup-2015-11-23-12:00:00-tag-2.gz\"");
+    cJSON* j_path = __real_cJSON_CreateArray();
+    will_return(__wrap_cJSON_CreateArray, j_path);
+    expect_function_call(__wrap_cJSON_Delete);
+
+    // wdb_global_remove_old_backups
+    will_return(__wrap_opendir, NULL);
+    expect_string(__wrap__mdebug1, formatted_msg, "Unable to open backup directory 'backup/db'");
+
+    result = wdb_global_create_backup(data->wdb, data->output, "-tag");
+    test_mode = 0;
+
+    assert_string_equal(data->output, "ok [\"backup/db/global.db-backup-2015-11-23-12:00:00-tag-2.gz\"]");
+    assert_int_equal(result, OS_SUCCESS);
+    __real_cJSON_Delete(j_path);
+}
+
 /* Tests wdb_global_remove_old_backups */
 
 void test_wdb_global_remove_old_backups_opendir_failed(void **state) {
@@ -8899,6 +8953,7 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_global_create_backup_exec_failed, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_create_backup_compress_failed, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_create_backup_success, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_global_create_backup_same_second, test_setup, test_teardown),
         /* Tests wdb_global_remove_old_backups */
         cmocka_unit_test_setup_teardown(test_wdb_global_remove_old_backups_opendir_failed, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_remove_old_backups_success_without_removing,

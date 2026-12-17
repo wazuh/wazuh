@@ -1441,8 +1441,13 @@ static int teardown_local_defines(void **state)
 
 /* An unparseable line of the defines file is reported by its line number and the file path only.
  * Line numbers count logical lines (up to the newline), whatever the length of the line. */
+extern size_t defines_bad_counts[2];
+
+/* Each file written is a new one: forget the lines reported for the one before. */
 static void write_local_defines_bytes(const char *data, size_t len)
 {
+    memset(defines_bad_counts, 0, sizeof(defines_bad_counts));
+
     FILE *fp = fopen("./local_internal_options.conf", "w");
     assert_non_null(fp);
     assert_int_equal(fwrite(data, 1, len, fp), len);
@@ -1493,8 +1498,7 @@ void read_file_counts_a_long_line_once(void **state)
     unlink("./internal_options.conf");
     write_local_defines_bytes(data, len);
 
-    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
-    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
+    // The long line comes in three chunks, none with a dot: it is one line, reported once.
     expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
     expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(2));
 
@@ -1552,6 +1556,26 @@ void read_file_counts_a_line_with_a_nul_byte(void **state)
     expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(2));
 
     assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 5);
+}
+
+/* The file is read again for every option: a bad line is reported by the first read that meets it and
+ * by no later one, and a line with no '=' waits for an option of its own section. */
+void read_file_reports_a_bad_line_once_per_process(void **state)
+{
+    (void)state;
+    const char data[] = "NODOT\nremoted.noequal\nagent.good_value=7\n";
+
+    unlink("./internal_options.conf");
+    write_local_defines_bytes(data, sizeof(data) - 1);
+
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(1));
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 7);
+    assert_int_equal(getDefine_Int_default("agent", "good_value", 0, 10, 5), 7);
+    assert_int_equal(getDefine_Int_default("agent", "absent", 0, 10, 5), 5);
+
+    expect_string(__wrap__merror, formatted_msg, LOCAL_DEFINES_MSG(2));
+    assert_int_equal(getDefine_Int_default("remoted", "absent", 0, 10, 5), 5);
+    assert_int_equal(getDefine_Int_default("remoted", "absent", 0, 10, 5), 5);
 }
 
 void read_file_reports_last_line_without_newline(void **state)
@@ -2001,6 +2025,7 @@ int main(void) {
         cmocka_unit_test_teardown(read_file_counts_a_long_line_once, teardown_local_defines),
         cmocka_unit_test_teardown(read_file_counts_a_line_that_fills_the_buffer, teardown_local_defines),
         cmocka_unit_test_teardown(read_file_counts_a_line_with_a_nul_byte, teardown_local_defines),
+        cmocka_unit_test_teardown(read_file_reports_a_bad_line_once_per_process, teardown_local_defines),
         cmocka_unit_test_teardown(read_file_reports_last_line_without_newline, teardown_local_defines),
         // Test getDefine_Int_default
         cmocka_unit_test_setup_teardown(getDefine_Int_default_empty_value_exits, setup_local_defines,

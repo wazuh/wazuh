@@ -152,6 +152,47 @@ static FILE *open_defines_file(const char *defines_file)
 }
 #endif
 
+/* The lines of each internal options file already reported as unparsable. The file is read again for
+ * every option, and a line with no '=' is only met by the options of its own section, so the lines are
+ * remembered one by one: each is reported once per process. Past DEFINES_BAD_LINES_MAX of them in a
+ * file, nothing more is said about it. */
+#define DEFINES_BAD_LINES_FILES 2
+#define DEFINES_BAD_LINES_MAX 32
+
+static const char *defines_bad_files[DEFINES_BAD_LINES_FILES];
+static unsigned int defines_bad_lines[DEFINES_BAD_LINES_FILES][DEFINES_BAD_LINES_MAX];
+static size_t defines_bad_counts[DEFINES_BAD_LINES_FILES];
+static pthread_mutex_t defines_bad_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void report_bad_defines_line(const char *defines_file, unsigned int line)
+{
+    bool report = false;
+
+    w_mutex_lock(&defines_bad_mutex);
+    for (size_t f = 0; f < DEFINES_BAD_LINES_FILES; f++) {
+        if (defines_bad_files[f] == NULL) {
+            defines_bad_files[f] = defines_file;
+        } else if (strcmp(defines_bad_files[f], defines_file) != 0) {
+            continue;
+        }
+
+        size_t l = 0;
+        while (l < defines_bad_counts[f] && defines_bad_lines[f][l] != line) {
+            l++;
+        }
+        if (l == defines_bad_counts[f] && l < DEFINES_BAD_LINES_MAX) {
+            defines_bad_lines[f][defines_bad_counts[f]++] = line;
+            report = true;
+        }
+        break;
+    }
+    w_mutex_unlock(&defines_bad_mutex);
+
+    if (report) {
+        merror(FGETS_ERROR, line, defines_file);
+    }
+}
+
 static char *_read_file(const char *high_name, const char *low_name, const char *defines_file, bool empty_is_fatal)
 {
     FILE *fp;
@@ -212,7 +253,7 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
         /* Messages not formatted correctly */
         buf_pt = strchr(buf, '.');
         if (!buf_pt) {
-            merror(FGETS_ERROR, chunk_line, defines_file);
+            report_bad_defines_line(defines_file, chunk_line);
             continue;
         }
 
@@ -228,7 +269,7 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
         /* Get the equal */
         buf_pt = strchr(buf_pt, '=');
         if (!buf_pt) {
-            merror(FGETS_ERROR, chunk_line, defines_file);
+            report_bad_defines_line(defines_file, chunk_line);
             continue;
         }
 

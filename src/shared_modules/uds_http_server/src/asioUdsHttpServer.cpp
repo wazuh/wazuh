@@ -1559,7 +1559,13 @@ namespace wazuh::uds_http
             const stream_protocol::endpoint endpoint {socketPath};
             acceptor->open(endpoint.protocol());
             acceptor->bind(endpoint);
-            acceptor->listen(asio::socket_base::max_listen_connections);
+            // SOMAXCONN is a constant of the build host (128 on the one the packages are built on), not
+            // the running kernel's limit: a burst of connects larger than it is refused at connect()
+            // (EAGAIN) long before the advertised connection limit, however fast the accepts run. Ask
+            // for a queue as long as that limit; the kernel caps it at net.core.somaxconn.
+            const auto backlog = std::max<std::size_t>(asio::socket_base::max_listen_connections,
+                                                       std::min<std::size_t>(state->config.maxConnections, 65535));
+            acceptor->listen(static_cast<int>(backlog));
 
             // Mandatory, not belt-and-braces: bind() applies the umask, so the mode it leaves behind
             // is whatever the daemon's umask allows. Without this, remoted (a different user, same
