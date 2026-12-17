@@ -16,6 +16,7 @@
 #include "os_net.h"
 
 int is_disabled;
+int ar_revert_on_stop = 1;
 os_ip **ar_allowlist = NULL;
 char **ar_manager_hosts = NULL;
 
@@ -75,10 +76,12 @@ static void ar_load_manager_hosts(const char *cfgfile)
 int ExecdConfig(const char *cfgfile)
 {
     is_disabled = 0;
+    ar_revert_on_stop = 1;
 
     const char *(xmlf[]) = {WAZUHCONFIG, "active-response", "disabled", NULL};
     char *disable_entry;
     char *repeated_t = NULL;
+    bool revert_on_stop_set = false;
     char **repeated_a;
     int i = 0;
 
@@ -129,6 +132,22 @@ int ExecdConfig(const char *cfgfile)
                     if (!repeated_t) {
                         os_strdup(child_attr[p]->content, repeated_t);
                     }
+                } else if (!strcmp(child_attr[p]->element, "revert_on_stop")) {
+                    /* Like the other options of the block, the first one set wins */
+                    if (!strcmp(child_attr[p]->content, "yes")) {
+                        ar_revert_on_stop = revert_on_stop_set ? ar_revert_on_stop : 1;
+                    } else if (!strcmp(child_attr[p]->content, "no")) {
+                        ar_revert_on_stop = revert_on_stop_set ? ar_revert_on_stop : 0;
+                    } else {
+                        merror(XML_VALUEERR, "revert_on_stop", child_attr[p]->content);
+                        OS_ClearNode(child_attr);
+                        OS_ClearNode(child);
+                        OS_ClearNode(node);
+                        OS_ClearXML(&xml);
+                        os_free(repeated_t);
+                        return (-1);
+                    }
+                    revert_on_stop_set = true;
                 } else if (!strcmp(child_attr[p]->element, "allowlist")) {
                     if (ar_allowlist_add(child_attr[p]->content) < 0) {
                         OS_ClearNode(child_attr);
@@ -223,6 +242,7 @@ cJSON *getARConfig(void) {
     unsigned int i;
 
     if (is_disabled) cJSON_AddStringToObject(ar,"disabled","yes"); else cJSON_AddStringToObject(ar,"disabled","no");
+    cJSON_AddStringToObject(ar, "revert_on_stop", ar_revert_on_stop ? "yes" : "no");
     if (*repeated_offenders_timeout) {
         cJSON *rot = cJSON_CreateArray();
         for (i=0;repeated_offenders_timeout[i];i++) {

@@ -35,6 +35,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42423](https://github.com/wazuh/wazuh/issues/42423) | Added the `<active-response><revert_on_stop>` agent option to keep stateful active responses applied across agent restarts. |
 
 #### Changed
 
@@ -46,6 +47,7 @@
 | [#38171](https://github.com/wazuh/wazuh/issues/38171) | Compiled syscollector normalizer and data_provider parser regex once instead of on every call. |
 | [#42450](https://github.com/wazuh/wazuh/issues/42450) | Removed a redundant JSON serialization round trip from Syscollector string sanitization. |
 | [#42058](https://github.com/wazuh/wazuh/issues/42058) | Updated the bundled libyaml to 0.2.5: YAML files may now use the `%YAML 1.2` directive and unquoted URLs inside flow sequences; SCA policies load unchanged. |
+| [#42423](https://github.com/wazuh/wazuh/issues/42423) | Changed `block-ip` iptables rules to jump to a dedicated `wazuh-active-response` chain, so an administrator's own DROP rule for the same address is left in place. |
 
 #### Removed
 
@@ -63,6 +65,9 @@
 | [#39866](https://github.com/wazuh/wazuh/issues/39866) | Removed trivial compiler warnings from the agent build. |
 | [#40012](https://github.com/wazuh/wazuh/issues/40012) | Reported the CPU name on arm64 and POWER Linux agents, whose `/proc/cpuinfo` has no `model name`, instead of leaving it empty. |
 | [#40909](https://github.com/wazuh/wazuh/issues/40909) | Fixed Logcollector and FIM computing wrong sizes for files of 4 GiB or more on Windows. |
+| [#42423](https://github.com/wazuh/wazuh/issues/42423) | Fixed stateful active responses never being reverted after the agent stopped uncleanly. |
+| [#42423](https://github.com/wazuh/wazuh/issues/42423) | Fixed stateful active responses staying applied when their reversal failed once. |
+| [#42423](https://github.com/wazuh/wazuh/issues/42423) | Fixed `block-ip` reversals removing an identical block that the timed response had not added. |
 
 ## Prior versions
 

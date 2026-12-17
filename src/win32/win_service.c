@@ -15,6 +15,9 @@
 #include <winsvc.h>
 #include "syscheckd/src/db/include/db.h"
 #include "dll_load_notify.h"
+#ifdef OSSECHIDS
+#include "execd.h"
+#endif
 #ifndef ARGV0
 #define ARGV0 "wazuh-agent"
 #endif
@@ -326,10 +329,16 @@ int UninstallService()
                 plain_minfo("Found (%s) service is already stopping; waiting for it to finish.", g_lpszServiceName);
 
                 const DWORD stopWaitTimeoutMs = 45000;
-                const DWORD waitStart = GetTickCount();
+                DWORD waitStart = GetTickCount();
+                DWORD lastCheckPoint = currentStatus.dwCheckPoint;
                 ret = 1;
 
                 while (QueryServiceStatus(schService, &currentStatus) && currentStatus.dwCurrentState != SERVICE_STOPPED) {
+                    // A stop that keeps reporting progress (say, reverting many active responses) is not hung
+                    if (currentStatus.dwCheckPoint != lastCheckPoint) {
+                        lastCheckPoint = currentStatus.dwCheckPoint;
+                        waitStart = GetTickCount();
+                    }
                     if (GetTickCount() - waitStart > stopWaitTimeoutMs) {
                         plain_merror("Failure waiting for (%s) to finish stopping before removing it.", g_lpszServiceName);
                         ret = 0;
@@ -365,6 +374,15 @@ int UninstallService()
 
     return (rc);
 }
+
+#ifdef OSSECHIDS
+/* Before each active response the stop reverts: each runs an executable (netsh for block-ip), so a stop
+ * with many of them still reads as making progress */
+static void report_execd_stop_progress(void)
+{
+    report_stop_progress(ossecServiceStatus.dwCheckPoint + 1, EXECD_STOP_STEP_HINT_MS);
+}
+#endif
 
 /* "Signal" handler */
 VOID WINAPI OssecServiceCtrlHandler(DWORD dwOpcode)
@@ -427,6 +445,12 @@ VOID WINAPI OssecServiceCtrlHandler(DWORD dwOpcode)
                 // seconds stop_wmodules() reported, not this next phase (issue 38428).
                 report_stop_progress(ossecServiceStatus.dwCheckPoint + 1, FIM_TEARDOWN_BUDGET_MS + 5000);
                 fim_db_teardown();
+
+                // Active responses are reverted (or recorded, with revert_on_stop disabled) before the service
+                // reports itself stopped: a restart would otherwise start a new agent that resumes the
+                // responses this one is still reverting.
+                report_stop_progress(ossecServiceStatus.dwCheckPoint + 1, (EXECD_STOP_APPLY_WAIT + 30) * 1000);
+                ExecdServiceStop(report_execd_stop_progress);
 #endif
                 // report_stop_progress() (called from stop_wmodules()'s join loop, above)
                 // leaves dwCheckPoint/dwWaitHint at whatever it last wrote to signal an

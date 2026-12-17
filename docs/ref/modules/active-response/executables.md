@@ -26,7 +26,9 @@ one handles both commands.
 **Purpose**: Blocks or unblocks `source.ip` on Linux, FreeBSD, OpenBSD and NetBSD. The method chain
 is chosen when the binary is built for its operating system.
 
-**Keys**: the IP address.
+**Keys**: the IP address. For a response with a timeout it is written in its canonical form, in the key
+and in the rules alike (`2001:0db8:0:0:0:0:0:1` and `2001:db8::1` are one key and one rule); a response
+without timeout uses the address as received (hosts.deny always writes the canonical form).
 
 **Methods** (tried in order; a method that is unavailable or fails passes to the next):
 
@@ -40,12 +42,27 @@ is chosen when the binary is built for its operating system.
 | Method | Block (enable) | Unblock (disable) | Preconditions |
 |---|---|---|---|
 | firewalld | `firewall-cmd --add-rich-rule "rule family=ipv4 source address=192.168.1.100 drop"` (`ipv6` for an IPv6 address) | `--remove-rich-rule` with the same rule | `firewall-cmd` found and `systemctl is-active firewalld` answers `active`; retried up to 4 times with a growing pause |
-| iptables | `iptables -I INPUT -s 192.168.1.100 -j DROP` and the same on `FORWARD` (`ip6tables` for IPv6) | `-D` instead of `-I` | `iptables` / `ip6tables` found |
+| iptables | A response with a timeout: `iptables -I INPUT -s 192.168.1.100 -j wazuh-active-response` and the same on `FORWARD` (`ip6tables` for IPv6), unless `iptables -C` finds that rule already there. The `wazuh-active-response` chain is created when missing, with a single `-j DROP` (appended again if the chain was flushed); if it cannot be made to drop, no block is inserted and the method fails. Each block is a rule of its own inserted at the top of `INPUT` and `FORWARD`, so it keeps its place among your rules; its target tells it apart from an identical `-s 192.168.1.100 -j DROP` of yours, which is neither taken for it nor removed. The `wazuh-active-response` chain and the rules that jump to it are reserved for block-ip: do not add rules to the chain or jumps to it. Requires `iptables -C` (upstream 1.4.11 and later; backported to RHEL 6's 1.4.7); without it, every timed block falls through to the next method. If a check keeps finding the xtables lock taken (iptables before 1.8 does not wait for it), that rule is not inserted (the other chain's still is) and the method fails, so the next method blocks the address too; the reversal removes what is there of both. A response without a timeout, never reverted, inserts `iptables -I INPUT -s 192.168.1.100 -j DROP` (and on `FORWARD`) every time, so a timed block of the same address, a rule of its own, removes only itself | A response with a timeout: `-C` then `-D` of the same rule on each chain (a rule already gone is not a failure); the chain stays. Without a timeout: `-D` | `iptables` / `ip6tables` found |
 | ipfw | `ipfw -q table 00001 add 192.168.1.100`; creates rules `00001` denying traffic from and to `table(00001)` when `ipfw show` lacks them | `ipfw -q table 00001 delete 192.168.1.100` | `ipfw` found |
 | pf | `pfctl -t wazuh_fwtable -T add 192.168.1.100`, then `pfctl -k 192.168.1.100` | `pfctl -t wazuh_fwtable -T delete 192.168.1.100` | `pfctl` found, `/dev/pf` present, `pfctl -s info` reports `Status: Enabled` |
 | npf | `npfctl table wazuh_blacklist add 192.168.1.100` | `npfctl table wazuh_blacklist del 192.168.1.100` | `npfctl` found, `npfctl show` reports filtering active and a `wazuh_blacklist` table |
 | hosts.deny | appends `ALL:192.168.1.100` to `/etc/hosts.deny`; FreeBSD appends `ALL : 192.168.1.100 : deny` to `/etc/hosts.allow`. The address is written in its canonical form, and a file that already holds that exact line is left as it is | removes only the lines identical to that rule; a line of your own that merely contains the address is kept | the file exists |
 | route | Linux: `route add 192.168.1.100 reject`; BSD: `route -q add 192.168.1.100 127.0.0.1 -blackhole` | Linux: `route del 192.168.1.100 reject`; FreeBSD: `route -q delete 192.168.1.100 127.0.0.1 -blackhole`; OpenBSD/NetBSD: `route -q delete 192.168.1.100` | `route` found |
+
+**Responses with a timeout (Linux)**: `block-ip` records which methods applied each one, in
+`active-response/block-ip/<address>` under the installation directory, one line per method: its name,
+and `1` if the block added the rule or `0` if the rule was there before it (a firewalld rich rule or a
+hosts.deny line of a block without timeout, or of yours). The reversal removes, in each recorded method,
+the rule the block added, leaves a rule that was there before, and tries no other method, so an
+identical rule of a block without timeout or of yours elsewhere is not removed. A rule already gone (a
+reboot without a saved rule set) counts as removed. If a rule cannot be removed, or whether it is there
+cannot be told (the xtables lock kept taken), the reversal exits with failure and keeps the record of
+what is left, for wazuh-execd to try again. iptables is recorded also when it failed with the rule in
+place on one chain only, not when it placed nothing (no permission to change the rules). A block that
+no method applied is recorded as `none`, and its reversal removes nothing. A response applied again
+keeps what the record says about a method already in it. Without a record (one that could not be
+written, which is logged, or read), the reversal tries the methods in order, as before. A response
+without a timeout is never recorded.
 
 pf's `wazuh_fwtable` table, npf's `wazuh_blacklist` table and their block rules are not created by
 `block-ip`; ipfw's table rules are. firewalld, iptables and hosts.deny take a lock directory under `active-response/bin/`
@@ -601,6 +618,10 @@ printf '%s\n' \
 echo '{"wazuh":{"active_response":{"name":"block-ip","executable":"block-ip","type":"stateless"}},"source":{"ip":"192.168.1.100"},"command":"disable"}' | \
   active-response/bin/block-ip
 ```
+
+The messages above are stateless, so `block-ip` adds and removes the plain `DROP` rule. To test the
+rules of a block with a timeout, as `wazuh-execd` reverts it, use `"type":"stateful","stateful_timeout":600`
+in the three lines: a stateless `disable` does not remove a timed block, nor the other way round.
 
 ### Verify Firewall Changes
 

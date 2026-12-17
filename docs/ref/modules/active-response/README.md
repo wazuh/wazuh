@@ -14,7 +14,9 @@ reverts it when its timeout expires.
   Windows, where a block is reported as done only if the firewall enforces it on the networks in use
 - **Account locking**: `disable-account` locks a local account (`passwd -l` on Linux, `pwpolicy` on macOS)
 - **Stateful or stateless**: a stateful response is reverted by `wazuh-execd` after its
-  `stateful_timeout`; a stateless one runs once
+  `stateful_timeout`, also across agent restarts and unclean stops (see
+  [Stop, restart and unclean exit](architecture.md#stop-restart-and-unclean-exit)); a stateless
+  one runs once
 - **Deduplication**: a stateful response repeated for the same keys (IP address, user name) while its
   reversion is pending is not run again; its countdown restarts instead
 - **Metadata-driven**: what to run and for how long travels in the message under

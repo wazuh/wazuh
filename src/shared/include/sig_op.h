@@ -37,8 +37,9 @@ void StartSIG(const char *process_name) __attribute__((nonnull));
 void StartSIG2(const char *process_name, void (*func)(int)) __attribute__((nonnull));
 
 /* Make HandleSIG() only signal a thread that ends the process outside signal context.
- * Call it after StartSIG() and after goDaemon(): threads don't survive its fork. */
-void StartSIGShutdownThread();
+ * Call it after StartSIG() and after goDaemon(): threads don't survive its fork.
+ * Returns 0, or -1 if the pipe could not be created: HandleSIG() then keeps its legacy exit() path. */
+int StartSIGShutdownThread();
 
 /* Callback run by the shutdown thread before the process ends. The atexit handlers are skipped on that path, so it must cover their work. */
 void SetSIGShutdownFunc(void (*func)(void));
