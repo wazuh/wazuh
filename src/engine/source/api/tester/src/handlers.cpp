@@ -475,41 +475,53 @@ eTester::Result_Validation validateOutputEvent(const json::Json& outputJson, con
  */
 std::optional<std::string> unknownTraceLevelInBody(std::string_view body)
 {
-    constexpr auto PATH = "/trace_level";
+    const auto isLevelNumber = [](double number)
+    {
+        return number == static_cast<int>(number) && number >= eTester::TraceLevel_MIN
+               && number <= eTester::TraceLevel_MAX;
+    };
+
     try
     {
         // The body is a view into the transport's buffer, not a terminated string
         const json::Json parsed {std::string {body}.c_str()};
-        if (!parsed.exists(PATH) || parsed.isNull(PATH))
-        {
-            return std::nullopt;
-        }
 
-        std::string level;
-        if (parsed.getString(level, PATH) == json::RetGet::Success)
+        // The request parser takes the field under both spellings
+        for (const auto* path : {"/trace_level", "/traceLevel"})
         {
-            eTester::TraceLevel known {};
-            if (eTester::TraceLevel_Parse(level, &known))
+            if (!parsed.exists(path) || parsed.isNull(path))
             {
-                return std::nullopt;
+                continue;
             }
-            return fmt::format("Invalid trace level: {}. Only support: NONE, ASSET_ONLY, ALL",
-                               truncateForMessage(level));
-        }
 
-        if (const auto number = parsed.getIntAsInt64(PATH);
-            number.has_value() && *number >= eTester::TraceLevel_MIN && *number <= eTester::TraceLevel_MAX)
-        {
-            return std::nullopt;
+            std::string level;
+            if (parsed.getString(level, path) == json::RetGet::Success)
+            {
+                // What the parser reads as a level: a name, or a number written as a string. An empty
+                // string is no level (NONE)
+                eTester::TraceLevel known {};
+                const bool isNumber = level.size() == 1 && level[0] >= '0' && isLevelNumber(level[0] - '0');
+                if (level.empty() || isNumber || eTester::TraceLevel_Parse(level, &known))
+                {
+                    continue;
+                }
+                return fmt::format("Invalid trace level: {}. Only support: NONE, ASSET_ONLY, ALL",
+                                   truncateForMessage(level));
+            }
+
+            if (const auto number = parsed.getNumberAsDouble(path); number.has_value() && isLevelNumber(*number))
+            {
+                continue;
+            }
+            return std::string {"Invalid trace level. Only support: NONE, ASSET_ONLY, ALL"};
         }
     }
     catch (const std::exception&)
     {
         // Not a JSON document: the request parser has already answered for it
-        return std::nullopt;
     }
 
-    return std::string {"Invalid trace level. Only support: NONE, ASSET_ONLY, ALL"};
+    return std::nullopt;
 }
 
 } // namespace

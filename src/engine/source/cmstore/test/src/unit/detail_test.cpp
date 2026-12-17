@@ -251,6 +251,32 @@ TEST(DetailTest, OutputWithAnUnknownKeyIsRefused)
               std::string::npos);
 }
 
+TEST(DetailTest, OutputFirstOfElementWithAnotherKeyIsRefused)
+{
+    const json::Json output {R"json({
+        "name": "output/extra/0", "enabled": true,
+        "outputs": [{"first_of": [{"check": "exists($a)", "then": [{"file": {}}]}], "file": {"path": "/tmp/x"}}]
+    })json"};
+    EXPECT_NE(refusal([&]() { cm::store::detail::adaptOutput(output); })
+                  .find("Output first_of element has the unsupported key 'file'"),
+              std::string::npos);
+    EXPECT_NO_THROW(cm::store::detail::adaptOutput(output, /*strictKeys:*/ false));
+}
+
+// The refused key is the caller's text: the message carries its start, not all of it
+TEST(DetailTest, LongUnsupportedKeyIsCutInTheMessage)
+{
+    json::Json filter {R"json({
+        "name": "filter/long/0", "id": "f1", "enabled": true, "type": "pre-filter", "check": "exists($a)"
+    })json"};
+    filter.setString("v", "/" + std::string(20000, 'k'));
+
+    const auto error = refusal([&]() { cm::store::detail::adaptFilter(filter); });
+    EXPECT_NE(error.find("has the unsupported key 'kkkk"), std::string::npos);
+    EXPECT_NE(error.find("(20000 bytes)"), std::string::npos);
+    EXPECT_LT(error.size(), 1000u);
+}
+
 // Content synchronized from the indexer and the output files keep the tolerant reading
 TEST(DetailTest, TolerantReadingDropsTheUnknownKey)
 {

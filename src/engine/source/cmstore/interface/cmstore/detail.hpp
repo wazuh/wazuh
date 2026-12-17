@@ -15,6 +15,7 @@
 #include <base/json.hpp>
 #include <base/name.hpp>
 #include <base/utils/generator.hpp>
+#include <base/utils/stringUtils.hpp>
 
 namespace
 {
@@ -133,13 +134,18 @@ inline void refuseUnsupportedKeys(const json::Json& object,
         {
             supported += ", parse|<field>";
         }
-        throw std::runtime_error(fmt::format("{} has the unsupported key '{}' (supported: {})", what, key, supported));
+        // The key is the caller's text: a long one is cut in the message
+        throw std::runtime_error(fmt::format("{} has the unsupported key '{}' (supported: {})",
+                                             what,
+                                             base::utils::string::truncateForMessage(key),
+                                             supported));
     }
 }
 
 /**
  * @param strictKeys Refuse the keys a decoder does not take, at the top level and in a normalize block.
- *        Content synchronized from the indexer passes false and has them dropped, as before.
+ *        Content that comes from the indexer (a synchronized space, a forced import) passes false and has
+ *        them dropped, as before.
  */
 inline json::Json adaptDecoder(const json::Json& document, bool strictKeys = true)
 {
@@ -328,8 +334,8 @@ inline json::Json adaptDecoder(const json::Json& document, bool strictKeys = tru
 }
 
 /**
- * @param strictKeys Refuse the keys a filter does not take. Content synchronized from the indexer passes
- *        false and has them dropped, as before.
+ * @param strictKeys Refuse the keys a filter does not take. Content that comes from the indexer (a
+ *        synchronized space, a forced import) passes false and has them dropped, as before.
  */
 inline json::Json adaptFilter(const json::Json& document, bool strictKeys = true)
 {
@@ -418,7 +424,8 @@ inline json::Json adaptFilter(const json::Json& document, bool strictKeys = true
 
 /**
  * @param strictKeys Refuse the keys an output stored through the content API does not take. An output file
- *        is built from the file as written, so the builder judges its keys and it passes false.
+ *        is built from the file as written, so the builder judges its keys and it passes false, as a forced
+ *        import does.
  */
 inline json::Json adaptOutput(const json::Json& document, bool strictKeys = true)
 {
@@ -477,6 +484,11 @@ inline json::Json adaptOutput(const json::Json& document, bool strictKeys = true
                 // Check if it has first_of array
                 if (outputElement.exists("/first_of"))
                 {
+                    // Only the first_of of such an element is stored
+                    if (strictKeys)
+                    {
+                        refuseUnsupportedKeys(outputElement, "Output first_of element", {"first_of"});
+                    }
                     const auto firstOfArrayOpt = outputElement.getArray("/first_of");
                     if (firstOfArrayOpt.has_value())
                     {

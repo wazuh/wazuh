@@ -1231,13 +1231,18 @@ TEST(RunPostTimeout, UsesConfiguredTestTimeout)
 // is queued (the strict mock fails the test if ingestTest is reached)
 TEST(RunPostValidation, MissingNameAndUnknownTraceLevelAreRefused)
 {
+    // A value of another JSON type is refused by the request parser itself, with its own message
     const std::vector<std::pair<std::string, std::string>> cases {
         {R"({"event": "1:/var/log/test:some event"})", "Missing /name"},
         {R"({"name": "", "event": "1:/var/log/test:some event"})", "Missing /name"},
         {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": "VERBOSE"})",
          "Invalid trace level: VERBOSE"},
         {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": 7})", "Invalid trace level"},
-        {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": true})", "Invalid trace level"}};
+        {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": true})", "invalid value true"},
+        {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": 1.5})", "invalid value 1.5"},
+        {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": "all"})", "Invalid trace level: all"},
+        {R"({"name": "s", "event": "1:/var/log/test:some event", "traceLevel": "BOGUS"})",
+         "Invalid trace level: BOGUS"}};
 
     for (const auto& [body, expected] : cases)
     {
@@ -1257,7 +1262,7 @@ TEST(RunPostValidation, MissingNameAndUnknownTraceLevelAreRefused)
 // The names and the numbers of the levels the endpoint has are accepted
 TEST(RunPostValidation, KnownTraceLevelsReachTheTester)
 {
-    for (const auto* level : {R"("NONE")", "0", "null"})
+    for (const auto* level : {R"("NONE")", "0", "null", R"("")", R"("0")", "0.0"})
     {
         auto tester = std::make_shared<MockTesterAPI>();
         EXPECT_CALL(*tester, ingestTest(testing::_, testing::_))

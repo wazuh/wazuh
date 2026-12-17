@@ -323,13 +323,18 @@ cm::store::dataType::Policy CrudService::importNamespace(const cm::store::Namesp
                         case cm::store::ResourceType::OUTPUT:
                         case cm::store::ResourceType::DECODER:
                         {
-                            auto assetJson = [&item, type]() -> json::Json
+                            // A forced import skips the validations, the key check among them: it is how
+                            // the indexer loads a space of its content, read as the synchronization reads it
+                            auto assetJson = [&item, type, strictKeys = !force]() -> json::Json
                             {
                                 switch (type)
                                 {
-                                    case cm::store::ResourceType::DECODER: return cm::store::detail::adaptDecoder(item);
-                                    case cm::store::ResourceType::FILTER: return cm::store::detail::adaptFilter(item);
-                                    case cm::store::ResourceType::OUTPUT: return cm::store::detail::adaptOutput(item);
+                                    case cm::store::ResourceType::DECODER:
+                                        return cm::store::detail::adaptDecoder(item, strictKeys);
+                                    case cm::store::ResourceType::FILTER:
+                                        return cm::store::detail::adaptFilter(item, strictKeys);
+                                    case cm::store::ResourceType::OUTPUT:
+                                        return cm::store::detail::adaptOutput(item, strictKeys);
                                 }
                                 __builtin_unreachable();
                             }();

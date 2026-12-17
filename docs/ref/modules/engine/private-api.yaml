@@ -563,7 +563,8 @@ paths:
         omitted, it is an empty object.
 
         With `trace_level` other than `NONE`, every asset of the session's policy is traced, or only those listed in
-        `asset_trace` (each must belong to the policy).
+        `asset_trace` (each must belong to the policy). The level is one of the names, in upper case, or its number
+        (`0`, `1`, `2`); absent, `null` or empty it is `NONE`, and any other value is refused with 400.
 
         After the pipeline finishes, the final output event is validated against the Wazuh Common
         Schema (WCS). Validation is **non-blocking**: the pipeline result is always returned
@@ -680,6 +681,16 @@ paths:
                   value:
                     status: ERROR
                     error: "Error parsing event: Invalid format: missing unescaped ':' between location and message"
+                missing_name:
+                  summary: No `name`, or an empty one (answered before the test is queued)
+                  value:
+                    status: ERROR
+                    error: 'Missing /name: the name of the session is required'
+                invalid_trace_level:
+                  summary: A `trace_level` (or `traceLevel`) that is not `NONE`, `ASSET_ONLY`, `ALL` or `0`, `1`, `2`
+                  value:
+                    status: ERROR
+                    error: 'Invalid trace level: VERBOSE. Only support: NONE, ASSET_ONLY, ALL'
                 session_non_exist:
                   summary: Session does not exist
                   value:
@@ -1732,7 +1743,10 @@ components:
           description: Full namespace JSON payload
         force:
           type: boolean
-          description: If true, skip the validation of integrations, assets and the policy against the namespace
+          description: >-
+            If true, skip the validation of integrations, assets and the policy against the namespace. A key an
+            asset type does not take is then dropped; without `force` it is refused
+            (`<Type> document has the unsupported key '<key>'`)
     namespacePost_Request:
       type: object
       required:
