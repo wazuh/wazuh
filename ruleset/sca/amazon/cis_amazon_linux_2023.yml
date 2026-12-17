@@ -8221,7 +8221,6 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> r:^\s*AllowUsers\s+[\w@-]+|^\s*AllowGroups\s+[\w@-]+|^\s*DenyUsers\s+[\w@-]+|^\s*DenyGroups\s+[\w@-]+'
-      - 'f:/etc/ssh/sshd_config -> r:^\s*AllowUsers\s+[\w@-]+|^\s*AllowGroups\s+[\w@-]+|^\s*DenyUsers\s+[\w@-]+|^\s*DenyGroups\s+[\w@-]+'
 
   # 5.2.5 Ensure SSH LogLevel is appropriate. (Automated)
   - id: 31137
@@ -8414,7 +8413,8 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> r:^\s*\t*PermitRootLogin\s+no'
-      - 'f:/etc/ssh/sshd_config -> r:^\s*\t*PermitRootLogin\s+no'
+      - 'not f:/etc/ssh/sshd_config -> r:^\s*\t*PermitRootLogin\s+ && !r:^\s*\t*PermitRootLogin\s+no\b'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> r:^\s*\t*PermitRootLogin\s+ && !r:^\s*\t*PermitRootLogin\s+no\b'
 
   # 5.2.8 Ensure SSH HostbasedAuthentication is disabled. (Automated)
   - id: 31140
@@ -8812,7 +8812,6 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> r:^\s*\t*banner\s*\t*/'
-      - 'f:/etc/ssh/sshd_config -> r:^\s*\t*banner\s*\t*/'
 
   # 5.2.16 Ensure SSH MaxAuthTries is set to 4 or less. (Automated)
   - id: 31148
@@ -8867,8 +8866,8 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:^\s*\t*MaxAuthTries\s*\t*(\d+) compare <= 4'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*MaxAuthTries\s*\t*(\d+) compare <= 4'
       - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*MaxAuthTries\s*\t*(\d+) compare > 4'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*MaxAuthTries\s*\t*(\d+) compare > 4'
 
   # 5.2.17 Ensure SSH MaxStartups is configured. (Automated)
   - id: 31149
@@ -8919,11 +8918,11 @@ checks:
       - 'c:sshd -T -> n:^\s*\t*maxstartups\s+\d+:(\d+):\d+ compare <= 30'
       - 'c:sshd -T -> n:^\s*\t*maxstartups\s+\d+:\d+:(\d+) compare <= 60'
       - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+(\d+):\d+:\d+ compare > 10'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*maxstartups\s+(\d+):\d+:\d+ compare > 10'
       - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+\d+:(\d+):\d+ compare > 30'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*maxstartups\s+\d+:(\d+):\d+ compare > 30'
       - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+\d+:\d+:(\d+) compare > 60'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+(\d+):\d+:\d+ compare <= 10'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+\d+:(\d+):\d+ compare <= 30'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*maxstartups\s+\d+:\d+:(\d+) compare <= 60'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*maxstartups\s+\d+:\d+:(\d+) compare > 60'
 
   # 5.2.18 Ensure SSH MaxSessions is set to 10 or less. (Automated)
   - id: 31150
@@ -8974,8 +8973,8 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:^\s*\t*maxsessions\s+(\d+) compare <= 10'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*maxsessions\s+(\d+) compare <= 10'
       - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*maxsessions\s+(\d+) compare > 10'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*maxsessions\s+(\d+) compare > 10'
 
   # 5.2.19 Ensure SSH LoginGraceTime is set to one minute or less. (Automated)
   - id: 31151
@@ -9035,7 +9034,10 @@ checks:
     condition: all
     rules:
       - 'c:sshd -T -> n:^\s*\t*logingracetime\s*\t*(\d+) compare <= 60 && n:LoginGraceTime\s*\t*(\d+) compare != 0'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*logingracetime\s*\t*(\d+) compare <= 60 && n:LoginGraceTime\s*\t*(\d+) compare != 0'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*logingracetime\s*\t*(\d+) compare > 60'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*logingracetime\s*\t*(\d+) compare > 60'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*logingracetime\s*\t*(\d+) compare == 0'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*logingracetime\s*\t*(\d+) compare == 0'
 
   # 5.2.20 Ensure SSH Idle Timeout Interval is configured. (Automated)
   - id: 31152
@@ -9097,8 +9099,10 @@ checks:
     rules:
       - 'c:sshd -T -> n:^\s*\t*clientaliveinterval\s*\t*(\d+) compare > 0'
       - 'c:sshd -T -> n:^\s*\t*clientalivecountmax\s*\t*(\d+) compare > 0'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*clientaliveinterval\s*\t*(\d+) compare > 0'
-      - 'f:/etc/ssh/sshd_config -> n:^\s*\t*clientalivecountmax\s*\t*(\d+) compare > 0'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*clientaliveinterval\s*\t*(\d+) compare == 0'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*clientaliveinterval\s*\t*(\d+) compare == 0'
+      - 'not f:/etc/ssh/sshd_config -> n:^\s*\t*clientalivecountmax\s*\t*(\d+) compare == 0'
+      - 'not d:/etc/ssh/sshd_config.d -> r:\.conf$ -> n:^\s*\t*clientalivecountmax\s*\t*(\d+) compare == 0'
 
   ####################################################
   # 5.3 Configure privilege escalation
