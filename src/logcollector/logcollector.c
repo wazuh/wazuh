@@ -2313,7 +2313,9 @@ void * w_input_thread(__attribute__((unused)) void * t_id){
                     /* Run the command */
                     if (current->command) {
                         curr_time = time(0);
-                        if ((curr_time - current->size) >= current->ign) {
+                        if (current->cmd_output) {
+                            current->read(current, &r, 0);
+                        } else if ((curr_time - current->size) >= current->ign) {
                             current->size = curr_time;
                             current->read(current, &r, 0);
                         }
