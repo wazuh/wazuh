@@ -106,6 +106,7 @@
 #include <wazuh_metrics/manager.hpp>
 
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -923,6 +924,26 @@ namespace remoted::test::wire
             return m_recordCv.wait_for(lock, timeout, [&] { return predicate(m_wdbRequests); });
         }
 
+        /// Waits until the agent registry holds an established group membership for @p agent (what
+        /// /stateless reads from memory and /download reuses), at most @p timeout.
+        bool awaitGroupsEstablished(remoted::auth::AgentId agent, Millis timeout) const
+        {
+            const auto deadline = SteadyClock::now() + timeout;
+            for (;;)
+            {
+                const auto entry = m_agentRegistry ? m_agentRegistry->get(agent) : nullptr;
+                if (entry != nullptr && entry->groupsRefreshedAtSec != 0)
+                {
+                    return true;
+                }
+                if (SteadyClock::now() >= deadline)
+                {
+                    return false;
+                }
+                std::this_thread::yield();
+            }
+        }
+
         /// The bodies of the scans the vulnerability detector received, in order.
         std::vector<std::string> vdScanRequests() const
         {
@@ -1347,13 +1368,11 @@ namespace remoted::test::wire
                                                     "GET /cacerts"),
                 /*countAgainstBudget=*/false);
 
-            m_gateway->addAuthenticatedRoute(
-                *m_server,
-                remoted::http::Method::Post,
-                "/stateless",
-                remoted::endpoints::stateless::makeHandler(*m_forwarder, eventsSocketPath, &m_statelessHttpMetrics));
+            // /stateless is registered further down, next to /download, as the facade does: its handler
+            // shares /download's group source.
 
             auto agentRegistry = std::make_shared<remoted::control::AgentRegistry>();
+            m_agentRegistry = agentRegistry;
 
             m_gateway->addAuthenticatedRoute(
                 *m_server,
@@ -1392,19 +1411,43 @@ namespace remoted::test::wire
                 controlConfig.taskSocketPath,
                 controlConfig.tmDeadlineMs,
                 static_cast<uint32_t>(remoted::control::kTaskConnectTimeoutMs));
+            auto agentGroupSource = std::make_shared<remoted::control::RegistryAgentGroupSource>(
+                agentRegistry, m_registryLookup, controlConfig.groupsRefreshIntervalSec);
+            m_gateway->addAuthenticatedRoute(*m_server,
+                                             remoted::http::Method::Post,
+                                             "/download",
+                                             remoted::endpoints::download::makeHandler(
+                                                 // Forced deviation: the resource directories (the facade passes {}).
+                                                 remoted::endpoints::download::ResourcePaths {
+                                                     m_root + "/shared", m_root + "/multigroups", m_root + "/upgrade"},
+                                                 m_downloadMetrics,
+                                                 agentGroupSource,
+                                                 m_wpkAuthorizer),
+                                             remoted::http::ResponseMode::Streamable);
+
+            remoted::endpoints::stateless::RegistrySources statelessSources;
+            statelessSources.nameOf =
+                [weakKeystore = std::weak_ptr<remoted::auth::Keystore>(keystore)](const std::string& agentId)
+            {
+                std::string name;
+                remoted::auth::AgentId id = 0;
+                const auto [end, ec] = std::from_chars(agentId.data(), agentId.data() + agentId.size(), id);
+                if (ec == std::errc {} && end == agentId.data() + agentId.size())
+                {
+                    if (const auto strong = weakKeystore.lock())
+                    {
+                        name = strong->name(id).value_or(std::string {});
+                    }
+                }
+                return name;
+            };
+            statelessSources.groups = agentGroupSource;
             m_gateway->addAuthenticatedRoute(
                 *m_server,
                 remoted::http::Method::Post,
-                "/download",
-                remoted::endpoints::download::makeHandler(
-                    // Forced deviation: the resource directories (the facade passes {}).
-                    remoted::endpoints::download::ResourcePaths {
-                        m_root + "/shared", m_root + "/multigroups", m_root + "/upgrade"},
-                    m_downloadMetrics,
-                    std::make_shared<remoted::control::RegistryAgentGroupSource>(
-                        agentRegistry, m_registryLookup, controlConfig.groupsRefreshIntervalSec),
-                    m_wpkAuthorizer),
-                remoted::http::ResponseMode::Streamable);
+                "/stateless",
+                remoted::endpoints::stateless::makeHandler(
+                    *m_forwarder, eventsSocketPath, &m_statelessHttpMetrics, std::move(statelessSources)));
 
             controlConfig.caGenerationProvider = [weak = std::weak_ptr<remoted::http::IHttpServer>(m_server),
                                                   caMailboxHandle = m_caMailboxHandle]() -> std::optional<std::int64_t>
@@ -1686,6 +1729,7 @@ namespace remoted::test::wire
             m_server.reset();
             m_gateway.reset();
             m_keystore.reset();
+            m_agentRegistry.reset();
         }
 
         BackendProfile m_profile;
@@ -1752,6 +1796,7 @@ namespace remoted::test::wire
 
         std::shared_ptr<remoted::http::IHttpServer> m_server;
         std::shared_ptr<remoted::auth::IAgentKeystore> m_keystore;
+        std::shared_ptr<remoted::control::AgentRegistry> m_agentRegistry; ///< Read by awaitGroupsEstablished() only.
         std::shared_ptr<remoted::endpoints::AgentRequestLimiter> m_agentLimiter;
         std::unique_ptr<remoted::endpoints::AuthGateway> m_gateway;
         std::shared_ptr<remoted::downstream::DeferredWorkLimiter> m_deferredLimiter;

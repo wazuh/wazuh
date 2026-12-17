@@ -409,6 +409,7 @@ namespace
         std::string target;
         std::string contentType;
         std::string body;
+        std::string metadata {"<none>"}; ///< X-Wazuh-Agent-Metadata, or "<none>" when the request has no such field.
     };
 
     /// What every service behind the listener must have received for one sub-row; empty means nothing.
@@ -433,15 +434,19 @@ namespace
         static const std::map<std::string, ExpectedTraffic> traffic = []
         {
             std::map<std::string, ExpectedTraffic> m;
-            // /stateless: the batch to the engine's event ingress, as NDJSON, under the agent's id.
-            m["G8.stateless"].engine = {
-                {"/events/enriched", "application/x-ndjson", "H {\"ordinal\":1}\nE {\"message\":\"wire\"}\n"}};
+            // /stateless: the batch to the engine's event ingress, as NDJSON, under the agent's id, with its
+            // client.keys name and no groups (none is held yet in a freshly started harness); the membership
+            // is then read from wazuh-db in the background.
+            m["G8.stateless"].engine = {{"/events/enriched",
+                                         "application/x-ndjson",
+                                         "H {\"ordinal\":1}\nE {\"message\":\"wire\"}\n",
+                                         R"({"name":"agent-001"})"}};
             // /stats, /config, /stateful: the document to inventory sync.
             m["G8.stats"].inventory = {{"/stats", "application/json", R"({"ordinal":1})"}};
             m["G8.config"].inventory = {{"/config", "application/json", R"({"ordinal":1})"}};
             m["G8.stateful"].inventory = {{"/stateful", "application/octet-stream", R"({"ordinal":1})"}};
-            // /download: agent A's groups, looked up in wazuh-db.
-            m["G8.download"].wazuhDb = {"global select-agent-group 1"};
+            m["G8.stateless"].wazuhDb = {"global select-agent-group 1"};
+            // /download: agent A's groups, already held since the /stateless row read them; no new read.
             // /control notify, on a freshly started harness: agent A's groups looked up in wazuh-db
             // (nothing cached yet), then the agent's data to wazuh-db, its pending tasks from the task manager and
             // the feed offset from the vulnerability detector.
@@ -482,6 +487,11 @@ namespace
             EXPECT_EQ(type == request.headers.end() ? std::string("<none>") : type->second, expected[i].contentType)
                 << where << field << " Content-Type";
             EXPECT_EQ(request.agentId, "001") << where << field << " X-Wazuh-Agent-Id";
+            // Only /stateless carries it: the agent's name and groups as the manager holds them.
+            const auto metadata = request.headers.find("x-wazuh-agent-metadata");
+            EXPECT_EQ(metadata == request.headers.end() ? std::string("<none>") : metadata->second,
+                      expected[i].metadata)
+                << where << field << " X-Wazuh-Agent-Metadata";
             EXPECT_EQ(request.body, expected[i].body) << where << field << " body";
         }
     }
@@ -543,6 +553,17 @@ protected:
                         [&before](const std::vector<std::string>& commands)
                         { return hasPrefix(after(commands, before.wazuhDb), "global update-agent-data "); },
                         Millis {5000});
+                }
+                if (id == "G8.stateless")
+                {
+                    // The batch goes on with what memory holds; the membership is read from wazuh-db
+                    // off the request's thread. Wait for that read and for its result to be held, with
+                    // a deadline, so the rows after this one start from an established membership.
+                    harness.awaitWazuhDbRequests(
+                        [&before](const std::vector<std::string>& commands)
+                        { return hasPrefix(after(commands, before.wazuhDb), "global select-agent-group "); },
+                        Millis {5000});
+                    harness.awaitGroupsEstablished(agentA().id, Millis {5000});
                 }
                 recorded[id] = trafficSince(harness, before);
             };
