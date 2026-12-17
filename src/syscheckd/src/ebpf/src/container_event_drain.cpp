@@ -231,18 +231,27 @@ namespace fim_container_events
                 router.onUnattributedDrops();
             }
 
-            if (ev->event_type == RT_EV_FILE_RENAME)
-            {
-                /* Both halves of a rename arrive as separate events, unordered,
-                 * and neither names the side it is, so the paths cannot be staged
-                 * directly. See C21 and ContainerEventRouter::onRename. */
-                router.onRename(ev->cgroup_id);
-                return;
-            }
-
             /* filename is a fixed 4 KiB field, so bound the scan rather than trusting
              * it to be terminated. */
             const auto length = ::strnlen(ev->filename, sizeof(ev->filename));
+
+            if (ev->event_type == RT_EV_FILE_RENAME)
+            {
+                /* Both halves of a rename arrive as separate events, unordered,
+                 * and neither names the side it is -- so each is staged for
+                 * VERIFICATION rather than as a plain re-read, and the reconcile
+                 * decides from the filesystem which half it was holding. An
+                 * unusable filename leaves nothing to verify and escalates the
+                 * container, which is what every rename did before. See C21 and
+                 * ContainerEventRouter::onRename.
+                 *
+                 * Checked after the length, not before it: an empty filename has
+                 * to reach the escalating branch rather than the early return the
+                 * other event types take, because a rename this consumer cannot
+                 * place is exactly the case the re-walk exists for. */
+                router.onRename(ev->cgroup_id, std::string{ev->filename, length}, ev->pid);
+                return;
+            }
 
             if (length == 0) return;
 

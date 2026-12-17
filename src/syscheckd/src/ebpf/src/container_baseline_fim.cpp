@@ -552,6 +552,26 @@ namespace
                     return;
                 }
 
+                // Every path the walker actually produced a row for. A targeted
+                // re-read uses it as the other half of its absence proof: a
+                // submitted path that the walker counted as scanned but that
+                // appears in no row is NOT proof of anything, so the counts and
+                // this set have to agree before a row may be removed. See
+                // VerifiedAbsentPaths().
+                //
+                // Only for a path reconcile. A walk streams every file of every
+                // container it reads -- measured at six figures of rows on a real
+                // node -- and holding all of those paths would cost megabytes for
+                // a set no walk ever looks at. A path reconcile is bounded by the
+                // staging buffer's per-container path budget instead.
+                if (!m_may_delete)
+                {
+                    if (const auto path = row.find("path"); path != row.end() && path->is_string())
+                    {
+                        m_seen_paths.insert(path->get<std::string>());
+                    }
+                }
+
                 // Stable checksum so DBSync can detect row-level changes between runs.
                 //
                 // container_id is excluded deliberately: it is part of the row's
@@ -608,6 +628,16 @@ namespace
 
                 const std::string id{status.container_id};
                 m_scanned.insert(id);
+
+                // Recorded before the path-reconcile return below, because a
+                // targeted re-read reaches exactly that return and still needs
+                // the walker's own account of what it managed to look at. These
+                // are the fields VerifiedAbsentPaths() reasons over; nothing here
+                // authorises a deletion by itself.
+                ++m_statuses;
+                m_any_partial = m_any_partial || status.partial != 0;
+                m_roots_scanned += status.roots_scanned;
+                m_roots_missing += status.roots_missing;
 
                 if (!m_may_delete)
                 {
@@ -815,6 +845,26 @@ namespace
             {
                 return m_malformed_rows;
             }
+            [[nodiscard]] const std::set<std::string>& seenPaths() const
+            {
+                return m_seen_paths;
+            }
+            [[nodiscard]] size_t statuses() const
+            {
+                return m_statuses;
+            }
+            [[nodiscard]] bool anyPartial() const
+            {
+                return m_any_partial;
+            }
+            [[nodiscard]] int rootsScanned() const
+            {
+                return m_roots_scanned;
+            }
+            [[nodiscard]] int rootsMissing() const
+            {
+                return m_roots_missing;
+            }
 
         private:
             /// One row, no transaction, no scope, no status field: the row is
@@ -900,6 +950,17 @@ namespace
             size_t                               m_partial{0};
             size_t                               m_stale{0};
             size_t                               m_malformed_rows{0};
+
+            // The walker's own account of this run, used only by a targeted
+            // re-read deciding whether absence was PROVED. Aggregated across
+            // statuses because one run may report several containers; a
+            // targeted re-read names exactly one, which is why it also checks
+            // that exactly one status arrived.
+            std::set<std::string>                m_seen_paths;
+            size_t                               m_statuses{0};
+            bool                                 m_any_partial{false};
+            int                                  m_roots_scanned{0};
+            int                                  m_roots_missing{0};
     };
 
     void dbsync_sink(const char* container_id, const char* /*table*/, const char* row_json, void* user_data)
@@ -1238,6 +1299,58 @@ namespace
         return path.size() == prefix.size() || path[prefix.size()] == '/';
     }
 
+    /// Is `path` something a WALK of the configured directories would have
+    /// reached — under one of them AND within its recursion depth?
+    ///
+    /// Only a rename asks this, and only because of what it replaced. A rename
+    /// used to escalate the container, so the rows it produced were exactly the
+    /// rows a configured walk produces. Submitting a renamed path as an
+    /// individual file instead drops that limit: with `/etc` configured at depth
+    /// 0, `mv /etc/sub/a /etc/sub/b` would store a row for `/etc/sub/b`, which no
+    /// walk reaches — so the next scheduled baseline would not refresh it and
+    /// delete detection would remove it again. One spurious creation followed by
+    /// one spurious deletion, per rename, forever.
+    ///
+    /// Depth counts components BELOW the root, because that is what the walker
+    /// does: `remaining_depth == 0` still emits a root's direct children and only
+    /// refuses to descend into its subdirectories
+    /// (rootfs_file_walker.cpp, the `S_ISDIR` branch). A negative level is the
+    /// walker's "no limit".
+    bool PathWithinConfiguredWalk(const std::string& path, const cb_monitored_path_t* configured,
+                                  size_t configured_count)
+    {
+        for (size_t i = 0; i < configured_count; ++i)
+        {
+            if (!PathIsUnder(path, configured[i].internal_path)) continue;
+
+            if (configured[i].recursion_level < 0) return true;
+
+            std::string root{configured[i].internal_path};
+
+            while (root.size() > 1 && root.back() == '/')
+            {
+                root.pop_back();
+            }
+
+            // The root itself is not a file to re-read; PathIsUnder() accepts it,
+            // so a rename naming a configured directory falls back to the walk.
+            if (path.size() <= root.size()) return false;
+
+            const size_t prefix = (root == "/") ? 0 : root.size();
+            long separators = 0;
+
+            for (size_t at = prefix; at < path.size(); ++at)
+            {
+                if (path[at] == '/') ++separators;
+            }
+
+            // One separator means a direct child, which depth 0 already covers.
+            if (separators - 1 <= configured[i].recursion_level) return true;
+        }
+
+        return false;
+    }
+
     /// Turns the staged paths into one zero-recursion MonitoredPath each, keeping
     /// the hash policy of whichever configured entry contains them.
     ///
@@ -1273,17 +1386,142 @@ namespace
         return selected;
     }
 
-    /// Removes the rows for paths the kernel reported unlinked (D17).
+    /// Which of `deletable` the finished re-read PROVED absent, or nothing when
+    /// the run does not amount to proof.
+    ///
+    /// A rename names one path per event and never says which half it is, so the
+    /// reconcile decides that from the filesystem: the half that is still there
+    /// is upserted, the half that is not is removed. Removing a row is the one
+    /// irreversible thing this consumer does, so "the re-read produced no row"
+    /// is nowhere near enough on its own — D15 refuses to read a failed read as a
+    /// removal precisely because a failed read has several causes. What makes it
+    /// a proof is that the WALKER distinguishes them: rootfs_file_walker.cpp
+    /// counts a root as `root_missing` only on ENOENT/ENOTDIR with the rootfs
+    /// still addressable, and as `root_unreadable` — which feeds `partial` — for
+    /// every other failure.
+    ///
+    /// So the proof is the walker's own arithmetic, not an inference of ours:
+    ///
+    ///   * the container was scanned at all (`outcome == 1`; 0 and -1 both mean
+    ///     "keep the rows", see container_baseline.h);
+    ///   * exactly one status arrived, and it is this container's;
+    ///   * the scan reported itself complete (`partial == 0`), so no row cap, no
+    ///     unreadable rootfs and no rejected path;
+    ///   * no row was malformed and none was refused by a row budget, either of
+    ///     which breaks the correspondence below;
+    ///   * every submitted path is accounted for exactly once as either scanned
+    ///     or missing;
+    ///   * every row names a distinct submitted path, and the rows match the
+    ///     scanned count, so the paths with no row are exactly the missing ones.
+    ///
+    /// The last two are what close the silent-zero-row cases: a FIFO, a socket, a
+    /// device node, an overlay whiteout, an empty directory, an unreadable
+    /// directory and a mount-policy exclusion are all counted SCANNED while
+    /// producing no row, so the row count stops matching and nothing is deleted.
+    ///
+    /// One case survives that arithmetic and is excluded by hand: submit both a
+    /// directory and a file inside it, and the directory's own walk can emit the
+    /// file's row while the file's individual lookup finds it already gone — the
+    /// counts then balance while attributing the absence to the wrong path. So a
+    /// path is never removed while another submitted path sits beneath it.
+    std::optional<std::vector<std::string>> VerifiedAbsentPaths(const BaselineDriver&           driver,
+                                                                int                             outcome,
+                                                                const std::vector<std::string>& submitted,
+                                                                const std::set<std::string>&    deletable)
+    {
+        if (outcome != 1 || driver.statuses() != 1 || driver.anyPartial()) return std::nullopt;
+
+        if (driver.malformedRows() != 0 || driver.refused() != 0) return std::nullopt;
+
+        const auto& seen = driver.seenPaths();
+
+        if (driver.rootsScanned() < 0 || driver.rootsMissing() < 0) return std::nullopt;
+
+        if (static_cast<size_t>(driver.rootsScanned()) + static_cast<size_t>(driver.rootsMissing())
+                != submitted.size())
+        {
+            return std::nullopt;
+        }
+
+        if (seen.size() != static_cast<size_t>(driver.rootsScanned())) return std::nullopt;
+
+        const std::set<std::string> submitted_set{submitted.begin(), submitted.end()};
+
+        if (submitted_set.size() != submitted.size()) return std::nullopt;
+
+        for (const auto& path : seen)
+        {
+            if (submitted_set.count(path) == 0) return std::nullopt;
+        }
+
+        std::vector<std::string> absent;
+
+        for (const auto& path : submitted)
+        {
+            if (seen.count(path) != 0) continue;
+
+            if (deletable.count(path) == 0) continue;
+
+            for (const auto& other : submitted)
+            {
+                // Strictly beneath: PathIsUnder() also accepts the path itself.
+                if (other != path && PathIsUnder(other, path.c_str())) return std::nullopt;
+            }
+
+            absent.push_back(path);
+        }
+
+        // `submitted.size() - seen.size() == rootsMissing()` needs no check of its
+        // own: it follows from the two counts above, given that every seen path is
+        // a distinct submitted one.
+        return absent;
+    }
+
+    /// Removes the stored rows naming `paths`, and reports each removal through
+    /// the same transaction callback every other change goes through — so the
+    /// stateless alert and the stateful DELETE document are built by one code
+    /// path, with the row's real checksum and document version.
     ///
     /// Deliberately NOT a scoped transaction with delete detection: that deletes
-    /// every row the transaction did not refresh, and this batch names a handful of
-    /// files. fim_db_container_get_path() reads each named row, reports it through
-    /// the same container_txn_callback every other change goes through — so the
-    /// stateless alert and the stateful DELETE document are built by one code path,
-    /// with the row's real checksum and document version — and then removes it.
+    /// every row the transaction did not refresh, and these callers name a handful
+    /// of files. fim_db_container_get_path() reads each named row, reports it and
+    /// then removes it.
     ///
-    /// A path with no stored row produces nothing at all, which is the ordinary
-    /// case: most files unlinked inside a container were never baselined.
+    /// Shared by the two callers allowed to remove a named row: an unlink the
+    /// kernel stated, and a rename whose re-read proved the path gone. Deliberately
+    /// one function, so the reporting of a removal cannot drift between them.
+    ///
+    /// @return how many rows were actually removed. A path with no stored row
+    ///         produces nothing at all, which is the ordinary case: most files
+    ///         unlinked inside a container were never baselined.
+    size_t RemoveContainerRows(const std::string& container_id, const std::vector<std::string>& paths)
+    {
+        ContainerTxnCtx ctx{container_id, CB_FIM_ORIGIN_EVENT};
+
+        callback_context_t callback{};
+        callback.callback_txn = container_txn_callback;
+        callback.context      = &ctx;
+
+        size_t deleted = 0;
+
+        for (const auto& path : paths)
+        {
+            if (fim_db_container_get_path(path.c_str(),
+                                          container_id.c_str(),
+                                          callback,
+                                          /*to_delete=*/true) == FIMDB_OK)
+            {
+                ++deleted;
+            }
+        }
+
+        return deleted;
+    }
+
+    /// Removes the rows for paths the kernel reported unlinked (D17).
+    ///
+    /// Not the inference D15 forbids: RT_EV_FILE_UNLINK is the kernel STATING the
+    /// removal, so there is nothing to derive from a read that found nothing.
     void DeleteUnlinkedPaths(const fim_container_events::ReconcileRequest& request,
                              const cb_monitored_path_t*                    configured,
                              size_t                                        configured_count)
@@ -1292,14 +1530,10 @@ namespace
         // an event can carry a HOST-form path for a file inside a container's
         // snapshot directory. Deleting on one of those would remove a row for a
         // file that is perfectly fine.
-        size_t deleted = 0;
         size_t skipped = 0;
 
-        ContainerTxnCtx ctx{request.container_id, CB_FIM_ORIGIN_EVENT};
-
-        callback_context_t callback{};
-        callback.callback_txn = container_txn_callback;
-        callback.context      = &ctx;
+        std::vector<std::string> removable;
+        removable.reserve(request.paths.size());
 
         for (const auto& path : request.paths)
         {
@@ -1320,14 +1554,10 @@ namespace
                 continue;
             }
 
-            if (fim_db_container_get_path(path.c_str(),
-                                          request.container_id.c_str(),
-                                          callback,
-                                          /*to_delete=*/true) == FIMDB_OK)
-            {
-                ++deleted;
-            }
+            removable.push_back(path);
         }
+
+        const size_t deleted = RemoveContainerRows(request.container_id, removable);
 
         LogDebug("Container FIM reconcile: %zu unlinked path(s) for container '%s' — %zu row(s) deleted, "
                  "%zu outside a configured directory, %zu not stored.",
@@ -1463,11 +1693,16 @@ namespace
                 }
             }
 
-            if (request.mode == ReconcileMode::rewalkContainer)
+            // A walk sees whole directories, so it can tell a deleted file from
+            // an unreadable one: delete detection is allowed, still gated on the
+            // scan being reported complete.
+            //
+            // A lambda because a rename reconcile falls back to it. That fallback
+            // is what keeps this change from ever being worse than escalating
+            // every rename was: whenever the targeted re-read cannot PROVE what
+            // happened, the container is re-walked exactly as it used to be.
+            const auto rewalkContainer = [&](const char* why)
             {
-                // A walk sees whole directories, so it can tell a deleted file from
-                // an unreadable one: delete detection is allowed, still gated on the
-                // scan being reported complete.
                 BaselineDriver driver{/*may_detect_deletions=*/true, CB_FIM_ORIGIN_EVENT};
 
                 const int outcome = cbaseline_run_fim_dbsync_container(CB_DEFAULT_CONNECTOR_SOCKET_PATH,
@@ -1483,21 +1718,59 @@ namespace
                 if (outcome < 0)
                 {
                     LogDebug("Container FIM reconcile: connector unavailable while re-walking container "
-                             "'%s'; its rows are kept and the next event or scheduled baseline retries.",
-                             request.container_id.c_str());
+                             "'%s' (%s); its rows are kept and the next event or scheduled baseline retries.",
+                             request.container_id.c_str(), why);
                 }
                 else
                 {
-                    LogDebug("Container FIM reconcile: re-walked container '%s' (%d), %zu row(s).",
-                             request.container_id.c_str(), outcome, driver.rows());
+                    LogDebug("Container FIM reconcile: re-walked container '%s' (%d), %zu row(s) — %s.",
+                             request.container_id.c_str(), outcome, driver.rows(), why);
                 }
+            };
+
+            if (request.mode == ReconcileMode::rewalkContainer)
+            {
+                rewalkContainer("events for it could not be enumerated");
             }
             else
             {
-                std::vector<std::string>       storage;
-                const auto selected = SelectReconcilePaths(request.paths, paths, path_count, storage);
+                // Rename paths are re-read in the SAME pass as ordinary ones: one
+                // connector call per batch, so a rename arriving alongside writes
+                // does not double the round trips. They are kept apart only in
+                // what may follow — a row may be removed for a renamed path, never
+                // for an ordinary one.
+                std::vector<std::string> all{request.paths};
+                all.insert(all.end(), request.verify_paths.begin(), request.verify_paths.end());
 
-                if (selected.empty())
+                std::vector<std::string>       storage;
+                const auto selected = SelectReconcilePaths(all, paths, path_count, storage);
+
+                // storage holds exactly the paths that survived the filter, in the
+                // order they were submitted, and owns the strings `selected` points
+                // at. It is therefore also the submitted set the proof reasons over.
+                const std::set<std::string> deletable{request.verify_paths.begin(), request.verify_paths.end()};
+
+                // EVERY renamed path has to be one a walk would have reached, and
+                // the test is per path rather than "did anything survive": a batch
+                // holding one ordinary write under /etc and one renamed C22
+                // host-form path would otherwise verify the write, prove nothing
+                // about the rename, and leave its row stale with nothing to
+                // correct it.
+                const bool rename_paths_reconcilable =
+                    std::all_of(request.verify_paths.begin(), request.verify_paths.end(),
+                                [&](const std::string& path)
+                { return PathWithinConfiguredWalk(path, paths, path_count); });
+
+                if (!rename_paths_reconcilable)
+                {
+                    // Either outside every configured directory — the C22 case,
+                    // where the event names the file by its HOST path while the
+                    // stored row is keyed by the internal one — or deeper than the
+                    // configured recursion. Both are exactly what a rename used to
+                    // escalate for, so escalate.
+                    rewalkContainer("a rename named a path no configured walk reaches");
+                }
+                else if (selected.empty())
                 {
                     // Everything staged for this container fell outside the
                     // configured paths — C22 host-form paths, or activity in a
@@ -1505,24 +1778,29 @@ namespace
                     // certainly nothing to delete.
                     LogDebug("Container FIM reconcile: none of the %zu changed path(s) for container '%s' "
                              "are under a configured container directory; nothing to reconcile.",
-                             request.paths.size(), request.container_id.c_str());
+                             all.size(), request.container_id.c_str());
                 }
                 else
                 {
-                    // D15: NEVER delete from a path reconcile. Its rows are a subset
-                    // of the container's files by design, and delete detection over a
-                    // subset would delete everything not named in this batch.
+                    // D15: NEVER delete from a path reconcile on the strength of a
+                    // row that failed to arrive. Its rows are a subset of the
+                    // container's files by design, and delete detection over a
+                    // subset would delete everything not named in this batch. That
+                    // is why the driver runs with delete detection OFF here and the
+                    // only removals below are the named paths VerifiedAbsentPaths()
+                    // proved gone.
                     BaselineDriver driver{/*may_detect_deletions=*/false, CB_FIM_ORIGIN_EVENT};
 
-                    cbaseline_run_fim_dbsync_container(CB_DEFAULT_CONNECTOR_SOCKET_PATH,
-                                                       request.container_id.c_str(),
-                                                       selected.data(),
-                                                       static_cast<int>(selected.size()),
-                                                       dbsync_sink,
-                                                       context_sink,
-                                                       status_sink,
-                                                       fim_container_baseline_rate_limit,
-                                                       &driver);
+                    const int outcome =
+                        cbaseline_run_fim_dbsync_container(CB_DEFAULT_CONNECTOR_SOCKET_PATH,
+                                                           request.container_id.c_str(),
+                                                           selected.data(),
+                                                           static_cast<int>(selected.size()),
+                                                           dbsync_sink,
+                                                           context_sink,
+                                                           status_sink,
+                                                           fim_container_baseline_rate_limit,
+                                                           &driver);
 
                     LogDebug("Container FIM reconcile: re-read %zu path(s) for container '%s', %zu row(s).",
                              selected.size(), request.container_id.c_str(), driver.rows());
@@ -1534,6 +1812,24 @@ namespace
                                 request.container_id.c_str(),
                                 fim_container_baseline_row_limit(),
                                 driver.refused());
+                    }
+
+                    if (!deletable.empty())
+                    {
+                        const auto absent = VerifiedAbsentPaths(driver, outcome, storage, deletable);
+
+                        if (!absent.has_value())
+                        {
+                            rewalkContainer("a rename could not be verified from the targeted re-read");
+                        }
+                        else if (!absent->empty())
+                        {
+                            const size_t deleted = RemoveContainerRows(request.container_id, *absent);
+
+                            LogDebug("Container FIM reconcile: %zu renamed path(s) for container '%s' were "
+                                     "confirmed absent, %zu row(s) deleted.",
+                                     absent->size(), request.container_id.c_str(), deleted);
+                        }
                     }
                 }
             }
