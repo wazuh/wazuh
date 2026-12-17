@@ -437,6 +437,21 @@ TEST_F(HealthcheckEventTest, ForeignMountNamespaceEventIsDropped)
         GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
     }
 
+    /* The drop is announced once per run, so an operator can tell "nothing
+     * changed" from "we discarded it". Like WarnsOnceWhenBypassingThePendingLimit
+     * above, this counts on being the first test in the binary to reach its
+     * one-shot flag; a later reordering fails here loudly rather than quietly
+     * dropping the check. */
+    static int notices;
+    notices = 0;
+    fimebpf::instance().m_loggingFunction = [](modules_log_level_t level, const char* message)
+    {
+        if (level == LOG_INFO && strstr(message, "other mount namespaces"))
+        {
+            ++notices;
+        }
+    };
+
     rt_file_event event {};
     strcpy(event.filename, "/monitored/file");
     event.event_type = RT_EV_FILE_OPEN;
@@ -446,6 +461,11 @@ TEST_F(HealthcheckEventTest, ForeignMountNamespaceEventIsDropped)
 
     std::unique_ptr<dynamic_file_event> copied;
     EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "a foreign namespace reached host whodata";
+    EXPECT_EQ(notices, 1) << "the drop was not announced";
+
+    /* Announced once, not once per event. */
+    handle_event(&event, nullptr);
+    EXPECT_EQ(notices, 1) << "the drop was announced more than once";
 
     event.mnt_ns = own;
     handle_event(&event, nullptr);

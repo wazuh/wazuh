@@ -420,14 +420,26 @@ int main(int argc, char** argv)
          * Not run through run_in_child(): unshare() and mount() need the
          * privileges that body() runs after dropping. */
         const fs::path decoy = dir / "foreign-ns-decoy";
+        /* Three outcomes, not two: a runner that cannot build the namespace is
+         * skipped, while a write that fails inside one it did build is a real
+         * failure. Collapsing them would report a broken test as an
+         * unsupported runner and quietly drop the check. */
+        enum : int
+        {
+            DECOY_OK = 0,
+            DECOY_WRITE_FAILED = 1,
+            DECOY_NO_NAMESPACE = 2
+        };
         const pid_t decoy_pid = fork();
         if (decoy_pid == 0)
         {
-            const bool ok = unshare(CLONE_NEWNS) == 0 &&
-                            mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0 &&
-                            mount("tmpfs", dir.c_str(), "tmpfs", 0, nullptr) == 0 &&
-                            close(open(decoy.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0644)) == 0;
-            _exit(ok ? 0 : 1);
+            if (unshare(CLONE_NEWNS) != 0 || mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+                mount("tmpfs", dir.c_str(), "tmpfs", 0, nullptr) != 0)
+            {
+                _exit(DECOY_NO_NAMESPACE);
+            }
+            _exit(close(open(decoy.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0644)) == 0 ? DECOY_OK
+                                                                                    : DECOY_WRITE_FAILED);
         }
         int decoy_status = 0;
         pid_t decoy_waited = -1;
@@ -435,16 +447,20 @@ int main(int argc, char** argv)
         {
         }
 
-        /* A runner that cannot create a mount namespace proves nothing either
-         * way, so it is reported and not counted -- a failed operation is
-         * never evidence that the filter worked. A fork or a wait that never
-         * reported the child counts the same way, rather than letting an
-         * absent event stand in for a filtered one. */
-        const bool decoy_ran =
-            decoy_waited == decoy_pid && WIFEXITED(decoy_status) && WEXITSTATUS(decoy_status) == 0;
-        if (!decoy_ran)
+        /* A fork that never happened leaves decoy_waited and decoy_pid both -1,
+         * so the pid must be checked in its own right: comparing them alone
+         * would let an absent child stand in for a filtered event. */
+        const bool decoy_reaped = decoy_pid > 0 && decoy_waited == decoy_pid && WIFEXITED(decoy_status);
+        const int decoy_result = decoy_reaped ? WEXITSTATUS(decoy_status) : DECOY_WRITE_FAILED;
+        const bool decoy_ran = decoy_result == DECOY_OK;
+
+        if (decoy_reaped && decoy_result == DECOY_NO_NAMESPACE)
         {
             printf("skipped: this runner could not create a private mount namespace\n");
+        }
+        else if (!decoy_ran)
+        {
+            errors.emplace_back("the decoy write in another mount namespace could not be performed");
         }
         else if (!no_event(decoy_pid, decoy.native()))
         {

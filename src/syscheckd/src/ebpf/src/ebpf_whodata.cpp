@@ -340,10 +340,46 @@ static unsigned int agent_mnt_ns()
     return ns;
 }
 
-static bool is_foreign_mount_namespace(unsigned int event_mnt_ns)
+/* Pure, so both the drop rule and its three-way fail-open can be exercised
+ * without a live /proc. */
+static bool is_foreign_mount_namespace(unsigned int event_mnt_ns, unsigned int own_mnt_ns)
 {
-    const unsigned int own = agent_mnt_ns();
-    return own != 0U && event_mnt_ns != 0U && event_mnt_ns != own;
+    return own_mnt_ns != 0U && event_mnt_ns != 0U && event_mnt_ns != own_mnt_ns;
+}
+
+/* Only ever touched from the single thread inside rt_poll(), like g_pending. */
+static bool foreign_mnt_ns_reported = false;
+
+/* Whether this event belongs to another mount namespace, and so is not about
+ * a file host whodata is watching.
+ *
+ * Says so once per run. Dropping silently would leave an operator unable to
+ * tell "nothing changed" from "we discarded it", and the drop is not always
+ * a false positive: a path bind-mounted from the host resolves to the very
+ * file being monitored, so a write to it from another namespace is a real
+ * change to a real monitored file and is dropped with the rest. Telling the
+ * two apart would need the file's identity, not its name, which is a
+ * different change; until then this line is the only trace they leave. */
+static bool drop_foreign_namespace(const struct rt_file_event* e)
+{
+    if (!is_foreign_mount_namespace(e->mnt_ns, agent_mnt_ns()))
+    {
+        return false;
+    }
+
+    if (!foreign_mnt_ns_reported)
+    {
+        foreign_mnt_ns_reported = true;
+
+        if (auto logFn = fimebpf::instance().m_loggingFunction)
+        {
+            char message[4200] = {0};
+            snprintf(message, sizeof(message), FIM_EBPF_FOREIGN_MNT_NS, e->mnt_ns, e->filename);
+            logFn(LOG_INFO, message);
+        }
+    }
+
+    return true;
 }
 
 void handle_event(const struct rt_file_event* e, void* ctx)
@@ -367,7 +403,7 @@ void handle_event(const struct rt_file_event* e, void* ctx)
      * much smaller record with everything else zeroed (rt_engine.c), so it
      * carries no namespace of its own and must never be judged on one --
      * dropping it would strand the pending event it was coming to release. */
-    if (is_foreign_mount_namespace(e->mnt_ns))
+    if (drop_foreign_namespace(e))
     {
         return;
     }
@@ -434,7 +470,7 @@ void healthcheck_event(const struct rt_file_event* e, void* ctx)
     /* The probe path is matched on the string alone, so a foreign namespace
      * could otherwise satisfy an action the agent never performed, or claim
      * the op_id the real probe's completion is waited on. */
-    if (is_foreign_mount_namespace(e->mnt_ns))
+    if (drop_foreign_namespace(e))
     {
         return;
     }
