@@ -5677,7 +5677,7 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'not f:/boot/grub/grub.cfg -> r:^\s*\t*linux && !r:audit_backlog_limit'
+      - 'not f:/boot/grub2/grub.cfg -> r:^\s*\t*linux && !r:audit_backlog_limit'
 
   # 4.1.3 Ensure events that modify date and time information are collected. (Automated)
   - id: 20605

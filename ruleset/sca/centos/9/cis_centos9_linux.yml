@@ -2034,8 +2034,8 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'f:/boot/grub/grub.cfg -> r:^\s*\t*set superusers'
-      - 'f:/boot/grub/grub.cfg -> r:^\s*\t*password'
+      - 'f:/boot/grub2/user.cfg'
+      - 'f:/boot/grub2/user.cfg -> r:^\s*GRUB2_PASSWORD=grub\.pbkdf2\.sha512'
 
   # 1.4.2 Ensure permissions on bootloader config are configured. (Automated)
   - id: 39037
