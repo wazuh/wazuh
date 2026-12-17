@@ -4,11 +4,16 @@
 #include "package_scanner.hpp"
 #include "pid_resolver.hpp"
 
+#include <sched.h>
+#include <signal.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <string>
@@ -998,6 +1003,7 @@ TEST(BaselineOrchestrator, AnIncompletePackageReadIsNotCachedAndSuppressesPackag
     const auto* status = rec.statusFor("c1");
     ASSERT_NE(status, nullptr);
     EXPECT_TRUE(status->packages_incomplete);
+    EXPECT_FALSE(status->packages_gap_permanent) << "a stop is the machine's, and may pass";
     EXPECT_FALSE(status->partial) << "only the packages table is affected";
     EXPECT_EQ(wazuh::container_baseline::SharedImageContentCache().size(), size + 1)
             << "the OS part is cached, the packages part is not";
@@ -1023,4 +1029,76 @@ TEST(BaselineOrchestrator, ATableThatWasNotReadIsNotReportedIncomplete)
     const auto* status = rec.statusFor("c1");
     ASSERT_NE(status, nullptr);
     EXPECT_FALSE(status->packages_incomplete);
+}
+
+TEST(BaselineOrchestrator, OnlyAFullWalkIsAPassOfTheImageContentCache)
+{
+    const auto discover = []() -> std::vector<ContainerIdentity> { return {}; };
+    const auto pids = PidIndex::FromMap({});
+    auto& cache = wazuh::container_baseline::SharedImageContentCache();
+
+    const auto before = cache.pass();
+    RunSyscollectorDbsyncBaselineFrom(discover, pids, {});
+    EXPECT_EQ(cache.pass(), before + 1) << "the default is a full walk";
+
+    RunSyscollectorDbsyncBaselineFrom(discover, pids, {}, {}, {}, {}, false);
+    EXPECT_EQ(cache.pass(), before + 1) << "a run over some containers is not a pass";
+}
+
+// The status a consumer decides on, from a container whose rpm database is over the size cap: the gap belongs to the
+// image, so it is reported incomplete and permanent. The root is a process in a user namespace chrooted into a temporary
+// tree, which is what /proc/<pid>/root addresses.
+TEST(BaselineOrchestrator, ADamagedRpmDatabaseIsReportedAsAPermanentPackageGap)
+{
+    TempTree tree;
+    std::filesystem::create_directories(tree.path() + "/var/lib/rpm");
+    {
+        std::ofstream database(tree.path() + "/var/lib/rpm/rpmdb.sqlite");
+    }
+    ASSERT_EQ(::truncate((tree.path() + "/var/lib/rpm/rpmdb.sqlite").c_str(),
+                         static_cast<off_t>(wazuh::container_baseline::MAX_RPM_DB_SIZE + 1)), 0);
+
+    int ready[2];
+    ASSERT_EQ(::pipe(ready), 0);
+    const auto child = ::fork();
+    ASSERT_GE(child, 0);
+
+    if (child == 0) {
+        // Ends with the test binary, whatever way it leaves.
+        ::prctl(PR_SET_PDEATHSIG, SIGKILL);
+        ::close(ready[0]);
+        const bool entered = ::unshare(CLONE_NEWUSER) == 0 && ::chroot(tree.path().c_str()) == 0 && ::chdir("/") == 0;
+        const char answer = entered ? 'y' : 'n';
+        if (::write(ready[1], &answer, 1) != 1) ::_exit(1);
+        ::pause();
+        ::_exit(0);
+    }
+
+    ::close(ready[1]);
+    char answer = 'n';
+    const bool told = ::read(ready[0], &answer, 1) == 1;
+    ::close(ready[0]);
+
+    const auto stop = [child] {
+        ::kill(child, SIGKILL);
+        ::waitpid(child, nullptr, 0);
+    };
+
+    if (!told || answer != 'y') {
+        stop();
+        GTEST_SKIP() << "a chroot inside a user namespace is not available here";
+    }
+
+    Recorder rec;
+    const auto discover = []() -> std::vector<ContainerIdentity> { return {MakeIdentity("c1", "sha256:damagedrpm")}; };
+    const auto pids = PidIndex::FromMap({{"c1", {child}}});
+
+    RunSyscollectorDbsyncBaselineFrom(discover, pids, rec.rowSink(), rec.statusSink(), {},
+                                      [](const std::string&) { return wazuh::container_baseline::SCAN_PACKAGES; });
+    stop();
+
+    const auto* status = rec.statusFor("c1");
+    ASSERT_NE(status, nullptr);
+    EXPECT_TRUE(status->packages_incomplete);
+    EXPECT_TRUE(status->packages_gap_permanent) << "an oversize database is read the same way by every scan";
 }

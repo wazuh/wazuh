@@ -63,6 +63,11 @@ class ImageContentCache
             /// (PackageScanResult::timed_out). Retained only on the
             /// MAX_TIMED_OUT_READS-th consecutive pass with one, and never with `retry`.
             bool                            timed_out{false};
+
+            /// With `complete` false: the gap is the image's, so every scan of it meets
+            /// it again (not `retry`, and a timeout that has repeated). Set by
+            /// FindOrScanImagePart(); a hit reports it as stored.
+            bool                            permanent{false};
         };
 
         /// @brief Cached rows for `key` (an image digest and part, see
@@ -89,11 +94,16 @@ class ImageContentCache
         /// transient reads.
         static constexpr std::size_t MAX_TIMED_OUT_READS = 3;
 
-        /// @brief Start a pass: the timeouts of `key` noted from now on count once
-        /// in total, however many replicas of the image hang in it, and what
-        /// rememberInPass() kept is forgotten. Called once per baseline pass,
-        /// before its containers.
-        void beginPass();
+        /// @brief Start a run over containers: what rememberInPass() kept is forgotten,
+        /// so the replicas of one run share a read. With `fullWalk` the timeouts of
+        /// `key` noted from now on also count as one more pass in total, however many
+        /// replicas of the image hang in it. A run over some containers only (a delta
+        /// or a targeted scan) is not a pass: three quick refreshes of one container
+        /// are not three consecutive passes. Called once per run, before its containers.
+        void beginPass(bool fullWalk = true);
+
+        /// @brief How many passes (full walks) have begun. For tests.
+        [[nodiscard]] std::uint64_t pass() const noexcept;
 
         /// @brief The incomplete entry the pass already read for `key`, when its
         /// `fingerprint` matches: the replicas of an image whose read timed out
@@ -107,9 +117,13 @@ class ImageContentCache
         /// @brief Count one more timed-out scan of `key`, at most once per pass.
         /// The run is per key, not per fingerprint: a workload that rewrites its
         /// own database between scans must not start the count again.
-        /// @return True when that is the MAX_TIMED_OUT_READS-th pass in a row, and
-        /// the count starts over; false for an empty key, which is never counted.
-        bool noteTimedOutRead(const std::string& key);
+        /// @param retainable False when the entry cannot be kept whatever the count
+        /// (a failure of the machine rode along): the count is then kept, not
+        /// consumed, so the next timeout that can be kept ends the run.
+        /// @return True when that is the MAX_TIMED_OUT_READS-th pass in a row (or later)
+        /// and `retainable`, and the count starts over; false for an empty key, which
+        /// is never counted.
+        bool noteTimedOutRead(const std::string& key, bool retainable = true);
 
         /// @brief A scan of `key` that did not time out ends the run of timeouts.
         void forgetTimedOutReads(const std::string& key);
@@ -208,12 +222,13 @@ enum class ImagePart
 ///   - `timed_out` set (checked first, so a timeout is counted even with `retry`): not
 ///     cached for the first MAX_TIMED_OUT_READS - 1 passes in a row, then cached like
 ///     the next case, unless `retry` is also set: a failure of the machine is never kept
-///     (the replicas still read it once per pass, see below).
+///     (the replicas still read it once per pass, see below), and the count waits for the
+///     next timeout without one.
 ///   - `retry` set (the machine failed): returned, not cached; the next scan reads again.
 ///   - otherwise (the image is what it is): cached with `complete` false, so a hit
 ///     does not read the same files again and still reports the gap.
 /// A timed-out entry is also kept until the next ImageContentCache::beginPass(), so the
-/// replicas of an image wait for the timeout once per pass, not once each.
+/// replicas of an image wait for the timeout once per run, not once each.
 ///
 /// An empty `image_digest` is never cached: it scans every time. Only its timeouts are
 /// counted, under `container_id`, and the entry of the third pass in a row is cached

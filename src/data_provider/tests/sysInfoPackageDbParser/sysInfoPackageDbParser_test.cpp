@@ -1136,6 +1136,26 @@ TEST_F(SysInfoPackageDbParserTest, AReplyLargerThanTheLimitIsRefused)
     EXPECT_TRUE(noChildLeft());
 }
 
+TEST_F(SysInfoPackageDbParserTest, AReplyPastTheFormerLimitIsReadWhileUnderTheCurrentOne)
+{
+    // The readers take rpm databases up to 256 MiB, so a reply past 64 MiB is no longer refused.
+    constexpr std::size_t DESCRIPTION_SIZE { 70UL * 1024 * 1024 };
+    static_assert(DESCRIPTION_SIZE > 64UL * 1024 * 1024 && DESCRIPTION_SIZE < PackageDb::detail::BERKELEY_REPLY_LIMIT, "");
+
+    std::string error;
+    const auto packages { PackageDb::parseRpmBerkeleyDb(berkeleyDatabase({rpmBlob("bash", "4.2.46")}), RPM_BDB, error, childThat([](const std::string&, const std::string&)
+    {
+        std::vector<PackageDb::Package> seen(1);
+        seen[0].name = "large";
+        seen[0].description = std::string(DESCRIPTION_SIZE, 'd');
+        return PackageDb::detail::serializePackages(seen);
+    }, std::chrono::seconds { 60 })) };
+
+    ASSERT_EQ(packages.size(), 1U) << error;
+    EXPECT_EQ(packages.front().description.size(), DESCRIPTION_SIZE);
+    EXPECT_TRUE(noChildLeft());
+}
+
 TEST_F(SysInfoPackageDbParserTest, TheChildInheritsNoDescriptorOfTheParent)
 {
     const int descriptor { ::open("/proc/self/exe", O_RDONLY) };

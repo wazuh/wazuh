@@ -1,4 +1,5 @@
 #include "package_scanner.hpp"
+#include "image_content_cache.hpp"
 
 #include "packageDbParser.hpp"
 
@@ -677,7 +678,7 @@ TEST_F(CollectPackageDbFilesTest, ACharacterDeviceWhereADatabaseShouldBeIsNeverO
     EXPECT_TRUE(collected.complete);
 }
 
-TEST_F(CollectPackageDbFilesTest, AnRpmSqliteDatabaseWithDataInItsWalIsIncompleteAndRetried)
+TEST_F(CollectPackageDbFilesTest, AnRpmSqliteDatabaseWithDataInItsWalIsIncompleteAndNotRetried)
 {
     Write("var/lib/rpm/rpmdb.sqlite", "sqlite");
     Write("var/lib/rpm/rpmdb.sqlite-wal", "frames the parser does not apply");
@@ -686,8 +687,56 @@ TEST_F(CollectPackageDbFilesTest, AnRpmSqliteDatabaseWithDataInItsWalIsIncomplet
 
     EXPECT_EQ(collected.files.count("var/lib/rpm/rpmdb.sqlite"), 1u) << "the database is still handed over";
     EXPECT_FALSE(collected.complete);
-    EXPECT_TRUE(collected.retry) << "the log is checkpointed later, so a later read can be complete";
-    EXPECT_TRUE(Logged(ScanLogLevel::Debug, "write-ahead log"));
+    EXPECT_FALSE(collected.retry) << "the log is the image's own state: every scan of the same files finds it";
+    EXPECT_TRUE(Logged(ScanLogLevel::Warning, "write-ahead log"));
+}
+
+TEST_F(CollectPackageDbFilesTest, AWalTheMachineRefusesToOpenIsAFailedReadThatIsRetried)
+{
+    if (::geteuid() == 0) GTEST_SKIP() << "root opens a mode 000 file";
+
+    Write("var/lib/rpm/rpmdb.sqlite", "sqlite");
+    Write("var/lib/rpm/rpmdb.sqlite-wal", "frames");
+    ASSERT_EQ(::chmod((root_ + "/var/lib/rpm/rpmdb.sqlite-wal").c_str(), 0), 0);
+
+    const auto collected = CollectPackageDbFiles(root_);
+
+    EXPECT_FALSE(collected.complete);
+    EXPECT_TRUE(collected.retry) << "an error of the machine says nothing about the image";
+}
+
+TEST_F(CollectPackageDbFilesTest, AnRpmSqliteDatabaseWithDataInItsWalIsKeptByTheCacheUntilTheLogChanges)
+{
+    Write("var/lib/rpm/rpmdb.sqlite", "sqlite");
+    Write("var/lib/rpm/rpmdb.sqlite-wal", "frames");
+
+    wazuh::container_baseline::ImageContentCache cache;
+    int scans = 0;
+    const auto find = [&]
+    {
+        return wazuh::container_baseline::FindOrScanImagePart(
+                   cache, "sha256:rpm", wazuh::container_baseline::ImagePart::packages, root_,
+                   [&](wazuh::container_baseline::ImageContentCache::Entry & entry)
+        {
+            ++scans;
+            const auto collected = CollectPackageDbFiles(root_);
+            entry.complete = collected.complete;
+            entry.retry    = collected.retry;
+        });
+    };
+
+    cache.beginPass();
+    EXPECT_FALSE(find()->complete);
+    cache.beginPass();
+    const auto again = find();
+    EXPECT_EQ(scans, 1) << "the second pass is a hit: the database is not read again";
+    EXPECT_FALSE(again->complete);
+    EXPECT_TRUE(again->permanent);
+
+    Write("var/lib/rpm/rpmdb.sqlite-wal", "more frames than before");
+    cache.beginPass();
+    static_cast<void>(find());
+    EXPECT_EQ(scans, 2) << "a log that changed is read again";
 }
 
 TEST_F(CollectPackageDbFilesTest, AnEmptyOrMissingRpmSqliteWalIsComplete)

@@ -783,6 +783,191 @@ TEST(FindOrScanImagePart, ATimeoutWithARetryIsCountedButNeverRetained)
     }
 }
 
+TEST(FindOrScanImagePart, ATimeoutWithARetryAtTheThresholdKeepsTheCountForTheNextTimeoutWithoutOne)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+    const auto both = [](ImageContentCache::Entry& entry)
+    {
+        entry.timed_out = true;
+        entry.retry = true;
+    };
+    const auto timedOut = [](ImageContentCache::Entry& entry)
+    {
+        entry.timed_out = true;
+    };
+
+    for (std::size_t pass = 1; pass < ImageContentCache::MAX_TIMED_OUT_READS; ++pass)
+    {
+        cache.beginPass();
+        static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+    }
+
+    cache.beginPass();
+    static_cast<void>(FindOrScanFailing(cache, root, scans, both));
+    EXPECT_EQ(cache.size(), 0U) << "the third timeout carried a failure of the machine, which is never kept";
+
+    cache.beginPass();
+    static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+    EXPECT_EQ(cache.size(), 1U) << "the run was not spent on it: the next clean timeout is kept";
+}
+
+TEST(ImageContentCache, ATimeoutThatCannotBeKeptDoesNotSpendTheCount)
+{
+    ImageContentCache cache;
+
+    for (std::size_t pass = 1; pass < ImageContentCache::MAX_TIMED_OUT_READS; ++pass)
+    {
+        cache.beginPass();
+        EXPECT_FALSE(cache.noteTimedOutRead("k"));
+    }
+
+    cache.beginPass();
+    EXPECT_FALSE(cache.noteTimedOutRead("k", false)) << "counted, but not to be kept";
+    cache.beginPass();
+    EXPECT_TRUE(cache.noteTimedOutRead("k")) << "kept at the next one";
+    cache.beginPass();
+    EXPECT_FALSE(cache.noteTimedOutRead("k")) << "and the count starts over";
+}
+
+TEST(FindOrScanImagePart, RunsOverSomeContainersOnlyAreNotPassesOfTheTimeoutCount)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+    const auto timedOut = [](ImageContentCache::Entry& entry)
+    {
+        entry.timed_out = true;
+    };
+
+    // Quick refreshes of one container: a delta or a targeted scan.
+    for (std::size_t run = 0; run < ImageContentCache::MAX_TIMED_OUT_READS + 2; ++run)
+    {
+        cache.beginPass(false);
+        static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+        EXPECT_EQ(cache.size(), 0U) << "run " << run << " is not a pass";
+    }
+
+    EXPECT_EQ(cache.pass(), 0U);
+}
+
+TEST(FindOrScanImagePart, ARunOverSomeContainersStillSharesTheTimedOutReadAmongItsReplicas)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+    const auto timedOut = [](ImageContentCache::Entry& entry)
+    {
+        entry.timed_out = true;
+    };
+
+    cache.beginPass(false);
+    for (std::size_t replica = 0; replica < 4; ++replica)
+    {
+        static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+    }
+
+    EXPECT_EQ(scans, 1) << "the replicas of the run wait for the timeout once";
+
+    cache.beginPass(false);
+    static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+    EXPECT_EQ(scans, 2) << "the next run reads again";
+}
+
+TEST(FindOrScanImagePart, ThreeFullPassesStillKeepATimeoutAfterRunsOverSomeContainers)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+    const auto timedOut = [](ImageContentCache::Entry& entry)
+    {
+        entry.timed_out = true;
+    };
+
+    for (std::size_t pass = 1; pass < ImageContentCache::MAX_TIMED_OUT_READS; ++pass)
+    {
+        cache.beginPass(true);
+        static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+        cache.beginPass(false);
+        static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+        EXPECT_EQ(cache.size(), 0U);
+    }
+
+    cache.beginPass(true);
+    static_cast<void>(FindOrScanFailing(cache, root, scans, timedOut));
+    EXPECT_EQ(cache.size(), 1U) << "the third full pass in a row is kept, whatever the runs between did";
+}
+
+TEST(FindOrScanImagePart, AGapThatIsTheImagesIsMarkedPermanentAndAHitSaysSo)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+    const auto image = [](ImageContentCache::Entry&) {};
+
+    const auto first = FindOrScanFailing(cache, root, scans, image);
+    EXPECT_FALSE(first->complete);
+    EXPECT_TRUE(first->permanent);
+
+    const auto hit = FindOrScanFailing(cache, root, scans, image);
+    EXPECT_EQ(scans, 1);
+    EXPECT_TRUE(hit->permanent) << "the retained entry reports the gap as it was stored";
+}
+
+TEST(FindOrScanImagePart, AGapThatMayPassIsNotMarkedPermanent)
+{
+    TempRootfs root;
+    root.write("var/lib/dpkg/status", "Package: a");
+    int scans = 0;
+    const auto machine = [](ImageContentCache::Entry& entry)
+    {
+        entry.retry = true;
+    };
+    const auto timedOut = [](ImageContentCache::Entry& entry)
+    {
+        entry.timed_out = true;
+    };
+    const auto both = [](ImageContentCache::Entry& entry)
+    {
+        entry.timed_out = true;
+        entry.retry = true;
+    };
+
+    ImageContentCache cache;
+    EXPECT_FALSE(FindOrScanFailing(cache, root, scans, machine)->permanent) << "a failure of the machine";
+
+    cache.beginPass();
+    EXPECT_FALSE(FindOrScanFailing(cache, root, scans, timedOut)->permanent) << "a timeout not yet repeated";
+
+    cache.beginPass();
+    EXPECT_FALSE(FindOrScanFailing(cache, root, scans, timedOut)->permanent);
+
+    cache.beginPass();
+    EXPECT_FALSE(FindOrScanFailing(cache, root, scans, both)->permanent) << "a timeout with a failure of the machine";
+
+    cache.beginPass();
+    EXPECT_TRUE(FindOrScanFailing(cache, root, scans, timedOut)->permanent) << "a timeout that repeated, and is kept";
+    EXPECT_TRUE(FindOrScanFailing(cache, root, scans, timedOut)->permanent) << "and so is its hit";
+}
+
+TEST(FindOrScanImagePart, AScanThatIsCompleteIsNotPermanent)
+{
+    ImageContentCache cache;
+    TempRootfs root;
+    int scans = 0;
+
+    const auto entry = FindOrScanImagePart(cache, "sha256:a", ImagePart::packages, root.at(""),
+                                           [&scans](ImageContentCache::Entry&) { ++scans; });
+    EXPECT_TRUE(entry->complete);
+    EXPECT_FALSE(entry->permanent);
+}
+
 TEST(FindOrScanImagePart, ATimeoutOfAContainerWithNoDigestIsKeptUnderItsIdOnTheThirdPass)
 {
     ImageContentCache cache;

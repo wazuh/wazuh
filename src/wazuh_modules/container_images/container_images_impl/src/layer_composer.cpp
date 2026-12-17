@@ -33,19 +33,31 @@ namespace
     // packages for the same files.
     constexpr std::uint64_t MAX_RPM_DATABASE_SIZE {256ull * 1024 * 1024};
 
-    /// The size past which `path` is not read: the rpm databases have their own, larger one.
-    std::uint64_t maxDatabaseSize(const std::string& path)
+    /// True for the paths of the rpm databases, of which an image may carry six (two directories, three formats).
+    bool isRpmDatabase(const std::string& path)
     {
         for (const auto& location : PackageDb::databaseLocations())
         {
             if (path == location.path)
             {
-                return std::string {location.format} == PackageDb::FORMAT_RPM ? MAX_RPM_DATABASE_SIZE : MAX_DATABASE_SIZE;
+                return std::string {location.format} == PackageDb::FORMAT_RPM;
             }
         }
 
-        return MAX_DATABASE_SIZE;
+        return false;
     }
+
+    /// The size past which `path` is not read: the rpm databases have their own, larger one.
+    std::uint64_t maxDatabaseSize(const std::string& path)
+    {
+        return isRpmDatabase(path) ? MAX_RPM_DATABASE_SIZE : MAX_DATABASE_SIZE;
+    }
+
+    // The cap above is per path, so an image that carries every rpm location would hold six of them. The
+    // rpm databases of one image are held up to one cap together, in a layer and across layers; one over
+    // that is dropped like one over the cap, and its path is reported as unreadable. Keeping only the
+    // location the parser prefers would not do: a later layer can delete it, and the one the parser then
+    // falls back to is the one that was dropped.
 
     // Ceiling for an os-release file, which is a few hundred bytes. The size comes from the
     // image being scanned, so a file past this is not read.
@@ -183,8 +195,9 @@ namespace containerimages
     {
         LayerSnapshot snapshot;
         std::uint64_t statusDBytes {0};
+        std::uint64_t rpmBytes {0};
 
-        snapshot.complete = LayerReader::read(layer, [&snapshot, &statusDBytes](const LayerEntry & entry, IByteStream & content)
+        snapshot.complete = LayerReader::read(layer, [&snapshot, &statusDBytes, &rpmBytes](const LayerEntry & entry, IByteStream & content)
         {
             if (entry.isOpaqueDirectory)
             {
@@ -240,6 +253,19 @@ namespace containerimages
             {
                 logWarn("Package database '" + entry.path + "' is larger than the supported size, skipping it.");
                 return true;
+            }
+
+            if (isRpmDatabase(entry.path))
+            {
+                if (rpmBytes + entry.size > MAX_RPM_DATABASE_SIZE)
+                {
+                    logWarn("Package database '" + entry.path + "' is larger than the supported size together with the other " +
+                            "rpm databases of the layer, skipping it.");
+                    snapshot.oversizedDatabases.insert(entry.path);
+                    return true;
+                }
+
+                rpmBytes += entry.size;
             }
 
             // The dpkg status.d directory holds one small file per package and any number of
@@ -335,10 +361,34 @@ namespace containerimages
                 return isUnderDirectory(path, directory);
             })};
 
-            if (!dropped)
+            if (dropped)
             {
-                m_databases[path] = content;
+                continue;
             }
+
+            if (isRpmDatabase(path))
+            {
+                std::uint64_t held {0};
+
+                for (const auto& [heldPath, heldContent] : m_databases)
+                {
+                    if (heldPath != path && isRpmDatabase(heldPath))
+                    {
+                        held += heldContent.size();
+                    }
+                }
+
+                if (held + content.size() > MAX_RPM_DATABASE_SIZE)
+                {
+                    logWarn("Package database '" + path + "' is larger than the supported size together with the other " +
+                            "rpm databases of the image, skipping it.");
+                    m_databases.erase(path);
+                    m_oversizedDatabases.insert(path);
+                    continue;
+                }
+            }
+
+            m_databases[path] = content;
         }
 
         for (const auto& [path, content] : snapshot.osReleases)

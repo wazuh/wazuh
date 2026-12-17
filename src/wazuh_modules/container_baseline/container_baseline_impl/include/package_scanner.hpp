@@ -93,8 +93,11 @@ enum class FileReadStatus
 /// `walk_only` is set, a component-by-component walk that never follows a
 /// symlink it has not resolved itself.
 ///
-/// The descriptor is opened O_CLOEXEC | O_NONBLOCK | O_NOCTTY on top of `flags`,
-/// so opening a FIFO a container swapped in does not block./// @return The descriptor, or -1 with `errno` set.
+/// The descriptor is opened O_CLOEXEC on top of `flags`. Without O_PATH it is also
+/// O_NONBLOCK | O_NOCTTY, so opening a FIFO a container swapped in does not block;
+/// with O_PATH only O_DIRECTORY and O_NOFOLLOW are kept from `flags` (the kernel
+/// takes no others), and nothing is opened for reading.
+/// @return The descriptor, or -1 with `errno` set.
 [[nodiscard]] int OpenInRoot(int root_fd, const std::string& path, int flags, bool walk_only = false);
 
 /// @brief Open `path` inside the container for reading, only when it is a regular file.
@@ -173,7 +176,7 @@ struct CollectedPackageFiles
     /// With `complete` false: the failure is the machine's (the root is gone, a
     /// read error, a refused open) and says nothing about the image, so reading
     /// again can succeed. False for what the image itself is: a file over the
-    /// cap, a symlink loop, a directory with too many entries.
+    /// cap, a symlink loop, a directory with too many entries, a write-ahead log with data.
     bool retry{false};
 };
 
@@ -186,7 +189,8 @@ struct CollectedPackageFiles
 /// reported incomplete and no older location stands in for it. The dpkg status.d
 /// entries are read as a group, and dropped as a group on any failure, or when
 /// dpkg's own status could not be read. An rpm sqlite database whose write-ahead
-/// log holds data is reported incomplete and retried.
+/// log holds data is reported incomplete, and not retried: the log is the image's own state, and its
+/// size and time are part of what the image-content cache fingerprints.
 [[nodiscard]] CollectedPackageFiles CollectPackageDbFiles(const std::string& rootfs);
 
 /// @brief The row for a package the shared parser read.
@@ -208,7 +212,7 @@ struct PackageScanResult
     /// of the image (a stop, a process that could not start, a missing account,
     /// a refused open or a read error, the root gone), so the result must not be
     /// cached: the next scan may succeed. False for a damaged or oversize
-    /// database, which every scan of the same files would meet again.
+    /// database or a write-ahead log with data, which every scan of the same files would meet again.
     bool retry{false};
 
     /// With `complete` false: a database read ran past its deadline. Retry

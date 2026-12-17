@@ -243,11 +243,17 @@ std::shared_ptr<const ImageContentCache::Entry> ImageContentCache::store(const s
     return stored;
 }
 
-void ImageContentCache::beginPass()
+void ImageContentCache::beginPass(bool fullWalk)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    ++m_pass;
+    if (fullWalk) ++m_pass;
     m_passMemo.clear();
+}
+
+std::uint64_t ImageContentCache::pass() const noexcept
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_pass;
 }
 
 std::shared_ptr<const ImageContentCache::Entry> ImageContentCache::findInPass(const std::string& key,
@@ -280,7 +286,7 @@ void ImageContentCache::rememberInPass(const std::string& key, std::shared_ptr<c
     m_passMemo[key] = std::move(entry);
 }
 
-bool ImageContentCache::noteTimedOutRead(const std::string& key)
+bool ImageContentCache::noteTimedOutRead(const std::string& key, bool retainable)
 {
     if (key.empty())
     {
@@ -305,7 +311,7 @@ bool ImageContentCache::noteTimedOutRead(const std::string& key)
 
     run.lastPass = m_pass;
 
-    if (++run.count < MAX_TIMED_OUT_READS)
+    if (++run.count < MAX_TIMED_OUT_READS || !retainable)
     {
         return false;
     }
@@ -414,7 +420,7 @@ FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, I
     // A failure of the machine says nothing about the image: retained, it would serve the gap until a file changes.
     // One that is the image's own (a damaged or oversize database) would fail the same way on every scan of
     // every replica, so it is kept, still marked incomplete. A timeout is the machine's until it repeats; it is
-    // counted even when another failure rides along, but that one is never kept.
+    // counted even when another failure rides along, but that one is never kept, and the count is not spent on it.
     bool retain = !digestless;
     const bool timedOut = !fresh.complete && fresh.timed_out;
 
@@ -424,7 +430,7 @@ FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, I
     }
     else if (timedOut)
     {
-        retain = cache.noteTimedOutRead(cacheKey) && !fresh.retry;
+        retain = cache.noteTimedOutRead(cacheKey, !fresh.retry);
     }
     else if (fresh.retry)
     {
@@ -434,6 +440,10 @@ FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, I
     {
         cache.forgetTimedOutReads(cacheKey);
     }
+
+    // Whether the gap would be there on every later scan: a failure of the machine, or a timeout not yet
+    // repeated enough to be kept, may pass.
+    fresh.permanent = !fresh.complete && !fresh.retry && (!timedOut || retain);
 
     const auto stored = cache.store(retain ? cacheKey : std::string {}, std::move(fresh));
 

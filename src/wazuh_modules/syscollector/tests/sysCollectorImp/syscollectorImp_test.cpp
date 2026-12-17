@@ -8170,6 +8170,7 @@ TEST_F(SyscollectorImpTest, BaselineSweepKeepsContainersObservedAfterThePoll)
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -8267,6 +8268,7 @@ TEST_F(SyscollectorImpTest, BaselineSweepKeepsContainersObservedAfterThePoll)
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -8476,6 +8478,7 @@ TEST_F(SyscollectorImpTest, ForgettingContainerContextsRestoresFirstSync)
     auto& module = Syscollector::instance();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     EXPECT_TRUE(module.m_knownContainerIds.insert("seen").second);
     EXPECT_FALSE(module.m_knownContainerIds.insert("seen").second);
 
@@ -8964,6 +8967,7 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
     module.m_containerDocumentCounts.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
     module.m_containerDocumentLimits["wazuh-states-inventory-processes"] = 1;
@@ -9121,6 +9125,7 @@ TEST_F(SyscollectorImpTest, RetractionSeesRowsReportedInTheSamePass)
     module.m_containerDocumentCounts.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
     module.m_admissionReconciled = false;
@@ -9214,6 +9219,7 @@ TEST_F(SyscollectorImpTest, RetractionSeesRowsReportedInTheSamePass)
     module.m_admittedContainers.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admissionKnown = false;
     module.m_containerAdmissionWithholding = false;
     module.m_containerRowsPurged = false;
@@ -9327,6 +9333,7 @@ TEST_F(SyscollectorImpTest, APartialListingNeitherSweepsNorDeAdmits)
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -9399,6 +9406,7 @@ TEST_F(SyscollectorImpTest, APartialListingNeitherSweepsNorDeAdmits)
     module.m_admittedContainers.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
     module.m_admissionKnown = false;
@@ -9477,6 +9485,7 @@ TEST_F(SyscollectorImpTest, LoweringTheCapRetractsOnADeltaTickThatRewalksNothing
     module.m_containerDocumentLimits[SYSCOLLECTOR_SYNC_INDEX_PROCESSES] = 0;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -9562,6 +9571,7 @@ TEST_F(SyscollectorImpTest, LoweringTheCapRetractsOnADeltaTickThatRewalksNothing
     module.m_admittedContainers.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
     module.m_admissionKnown = false;
@@ -9668,6 +9678,7 @@ TEST_F(SyscollectorImpTest, ARefreshIsWalkedOnceWithTheDeltaAndCoveredByAFullPas
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
 #else
     GTEST_SKIP() << "Container baseline transport is Linux-only";
@@ -9740,6 +9751,7 @@ TEST_F(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone)
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 
@@ -9843,6 +9855,7 @@ TEST_F(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone)
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 #else
@@ -9879,6 +9892,7 @@ TEST_F(SyscollectorImpTest, APartialWalkThatReadNothingLeavesEveryStoredRowAndDe
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 
@@ -9954,6 +9968,7 @@ TEST_F(SyscollectorImpTest, APartialWalkThatReadNothingLeavesEveryStoredRowAndDe
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 #else
@@ -9990,6 +10005,7 @@ TEST_F(SyscollectorImpTest, AHostScopedNetworkNamespaceKeepsTheStoredPortRows)
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 
@@ -10061,6 +10077,7 @@ TEST_F(SyscollectorImpTest, AHostScopedNetworkNamespaceKeepsTheStoredPortRows)
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 #else
@@ -10091,6 +10108,7 @@ TEST_F(SyscollectorImpTest, APassThatThrowsLeavesNoPointerToItsLocals)
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 
@@ -10123,6 +10141,7 @@ TEST_F(SyscollectorImpTest, APassThatThrowsLeavesNoPointerToItsLocals)
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 #else
@@ -10198,6 +10217,7 @@ TEST_F(SyscollectorImpTest, APackageListThatWasIncompleteIsSeededQuietlyWhileOth
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
     module.m_notify = true;
@@ -10265,6 +10285,217 @@ TEST_F(SyscollectorImpTest, APackageListThatWasIncompleteIsSeededQuietlyWhileOth
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// A gap that is the image's own (a database over the size cap, a damaged one) is found by every walk, so waiting for a
+// complete read would keep the container's packages quiet for good: the first walk seeds them, a package installed
+// after that is reported, and the rows a gap left out are still never read as removals.
+TEST_F(SyscollectorImpTest, APermanentPackageGapSeedsTheContainerSoLaterInstallsAlertAndNothingIsDeleted)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::string> reports;
+    module.init(info, [&reports](const std::string & payload)
+    {
+        reports.push_back(payload);
+    },
+    persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+    module.m_notify = true;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    bool permanent = true;
+    std::vector<std::string> packages;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        for (const auto& name : packages)
+        {
+            const auto row = nlohmann::json {{"container_id", "c1"}, {"name", name}, {"version_", "1"},
+                {"architecture", "amd64"}, {"type", "deb"}, {"path", " "}}.dump();
+            sink("c1", PACKAGES_TABLE, row.c_str(), ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.packages_incomplete = 1;
+        outcome.packages_gap_permanent = permanent ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    const auto reported = [&](const std::string & name)
+    {
+        return std::any_of(reports.begin(), reports.end(), [&](const std::string & report)
+        {
+            return report.find(name) != std::string::npos;
+        });
+    };
+    const auto stored = [&]()
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(PACKAGES_TABLE).columnList({"name"}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at("name").get<std::string>());
+        });
+        std::sort(values.begin(), values.end());
+        return values;
+    };
+
+    packages = {"pkg-first"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reports.empty()) << "the container's first walk is quiet";
+
+    packages = {"pkg-first", "pkg-installed-later"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reported("pkg-installed-later")) << "the gap is permanent, so the first walk was the seed";
+
+    // Deletions stay suppressed while the read is incomplete.
+    packages = {"pkg-first"};
+    module.runContainerBaselinePass();
+    EXPECT_EQ(stored(), (std::vector<std::string> {"pkg-first", "pkg-installed-later"})) << "a gap deletes nothing";
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// The packages a permanent gap left out are not installs when a later read finds them: the first complete read after a
+// gap-seeded state is quiet, and the walk after that alerts as usual.
+TEST_F(SyscollectorImpTest, TheFirstCompleteReadAfterAPermanentPackageGapIsQuiet)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::string> reports;
+    module.init(info, [&reports](const std::string & payload)
+    {
+        reports.push_back(payload);
+    },
+    persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+    module.m_notify = true;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    bool permanent = true;
+    bool incomplete = true;
+    std::vector<std::string> packages;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        for (const auto& name : packages)
+        {
+            const auto row = nlohmann::json {{"container_id", "c1"}, {"name", name}, {"version_", "1"},
+                {"architecture", "amd64"}, {"type", "deb"}, {"path", " "}}.dump();
+            sink("c1", PACKAGES_TABLE, row.c_str(), ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.packages_incomplete = incomplete ? 1 : 0;
+        outcome.packages_gap_permanent = permanent ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    const auto reported = [&](const std::string & name)
+    {
+        return std::any_of(reports.begin(), reports.end(), [&](const std::string & report)
+        {
+            return report.find(name) != std::string::npos;
+        });
+    };
+
+    packages = {"pkg-first"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reports.empty()) << "the container's first walk is quiet";
+
+    packages = {"pkg-first", "pkg-installed-later"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reported("pkg-installed-later")) << "with the gap still there, an install alerts";
+    reports.clear();
+
+    // The gap is gone and the read is complete: it finds packages the gapped reads left out.
+    permanent = false;
+    incomplete = false;
+    packages = {"pkg-first", "pkg-installed-later", "pkg-left-out-1", "pkg-left-out-2", "pkg-left-out-3"};
+    module.runContainerBaselinePass();
+    EXPECT_FALSE(reported("pkg-left-out-1")) << "the first complete read after the gap is part of the seed";
+    EXPECT_FALSE(reported("pkg-left-out-3"));
+
+    packages.push_back("pkg-installed-after");
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reported("pkg-installed-after")) << "the walk after that alerts as usual";
+    EXPECT_TRUE(module.m_packagesGapSeededContainerIds.empty());
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 #else
@@ -10300,6 +10531,7 @@ TEST_F(SyscollectorImpTest, AContainerWhosePackagesNeverReadInFullStillAlertsOnI
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
     module.m_notify = true;
@@ -10342,6 +10574,7 @@ TEST_F(SyscollectorImpTest, AContainerWhosePackagesNeverReadInFullStillAlertsOnI
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 #else
@@ -10378,6 +10611,7 @@ TEST_F(SyscollectorImpTest, ARowTheDatabaseRefusesOnAnIncompleteWalkDoesNotStopT
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 
@@ -10425,6 +10659,7 @@ TEST_F(SyscollectorImpTest, ARowTheDatabaseRefusesOnAnIncompleteWalkDoesNotStopT
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 #else
@@ -10462,6 +10697,7 @@ TEST_F(SyscollectorImpTest, APackageDatabaseThatWasNotReadInFullDoesNotDeleteSto
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 
@@ -10541,6 +10777,7 @@ TEST_F(SyscollectorImpTest, APackageDatabaseThatWasNotReadInFullDoesNotDeleteSto
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 #else
@@ -10577,6 +10814,7 @@ TEST_F(SyscollectorImpTest, AnIncompleteWalkStillCreatesAndModifiesWhatItReadAnd
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 
@@ -10648,6 +10886,7 @@ TEST_F(SyscollectorImpTest, AnIncompleteWalkStillCreatesAndModifiesWhatItReadAnd
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 #else
@@ -11211,6 +11450,7 @@ TEST_F(SyscollectorImpTest, APendingVerdictLeavesTheStoredAdmissionAlone)
     module.m_containerDocumentLimits[SYSCOLLECTOR_SYNC_INDEX_PROCESSES] = 0;
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -11463,6 +11703,7 @@ TEST_F(SyscollectorImpTest, APendingVerdictLeavesTheStoredAdmissionAlone)
     module.m_admittedContainers.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
     module.m_admissionKnown = false;
@@ -11756,6 +11997,7 @@ TEST_F(SyscollectorImpTest, AnIncompleteListingThatNamesItsUnkeyedIdsStillArmsTh
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -11790,6 +12032,7 @@ TEST_F(SyscollectorImpTest, AnIncompleteListingThatNamesItsUnkeyedIdsStillArmsTh
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -11849,6 +12092,7 @@ TEST_F(SyscollectorImpTest, AnUnkeyableContainerKeepsItsRowsWithoutBlockingClean
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -11921,6 +12165,7 @@ TEST_F(SyscollectorImpTest, AnUnkeyableContainerKeepsItsRowsWithoutBlockingClean
     module.m_admittedContainers.clear();
     module.m_knownContainerIds.clear();
     module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
     module.m_admissionKnown = false;

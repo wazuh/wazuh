@@ -603,8 +603,9 @@ namespace PackageDb
         };
 
         /// A reply holds the packages of one database, so it is as large as they are. The module has no cap
-        /// on the packages of an image, so the limit is the one on the database the packages come from.
-        constexpr std::size_t BERKELEY_REPLY_LIMIT { 64 * 1024 * 1024 };
+        /// on the packages of an image, so the limit is the one on the database the packages come from: the
+        /// largest rpm database the readers take, 256 MiB.
+        constexpr std::size_t BERKELEY_REPLY_LIMIT { 256UL * 1024 * 1024 };
 
         /// The shortest a serialized package can be: twelve strings with their lengths, and the size.
         constexpr std::size_t BERKELEY_MIN_PACKAGE_REPLY { 12 * sizeof(uint32_t) + sizeof(int64_t) };
@@ -622,8 +623,10 @@ namespace PackageDb
         /// How much more address space than the parent had at the fork the child may use. The limit is
         /// relative because the parent's own size is not a constant: a modulesd with many modules loaded
         /// is far larger than a test binary, and a sanitizer build reserves terabytes. The child starts as
-        /// a copy of the parent, so what counts is what it adds, and reading a database of 64 MiB at most
-        /// needs a fraction of this.
+        /// a copy of the parent, so what counts is what it adds. libdb reads a page at a time and the packages
+        /// of a real database are a small part of it, so reading one of 256 MiB, the most the readers take,
+        /// needs a fraction of this. A database made of headers that hold next to nothing grows into many more
+        /// bytes of packages than it has, and one that outgrows this ends as a failed read of that database.
         constexpr std::size_t CHILD_MEMORY_HEADROOM { 768UL * 1024 * 1024 };
 
         /// How often a running child is checked against the stop request, in milliseconds.

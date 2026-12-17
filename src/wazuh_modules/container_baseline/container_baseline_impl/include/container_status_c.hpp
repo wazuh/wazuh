@@ -25,6 +25,7 @@ namespace wazuh::container_baseline
         out.netns_host_scoped   = status.netns_host_scoped ? 1 : 0;
         out.netns_unreadable    = status.netns_unreadable ? 1 : 0;
         out.packages_incomplete = status.packages_incomplete ? 1 : 0;
+        out.packages_gap_permanent = status.packages_gap_permanent ? 1 : 0;
         return out;
     }
 

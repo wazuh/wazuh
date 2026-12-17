@@ -197,7 +197,7 @@ enum class Outcome
     Absent,  ///< Not there, or not a regular file.
     Read,    ///< Read in full.
     Failed,  ///< There, and not read in full for a reason of the machine; already logged.
-    Damaged, ///< There, and not readable by any attempt (over the cap, a symlink loop); already logged.
+    Damaged, ///< There, and not readable by any attempt (over the cap, a symlink loop, a write-ahead log with data); already logged.
 };
 
 /// Opening a path that loops or is too long fails the same way every time.
@@ -234,7 +234,8 @@ enum class Outcome
 
 /// An rpm sqlite database with a write-ahead log that holds frames is ahead of what the shared parser
 /// reads (the database as of its last checkpoint), so its packages may be out of date. The log is looked
-/// at, never read: `Read` when it is empty or absent, `Failed` when it has data or cannot be told.
+/// at, never read: `Read` when it is empty or absent, `Damaged` when it has data (the state of the image,
+/// kept until the log changes, which its fingerprint covers), `Failed` when it cannot be told.
 [[nodiscard]] Outcome CheckSqliteWal(int root_fd, const std::string& database_path, const std::string& name)
 {
     constexpr std::string_view kSqlite{"rpmdb.sqlite"};
@@ -254,9 +255,9 @@ enum class Outcome
     if (::fstat(fd.get(), &st) != 0) return Outcome::Failed;
     if (st.st_size == 0) return Outcome::Read;
 
-    Log(ScanLogLevel::Debug, "Package database '" + name + "' has changes in its write-ahead log that are not read yet, "
-                             "its packages are reported as incomplete.");
-    return Outcome::Failed;
+    Log(ScanLogLevel::Warning, "Package database '" + name + "' has changes in its write-ahead log that are not read yet, "
+                               "its packages are reported as incomplete and none are reported as removed.");
+    return Outcome::Damaged;
 }
 
 /// The status.d entries as a group. `Read` when they were all read (or there
@@ -558,9 +559,10 @@ CollectedPackageFiles CollectPackageDbFiles(const std::string& rootfs)
         }
         collected.files[location.path] = std::move(content);
 
-        if (CheckSqliteWal(rootFd.get(), location.path, rootfs + "/" + location.path) == Outcome::Failed) {
+        const auto wal = CheckSqliteWal(rootFd.get(), location.path, rootfs + "/" + location.path);
+        if (wal == Outcome::Failed || wal == Outcome::Damaged) {
             collected.complete = false;
-            collected.retry    = true;
+            if (wal == Outcome::Failed) collected.retry = true;
         }
     }
 

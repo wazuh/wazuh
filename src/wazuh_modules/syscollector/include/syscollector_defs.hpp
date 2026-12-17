@@ -145,6 +145,8 @@
     FRIEND_TEST(SyscollectorImpTest, AScanThatThrowsLeavesNoPointerToItsLocals);                                       \
     FRIEND_TEST(SyscollectorImpTest, APackageListThatWasIncompleteIsSeededQuietlyWhileOtherTablesAlert);               \
     FRIEND_TEST(SyscollectorImpTest, AContainerWhosePackagesNeverReadInFullStillAlertsOnItsOtherTables);               \
+    FRIEND_TEST(SyscollectorImpTest, APermanentPackageGapSeedsTheContainerSoLaterInstallsAlertAndNothingIsDeleted);    \
+    FRIEND_TEST(SyscollectorImpTest, TheFirstCompleteReadAfterAPermanentPackageGapIsQuiet);                            \
     FRIEND_TEST(SyscollectorImpTest, ARowTheDatabaseRefusesOnAnIncompleteWalkDoesNotStopThePass);                      \
     FRIEND_TEST(SyscollectorImpTest, APartialWalkThatReadNothingLeavesEveryStoredRowAndDeletesNothing);                \
     FRIEND_TEST(SyscollectorImpTest, AHostScopedNetworkNamespaceKeepsTheStoredPortRows);                               \

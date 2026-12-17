@@ -127,6 +127,11 @@ struct ContainerStatus
     /// must not derive deletions from them. Unlike `partial` it concerns this
     /// table only.
     bool packages_incomplete{false};
+
+    /// With `packages_incomplete`: the gap belongs to the image and every scan of
+    /// it will meet it again (PackageScanResult::retry is false, and a timeout has
+    /// repeated). False for a failure of the machine, which may pass.
+    bool packages_gap_permanent{false};
 };
 
 using ContainerStatusSink = std::function<void(const ContainerStatus&)>;
@@ -280,12 +285,16 @@ int RunFimDbsyncBaselineForContainerFrom(const ContainerDiscoverer&        disco
 ///
 /// `classes_for` names the tables to read for each container (SCAN_*); empty
 /// reads all of them. A table outside a container's mask gets no rows.
+/// `full_walk` is false for a run over some containers only (the delta-driven and
+/// targeted scans): it does not count as a pass of the image-content cache's
+/// timeouts.
 int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
                                        const PidIndex&            pids,
                                        const DbsyncRowSink&       sink,
                                        const ContainerStatusSink& status_sink = {},
                                        const ContainerContextSink&      context_sink = {},
-                                       const std::function<unsigned(const std::string&)>& classes_for = {});
+                                       const std::function<unsigned(const std::string&)>& classes_for = {},
+                                       bool full_walk = true);
 
 /// @brief Syscollector inventory baseline for ONLY the named containers.
 ///

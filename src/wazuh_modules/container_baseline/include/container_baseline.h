@@ -164,6 +164,13 @@ typedef struct cb_container_status
      * full, so the absence of package rows is not a removal. Concerns the
      * packages table only; `partial` is unaffected. */
     int packages_incomplete;
+
+    /* != 0 with `packages_incomplete` means the gap is a property of the image
+     * (a database over the size cap, a damaged one, a write-ahead log with data,
+     * a read that timed out every time), not of this machine: reading again
+     * finds it again. The caller may then treat the packages it has as the
+     * container's baseline. 0 when the failure is the machine's and may pass. */
+    int packages_gap_permanent;
 } cb_container_status_t;
 
 typedef void (*cb_container_status_sink_t)(const cb_container_status_t* status, void* user_data);

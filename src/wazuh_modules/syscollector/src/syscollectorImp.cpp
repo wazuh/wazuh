@@ -3312,6 +3312,7 @@ void Syscollector::forgetContainerContexts()
     std::lock_guard<std::mutex> lock {m_containerContextMutex};
     m_knownContainerIds.clear();
     m_packagesSeededContainerIds.clear();
+    m_packagesGapSeededContainerIds.clear();
     m_containerContexts.clear();
     m_lastContainerId.clear();
     m_lastContainerBlock = nlohmann::json {};
@@ -3435,6 +3436,7 @@ std::size_t Syscollector::sweepContainerRowsNotIn(const std::set<std::string>& k
             std::lock_guard<std::mutex> lock {m_containerContextMutex};
             m_knownContainerIds.erase(staleId);
             m_packagesSeededContainerIds.erase(staleId);
+            m_packagesGapSeededContainerIds.erase(staleId);
         }
 
         releaseContainerCounts(staleId);
@@ -3515,6 +3517,7 @@ std::size_t Syscollector::sweepContainerRows(const std::vector<std::string>& con
             std::lock_guard<std::mutex> lock {m_containerContextMutex};
             m_knownContainerIds.erase(containerId);
             m_packagesSeededContainerIds.erase(containerId);
+            m_packagesGapSeededContainerIds.erase(containerId);
         }
 
         // Deliberately no prune pass here: this path is told which containers
@@ -3910,6 +3913,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             bool netnsHostScoped{false};  // shares the host netns; rows are the node's, not the container's
             bool netnsUnreadable{false};  // could not enter the netns (CAP_SYS_ADMIN)
             bool packagesIncomplete{false}; // a package database could not be read in full
+            bool packagesGapPermanent{false}; // ...and every walk will find it that way: the image's own state
         };
 
         // Delete detection must be suppressed for exactly the tables whose rows
@@ -3975,9 +3979,13 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             // could not be read in full leaves packages out, and the walk that
             // finally reads them must not report them as installs. Nothing else
             // waits for it, so a container whose packages never read in full
-            // still alerts on its other tables.
+            // still alerts on its other tables. A gap that is the image's own
+            // (every walk meets it) seeds too, or the container would never
+            // alert a package change; deletions stay suppressed meanwhile. Such a
+            // seed is partial, so the first complete read after it is quiet too.
             bool isFirstSync {false};
             bool packagesSeeded {false};
+            bool packagesQuiet {false};
             {
                 std::lock_guard<std::mutex> lock {self->m_containerContextMutex};
                 isFirstSync = self->m_knownContainerIds.count(current) == 0;
@@ -3988,9 +3996,24 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                     self->m_knownContainerIds.insert(current);
                 }
 
-                if (!packagesSeeded && (classes & CB_CLASS_PACKAGES) != 0 && !absence.packagesIncomplete)
+                packagesQuiet = !packagesSeeded;
+
+                if ((classes & CB_CLASS_PACKAGES) != 0)
                 {
-                    self->m_packagesSeededContainerIds.insert(current);
+                    if (!packagesSeeded && (!absence.packagesIncomplete || absence.packagesGapPermanent))
+                    {
+                        self->m_packagesSeededContainerIds.insert(current);
+
+                        if (absence.packagesIncomplete)
+                        {
+                            self->m_packagesGapSeededContainerIds.insert(current);
+                        }
+                    }
+                    else if (packagesSeeded && !absence.packagesIncomplete &&
+                             self->m_packagesGapSeededContainerIds.erase(current) > 0)
+                    {
+                        packagesQuiet = true;
+                    }
                 }
             }
 
@@ -4013,7 +4036,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                     row["checksum"] = getRowChecksum(row);
                 }
 
-                const bool seeding = isFirstSync || (table == PACKAGES_TABLE && !packagesSeeded);
+                const bool seeding = isFirstSync || (table == PACKAGES_TABLE && packagesQuiet);
 
                 self->updateChanges(table, tableRows, current, seeding ? quiet : std::nullopt,
                                     detectDeletionsFor(table, absence));
@@ -4058,7 +4081,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             ++rowCount;
         }
 
-        void onStatus(const char* containerId, bool partial, bool hostNetns, bool unreadableNetns, bool packagesIncomplete)
+        void onStatus(const char* containerId, bool partial, bool hostNetns, bool unreadableNetns, bool packagesIncomplete,
+                      bool packagesGapPermanent)
         {
             if (!containerId)
             {
@@ -4078,6 +4102,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             absence.netnsHostScoped = hostNetns;
             absence.netnsUnreadable = unreadableNetns;
             absence.packagesIncomplete = packagesIncomplete;
+            absence.packagesGapPermanent = packagesGapPermanent;
 
             if (partial)
             {
@@ -4148,7 +4173,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                         status->partial != 0,
                         status->netns_host_scoped != 0,
                         status->netns_unreadable != 0,
-                        status->packages_incomplete != 0);
+                        status->packages_incomplete != 0,
+                        status->packages_gap_permanent != 0);
         }
     };
 

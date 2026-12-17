@@ -483,7 +483,8 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
                                        const DbsyncRowSink&       sink,
                                        const ContainerStatusSink& status_sink,
                                        const ContainerContextSink& context_sink,
-                                       const std::function<unsigned(const std::string&)>& classes_for)
+                                       const std::function<unsigned(const std::string&)>& classes_for,
+                                       bool                       full_walk)
 {
     int baselined = 0;
 
@@ -492,7 +493,7 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
     // may scan a single container — so a cache that died with each invocation
     // would give that back exactly when scans became smaller and more frequent.
     auto& imageContent = SharedImageContentCache();
-    imageContent.beginPass();
+    imageContent.beginPass(full_walk);
 
     // Only walks that read ports need it, and it stats every container.
     std::optional<std::unordered_set<std::string>> sharedNetns;
@@ -563,6 +564,7 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         const auto imageDigest = identity.context ? identity.context->image_digest : std::string {};
         const auto rootfs = "/proc/" + std::to_string(pid) + "/root";
         bool packagesIncomplete = false;
+        bool packagesGapPermanent = false;
 
         if (reads(SCAN_ACCOUNTS)) {
             const auto accounts = FindOrScanImagePart(imageContent, imageDigest, ImagePart::accounts, rootfs,
@@ -595,7 +597,8 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
                                                       },
                                                       identity.container_id);
 
-            packagesIncomplete = !packages->complete;
+            packagesIncomplete   = !packages->complete;
+            packagesGapPermanent = packages->permanent;
 
             for (auto row : packages->packages) {
                 ApplyIdentity(row, identity);
@@ -668,7 +671,8 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
 
             // The packages table alone: a read that failed or was cut short is
             // not an empty image, and its absent rows are not removals.
-            status.packages_incomplete = packagesIncomplete;
+            status.packages_incomplete    = packagesIncomplete;
+            status.packages_gap_permanent = packagesGapPermanent;
 
             // The two network flags are reported separately rather than folded
             // into `partial` because they say precisely WHICH data classes are
@@ -793,7 +797,8 @@ int RunSyscollectorDbsyncBaselineForContainers(const std::string&               
                                              [&container_classes](const std::string& id)
                                              {
                                                  return container_classes.at(id);
-                                             });
+                                             },
+                                             /*full_walk=*/false);
 }
 
 int ListContainers(const std::string& connector_socket_path, const ContainerIdSink& sink,

@@ -1206,6 +1206,12 @@ class EXPORTED Syscollector final
         // forgotten together with, m_knownContainerIds.
         std::set<std::string>                                                    m_packagesSeededContainerIds;
 
+        // The subset of m_packagesSeededContainerIds that was seeded on a permanent gap:
+        // the packages it holds are partial, so the first complete read after it is
+        // quiet too (the packages the gap left out are not installs). Erased by that
+        // read, and forgotten together with m_packagesSeededContainerIds.
+        std::set<std::string>                                                    m_packagesGapSeededContainerIds;
+
         // Memo for containerContextBlock(), so a container's context is read
         // once per flush instead of once per row. Rows reach ecsData() grouped
         // by container on every path: the scan flushes one container at a

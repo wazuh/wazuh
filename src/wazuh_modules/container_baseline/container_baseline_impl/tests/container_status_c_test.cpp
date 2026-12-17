@@ -20,6 +20,7 @@ TEST(ToCStatus, CarriesEveryFieldTheConsumerDecidesOn)
     status.netns_host_scoped = true;
     status.netns_unreadable = true;
     status.packages_incomplete = true;
+    status.packages_gap_permanent = true;
 
     const auto out = ToCStatus(status);
 
@@ -34,6 +35,7 @@ TEST(ToCStatus, CarriesEveryFieldTheConsumerDecidesOn)
     EXPECT_EQ(out.netns_host_scoped, 1);
     EXPECT_EQ(out.netns_unreadable, 1);
     EXPECT_EQ(out.packages_incomplete, 1);
+    EXPECT_EQ(out.packages_gap_permanent, 1);
 }
 
 TEST(ToCStatus, ACleanStatusIsAllZero)
@@ -52,6 +54,7 @@ TEST(ToCStatus, ACleanStatusIsAllZero)
     EXPECT_EQ(out.netns_host_scoped, 0);
     EXPECT_EQ(out.netns_unreadable, 0);
     EXPECT_EQ(out.packages_incomplete, 0);
+    EXPECT_EQ(out.packages_gap_permanent, 0);
 }
 
 TEST(ToCStatus, PackagesIncompleteIsIndependentOfPartial)
