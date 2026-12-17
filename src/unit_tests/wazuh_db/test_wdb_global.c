@@ -6072,6 +6072,9 @@ void test_wdb_global_create_backup_compress_failed(void **state) {
     will_return(__wrap_wdb_exec_stmt_silent, OS_SUCCESS);
     will_return(__wrap_sqlite3_finalize, SQLITE_OK);
 
+    // No backup of this second is found: the name takes no counter
+    will_return(__wrap_opendir, NULL);
+
     expect_string(__wrap_w_compress_gzfile, filesrc, "backup/db/global.db-backup-2015-11-23-12:00:00-tag");
     expect_string(__wrap_w_compress_gzfile, filedst, "backup/db/global.db-backup-2015-11-23-12:00:00-tag.gz");
     will_return(__wrap_w_compress_gzfile, OS_INVALID);
@@ -6102,6 +6105,9 @@ void test_wdb_global_create_backup_success(void **state) {
     will_return(__wrap_sqlite3_bind_text, SQLITE_OK);
     will_return(__wrap_wdb_exec_stmt_silent, OS_SUCCESS);
     will_return(__wrap_sqlite3_finalize, SQLITE_OK);
+
+    // No backup of this second is found: the name takes no counter
+    will_return(__wrap_opendir, NULL);
 
     expect_string(__wrap_w_compress_gzfile, filesrc, "backup/db/global.db-backup-2015-11-23-12:00:00-tag");
     expect_string(__wrap_w_compress_gzfile, filedst, "backup/db/global.db-backup-2015-11-23-12:00:00-tag.gz");
@@ -6143,25 +6149,29 @@ void test_wdb_global_create_backup_same_second(void **state) {
     will_return(__wrap_wdb_exec_stmt_silent, OS_SUCCESS);
     will_return(__wrap_sqlite3_finalize, SQLITE_OK);
 
-    // Two backups of this second exist already: the third takes the next counter.
-    struct stat file_info = {0};
-    test_mode = 1;
-    expect_string(__wrap_stat, __file, "backup/db/global.db-backup-2015-11-23-12:00:00-tag.gz");
-    will_return(__wrap_stat, &file_info);
-    will_return(__wrap_stat, OS_SUCCESS);
-    expect_string(__wrap_stat, __file, "backup/db/global.db-backup-2015-11-23-12:00:00-tag-1.gz");
-    will_return(__wrap_stat, &file_info);
-    will_return(__wrap_stat, OS_SUCCESS);
-    expect_string(__wrap_stat, __file, "backup/db/global.db-backup-2015-11-23-12:00:00-tag-2.gz");
-    will_return(__wrap_stat, NULL);
-    will_return(__wrap_stat, OS_INVALID);
+    // Backups of this second exist already, and the rotation left a gap below the last of them: the new
+    // one takes the counter after the highest. Other names of the same second do not count.
+    const char *present[] = {"global.db-backup-2015-11-23-12:00:00-tag-3.gz",
+                             "global.db-backup-2015-11-23-12:00:00-tag.gz",
+                             "global.db-backup-2015-11-23-12:00:00-tag-pre_restore.gz",
+                             "global.db-backup-2015-11-23-12:00:00-tag-7x.gz",
+                             "global.db-backup-2015-11-23-12:00:00-tag-9",
+                             "global.db-backup-2015-11-23-12:00:01-tag-8.gz"};
+    struct dirent entries[6] = {0};
+    will_return(__wrap_opendir, (DIR*)1);
+    for (int i = 0; i < 6; i++) {
+        snprintf(entries[i].d_name, sizeof(entries[i].d_name), "%s", present[i]);
+        will_return(__wrap_readdir, &entries[i]);
+    }
+    will_return(__wrap_readdir, NULL);
+    will_return(__wrap_closedir, 0);
 
     expect_string(__wrap_w_compress_gzfile, filesrc, "backup/db/global.db-backup-2015-11-23-12:00:00-tag");
-    expect_string(__wrap_w_compress_gzfile, filedst, "backup/db/global.db-backup-2015-11-23-12:00:00-tag-2.gz");
+    expect_string(__wrap_w_compress_gzfile, filedst, "backup/db/global.db-backup-2015-11-23-12:00:00-tag-4.gz");
     will_return(__wrap_w_compress_gzfile, OS_SUCCESS);
     expect_string(__wrap_unlink, file, "backup/db/global.db-backup-2015-11-23-12:00:00-tag");
     will_return(__wrap_unlink, OS_SUCCESS);
-    expect_string(__wrap__mdebug1, formatted_msg, "Created Global database backup \"backup/db/global.db-backup-2015-11-23-12:00:00-tag-2.gz\"");
+    expect_string(__wrap__mdebug1, formatted_msg, "Created Global database backup \"backup/db/global.db-backup-2015-11-23-12:00:00-tag-4.gz\"");
     cJSON* j_path = __real_cJSON_CreateArray();
     will_return(__wrap_cJSON_CreateArray, j_path);
     expect_function_call(__wrap_cJSON_Delete);
@@ -6171,9 +6181,8 @@ void test_wdb_global_create_backup_same_second(void **state) {
     expect_string(__wrap__mdebug1, formatted_msg, "Unable to open backup directory 'backup/db'");
 
     result = wdb_global_create_backup(data->wdb, data->output, "-tag");
-    test_mode = 0;
 
-    assert_string_equal(data->output, "ok [\"backup/db/global.db-backup-2015-11-23-12:00:00-tag-2.gz\"]");
+    assert_string_equal(data->output, "ok [\"backup/db/global.db-backup-2015-11-23-12:00:00-tag-4.gz\"]");
     assert_int_equal(result, OS_SUCCESS);
     __real_cJSON_Delete(j_path);
 }
@@ -6186,7 +6195,7 @@ void test_wdb_global_remove_old_backups_opendir_failed(void **state) {
     will_return(__wrap_opendir, NULL);
     expect_string(__wrap__mdebug1, formatted_msg, "Unable to open backup directory 'backup/db'");
 
-    result = wdb_global_remove_old_backups();
+    result = wdb_global_remove_old_backups(NULL);
 
     assert_int_equal(result, OS_INVALID);
 }
@@ -6198,7 +6207,7 @@ void test_wdb_global_remove_old_backups_success_without_removing(void **state) {
     will_return(__wrap_readdir, NULL);
     will_return(__wrap_closedir, 0);
 
-    result = wdb_global_remove_old_backups();
+    result = wdb_global_remove_old_backups(NULL);
 
     assert_int_equal(result, OS_SUCCESS);
 }
@@ -6220,7 +6229,6 @@ void test_wdb_global_remove_old_backups_success(void **state) {
     will_return(__wrap_opendir, (DIR*)1);
     will_return(__wrap_readdir, entry);
     will_return(__wrap_readdir, NULL);
-    will_return(__wrap_time, (time_t)0);
     struct stat* file_info = calloc(1, sizeof(struct stat));
     file_info->st_mtime = 0;
     expect_string(__wrap_stat, __file, "backup/db/global.db-backup-TIMESTAMP");
@@ -6233,7 +6241,7 @@ void test_wdb_global_remove_old_backups_success(void **state) {
     will_return(__wrap_unlink, OS_SUCCESS);
     expect_string(__wrap__minfo, formatted_msg, "Deleted Global database backup: \"backup/db/global.db-backup-TIMESTAMP\"");
 
-    result = wdb_global_remove_old_backups();
+    result = wdb_global_remove_old_backups(NULL);
 
     assert_int_equal(result, OS_SUCCESS);
     os_free(entry);
@@ -6580,7 +6588,6 @@ void test_wdb_global_get_oldest_backup_success(void **state) {
 
     test_mode = 1;
     will_return(__wrap_opendir, (DIR*)1);
-    will_return(__wrap_time, (time_t)123);
     snprintf(entry->d_name, OS_SIZE_256, "%s", "global.db-backup-TIMESTAMP");
     will_return(__wrap_readdir, entry);
     will_return(__wrap_readdir, NULL);
@@ -6597,6 +6604,109 @@ void test_wdb_global_get_oldest_backup_success(void **state) {
     os_free(oldest_backup_name);
     os_free(entry);
     os_free(file_info);
+    test_mode = 0;
+}
+
+/* Backups of one second, which the modification time in seconds cannot order */
+
+static struct dirent same_second_entries[3];
+static struct stat same_second_info[3];
+// cmocka keeps the pointer of an expected string, not a copy: the paths outlive the helper.
+static char same_second_paths[3][OS_SIZE_512];
+
+// Lists three backups of one second in the order given, with their nanoseconds.
+static void expect_same_second_backups(const char *names[3], const long nsec[3]) {
+    will_return(__wrap_opendir, (DIR*)1);
+    for (int i = 0; i < 3; i++) {
+        memset(&same_second_entries[i], 0, sizeof(struct dirent));
+        memset(&same_second_info[i], 0, sizeof(struct stat));
+        snprintf(same_second_entries[i].d_name, sizeof(same_second_entries[i].d_name), "%s", names[i]);
+        same_second_info[i].st_mtime = 100;
+        same_second_info[i].st_mtim.tv_nsec = nsec[i];
+        will_return(__wrap_readdir, &same_second_entries[i]);
+        snprintf(same_second_paths[i], sizeof(same_second_paths[i]), "backup/db/%s", names[i]);
+        expect_string(__wrap_stat, __file, same_second_paths[i]);
+        will_return(__wrap_stat, &same_second_info[i]);
+        will_return(__wrap_stat, OS_SUCCESS);
+    }
+    will_return(__wrap_readdir, NULL);
+    will_return(__wrap_closedir, 0);
+}
+
+void test_wdb_global_same_second_backups_ordered_by_nanoseconds(void **state) {
+    // The names say nothing here: the file written last is the newest
+    const char *names[3] = {"global.db-backup-TS-1.gz", "global.db-backup-TS-2.gz", "global.db-backup-TS.gz"};
+    const long nsec[3] = {500, 100, 900};
+    char *name = NULL;
+
+    test_mode = 1;
+    expect_same_second_backups(names, nsec);
+    assert_int_equal(wdb_global_get_most_recent_backup(&name), 100);
+    assert_string_equal(name, "global.db-backup-TS.gz");
+    os_free(name);
+
+    expect_same_second_backups(names, nsec);
+    assert_int_equal(wdb_global_get_oldest_backup(&name), 100);
+    assert_string_equal(name, "global.db-backup-TS-2.gz");
+    os_free(name);
+    test_mode = 0;
+}
+
+void test_wdb_global_same_second_backups_ordered_by_counter(void **state) {
+    // Without nanoseconds the counter of the name decides, whatever order the folder lists them in
+    const char *names[3] = {"global.db-backup-TS-9.gz", "global.db-backup-TS.gz", "global.db-backup-TS-10.gz"};
+    const long nsec[3] = {0, 0, 0};
+    char *name = NULL;
+
+    test_mode = 1;
+    expect_same_second_backups(names, nsec);
+    assert_int_equal(wdb_global_get_most_recent_backup(&name), 100);
+    assert_string_equal(name, "global.db-backup-TS-10.gz");
+    os_free(name);
+
+    expect_same_second_backups(names, nsec);
+    assert_int_equal(wdb_global_get_oldest_backup(&name), 100);
+    assert_string_equal(name, "global.db-backup-TS.gz");
+    os_free(name);
+    test_mode = 0;
+}
+
+void test_wdb_global_remove_old_backups_keeps_the_one_just_written(void **state) {
+    // max_files 1 and two backups of one second: the other one goes, even though its modification time
+    // says that the one just written is the older of the two
+    int previous_max_files = wconfig.wdb_backup_settings[WDB_GLOBAL_BACKUP]->max_files;
+    struct dirent entries[2] = {0};
+    struct stat file_info = {0};
+
+    wconfig.wdb_backup_settings[WDB_GLOBAL_BACKUP]->max_files = 1;
+    snprintf(entries[0].d_name, sizeof(entries[0].d_name), "%s", "global.db-backup-TS-1.gz");
+    snprintf(entries[1].d_name, sizeof(entries[1].d_name), "%s", "global.db-backup-TS.gz");
+    will_return(__wrap_opendir, (DIR*)1);
+    will_return(__wrap_readdir, &entries[0]);
+    will_return(__wrap_readdir, &entries[1]);
+    will_return(__wrap_readdir, NULL);
+    will_return(__wrap_closedir, 0);
+
+    // The search for the oldest never looks at the backup to keep
+    test_mode = 1;
+    will_return(__wrap_opendir, (DIR*)1);
+    will_return(__wrap_readdir, &entries[0]);
+    will_return(__wrap_readdir, &entries[1]);
+    will_return(__wrap_readdir, NULL);
+    file_info.st_mtime = 100;
+    file_info.st_mtim.tv_nsec = 500;
+    expect_string(__wrap_stat, __file, "backup/db/global.db-backup-TS.gz");
+    will_return(__wrap_stat, &file_info);
+    will_return(__wrap_stat, OS_SUCCESS);
+    will_return(__wrap_closedir, 0);
+
+    expect_string(__wrap_unlink, file, "backup/db/global.db-backup-TS.gz");
+    will_return(__wrap_unlink, OS_SUCCESS);
+    expect_string(__wrap__minfo, formatted_msg, "Deleted Global database backup: \"backup/db/global.db-backup-TS.gz\"");
+
+    assert_int_equal(wdb_global_remove_old_backups("global.db-backup-TS-1.gz"), OS_SUCCESS);
+
+    wconfig.wdb_backup_settings[WDB_GLOBAL_BACKUP]->max_files = previous_max_files;
     test_mode = 0;
 }
 
@@ -8988,6 +9098,13 @@ int main()
         /* Tests wdb_global_get_oldest_backup */
         cmocka_unit_test_setup_teardown(test_wdb_global_get_oldest_backup_opendir_failed, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_global_get_oldest_backup_success, test_setup, test_teardown),
+        /* Tests the order of the backups of one second */
+        cmocka_unit_test_setup_teardown(test_wdb_global_same_second_backups_ordered_by_nanoseconds, test_setup,
+                                        test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_global_same_second_backups_ordered_by_counter, test_setup,
+                                        test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_global_remove_old_backups_keeps_the_one_just_written, test_setup,
+                                        test_teardown),
         /* Tests wdb_global_calculate_agent_group_csv */
         cmocka_unit_test_setup_teardown(test_wdb_global_calculate_agent_group_csv_unable_to_get_group,
                                         test_setup,

@@ -199,7 +199,13 @@ Each backup is written with SQLite's `VACUUM INTO` after committing the open tra
 gzip-compressed, as `backup/db/global.db-backup-<YYYY-MM-DD-hh:mm:ss>.gz`. A backup taken before a
 restore has the suffix `-pre_restore` before `.gz`. A backup taken in the same second as an existing
 one keeps its own file: a counter is added before `.gz` (`…-14:46:18-1.gz`, `-2`, …), and the answer
-of `global backup create` names the file written.
+of `global backup create` names the file written. The counter follows the highest one present, so the
+names of one second are in creation order. It stops at `-999`: a later backup of that second replaces
+that file.
+
+Backups are ordered by modification time, down to the nanosecond; files with the same time are ordered
+by their counter. That order decides which files the rotation deletes and which one a restore without
+`snapshot` takes. The rotation never deletes the backup it has just written.
 
 The first periodic backup is due `interval` seconds after the modification time of the newest file
 already in `backup/db/` (right after start when there is none). A successful backup is logged at debug

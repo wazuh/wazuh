@@ -1578,6 +1578,33 @@ void read_file_reports_a_bad_line_once_per_process(void **state)
     assert_int_equal(getDefine_Int_default("remoted", "absent", 0, 10, 5), 5);
 }
 
+/* Past the 32 lines remembered per file, one message says that the rest are not listed. */
+void read_file_says_once_that_more_bad_lines_are_not_listed(void **state)
+{
+    (void)state;
+    char data[34 * 6 + 1] = "";
+    // cmocka keeps the pointer of an expected string, not a copy: one buffer per message.
+    char messages[32][128];
+
+    for (int i = 0; i < 34; i++) {
+        strcat(data, "NODOT\n");
+    }
+
+    unlink("./internal_options.conf");
+    write_local_defines_bytes(data, strlen(data));
+
+    for (int i = 1; i <= 32; i++) {
+        snprintf(messages[i - 1], sizeof(messages[i - 1]),
+                 "(1119): Invalid line %d on file './local_internal_options.conf'.", i);
+        expect_string(__wrap__merror, formatted_msg, messages[i - 1]);
+    }
+    expect_string(__wrap__merror, formatted_msg,
+                  "More than 32 invalid lines on file './local_internal_options.conf': the rest are not listed.");
+
+    assert_int_equal(getDefine_Int_default("agent", "absent", 0, 10, 5), 5);
+    assert_int_equal(getDefine_Int_default("agent", "absent", 0, 10, 5), 5);
+}
+
 void read_file_reports_last_line_without_newline(void **state)
 {
     (void)state;
@@ -2026,6 +2053,7 @@ int main(void) {
         cmocka_unit_test_teardown(read_file_counts_a_line_that_fills_the_buffer, teardown_local_defines),
         cmocka_unit_test_teardown(read_file_counts_a_line_with_a_nul_byte, teardown_local_defines),
         cmocka_unit_test_teardown(read_file_reports_a_bad_line_once_per_process, teardown_local_defines),
+        cmocka_unit_test_teardown(read_file_says_once_that_more_bad_lines_are_not_listed, teardown_local_defines),
         cmocka_unit_test_teardown(read_file_reports_last_line_without_newline, teardown_local_defines),
         // Test getDefine_Int_default
         cmocka_unit_test_setup_teardown(getDefine_Int_default_empty_value_exits, setup_local_defines,

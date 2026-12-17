@@ -155,7 +155,7 @@ static FILE *open_defines_file(const char *defines_file)
 /* The lines of each internal options file already reported as unparsable. The file is read again for
  * every option, and a line with no '=' is only met by the options of its own section, so the lines are
  * remembered one by one: each is reported once per process. Past DEFINES_BAD_LINES_MAX of them in a
- * file, nothing more is said about it. */
+ * file, one last message says that the rest are not listed. */
 #define DEFINES_BAD_LINES_FILES 2
 #define DEFINES_BAD_LINES_MAX 32
 
@@ -167,6 +167,7 @@ static pthread_mutex_t defines_bad_mutex = PTHREAD_MUTEX_INITIALIZER;
 static void report_bad_defines_line(const char *defines_file, unsigned int line)
 {
     bool report = false;
+    bool truncated = false;
 
     w_mutex_lock(&defines_bad_mutex);
     for (size_t f = 0; f < DEFINES_BAD_LINES_FILES; f++) {
@@ -176,13 +177,20 @@ static void report_bad_defines_line(const char *defines_file, unsigned int line)
             continue;
         }
 
+        size_t known = defines_bad_counts[f] < DEFINES_BAD_LINES_MAX ? defines_bad_counts[f] : DEFINES_BAD_LINES_MAX;
         size_t l = 0;
-        while (l < defines_bad_counts[f] && defines_bad_lines[f][l] != line) {
+        while (l < known && defines_bad_lines[f][l] != line) {
             l++;
         }
-        if (l == defines_bad_counts[f] && l < DEFINES_BAD_LINES_MAX) {
-            defines_bad_lines[f][defines_bad_counts[f]++] = line;
-            report = true;
+        if (l == known) {
+            if (known < DEFINES_BAD_LINES_MAX) {
+                defines_bad_lines[f][defines_bad_counts[f]++] = line;
+                report = true;
+            } else if (defines_bad_counts[f] == DEFINES_BAD_LINES_MAX) {
+                // One past the table marks that the notice was given.
+                defines_bad_counts[f]++;
+                truncated = true;
+            }
         }
         break;
     }
@@ -190,6 +198,9 @@ static void report_bad_defines_line(const char *defines_file, unsigned int line)
 
     if (report) {
         merror(FGETS_ERROR, line, defines_file);
+    } else if (truncated) {
+        merror("More than %d invalid lines on file '%s': the rest are not listed.", DEFINES_BAD_LINES_MAX,
+               defines_file);
     }
 }
 

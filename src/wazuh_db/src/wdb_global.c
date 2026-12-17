@@ -1822,6 +1822,50 @@ cJSON* wdb_global_get_agents_by_connection_status (wdb_t *wdb, int last_agent_id
 // How many backups of one second keep their own name; a later one replaces the last of them.
 #define WDB_BACKUP_SAME_SECOND_MAX 1000
 
+/**
+ * @brief Finds the last backup already written under a name, which carries the second it was taken at.
+ *
+ * @param [in] name The backup's file name, without ".gz".
+ * @return -1 when there is none, 0 for "<name>.gz", N for "<name>-N.gz" with the highest N present.
+ */
+static int wdb_global_last_backup_counter(const char *name) {
+    DIR *dp = wopendir(WDB_BACKUP_FOLDER);
+    int last = -1;
+
+    if (!dp) {
+        return last;
+    }
+
+    const size_t name_len = strlen(name);
+    struct dirent *entry = NULL;
+
+    while (entry = readdir(dp), entry) {
+        if (strncmp(entry->d_name, name, name_len) != 0) {
+            continue;
+        }
+
+        const char *suffix = entry->d_name + name_len;
+        int counter = 0;
+
+        if (*suffix == '-') {
+            char *end = NULL;
+            long value = isdigit((unsigned char)suffix[1]) ? strtol(suffix + 1, &end, 10) : 0;
+            if (value < 1 || value >= WDB_BACKUP_SAME_SECOND_MAX) {
+                continue;
+            }
+            counter = (int)value;
+            suffix = end;
+        }
+
+        if (strcmp(suffix, ".gz") == 0 && counter > last) {
+            last = counter;
+        }
+    }
+    closedir(dp);
+
+    return last;
+}
+
 int wdb_global_create_backup(wdb_t* wdb, char* output, const char* tag) {
     char path[PATH_MAX-3] = {0};
     char path_compressed[PATH_MAX] = {0};
@@ -1865,17 +1909,23 @@ int wdb_global_create_backup(wdb_t* wdb, char* output, const char* tag) {
 
     if (OS_SUCCESS == result) {
         // The name carries the second it was taken at: another backup of the same second keeps its own
-        // file under a counter, so no snapshot is overwritten.
-        struct stat existing;
-        snprintf(path_compressed, PATH_MAX, "%s.gz", path);
-        for (int n = 1; n < WDB_BACKUP_SAME_SECOND_MAX && stat(path_compressed, &existing) == 0; n++) {
-            snprintf(path_compressed, PATH_MAX, "%s-%d.gz", path, n);
+        // file under a counter, so no snapshot is overwritten. The counter follows the highest one present,
+        // never a gap that the rotation left, so the names of one second stay in creation order.
+        const char *name = strrchr(path, '/');
+        int last = wdb_global_last_backup_counter(name ? name + 1 : path);
+        if (last < 0) {
+            snprintf(path_compressed, PATH_MAX, "%s.gz", path);
+        } else {
+            snprintf(path_compressed, PATH_MAX, "%s-%d.gz", path,
+                     last + 1 < WDB_BACKUP_SAME_SECOND_MAX ? last + 1 : WDB_BACKUP_SAME_SECOND_MAX - 1);
         }
         result = w_compress_gzfile(path, path_compressed);
         unlink(path);
         if(OS_SUCCESS == result) {
             mdebug1("Created Global database backup \"%s\"", path_compressed);
-            wdb_global_remove_old_backups();
+            // The backup just written is never the one that the rotation deletes.
+            name = strrchr(path_compressed, '/');
+            wdb_global_remove_old_backups(name ? name + 1 : path_compressed);
             cJSON* j_path = cJSON_CreateArray();
             cJSON_AddItemToArray(j_path, cJSON_CreateString(path_compressed));
             char* output_str = cJSON_PrintUnformatted(j_path);
@@ -1890,7 +1940,77 @@ int wdb_global_create_backup(wdb_t* wdb, char* output, const char* tag) {
     return result;
 }
 
-int wdb_global_remove_old_backups() {
+/**
+ * @brief Tells whether a backup was written after another one.
+ *
+ * Backups of one second are told apart by the nanoseconds of their modification time, and on a file
+ * system that keeps none by their names: the longer one, then the greater one, carries the higher counter.
+ */
+static bool wdb_global_backup_is_newer(const char *name, const struct stat *info, const char *other_name,
+                                       const struct stat *other_info) {
+    if (info->st_mtime != other_info->st_mtime) {
+        return info->st_mtime > other_info->st_mtime;
+    }
+    if (info->st_mtim.tv_nsec != other_info->st_mtim.tv_nsec) {
+        return info->st_mtim.tv_nsec > other_info->st_mtim.tv_nsec;
+    }
+
+    const size_t len = strlen(name);
+    const size_t other_len = strlen(other_name);
+
+    return len != other_len ? len > other_len : strcmp(name, other_name) > 0;
+}
+
+/**
+ * @brief Finds the most recent or the oldest backup of the backup folder.
+ *
+ * @param [in] newest True for the most recent backup, false for the oldest one.
+ * @param [in] skip File name of a backup to leave out, or NULL.
+ * @param [out] backup_name The name of the backup found, to be freed by the caller. Untouched when none.
+ * @return The modification time of the backup found, OS_INVALID when there is none.
+ */
+static time_t wdb_global_pick_backup(bool newest, const char *skip, char **backup_name) {
+    DIR* dp = wopendir(WDB_BACKUP_FOLDER);
+
+    if(!dp) {
+        mdebug1("Unable to open backup directory '%s'", WDB_BACKUP_FOLDER);
+        return OS_INVALID;
+    }
+
+    struct dirent *entry = NULL;
+    char picked_name[sizeof(entry->d_name)] = {0};
+    struct stat picked_info = {0};
+    bool found = false;
+
+    while (entry = readdir(dp), entry) {
+        if (strncmp(entry->d_name, WDB_GLOB_BACKUP_NAME, sizeof(WDB_GLOB_BACKUP_NAME) - 1) != 0) {
+            continue;
+        }
+        if (skip && strcmp(entry->d_name, skip) == 0) {
+            continue;
+        }
+        char tmp_path[OS_SIZE_512] = {0};
+        struct stat backup_info = {0};
+
+        snprintf(tmp_path, OS_SIZE_512, "%s/%s", WDB_BACKUP_FOLDER, entry->d_name);
+        if(!w_stat(tmp_path, &backup_info)) {
+            if(!found || wdb_global_backup_is_newer(entry->d_name, &backup_info, picked_name, &picked_info) == newest) {
+                snprintf(picked_name, sizeof(picked_name), "%s", entry->d_name);
+                picked_info = backup_info;
+                found = true;
+            }
+        }
+    }
+
+    closedir(dp);
+    if(backup_name && found) {
+        os_strdup(picked_name, *backup_name);
+    }
+
+    return found ? picked_info.st_mtime : OS_INVALID;
+}
+
+int wdb_global_remove_old_backups(const char *keep) {
     DIR* dp = wopendir(WDB_BACKUP_FOLDER);
 
     if(!dp) {
@@ -1915,7 +2035,7 @@ int wdb_global_remove_old_backups() {
 
     for (int i = 0; backups_to_delete > i; i++) {
         char* backup_to_delete_name = NULL;
-        wdb_global_get_oldest_backup(&backup_to_delete_name);
+        wdb_global_pick_backup(false, keep, &backup_to_delete_name);
         if (backup_to_delete_name) {
             snprintf(tmp_path, OS_SIZE_512, "%s/%s", WDB_BACKUP_FOLDER, backup_to_delete_name);
             unlink(tmp_path);
@@ -2068,78 +2188,11 @@ end:
 }
 
 time_t wdb_global_get_most_recent_backup(char **most_recent_backup_name) {
-    DIR* dp = wopendir(WDB_BACKUP_FOLDER);
-
-    if(!dp) {
-        mdebug1("Unable to open backup directory '%s'", WDB_BACKUP_FOLDER);
-        return OS_INVALID;
-    }
-
-    struct dirent *entry = NULL;
-    char *tmp_backup_name = NULL;
-    time_t most_recent_backup_time = OS_INVALID;
-
-    while (entry = readdir(dp), entry) {
-        if (strncmp(entry->d_name, WDB_GLOB_BACKUP_NAME, sizeof(WDB_GLOB_BACKUP_NAME) - 1) != 0) {
-            continue;
-        }
-        char tmp_path[OS_SIZE_512] = {0};
-        struct stat backup_info = {0};
-
-        snprintf(tmp_path, OS_SIZE_512, "%s/%s", WDB_BACKUP_FOLDER, entry->d_name);
-        if(!w_stat(tmp_path, &backup_info)) {
-            if(backup_info.st_mtime >= most_recent_backup_time) {
-                most_recent_backup_time = backup_info.st_mtime;
-                tmp_backup_name = entry->d_name;
-            }
-        }
-    }
-
-    closedir(dp);
-    if(most_recent_backup_name && tmp_backup_name) {
-        os_strdup(tmp_backup_name, *most_recent_backup_name);
-    }
-
-    return most_recent_backup_time;
+    return wdb_global_pick_backup(true, NULL, most_recent_backup_name);
 }
 
 time_t wdb_global_get_oldest_backup(char **oldest_backup_name) {
-    DIR* dp = wopendir(WDB_BACKUP_FOLDER);
-
-    if(!dp) {
-        mdebug1("Unable to open backup directory '%s'", WDB_BACKUP_FOLDER);
-        return OS_INVALID;
-    }
-
-    struct dirent *entry = NULL;
-    time_t oldest_backup_time = OS_INVALID;
-    time_t aux_time_var = OS_INVALID;
-    time_t current_time = time(NULL);
-    char *tmp_backup_name = NULL;
-
-    while (entry = readdir(dp), entry) {
-        if (strncmp(entry->d_name, WDB_GLOB_BACKUP_NAME, sizeof(WDB_GLOB_BACKUP_NAME) - 1) != 0) {
-            continue;
-        }
-        char tmp_path[OS_SIZE_512] = {0};
-        struct stat backup_info = {0};
-
-        snprintf(tmp_path, OS_SIZE_512, "%s/%s", WDB_BACKUP_FOLDER, entry->d_name);
-        if(!w_stat(tmp_path, &backup_info)) {
-            if((current_time - backup_info.st_mtime) >= aux_time_var) {
-                aux_time_var = current_time - backup_info.st_mtime;
-                oldest_backup_time = backup_info.st_mtime;
-                tmp_backup_name = entry->d_name;
-            }
-        }
-    }
-
-    closedir(dp);
-    if(oldest_backup_name && tmp_backup_name) {
-        os_strdup(tmp_backup_name, *oldest_backup_name);
-    }
-
-    return oldest_backup_time;
+    return wdb_global_pick_backup(false, NULL, oldest_backup_name);
 }
 
 cJSON* wdb_global_get_distinct_agent_groups(wdb_t *wdb, char *group_hash, wdbc_result* status) {
