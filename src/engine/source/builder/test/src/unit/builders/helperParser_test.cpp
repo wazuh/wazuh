@@ -207,6 +207,19 @@ class IsDefaultHelperTest : public ::testing::TestWithParam<IsDefaultT>
 {
 };
 
+using EndOfInputT = std::tuple<std::string, std::size_t, bool, Result<std::string>>;
+class ParseEndOfInputTest : public ::testing::TestWithParam<EndOfInputT>
+{
+};
+
+TEST_P(ParseEndOfInputTest, parse)
+{
+    auto [input, start, allowTrailingSpaces, expected] = GetParam();
+    auto result = getEndOfInputParser(allowTrailingSpaces)(input, start);
+    ASSERT_EQ(result.success(), expected.success());
+    ASSERT_EQ(result.index(), expected.index());
+}
+
 TEST(ValueTest, StringOnlyValueMatchesJsonStringSerialization)
 {
     const std::string literal {R"(quoted "value" with \ slash and
@@ -632,6 +645,7 @@ INSTANTIATE_TEST_SUITE_P(
                                                14)),
         OperationT(R"($field=={} )",
                    makeSuccess<OperationToken>({.field = ref("field"), .op = Operator::EQUAL, .value = val(R"({})")},
+        HelperT("test(arg1) ", makeError<HelperToken>("", 10)),
                                                10)),
         OperationT(R"($field==[])",
                    makeSuccess<OperationToken>({.field = ref("field"), .op = Operator::EQUAL, .value = val(R"([])")},
@@ -694,6 +708,16 @@ INSTANTIATE_TEST_SUITE_P(
                    makeSuccess<OperationToken>(
                        {.field = ref("field"), .op = Operator::LESS_THAN_OR_EQUAL, .value = val(R"(true)")}, 13)),
         OperationT(R"($field <= null)",
+INSTANTIATE_TEST_SUITE_P(Builder,
+                         ParseEndOfInputTest,
+                         testing::Values(EndOfInputT("", 0, false, makeSuccess<std::string>({}, 0)),
+                                         EndOfInputT("abc", 3, false, makeSuccess<std::string>({}, 3)),
+                                         EndOfInputT("abc ", 3, false, makeError<std::string>("", 3)),
+                                         EndOfInputT("abc", 3, true, makeSuccess<std::string>({}, 3)),
+                                         EndOfInputT("abc \t\r\n\f\v", 3, true, makeSuccess<std::string>({}, 9)),
+                                         EndOfInputT("abc  x", 3, true, makeError<std::string>("", 5)),
+                                         EndOfInputT("abc x ", 3, true, makeError<std::string>("", 4))));
+
                    makeSuccess<OperationToken>(
                        {.field = ref("field"), .op = Operator::LESS_THAN_OR_EQUAL, .value = val(R"(null)")}, 14)),
         OperationT(R"($field<={} )",
