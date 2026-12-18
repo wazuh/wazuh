@@ -88,6 +88,7 @@
     friend class SyscollectorBaselineTest;                                                                             \
     FRIEND_TEST(SyscollectorBaselineTest, ReenabledCollectorRefillsItsTableWithoutReporting);                          \
     FRIEND_TEST(SyscollectorBaselineTest, UpgradeRewritesTheServicesWithoutReporting);                                 \
+    FRIEND_TEST(SyscollectorBaselineTest, UpgradeRewritesTheServicesWithoutReportingWithNotifyFirstScan);              \
     FRIEND_TEST(SyscollectorBaselineTest, ServiceKeyChangeIsReportedOnceUpgraded);                                     \
     FRIEND_TEST(SyscollectorBaselineTest, ReenabledCollectorReportsWhenFirstScanEventsAreRequested);                   \
     FRIEND_TEST(SyscollectorBaselineTest, CollectorDisabledSinceInstallIsNotReportedWhenEnabled);                      \

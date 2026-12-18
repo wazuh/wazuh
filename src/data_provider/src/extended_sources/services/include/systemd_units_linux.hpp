@@ -128,8 +128,8 @@ class SystemdUnitsProvider
         /// @param argv Receives the command line, argv[0] included; with "@" it is the second word.
         /// @param expand Expands the specifiers of each word, after unquoting; returning false
         /// rejects the value. Empty: words kept literal.
-        /// @return False if systemd would reject the value: no command, a bad quote or escape, or
-        /// a specifier it cannot resolve.
+        /// @return False if systemd would reject the value: no command, a bad quote, or a
+        /// specifier it cannot resolve. An unknown escape is kept as written, as systemd does.
         static bool parseExecStart(const std::string& value,
                                    std::string& path,
                                    std::vector<std::string>& argv,

@@ -202,7 +202,8 @@ class EXPORTED Syscollector final
          * @brief Whether a change in @p table is reported on the stateless (alert) path.
          * @details A table that has not completed a scan since it was (re)enabled has no baseline:
          *          what its next scan inserts is the inventory being rebuilt, not a change, so it is
-         *          reported only when notify_first_scan asks for first-scan events.
+         *          reported only when notify_first_scan asks for first-scan events. A table an
+         *          upgrade rewrote is not reported on its next scan, whatever notify_first_scan says.
          */
         bool tableHasNotifiableBaseline(const std::string& table) const;
 
@@ -612,6 +613,9 @@ class EXPORTED Syscollector final
         /// open, which is why it is never modified while one is: each task's transaction is
         /// destroyed, and its dispatch drained, before the task returns.
         std::set<std::string>                                                    m_tablesWithoutBaseline;
+        /// @brief Tables whose rows an upgrade rewrote (SCAN_BASELINE_REWRITTEN), a subset of
+        /// m_tablesWithoutBaseline kept the same way.
+        std::set<std::string>                                                    m_tablesRewrittenByUpgrade;
         /// @brief Set once a scan completes in this run with the VD lane enabled: the re-arm waits
         /// for it, so the first-scan session it sends carries the inventory that scan rebuilt.
         std::atomic<bool>                                                        m_vdLaneScanCompleted {false};

@@ -693,6 +693,7 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     m_vdRearmRequeued = false;
     m_scanTaskDbError = false;
     m_tablesWithoutBaseline.clear();
+    m_tablesRewrittenByUpgrade.clear();
     m_groups = groups;
     m_users = users;
     m_services = services;
@@ -5024,12 +5025,18 @@ void Syscollector::promoteItemsAfterScan()
 
 bool Syscollector::tableHasNotifiableBaseline(const std::string& table) const
 {
+    if (m_tablesRewrittenByUpgrade.find(table) != m_tablesRewrittenByUpgrade.end())
+    {
+        return false;
+    }
+
     return m_notifyOnFirstScan || m_tablesWithoutBaseline.find(table) == m_tablesWithoutBaseline.end();
 }
 
 void Syscollector::loadTablesWithoutBaseline()
 {
     m_tablesWithoutBaseline.clear();
+    m_tablesRewrittenByUpgrade.clear();
 
     for (const auto& [tableName, index] : INDEX_MAP)
     {
@@ -5037,9 +5044,14 @@ void Syscollector::loadTablesWithoutBaseline()
 
         // A failed read counts as no baseline, as a failed read of first_scan_completed counts as a
         // first scan: at worst one scan's changes in that table go unreported, never a flood.
-        if (!getMetadataValue(scanBaselineKey(tableName), baseline) || baseline == 0)
+        if (!getMetadataValue(scanBaselineKey(tableName), baseline) || baseline <= 0)
         {
             m_tablesWithoutBaseline.insert(tableName);
+
+            if (SCAN_BASELINE_REWRITTEN == baseline)
+            {
+                m_tablesRewrittenByUpgrade.insert(tableName);
+            }
         }
     }
 }
@@ -5060,6 +5072,7 @@ void Syscollector::recordScanBaseline(const std::vector<std::string>& tables)
         if (updateMetadataValue(scanBaselineKey(table), Utils::getSecondsFromEpoch()))
         {
             m_tablesWithoutBaseline.erase(table);
+            m_tablesRewrittenByUpgrade.erase(table);
         }
     }
 }

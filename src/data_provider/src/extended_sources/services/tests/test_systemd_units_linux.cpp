@@ -2032,8 +2032,7 @@ TEST(SystemdUnitsProviderTest, ParseExecStartRejectsWhatSystemdRejects)
     for (const std::string value :
             {
                 "", "   ", ";", "-", "@", "-@", "@/usr/bin/a", R"(/usr/bin/a "unterminated)", R"(/usr/bin/a 'x)",
-                R"(/usr/bin/a \q)", R"(/usr/bin/a \x00)", R"(/usr/bin/a \x4)", R"(/usr/bin/a \000)", R"(/usr/bin/a \u0000)",
-                R"(/usr/bin/a \ud800)", R"(/usr/bin/a \)",
+                R"(/usr/bin/a "x\)",
                 // A prefix repeated, or "+" after "!", is left in a path that is then not absolute.
                 "--/usr/bin/a", "!+/usr/bin/a", "bin/a", "/usr/bin/"
             })
@@ -2043,6 +2042,31 @@ TEST(SystemdUnitsProviderTest, ParseExecStartRejectsWhatSystemdRejects)
         EXPECT_FALSE(SystemdUnitsProvider::parseExecStart(value, path, argv)) << value;
         EXPECT_EQ(path, "unchanged") << value;
         EXPECT_EQ(argv, std::vector<std::string> {"unchanged"}) << value;
+    }
+}
+
+TEST(SystemdUnitsProviderTest, ParseExecStartKeepsUnknownEscapesAsWritten)
+{
+    const std::vector<std::pair<std::string, std::string>> cases
+    {
+        {R"(/usr/bin/a \q)", R"(\q)"},
+        {R"(/usr/bin/a \x00)", R"(\x00)"},
+        {R"(/usr/bin/a \x4)", R"(\x4)"},
+        {R"(/usr/bin/a \000)", R"(\000)"},
+        {R"(/usr/bin/a \u0000)", R"(\u0000)"},
+        {R"(/usr/bin/a \ud800)", R"(\ud800)"},
+        {R"(/usr/bin/a \)", R"(\)"},
+        {R"(/usr/bin/a "grep -E '\d+\.\t'")", "grep -E '\\d+\\.\t'"},
+        {R"(/usr/bin/a x\;y)", R"(x\;y)"},
+    };
+
+    for (const auto& [value, expected] : cases)
+    {
+        std::string path;
+        std::vector<std::string> argv;
+        ASSERT_TRUE(SystemdUnitsProvider::parseExecStart(value, path, argv)) << value;
+        EXPECT_EQ(path, "/usr/bin/a") << value;
+        EXPECT_EQ(argv, (std::vector<std::string> {"/usr/bin/a", expected})) << value;
     }
 }
 

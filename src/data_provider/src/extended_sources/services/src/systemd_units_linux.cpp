@@ -251,8 +251,9 @@ namespace
         bool separator {false};
     };
 
-    // Splits a value into words as systemd's extract_first_word() does with EXTRACT_UNQUOTE and
-    // EXTRACT_CUNESCAPE. A quote can start anywhere in a word. Nothing on a bad quote or escape.
+    // Splits a value into words as systemd's extract_first_word_and_warn() does with EXTRACT_UNQUOTE
+    // and EXTRACT_CUNESCAPE. A quote can start anywhere in a word. An escape systemd does not know
+    // is kept as written, as its EXTRACT_UNESCAPE_RELAX retry does. Nothing on a bad quote.
     std::optional<std::vector<ExecWord>> splitExecWords(const std::string& value)
     {
         constexpr std::string_view SEPARATORS {" \t\n\r"};
@@ -296,9 +297,17 @@ namespace
 
                 if (c == '\\')
                 {
-                    if (!unescapeOne(value, ++i, word))
+                    if (++i == value.size())
                     {
-                        return std::nullopt;
+                        // A trailing backslash is kept, unless it leaves a quote open.
+                        word += '\\';
+                        break;
+                    }
+
+                    if (!unescapeOne(value, i, word))
+                    {
+                        word += '\\';
+                        word += value[i];
                     }
                 }
                 else if (quote != '\0' && c == quote)
