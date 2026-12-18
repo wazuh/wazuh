@@ -11,6 +11,7 @@
 #ifndef _WAZUH_UDS_HTTP_SESSION_HPP
 #define _WAZUH_UDS_HTTP_SESSION_HPP
 
+#include "connectionStream.hpp"
 #include "inFlightBudget.hpp"
 #include "requestParser.hpp"
 #include "serverState.hpp"
@@ -25,33 +26,38 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace wazuh::uds_http::detail
 {
-    using stream_protocol = asio::local::stream_protocol;
-
     /**
      * @brief One accepted connection. Kept alive by the shared_ptr captured in every async
      *        handler plus the registry entry.
      *
      * Every handler runs on m_strand, so the members need no locking -- but that is only true
-     * because each completion handler is explicitly bound to it with asio::bind_executor().
-     * An accepted socket inherits the executor of the acceptor that produced it, and this
-     * server's acceptor lives on ONE shared strand, so without those binds the socket handlers
-     * of every connection would run serialized on that shared strand while the timer ran on
-     * m_strand: two executors touching the same members (a real race on m_finished, which is the
-     * only guard against answering twice), and io_threads > 1 buying no parallelism at all
-     * because all request handling is invoked from the read handler.
+     * because every IConnectionStream invokes its callbacks on the session strand it was created
+     * with, never on the executor of the socket underneath. An accepted socket inherits the
+     * executor of the acceptor that produced it, and this server's acceptor lives on ONE shared
+     * strand, so a stream completing on its socket's executor would run the I/O handlers of every
+     * connection serialized on that shared strand while the timer ran on m_strand: two executors
+     * touching the same members (a real race on m_finished, which is the only guard against
+     * answering twice), and io_threads > 1 buying no parallelism at all because all request
+     * handling is invoked from the read handler.
      *
-     * If you add an async operation on m_socket, bind its handler to m_strand too.
+     * The handler a stream hands to asio is of a concrete type -- the callback bound to that strand
+     * -- not a type-erased one, which would cost an extra allocation on every operation. Every
+     * initiation passes the session as owner and a capture-less function as callback.
      */
     class Session final : public std::enable_shared_from_this<Session>
     {
     public:
-        Session(std::shared_ptr<Runtime> runtime, std::shared_ptr<ServerState> state, stream_protocol::socket socket);
+        Session(std::shared_ptr<Runtime> runtime,
+                std::shared_ptr<ServerState> state,
+                SessionStrand strand,
+                std::unique_ptr<IConnectionStream> stream);
 
-        asio::strand<asio::io_context::executor_type>& strand() noexcept;
+        SessionStrand& strand() noexcept;
 
         void setId(std::uint64_t id) noexcept;
 
@@ -139,6 +145,8 @@ namespace wazuh::uds_http::detail
          */
         void writeInterimContinue();
 
+        void onInterimWritten(const std::error_code& ec);
+
         const Route* matchRoute();
 
         /// The routable part of the target: everything before the query string. The target itself
@@ -175,8 +183,12 @@ namespace wazuh::uds_http::detail
          */
         void watchPeerDuringDeferral();
 
+        void onPeerProbe(const std::error_code& ec);
+
         /// Exactly-once. Every path that ends a request funnels through here.
         void deliver(HttpResponse response);
+
+        void onResponseWritten(const std::error_code& ec);
 
         /*
          * INTEROP NOTE, for the rejections decided at headers-complete (404, 405, 411, 413, 503).
@@ -226,8 +238,8 @@ namespace wazuh::uds_http::detail
 
         std::shared_ptr<Runtime> m_runtime; ///< MUST stay the first member (see the constructor).
         std::shared_ptr<ServerState> m_state;
-        asio::strand<asio::io_context::executor_type> m_strand;
-        stream_protocol::socket m_socket;
+        SessionStrand m_strand;
+        std::unique_ptr<IConnectionStream> m_stream;
         asio::steady_timer m_timer;
         RequestParser m_parser;
         std::vector<char> m_readBuffer;

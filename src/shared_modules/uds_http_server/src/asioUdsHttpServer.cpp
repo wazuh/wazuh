@@ -17,6 +17,7 @@
 #include "requestParser.hpp"
 #include "serverState.hpp"
 #include "session.hpp"
+#include "unixStream.hpp"
 #include <uds_http_server/logThrottle.hpp>
 #include <uds_http_server/udsHttpServerFactory.hpp>
 
@@ -103,6 +104,7 @@ namespace
 namespace wazuh::uds_http
 {
     using detail::errorResponse;
+    using detail::makeUnixStream;
     using detail::Route;
     using detail::Runtime;
     using detail::serializeHead;
@@ -396,7 +398,9 @@ namespace wazuh::uds_http
 
             try
             {
-                auto session = std::make_shared<Session>(runtime, state, std::move(socket));
+                auto strand = asio::make_strand(runtime->ioc);
+                auto stream = makeUnixStream(std::move(socket), strand);
+                auto session = std::make_shared<Session>(runtime, state, std::move(strand), std::move(stream));
 
                 state->undispatched.fetch_add(1, std::memory_order_relaxed);
                 bumpedUndispatched = true;

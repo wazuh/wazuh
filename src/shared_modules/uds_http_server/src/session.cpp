@@ -123,20 +123,21 @@ namespace wazuh::uds_http::detail
 
     Session::Session(std::shared_ptr<Runtime> runtime,
                      std::shared_ptr<ServerState> state,
-                     stream_protocol::socket socket)
+                     SessionStrand strand,
+                     std::unique_ptr<IConnectionStream> stream)
         // m_runtime is declared FIRST in the member list below, so it is destroyed LAST:
-        // ~socket and ~steady_timer always run while the io_context is still alive (I1).
+        // ~stream and ~steady_timer always run while the io_context is still alive (I1).
         : m_runtime {std::move(runtime)}
         , m_state {std::move(state)}
-        , m_strand {asio::make_strand(m_runtime->ioc)}
-        , m_socket {std::move(socket)}
+        , m_strand {std::move(strand)}
+        , m_stream {std::move(stream)}
         , m_timer {m_strand}
         , m_parser {parserLimits(m_state->config)}
         , m_readBuffer(m_state->config.bufferSize, '\0')
     {
     }
 
-    asio::strand<asio::io_context::executor_type>& Session::strand() noexcept
+    SessionStrand& Session::strand() noexcept
     {
         return m_strand;
     }
@@ -343,12 +344,13 @@ namespace wazuh::uds_http::detail
 
     void Session::doRead()
     {
-        auto self = shared_from_this();
-        // bind_executor, not a bare lambda: see the class comment. The socket carries the
-        // acceptor's shared strand, so an unbound handler would run there instead of here.
-        m_socket.async_read_some(
+        // The stream completes on m_strand, not on the socket's executor: see the class comment.
+        m_stream->asyncReadSome(
             asio::buffer(m_readBuffer.data(), m_readBuffer.size()),
-            asio::bind_executor(m_strand, [self](const std::error_code& ec, std::size_t n) { self->onRead(ec, n); }));
+            shared_from_this(),
+            [](void* context, const std::error_code& ec, std::size_t bytes)
+            { static_cast<Session*>(context)->onRead(ec, bytes); },
+            this);
     }
 
     void Session::onRead(const std::error_code& ec, std::size_t bytes)
@@ -649,29 +651,12 @@ namespace wazuh::uds_http::detail
         auto self = shared_from_this();
         auto startWrite = [self]()
         {
-            asio::async_write(self->m_socket,
-                              asio::buffer(INTERIM.data(), INTERIM.size()),
-                              asio::bind_executor(self->m_strand,
-                                                  [self](const std::error_code& ec, std::size_t)
-                                                  {
-                                                      self->m_interimWriting = false;
-                                                      if (ec)
-                                                      {
-                                                          // The peer is gone; nothing can be answered.
-                                                          self->m_parkedResponse.reset();
-                                                          self->m_finished = true;
-                                                          self->m_timer.cancel();
-                                                          self->closeSocket();
-                                                          self->unregisterSelf();
-                                                          return;
-                                                      }
-                                                      if (self->m_parkedResponse)
-                                                      {
-                                                          auto parked = std::move(*self->m_parkedResponse);
-                                                          self->m_parkedResponse.reset();
-                                                          self->deliver(std::move(parked));
-                                                      }
-                                                  }));
+            self->m_stream->asyncWrite(
+                {asio::buffer(INTERIM.data(), INTERIM.size()), asio::const_buffer {}},
+                self,
+                [](void* context, const std::error_code& ec, std::size_t)
+                { static_cast<Session*>(context)->onInterimWritten(ec); },
+                self.get());
         };
         if (wazuh::uds_http::detail::interceptInterimWrite([self, startWrite]()
                                                            { asio::post(self->m_strand, startWrite); }))
@@ -679,6 +664,27 @@ namespace wazuh::uds_http::detail
             return;
         }
         startWrite();
+    }
+
+    void Session::onInterimWritten(const std::error_code& ec)
+    {
+        m_interimWriting = false;
+        if (ec)
+        {
+            // The peer is gone; nothing can be answered.
+            m_parkedResponse.reset();
+            m_finished = true;
+            m_timer.cancel();
+            closeSocket();
+            unregisterSelf();
+            return;
+        }
+        if (m_parkedResponse)
+        {
+            auto parked = std::move(*m_parkedResponse);
+            m_parkedResponse.reset();
+            deliver(std::move(parked));
+        }
     }
 
     const Route* Session::matchRoute()
@@ -851,30 +857,33 @@ namespace wazuh::uds_http::detail
 
     void Session::watchPeerDuringDeferral()
     {
-        auto self = shared_from_this();
-        m_socket.async_read_some(
+        m_stream->asyncReadSome(
             asio::buffer(&m_peerProbe, 1),
-            asio::bind_executor(m_strand,
-                                [self](const std::error_code& ec, std::size_t)
-                                {
-                                    if (self->m_finished || ec == asio::error::operation_aborted)
-                                    {
-                                        return; // already answered, or torn down
-                                    }
-                                    if (const auto decision = self->m_state->peerGoneThrottle.record())
-                                    {
-                                        LOGFN_DEBUG1(self->m_state->log,
-                                                     "Closed %llu connection(s) %s whose "
-                                                     "peer went away while the response was still "
-                                                     "pending.",
-                                                     static_cast<unsigned long long>(decision.total),
-                                                     decision.period().c_str());
-                                    }
-                                    self->m_finished = true;
-                                    self->m_timer.cancel();
-                                    self->closeSocket();
-                                    self->unregisterSelf();
-                                }));
+            shared_from_this(),
+            [](void* context, const std::error_code& ec, std::size_t)
+            { static_cast<Session*>(context)->onPeerProbe(ec); },
+            this);
+    }
+
+    void Session::onPeerProbe(const std::error_code& ec)
+    {
+        if (m_finished || ec == asio::error::operation_aborted)
+        {
+            return; // already answered, or torn down
+        }
+        if (const auto decision = m_state->peerGoneThrottle.record())
+        {
+            LOGFN_DEBUG1(m_state->log,
+                         "Closed %llu connection(s) %s whose "
+                         "peer went away while the response was still "
+                         "pending.",
+                         static_cast<unsigned long long>(decision.total),
+                         decision.period().c_str());
+        }
+        m_finished = true;
+        m_timer.cancel();
+        closeSocket();
+        unregisterSelf();
     }
 
     void Session::deliver(HttpResponse response)
@@ -909,31 +918,12 @@ namespace wazuh::uds_http::detail
 
             armWriteTimer();
 
-            auto self = shared_from_this();
-            asio::async_write(
-                m_socket,
+            m_stream->asyncWrite(
                 m_writeBuffers,
-                asio::bind_executor(m_strand,
-                                    [self](const std::error_code& ec, std::size_t)
-                                    {
-                                        // A response that could not be written must be
-                                        // distinguishable from a delivered one.
-                                        if (ec && ec != asio::error::operation_aborted)
-                                        {
-                                            if (const auto decision = self->m_state->writeErrorThrottle.record())
-                                            {
-                                                LOGFN_DEBUG1(self->m_state->log,
-                                                             "Failed to write %llu response(s) "
-                                                             "%s (last: %s).",
-                                                             static_cast<unsigned long long>(decision.total),
-                                                             decision.period().c_str(),
-                                                             ec.message().c_str());
-                                            }
-                                        }
-                                        self->m_timer.cancel();
-                                        self->closeSocket();
-                                        self->unregisterSelf();
-                                    }));
+                shared_from_this(),
+                [](void* context, const std::error_code& ec, std::size_t)
+                { static_cast<Session*>(context)->onResponseWritten(ec); },
+                this);
         }
         // LCOV_EXCL_START -- only serializeHead/async-initiation allocation failures land here
         catch (...)
@@ -943,6 +933,27 @@ namespace wazuh::uds_http::detail
             unregisterSelf();
         }
         // LCOV_EXCL_STOP
+    }
+
+    void Session::onResponseWritten(const std::error_code& ec)
+    {
+        // A response that could not be written must be
+        // distinguishable from a delivered one.
+        if (ec && ec != asio::error::operation_aborted)
+        {
+            if (const auto decision = m_state->writeErrorThrottle.record())
+            {
+                LOGFN_DEBUG1(m_state->log,
+                             "Failed to write %llu response(s) "
+                             "%s (last: %s).",
+                             static_cast<unsigned long long>(decision.total),
+                             decision.period().c_str(),
+                             ec.message().c_str());
+            }
+        }
+        m_timer.cancel();
+        closeSocket();
+        unregisterSelf();
     }
 
     void Session::armWriteTimer()
@@ -964,9 +975,7 @@ namespace wazuh::uds_http::detail
 
     void Session::closeSocket()
     {
-        std::error_code ignore;
-        m_socket.shutdown(stream_protocol::socket::shutdown_both, ignore);
-        m_socket.close(ignore);
+        m_stream->close();
     }
 
     void Session::unregisterSelf()
