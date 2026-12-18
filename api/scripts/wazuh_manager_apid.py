@@ -18,9 +18,10 @@ from functools import partial
 
 logger = None
 
-# Bind retry budget. The worst case waits 2+4+8+16+32 seconds, i.e. roughly a minute, before
-# giving up on a busy port.
-BIND_MAX_RETRIES = 5
+# Bind retry budget. The worst case waits 2+4+8+16+32+64+128 seconds, i.e. roughly four minutes,
+# before giving up on a busy port: a TIME-WAIT socket holds the port for 60 seconds, and one that
+# starts while the retries are already running must still be outlived.
+BIND_MAX_RETRIES = 7
 BIND_BACKOFF_BASE_SECONDS = 2
 
 # Exit code uvicorn.run() used when the server never started (uvicorn.main.STARTUP_FAILURE).
@@ -30,6 +31,8 @@ UVICORN_STARTUP_FAILURE = 3
 # uvicorn's own default for an unset cipher string is "TLSv1", which on TLS 1.2 leaves two CBC/SHA-1
 # suites and no GCM one. TLS 1.3 suites are chosen by OpenSSL's ciphersuites list, not by this string.
 DEFAULT_SSL_CIPHERS = 'ECDHE+AESGCM:ECDHE+CHACHA20'
+
+RESERVED_PORTS_FILE = '/proc/sys/net/ipv4/ip_local_reserved_ports'
 
 # Set by exit_handler(), so a signal arriving while _bind_listening_sockets() waits to retry
 # aborts the wait instead of running out the backoff clock with the pidfiles already deleted.
@@ -202,6 +205,43 @@ def drop_privileges(run_as_root: bool) -> None:
         os.setgroups([])
         os.setgid(common.wazuh_gid())
         os.setuid(common.wazuh_uid())
+
+
+def reserve_port(port: int, path: str = RESERVED_PORTS_FILE):
+    """Add the port to net.ipv4.ip_local_reserved_ports, keeping the ports already reserved there.
+
+    55000, the default port, is inside Linux's default ephemeral range (32768-60999): an outbound
+    connection the kernel gives it as its local port makes the API bind fail with EADDRINUSE although
+    nothing listens on it. The kernel never gives out a reserved port that way. Only root can write
+    the file, so this runs before drop_privileges(), before the logger exists; the reservation is kept
+    when the API stops.
+
+    Parameters
+    ----------
+    port : int
+        Port the API binds.
+    path : str
+        Kernel parameter file.
+
+    Returns
+    -------
+    tuple of (int, str) or None
+        Logging level and message to log once the logger is configured, or None when the port was
+        already reserved. A failure is returned as a warning, never raised: it must not stop the start.
+    """
+    try:
+        with open(path) as reserved_file:
+            reserved = reserved_file.read().strip()
+        for item in filter(None, reserved.split(',')):
+            low, _, high = item.partition('-')
+            if int(low) <= port <= int(high or low):
+                return None
+        with open(path, 'w') as reserved_file:
+            reserved_file.write(f'{reserved},{port}' if reserved else str(port))
+    except (OSError, ValueError) as exc:
+        return logging.WARNING, (f'Could not add port {port} to net.ipv4.ip_local_reserved_ports: {exc}. An '
+                                 'outbound connection given it as its local port would make the API bind fail')
+    return logging.INFO, f'Added port {port} to net.ipv4.ip_local_reserved_ports'
 
 
 def _bind_listening_sockets(hosts, port: int, retries: int = BIND_MAX_RETRIES,
@@ -481,11 +521,10 @@ def start(params: dict):
         sockets = _bind_listening_sockets(params['host'], params['port'])
     except OSError as exc:
         if exc.errno == errno.EADDRINUSE:
-            error = APIError(2010)
-            logger.error(error)
-            raise error from exc
-        logger.error(exc)
-        raise exc
+            raise APIError(2010, details=f"port {params['port']} is held by a listener or by a connection that "
+                                         "uses it as its local port, such as an outbound one; 'ss -tan' shows "
+                                         "both, 'ss -ltn' only listeners") from exc
+        raise
 
     if _shutdown_event.is_set():
         # exit_handler() has already deleted the PID files: a SIGTERM that landed while the
@@ -496,31 +535,24 @@ def start(params: dict):
         logger.info('Shutdown requested before the API server started. Aborting startup')
         raise SystemExit(0)
 
-    try:
-        # proxy_headers=False: uvicorn otherwise replaces the client address with X-Forwarded-For
-        # from any peer in FORWARDED_ALLOW_IPS (127.0.0.1 by default), so a local user could pick
-        # the address the login lockout, the rate limits and api.log see. Nothing in front of the
-        # API is a trusted proxy.
-        #
-        # uvicorn prepends `headers` to every response it writes, its own 500 and 503 included, and
-        # SecureH11Protocol adds them to the 400 for a request the parser rejects. Being prepended, a
-        # header an endpoint sets again is sent twice. `http` names the class that carries the 400
-        # override, and `ws='none'` keeps uvicorn's WebSocket handshake rejection, which does not
-        # carry them, from ever being served.
-        config = uvicorn.Config(app, **{key: value for key, value in params.items()
-                                        if key not in ('host', 'port')}, proxy_headers=False,
-                                headers=secure_headers.headers_tuple(), http=SecureH11Protocol, ws='none')
-        config.load()
-        server = uvicorn.Server(config)
-        # uvicorn fills the default headers on its first tick, after the sockets are already listening.
-        server.server_state.default_headers = config.encoded_headers
-        server.run(sockets=sockets)
-    except OSError as exc:
-        # __main__'s handler only print()s, and pyDaemon() has sent stdout to /dev/null by now,
-        # so an OSError raised by uvicorn's own startup (an ssl.SSLError from Config.load(), for
-        # example) has to be logged here to leave any trace in api.log.
-        logger.error(exc)
-        raise
+    # proxy_headers=False: uvicorn otherwise replaces the client address with X-Forwarded-For
+    # from any peer in FORWARDED_ALLOW_IPS (127.0.0.1 by default), so a local user could pick
+    # the address the login lockout, the rate limits and api.log see. Nothing in front of the
+    # API is a trusted proxy.
+    #
+    # uvicorn prepends `headers` to every response it writes, its own 500 and 503 included, and
+    # SecureH11Protocol adds them to the 400 for a request the parser rejects. Being prepended, a
+    # header an endpoint sets again is sent twice. `http` names the class that carries the 400
+    # override, and `ws='none'` keeps uvicorn's WebSocket handshake rejection, which does not
+    # carry them, from ever being served.
+    config = uvicorn.Config(app, **{key: value for key, value in params.items()
+                                    if key not in ('host', 'port')}, proxy_headers=False,
+                            headers=secure_headers.headers_tuple(), http=SecureH11Protocol, ws='none')
+    config.load()
+    server = uvicorn.Server(config)
+    # uvicorn fills the default headers on its first tick, after the sockets are already listening.
+    server.server_state.default_headers = config.encoded_headers
+    server.run(sockets=sockets)
 
     if not server.started:
         # uvicorn.run() ended the process with this code when the server never started, for
@@ -528,6 +560,36 @@ def start(params: dict):
         # normally instead, which would make a failed startup look like a clean shutdown.
         logger.error('The API server did not start')
         sys.exit(UVICORN_STARTUP_FAILURE)
+
+
+def run(params: dict, pid: int):
+    """Run the API through start(), exiting with 1 if it fails, and remove its PID files when it ends.
+
+    The failure is logged as well as printed: once daemonized, stdout is /dev/null and api.log is the
+    only place left to read it.
+
+    Parameters
+    ----------
+    params : dict
+        uvicorn parameter configuration dictionary.
+    pid : int
+        PID of the API main process.
+    """
+    try:
+        start(params)
+    except APIError as e:
+        logger.error(f"Error when trying to start the Wazuh API. {e}")
+        print(f"Error when trying to start the Wazuh API. {e}")
+        sys.exit(1)
+    except Exception as e:
+        # The overridden Logger.error() adds the traceback only at debug2; for an unexpected error it
+        # is the only clue.
+        logger.error(f'Internal error when trying to start the Wazuh API. {e}', exc_info=True)
+        print(f'Internal error when trying to start the Wazuh API. {e}')
+        sys.exit(1)
+    finally:
+        pyDaemonModule.delete_child_pids(pyDaemonModule.API_MAIN_PROCESS, pid, logger)
+        pyDaemonModule.delete_pid(pyDaemonModule.API_MAIN_PROCESS, pid)
 
 
 def print_version():
@@ -706,6 +768,8 @@ if __name__ == '__main__':
     # Check for unused PID files
     utils.clean_pid_files(pyDaemonModule.API_MAIN_PROCESS)
 
+    port_reservation = reserve_port(uvicorn_params['port'])
+
     # Drop privileges to wazuh before the log handlers open their files and before touching the TLS
     # files. Nothing is logged if it fails: the logging configuration is not applied yet.
     try:
@@ -724,6 +788,8 @@ if __name__ == '__main__':
         logger.info('Starting API in foreground')
     if args.root:
         logger.info('Starting API as root')
+    if port_reservation:
+        logger.log(*port_reservation)
 
     # Check the TLS files as the service user while still in the foreground: configure_ssl() logs
     # the error, and the print and the exit code reach the terminal and wazuh-manager-control.
@@ -752,14 +818,4 @@ if __name__ == '__main__':
     pyDaemonModule.create_pid(pyDaemonModule.API_MAIN_PROCESS, pid)
 
     signal.signal(signal.SIGTERM, exit_handler)
-    try:
-        start(uvicorn_params)
-    except APIError as e:
-        print(f"Error when trying to start the Wazuh API. {e}")
-        sys.exit(1)
-    except Exception as e:
-        print(f'Internal error when trying to start the Wazuh API. {e}')
-        sys.exit(1)
-    finally:
-        pyDaemonModule.delete_child_pids(pyDaemonModule.API_MAIN_PROCESS, pid, logger)
-        pyDaemonModule.delete_pid(pyDaemonModule.API_MAIN_PROCESS, pid)
+    run(uvicorn_params, pid)
