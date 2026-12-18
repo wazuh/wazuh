@@ -55,6 +55,8 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     ws2_32
     crypt32
     version
+    netapi32
+    advapi32
   )
 endif()
 

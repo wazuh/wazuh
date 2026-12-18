@@ -95,7 +95,11 @@ FirefoxAddons FirefoxAddonsProvider::getAddons()
 
         std::string username = Utils::getFilename(userHome);
         const std::string userId = m_firefoxAddonsWrapper->getUserId(username);
-        const std::string ownerUid = userId.empty() ? browser_extensions::homeDirectoryOwner(userHome) : userId;
+#ifdef _WIN32
+        const browser_extensions::ProfileOwner owner = m_firefoxAddonsWrapper->getProfileOwner(userHome);
+#else
+        const browser_extensions::ProfileOwner owner = userId.empty() ? browser_extensions::homeDirectoryOwner(userHome) : userId;
+#endif
 
         for (const auto& path : FIREFOX_PATHS)
         {
@@ -135,7 +139,7 @@ FirefoxAddons FirefoxAddonsProvider::getAddons()
 
                 std::string extensionsContent;
 
-                if (!browser_extensions::readRegularFile(extensionsFilePath, extensionsContent, ownerUid))
+                if (!browser_extensions::readRegularFile(extensionsFilePath, extensionsContent, owner))
                 {
                     // Skip this profile if the file cannot be read or is not a regular file
                     continue;
