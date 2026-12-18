@@ -2,7 +2,7 @@
 
 Complete configuration reference for the Server API (`wazuh-manager-apid`).
 
-The Server API is configured through YAML files, not through `wazuh-manager.conf`.
+The Server API is configured through its own YAML files, not through `wazuh-manager.yml`.
 
 - **Module:** Manager-only; `wazuh-manager-apid` runs on the master node only
 - **Configuration format:** YAML
@@ -20,7 +20,7 @@ For module overview and architecture, see [Server API Module](README.md).
 | `/var/wazuh-manager/api/configuration/security/security.yaml` | [Security settings](#security-configuration). Not installed: written by `PUT /security/config` | directory root:wazuh-manager 0770 |
 | `/var/wazuh-manager/api/configuration/security/rbac.db` | RBAC database (users, roles, policies, rules) | wazuh-manager:wazuh-manager 0640 |
 
-**XML Section:** None. **Internal Options:** None.
+**Manager configuration section:** None. **Internal Options:** None.
 
 Both YAML files are merged over built-in defaults (`api/api/configuration.py`) and validated against a
 JSON schema (`api/api/validator.py`) whenever the API code loads, `wazuh-manager-apid -t` included: an unknown
@@ -250,7 +250,7 @@ See [Request rate limiting](#request-rate-limiting) and
 
 ### upload_configuration
 
-Options of `wazuh-manager.conf` that `PUT /cluster/{node_id}/configuration` may change. The node that writes the
+Options of `wazuh-manager.yml` that `PUT /cluster/{node_id}/configuration` may change. The node that writes the
 file applies its own `api.yaml`: the master the one `wazuh-manager-apid` loaded, a worker the one its
 `wazuh-manager-clusterd` loaded when it started. Set the block on every node.
 
@@ -404,7 +404,7 @@ curl -k -X PUT "https://localhost:55000/security/config" \
 ## Framework Configuration
 
 The framework reads, validates and writes the manager configuration file,
-`/etc/wazuh-manager/wazuh-manager.conf`, by running `bin/wazuh-manager-conf`
+`/etc/wazuh-manager/wazuh-manager.yml`, by running `bin/wazuh-manager-conf`
 (`framework/wazuh/core/manager_conf.py`): a new file is parsed and checked against the schema with
 `--skip-file-checks`, written, then checked with `validate` (file checks included) and the previous file
 restored on any failure. It is served and changed through `/cluster/{node_id}/configuration`, and a written

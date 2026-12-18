@@ -54,7 +54,7 @@ full_filename,owner_name,group_name,mode,type,prot_permissions,size_bytes,size_e
 /etc/wazuh-manager/export,root,root,700,directory,drwx------,,
 /etc/wazuh-manager/export/ca.pem,root,root,644,file,-rw-r--r--,,
 /etc/wazuh-manager/export/credentials.env,root,root,600,file,-rw-------,,
-/etc/wazuh-manager/wazuh-manager.conf,root,wazuh-manager,660,file,-rw-rw----,,
+/etc/wazuh-manager/wazuh-manager.yml,root,wazuh-manager,660,file,-rw-rw----,,
 /etc/wazuh-manager/indexer-plugins,root,wazuh-manager,750,directory,drwxr-x---,,
 /etc/wazuh-manager/indexer-plugins/metrics-agents.json,root,wazuh-manager,640,file,-rw-r-----,,
 /etc/wazuh-manager/indexer-plugins/metrics-comms.json,root,wazuh-manager,640,file,-rw-r-----,,

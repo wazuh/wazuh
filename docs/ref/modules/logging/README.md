@@ -11,12 +11,12 @@ produces the same line formats in the same files.
 
 | | Manager | Agent |
 |---|---|---|
-| Configuration | `<logging>` in `/etc/wazuh-manager/wazuh-manager.conf` (root `<wazuh_config>`) | `<logging>` in `/var/ossec/etc/ossec.conf` (root `<ossec_config>`) |
+| Configuration | the `logging` section of `/etc/wazuh-manager/wazuh-manager.yml` | `<logging>` in `/var/ossec/etc/ossec.conf` (root `<ossec_config>`) |
 | Plain log | `/var/wazuh-manager/logs/wazuh-manager.log` | `/var/ossec/logs/ossec.log` |
 | JSON log | `/var/wazuh-manager/logs/wazuh-manager.json` | `/var/ossec/logs/ossec.json` |
 | Default | `plain` | `plain` |
 
-With the default `plain` the JSON log is not written: on the manager `wazuh-manager.json` may exist, but it stays empty (0 bytes) until `json` is added to `<log_format>`.
+With the default `plain` the JSON log is not written: on the manager `wazuh-manager.json` may exist, but it stays empty (0 bytes) until `json` is added to `logging.log_format`.
 
 On the manager the setting covers every C/C++ daemon, the engine (`wazuh-manager-analysisd`)
 included. The two Python daemons keep their own logs and are not affected by it:
@@ -25,16 +25,15 @@ included. The two Python daemons keep their own logs and are not affected by it:
 
 ## Quick example
 
-Both default configuration files already contain a `<logging>` block; change its `<log_format>`
+Both default configuration files already set the format (the `logging` section of `wazuh-manager.yml`, `<logging>` in `ossec.conf`); change its `log_format`
 rather than adding a second block.
 
-```xml,fragment
-<wazuh_config>
-  <logging>
-    <log_format>plain,json</log_format>
-  </logging>
-  <!-- cluster, indexer and the other sections -->
-</wazuh_config>
+```yaml,fragment
+logging:
+  log_format:
+    - "plain"
+    - "json"
+# cluster, indexer and the other sections
 ```
 
 ## Documentation

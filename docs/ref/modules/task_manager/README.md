@@ -8,9 +8,9 @@ The Task Manager owns two kinds of work: **agent tasks**, which it stores for ag
 
 **Type:** Manager-only
 
-**Configuration file:** `/etc/wazuh-manager/wazuh-manager.conf`
+**Configuration file:** `/etc/wazuh-manager/wazuh-manager.yml`
 
-**XML Section:** `<task-manager>`
+**YAML Section:** `task-manager`
 
 **Source:** `src/wazuh_modules/task_manager/` (the module), `src/wazuh_modules/src/wm_task_manager.c`
 (modulesd shim), `src/config/src/wmodules-task-manager.c` (configuration reader)
@@ -169,17 +169,16 @@ written straight to the store, in one transaction per batch.
 
 For every option and default, see the [Task Manager Configuration Reference](configuration.md).
 
-```xml
-<task-manager>
-  <task_ttl>3600</task_ttl>
-  <cleanup_interval>300</cleanup_interval>
-  <max_payload_bytes>1048576</max_payload_bytes>
-  <max_tasks_per_poll>100</max_tasks_per_poll>
-  <upgrade_enabled>yes</upgrade_enabled>
-</task-manager>
+```yaml
+task-manager:
+  task_ttl: 3600
+  cleanup_interval: 300
+  max_payload_bytes: 1048576
+  max_tasks_per_poll: 100
+  upgrade_enabled: true
 ```
 
-`<task-manager>` has these five options plus `<wpk_repository>`. Everything else is an internal
+`task-manager` has these five options plus `wpk_repository`. Everything else is an internal
 option in the `wazuh_modules` namespace, resolved **before modulesd daemonizes**, so an out-of-range
 value fails `wazuh-manager-modulesd -t` rather than aborting a module thread later. (One of them,
 `manager_task_create_timeout`, is read by the vulnerability scanner's configuration reader instead,
@@ -200,7 +199,7 @@ with the same effect; see [Per-type bounds](manager-tasks.md#per-type-bounds).)
 | `src/wazuh_modules/task_manager/src/http/` | Route wiring and per-route request logic |
 | `src/wazuh_modules/task_manager/src/upgrade/` | The manager side of remote agent upgrades: the two routes, the batch orchestrator, the WPK and repository-index caches |
 | `src/wazuh_modules/src/wm_task_manager.c` | modulesd's shim: loads the module, implements the host operations |
-| `src/config/src/wmodules-task-manager.c` | Reads `<task-manager>`, `global`, `remote` and every internal option |
+| `src/config/src/wmodules-task-manager.c` | Reads `task-manager`, `global`, `remote` and every internal option |
 
 ---
 

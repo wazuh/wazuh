@@ -316,6 +316,25 @@ stages:
           total_affected_items: 1
           total_failed_items: 0
 
+  - name: Request the raw file (master-node), the cluster key masked
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/cluster/master-node/configuration"
+      method: GET
+      headers:
+        Authorization: "Bearer {test_login_token}"
+      params:
+        raw: true
+    response:
+      status_code: 200
+      headers:
+        content-type: application/yaml
+      verify_response_with:
+        # No cluster:read_secrets in this policy
+        - function: tavern_utils:test_raw_configuration_masks_the_cluster_key
+          extra_kwargs:
+            secret: "9d273b53510fef702b54a92e9cffc82e"
+
   - name: Request (worker1) (Deny)
     request:
       verify: False

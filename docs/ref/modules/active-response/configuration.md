@@ -135,7 +135,7 @@ third after 60, and every later one after 120:
 
 ## Manager Configuration
 
-There is no `<active-response>` section in `wazuh-manager.conf`: in 5.0 the manager neither defines
+There is no `active-response` section in `wazuh-manager.yml`: in 5.0 the manager neither defines
 response triggers nor runs response scripts. A response is configured in the Wazuh Indexer, from the
 dashboard:
 

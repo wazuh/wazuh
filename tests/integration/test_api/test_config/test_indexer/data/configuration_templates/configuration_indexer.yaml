@@ -1,11 +1,8 @@
-- blocks:
+- sections:
+    remote:
+      legacy:
+        port: 1514
+  blocks:
     upload_configuration:
       indexer:
         allow: ALLOWED
-  sections:
-    - section: remote
-      elements:
-        - legacy:
-            elements:
-              - port:
-                  value: 1514

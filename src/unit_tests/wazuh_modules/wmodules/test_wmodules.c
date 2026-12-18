@@ -415,8 +415,8 @@ static void test_resolve_config_path_relative_cwd_with_slash(void ** state) {
 }
 
 static void test_resolve_config_path_absolute(void ** state) {
-    char * path = wm_resolve_config_path("/etc/wazuh-manager/wazuh-manager.conf", "/home/tester");
-    assert_string_equal(path, "/etc/wazuh-manager/wazuh-manager.conf");
+    char * path = wm_resolve_config_path("/etc/wazuh-manager/wazuh-manager.yml", "/home/tester");
+    assert_string_equal(path, "/etc/wazuh-manager/wazuh-manager.yml");
     os_free(path);
 }
 

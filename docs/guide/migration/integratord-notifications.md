@@ -2,7 +2,7 @@
 
 In Wazuh 4.x, third-party integrations were configured directly in the manager's `ossec.conf` using `<integration>` blocks, handled by the `wazuh-integratord` daemon.
 
-Wazuh 5.x has no integratord: the manager runs no integration daemon, and its configuration file, `wazuh-manager.conf`, has no `<integration>` section (a leftover block is rejected as an unknown option, and the manager does not start). It is replaced by two dashboard plugins:
+Wazuh 5.x has no integratord: the manager runs no integration daemon, and its configuration file, `wazuh-manager.yml`, has no `integration` section (a leftover section is rejected as an unknown option, and the manager does not start). It is replaced by two dashboard plugins:
 
 - **Notifications** — manages shared channels and connection settings for third-party services.
 - **Alerting** — creates monitors that query indexed data and send messages through those channels.

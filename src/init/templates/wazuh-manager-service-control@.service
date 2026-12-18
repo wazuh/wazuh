@@ -16,7 +16,7 @@ SyslogIdentifier=wazuh-manager-service-control
 TimeoutStartSec=420
 
 # The sandbox of wazuh-manager.service (see its comments): the check runs as root on input the service
-# account writes (wazuh-manager.conf), and the helper did run under these limits when it was set-user-ID.
+# account writes (wazuh-manager.yml), and the helper did run under these limits when it was set-user-ID.
 NoNewPrivileges=yes
 ProtectSystem=full
 ReadWritePaths=WAZUH_HOME_TMP -/etc/wazuh-manager

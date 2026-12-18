@@ -1,0 +1,50 @@
+# Wazuh - Manager - Default configuration.
+# More info at: https://documentation.wazuh.com
+# Mailing list: https://groups.google.com/forum/#!forum/wazuh
+
+global:
+  agents_disconnection_time: "15m"
+
+# Source-tree placeholder values, read only by the Python framework when run from a checkout.
+# Never installed: the installer generates the configuration from etc/templates/config (random
+# cluster key, real indexer hosts) or stops with an error. The key below is public; replace it
+# before running a cluster node from the checkout.
+cluster:
+  key: "0123456789abcdef0123456789abcdef"
+
+indexer:
+  hosts:
+    - "https://127.0.0.1:9200"
+
+# Format of the internal logs: "plain", "json", or both as two list items.
+logging:
+  log_format:
+    - "plain"
+
+remote:
+  https:
+    port: 1517
+    bind_addr: "0.0.0.0"
+    global_prefix: "/wazuh-manager/"
+    certificate: "/etc/wazuh-manager/certs/remoted.pem"
+    key: "/etc/wazuh-manager/certs/remoted-key.pem"
+    ca_certificate: "/etc/wazuh-manager/certs/root-ca.pem"
+  legacy:
+    enabled: true
+    port: 1514
+    protocol:
+      - "tcp"
+    local_ip: "0.0.0.0"
+  agents:
+    allow_higher_versions: false
+
+auth:
+  disabled: false
+  port: 1515
+  use_source_ip: false
+  purge: true
+  use_password: true
+  # ssl_agent_ca: ""
+  ssl_verify_host: false
+  ssl_manager_cert: "/etc/wazuh-manager/certs/remoted.pem"
+  ssl_manager_key: "/etc/wazuh-manager/certs/remoted-key.pem"

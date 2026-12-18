@@ -18,7 +18,7 @@ For module overview and use cases, see [Command Module](README.md).
 
 **Internal Options:** `wazuh_command.*`
 
-The manager does not run this module: `wazuh-manager.conf` has no `<wodle>` section, and `wazuh-manager-modulesd` reads only its own sections from it, so a command wodle is configured on agents only (in `ossec.conf`, or pushed through the shared `agent.conf`). Each `<wodle name="command">` block is independent, allowing multiple command instances.
+The manager does not run this module: `wazuh-manager.yml` has no `wodle` section, and `wazuh-manager-modulesd` reads only its own sections from it, so a command wodle is configured on agents only (in `ossec.conf`, or pushed through the shared `agent.conf`). Each `<wodle name="command">` block is independent, allowing multiple command instances.
 
 ### disabled
 

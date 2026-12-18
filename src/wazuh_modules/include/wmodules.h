@@ -95,10 +95,10 @@ void wm_sleep_until_interruptible(time_t abs_time);
 // Like select() on a single read fd but checks wm_shutdown_requested every second; returns 0 on shutdown.
 int wm_select_interruptible(int sock, fd_set *fdset);
 
-// Read the configuration (etc/wazuh-manager.conf on the manager, ossec.conf on the agent) and internal options
+// Read the configuration (etc/wazuh-manager.yml on the manager, ossec.conf on the agent) and internal options
 int wm_config();
 #ifndef CLIENT
-extern const char *wm_config_path;   // Manager configuration file (etc/wazuh-manager.conf); modulesd -c overrides it.
+extern const char *wm_config_path;   // Manager configuration file (etc/wazuh-manager.yml); modulesd -c overrides it.
 #endif
 
 /**

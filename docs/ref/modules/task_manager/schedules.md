@@ -15,12 +15,12 @@ Size-based log rotation is the exception. It is not a task; see
 
 | Schedule | Task type | Window it applies | How often it runs | Node scope |
 | --- | --- | --- | --- | --- |
-| `agent_disconnect_sweep` | `agent_disconnect_sweep` | [`<global><agents_disconnection_time>`](configuration.md#agents_disconnection_time) — 15 m | window ÷ 4, in [60 s, 300 s] — **225 s** at the default | master |
+| `agent_disconnect_sweep` | `agent_disconnect_sweep` | [`global.agents_disconnection_time`](configuration.md#agents_disconnection_time) — 15 m | window ÷ 4, in [60 s, 300 s] — **225 s** at the default | master |
 | `agent_delete_old` | `agent_delete_old` | `agents_disconnection_time` + `wazuh_modules.manager_task_delete_old_agents` × 60 — **disabled** at 0 | the retention minutes ÷ 4, in [60 s, 3600 s] | master |
 | `log_rotate_daily` | `log_rotate_daily` | — | daily, at `00:00` + `wazuh_modules.manager_task_log_day_wait` — 00:00:10 local | any node |
 
 Note that the sweep's **window** is `agents_disconnection_time`, which merely *defaults* to 900 — it
-is not a hardcoded fifteen minutes, and `remoted` reads the same `<global>` value for its own
+is not a hardcoded fifteen minutes, and `remoted` reads the same `global` value for its own
 purposes, so it is shared configuration rather than something this module owns.
 
 ### Window and interval are not the same number

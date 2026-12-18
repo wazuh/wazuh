@@ -2,7 +2,7 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
-"""The manager configuration surface of spec.yaml follows the configuration schema (etc/wazuh-manager.conf)."""
+"""The manager configuration surface of spec.yaml follows the configuration schema (etc/wazuh-manager.yml)."""
 
 import json
 import os
@@ -47,8 +47,20 @@ def test_put_configuration_accepts_yaml_and_octet_stream(spec):
     """PUT /cluster/{node_id}/configuration declares both content types the controller accepts."""
     content = spec['paths']['/cluster/{node_id}/configuration']['put']['requestBody']['content']
 
-    assert set(content) == {'application/xml', 'application/octet-stream'}
+    assert set(content) == {'application/yaml', 'application/octet-stream'}
     assert all(body['schema'] == {'type': 'string', 'format': 'binary'} for body in content.values())
+
+
+def test_get_configuration_raw_is_yaml(spec, schema_sections):
+    """GET with `raw` serves the file as YAML text: declared beside the JSON document, with an example that loads as
+    YAML, holds only schema sections and shows the cluster key masked."""
+    content = spec['paths']['/cluster/{node_id}/configuration']['get']['responses']['200']['content']
+
+    assert set(content) == {'application/json', 'application/yaml'}
+    assert content['application/yaml']['schema'] == {'type': 'string'}
+    example = yaml.safe_load(content['application/yaml']['example'])
+    assert set(example) <= schema_sections
+    assert example['cluster']['key'] == '*****'
 
 
 def test_get_configuration_example_is_effective_document(spec, schema_sections):

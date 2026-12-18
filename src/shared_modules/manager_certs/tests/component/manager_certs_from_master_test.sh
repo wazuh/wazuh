@@ -143,33 +143,25 @@ reset_bundle() {
     rm -f "$BUNDLE.lock"
 }
 
-# $1 = config path, $2 = node_type, $3 = port, $4 = master address, $5 = global_prefix line (may be
+# $1 = config path, $2 = node_type, $3 = port, $4 = master address, $5 = a `global_prefix: "..."` line (may be
 # empty, which leaves the schema default /wazuh-manager/ in force).
 write_config() {
     cat > "$1" << CONF
-<wazuh_config>
-  <remote>
-    <https>
-      <certificate>$PKI/leaf-cert.pem</certificate>
-      <key>$PKI/leaf-key.pem</key>
-      <ca_certificate>$BUNDLE</ca_certificate>
-      <port>$3</port>
-      $5
-    </https>
-  </remote>
-  <cluster>
-    <node_type>$2</node_type>
-    <nodes>
-      <node>$4</node>
-    </nodes>
-    <key>0123456789abcdef0123456789abcdef</key>
-  </cluster>
-  <indexer>
-    <hosts>
-      <host>https://127.0.0.1:9200</host>
-    </hosts>
-  </indexer>
-</wazuh_config>
+remote:
+  https:
+    certificate: "$PKI/leaf-cert.pem"
+    key: "$PKI/leaf-key.pem"
+    ca_certificate: "$BUNDLE"
+    port: $3
+    $5
+cluster:
+  node_type: "$2"
+  nodes:
+    - "$4"
+  key: "0123456789abcdef0123456789abcdef"
+indexer:
+  hosts:
+    - "https://127.0.0.1:9200"
 CONF
 }
 
@@ -206,7 +198,7 @@ stop_master() {
 
 hash_of() { sha256sum "$1" | awk '{print $1}'; }
 
-CONFIG="$PKI/config.conf"
+CONFIG="$PKI/config.yml"
 
 # ---------------------------------------------------------------- the pull that has to work ----
 # The configured port and the configured prefix, with no override on the command line: the URL is
@@ -436,7 +428,7 @@ fi
 
 # On a master it is the wrong command entirely — and, like G7 for the writing commands, it refuses
 # before anything is opened or locked (C34c/C37a).
-CONFIG_MASTER="$PKI/config-master.conf"
+CONFIG_MASTER="$PKI/config-master.yml"
 write_config "$CONFIG_MASTER" master 1517 127.0.0.1 ""
 # The lock file earlier cases left behind is removed first, so what this asserts is that THIS run
 # did not create one -- the guard ran before anything was opened.

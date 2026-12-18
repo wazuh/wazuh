@@ -2,8 +2,8 @@
 
 The manager and the agent are configured by different files, read by different parsers:
 
-- [Manager Configuration](manager/README.md) — `/etc/wazuh-manager/wazuh-manager.conf`, a strict
-  XML document validated against a JSON schema (every option in the generated
+- [Manager Configuration](manager/README.md) — `/etc/wazuh-manager/wazuh-manager.yml`, a YAML
+  document validated against a JSON schema (every option in the generated
   [Manager Configuration Reference](manager/reference.md)), plus
   `wazuh-manager-internal-options.conf` and the REST API's `api.yaml`.
 - [Agent Configuration](agent/README.md) — `ossec.conf` under `/var/ossec/etc/` (Linux/Unix) or

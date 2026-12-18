@@ -708,7 +708,7 @@ running: one that runs but does not answer makes every `/cluster/*` request but 
 `500` with error `3020` after the request timeout, the master's status, restart and reload included, and is
 recovered from a shell.
 
-A node whose `wazuh-manager.conf` stopped being valid while it runs keeps answering.
+A node whose `wazuh-manager.yml` stopped being valid while it runs keeps answering.
 `GET /cluster/configuration/validation` reports it as a failed item with error `1130` and the validator's
 text, and `PUT /cluster/{node_id}/configuration` can replace the file: there is then no valid configuration to
 compare the new one with, so the upload is accepted only from a caller holding `cluster:read_secrets` over

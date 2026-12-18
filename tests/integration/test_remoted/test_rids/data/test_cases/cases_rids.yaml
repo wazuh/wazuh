@@ -1,7 +1,7 @@
 - name: Command config wazuh manager  for RIDS
   description: Command config wazuh manager for RIDS
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
   metadata:
     agents_number: 1
     check_close: [False]
@@ -9,7 +9,7 @@
 - name: Command config wazuh manager  for RIDS
   description: Command config wazuh manager for RIDS
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
   metadata:
     agents_number: 1
     check_close: [True]
@@ -17,7 +17,7 @@
 - name: Command config wazuh manager  for RIDS
   description: Command config wazuh manager for RIDS
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
   metadata:
     agents_number: 3
     check_close: [True, True, True]
@@ -25,7 +25,7 @@
 - name: Command config wazuh manager  for RIDS
   description: Command config wazuh manager for RIDS
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
   metadata:
     agents_number: 3
     check_close: [False, False, False]
@@ -33,7 +33,7 @@
 - name: Command config wazuh manager  for RIDS
   description: Command config wazuh manager for RIDS
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
   metadata:
     agents_number: 3
     check_close: [True, False, True]

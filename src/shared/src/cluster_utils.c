@@ -1,5 +1,5 @@
 /*
- * Cluster identity of this manager node, read from the effective etc/wazuh-manager.conf.
+ * Cluster identity of this manager node, read from the effective etc/wazuh-manager.yml.
  * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it

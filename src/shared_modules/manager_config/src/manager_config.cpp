@@ -49,6 +49,36 @@ namespace manager_config
     Document& Document::operator=(Document&&) noexcept = default;
     Document::~Document() = default;
 
+    std::optional<std::string> legacyConfigHint(const std::filesystem::path& missing)
+    {
+        if (missing.filename() != CONFIG_FILE_NAME)
+        {
+            return std::nullopt;
+        }
+        const auto legacy = missing.parent_path() / LEGACY_CONFIG_FILE_NAME;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(legacy, ec))
+        {
+            return std::nullopt;
+        }
+        // The CLI by its path (its directory is not on PATH): the one beside the running binary, since every daemon
+        // and tool of an installation shares <home>/bin with it, or the default installation's when there is none.
+        // It is told which file to convert: without -f it converts the one in /etc/wazuh-manager, whatever file
+        // was missing.
+        std::filesystem::path cli {"/var/wazuh-manager/bin/wazuh-manager-conf"};
+        const auto self = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (!ec)
+        {
+            const auto beside = self.parent_path() / cli.filename();
+            if (std::filesystem::is_regular_file(beside, ec))
+            {
+                cli = beside;
+            }
+        }
+        return legacy.string() + " is the previous version's configuration: convert it with '" + cli.string() + " -f " +
+               legacy.string() + " migrate-to-yml --replace'";
+    }
+
     namespace
     {
 
@@ -70,7 +100,9 @@ namespace manager_config
                 // is reported as the system names it, so the operator is not sent looking for a missing file.
                 if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory)
                 {
-                    return Error {"", "configuration file not found: " + file.string()};
+                    // A 5.0 installation that was never converted has only the XML file: say how to convert it.
+                    const auto hint = legacyConfigHint(file);
+                    return Error {"", "configuration file not found: " + file.string() + (hint ? "; " + *hint : "")};
                 }
                 return Error {"", "configuration file cannot be read: " + file.string() + ": " + ec.message()};
             }

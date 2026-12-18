@@ -26,8 +26,8 @@ The supported operating systems and architectures are listed once, per package:
   an older one has to reach 4.14 first.
 - **An agent newer than the manager** (a higher major or minor; a higher patch is always accepted) is
   refused unless
-  [`<remote><agents><allow_higher_versions>`](modules/remoted/configuration.md#agentsallow_higher_versions) is
-  `yes`, and, for enrollment, authd's own `<auth><agents><allow_higher_versions>` as well.
+  [`remote.agents.allow_higher_versions`](modules/remoted/configuration.md#agentsallow_higher_versions) is
+  `true`, and, for enrollment, authd's own `auth.agents.allow_higher_versions` as well.
 
 ## Manager versions
 

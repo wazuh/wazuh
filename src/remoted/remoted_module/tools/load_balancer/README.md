@@ -144,7 +144,7 @@ instead, on every boot:
 * stages the node's own leaf as **both** `remoted.pem` and `apid.pem` (with their keys): the minted
   pairs no longer chain, and the resolver never reissues a pair outside an install;
 * stages the indexer trust the manager consumes but never generates — `indexer-ca.pem` (the lab
-  CA), the `indexer-connector` pair (`admin.pem`), which it names in `<indexer><ssl>` — and writes
+  CA), the `indexer-connector` pair (`admin.pem`), which it names in `indexer.ssl` — and writes
   `local.env` with `WAZUH_INDEXER_MANAGER_PASSWORD` (see [Indexer](#indexer)).
 
 A start the resolver still refuses exits 1 with no daemon running; the entrypoint says so, and
@@ -386,9 +386,9 @@ was removed and stops the node from starting.
 The managers reach it over `https://wazuh-indexer:9200` with `admin.pem`. A single-host install
 imports the indexer's CA and password from `/etc/wazuh-indexer/export/`; here the two are separate
 containers, so the manager entrypoint stages the lab CA as `certs/indexer-ca.pem`, the name the
-generated `<indexer><ssl>` block already uses, and `admin.pem` / `admin-key.pem` as
-`certs/indexer-connector.pem` / `-key.pem`, which it adds to that block as `<certificate>` and
-`<key>` (the generated block names no client pair). The pair must carry `clientAuth`, or every
+generated `indexer.ssl` section already uses, and `admin.pem` / `admin-key.pem` as
+`certs/indexer-connector.pem` / `-key.pem`, which it adds to that section as `certificate` and
+`key` (the generated section names no client pair). The pair must carry `clientAuth`, or every
 start is refused.
 
 The resolver also requires `WAZUH_INDEXER_MANAGER_PASSWORD` before any start. The entrypoint
