@@ -155,9 +155,20 @@ int OS_SendSecureTCPTimeout(int sock, uint32_t size, const void * msg, int timeo
  */
 int OS_SendSecureTCPComplete(int sock, uint32_t size, const void * msg, int timeout);
 
-/* Receive secure TCP message
- * This function reads a header containing message size as 4-byte little-endian unsigned integer.
- * Return recvval on success or OS_SOCKTERR on error.
+/**
+ * @brief Receive secure TCP message
+ *
+ * Reads a header containing the message size as a 4-byte little-endian unsigned integer, then the message.
+ * Like recv(), it stores raw bytes: the data is terminated only if it is shorter than size. A message of
+ * exactly size bytes fills the buffer with no terminator, so a caller that needs a string must allocate
+ * size + 1 bytes or use the returned length. On error, the buffer is left empty (if size > 0).
+ *
+ * @param sock Socket file descriptor.
+ * @param ret Buffer to store the message.
+ * @param size Maximum message length, in bytes. The buffer must hold at least size bytes.
+ * @return Message length, in bytes (0 if the message is empty or the peer closed the connection).
+ * @retval -1 on a socket error, with errno set.
+ * @retval OS_SOCKTERR if the message is longer than size.
  */
 int OS_RecvSecureTCP(int sock, char * ret,uint32_t size);
 
