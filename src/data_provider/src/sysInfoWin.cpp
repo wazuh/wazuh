@@ -16,6 +16,7 @@
 #include <iphlpapi.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <limits>
 #include <versionhelpers.h>
 #include <memory>
 #include <mutex>
@@ -1694,8 +1695,11 @@ nlohmann::json SysInfo::getUsers() const
         userItem["user_name"] = username;
         userItem["user_shell"] = user["shell"];
         userItem["user_uid_signed"] = user["uid_signed"];
-        userItem["user_group_id_signed"] = user["gid_signed"];
-        userItem["user_group_id"] = user["gid"];
+
+        // UINT32_MAX means the primary group id could not be read; the ECS layer turns the -1 into null.
+        const bool groupIdKnown = user["gid"].get<std::uint64_t>() != std::numeric_limits<std::uint32_t>::max();
+        userItem["user_group_id_signed"] = groupIdKnown ? user["gid_signed"] : nlohmann::json(NOT_COLLECTED_VALUE);
+        userItem["user_group_id"] = groupIdKnown ? user["gid"] : nlohmann::json(NOT_COLLECTED_VALUE);
 
         std::set<std::uint32_t> uid {static_cast<std::uint32_t>(user["uid"].get<int>())};
         auto collectedUsersGroups = userGroupsProvider.getGroupNamesByUid(uid);
@@ -1715,13 +1719,13 @@ nlohmann::json SysInfo::getUsers() const
         // Macos or windows
         userItem["user_uuid"] = user["uuid"];
 
-        //Not in windows
-        userItem["user_is_remote"] = 0;
+        // Windows does not collect these; the INTEGER columns reject a text placeholder.
+        userItem["user_is_remote"] = NOT_COLLECTED_VALUE;
+        userItem["user_is_hidden"] = NOT_COLLECTED_VALUE;
 
         // Only Macos
-        userItem["user_is_hidden"] = 0;
         userItem["user_created"] = UNKNOWN_VALUE;
-        userItem["user_auth_failed_count"] = 0;
+        userItem["user_auth_failed_count"] = NOT_COLLECTED_VALUE;
         userItem["user_auth_failed_timestamp"] = UNKNOWN_VALUE;
 
         auto matched = false;
@@ -1782,18 +1786,28 @@ nlohmann::json SysInfo::getUsers() const
             userItem["login_status"] = 0;
             userItem["login_tty"] = UNKNOWN_VALUE;
             userItem["login_type"] = UNKNOWN_VALUE;
-            userItem["process_pid"] = 0;
+            userItem["process_pid"] = NOT_COLLECTED_VALUE;
             userItem["user_last_login"] = UNKNOWN_VALUE;
         }
 
         userItem["user_password_expiration_date"] = UNKNOWN_VALUE;
         userItem["user_password_hash_algorithm"] = UNKNOWN_VALUE;
-        userItem["user_password_inactive_days"] = 0;
+        userItem["user_password_inactive_days"] = NOT_COLLECTED_VALUE;
         userItem["user_password_last_change"] = user["password_last_change"];
-        userItem["user_password_max_days_between_changes"] = 0;
-        userItem["user_password_min_days_between_changes"] = 0;
-        userItem["user_password_status"] = UNKNOWN_VALUE;
-        userItem["user_password_warning_days_before_expiration"] = 0;
+        userItem["user_password_max_days_between_changes"] = NOT_COLLECTED_VALUE;
+        userItem["user_password_min_days_between_changes"] = NOT_COLLECTED_VALUE;
+
+        // null: account state unreadable (e.g. SYSTEM, domain accounts)
+        if (user["account_disabled"].is_boolean())
+        {
+            userItem["user_password_status"] = user["account_disabled"].get<bool>() ? "locked" : "active";
+        }
+        else
+        {
+            userItem["user_password_status"] = UNKNOWN_VALUE;
+        }
+
+        userItem["user_password_warning_days_before_expiration"] = NOT_COLLECTED_VALUE;
 
         result.push_back(std::move(userItem));
     }

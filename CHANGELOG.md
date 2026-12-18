@@ -35,6 +35,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Added `user.password.last_set_time` to the Syscollector users inventory with the date of the last password change. |
 
 #### Changed
 
@@ -65,6 +66,11 @@
 | [#40012](https://github.com/wazuh/wazuh/issues/40012) | Reported the CPU name on arm64 and POWER Linux agents, whose `/proc/cpuinfo` has no `model name`, instead of leaving it empty. |
 | [#40909](https://github.com/wazuh/wazuh/issues/40909) | Fixed Logcollector and FIM computing wrong sizes for files of 4 GiB or more on Windows. |
 | [#42618](https://github.com/wazuh/wazuh/issues/42618) | Fixed the ports inventory of Windows and macOS agents reporting a single row for all the sessions a server accepts on one port and for all the processes bound to one address. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting a Windows group id that changed with group membership. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting a fixed `cmd.exe` shell for Windows users. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting unexpanded home paths for Windows service accounts. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting no account status for Windows users. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting values it does not collect as `0` or `-1` instead of null. |
 
 ## Prior versions
 

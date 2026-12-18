@@ -880,7 +880,7 @@ nlohmann::json SysInfo::getUsers() const
             userItem["login_status"] = 0;
             userItem["login_tty"] = UNKNOWN_VALUE;
             userItem["login_type"] = UNKNOWN_VALUE;
-            userItem["process_pid"] = 0;
+            userItem["process_pid"] = NOT_COLLECTED_VALUE;
         }
 
         matched = false;
@@ -908,12 +908,12 @@ nlohmann::json SysInfo::getUsers() const
         {
             userItem["user_password_expiration_date"] = UNKNOWN_VALUE;
             userItem["user_password_hash_algorithm"] = UNKNOWN_VALUE;
-            userItem["user_password_inactive_days"] = 0;
+            userItem["user_password_inactive_days"] = NOT_COLLECTED_VALUE;
             userItem["user_password_last_change"] = 0;
-            userItem["user_password_max_days_between_changes"] = 0;
-            userItem["user_password_min_days_between_changes"] = 0;
+            userItem["user_password_max_days_between_changes"] = NOT_COLLECTED_VALUE;
+            userItem["user_password_min_days_between_changes"] = NOT_COLLECTED_VALUE;
             userItem["user_password_status"] = UNKNOWN_VALUE;
-            userItem["user_password_warning_days_before_expiration"] = 0;
+            userItem["user_password_warning_days_before_expiration"] = NOT_COLLECTED_VALUE;
         }
 
 
