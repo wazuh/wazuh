@@ -2691,6 +2691,70 @@ TEST_F(FallbackLogTest, PreservingFallbackWarnIdQuoteAndCharacterBoundary)
     expectInvariants(stats("cont"));
 }
 
+// The fallback WARN shows a well-formed character as it is, whatever its length, except the C1 controls, the line
+// and paragraph separators and the characters that change the direction of the text, shown as one '?' each while
+// their neighbours in the code space stay. No other character of more than one byte is hidden: a zero-width
+// character, a variation selector or a tag character is shown as given. A sequence that only looks
+// like UTF-8 (an overlong form, a surrogate, a value past U+10FFFF) is shown as '?', one per byte. Mutants: every
+// character that is not ASCII shown as '?'; a C1 control, a separator or a direction character logged as given; an
+// overlong form, a surrogate or a value past U+10FFFF taken for a character.
+TEST_F(FallbackLogTest, PreservingFallbackWarnKeepsTextAndHidesFormatCharacters)
+{
+    constexpr std::size_t BODY = 4000;
+    auto text = caseOp(false, BODY);
+    // Two, three and four bytes: e with acute, the euro sign and an emoji.
+    text.id = "caf\xC3\xA9 \xE2\x82\xAC\xF0\x9F\x98\x80";
+    auto controls = caseOp(false, BODY);
+    // U+009B (CSI) and U+0085 (NEL) are C1 controls, U+009F is the last one; U+00A0 right after them is kept.
+    controls.id = std::string("a\xC2\x9B") + "31mb\xC2\x85" + "c\xC2\x9F" + "d\xC2\xA0" + "e";
+    auto direction = caseOp(false, BODY);
+    // U+2028, U+2029 (separators), U+202A, U+202E (embedding, override), U+2066, U+2069 (isolates), U+200E, U+200F and
+    // U+061C (marks); U+2027, U+202F and U+206A next to those ranges are kept.
+    direction.id = std::string("a\xE2\x80\xA8") + "b\xE2\x80\xA9" + "c\xE2\x80\xAA" + "d\xE2\x80\xAE" +
+                   "e\xE2\x81\xA6" + "f\xE2\x81\xA9" + "g\xE2\x80\x8E" + "h\xE2\x80\x8F" + "i\xD8\x9C" +
+                   "j\xE2\x80\xA7" + "k\xE2\x80\xAF" + "l\xE2\x81\xAA" + "m";
+    auto lookalike = caseOp(false, BODY);
+    // An overlong '/', the surrogate U+D800 and the value 0x110000.
+    lookalike.id = std::string("a\xC0\xAF") + "b\xED\xA0\x80" + "c\xF4\x90\x80\x80" + "d";
+    const auto textScripted = encodedWire(ic::Op(text), retryPolicy(5));
+    const auto controlsScripted = encodedWire(ic::Op(controls), retryPolicy(5));
+    const auto directionScripted = encodedWire(ic::Op(direction), retryPolicy(5));
+    const auto lookalikeScripted = encodedWire(ic::Op(lookalike), retryPolicy(5));
+    ASSERT_NO_FATAL_FAILURE(start());
+    auto sink = installSink();
+    auto c = client("c",
+                    {bucketSpec("text", 1u << 20, ic::Overflow::Kind::Reject, textScripted - 1, 1),
+                     bucketSpec("c1", 1u << 20, ic::Overflow::Kind::Reject, controlsScripted - 1, 1),
+                     bucketSpec("dir", 1u << 20, ic::Overflow::Kind::Reject, directionScripted - 1, 1),
+                     bucketSpec("look", 1u << 20, ic::Overflow::Kind::Reject, lookalikeScripted - 1, 1)});
+    std::size_t dispatched = 0;
+
+    ASSERT_TRUE(c->writer("text")->submit(std::move(text)).accepted);
+    takeOne(*sink, dispatched);
+    ASSERT_TRUE(c->writer("c1")->submit(std::move(controls)).accepted);
+    EXPECT_NE(takeOne(*sink, dispatched).find(std::string("\"_id\":\"a\xC2\x9B") + "31mb"), std::string::npos)
+        << "written plain, the `_id` itself unchanged";
+    ASSERT_TRUE(c->writer("dir")->submit(std::move(direction)).accepted);
+    takeOne(*sink, dispatched);
+    ASSERT_TRUE(c->writer("look")->submit(std::move(lookalike)).accepted);
+    takeOne(*sink, dispatched);
+
+    const auto warns = m_logs.atLeast(WARN, FALLBACK);
+    ASSERT_EQ(warns.size(), 4u) << m_logs.dump();
+    EXPECT_NE(warns[0].text.find("_id 'caf\xC3\xA9 \xE2\x82\xAC\xF0\x9F\x98\x80')."), std::string::npos)
+        << warns[0].text;
+    EXPECT_NE(warns[1].text.find(std::string("_id 'a?31mb?c?d\xC2\xA0") + "e')."), std::string::npos) << warns[1].text;
+    EXPECT_NE(warns[2].text.find(std::string("_id 'a?b?c?d?e?f?g?h?i?j\xE2\x80\xA7") + "k\xE2\x80\xAF" +
+                                 "l\xE2\x81\xAA" + "m')."),
+              std::string::npos)
+        << warns[2].text;
+    EXPECT_NE(warns[3].text.find("_id 'a??b???c????d')."), std::string::npos) << warns[3].text;
+    expectInvariants(stats("text"));
+    expectInvariants(stats("c1"));
+    expectInvariants(stats("dir"));
+    expectInvariants(stats("look"));
+}
+
 // A full DropNewest bucket (a plain op held by the sink takes most of its quota) and an op that would be a fallback,
 // through submit, a tagged post and an untagged post (an op written plain is never staged, so all three reach
 // admit()): each is accepted and dropped (Dropped(QueueFull) on the ticket, droppedNewest + 1), preservingFallbacks

@@ -144,8 +144,8 @@ when `/stats` or `/config` answer `503`: the bucket refuses new work when its qu
 form did not fit `indexer_sync_connector_max_bulk_size` (tuning:
 [`…indexer_sync_connector_max_bulk_size`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_connector_max_bulk_size)).
 The counter moves once per admission, even if the write is later cancelled or fails; a rate-limited `WARN` reports the
-admissions since the previous one. Once applied, that write replaces the stored `wazuh.case` with the incoming document's, if
-any, and removes it otherwise. A versioned
+admissions since the previous one. Once applied, that write removes the stored `wazuh.case`: the document sent
+never carries one. A versioned
 upsert never falls back: when it does not fit it is refused. `…agent_state.preserving_fallbacks` is published too and stays 0
 because `agent-state` writes are plain.
 

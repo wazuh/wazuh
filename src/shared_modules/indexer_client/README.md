@@ -2047,7 +2047,7 @@ began is not kept: its activity since the previous summary is not logged. The en
 (`EngineIndexerRuntime::finishStop()`), so its Client is still registered then. The summary body has its own mutex, so a timer run still in
 progress and the final one may overlap. Limiter changes (window, target, pace) stay at DEBUG.
 
-**What is never logged at INFO or above:** a document body, a `reason`, an id or a URL, except the 16-byte prefix of a PIT id in the PIT WARN and the index and `_id` of the preserving-fallback WARN, each printed sanitized (control bytes replaced; in the fallback WARN, whose fields are quoted, also `'` and every byte that is not well-formed UTF-8) and cut at 64 bytes at most, never inside a character, so up to 64 bytes of each identifier remain visible. The summary's only free text from
+**What is never logged at INFO or above:** a document body, a `reason`, an id or a URL, except the 16-byte prefix of a PIT id in the PIT WARN and the index and `_id` of the preserving-fallback WARN, each printed sanitized (control bytes replaced; in the fallback WARN, whose fields are quoted, also `'`, the C1 controls U+0080 to U+009F, the line and paragraph separators U+2028 and U+2029, the characters that change the direction of the text — U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069 — and every byte that is not well-formed UTF-8) and cut at 64 bytes at most, never inside a character, so up to 64 bytes of each identifier remain visible. The summary's only free text from
 the indexer is the `itemErrorType` token, with control bytes replaced.
 
 **Deviations accepted:**

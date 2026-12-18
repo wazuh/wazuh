@@ -647,8 +647,8 @@ namespace indexer_client::detail::write
         void noteDedupResponse(std::uint64_t k, TimePoint now, Duration interval);
         /// An Index + ReplacePreserving op of `index` / `id` was admitted as a plain `index` (encodeForAdmission,
         /// group.hpp): counts it in preservingFallbacks and logs one WARN naming the bucket, this op's index and `_id`
-        /// (control bytes as '?', each cut at 64 bytes and marked truncated) and how many fallbacks happened
-        /// since the previous WARN (this one included) when no WARN of this kind was logged in the last
+        /// (control and direction characters as '?', each cut at 64 bytes and marked truncated) and how many fallbacks
+        /// happened since the previous WARN (this one included) when no WARN of this kind was logged in the last
         /// RuntimeConfig::logSummaryInterval (or ever). Only the WARN moves the mark: a run that never pauses warns
         /// once per interval. Takes `now` and the interval itself, outside the mutex; called with
         /// no lock held; emits the line itself.
