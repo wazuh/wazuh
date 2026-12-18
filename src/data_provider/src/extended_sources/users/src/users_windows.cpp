@@ -65,5 +65,6 @@ nlohmann::json UsersProvider::genUserJson(const User& user)
     r["type"] = user.type;
     r["uuid"] = user.sid;
     r["password_last_change"] = user.password_last_change;
+    r["account_disabled"] = user.account_disabled ? nlohmann::json(*user.account_disabled) : nlohmann::json();
     return r;
 }

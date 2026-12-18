@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stack>
 #include <set>
 #include <unordered_set>
@@ -1439,17 +1440,52 @@ nlohmann::json Syscollector::ecsUsersData(const nlohmann::json& originalData, bo
 {
     nlohmann::json ret;
 
+    // -1 means the platform does not provide the number; report null so it is not read as a real value.
+    const auto setNumberOrNull = [&](const std::string & path, const std::string & key)
+    {
+        if (createFields || originalData.contains(key))
+        {
+            const nlohmann::json::json_pointer pointer(path);
+            const auto notCollected = !originalData.contains(key) || originalData[key] == -1 || originalData[key] == "-1" ||
+                                      originalData[key] == EMPTY_VALUE || originalData[key] == UNKNOWN_VALUE;
+            ret[pointer] = notCollected ? nlohmann::json(nullptr) : originalData[key];
+        }
+    };
+
+    // Windows does not collect is_hidden/is_remote and stores -1; a real 0/1 (Linux, macOS) must still map to false/true.
+    const auto setBooleanOrNull = [&](const std::string & path, const std::string & key)
+    {
+        if (originalData.contains(key) && (originalData[key] == -1 || originalData[key] == "-1"))
+        {
+            ret[nlohmann::json::json_pointer(path)] = nullptr;
+        }
+        else
+        {
+            setJsonField(ret, originalData, path, key, createFields, true);
+        }
+    };
+
     setJsonFieldArray(ret, originalData, "/host/ip", "host_ip", createFields);
     setJsonField(ret, originalData, "/login/status", "login_status", createFields, true);
     setJsonField(ret, originalData, "/login/tty", "login_tty", createFields);
     setJsonField(ret, originalData, "/login/type", "login_type", createFields);
-    setJsonField(ret, originalData, "/process/pid", "process_pid", createFields);
-    setJsonField(ret, originalData, "/user/auth_failures/count", "user_auth_failed_count", createFields);
+    setNumberOrNull("/process/pid", "process_pid");
+    setNumberOrNull("/user/auth_failures/count", "user_auth_failed_count");
     setJsonField(ret, originalData, "/user/auth_failures/timestamp", "user_auth_failed_timestamp", createFields);
     setJsonField(ret, originalData, "/user/created", "user_created", createFields);
     setJsonField(ret, originalData, "/user/full_name", "user_full_name", createFields);
-    setJsonField(ret, originalData, "/user/group/id", "user_group_id", createFields);
-    setJsonField(ret, originalData, "/user/group/id_signed", "user_group_id_signed", createFields);
+
+    // An unknown primary group id can arrive as UINT32_MAX (macOS) as well as -1.
+    if (originalData.contains("user_group_id") && originalData["user_group_id"] == std::numeric_limits<std::uint32_t>::max())
+    {
+        ret[nlohmann::json::json_pointer("/user/group/id")] = nullptr;
+    }
+    else
+    {
+        setNumberOrNull("/user/group/id", "user_group_id");
+    }
+
+    setNumberOrNull("/user/group/id_signed", "user_group_id_signed");
     setJsonFieldArray(ret, originalData, "/user/groups", "user_groups", createFields);
     setJsonField(ret, originalData, "/user/home", "user_home", createFields);
 
@@ -1477,18 +1513,46 @@ nlohmann::json Syscollector::ecsUsersData(const nlohmann::json& originalData, bo
         }
     }
 
-    setJsonField(ret, originalData, "/user/is_hidden", "user_is_hidden", createFields, true);
-    setJsonField(ret, originalData, "/user/is_remote", "user_is_remote", createFields, true);
+    setBooleanOrNull("/user/is_hidden", "user_is_hidden");
+    setBooleanOrNull("/user/is_remote", "user_is_remote");
     setJsonField(ret, originalData, "/user/last_login", "user_last_login", createFields);
     setJsonField(ret, originalData, "/user/name", "user_name", createFields);
     setJsonField(ret, originalData, "/user/password/expiration_date", "user_password_expiration_date", createFields);
     setJsonField(ret, originalData, "/user/password/hash_algorithm", "user_password_hash_algorithm", createFields);
-    setJsonField(ret, originalData, "/user/password/inactive_days", "user_password_inactive_days", createFields);
-    setJsonField(ret, originalData, "/user/password/last_change", "user_password_last_change", createFields);
-    setJsonField(ret, originalData, "/user/password/max_days_between_changes", "user_password_max_days_between_changes", createFields);
-    setJsonField(ret, originalData, "/user/password/min_days_between_changes", "user_password_min_days_between_changes", createFields);
+    setNumberOrNull("/user/password/inactive_days", "user_password_inactive_days");
+
+    // last_change <= 0 means no recorded change date.
+    if (createFields || originalData.contains("user_password_last_change"))
+    {
+        const nlohmann::json::json_pointer lastChangePointer("/user/password/last_change");
+        const nlohmann::json::json_pointer lastSetTimePointer("/user/password/last_set_time");
+        ret[lastChangePointer] = nullptr;
+        ret[lastSetTimePointer] = nullptr;
+
+        if (originalData.contains("user_password_last_change") && originalData["user_password_last_change"].is_number())
+        {
+            const auto lastChange = originalData["user_password_last_change"].get<int64_t>();
+
+            if (lastChange > 0)
+            {
+                // The indexer maps last_change as a 32-bit integer; a larger value (from 2038-01-19) makes it reject the whole document.
+                if (lastChange <= std::numeric_limits<int32_t>::max())
+                {
+                    ret[lastChangePointer] = originalData["user_password_last_change"];
+                }
+
+                if (lastChange <= std::numeric_limits<uint32_t>::max())
+                {
+                    ret[lastSetTimePointer] = Utils::rawTimestampToISO8601(static_cast<uint32_t>(lastChange));
+                }
+            }
+        }
+    }
+
+    setNumberOrNull("/user/password/max_days_between_changes", "user_password_max_days_between_changes");
+    setNumberOrNull("/user/password/min_days_between_changes", "user_password_min_days_between_changes");
     setJsonField(ret, originalData, "/user/password/status", "user_password_status", createFields);
-    setJsonField(ret, originalData, "/user/password/warning_days_before_expiration", "user_password_warning_days_before_expiration", createFields);
+    setNumberOrNull("/user/password/warning_days_before_expiration", "user_password_warning_days_before_expiration");
     setJsonFieldArray(ret, originalData, "/user/roles", "user_roles", createFields);
     setJsonField(ret, originalData, "/user/shell", "user_shell", createFields);
     setJsonField(ret, originalData, "/user/type", "user_type", createFields);

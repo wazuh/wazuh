@@ -34,6 +34,27 @@ namespace
         return *state;
     }
 
+    // Service accounts keep ProfileImagePath as REG_EXPAND_SZ with %systemroot% unexpanded.
+    std::wstring expandEnvironmentStrings(const std::wstring& input)
+    {
+        const DWORD size = ExpandEnvironmentStringsW(input.c_str(), nullptr, 0);
+
+        if (size == 0)
+        {
+            return input;
+        }
+
+        std::wstring result(size, L'\0');
+
+        if (ExpandEnvironmentStringsW(input.c_str(), &result[0], size) == 0)
+        {
+            return input;
+        }
+
+        result.resize(size - 1);
+        return result;
+    }
+
     // Drops the history of the accounts that are gone, keeping it bounded by the current accounts
     void prunePasswordChangeHistory(const std::set<std::string>& seenSids)
     {
@@ -168,64 +189,30 @@ std::string UsersHelper::getUserHomeDir(const std::string& sid)
         wvalue.resize(null_pos);
     }
 
+    if (value_type == REG_EXPAND_SZ)
+    {
+        wvalue = expandEnvironmentStrings(wvalue);
+    }
+
     return Utils::EncodingWindowsHelper::wstringToStringUTF8(wvalue);
 }
 
 std::optional<std::uint32_t> UsersHelper::getGidFromUsername(LPCWSTR username)
 {
-    // Use NetUserGetLocalGroups to get a Local Group GID for this user
-    WORD level = 0;
-    DWORD flags = 0;
-    DWORD pref_max_len = MAX_PREFERRED_LENGTH;
-    DWORD entries_read = 0;
-    DWORD total_entries = 0;
-    std::unique_ptr<BYTE[]> sid_smart_ptr = nullptr;
-    localgroup_users_info_0_ptr user_groups_buff;
-
-    auto ret = m_winapiWrapper->NetUserGetLocalGroupsWrapper(
-                   nullptr,
-                   username,
-                   level,
-                   flags,
-                   reinterpret_cast<LPBYTE*>(user_groups_buff.get_new_ptr()),
-                   pref_max_len,
-                   &entries_read,
-                   &total_entries);
-
-    std::optional<std::uint32_t> gid;
-
-    if (ret == NERR_Success)
-    {
-        // A user often has more than one local group. We only return the first!
-        if (user_groups_buff != nullptr)
-        {
-            auto group_sid_ptr = getSidFromAccountName(user_groups_buff->lgrui0_name);
-
-            if (group_sid_ptr)
-            {
-                gid = getRidFromSid(group_sid_ptr.get());
-            }
-
-            return gid;
-        }
-    }
-
+    // Primary group id only; local group membership changes over time and would make the gid unstable.
     user_info_3_ptr user_buff;
-
-    /* If none of the above worked, the user may not have a Local Group.
-       Fallback to using the primary group id from its USER_INFO_3 struct */
     DWORD user_info_level = 3;
-    ret = m_winapiWrapper->NetUserGetInfoWrapper(nullptr,
-                                                 username,
-                                                 user_info_level,
-                                                 reinterpret_cast<LPBYTE*>(user_buff.get_new_ptr()));
+    auto ret = m_winapiWrapper->NetUserGetInfoWrapper(nullptr,
+                                                      username,
+                                                      user_info_level,
+                                                      reinterpret_cast<LPBYTE*>(user_buff.get_new_ptr()));
 
     if (ret == NERR_Success)
     {
-        gid = user_buff->usri3_primary_group_id;
+        return user_buff->usri3_primary_group_id;
     }
 
-    return gid;
+    return std::nullopt;
 }
 
 std::optional<std::vector<std::string>> UsersHelper::getRoamingProfileSids()
@@ -294,11 +281,9 @@ std::optional<std::vector<std::string>> UsersHelper::getRoamingProfileSids()
 
 std::string UsersHelper::getUserShell(const std::string& sid)
 {
-    // TODO: This column exists for cross-platform consistency, but
-    // the answer on Windows is arbitrary. %COMSPEC% env variable may
-    // be the best answer. Currently, hard-coded.
+    // Windows accounts have no login shell.
     (void)sid;
-    return "C:\\Windows\\system32\\cmd.exe";
+    return {};
 }
 
 // Enumerate all local users, constraining results to the list of UIDs if
@@ -407,13 +392,12 @@ void UsersHelper::loadUsers(std::set<std::string>& processed_sids)
             new_user.username = Utils::EncodingWindowsHelper::wstringToStringUTF8(user_info_lvl4->usri4_name);
             new_user.uid = getRidFromSid(sid);
 
-            /* NOTE: This still keeps the old behavior where if getting the gid
-               from the first local group or the primary group id fails,
-               then we use the uid of the user. */
-            new_user.gid = getGidFromUsername(user_info_lvl4->usri4_name).value_or(new_user.uid);
+            // An unknown primary group id keeps the default (UINT32_MAX), reported as null upstream.
+            new_user.gid = getGidFromUsername(user_info_lvl4->usri4_name).value_or(new_user.gid);
             new_user.full_name = Utils::EncodingWindowsHelper::wstringToStringUTF8(user_info_lvl4->usri4_full_name);
             new_user.description = Utils::EncodingWindowsHelper::wstringToStringUTF8(user_info_lvl4->usri4_comment);
             new_user.directory = getUserHomeDir(sid_string);
+            new_user.account_disabled = (user_info_lvl4->usri4_flags & UF_ACCOUNTDISABLE) != 0;
             new_user.type = "local";
             new_user.sid = std::move(sid_string);
 
@@ -495,14 +479,8 @@ void UsersHelper::loadUsers(std::set<std::string>& processed_sids)
             if (lookupRet != FALSE)
             {
                 new_user.username = Utils::EncodingWindowsHelper::wstringToStringUTF8(account_name);
-                /* NOTE: This still keeps the old behavior where if getting the gid
-                from the first local group or the primary group id fails,
-                then we use the uid of the user. */
-                new_user.gid = getGidFromUsername(account_name).value_or(new_user.uid);
-            }
-            else
-            {
-                new_user.gid = -1;
+                // An unknown primary group id keeps the default (UINT32_MAX), reported as null upstream.
+                new_user.gid = getGidFromUsername(account_name).value_or(new_user.gid);
             }
 
             // Also attempt to get the user account full name, description comment and password age.
@@ -523,6 +501,7 @@ void UsersHelper::loadUsers(std::set<std::string>& processed_sids)
                 new_user.password_last_change = getPasswordLastChange(profile_sid, user_info_lvl4->usri4_password_age);
                 new_user.full_name = Utils::EncodingWindowsHelper::wstringToStringUTF8(user_info_lvl4->usri4_full_name);
                 new_user.description = Utils::EncodingWindowsHelper::wstringToStringUTF8(user_info_lvl4->usri4_comment);
+                new_user.account_disabled = (user_info_lvl4->usri4_flags & UF_ACCOUNTDISABLE) != 0;
                 seenSids.insert(profile_sid);
             }
             else if (infoRet != NERR_Success)
