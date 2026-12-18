@@ -16,6 +16,7 @@
 #include <iphlpapi.h>
 #include <shellapi.h>
 #include <algorithm>
+#include <limits>
 #include <versionhelpers.h>
 #include <memory>
 #include <mutex>
@@ -1694,8 +1695,11 @@ nlohmann::json SysInfo::getUsers() const
         userItem["user_name"] = username;
         userItem["user_shell"] = user["shell"];
         userItem["user_uid_signed"] = user["uid_signed"];
-        userItem["user_group_id_signed"] = user["gid_signed"];
-        userItem["user_group_id"] = user["gid"];
+
+        // UINT32_MAX means the primary group id could not be read; the ECS layer turns the -1 into null.
+        const bool groupIdKnown = user["gid"].get<std::uint64_t>() != std::numeric_limits<std::uint32_t>::max();
+        userItem["user_group_id_signed"] = groupIdKnown ? user["gid_signed"] : nlohmann::json(NOT_COLLECTED_VALUE);
+        userItem["user_group_id"] = groupIdKnown ? user["gid"] : nlohmann::json(NOT_COLLECTED_VALUE);
 
         std::set<std::uint32_t> uid {static_cast<std::uint32_t>(user["uid"].get<int>())};
         auto collectedUsersGroups = userGroupsProvider.getGroupNamesByUid(uid);
@@ -1715,11 +1719,11 @@ nlohmann::json SysInfo::getUsers() const
         // Macos or windows
         userItem["user_uuid"] = user["uuid"];
 
-        //Not in windows
-        userItem["user_is_remote"] = 0;
+        // Not collected on Windows (null).
+        userItem["user_is_remote"] = UNKNOWN_VALUE;
+        userItem["user_is_hidden"] = UNKNOWN_VALUE;
 
         // Only Macos
-        userItem["user_is_hidden"] = 0;
         userItem["user_created"] = UNKNOWN_VALUE;
         userItem["user_auth_failed_count"] = NOT_COLLECTED_VALUE;
         userItem["user_auth_failed_timestamp"] = UNKNOWN_VALUE;

@@ -6060,6 +6060,8 @@ TEST_F(SyscollectorImpTest, usersNotCollectedNumbersAreReportedAsNull)
     {
         auto data = nlohmann::json::parse(EXPECT_CALL_USERS_JSON);
         data[0]["process_pid"] = -1;
+        data[0]["user_group_id"] = -1;
+        data[0]["user_group_id_signed"] = -1;
         data[0]["user_auth_failed_count"] = -1;
         data[0]["user_password_inactive_days"] = -1;
         data[0]["user_password_max_days_between_changes"] = -1;
@@ -6090,6 +6092,8 @@ TEST_F(SyscollectorImpTest, usersNotCollectedNumbersAreReportedAsNull)
             if (index == "wazuh-states-inventory-users")
             {
                 EXPECT_TRUE(jsonData["process"]["pid"].is_null());
+                EXPECT_TRUE(jsonData["user"]["group"]["id"].is_null());
+                EXPECT_TRUE(jsonData["user"]["group"]["id_signed"].is_null());
                 EXPECT_TRUE(jsonData["user"]["auth_failures"]["count"].is_null());
                 EXPECT_TRUE(jsonData["user"]["password"]["inactive_days"].is_null());
                 EXPECT_TRUE(jsonData["user"]["password"]["max_days_between_changes"].is_null());

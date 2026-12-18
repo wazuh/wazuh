@@ -1460,8 +1460,8 @@ nlohmann::json Syscollector::ecsUsersData(const nlohmann::json& originalData, bo
     setJsonField(ret, originalData, "/user/auth_failures/timestamp", "user_auth_failed_timestamp", createFields);
     setJsonField(ret, originalData, "/user/created", "user_created", createFields);
     setJsonField(ret, originalData, "/user/full_name", "user_full_name", createFields);
-    setJsonField(ret, originalData, "/user/group/id", "user_group_id", createFields);
-    setJsonField(ret, originalData, "/user/group/id_signed", "user_group_id_signed", createFields);
+    setNumberOrNull("/user/group/id", "user_group_id");
+    setNumberOrNull("/user/group/id_signed", "user_group_id_signed");
     setJsonFieldArray(ret, originalData, "/user/groups", "user_groups", createFields);
     setJsonField(ret, originalData, "/user/home", "user_home", createFields);
 

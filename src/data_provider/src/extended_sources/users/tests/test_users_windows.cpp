@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <limits>
 #include "users_utils_wrapper.hpp"
 #include "iwindows_api_wrapper.hpp"
 #include "users_windows.hpp"
@@ -185,6 +186,100 @@ TEST_F(UsersHelperTest, ProcessLocalAccountsSingleUserReturnsExpectedUser)
     EXPECT_TRUE(*user.account_disabled);
     EXPECT_EQ(user.uid, std::uint32_t{1000});
     EXPECT_EQ(user.gid, std::uint32_t{primaryGroupId});
+    EXPECT_EQ(user.sid, "S-1-5-21-1000");
+    EXPECT_EQ(user.type, "local");
+}
+
+TEST_F(UsersHelperTest, ProcessLocalAccountsUnknownPrimaryGroupKeepsGidUnset)
+{
+    auto mockApi = std::make_shared<MockWindowsApiWrapper>();
+    std::set<std::string> processedSids;
+
+    LPCWSTR testUsername = L"TestUser";
+    LPCWSTR testFullName = L"Test Full Name";
+    LPCWSTR testComment = L"Test comment";
+    constexpr std::time_t now = 1'800'000'000;
+    constexpr DWORD passwordAge = 3600;
+    UsersHelper helper(mockApi, [] { return now; });
+    PSID fakeSid = reinterpret_cast<PSID>(0xABCDEF);
+    std::string sidString = "S-1-5-21-1000";
+    DWORD fakeRid = 1000;
+
+    auto usersInfo0 = netApiBuffer<USER_INFO_0>();
+    usersInfo0[0].usri0_name = const_cast<LPWSTR>(testUsername);
+
+    auto userInfo4 = netApiBuffer<USER_INFO_4>();
+    userInfo4->usri4_name = const_cast<LPWSTR>(testUsername);
+    userInfo4->usri4_full_name = const_cast<LPWSTR>(testFullName);
+    userInfo4->usri4_comment = const_cast<LPWSTR>(testComment);
+    userInfo4->usri4_password_age = passwordAge;
+    userInfo4->usri4_user_sid = fakeSid;
+    userInfo4->usri4_flags = UF_SCRIPT | UF_ACCOUNTDISABLE;
+
+    EXPECT_CALL(*mockApi, NetUserEnumWrapper(::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_))
+    .WillOnce(::testing::DoAll(
+                  ::testing::SetArgPointee<3>(reinterpret_cast<LPBYTE>(usersInfo0)),
+                  ::testing::SetArgPointee<5>(1),
+                  ::testing::SetArgPointee<6>(1),
+                  ::testing::Return(NERR_Success)
+              ));
+
+    EXPECT_CALL(*mockApi, NetUserGetInfoWrapper(::testing::_, ::testing::_, ::testing::_, ::testing::_))
+    .WillOnce(::testing::DoAll(
+                  ::testing::SetArgPointee<3>(reinterpret_cast<LPBYTE>(userInfo4)),
+                  ::testing::Return(NERR_Success)
+              ));
+
+    EXPECT_CALL(*mockApi, ConvertSidToStringSidWWrapper(fakeSid, ::testing::_))
+    .WillOnce(::testing::DoAll(
+                  [&sidString](PSID, LPWSTR * sidOut)
+    {
+        *sidOut = localString(std::wstring(sidString.begin(), sidString.end()));
+    },
+    ::testing::Return(1)));
+
+    BYTE subAuthCount = 2;
+    EXPECT_CALL(*mockApi, GetSidSubAuthorityCountWrapper(fakeSid))
+    .WillOnce(::testing::Return(&subAuthCount));
+
+    EXPECT_CALL(*mockApi, GetSidSubAuthorityWrapper(fakeSid, 1))
+    .WillOnce(::testing::Return(&fakeRid));
+
+    // Primary group lookup fails: gid must stay unset, not fall back to the uid.
+    EXPECT_CALL(*mockApi, NetUserGetInfoWrapper(::testing::_, testUsername, 3, ::testing::_))
+    .WillOnce(::testing::DoAll(
+                  ::testing::Return(NERR_UserNotFound)
+              ));
+
+    EXPECT_CALL(*mockApi, NetUserGetLocalGroupsWrapper(::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_)).Times(0);
+
+    HKEY fakeProfileListKey = reinterpret_cast<HKEY>(0x9999);
+    EXPECT_CALL(*mockApi, RegOpenKeyExWWrapper(HKEY_LOCAL_MACHINE, ::testing::StrEq(L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList"), 0, KEY_READ, ::testing::_))
+    .WillOnce(::testing::DoAll(::testing::SetArgPointee<4>(fakeProfileListKey), ::testing::Return(ERROR_SUCCESS)));
+
+    EXPECT_CALL(*mockApi, RegQueryInfoKeyWWrapper(fakeProfileListKey, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_,
+                                                  ::testing::_, ::testing::_))
+    .WillOnce(::testing::DoAll(::testing::SetArgPointee<4>(0), ::testing::Return(ERROR_SUCCESS)));
+
+    EXPECT_CALL(*mockApi, RegCloseKeyWrapper(fakeProfileListKey))
+    .WillOnce(::testing::Return(ERROR_SUCCESS));
+
+    EXPECT_CALL(*mockApi, RegOpenKeyExWWrapper(HKEY_LOCAL_MACHINE, ::testing::HasSubstr(L"ProfileList\\S-1-5-21-1000"), 0, KEY_READ, ::testing::_))
+    .WillOnce(::testing::Return(ERROR_FILE_NOT_FOUND));
+
+    auto users = helper.processLocalAccounts(processedSids);
+
+    EXPECT_EQ(users.size(), size_t{1});
+    const auto& user = users[0];
+
+    EXPECT_EQ(user.username, "TestUser");
+    EXPECT_EQ(user.full_name, "Test Full Name");
+    EXPECT_EQ(user.description, "Test comment");
+    EXPECT_EQ(user.password_last_change, std::uint64_t{now - passwordAge});
+    ASSERT_TRUE(user.account_disabled.has_value());
+    EXPECT_TRUE(*user.account_disabled);
+    EXPECT_EQ(user.uid, std::uint32_t{1000});
+    EXPECT_EQ(user.gid, std::numeric_limits<std::uint32_t>::max());
     EXPECT_EQ(user.sid, "S-1-5-21-1000");
     EXPECT_EQ(user.type, "local");
 }
