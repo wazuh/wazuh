@@ -104,14 +104,23 @@ inline parsec::Parser<builders::OpArg> getHelperQuotedArgParser()
 /**
  * @brief Parser for a single argument of a helper function that is a reference
  *
+ * A reference is '$' followed by letters, digits, the characters of syntax::field::NAME_EXTENDED and '.', which
+ * separates the levels of the path. A backslash escapes one character of syntax::field::ESCAPED_CHARS so that it is
+ * part of a key: "$obj.Group\(s\)" reads the key "Group(s)". Any other escape is an error. The reference ends at
+ * the first other character, which is left to the caller (a helper argument ends at ',' or ')').
+ *
+ * The stored path keeps only the escapes of syntax::field::STORED_ESCAPED_CHARS ("\." and "\\"), the form that
+ * both json::Json::formatJsonPath and DotPath read, so the event and the schema resolve the same keys.
+ *
  * @return parsec::Parser<builders::OpArg>
  */
 inline parsec::Parser<builders::OpArg> getHelperRefArgParser()
 {
     std::string escapedChars(syntax::field::ESCAPED_CHARS);
+    std::string storedEscapedChars(syntax::field::STORED_ESCAPED_CHARS);
     std::string extendedChars(syntax::field::NAME_EXTENDED);
     extendedChars += syntax::field::SEPARATOR;
-    return [extendedChars, escapedChars](auto sv, auto pos) -> parsec::Result<builders::OpArg>
+    return [extendedChars, escapedChars, storedEscapedChars](auto sv, auto pos) -> parsec::Result<builders::OpArg>
     {
         if (pos >= sv.size() || sv[pos] != syntax::field::REF_ANCHOR)
         {
@@ -120,23 +129,34 @@ inline parsec::Parser<builders::OpArg> getHelperRefArgParser()
 
         auto begin = pos + 1;
         auto next = begin;
-        while (next < sv.size()
-               && (std::isalnum(sv[next]) || extendedChars.find(sv[next]) != std::string::npos
-                   || sv[next] == syntax::field::DEFAULT_ESCAPE))
+        std::string storedPath;
+        while (next < sv.size())
         {
-            if (sv[next] == syntax::field::DEFAULT_ESCAPE)
+            const char c = sv[next];
+            if (c == syntax::field::DEFAULT_ESCAPE)
             {
-                if (next + 1 < sv.size() && escapedChars.find(sv[next + 1]) != std::string::npos)
-                {
-                    // Normal escape sequence
-                    ++next;
-                }
-                else
+                if (next + 1 >= sv.size() || escapedChars.find(sv[next + 1]) == std::string::npos)
                 {
                     return parsec::makeError<builders::OpArg>("Invalid escape sequence", next);
                 }
+
+                const char escaped = sv[next + 1];
+                if (storedEscapedChars.find(escaped) != std::string::npos)
+                {
+                    storedPath += c;
+                }
+                storedPath += escaped;
+                next += 2;
             }
-            ++next;
+            else if (std::isalnum(static_cast<unsigned char>(c)) || extendedChars.find(c) != std::string::npos)
+            {
+                storedPath += c;
+                ++next;
+            }
+            else
+            {
+                break;
+            }
         }
 
         if (next == begin)
@@ -144,8 +164,7 @@ inline parsec::Parser<builders::OpArg> getHelperRefArgParser()
             return parsec::makeError<builders::OpArg>("Empty reference", pos);
         }
 
-        return parsec::makeSuccess<builders::OpArg>(
-            std::make_shared<builders::Reference>(std::string(sv.substr(begin, next - begin))), next);
+        return parsec::makeSuccess<builders::OpArg>(std::make_shared<builders::Reference>(std::move(storedPath)), next);
     };
 }
 
@@ -292,25 +311,6 @@ inline parsec::Parser<std::string> getHelperNameParser()
 }
 
 /**
- * @brief Parser for a helper function
- *
- * @param eof if true will force end of string after the helper function
- * @return parsec::Parser<HelperToken>
- */
-inline parsec::Parser<HelperToken> getHelperParser(bool eof = false)
-{
-    // helper_name([arg1, argN])
-    auto helperNameParser = getHelperNameParser();
-    parsec::Parser<std::string> parenthOpenParser = [](auto sv, auto pos) -> parsec::Result<std::string>
-    {
-        if (pos >= sv.size() || sv[pos] != syntax::helper::ARG_START)
-        {
-            return parsec::makeError<std::string>("Parenthesis open expected", pos);
-        }
-
-        // Skip whitespace
-        auto next = pos + 1;
-/**
  * @brief Parser that succeeds only at the end of the input
  *
  * @param allowTrailingSpaces if true, whitespace left before the end is skipped; any other character fails
@@ -337,6 +337,25 @@ inline parsec::Parser<std::string> getEndOfInputParser(bool allowTrailingSpaces)
     };
 }
 
+/**
+ * @brief Parser for a helper function
+ *
+ * @param eof if true will force end of string after the helper function
+ * @return parsec::Parser<HelperToken>
+ */
+inline parsec::Parser<HelperToken> getHelperParser(bool eof = false)
+{
+    // helper_name([arg1, argN])
+    auto helperNameParser = getHelperNameParser();
+    parsec::Parser<std::string> parenthOpenParser = [](auto sv, auto pos) -> parsec::Result<std::string>
+    {
+        if (pos >= sv.size() || sv[pos] != syntax::helper::ARG_START)
+        {
+            return parsec::makeError<std::string>("Parenthesis open expected", pos);
+        }
+
+        // Skip whitespace
+        auto next = pos + 1;
         while (next < sv.size() && std::isspace(sv[next]))
         {
             ++next;
