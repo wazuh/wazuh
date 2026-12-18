@@ -526,6 +526,9 @@ def start(params: dict):
                                          "both, 'ss -ltn' only listeners") from exc
         raise
 
+    # What the startup line reports: an address skipped above is not among them.
+    signals.listening_hosts = list(dict.fromkeys(sock.getsockname()[0] for sock in sockets))
+
     if _shutdown_event.is_set():
         # exit_handler() has already deleted the PID files: a SIGTERM that landed while the
         # bind itself was in progress, rather than during a retry wait, would otherwise leave
@@ -636,6 +639,29 @@ def test_config(config_file: str):
     sys.exit(0)
 
 
+def load_read_yaml_config(testing: bool):
+    """Import `api.configuration`, which reads the installed api.yaml and security.yaml as it loads, and return
+    its `read_yaml_config`. A file it refuses ends the process with the reason on one line and code 1, as
+    `test_config()` and the start report every other configuration error, instead of an unhandled exception.
+
+    Arguments
+    ---------
+    testing : bool
+        Whether the process only tests the configuration (`-t`).
+    """
+    from api.api_exception import APIError
+
+    try:
+        from api.configuration import read_yaml_config
+    except APIError as exc:
+        if testing:
+            print(f"Configuration not valid. ERROR: {exc}")
+        else:
+            print(f"Error when trying to start the Wazuh API. {exc}")
+        sys.exit(1)
+    return read_yaml_config
+
+
 def version():
     """Print API version and exits with 0 code. """
     print_version()
@@ -695,7 +721,7 @@ if __name__ == '__main__':
                         dest='debug_level')
     args = parser.parse_args()
 
-    from api.configuration import read_yaml_config
+    read_yaml_config = load_read_yaml_config(args.test_config)
     if args.version:
         version()
         sys.exit(0)
@@ -726,6 +752,7 @@ if __name__ == '__main__':
     from api.constants import API_LOG_PATH
     from api.middlewares import SecureH11Protocol, secure_headers, setup_middlewares
     from api.parameter_validator import WazuhParameterValidator
+    from api import signals
     from api.signals import lifespan_handler
     from api.uri_parser import APIUriParser
     from api.util import to_relative_path

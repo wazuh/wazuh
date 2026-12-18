@@ -43,8 +43,8 @@ info:
     With `<remote><https><verification_mode>full`, any route (including `GET /` and `GET /cacerts`)
     answers `403` `{"error":"Client certificate does not match the peer address","code":403}` when
     the client certificate does not carry the connecting peer's address. A path that matches no
-    route -- or a known path with the wrong method: no route answers `405` -- answers `404`
-    `{"error":"not_found"}` and closes the connection. Every route can answer `500`
+    route -- or a known path with the wrong method: no route answers `405`, and only the health
+    probe answers `HEAD` -- answers `404` `{"error":"not_found"}` and closes the connection. Every route can answer `500`
     `{"error":"Internal server error","code":500}` when its handler fails unexpectedly (the auth
     gateway catches the exception), and every authenticated route the capacity `503`
     `{"error":"Service unavailable","code":503}` of the in-flight byte budget and the per-agent
@@ -104,6 +104,17 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   module: { type: string, example: remoted }
+    head:
+      tags: [Health]
+      operationId: healthProbeHead
+      summary: Health probe without a body (unauthenticated)
+      description: |
+        The same probe for a client that only wants the status, such as a load balancer whose
+        health check sends `HEAD`: the status line and headers of the `GET`, `Content-Length`
+        included, and no body. No authentication. It is the only route that answers `HEAD`.
+      responses:
+        "200":
+          description: The module is running. No body.
 
   /cacerts:
     get:

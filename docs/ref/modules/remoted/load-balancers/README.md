@@ -225,7 +225,8 @@ closed can fail with `502` (a race; not reproduced in testing).
 remoted answers its health probe — `GET` on the global prefix itself, `GET /wazuh-manager/` by
 default (with or without the trailing slash) — with `200`, unauthenticated, with a small JSON body
 (`{"status":"ok","module":"remoted"}`). Use it as the health check (on AWS: path `/wazuh-manager/`,
-matcher `200`). A bare `GET /` answers `404` unless `global_prefix` is `/`. A plain TCP check only proves that
+matcher `200`). A check that sends `HEAD` gets the same `200` without the body; any other method
+(`OPTIONS`, `POST`) gets `404`, which a balancer reads as a node that is down. A bare `GET /` answers `404` unless `global_prefix` is `/`. A plain TCP check only proves that
 the port is open: a hung (frozen) remoted keeps accepting connections and never answers them, so a TCP check keeps
 sending it traffic. Under TLS passthrough, probe over TLS (HAProxy `check-ssl`, see [HAProxy](haproxy.md#36-active-health-checks-and-their-limitation)).
 

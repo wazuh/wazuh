@@ -165,6 +165,45 @@ TEST_F(ServerDiagnosticsTest, ARejectedOverLimitRequestLeavesAThrottledTrace)
     EXPECT_TRUE(LogRecorder::sawMessageContaining("413"));
 }
 
+TEST_F(ServerDiagnosticsTest, AnOverlongTargetIsLoggedWithAPlaceholderInsteadOfAnEmptyPath)
+{
+    const auto path = uniqueSocketPath("limitlog414");
+    auto config = configFor(path);
+    config.maxUrlSize = 64;
+
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post,
+                     "/inventory/sync",
+                     [](std::shared_ptr<const HttpRequest>, std::shared_ptr<IHttpResponder> responder)
+                     { responder->send(HttpResponse::json(200, "{}")); });
+    server->start(config);
+
+    const auto response = sendRaw(path, peerRequest("POST", "/inventory/sync?" + std::string(200, 'q'), "x"));
+
+    EXPECT_EQ(414, response.status);
+    EXPECT_TRUE(LogRecorder::waitForMessageContaining("(last: 414 on '<too long>')"))
+        << "the target was not kept, so the line must say so instead of naming an empty path";
+    EXPECT_FALSE(LogRecorder::sawMessageContaining("on '')"));
+}
+
+TEST_F(ServerDiagnosticsTest, AWrongMethodOnAnExistingRouteIsNotLoggedAsAMissingRoute)
+{
+    const auto path = uniqueSocketPath("methodlog");
+    auto server = makeUdsHttpServer();
+    server->addRoute(Method::Post,
+                     "/inventory/sync",
+                     [](std::shared_ptr<const HttpRequest>, std::shared_ptr<IHttpResponder> responder)
+                     { responder->send(HttpResponse::json(200, "{}")); });
+    server->start(configFor(path));
+
+    const auto response = sendRaw(path, peerRequest("GET", "/inventory/sync", ""));
+
+    EXPECT_EQ(405, response.status);
+    EXPECT_TRUE(LogRecorder::waitForMessageContaining("with 405: method GET is not allowed on '/inventory/sync'"))
+        << "the path exists: the line must name the method, not a missing route";
+    EXPECT_FALSE(LogRecorder::sawMessageContaining("no route for"));
+}
+
 TEST_F(ServerDiagnosticsTest, AnUnknownRouteLeavesAThrottledTrace)
 {
     const auto path = uniqueSocketPath("noroutelog");

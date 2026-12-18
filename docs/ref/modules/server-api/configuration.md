@@ -51,9 +51,9 @@ It prints nothing and exits `0` when the file is valid, and prints `Configuratio
 and exits `1` otherwise: `2000` for the schema, `2011` for `logs.max_size.size`, `2003` for a cipher list that
 selects nothing; a `-c` file that does not exist is reported without a code. With `-c`, `logs.max_size.size` (when
 `logs.max_size.enabled` is true) and, when HTTPS is enabled, the cipher list are checked as well. Always pass `-c`: without it, those two checks run
-against the built-in defaults, and the installed `api.yaml` is checked against the schema only (a failure then
-ends in a Python traceback whose last line is `api.api_exception.APIError: 2000 - ...`, still exit `1`). The
-installed `api.yaml` and `security.yaml` are read even with `-c`, so an invalid one fails `-t` for any file.
+against the built-in defaults, and the installed `api.yaml` is checked against the schema only. The
+installed `api.yaml` and `security.yaml` are read even with `-c`, so an invalid one fails `-t` for any file, with
+the same `Configuration not valid. ERROR: 2000 - ...` line naming the installed file.
 
 ### `wazuh-manager-apid` options
 

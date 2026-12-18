@@ -327,8 +327,10 @@ static void test_list_prints_the_table_and_never_the_secret(void **state) {
     assert_non_null(strstr(s.out_buf, "2027-01-15T08:00:00Z"));
     assert_non_null(strstr(s.out_buf, "  1/3  "));
     assert_non_null(strstr(s.out_buf, "  0/unlimited  "));
-    assert_non_null(strstr(s.out_buf, "  no       ci\n"));
-    assert_non_null(strstr(s.out_buf, "  yes      -\n"));
+    assert_non_null(strstr(s.out_buf, "REVOKED  CREDENTIAL  DESCRIPTION\n"));
+    // Revoked, then whether the token carries a credential (a --no-credential token says "no")
+    assert_non_null(strstr(s.out_buf, "  no       yes         ci\n"));
+    assert_non_null(strstr(s.out_buf, "  yes      no          -\n"));
     assert_null(strstr(s.out_buf, "secret"));
     assert_string_equal(s.err_buf, "");
     streams_free(&s);

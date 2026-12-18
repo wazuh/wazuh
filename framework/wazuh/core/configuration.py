@@ -499,6 +499,8 @@ def get_manager_conf(section: str = None, field: str = None, conf_file: str = No
     Raises
     ------
     WazuhError(1101)
+        The configuration file does not exist.
+    WazuhError(1005)
         The configuration file cannot be read.
     WazuhError(1102)
         Invalid section (not defined by the schema).

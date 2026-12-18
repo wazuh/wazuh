@@ -282,7 +282,10 @@ curl -k -X GET "https://localhost:55000/cluster/nodes?type=worker&pretty=true" \
 
 #### Restart cluster
 
-**`PUT /cluster/restart`** — Restart every cluster node, or those named in `nodes_list`. It answers `202`.
+**`PUT /cluster/restart`** — Restart every cluster node, or those named in `nodes_list`. It answers `202`. The
+`202` says the request was sent, not that the node restarted: on a systemd installation the node checks its
+configuration and credentials after answering, and a refusal leaves it running with the reason in its log
+([Error Handling](#error-handling)).
 
 ```bash
 curl -k -X PUT "https://localhost:55000/cluster/restart?pretty=true" \
@@ -623,7 +626,7 @@ specification's `PermissionDeniedResponse`:
 | 413       | Payload Too Large | Request body too large. The body carries `"error": 413` (the HTTP status, not an error code) |
 | 415       | Unsupported Media Type | A body sent with no `Content-Type` at all carries error `6002`, on every operation that takes a body, the `run_as` login included; `PUT /cluster/{node_id}/configuration` accepts `application/octet-stream`, but a body with no `Content-Type` is still refused there, not read as one. The request validator runs first and reads a body with no `Content-Type` as the operation's first listed type, so a body that also fails the operation's schema answers `400`: `6002` is the answer to an otherwise valid body. A `Content-Type` the operation's specification does not list is refused earlier, by the request validator: the body has only `title` and `detail` (`Unsupported Media Type`), with no Wazuh error code |
 | 417       | Expectation Failed | An `Expect` header other than `100-continue`, on a declared route |
-| 429       | Too Many Requests | Rate limit exceeded (`6001` authenticated, `6005` unauthenticated), or too many logins already being checked, in the login queue or for one user from one client (`6006`) |
+| 429       | Too Many Requests | Rate limit exceeded (`6001` authenticated, `6005` unauthenticated; both carry a `Retry-After` header with the seconds until the limit's minute ends), or too many logins already being checked, in the login queue or for one user from one client (`6006`, no `Retry-After`) |
 | 500       | Internal Error    | Check `logs/api.log`; also a request that exceeded `intervals.request_timeout` without `wait_for_complete=true` (`3021`), or a core daemon that is down (`1017`, below) |
 
 An invalid endpoint or method counts against the same rate limit as a declared route: `max_request_per_minute`
@@ -716,7 +719,8 @@ compare the new one with, so the upload is accepted only from a caller holding `
 the node (`1132` otherwise), with both `upload_configuration` protections allowed (`1127`, `1129` otherwise),
 and a masked cluster key is refused by the schema (`1130`): send the key itself. The protections are read from
 the `api.yaml` of the node that owns the file, as for any upload. A file that does not exist is `1101`, and one
-the service account cannot read is refused with `1019`: both are fixed from a shell. So is a master whose file
+the service account cannot read is refused with `1005` (*Error reading file*, with the reason and the account
+that read it): both are fixed from a shell. So is a master whose file
 is invalid while its `wazuh-manager-clusterd` is down, since the upload needs that daemon and a restart is
 refused by the configuration check.
 

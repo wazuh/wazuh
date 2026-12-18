@@ -89,6 +89,14 @@ Two details worth knowing:
 holds a module whose body is not an object. The empty case is a rejection on purpose: indexing a
 report with no statistics would replace the agent's last good one.
 
+The faults `/stats` and `/config` share are answered with the same body on both, always in the
+`{"error":"<reason>","code":400}` order: `Missing agent id header`, `Agent id header must be a canonical
+agent id`, `Body nests deeper than the allowed limit`, `Malformed JSON body` (the body is not JSON at
+all), the [field bounds](#field-bounds-stats-and-config) reasons and `Report holds bytes that are not
+valid UTF-8`. The reasons about the shape of the body are each route's own: a body that is JSON but not an
+object is `Body must be a JSON object` on `/stats` and `Body must be a JSON object with a "modules"
+member` on `/config`, as are the reasons about `modules`.
+
 Both `/stats` and `/config` also answer `400` to a body that nests objects and arrays more than **256**
 levels deep, counting the root as level 1. This check runs on the raw bytes before parsing, so such a
 body never reaches the indexer. It protects modulesd: the JSON serializer recurses once per level, and a
@@ -333,7 +341,8 @@ The body is a FlatBuffers `Message{FullSession}` (see [Schemas](flatbuffers.md))
 | `MetadataDelta` / `GroupDelta` | *(none)* | Reconciles agent metadata (or group membership) across the agent's already-indexed documents with one update-by-query, guarded by `global_version` so a stale update can never overwrite a newer one. |
 | `MetadataCheck` / `GroupCheck` | *(none)* | Same update, conditioned to touch only documents that differ — a cheap "repair if needed". |
 
-Sessions whose `Start.option` is `VDFirst` or `VDSync` additionally run the vulnerability scanner
+`Start.option` is `Sync`, `VDFirst` or `VDSync`; a value outside that enum is a `400`
+(`Invalid option`) whatever the mode and payload, like a `mode` outside its own. Sessions whose `Start.option` is `VDFirst` or `VDSync` additionally run the vulnerability scanner
 synchronously after their inventory is indexed, and the scan decides the answer (see
 [Architecture](architecture.md)); only `SyncData` sessions scan — a VD-flagged
 `Cleans`/`ChecksumModule` follows the normal path.

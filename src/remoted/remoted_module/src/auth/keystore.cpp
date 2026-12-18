@@ -511,7 +511,7 @@ namespace remoted::auth
                 if (!addressRule)
                 {
                     LOGFN_WARN(logFn(),
-                               "client.keys line %d: the address '%s' registered for agent %u is not a valid address "
+                               "client.keys line %d: the address '%s' registered for agent %03u is not a valid address "
                                "or range; that agent's requests will be rejected until it is fixed.",
                                lineNumber,
                                ip.c_str(),
@@ -528,7 +528,7 @@ namespace remoted::auth
                     // instead of UnknownAgent. But do NOT count it as loaded -- it cannot
                     // authenticate anything, and counting it made a broken entry look healthy.
                     LOGFN_WARN(logFn(),
-                               "client.keys line %d: the key for agent %u does not decode to a valid 32-byte key (64 "
+                               "client.keys line %d: the key for agent %03u does not decode to a valid 32-byte key (64 "
                                "lowercase hex chars); that "
                                "agent's requests will be rejected. Re-enroll it.",
                                lineNumber,

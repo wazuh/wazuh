@@ -336,6 +336,19 @@ async def test_problem_error_handler(title, detail, ext, error_type, mock_reques
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('headers', [None, {'Retry-After': '41'}])
+async def test_problem_error_handler_headers(headers, mock_request):
+    """The headers of the exception are sent with the problem, beside its content type."""
+    exc = ProblemException(status=429, title='Too Many Requests', detail='Slow down', ext={'code': 6001},
+                           headers=headers)
+    response = await problem_error_handler(mock_request, exc)
+
+    assert response.status_code == 429
+    assert response.headers == {'Content-Type': ERROR_CONTENT_TYPE, **(headers or {})}
+    assert json.loads(response.body) == {'title': 'Too Many Requests', 'detail': 'Slow down', 'error': 6001}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('query_param_pretty, expected_detail', [
     ('true', "Unknown Expect"),
     ('false', "Unknown Expect"),

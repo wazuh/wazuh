@@ -485,7 +485,9 @@ const char *wm_control_log_input(const char *input, char *dst, size_t dst_size) 
 size_t wm_control_dispatch(char *command, char **output) {
     char safe_command[WM_CONTROL_LOG_INPUT_SIZE];
     char *args = strchr(command, ' ');
-    if (args) {
+    /* A message that starts with a space has no command for the rest to be the arguments of: it is an
+     * unknown command, logged whole. */
+    if (args && args != command) {
         *args = '\0';
 #ifndef CLIENT
         mtwarn(WM_CONTROL_LOGTAG, "Unexpected arguments for command: '%s'",
@@ -612,6 +614,15 @@ static void *process_control() {
             mterror(WM_CONTROL_LOGTAG, "Received message > %i", MAX_DYN_STR);
             break;
         default:
+            /* The command is the whole message. A NUL byte inside it would end the comparison there, and
+             * "restart\0<anything>" would run as "restart". */
+            if (memchr(buffer, '\0', (size_t)length) != NULL) {
+                char safe_command[WM_CONTROL_LOG_INPUT_SIZE];
+                mterror(WM_CONTROL_LOGTAG, "Unknown command: '%s' followed by a NUL byte",
+                        wm_control_log_input(buffer, safe_command, sizeof(safe_command)));
+                OS_SendUnix(peer, "Err", 0);
+                break;
+            }
             wm_control_dispatch(buffer, &response);
             if (response) {
                 OS_SendUnix(peer, response, 0);

@@ -149,6 +149,42 @@ static void assert_bind_refuses_address(bool tcp, const char *ip, int ipv6) {
     assert_int_equal(errno, EBADF);
 }
 
+/* A failed bind() or listen() reports its own errno: closing the socket (a shutdown() of a descriptor
+ * that is not a connected socket fails too) must not replace it. */
+static void assert_bind_failure_keeps_errno(bool tcp, bool fail_listen, int ipv6) {
+    int fd = open("/dev/null", O_RDONLY);
+    assert_true(fd >= 0);
+
+    will_return(__wrap_socket, fd);
+    if (tcp) {
+        will_return(__wrap_setsockopt, 0);
+    }
+    will_return(__wrap_bind, fail_listen ? 0 : -1);
+    if (fail_listen) {
+        will_return(__wrap_listen, -1);
+    }
+
+    errno = EADDRINUSE;
+    assert_int_equal(tcp ? OS_Bindporttcp(PORT, NULL, ipv6) : OS_Bindportudp(PORT, NULL, ipv6), OS_SOCKTERR);
+    assert_int_equal(errno, EADDRINUSE);
+
+    assert_int_equal(close(fd), -1);
+    assert_int_equal(errno, EBADF);
+}
+
+void test_bind_TCP_port_in_use_keeps_errno(void **state) {
+    (void) state;
+    assert_bind_failure_keeps_errno(true, false, 0);
+    assert_bind_failure_keeps_errno(true, false, 1);
+    assert_bind_failure_keeps_errno(true, true, 0);
+}
+
+void test_bind_UDP_port_in_use_keeps_errno(void **state) {
+    (void) state;
+    assert_bind_failure_keeps_errno(false, false, 0);
+    assert_bind_failure_keeps_errno(false, false, 1);
+}
+
 void test_bind_TCP_port_ipv4_address_on_ipv6_socket(void **state) {
     (void) state;
     assert_bind_refuses_address(true, IPV4, 1);
@@ -1025,6 +1061,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_bind_TCP_port_ipv6, test_setup, test_teardown),
         cmocka_unit_test(test_bind_TCP_port_ipv4_address_on_ipv6_socket),
         cmocka_unit_test(test_bind_TCP_port_ipv6_address_on_ipv4_socket),
+        cmocka_unit_test(test_bind_TCP_port_in_use_keeps_errno),
 
         /* Open a TCP socket */
         cmocka_unit_test_setup_teardown(test_connect_TCP_ipv4, test_setup, test_teardown),
@@ -1062,6 +1099,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_bind_UDP_port_ipv6, test_setup, test_teardown),
         cmocka_unit_test(test_bind_UDP_port_ipv4_address_on_ipv6_socket),
         cmocka_unit_test(test_bind_UDP_port_ipv6_address_on_ipv4_socket),
+        cmocka_unit_test(test_bind_UDP_port_in_use_keeps_errno),
 
         /* Open a UDP socket */
         cmocka_unit_test_setup_teardown(test_connect_UDP_ipv4, test_setup, test_teardown),

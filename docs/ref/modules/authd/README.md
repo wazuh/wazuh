@@ -247,7 +247,7 @@ sudo /var/wazuh-manager/bin/wazuh-manager-authd --create-enrollment-token --addr
 
 The CLI prints the token alone on stdout and, on stderr, its id, endpoint, expiry, pin (when it
 pins rather than embeds the CA) and whether it carries a credential; `--show-token` decodes one offline (argument, `--token-file` or stdin), printing
-its id but not its credential. A relative `--token-file` path is read from the directory the command is run in; when that directory cannot be resolved (it was removed, or the joined path is too long) the path is refused, so give an absolute one. An inline token requires `--show-token=<token>`; a separate positional argument
+its id but not its credential. `--list-enrollment-tokens` prints one row per token — id, endpoint, expiry, uses, and the `REVOKED` and `CREDENTIAL` columns (`no` under `CREDENTIAL` is a `--no-credential` token) — and never the secret. A relative `--token-file` path is read from the directory the command is run in; when that directory cannot be resolved (it was removed, or the joined path is too long) the path is refused, so give an absolute one. An inline token requires `--show-token=<token>`; a separate positional argument
 is not consumed. `--purge-enrollment-tokens` removes dead tokens by default; `--all` also removes
 usable tokens and requires interactive confirmation or `--force`. The server API offers the same
 operations as `POST`/`GET /agents/enrollment-tokens`, `DELETE /agents/enrollment-tokens/{token_id}`
