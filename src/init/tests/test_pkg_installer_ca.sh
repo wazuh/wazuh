@@ -270,8 +270,8 @@ check "explicit system with no anchor aborts" "1" \
       "$(log_count explicit_system_no_anchor "Upgrade failed. <ssl><verification_mode> is explicitly 'system'")"
 check "the upgrade result is 2 under explicit system with no anchor" "2" \
       "$(cat "${WORK}/explicit_system_no_anchor/var/upgrade/upgrade_result" 2>/dev/null)"
-check "that abort offers placing the CA at the anchor" "1" \
-      "$(log_count explicit_system_no_anchor "explicitly 'system'.*place it at ./etc/certs/root-ca.pem and retry")"
+check "that abort offers installing the anchor" "1" \
+      "$(log_count explicit_system_no_anchor "explicitly 'system'.*or install the anchor and retry")"
 check "that abort points back to the hint when openssl is missing" "1" \
       "$(log_count explicit_system_no_anchor "explicitly 'system'.*See the 'No trust anchor' line above")"
 
@@ -299,7 +299,8 @@ check "without openssl the CA is left in var/incoming" "yes" "$(present no_opens
 check "the recovery hint is printed once" "1" "$(log_count no_openssl "wazuh-agent-auth --token-file <file> --certs-only")"
 check "the hint's token command names the address, port and prefix the agent dials" "1" \
       "$(log_count no_openssl "create-enrollment-token --address 127.0.0.1 --port 1517 --prefix wazuh-manager --no-credential")"
-check "the legacy line points back to the hint" "1" "$(log_count no_openssl "See the 'No trust anchor' line above")"
+check "the line that proceeds points back to the hint" "1" \
+      "$(log_count no_openssl "resolves to 'none' .* proceeding. See the 'No trust anchor' line above")"
 
 # Without openssl but with an anchor, the delivered copy is discarded.
 run_case no_openssl_anchor "${LEGACY_CONF}" no 4.14.7 yes
@@ -307,10 +308,57 @@ check "with an anchor, the delivered copy is discarded" "1" "$(log_count no_open
 check "the discarded copy is gone from var/incoming" "no" "$(present no_openssl_anchor var/incoming/root-ca.pem)"
 check "the existing anchor is kept" "yes" "$(present no_openssl_anchor etc/certs/root-ca.pem)"
 
-# A 5.x agent with no anchor aborts at the trust check, pointing back to the hint.
+# A 5.x agent with no anchor proceeds unverified too, pointing back to the hint.
 run_case no_openssl_5x "${LEGACY_CONF}" no 5.0.0 no
-check "a 5.x agent with no anchor aborts and points back to the hint" "1" \
-      "$(log_count no_openssl_5x "Upgrade failed. The system trust store does not verify.*See the 'No trust anchor' line above")"
+check "a 5.x agent with no anchor proceeds and points back to the hint" "1" \
+      "$(log_count no_openssl_5x "resolves to 'none' .* proceeding. See the 'No trust anchor' line above")"
+check "and passes the gates" "1" "$(log_count no_openssl_5x "No package or sources found")"
+
+# With <verification_mode> unset the gate resolves as the agent does: 'full' with an anchor,
+# 'none' without one, and an abort when the marker says the agent held an anchor (4125).
+no_delivery() {
+    rm -f "$1/var/incoming/root-ca.pem"
+}
+with_marker() {
+    no_delivery "$1"
+    mkdir -p "$1/etc/certs"
+    : > "$1/etc/certs/.anchor-committed"
+}
+for version in 4.14.7 5.0.0; do
+    CASE_SETUP=no_delivery run_case "unset_none_${version}" "${LEGACY_CONF}" yes "${version}" no
+    check "${version}, unset, no anchor: proceeds under 'none'" "1" \
+          "$(log_count "unset_none_${version}" "<ssl><verification_mode> is unset and no trust anchor is present, so the upgraded agent resolves to 'none'")"
+    check "${version}, unset, no anchor: the hint names --certs-only" "1" \
+          "$(log_count "unset_none_${version}" "No trust anchor is present.*wazuh-agent-auth --token-file <file> --certs-only")"
+    check "${version}, unset, no anchor: the system trust store is not probed" "0" \
+          "$(log_count "unset_none_${version}" "system trust store")"
+    check "${version}, unset, no anchor: passes the gates" "1" \
+          "$(log_count "unset_none_${version}" "No package or sources found")"
+done
+
+# An unprefixed <endpoint> needs an explicit '/' in the token, or the master writes its own prefix.
+CASE_SETUP=no_delivery run_case unset_none_unprefixed \
+    "$(printf '<ossec_config>\n  <agent>\n    <manager>\n      <endpoint>127.0.0.1/</endpoint>\n    </manager>\n  </agent>\n</ossec_config>\n')" \
+    yes 5.0.0 no
+check "unprefixed endpoint: the token command keeps it unprefixed" "1" \
+      "$(log_count unset_none_unprefixed "create-enrollment-token --address 127.0.0.1 --port 1517 --prefix / --no-credential")"
+
+CASE_SETUP=with_marker run_case unset_marker "${LEGACY_CONF}" yes 5.0.0 no
+check "unset, marker but no anchor: aborts as the agent would refuse to start" "1" \
+      "$(log_count unset_marker "Upgrade failed. <ssl><verification_mode> is unset and no trust anchor is present at ./etc/certs/root-ca.pem, but ./etc/certs/.anchor-committed shows this agent held one")"
+check "the upgrade result is 2 with the marker but no anchor" "2" \
+      "$(cat "${WORK}/unset_marker/var/upgrade/upgrade_result" 2>/dev/null)"
+
+CASE_SETUP=with_marker run_case unset_marker_anchor "${LEGACY_CONF}" yes 5.0.0 yes
+check "unset, marker and anchor: no abort" "0" "$(log_count unset_marker_anchor "Upgrade failed. <ssl>")"
+check "unset, anchor: the system trust store is not probed" "0" \
+      "$(log_count unset_marker_anchor "system trust store")"
+check "unset, anchor: passes the gates" "1" "$(log_count unset_marker_anchor "No package or sources found")"
+
+# Explicit 'none' with the marker and no anchor is what the operator asked for.
+CASE_SETUP=with_marker run_case none_marker "$(ssl_conf '      <verification_mode>none</verification_mode>')" yes 5.0.0 no
+check "explicit none with the marker but no anchor: no abort" "0" "$(log_count none_marker "Upgrade failed. <ssl>")"
+check "explicit none with the marker but no anchor: passes the gates" "1" "$(log_count none_marker "No package or sources found")"
 
 # The snapshot is validated outside var/upgrade, which the wazuh group could write.
 CASE_SETUP=read_only_upgrade_dir run_case snapshot "${LEGACY_CONF}" yes 4.14.7 no
