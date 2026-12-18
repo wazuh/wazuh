@@ -152,7 +152,8 @@ STATIC void* wm_agent_upgrade_listen_messages(__attribute__((unused)) void *arg)
         // Get request string
         char *buffer = NULL;
 
-        os_calloc(OS_MAXSTR, sizeof(char), buffer);
+        // One byte more than the limit, so a request of exactly OS_MAXSTR bytes stays terminated.
+        os_calloc(OS_MAXSTR + 1, sizeof(char), buffer);
         int length;
         switch (length = OS_RecvSecureTCP(peer, buffer, OS_MAXSTR), length) {
         case OS_SOCKTERR:
