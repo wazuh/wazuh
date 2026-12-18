@@ -28,6 +28,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#41991](https://github.com/wazuh/wazuh/issues/41991) | Fixed the Task Manager stop waiting for the HTTP request a worker had in flight: a consumer that did not answer held the `wazuh-manager-modulesd` shutdown until the request timed out. The request is now aborted within about a second of the stop and the task is deferred without spending a retry attempt. |
+| [#42625](https://github.com/wazuh/wazuh/issues/42625) | Fixed the same `IN_IGNORED` re-arm loop as the `client.keys` watcher in the two sibling enrollment watchers of `wazuh-manager-remoted`: the enrollment token store (`TokenKeySource`) and the enrollment password (`PasswordKeySource`) watchers treated the `IN_IGNORED` event queued by their own `inotify_rm_watch()` as watch invalidation and re-armed indefinitely, pinning a CPU core while the file sat untouched. Only genuine content-change events (`IN_MOVE_SELF`/`IN_DELETE_SELF`) re-arm the watch now. |
 
 ### Agent
 
