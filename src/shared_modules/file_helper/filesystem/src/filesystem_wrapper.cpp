@@ -1,5 +1,7 @@
 #include <filesystem_wrapper.hpp>
 
+#include <sys/stat.h>
+
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -222,6 +224,36 @@ namespace file_system
         }
 
         return total;
+    }
+
+    std::optional<int64_t> FileSystemWrapper::last_write_time(const std::filesystem::path& path) const
+    {
+        // Read in whole seconds from stat(): the file clock of std::filesystem has no portable conversion
+        // to system time in C++17, and the value must not drift between scans.
+        if (isLink(path))
+        {
+            return std::nullopt;
+        }
+
+#ifdef _WIN32
+        struct _stat64 info {};
+
+        if (_wstat64(path.c_str(), &info) != 0)
+#else
+        struct stat info {};
+
+        if (::stat(path.c_str(), &info) != 0)
+#endif
+        {
+            return std::nullopt;
+        }
+
+        if (info.st_mtime <= 0)
+        {
+            return std::nullopt;
+        }
+
+        return static_cast<int64_t>(info.st_mtime);
     }
 } // namespace file_system
 // LCOV_EXCL_STOP
