@@ -44,6 +44,7 @@
 #include "loggerHelper.h"
 #include "proc.hpp"
 #include "singleton.hpp"
+#include "sync/caseStash.hpp"
 #include "sync/syncPipeline.hpp"
 #include "vd/IVdScanner.hpp"
 #include "vd/agentInFlightRegistry.hpp"
@@ -303,6 +304,9 @@ namespace invsync
                 {
                     m_syncPipeline->stop();
                 }
+                // Both lanes are joined, so no worker reads or writes it any more: what it holds belongs to the
+                // run that is ending, and the next one starts empty.
+                m_caseStash->clear();
                 // Destroyed only once BOTH are joined: a pipeline worker still finishing releases its agents through
                 // the registry, whose listeners include the scan lane's (it captures the lane's `this`).
                 m_vdScanLane.reset();
@@ -442,6 +446,12 @@ namespace invsync
         {
             std::lock_guard<std::mutex> lock(m_lifecycleMutex);
             m_vdScannerFactory = std::move(factory);
+        }
+
+        /// TEST-ONLY. The annotation stash the facade owns for its whole lifetime.
+        std::shared_ptr<invsync::sync::CaseStash> caseStashForTests() const
+        {
+            return m_caseStash;
         }
 
         /// TEST-ONLY. Forces one retry attempt synchronously instead of waiting out the real 60 s
@@ -1221,6 +1231,7 @@ namespace invsync
             std::size_t laneWorkers {1};
             VdScannerFactory scannerFactory;
             bool vdConfiguredEnabled {false};
+            std::shared_ptr<invsync::sync::CaseStash> caseStash;
             std::uint64_t generation {0};
             bool needClient {false};
             bool needWriter {false};
@@ -1246,6 +1257,8 @@ namespace invsync
                 }
 
                 generation = m_startGeneration;
+                // The facade's one stash, copied so both lanes -- built now or on a retry -- share it.
+                caseStash = m_caseStash;
 
                 // Resolved once per attempt and kept, so the failure path can name the actual path
                 // without rebuilding the configuration (and so the two can never disagree).
@@ -1362,6 +1375,9 @@ namespace invsync
                                                       budgets,
                                                       inventorySpec.retry,
                                                       INDEXER_PAGE_DEADLINE};
+                // Every adapter restores from the facade's one stash and counts in its registry.
+                adapterOptions.caseStash = caseStash;
+                adapterOptions.metrics = m_metricsManager;
                 if (indexerRuntime != nullptr)
                 {
                     // settleAbandoned()'s bound (requestTimeout + 5 s) and its cut on the runtime's shutdown.
@@ -1508,7 +1524,8 @@ namespace invsync
                                                                                  std::move(connectors),
                                                                                  pipelineClusterName,
                                                                                  m_agentRegistry,
-                                                                                 m_metricsManager);
+                                                                                 m_metricsManager,
+                                                                                 caseStash);
                         }))
                 {
                     return;
@@ -1538,7 +1555,8 @@ namespace invsync
                                                                              std::move(connectors),
                                                                              m_agentRegistry,
                                                                              pipelineClusterName,
-                                                                             m_metricsManager);
+                                                                             m_metricsManager,
+                                                                             caseStash);
                         }))
                 {
                     return;
@@ -1758,6 +1776,10 @@ namespace invsync
         mutable std::mutex m_transportDiagMutex;
         std::weak_ptr<wazuh::uds_http::IUdsHttpServer> m_transportDiagTarget;
         bool m_transportPullsRegistered {false};
+
+        /// The annotation stash both lanes' processors share: one for the facade's lifetime, never per start
+        /// attempt, so a start retried after one lane failed reuses it. stop() clears it once both lanes are joined.
+        const std::shared_ptr<invsync::sync::CaseStash> m_caseStash {std::make_shared<invsync::sync::CaseStash>()};
 
         /**
          * @brief What the indexer_client pull metrics read: the Client WEAKLY, a copy of the

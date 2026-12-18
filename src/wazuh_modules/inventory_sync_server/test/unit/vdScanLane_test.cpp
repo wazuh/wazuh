@@ -10,6 +10,7 @@
 
 #include "vd/vdScanLane.hpp"
 
+#include "sync/caseStash.hpp"
 #include "sync/fullSessionValidator.hpp"
 #include "sync/syncPipeline.hpp"
 #include "testIndexerConnectorFakes.hpp"
@@ -1529,4 +1530,46 @@ TEST(VdScanLaneTest, StoppedScannerOnDemandIs503)
     EXPECT_EQ(2, fixture.scanner->agentScans.load());
     EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events))
         << "only the session indexes: an on-demand scan has no inventory";
+}
+
+TEST(VdScanLaneTest, DeleteItemDropsStashEntry)
+{
+    constexpr auto INDEX {"wazuh-states-inventory-packages"};
+    constexpr auto ELEMENT_ID {"test-cluster_001_doc-1"};
+    auto stash = std::make_shared<invsync::sync::CaseStash>();
+    {
+        auto walk = stash->beginCapture("001", INDEX);
+        ASSERT_EQ(invsync::sync::CaseStash::AddResult::Kept, walk.add(ELEMENT_ID, R"({"status":"closed"})"));
+        stash->publish(std::move(walk));
+    }
+    ASSERT_TRUE(stash->find("001", INDEX, ELEMENT_ID).has_value());
+
+    auto events = std::make_shared<ConnectorEvents>();
+    auto lane = std::make_shared<VdScanLane>(VdScanLaneConfig {},
+                                             std::make_shared<FakeVdScanner>(events),
+                                             std::vector<std::shared_ptr<invsync::indexer::IIndexerConnectorSync>> {
+                                                 std::make_shared<FakeIndexerConnectorSync>(events, "sync")},
+                                             std::make_shared<AgentInFlightRegistry>(),
+                                             CLUSTER,
+                                             nullptr,
+                                             stash);
+
+    SessionSpec spec;
+    spec.option = invsync::test::fb::Option_VDFirst;
+    ValueSpec deletion;
+    deletion.operation = invsync::test::fb::Operation_Delete;
+    deletion.id = "doc-1";
+    auto responder = std::make_shared<FutureResponder>();
+    ASSERT_EQ(VdScanLane::Admission::Accepted,
+              lane->tryEnqueue(makeItem(invsync::test::buildSyncDataSession(spec, {deletion}), responder)));
+
+    EXPECT_EQ(200, responder->get().status);
+    const auto ops = events->syncOps();
+    ASSERT_EQ(2U, ops.size());
+    // The lane indexes the session before it scans.
+    EXPECT_EQ("bulkDelete", std::get<0>(ops[0]));
+    EXPECT_EQ("scan", std::get<0>(ops[1]));
+    EXPECT_FALSE(stash->find("001", INDEX, ELEMENT_ID).has_value());
+    EXPECT_EQ(0U, stash->stats().entries);
+    lane->stop();
 }

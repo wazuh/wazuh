@@ -107,6 +107,23 @@ INVSYNC_SCALARS: tuple[tuple[str, str], ...] = (
     ("sync.bulk.flushes", "bulk_flushes"),
     ("sync.bulk.sessions.total", "bulk_sessions_total"),
     ("sync.bulk.bytes.total", "bulk_bytes_total"),
+    # The wazuh.case annotations kept across a clean (the case stash). Counters, except
+    # entries/bytes/expired, which are levels the module sets after every clean and agent
+    # deletion -- between two cleans they do not move, so read them next to the clean counts.
+    ("sync.case_stash.captures.failed", "case_stash_captures_failed"),
+    ("sync.case_stash.captures.incomplete.time", "case_stash_captures_incomplete_time"),
+    ("sync.case_stash.captures.incomplete.cursor", "case_stash_captures_incomplete_cursor"),
+    ("sync.case_stash.captures.incomplete.cap", "case_stash_captures_incomplete_cap"),
+    ("sync.case_stash.captures.incomplete.size", "case_stash_captures_incomplete_size"),
+    ("sync.case_stash.captures.incomplete.rejected", "case_stash_captures_incomplete_rejected"),
+    ("sync.case_stash.captures.skipped", "case_stash_captures_skipped"),
+    ("sync.case_stash.entries.oversize", "case_stash_entries_oversize"),
+    ("sync.case_stash.entries", "case_stash_entries"),
+    ("sync.case_stash.bytes", "case_stash_bytes"),
+    ("sync.case_stash.expired", "case_stash_expired"),
+    ("sync.case_stash.restores.applied", "case_stash_restores_applied"),
+    ("sync.case_stash.restores.settled", "case_stash_restores_settled"),
+    ("sync.case_stash.restores.skipped", "case_stash_restores_skipped"),
     ("vd.lane.depth", "vd_lane_depth"),
     ("vd.scans.ok", "vd_scans_ok"),
     ("vd.scans.failed", "vd_scans_failed"),
@@ -131,6 +148,7 @@ INVSYNC_SCALARS: tuple[tuple[str, str], ...] = (
 INVSYNC_HISTOGRAMS: tuple[tuple[str, str], ...] = (
     ("sync.session.duration.bulk", "session_duration_bulk"),
     ("sync.session.duration.immediate", "session_duration_immediate"),
+    ("sync.case_stash.capture.duration", "case_stash_capture_duration"),
     ("vd.lane.time", "vd_lane_time"),
     ("vd.scan.duration", "vd_scan_duration"),
 )

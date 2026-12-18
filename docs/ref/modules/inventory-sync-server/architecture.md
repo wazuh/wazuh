@@ -143,6 +143,18 @@ Sessions divide into two scheduling kinds:
   worker **cuts the open batch** — flushes and answers it — because an immediate session's
   effects (deletes, a checksum read) must not overtake bulk writes of an EARLIER session of the
   same agent. The checksum reads ask the indexer for `allow_partial_search_results=false`.
+  A clean runs in three steps per agent: it first settles the worker's writes still on the wire (so
+  the result of an earlier upsert is known before anything is read), then reads the `wazuh.case`
+  annotations of the agent's documents in each index into the manager's in-memory stash (a point in
+  time on that index), and then deletes the index's documents. While the stash keeps any annotation,
+  every upsert is staged with the agent's id: when the stash has a live annotation for that agent,
+  index and final `_id`, the write carries it as a value the indexer stores only if the write
+  **creates** the document (a full resync's resend), and the item's result (created, updated, noop,
+  or a refusal for size) drops the kept copy; a failed or unread result leaves it until a later
+  result or its expiry. A document that does not fit the bulk limit with the annotation is retried
+  without it (a versioned one stays a scripted update, and the retry can still be refused).
+  `wazuh-states-vulnerabilities` is cleaned without a read. The limits are listed in the
+  [API reference](api-reference.md).
 
 The `200` contract is strict on purpose: it is only sent after the sessions' operations were
 confirmed by the indexer, so "the agent saw 200" always means "the indexer accepted the data".

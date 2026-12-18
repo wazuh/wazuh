@@ -88,7 +88,9 @@ namespace indexer_client::detail::write
     /// bulk.maxBytes is encoded in its plain `index` form (WriteMode::Replace, the same body moved in with its
     /// capacity, no retry_on_conflict) and `plain` is set. The original op is validated first (its index, `_id`, tag,
     /// policy and paths, then its body): an invalid one fails exactly as encode() fails it, never replaced. Any other
-    /// op — versioned, or one that fits as a script — is encode()'s. A plain form that does not fit bulk.maxBytes or
+    /// op — versioned, one with WriteMode::createValues (its plain form would lose them: it is encoded as a script with
+    /// no size probe and, too large, refused PayloadTooLarge by the bucket), or one that fits as a script — is
+    /// encode()'s. A plain form that does not fit bulk.maxBytes or
     /// the quota either is refused by the bucket (PayloadTooLarge) as the scripted one would be. Only an Index +
     /// ReplacePreserving op whose size bound (body, source, index, escaped `_id`, paths and frames) exceeds
     /// bulk.maxBytes pays for the size probe. The caller counts the fallback (Bucket::notePreservingFallback) only

@@ -113,3 +113,34 @@ TEST(ChunkingTest, FallbackChargeCoversSpareCapacity)
     tight.mode = preserving.mode;
     EXPECT_GT(estimateCharge(tight, RESERVE), 64U + 3U + 2U + RESERVE + 1024U);
 }
+
+TEST(ChunkingTest, CreateValueEstimate)
+{
+    // `,"create":[` + the values + a comma between two + `]`; nothing without values.
+    EXPECT_EQ(0U, createValuesSize({}));
+    EXPECT_EQ(11U + 7U + 1U, createValuesSize({R"({"a":1})"}));
+    EXPECT_EQ(11U + 1U + 1U + 3U + 1U, createValuesSize({"1", "[2]"}));
+
+    // Index + {wazuh.case} with one value: frame 64 + index 3 + id 2 + reserve + preserving frame 1024 + the framed
+    // path (2 + 5 + 10 + 2 = 19) + the create statement 125 + the framed value (11 + 7 + 1 = 19) + the body once (2).
+    auto index = op(Op::Kind::Index, "idx", "id", "{}");
+    index.mode.kind = WriteMode::Kind::ReplacePreserving;
+    index.mode.preservedPaths = {"wazuh.case"};
+    index.mode.createValues = {R"({"a":1})"};
+    EXPECT_EQ(64U + 3U + 2U + RESERVE + 1024U + 19U + 125U + 19U + 2U, estimateCharge(index, RESERVE));
+    auto withoutValues = index;
+    withoutValues.mode.createValues.clear();
+    EXPECT_EQ(estimateCharge(withoutValues, RESERVE) + 125U + 19U, estimateCharge(index, RESERVE));
+
+    // IndexVersionedScript (version 42) + {a, b} with two values: + version 2, paths 2 + 6 + 6 = 14, values 17.
+    auto versioned = op(Op::Kind::IndexVersionedScript, "idx", "id", "{}", "42");
+    versioned.mode.kind = WriteMode::Kind::ReplacePreserving;
+    versioned.mode.preservedPaths = {"a", "b"};
+    versioned.mode.createValues = {"1", "[2]"};
+    EXPECT_EQ(64U + 3U + 2U + RESERVE + 1024U + 2U + 14U + 125U + 17U + 2U, estimateCharge(versioned, RESERVE));
+
+    // Index keeps the larger of the scripted bound and the plain charge: a body with 64 KiB of spare capacity.
+    auto slack = index;
+    slack.body.reserve(64 * 1024);
+    EXPECT_EQ(64U + 3U + 2U + RESERVE + slack.body.capacity() + 1U, estimateCharge(slack, RESERVE));
+}

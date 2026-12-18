@@ -19,10 +19,12 @@
 
 #include "indexer/IIndexerConnectorSync.hpp"
 #include "indexer/indexerFactories.hpp"
+#include "sync/caseStash.hpp"
 #include "vd/IVdScanner.hpp"
 
 #include <functional>
 #include <memory>
+#include <string>
 
 namespace invsync::test_hooks
 {
@@ -66,6 +68,15 @@ namespace invsync::test_hooks
 
     /// Runs one indexer-health poll synchronously, as the worker's heartbeat would.
     EXPORTED void pollIndexerHealthForTests();
+
+    /// The annotation stash the facade owns (the same object across start attempts and start()/stop() cycles).
+    EXPORTED std::shared_ptr<invsync::sync::CaseStash> caseStashForTests();
+
+    /// Makes one entry visible in that stash: beginCapture(), add() and publish() of it. Whether add() kept it.
+    EXPORTED bool seedCaseStashForTests(const std::string& agentId,
+                                        const std::string& index,
+                                        const std::string& id,
+                                        std::string value);
 
 } // namespace invsync::test_hooks
 
