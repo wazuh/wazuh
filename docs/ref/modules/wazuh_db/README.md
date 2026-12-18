@@ -161,7 +161,7 @@ global backup restore {"snapshot":"global.db-backup-2026-09-30-03:00:00.gz","sav
 > field is rejected with `err Invalid JSON data, near '…'`. An `id` below `1` (`0` is the manager, which has
 > no row) is rejected with `err Invalid JSON data, 'id' must be greater than 0`, and a `name` longer than
 > 128 bytes — the bound of every path that names an agent — with
-> `err Invalid JSON data, 'name' must not exceed 128 characters`; nothing is inserted.
+> `err Invalid JSON data, 'name' must not exceed 128 bytes`; nothing is inserted.
 
 > **Note on `set-agent-credentials`:** the query `wazuh-manager-authd` issues when an agent re-enrolls with its
 > re-enrollment secret (a `wazuh-enroll+jwt` bearer whose `kid` is its own id): the row keeps its `id` and gains

@@ -519,8 +519,8 @@ void test_wdb_parse_global_insert_agent_name_too_long(void **state)
     snprintf(query, sizeof(query), "global insert-agent {\"id\":1,\"name\":\"%s\",\"date_add\":123}", name);
 
     assert_insert_agent_refused(data, query,
-                                "Global DB Invalid agent name when inserting agent: longer than 128 characters.",
-                                "err Invalid JSON data, 'name' must not exceed 128 characters");
+                                "Global DB Invalid agent name when inserting agent: longer than 128 bytes.",
+                                "err Invalid JSON data, 'name' must not exceed 128 bytes");
 }
 
 void test_wdb_parse_global_insert_agent_name_at_limit(void **state)

@@ -92,6 +92,7 @@ struct group *w_getgrgid(gid_t gid, struct group *grp,  char *buf, int buflen) {
 
 uid_t Privsep_GetUser(const char *name)
 {
+    const int entry_errno = errno;
     long int len =  sysconf(_SC_GETPW_R_SIZE_MAX);
     len = len > 0 ? len : 1024;
     struct passwd pw = { .pw_name = NULL };
@@ -111,15 +112,16 @@ uid_t Privsep_GetUser(const char *name)
     pw_uid = result ? result->pw_uid : (uid_t)OS_INVALID;
     os_free(buffer);
 
-    if (result == NULL) {
-        errno = lookup_errno;
-    }
+    /* A lookup that succeeds leaves errno as it found it: the callers look up the user, then the group,
+     * and read errno once for both, so the second lookup must not erase the reason of the first. */
+    errno = result ? entry_errno : lookup_errno;
 
     return pw_uid;
 }
 
 gid_t Privsep_GetGroup(const char *name)
 {
+    const int entry_errno = errno;
     struct group grp = { .gr_name = NULL };
     long int len = sysconf(_SC_GETGR_R_SIZE_MAX);
     len = len > 0 ? len : 1024;
@@ -139,9 +141,7 @@ gid_t Privsep_GetGroup(const char *name)
     gr_gid = result ? result->gr_gid : (uid_t)OS_INVALID;
     os_free(buffer);
 
-    if (result == NULL) {
-        errno = lookup_errno;
-    }
+    errno = result ? entry_errno : lookup_errno;
 
     return gr_gid;
 }

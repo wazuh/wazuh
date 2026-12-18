@@ -93,7 +93,9 @@ The faults `/stats` and `/config` share are answered with the same body on both,
 `{"error":"<reason>","code":400}` order: `Missing agent id header`, `Agent id header must be a canonical
 agent id`, `Body nests deeper than the allowed limit`, `Malformed JSON body` (the body is not JSON at
 all), the [field bounds](#field-bounds-stats-and-config) reasons and `Report holds bytes that are not
-valid UTF-8`. The reasons about the shape of `modules` are each route's own.
+valid UTF-8`. The reasons about the shape of the body are each route's own: a body that is JSON but not an
+object is `Body must be a JSON object` on `/stats` and `Body must be a JSON object with a "modules"
+member` on `/config`, as are the reasons about `modules`.
 
 Both `/stats` and `/config` also answer `400` to a body that nests objects and arrays more than **256**
 levels deep, counting the root as level 1. This check runs on the raw bytes before parsing, so such a

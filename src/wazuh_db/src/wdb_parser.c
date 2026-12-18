@@ -672,8 +672,8 @@ int wdb_parse_global_insert_agent(wdb_t * wdb, char * input, char * output) {
             }
 
             if (strlen(name) > WDB_MAX_AGENT_NAME_LEN) {
-                mdebug1("Global DB Invalid agent name when inserting agent: longer than %d characters.", WDB_MAX_AGENT_NAME_LEN);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, 'name' must not exceed %d characters", WDB_MAX_AGENT_NAME_LEN);
+                mdebug1("Global DB Invalid agent name when inserting agent: longer than %d bytes.", WDB_MAX_AGENT_NAME_LEN);
+                snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, 'name' must not exceed %d bytes", WDB_MAX_AGENT_NAME_LEN);
                 cJSON_Delete(agent_data);
                 return OS_INVALID;
             }

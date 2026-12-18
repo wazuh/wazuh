@@ -63,6 +63,29 @@ static void test_GetGroup_failure(void ** state) {
     assert_int_equal(errno, ENOENT);
 }
 
+static void test_GetUser_failure_then_GetGroup_success(void ** state) {
+    // The daemons look up the user, then the group, and read errno once for both
+    will_return(__wrap_sysconf, 1024);
+    will_return(__wrap_sysconf, 1024);
+    errno = 0;
+    uid_t uid = Privsep_GetUser("other");
+    gid_t gid = Privsep_GetGroup("wazuh");
+    assert_int_equal(uid, (uid_t)-1);
+    assert_int_equal(gid, 1000);
+    assert_int_equal(errno, ENOENT);
+}
+
+static void test_GetUser_success_then_GetGroup_failure(void ** state) {
+    will_return(__wrap_sysconf, 1024);
+    will_return(__wrap_sysconf, 1024);
+    errno = 0;
+    uid_t uid = Privsep_GetUser("wazuh");
+    gid_t gid = Privsep_GetGroup("other");
+    assert_int_equal(uid, 1000);
+    assert_int_equal(gid, (gid_t)-1);
+    assert_int_equal(errno, ENOENT);
+}
+
 static void expect_getrlimit(const struct rlimit *inherited, int ret) {
     expect_value(__wrap_getrlimit, resource, RLIMIT_NOFILE);
     will_return(__wrap_getrlimit, inherited);
@@ -140,6 +163,8 @@ int main() {
         cmocka_unit_test(test_GetGroup_success),
         cmocka_unit_test(test_GetGroup_success_extend),
         cmocka_unit_test(test_GetGroup_failure),
+        cmocka_unit_test(test_GetUser_failure_then_GetGroup_success),
+        cmocka_unit_test(test_GetUser_success_then_GetGroup_failure),
         cmocka_unit_test(test_raise_nofile_hard_allows_target),
         cmocka_unit_test(test_raise_nofile_hard_unlimited),
         cmocka_unit_test(test_raise_nofile_hard_below_target),
