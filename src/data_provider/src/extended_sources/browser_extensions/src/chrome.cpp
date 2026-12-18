@@ -150,7 +150,7 @@ namespace chrome
 
             std::string messagesContent;
 
-            if (!browser_extensions::readRegularFile(messagesFilePath, messagesContent, m_currentOwnerUid))
+            if (!browser_extensions::readRegularFile(messagesFilePath, messagesContent, m_currentOwner))
             {
                 return;
             }
@@ -404,7 +404,7 @@ namespace chrome
 
         std::string preferencesContent;
 
-        if (!browser_extensions::readRegularFile(preferencesFilePath, preferencesContent, m_currentOwnerUid))
+        if (!browser_extensions::readRegularFile(preferencesFilePath, preferencesContent, m_currentOwner))
         {
             return ChromeExtensionList();
         }
@@ -464,7 +464,7 @@ namespace chrome
 
                 if (Utils::existsDir(extensionPath) &&
                         (!insideProfile || browser_extensions::isPlainDirectoryChain(extensionsDir, relativePath)) &&
-                        browser_extensions::readRegularFile(manifestPath, manifestContent, m_currentOwnerUid))
+                        browser_extensions::readRegularFile(manifestPath, manifestContent, m_currentOwner))
                 {
                     ChromeExtension extension;
 
@@ -519,8 +519,8 @@ namespace chrome
         std::string preferencesContent;
         std::string extraPreferencesContent;
 
-        if (!browser_extensions::readRegularFile(preferencesFilePath, preferencesContent, m_currentOwnerUid) ||
-                !browser_extensions::readRegularFile(securePreferencesFilePath, extraPreferencesContent, m_currentOwnerUid))
+        if (!browser_extensions::readRegularFile(preferencesFilePath, preferencesContent, m_currentOwner) ||
+                !browser_extensions::readRegularFile(securePreferencesFilePath, extraPreferencesContent, m_currentOwner))
         {
             return "";
         }
@@ -631,7 +631,7 @@ namespace chrome
 
                 std::string manifestContent;
 
-                if (browser_extensions::readRegularFile(manifestPath, manifestContent, m_currentOwnerUid))
+                if (browser_extensions::readRegularFile(manifestPath, manifestContent, m_currentOwner))
                 {
                     ChromeExtension extension;
 
@@ -744,7 +744,11 @@ namespace chrome
             }
 
             m_currentUid = m_chromeExtensionsWrapper->getUserId(user);
-            m_currentOwnerUid = m_currentUid.empty() ? browser_extensions::homeDirectoryOwner(userHomePath) : m_currentUid;
+#ifdef _WIN32
+            m_currentOwner = m_chromeExtensionsWrapper->getProfileOwner(userHomePath);
+#else
+            m_currentOwner = m_currentUid.empty() ? browser_extensions::homeDirectoryOwner(userHomePath) : m_currentUid;
+#endif
 
 #if defined(_WIN32) || defined(_WIN64)
 

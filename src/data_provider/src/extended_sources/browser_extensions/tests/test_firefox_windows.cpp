@@ -12,6 +12,7 @@
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 #include "filesystemHelper.h"
+#include "windows_owner_helper.hpp"
 
 class MockBrowserExtensionsWrapper : public IBrowserExtensionsWrapper
 {
@@ -19,6 +20,8 @@ class MockBrowserExtensionsWrapper : public IBrowserExtensionsWrapper
         MOCK_METHOD(std::string, getApplicationsPath, (), (override));
         MOCK_METHOD(std::string, getHomePath, (), (override));
         MOCK_METHOD(std::string, getUserId, (std::string), (override));
+        MOCK_METHOD(std::string, getProfileOwnerSid, (const std::string&), (override));
+        MOCK_METHOD(bool, isAdministrator, (const std::string&), (override));
 };
 
 TEST(FirefoxAddonsTests, NumberOfExtensions)
@@ -28,6 +31,8 @@ TEST(FirefoxAddonsTests, NumberOfExtensions)
 
     EXPECT_CALL(*mockAddonsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
     EXPECT_CALL(*mockAddonsWrapper, getUserId(::testing::StrEq("mock-user"))).WillRepeatedly(::testing::Return("123"));
+    EXPECT_CALL(*mockAddonsWrapper, getProfileOwnerSid(::testing::_)).WillRepeatedly(::testing::Return(fixtureOwnerSid(mockHomePath)));
+    EXPECT_CALL(*mockAddonsWrapper, isAdministrator(::testing::_)).WillRepeatedly(::testing::Return(false));
 
     FirefoxAddonsProvider firefoxAddonsProvider(mockAddonsWrapper);
     nlohmann::json extensionsJson = firefoxAddonsProvider.collect();
@@ -41,6 +46,8 @@ TEST(FirefoxAddonsTests, CollectReturnsExpectedJson)
 
     EXPECT_CALL(*mockAddonsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
     EXPECT_CALL(*mockAddonsWrapper, getUserId(::testing::StrEq("mock-user"))).WillRepeatedly(::testing::Return("123"));
+    EXPECT_CALL(*mockAddonsWrapper, getProfileOwnerSid(::testing::_)).WillRepeatedly(::testing::Return(fixtureOwnerSid(mockHomePath)));
+    EXPECT_CALL(*mockAddonsWrapper, isAdministrator(::testing::_)).WillRepeatedly(::testing::Return(false));
 
     FirefoxAddonsProvider firefoxAddonsProvider(mockAddonsWrapper);
     nlohmann::json extensionsJson = firefoxAddonsProvider.collect();
@@ -65,4 +72,18 @@ TEST(FirefoxAddonsTests, CollectReturnsExpectedJson)
             EXPECT_EQ(jsonElement["visible"], true);
         }
     }
+}
+
+TEST(FirefoxAddonsTests, FilesOfAnotherAccountAreNotRead)
+{
+    auto mockAddonsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
+    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "windows");
+
+    EXPECT_CALL(*mockAddonsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
+    EXPECT_CALL(*mockAddonsWrapper, getUserId(::testing::StrEq("mock-user"))).WillRepeatedly(::testing::Return("123"));
+    EXPECT_CALL(*mockAddonsWrapper, getProfileOwnerSid(::testing::_)).WillRepeatedly(::testing::Return(OTHER_ACCOUNT_SID));
+    EXPECT_CALL(*mockAddonsWrapper, isAdministrator(::testing::_)).WillRepeatedly(::testing::Return(false));
+
+    FirefoxAddonsProvider firefoxAddonsProvider(mockAddonsWrapper);
+    EXPECT_EQ(firefoxAddonsProvider.collect().size(), static_cast<size_t>(0));
 }
