@@ -700,7 +700,7 @@ namespace remoted::control
                                                                            std::vector<Task> tasks) mutable
                 {
                     // DEBUG1: taskClient.cpp already reports every reachable cause (timeout,
-                    // connect/IO, bad status, malformed body, queue full) at WARN or ERROR on its
+                    // connect/IO, bad status, malformed body, queue full) at WARN on its
                     // own, with more specific detail than this generic line could add -- warning
                     // here too would just double the log line for the same event. Stopping is
                     // excluded because a clean shutdown drain isn't a failure at all: it stays at
