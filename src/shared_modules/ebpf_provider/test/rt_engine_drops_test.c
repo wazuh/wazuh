@@ -47,7 +47,10 @@
 #include <unistd.h>
 
 #define SKIP_EXIT 77
-#define EVENTS_PER_CHILD 4000 /* an unpolled ring holds ~675 of these records */
+/* An unpolled 8 MiB ring holds ~29,000 of these records: 144 bytes of fixed
+ * fields plus the three paths, which are short here. Two children at this
+ * count overflow it about three times over. */
+#define EVENTS_PER_CHILD 40000
 #define MAX_REPORTED 64
 
 static int g_failures = 0;

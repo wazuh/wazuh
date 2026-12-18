@@ -1,6 +1,11 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 #include "ebpf_mock_utils.hpp"
@@ -20,6 +25,21 @@ static int fail_action;
 static time_t fake_time;
 static std::atomic<bool> shutdown_requested;
 static std::atomic<bool> polling_active;
+static std::vector<std::vector<std::string>> dir_filter_calls;
+static std::vector<std::string> open_dir_filter;
+static int dir_filter_result;
+
+static std::vector<std::string> collect_dirs(const char* const* paths)
+{
+    std::vector<std::string> dirs;
+
+    for (size_t i = 0; paths && paths[i]; i++)
+    {
+        dirs.emplace_back(paths[i]);
+    }
+
+    return dirs;
+}
 
 class EbpfWhodataTest : public ::testing::Test
 {
@@ -32,6 +52,9 @@ class EbpfWhodataTest : public ::testing::Test
             abi_major = RT_ABI_MAJOR;
             shutdown_requested = false;
             polling_active = false;
+            dir_filter_calls.clear();
+            open_dir_filter.clear();
+            dir_filter_result = 0;
             MockFimebpf::mock_loggingFunction = mock_loggingFunction;
             MockFimebpf::mock_abspath = mock_abspath;
             MockFimebpf::mock_fim_conf = mock_fim_conf_success;
@@ -55,8 +78,18 @@ class EbpfWhodataTest : public ::testing::Test
                 EXPECT_EQ(filter->skip_mask, 0u);
                 EXPECT_EQ(filter->name_filter, nullptr);
                 EXPECT_EQ(filter->parent_dir_filter, nullptr);
+                open_dir_filter = collect_dirs(filter->dir_filter);
                 EXPECT_NE(filter->log, nullptr);
                 return reinterpret_cast<rt_handle_t>(1);
+            };
+            /* Always stubbed, never left as the real symbol: the directory set
+             * outlives one test, so a later healthcheck would otherwise push it
+             * through the real engine with this fixture's fake handle. */
+            rt_engine_api.set_dir_filter = [](rt_handle_t handle, const char* const* paths)
+            {
+                EXPECT_EQ(handle, reinterpret_cast<rt_handle_t>(1));
+                dir_filter_calls.push_back(collect_dirs(paths));
+                return dir_filter_result;
             };
             rt_engine_api.close = [](rt_handle_t handle)
             {
@@ -132,6 +165,46 @@ TEST_F(EbpfWhodataTest, OpensOnceAndHandsOffToPollingBeforeClose)
     EXPECT_EQ(closes, 1);
     EXPECT_EQ(polls, 5);
     EXPECT_EQ(ebpf_whodata(), 1);
+}
+
+TEST_F(EbpfWhodataTest, ReleasesAgedEventWhilePollsStayBusy)
+{
+    ASSERT_EQ(ebpf_whodata_healthcheck(), 0);
+    static std::mutex delivered_mutex;
+    static std::condition_variable delivered_cv;
+    static bool delivered;
+    delivered = false;
+    fimebpf::instance().m_get_user = mock_get_user;
+    fimebpf::instance().m_get_group = mock_get_group;
+    fimebpf::instance().m_fim_whodata_event = [](whodata_evt* event)
+    {
+        std::lock_guard<std::mutex> lock(delivered_mutex);
+        EXPECT_STREQ(event->path, "/aged");
+        delivered = true;
+        delivered_cv.notify_one();
+    };
+    rt_engine_api.poll = [](rt_handle_t, rt_sink_fn sink, void* ctx, int)
+    {
+        if (polls++ == 4)
+        {
+            rt_file_event event {};
+            strcpy(event.filename, "/aged");
+            event.event_type = RT_EV_FILE_UNLINK;
+            event.op_id = 41;
+            sink(&event, ctx);
+            std::this_thread::sleep_for(std::chrono::milliseconds(550));
+        }
+        else
+        {
+            std::unique_lock<std::mutex> lock(delivered_mutex);
+            EXPECT_TRUE(delivered_cv.wait_for(lock, std::chrono::seconds(2), [] { return delivered; }));
+            shutdown_requested = true;
+        }
+        return 1;
+    };
+
+    EXPECT_EQ(ebpf_whodata(), 0);
+    EXPECT_EQ(polls, 6);
 }
 
 TEST_F(EbpfWhodataTest, RefusesAbiMajorMismatchBeforeOpening)
@@ -257,4 +330,77 @@ TEST_F(EbpfWhodataTest, QueuedProbeRecordCannotSatisfyNextAction)
     EXPECT_EQ(ebpf_whodata_healthcheck(), 1);
     EXPECT_EQ(closes, 1);
     EXPECT_EQ(access("/tmp/p4-ebpf-hc", F_OK), -1);
+}
+
+TEST_F(EbpfWhodataTest, OpensWithTheProbePathAsTheOnlyMonitoredDirectory)
+{
+    ASSERT_EQ(ebpf_whodata_healthcheck(), 0);
+    EXPECT_EQ(open_dir_filter, (std::vector<std::string> {"/tmp/p4-ebpf-hc"}));
+    shutdown_requested = true;
+    EXPECT_EQ(ebpf_whodata(), 0);
+}
+
+TEST_F(EbpfWhodataTest, PushesMonitoredDirectoriesToTheLiveEngine)
+{
+    ASSERT_EQ(ebpf_whodata_healthcheck(), 0);
+    dir_filter_calls.clear();
+
+    char a[] = "/etc";
+    char b[] = "";
+    char c[] = "/usr/bin";
+    char* paths[] = {a, b, c, nullptr};
+    fimebpf_set_monitored_dirs(paths);
+
+    // The empty path a broken symbolic link leaves behind would match every path as a prefix.
+    ASSERT_EQ(dir_filter_calls.size(), 1u);
+    EXPECT_EQ(dir_filter_calls[0], (std::vector<std::string> {"/etc", "/usr/bin"}));
+
+    shutdown_requested = true;
+    EXPECT_EQ(ebpf_whodata(), 0);
+}
+
+TEST_F(EbpfWhodataTest, ReappliesTheDirectoriesWhenTheEngineIsOpened)
+{
+    char a[] = "/etc";
+    char* paths[] = {a, nullptr};
+    fimebpf_set_monitored_dirs(paths);
+    // No engine yet: the set is remembered, not pushed.
+    EXPECT_TRUE(dir_filter_calls.empty());
+
+    ASSERT_EQ(ebpf_whodata_healthcheck(), 0);
+    ASSERT_EQ(dir_filter_calls.size(), 1u);
+    EXPECT_EQ(dir_filter_calls[0], (std::vector<std::string> {"/etc"}));
+
+    shutdown_requested = true;
+    EXPECT_EQ(ebpf_whodata(), 0);
+
+    // The handle is closed; the setter must not reach it.
+    dir_filter_calls.clear();
+    fimebpf_set_monitored_dirs(paths);
+    EXPECT_TRUE(dir_filter_calls.empty());
+}
+
+TEST_F(EbpfWhodataTest, WarnsWhenTheDirectoryFilterCannotBeFullyApplied)
+{
+    ASSERT_EQ(ebpf_whodata_healthcheck(), 0);
+    static std::vector<std::string> warnings;
+    warnings.clear();
+    fimebpf::instance().m_loggingFunction = [](modules_log_level_t level, const char* message)
+    {
+        if (level == LOG_WARNING)
+        {
+            warnings.emplace_back(message);
+        }
+    };
+
+    dir_filter_result = -1;
+    char a[] = "/etc";
+    char* paths[] = {a, nullptr};
+    fimebpf_set_monitored_dirs(paths);
+
+    ASSERT_EQ(warnings.size(), 1u);
+    EXPECT_STREQ(warnings[0].c_str(), FIM_WARN_EBPF_DIRS_MAP_FULL);
+
+    shutdown_requested = true;
+    EXPECT_EQ(ebpf_whodata(), 0);
 }

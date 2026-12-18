@@ -119,36 +119,45 @@ struct rt_filter
      * across both lists. */
     const char* const* name_filter;
     const char* const* parent_dir_filter;
-};
 
-/* Skip the process-context fields: cwd, parent_cwd and parent_comm. They cost
- * two full dentry walks per event, which on the kprobe path — the majority
- * configuration — is the dominant per-event cost. The fields are still present
- * in the record and still null-terminated; they simply arrive empty, so a
- * consumer that sets this must not read them. `ppid` is unaffected: it is a
- * single field read, not a walk. */
-#define RT_SKIP_PROC_CONTEXT (1u << 0)
-
-enum rt_cgroup_mode
-{
-    /* Submit every event. What host whodata needs: it is not container-scoped
-     * and must see the whole node. The default. */
-    RT_CGROUP_MODE_ALL = 0,
-
-    /* Submit only events whose cgroup_id has been added with
-     * rt_allow_cgroup(). Everything else is discarded in the kernel, before its
-     * path is resolved or a 12,416-byte ring reservation is attempted.
+    /* In-kernel directory filtering, applied before anything else in the
+     * producer: a NULL-terminated list of absolute directory paths, of which an
+     * event's path must have one as a prefix to be delivered. NULL -- the
+     * zero-initialised default -- delivers every path, which is what every
+     * existing consumer already gets.
      *
-     * IMPORTANT for a container consumer: in this mode an event from a cgroup
-     * you have not added is invisible, not merely unattributed. That removes
-     * "an event arrived for a cgroup I do not know" as a discovery path — which
-     * is the fallback that otherwise covers a container created after startup,
-     * or one missed by a baseline that raced its runtime's first enumeration.
-     * So allowlist mode makes a create-time trigger from container_instances a
-     * hard prerequisite rather than an optimisation. Start in
-     * RT_CGROUP_MODE_ALL if you do not have one. */
-    RT_CGROUP_MODE_ALLOWLIST = 1,
+     * Supplying it here rather than only through rt_set_dir_filter() matters
+     * because rt_open() attaches the programs: a handle that filters only from
+     * the first setter call takes every event on the host until that call
+     * lands. See rt_set_dir_filter() for the matching rules and for changing
+     * the set on a live handle. */
+    const char* const* dir_filter;
+
+    /* Ask for RT_EV_OP_DONE records. Zero -- the zero-initialised default --
+     * keeps the behaviour every existing consumer has.
+     *
+     * ATTR, UNLINK and RENAME events are built at the kernel's entry hooks,
+     * before the operation has succeeded or failed, so an operation that is
+     * then refused still produces an event. With this set, each such event
+     * carries a non-zero op_id and is followed by an RT_EV_OP_DONE record
+     * naming that op_id and the operation's return value, so a consumer can
+     * hold the event until it knows the outcome and drop it if the operation
+     * failed. The two halves of a rename share one op_id.
+     *
+     * The consumer does the holding, and must also expire what it holds: an
+     * operation refused before it reaches the VFS layer -- which an LSM hook
+     * can do, having already produced the event -- never produces a
+     * completion at all. rt_poll() returning 0 (the ring went idle) is the
+     * intended moment to release or expire.
+     *
+     * rt_open() fails rather than warns if the BPF object cannot honour this,
+     * because a consumer that holds events would otherwise hold them forever. */
+    int report_completions;
 };
+
+/* RT_SKIP_PROC_CONTEXT and enum rt_cgroup_mode are part of the filter
+ * contract the BPF program reads, so they are defined in rt_event_contract.h
+ * (included above) rather than here. */
 
 #define RT_FILE_OPEN_BIT   (1u << RT_EV_FILE_OPEN)
 #define RT_FILE_ATTR_BIT   (1u << RT_EV_FILE_ATTR)
@@ -190,6 +199,30 @@ int rt_poll_events(rt_handle_t handle, const struct rt_sinks* sinks, void* user,
  * bpf_link, so the programs are actually detached rather than left attached
  * for the life of the process. Safe to call with handle == NULL. */
 void rt_close(rt_handle_t handle);
+
+/* Replaces the set of directories this handle reports events for.
+ *
+ * `paths` is a NULL-terminated array of absolute directory paths; an event is
+ * delivered only when its path starts with one of them. Passing an array whose
+ * first element is NULL turns the filter ON with nothing in it, which drops
+ * everything -- that is deliberately different from never calling this at all,
+ * which is the default and filters nothing. Passing paths == NULL turns the
+ * filter off again.
+ *
+ * Unlike name_filter, this can be called on a live handle and as often as the
+ * consumer's configuration changes; only the difference from the previous call
+ * is written to the kernel. Safe to call from a thread other than the one
+ * inside rt_poll(), but not from two threads at once on the same handle.
+ *
+ * A path longer than RT_DIR_FILTER_LEN - 1 bytes is matched on its first
+ * RT_DIR_FILTER_LEN - 1 bytes, so the filter can let through a sibling that
+ * shares that prefix. It is an optimisation that keeps unwanted events out of
+ * the ring, not an authority on what the consumer reports.
+ *
+ * Returns 0 when the kernel holds exactly the requested set, -1 otherwise --
+ * including when only some of it fit, in which case the paths that did are
+ * still applied and the next call retries the rest. */
+int rt_set_dir_filter(rt_handle_t handle, const char* const* paths);
 
 /* Adds a cgroup to the in-kernel allowlist, so its events are submitted while
  * the handle is in RT_CGROUP_MODE_ALLOWLIST. Idempotent. Safe to call at any

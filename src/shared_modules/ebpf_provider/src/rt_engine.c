@@ -44,18 +44,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-/* filter_cfg slots, mirroring the same names in bpf/rt_file.bpf.c. The two
- * must stay in step: the BPF side reads these keys. */
-#define FILTER_CFG_KEY_MODE 0
-#define FILTER_CFG_KEY_SKIP 1
-/* index+1, so an unwritten slot means "not configured" and stays
- * distinguishable from subsystem 0, which is a real controller. Must match
- * bpf/rt_file.bpf.c. */
-#define FILTER_CFG_KEY_V1_SUBSYS 2
-#define RT_V1_SUBSYS_MAX         64
-/* Non-zero when the handle filters on file names. Must match bpf/rt_file.bpf.c. */
-#define FILTER_CFG_KEY_NAMES 3
-
 #define BPF_OBJ_PATH_FALLBACK "rt_file.bpf.o"
 #define LSM_LIST_FILE "/sys/kernel/security/lsm"
 #define KERNEL_BTF_FILE "/sys/kernel/btf/vmlinux"
@@ -366,6 +354,14 @@ struct rt_engine_handle
     /* fds of the filtering maps, or -1 when the object predates them. */
     int filter_cfg_fd;
     int cgroup_allow_fd;
+    int monitored_dirs_fd;
+
+    /* What rt_set_dir_filter() last got into the kernel, so a later call writes
+     * only the difference and can retry whatever did not fit. NULL until the
+     * first call; `dir_count` entries, each owned. */
+    char** dirs;
+    unsigned int dir_count;
+    int dir_filter_on;
 
     wz_cgroup_mode_t cgroup_mode;
     int v1_subsys_configured;
@@ -374,6 +370,11 @@ struct rt_engine_handle
      * cannot flood the log. */
     unsigned long long rejected;
     int rejected_reported;
+
+    /* Where each packed ring record is decoded before the sink sees it. One
+     * per handle rather than one per callback: it is 12 KiB, and the ring
+     * buffer callback is only ever entered from the thread inside rt_poll(). */
+    struct rt_file_event decoded;
 };
 
 /* Detach every attached program. Ordered before the ring buffer is freed so
@@ -426,7 +427,10 @@ static unsigned int type_bit_for_section(const char* sec)
     {
         return RT_FILE_OPEN_BIT;
     }
-    if (strstr(sec, "setattr"))
+    /* notify_change completes the setattr event but does not share a name with
+     * it, so it has to be named here; the unlink and rename return probes are
+     * already caught by the substring tests below. */
+    if (strstr(sec, "setattr") || strcmp(sec, "kretprobe/notify_change") == 0)
     {
         return RT_FILE_ATTR_BIT;
     }
@@ -446,8 +450,24 @@ static unsigned int type_bit_for_section(const char* sec)
     return 0;
 }
 
+/* The auxiliary write-mount probes emit no event, so they have no type bit and
+ * are selected from their dependants instead. Both record into write_mnt_map:
+ * mnt_want_write covers the path-based attribute syscalls, mnt_want_write_file
+ * the fd-based ones. */
+/* The return probes. They are the only non-entry programs in the object and
+ * are loaded only for a handle that asked for completions. */
+static int is_completion_section(const char* sec)
+{
+    return sec && strncmp(sec, "kretprobe/", 10) == 0;
+}
+
+static int is_write_mnt_section(const char* sec)
+{
+    return sec && (strcmp(sec, "kprobe/mnt_want_write") == 0 || strcmp(sec, "kprobe/mnt_want_write_file") == 0);
+}
+
 static void select_programs(struct bpf_object* obj, unsigned int type_mask, int prefer_lsm, int prefer_dpath,
-                            const struct rt_log_target* log)
+                            int report_completions, const struct rt_log_target* log)
 {
     int need_write_mnt = 0;
     struct bpf_program* prog = NULL;
@@ -457,9 +477,9 @@ static void select_programs(struct bpf_object* obj, unsigned int type_mask, int 
         const char* name = g_libbpf.prog_name(prog);
         int keep = 0;
 
-        /* This auxiliary probe emits no event, so it has no type bit.
-         * Defer it until the dependent programs' actual selection is known. */
-        if (sec && strcmp(sec, "kprobe/mnt_want_write") == 0)
+        /* These auxiliary probes emit no event, so they have no type bit.
+         * Defer them until the dependent programs' actual selection is known. */
+        if (is_write_mnt_section(sec))
         {
             continue;
         }
@@ -467,6 +487,20 @@ static void select_programs(struct bpf_object* obj, unsigned int type_mask, int 
         if (sec && (type_bit_for_section(sec) & type_mask))
         {
             keep = 1;
+
+            /* A return probe serves whichever entry hooks were kept for its
+             * type, in every hook mode, so it is selected by the type bit
+             * alone -- but only when the consumer asked to be told. Only the
+             * file return probes report completions; the socket ones are how a
+             * listener change is matched to its call, so they follow their type
+             * bit like any other program. */
+            if (is_completion_section(sec) && (type_bit_for_section(sec) & RT_FILE_ALL_BITS))
+            {
+                g_libbpf.set_autoload(prog, report_completions);
+                rt_log(log, RT_LOG_DEBUG, "program '%s' (%s): autoload=%s", name ? name : "?", sec,
+                       report_completions ? "true" : "false");
+                continue;
+            }
 
             const int is_lsm = strncmp(sec, "lsm/", 4) == 0;
             const int replaced_kprobe = strcmp(sec, "kprobe/vfs_open") == 0 ||
@@ -497,7 +531,7 @@ static void select_programs(struct bpf_object* obj, unsigned int type_mask, int 
     while ((prog = g_libbpf.next_program(obj, prog)) != NULL)
     {
         const char* sec = g_libbpf.section_name(prog);
-        if (sec && strcmp(sec, "kprobe/mnt_want_write") == 0)
+        if (is_write_mnt_section(sec))
         {
             const char* name = g_libbpf.prog_name(prog);
             g_libbpf.set_autoload(prog, need_write_mnt);
@@ -507,19 +541,66 @@ static void select_programs(struct bpf_object* obj, unsigned int type_mask, int 
     }
 }
 
-/* This build's record for an event type, by size; 0 for a type it does not
- * know. */
-static size_t record_size(unsigned int event_type)
+/* Whether this build decodes the type as a packed file record. A socket record
+ * is fixed-size and is checked against sizeof(struct rt_socket_event) instead. */
+static int is_file_event(unsigned int event_type)
 {
     switch (event_type)
     {
         case RT_EV_FILE_OPEN:
         case RT_EV_FILE_ATTR:
         case RT_EV_FILE_UNLINK:
-        case RT_EV_FILE_RENAME: return sizeof(struct rt_file_event);
-        case RT_EV_SOCKET_LISTEN: return sizeof(struct rt_socket_event);
+        case RT_EV_FILE_RENAME: return 1;
         default: return 0;
     }
+}
+
+/* Expands a packed ring record into the fixed struct the consumer's sink takes.
+ *
+ * Everything here is bounded by `size`, the length the kernel actually wrote:
+ * the three paths are variable-length, so a truncated or unterminated record
+ * must be refused rather than walked off the end of. Returns 0 on success. */
+static int decode_packed(const struct rt_file_event_packed* in, size_t size, struct rt_file_event* out)
+{
+    if (size < RT_PACKED_MIN_SIZE || size > sizeof(*in))
+    {
+        return -1;
+    }
+
+    memset(out, 0, sizeof(*out));
+#define RT_FILE_EVENT_COPY_SCALAR(type, name) out->name = in->name;
+    RT_FILE_EVENT_SCALARS(RT_FILE_EVENT_COPY_SCALAR)
+#undef RT_FILE_EVENT_COPY_SCALAR
+
+    memcpy(out->comm, in->comm, RT_COMM_MAX);
+    out->comm[RT_COMM_MAX - 1] = '\0';
+    memcpy(out->parent_comm, in->parent_comm, RT_COMM_MAX);
+    out->parent_comm[RT_COMM_MAX - 1] = '\0';
+
+    char* const dst[3] = {out->filename, out->cwd, out->parent_cwd};
+    const size_t avail = size - RT_PACKED_HEAD_SIZE;
+    size_t off = 0;
+
+    for (int i = 0; i < 3; ++i)
+    {
+        if (off >= avail)
+        {
+            return -1;
+        }
+
+        const size_t len = strnlen(in->paths + off, avail - off);
+        if (len == avail - off || len >= RT_PATH_MAX)
+        {
+            /* Ran to the end of the record without a NUL, or longer than the
+             * field it has to land in. */
+            return -1;
+        }
+
+        memcpy(dst[i], in->paths + off, len + 1);
+        off += len + 1;
+    }
+
+    return 0;
 }
 
 static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
@@ -539,7 +620,27 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
         memcpy(&abi_major, (const char*)data + offsetof(struct rt_file_event, abi_major), sizeof(abi_major));
         memcpy(&event_type, (const char*)data + offsetof(struct rt_file_event, event_type), sizeof(event_type));
     }
-    const size_t expected = record_size(event_type);
+
+    /* A completion is its own, much smaller record. Expand it into the same
+     * struct the sink already takes: only op_id, ret and event_type mean
+     * anything on one, and the memset leaves every other field zeroed. */
+    if (size >= sizeof(struct rt_op_done) && abi_major == RT_ABI_MAJOR && event_type == RT_EV_OP_DONE)
+    {
+        const struct rt_op_done* done = (const struct rt_op_done*)data;
+
+        memset(&h->decoded, 0, sizeof(h->decoded));
+        h->decoded.abi_major = done->abi_major;
+        h->decoded.event_type = done->event_type;
+        h->decoded.op_id = done->op_id;
+        h->decoded.ret = done->ret;
+
+        if (h->current_sinks.file)
+        {
+            h->current_sinks.file(&h->decoded, h->current_user);
+        }
+
+        return 0;
+    }
 
     /* ABI guard. The BPF object is a separate build artefact from this
      * library, so a stale .bpf.o against a newer contract is a real
@@ -548,17 +649,27 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
      * arbitrary. Three independent checks:
      *
      *   abi_major   the object stamps its own RT_ABI_MAJOR into every event;
-     *               a difference means fields moved or changed size.
+     *               a difference means the record's shape changed.
      *   type        a type this build has no record for cannot be read.
-     *   size        per ADR-003 a MINOR bump appends fields, so an object
-     *               built against an older MINOR emits a SHORTER record than
-     *               this build's struct for that type — reading our tail
-     *               fields would run off the end of the record. The reverse
-     *               (a newer object, longer record) is fine and is what "old
-     *               consumers ignore the tail" means.
+     *   shape       a file record is variable-length, so its own length is the
+     *               only bound on the three paths inside it: one too short to
+     *               hold the head, or whose paths are truncated or
+     *               unterminated, is refused rather than walked past. A socket
+     *               record is fixed-size, so its own struct is the bound.
+     *
+     * abi_major and event_type are read only once the record is known to be
+     * long enough to contain them; a shorter sample stays 0 and is rejected.
      *
      * Rejected records are dropped rather than passed on, and reported once. */
-    if (abi_major != RT_ABI_MAJOR || expected == 0 || size < expected)
+    const int bad_record =
+        abi_major != RT_ABI_MAJOR
+            ? 1
+            : (event_type == RT_EV_SOCKET_LISTEN
+                   ? size < sizeof(struct rt_socket_event)
+                   : (!is_file_event(event_type) ||
+                      decode_packed((const struct rt_file_event_packed*)data, size, &h->decoded) != 0));
+
+    if (bad_record)
     {
         ++h->rejected;
         if (!h->rejected_reported)
@@ -566,9 +677,11 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
             h->rejected_reported = 1;
             rt_log(&h->log, RT_LOG_ERROR,
                    "rejecting events from an incompatible BPF object: got abi_major=%u type=%u record=%zu "
-                   "bytes, this build expects abi_major=%d, a known type and that type's full record. "
-                   "Rebuild rt_file.bpf.o. Further occurrences will not be logged.",
-                   (unsigned)abi_major, (unsigned)event_type, size, RT_ABI_MAJOR);
+                   "bytes, this build expects abi_major=%d, a known type, and either a file record of "
+                   "%zu..%zu bytes or a socket record of %zu. Rebuild rt_file.bpf.o. Further occurrences "
+                   "will not be logged.",
+                   (unsigned)abi_major, (unsigned)event_type, size, RT_ABI_MAJOR, (size_t)RT_PACKED_MIN_SIZE,
+                   sizeof(struct rt_file_event_packed), sizeof(struct rt_socket_event));
         }
         return 0;
     }
@@ -582,7 +695,7 @@ static int ringbuf_sample_cb(void* ctx, void* data, size_t size)
     }
     else if (h->current_sinks.file)
     {
-        h->current_sinks.file((const struct rt_file_event*)data, h->current_user);
+        h->current_sinks.file(&h->decoded, h->current_user);
     }
     return 0;
 }
@@ -672,7 +785,7 @@ static int apply_name_filter(struct rt_engine_handle* h, const struct rt_filter*
         }
     }
 
-    const unsigned int key = FILTER_CFG_KEY_NAMES;
+    const unsigned int key = RT_FILTER_CFG_KEY_NAMES;
     const unsigned int on = 1;
 
     if (g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &on, 0 /* BPF_ANY */) != 0)
@@ -804,6 +917,7 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
     h->cgroup_drops_fd = -1;
     h->filter_cfg_fd = -1;
     h->cgroup_allow_fd = -1;
+    h->monitored_dirs_fd = -1;
 
     h->cgroup_mode = wz_cgroup_mode();
     if (!wz_cgroup_mode_has_usable_cgroup_id(h->cgroup_mode))
@@ -847,7 +961,7 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
         return NULL;
     }
 
-    select_programs(h->obj, filter->type_mask, prefer_lsm, prefer_dpath, &h->log);
+    select_programs(h->obj, filter->type_mask, prefer_lsm, prefer_dpath, filter->report_completions, &h->log);
     configure_maps(h, filter->type_mask);
 
     if (g_libbpf.load(h->obj))
@@ -888,6 +1002,9 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
      * program onwards, and delivers nothing until it seeds one. */
     h->filter_cfg_fd = g_libbpf.find_map_fd_by_name(h->obj, "filter_cfg");
     h->cgroup_allow_fd = g_libbpf.find_map_fd_by_name(h->obj, "cgroup_allow_map");
+    /* Optional: an object built before the directory filter simply has no such
+     * map, and rt_set_dir_filter() is the only thing that then fails. */
+    h->monitored_dirs_fd = g_libbpf.find_map_fd_by_name(h->obj, "monitored_dirs");
 
     /* Write the requested mode. An object that predates filtering has neither
      * map: unfiltered is what it does anyway, so ALL is satisfied silently and
@@ -918,7 +1035,7 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
      * which changes which events arrive. */
     if (filter->skip_mask != 0 && h->filter_cfg_fd >= 0)
     {
-        const unsigned int key = FILTER_CFG_KEY_SKIP;
+        const unsigned int key = RT_FILTER_CFG_KEY_SKIP;
         const unsigned int value = filter->skip_mask;
 
         if (g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &value, 0 /* BPF_ANY */) != 0)
@@ -930,8 +1047,38 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
         }
     }
 
+    if (filter->report_completions)
+    {
+        const unsigned int key = RT_FILTER_CFG_KEY_COMPLETE;
+        const unsigned int on = 1;
+
+        if (h->filter_cfg_fd < 0 ||
+            g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &on, 0 /* BPF_ANY */) != 0)
+        {
+            /* Refusing the open, not warning: a consumer that asked for
+             * completions holds its events until they arrive. Letting it run
+             * against an object that never sends any would stall every
+             * attribute change, unlink and rename it sees. */
+            rt_log(&h->log, RT_LOG_ERROR,
+                   "could not turn operation completions on. Rebuild rt_file.bpf.o.");
+            abort_open(h);
+            return NULL;
+        }
+    }
+
     if (filter_names > 0 && apply_name_filter(h, filter) != 0)
     {
+        abort_open(h);
+        return NULL;
+    }
+
+    /* Before the attach loop below, so no event ever reaches the ring from
+     * outside the requested directories. Refusing the open rather than warning,
+     * for the reason the completion slot above does: a consumer that asked to
+     * see only part of the filesystem would otherwise silently get all of it. */
+    if (filter->dir_filter && rt_set_dir_filter(h, filter->dir_filter) != 0)
+    {
+        rt_log(&h->log, RT_LOG_ERROR, "could not apply the directory filter. Rebuild rt_file.bpf.o.");
         abort_open(h);
         return NULL;
     }
@@ -957,8 +1104,22 @@ static rt_handle_t open_attempt(const struct rt_filter* filter, int prefer_lsm, 
         struct bpf_link* link = g_libbpf.attach(prog);
         if (!link || (unsigned long)link >= (unsigned long)-4095)
         {
-            *failure = 2;
             const char* name = g_libbpf.prog_name(prog);
+
+            /* mnt_want_write_file is not exported as a kallsyms symbol on every
+             * build. Losing it costs the exact mount on fd-based setattr, which
+             * then falls back to the superblock match -- not the handle. */
+            const char* sec = g_libbpf.section_name(prog);
+            if (sec && strcmp(sec, "kprobe/mnt_want_write_file") == 0)
+            {
+                rt_log(&h->log, RT_LOG_DEBUG,
+                       "'%s' is not attachable on this kernel; fd-based attribute events fall back to the "
+                       "superblock mount match",
+                       name ? name : "?");
+                continue;
+            }
+
+            *failure = 2;
             snprintf(failed_prog, RT_PROG_NAME_MAX, "%s", name ? name : "?");
             rt_log(&h->log, RT_LOG_DEBUG, "failed to attach '%s' (%s programs)", failed_prog,
                    hooks_name(filter->type_mask, prefer_lsm, prefer_dpath));
@@ -1107,7 +1268,7 @@ int rt_set_cgroup_mode(rt_handle_t handle, int mode)
         return -1;
     }
 
-    const unsigned int key = FILTER_CFG_KEY_MODE;
+    const unsigned int key = RT_FILTER_CFG_KEY_MODE;
     const unsigned int value = (unsigned int)mode;
     if (g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &value, 0 /* BPF_ANY */) != 0)
     {
@@ -1345,7 +1506,7 @@ int rt_set_cgroup_v1_subsys(rt_handle_t handle, const char* controller, unsigned
         return -1;
     }
 
-    const unsigned int key = FILTER_CFG_KEY_V1_SUBSYS;
+    const unsigned int key = RT_FILTER_CFG_KEY_V1_SUBSYS;
     const unsigned int value = subsys_index + 1u;
 
     /* Probe the slot before writing it. 'filter_cfg' grew a third entry when
@@ -1429,6 +1590,205 @@ int rt_deny_cgroup(rt_handle_t handle, unsigned long long cgroup_id)
     return 0;
 }
 
+/* Writes the slot the BPF side reads before it consults the trie. Off means
+ * "deliver everything", which is why an empty trie alone cannot stand for it. */
+static int set_dir_filter_enabled(struct rt_engine_handle* h, int on)
+{
+    const unsigned int key = RT_FILTER_CFG_KEY_DIRS;
+    const unsigned int value = on ? 1u : 0u;
+
+    if (g_libbpf.map_update_elem(h->filter_cfg_fd, &key, &value, 0 /* BPF_ANY */) != 0)
+    {
+        rt_log(&h->log, RT_LOG_ERROR, "could not %s the directory filter", on ? "enable" : "disable");
+        return -1;
+    }
+    h->dir_filter_on = on ? 1 : 0;
+    return 0;
+}
+
+/* Fills an LPM key from an absolute path. Trailing slashes are dropped so that
+ * "/etc" and "/etc/" are one entry, and a path longer than the key keeps only
+ * its first RT_DIR_FILTER_LEN - 1 bytes -- a superset of what was asked for,
+ * never a subset. key->path stays NUL-terminated, so it doubles as the string
+ * this handle remembers having pushed. */
+static void dir_make_key(const char* path, struct rt_dir_prefix* key)
+{
+    size_t len = strlen(path);
+
+    while (len > 1 && path[len - 1] == '/')
+    {
+        len--;
+    }
+    if (len > RT_DIR_FILTER_LEN - 1)
+    {
+        len = RT_DIR_FILTER_LEN - 1;
+    }
+
+    memset(key, 0, sizeof(*key));
+    memcpy(key->path, path, len);
+    key->prefixlen = (unsigned int)len * 8;
+}
+
+/* Whether `stored` -- already in the key's normalised form -- is still wanted. */
+static int dir_list_wants(const char* const* paths, const char* stored)
+{
+    for (unsigned int i = 0; paths[i]; i++)
+    {
+        struct rt_dir_prefix key;
+
+        if (paths[i][0] == '\0')
+        {
+            continue;
+        }
+        dir_make_key(paths[i], &key);
+        if (strcmp(key.path, stored) == 0)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void dir_forget_all(struct rt_engine_handle* h)
+{
+    for (unsigned int i = 0; i < h->dir_count; i++)
+    {
+        free(h->dirs[i]);
+    }
+    free(h->dirs);
+    h->dirs = NULL;
+    h->dir_count = 0;
+}
+
+int rt_set_dir_filter(rt_handle_t handle, const char* const* paths)
+{
+    struct rt_engine_handle* h = (struct rt_engine_handle*)handle;
+    unsigned int wanted = 0;
+    unsigned int i;
+    char** grown;
+    int rc = 0;
+    int reported_full = 0;
+
+    if (!h || h->filter_cfg_fd < 0)
+    {
+        return -1;
+    }
+    if (h->monitored_dirs_fd < 0)
+    {
+        rt_log(&h->log, RT_LOG_ERROR, "this eBPF object has no monitored_dirs map; directory filtering is unavailable");
+        return -1;
+    }
+
+    if (!paths)
+    {
+        /* Turning the filter off makes the trie's contents irrelevant, so leave
+         * them in place: the next call reconciles against them and usually has
+         * less to write. */
+        return set_dir_filter_enabled(h, 0);
+    }
+
+    while (paths[wanted])
+    {
+        wanted++;
+    }
+
+    /* Drop what is no longer wanted first, so a shrinking configuration frees
+     * room for the additions that follow. */
+    for (i = 0; i < h->dir_count;)
+    {
+        if (!dir_list_wants(paths, h->dirs[i]))
+        {
+            struct rt_dir_prefix key;
+
+            dir_make_key(h->dirs[i], &key);
+            g_libbpf.map_delete_elem(h->monitored_dirs_fd, &key);
+            free(h->dirs[i]);
+            h->dirs[i] = h->dirs[--h->dir_count];
+        }
+        else
+        {
+            i++;
+        }
+    }
+
+    if (wanted > 0)
+    {
+        grown = (char**)realloc(h->dirs, (h->dir_count + wanted) * sizeof(*h->dirs));
+        if (!grown)
+        {
+            rt_log(&h->log, RT_LOG_ERROR, "out of memory tracking %u monitored directories", wanted);
+            return -1;
+        }
+        h->dirs = grown;
+    }
+
+    for (i = 0; i < wanted; i++)
+    {
+        struct rt_dir_prefix key;
+        const unsigned char present = 1;
+        unsigned int j;
+        int known = 0;
+        char* copy;
+
+        if (paths[i][0] == '\0')
+        {
+            /* A broken symbolic link resolves to nothing; an empty prefix would
+             * match every path and silently disable the filter. */
+            continue;
+        }
+
+        dir_make_key(paths[i], &key);
+        for (j = 0; j < h->dir_count; j++)
+        {
+            if (strcmp(h->dirs[j], key.path) == 0)
+            {
+                known = 1;
+                break;
+            }
+        }
+        if (known)
+        {
+            continue;
+        }
+
+        if (g_libbpf.map_update_elem(h->monitored_dirs_fd, &key, &present, 0 /* BPF_ANY */) != 0)
+        {
+            /* Almost always E2BIG. The paths that did fit stay applied and the
+             * next call retries this one, so one log line per call is enough. */
+            if (!reported_full)
+            {
+                rt_log(&h->log,
+                       RT_LOG_ERROR,
+                       "could not add '%s' to the monitored directory filter (map full?); whodata events under it "
+                       "will not be delivered",
+                       key.path);
+                reported_full = 1;
+            }
+            rc = -1;
+            continue;
+        }
+
+        copy = strdup(key.path);
+        if (!copy)
+        {
+            /* In the kernel but not remembered: the next call would neither
+             * delete nor re-add it. Undo rather than leak a stale prefix. */
+            g_libbpf.map_delete_elem(h->monitored_dirs_fd, &key);
+            rc = -1;
+            continue;
+        }
+        h->dirs[h->dir_count++] = copy;
+    }
+
+    /* Enable last. Enabling first would blind the consumer for the length of
+     * this function; this way it only sees traffic it would have seen anyway. */
+    if (!h->dir_filter_on && set_dir_filter_enabled(h, 1) != 0)
+    {
+        rc = -1;
+    }
+    return rc;
+}
+
 int rt_poll(rt_handle_t handle, rt_sink_fn sink, void* user, int timeout_ms)
 {
     const struct rt_sinks sinks = {sink, NULL};
@@ -1480,6 +1840,7 @@ void rt_close(rt_handle_t handle)
     {
         g_libbpf.close_obj(h->obj);
     }
+    dir_forget_all(h);
     free(h);
 }
 

@@ -25,6 +25,7 @@ struct rt_engine_api_t
     rt_handle_t (*open)(const struct rt_filter*) = rt_open;
     int (*poll)(rt_handle_t, rt_sink_fn, void*, int) = rt_poll;
     void (*close)(rt_handle_t) = rt_close;
+    int (*set_dir_filter)(rt_handle_t, const char* const*) = rt_set_dir_filter;
 };
 extern rt_engine_api_t rt_engine_api;
 
@@ -32,6 +33,12 @@ struct healthcheck_context
 {
     const char* path;
     unsigned int event_type;
+
+    /* Set while the probe's own event is waiting for its completion record.
+     * The probe counts as seen only once that arrives, so a healthcheck
+     * cannot pass on an entry event when the return probes failed to attach.
+     * Zero for an event type that is not held. */
+    unsigned long long op_id;
 };
 
 class fimebpf
@@ -111,6 +118,10 @@ struct dynamic_file_event
 };
 
 void handle_event(const struct rt_file_event* event, void* ctx);
+
+/* Releases every event still waiting for a completion that is not coming.
+ * Called when the ring goes idle, and on teardown. */
+void flush_pending();
 void ebpf_pop_events(fim::BoundedQueue<std::unique_ptr<dynamic_file_event>>& queue);
 
 #endif // EBPF_WHODATA_HPP

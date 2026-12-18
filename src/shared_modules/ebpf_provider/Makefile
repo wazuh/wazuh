@@ -29,8 +29,10 @@ all: rt_engine_harness
 vmlinux.h:
 	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c > bpf/vmlinux.h
 
+# -mcpu=v2 keeps the object loadable on 4.18/5.8: clang 20 defaults to v3, whose
+# BPF_ATOMIC fetch lowering of __sync_fetch_and_add() needs a 5.12 verifier.
 rt_file.bpf.o: bpf/rt_file.bpf.c vmlinux.h include/rt_event_contract.h tools/check_bpf_symbols.sh
-	$(CLANG) -O2 -g -target bpf -D__TARGET_ARCH_$(ARCH) $(INCLUDES) -Ibpf -c bpf/rt_file.bpf.c -o $@
+	$(CLANG) -O2 -g -target bpf -mcpu=v2 -D__TARGET_ARCH_$(ARCH) $(INCLUDES) -Ibpf -c bpf/rt_file.bpf.c -o $@
 	./tools/check_bpf_symbols.sh $@
 
 rt_engine.o: src/rt_engine.c include/rt_engine.h include/rt_event_contract.h
@@ -48,9 +50,15 @@ rt_engine_contract_test: rt_engine.o test/rt_engine_contract_test.c
 rt_engine_loader_test: rt_engine.o test/rt_engine_loader_test.c
 	$(CC) -O2 -Wall -Wextra $(INCLUDES) -o $@ test/rt_engine_loader_test.c rt_engine.o -ldl -lpthread -Wl,--wrap=dlopen,--wrap=dlsym,--wrap=dlclose,--wrap=fopen
 
-check: rt_engine_contract_test rt_engine_loader_test
+# Includes src/rt_engine.c to reach a static parser, so it must NOT also link
+# rt_engine.o.
+rt_engine_decode_test: src/rt_engine.c test/rt_engine_decode_test.c
+	$(CC) -O2 -Wall -Wextra $(INCLUDES) -o $@ test/rt_engine_decode_test.c -ldl -lpthread
+
+check: rt_engine_contract_test rt_engine_loader_test rt_engine_decode_test
 	./rt_engine_contract_test
 	./rt_engine_loader_test
+	./rt_engine_decode_test
 
 # Teardown test: needs a real kernel, the BPF object and root, so it is a
 # separate target from `check` and exits 77 (skipped) when it cannot load.
@@ -78,7 +86,10 @@ rt_engine_names_test: rt_engine.o test/rt_engine_names_test.c
 rt_engine_socket_test: rt_engine.o test/rt_engine_socket_test.c
 	$(CC) -O2 -Wall -Wextra $(INCLUDES) -o $@ test/rt_engine_socket_test.c rt_engine.o -ldl -lpthread
 
-check-kernel: rt_engine_leak_test rt_engine_drops_test rt_engine_filter_test rt_engine_creds_test rt_engine_skip_test rt_engine_paths_test rt_engine_names_test rt_engine_socket_test rt_file.bpf.o
+rt_engine_dirs_test: rt_engine.o test/rt_engine_dirs_test.c
+	$(CC) -O2 -Wall -Wextra $(INCLUDES) -o $@ test/rt_engine_dirs_test.c rt_engine.o -ldl -lpthread
+
+check-kernel: rt_engine_leak_test rt_engine_drops_test rt_engine_filter_test rt_engine_creds_test rt_engine_skip_test rt_engine_paths_test rt_engine_names_test rt_engine_dirs_test rt_engine_socket_test rt_file.bpf.o
 	sudo ./rt_engine_leak_test ./rt_file.bpf.o
 	sudo ./rt_engine_drops_test ./rt_file.bpf.o
 	sudo ./rt_engine_filter_test ./rt_file.bpf.o
@@ -86,9 +97,10 @@ check-kernel: rt_engine_leak_test rt_engine_drops_test rt_engine_filter_test rt_
 	sudo ./rt_engine_skip_test ./rt_file.bpf.o
 	sudo ./rt_engine_paths_test ./rt_file.bpf.o
 	sudo ./rt_engine_names_test ./rt_file.bpf.o
+	sudo ./rt_engine_dirs_test ./rt_file.bpf.o
 	sudo ./rt_engine_socket_test ./rt_file.bpf.o
 
 clean:
-	rm -f rt_engine_loader_test rt_engine_harness rt_engine_contract_test rt_engine_leak_test rt_engine_drops_test rt_engine_filter_test rt_engine_creds_test rt_engine_skip_test rt_engine_paths_test rt_engine_names_test rt_engine_socket_test rt_engine.o rt_file.bpf.o bpf/vmlinux.h
+	rm -f rt_engine_decode_test rt_engine_loader_test rt_engine_harness rt_engine_contract_test rt_engine_leak_test rt_engine_drops_test rt_engine_filter_test rt_engine_creds_test rt_engine_skip_test rt_engine_paths_test rt_engine_names_test rt_engine_dirs_test rt_engine_socket_test rt_engine.o rt_file.bpf.o bpf/vmlinux.h
 
 .PHONY: all check clean

@@ -15,6 +15,8 @@
  * (rt_engine.c) per the calling consumer's rt_filter, not hardcoded here.
  */
 
+/* The host fixture compiles only the operation map and its two helpers. */
+#ifndef RT_FILE_OPERATIONS_TEST
 #include <vmlinux.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
@@ -25,6 +27,9 @@
 #define FMODE_CREATED 0x4000
 #define O_CREAT       0100
 #define O_ACCMODE     00000003
+
+/* iattr.ia_valid bit that says ia_file is set. */
+#define ATTR_FILE     (1 << 13)
 
 #define MAX_PATH_COMPONENTS  320
 #define PERCPU_BUF_SIZE      (1 << 15)
@@ -67,6 +72,18 @@ statfunc __u64 rt_limit_buf(__u64 x)
 {
     barrier_var(x);
     return x & (PERCPU_BUF_SIZE - 1);
+}
+
+/* The offset of the next path inside the packed record's paths[]. Two of its
+ * three RT_PATH_MAX slots are filled before the last append, so the mask is a
+ * no-op on every value that reaches it. It is there because verifiers before
+ * 5.9 track no 32-bit bounds: the caller's range check is lost when clang
+ * narrows the offset, and indexing paths[] with it is then rejected as "math
+ * between map_value pointer and register with unbounded min value". */
+statfunc __u64 rt_limit_paths(__u64 x)
+{
+    barrier_var(x);
+    return x & (2 * RT_PATH_MAX - 1);
 }
 
 /* Minimal CO-RE shadow of struct task_struct, used only to read loginuid.
@@ -139,6 +156,70 @@ struct
  * regsafe() compares, so the two branches would never prune against each other
  * and the verifier would walk the whole unrolled loop twice. */
 
+/* Directories this handle reports events for, pushed by userspace. Longest
+ * prefix wins, so one entry covers a whole subtree.
+ *
+ * BPF_F_NO_PREALLOC is required for an LPM trie. The key is built in a per-CPU
+ * slot rather than on the BPF stack: 260 bytes would be half the 512-byte
+ * stack on its own. */
+struct
+{
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __type(key, struct rt_dir_prefix);
+    __type(value, __u8);
+    __uint(max_entries, RT_DIR_FILTER_MAX);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+} monitored_dirs SEC(".maps");
+
+struct
+{
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, struct rt_dir_prefix);
+    __uint(max_entries, 1);
+} dir_prefix_heap SEC(".maps");
+
+#endif
+
+/* Operations whose event is waiting for its return probe, keyed by pid_tgid.
+ *
+ * LRU rather than a plain hash so a return probe that never fires -- the
+ * symbol was not attachable, the task was killed mid-syscall -- cannot wedge
+ * the map. The consumer's own expiry is what covers the event in that case;
+ * this side only has to avoid filling up.
+ *
+ * The value carries the event type as well as the op id so a nested operation
+ * of a different kind cannot consume the outer one's completion, and so the
+ * second half of a rename can recognise the first half's entry and share its
+ * op id. */
+struct rt_inflight
+{
+    __u64 op_id;
+    __u32 event_type;
+    __u32 consumed;
+};
+
+struct
+{
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, __u64);
+    __type(value, struct rt_inflight);
+    __uint(max_entries, 1 << 14);
+} inflight_map SEC(".maps");
+
+#ifndef RT_FILE_OPERATIONS_TEST
+/* Where each event is built before the used part of it is copied to the ring
+ * buffer. bpf_ringbuf_reserve() cannot be used for a variable-size record --
+ * its size argument has to be a compile-time constant -- so the record is
+ * assembled here and bpf_ringbuf_output() copies it. */
+struct
+{
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, struct rt_file_event_packed);
+    __uint(max_entries, 1);
+} event_heap SEC(".maps");
+
 /* Single-slot drop counter (#37396 backpressure design): incremented every
  * time bpf_ringbuf_reserve() fails, read-and-reset into the next
  * successfully-submitted event's `dropped`/RT_F_DROPS_BEFORE, so loss is
@@ -179,8 +260,10 @@ struct
 
 /* In-kernel cgroup filtering.
  *
- * Without it every consumer receives every write-intent open on the host, as a
- * 12,416-byte record into an 8 MiB ring — roughly 675 records in flight. A
+ * Without it every consumer receives every write-intent open on the host into
+ * an 8 MiB ring. (The figures below were measured when every record was a
+ * fixed 12,416 bytes, so the ring held roughly 675 of them; records are packed
+ * now and it holds far more, but the argument for filtering is unchanged.) A
  * container-scoped consumer pays that whole firehose to learn about a handful
  * of cgroups, and it is what makes loss reachable at all: measured, 198,000
  * events from ten parallel producers dropped 203, while the same producer count
@@ -207,42 +290,16 @@ struct
  * change it on a live handle; the allowlist has to be mutable anyway, because
  * containers are created after the engine is opened.
  */
-#define RT_CGROUP_MODE_ALL       0
-#define RT_CGROUP_MODE_ALLOWLIST 1
-
-/* filter_cfg slots. Two scalars in one array rather than a struct value, so
- * rt_set_cgroup_mode() can keep rewriting the mode on a live handle without a
- * read-modify-write of anything else. */
-#define FILTER_CFG_KEY_MODE 0
-#define FILTER_CFG_KEY_SKIP 1
-
-/* Which v1 controller hierarchy to read a container's cgroup id from, stored
- * as index+1 so that an unwritten slot — array maps start zeroed — means "not
- * configured" and is distinguishable from subsystem 0, which is a real
- * controller (cpuset).
- *
- * Unset is the normal case: on a unified or hybrid host
- * bpf_get_current_cgroup_id() already reports a usable per-cgroup id, and this
- * path is never taken. */
-#define FILTER_CFG_KEY_V1_SUBSYS 2
-
-/* Non-zero when this handle filters on file names (name_filter_map). */
-#define FILTER_CFG_KEY_NAMES 3
-
-/* An upper bound for the verifier, not a kernel limit. CGROUP_SUBSYS_COUNT is
- * build-dependent (15 on the hosts measured); anything at or above this is
- * refused rather than read. */
-#define RT_V1_SUBSYS_MAX 64
-
-/* Mirrors RT_SKIP_PROC_CONTEXT in rt_engine.h; the two must stay in step. */
-#define RT_SKIP_PROC_CONTEXT (1u << 0)
+/* The slot keys, the modes, RT_V1_SUBSYS_MAX and RT_SKIP_PROC_CONTEXT are
+ * defined once in include/rt_event_contract.h, which both this program and
+ * the loader include. */
 
 struct
 {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __type(key, __u32);
     __type(value, __u32);
-    __uint(max_entries, 4);
+    __uint(max_entries, RT_FILTER_CFG_SLOTS);
 } filter_cfg SEC(".maps");
 
 struct
@@ -395,7 +452,7 @@ struct task_struct___cgroups
 
 statfunc __u64 current_container_cgroup_id(void)
 {
-    __u32 key = FILTER_CFG_KEY_V1_SUBSYS;
+    __u32 key = RT_FILTER_CFG_KEY_V1_SUBSYS;
     __u32* configured = bpf_map_lookup_elem(&filter_cfg, &key);
 
     if (!configured || *configured == 0)
@@ -440,7 +497,7 @@ statfunc __u64 current_container_cgroup_id(void)
 /* Returns non-zero when this event should reach the ring buffer. */
 statfunc int event_is_wanted(__u64 cgroup_id)
 {
-    __u32 key = FILTER_CFG_KEY_MODE;
+    __u32 key = RT_FILTER_CFG_KEY_MODE;
     __u32* mode = bpf_map_lookup_elem(&filter_cfg, &key);
 
     /* No config yet (or the lookup failed) means submit: an engine whose
@@ -489,7 +546,7 @@ statfunc bool name_listed(struct dentry* dentry, __u8 flag)
  * name is listed as a parent. */
 statfunc bool name_wanted(struct dentry* dentry)
 {
-    __u32 key = FILTER_CFG_KEY_NAMES;
+    __u32 key = RT_FILTER_CFG_KEY_NAMES;
     __u32* on = bpf_map_lookup_elem(&filter_cfg, &key);
 
     if (!on || !*on)
@@ -503,22 +560,162 @@ statfunc bool name_wanted(struct dentry* dentry)
  * consumer had before the mask existed. */
 statfunc __u32 skip_mask(void)
 {
-    __u32 key = FILTER_CFG_KEY_SKIP;
+    __u32 key = RT_FILTER_CFG_KEY_SKIP;
     __u32* mask = bpf_map_lookup_elem(&filter_cfg, &key);
 
     return mask ? *mask : 0;
 }
 
-statfunc void bump_drop_counter(__u64 cgroup_id)
+/* True when filename sits under one of the pushed directories, or when this
+ * handle is not filtering on directories at all. */
+statfunc bool dir_wanted(const char* filename)
+{
+    __u32 cfg_key = RT_FILTER_CFG_KEY_DIRS;
+    __u32* on = bpf_map_lookup_elem(&filter_cfg, &cfg_key);
+    if (!on || !*on)
+    {
+        return true;
+    }
+
+    __u32 heap_key = 0;
+    struct rt_dir_prefix* key = bpf_map_lookup_elem(&dir_prefix_heap, &heap_key);
+    if (!key)
+    {
+        return false;
+    }
+
+    long len = bpf_probe_read_kernel_str(key->path, sizeof(key->path), filename);
+    if (len <= 0)
+    {
+        return false;
+    }
+
+    /* len counts the NUL; the trie matches the characters only. */
+    key->prefixlen = (__u32)(len - 1) * 8;
+    return bpf_map_lookup_elem(&monitored_dirs, key) != NULL;
+}
+
+statfunc bool completions_wanted(void)
+{
+    __u32 key = RT_FILTER_CFG_KEY_COMPLETE;
+    __u32* on = bpf_map_lookup_elem(&filter_cfg, &key);
+
+    return on && *on;
+}
+
+/* Only these three are reported after the fact: their event is built at entry,
+ * before the kernel has decided whether the operation succeeds. An open is
+ * reported as it happens and is never held. */
+statfunc bool holds_until_complete(__u16 event_type)
+{
+    return event_type == RT_EV_FILE_ATTR || event_type == RT_EV_FILE_UNLINK || event_type == RT_EV_FILE_RENAME;
+}
+
+#endif
+
+/* The op id for this thread's current operation.
+ *
+ * An entry of a DIFFERENT type belongs to an outer operation this one is
+ * nested inside. Leaving it alone means the inner event is simply not held,
+ * rather than consuming the outer one's completion: returns 0 then.
+ *
+ * Only a rename has two entry events. Both programs run on the same hook,
+ * but the first program alone can take longer than the gap we would allow
+ * for pairing them by age. Let the second event consume the right to reuse
+ * the id and leave the entry in place for the return probe. One completion
+ * then releases both halves, however far apart they ran.
+ *
+ * Any other entry of the SAME type is stale. An operation refused before
+ * reaching the VFS has no return probe to clear it. Give this operation a
+ * fresh id so its completion leaves the earlier events to the consumer's
+ * expiry.
+ *
+ * There is one exception. The name filter checks the old and new dentries
+ * separately, so only one half may pass. If that rename is then refused
+ * before reaching vfs_rename, the next rename on this thread can consume
+ * the unconsumed entry and share its id. That combination is rare compared
+ * with splitting genuine pairs under process churn, and does not warrant
+ * tracking the two sides separately. */
+statfunc __u64 begin_operation(__u16 event_type)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    struct rt_inflight* existing = bpf_map_lookup_elem(&inflight_map, &id);
+
+    if (existing)
+    {
+        if (existing->event_type != event_type)
+        {
+            return 0;
+        }
+
+        if (event_type == RT_EV_FILE_RENAME && !existing->consumed)
+        {
+            existing->consumed = 1;
+            return existing->op_id;
+        }
+    }
+
+    /* The low 16 bits hold CPU + 1. They distinguish simultaneous operations
+     * across CPUs and keep the id nonzero even when the timestamp wraps. */
+    __u64 now = bpf_ktime_get_boot_ns();
+    __u64 op_id = (now << 16) | ((__u64)bpf_get_smp_processor_id() + 1);
+    struct rt_inflight entry = {.op_id = op_id, .event_type = event_type, .consumed = 0};
+    bpf_map_update_elem(&inflight_map, &id, &entry, BPF_ANY);
+    return op_id;
+}
+
+/* Emits the completion for this thread's operation, if it has one. */
+statfunc int submit_done(__u16 event_type, long ret)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    struct rt_inflight* entry = bpf_map_lookup_elem(&inflight_map, &id);
+    if (!entry || entry->event_type != event_type)
+    {
+        return 0;
+    }
+
+    struct rt_op_done done = {
+        .abi_major = RT_ABI_MAJOR,
+        .event_type = RT_EV_OP_DONE,
+        ._reserved0 = 0,
+        .op_id = entry->op_id,
+        /* The VFS helpers return int; widening it as signed keeps -EPERM
+         * negative rather than turning it into a large positive. */
+        .ret = (long long)(int)ret,
+    };
+    bpf_map_delete_elem(&inflight_map, &id);
+
+    /* A lost completion is not an event drop: the consumer's own expiry
+     * covers it, and counting it here would make every denied operation look
+     * like data loss. */
+    bpf_ringbuf_output(&rb, &done, sizeof(done), 0);
+    return 0;
+}
+
+#ifndef RT_FILE_OPERATIONS_TEST
+
+/* The two counters are charged separately because they answer different
+ * questions. The global one is the in-band count a delivered record carries, so
+ * a record that is itself lost has to hand back everything it was carrying. The
+ * per-cgroup one is attribution: every one of those pending drops was already
+ * charged to the cgroup that lost it, so charging them again here -- once per
+ * subsequent failure -- grows the per-cgroup total with the square of the
+ * number of drops. */
+statfunc void bump_drop_counter_by(__u64 cgroup_id, __u32 global_n, __u32 cgroup_n)
 {
     __u32 key = 0;
     __u32* counter = bpf_map_lookup_elem(&drops_map, &key);
-    if (counter)
+    if (counter && global_n)
     {
-        __sync_fetch_and_add(counter, 1);
+        __sync_fetch_and_add(counter, global_n);
     }
 
-    /* Attribute the same drop to the cgroup that would have owned the event. */
+    if (!cgroup_n)
+    {
+        return;
+    }
+
+    /* Attribute the drop to the cgroup that would have owned the event. */
     __u32* per_cgroup = bpf_map_lookup_elem(&cgroup_drops_map, &cgroup_id);
     if (!per_cgroup)
     {
@@ -531,8 +728,13 @@ statfunc void bump_drop_counter(__u64 cgroup_id)
     }
     if (per_cgroup)
     {
-        __sync_fetch_and_add(per_cgroup, 1);
+        __sync_fetch_and_add(per_cgroup, cgroup_n);
     }
+}
+
+statfunc void bump_drop_counter(__u64 cgroup_id)
+{
+    bump_drop_counter_by(cgroup_id, 1, 1);
 }
 
 statfunc __u32 take_drop_counter(void)
@@ -727,7 +929,7 @@ statfunc void get_inode_dev(struct inode* inode_ptr, __u64* inode, __u64* dev)
 /* Ported from the retired modern.bpf.c's get_task_cwd(). Resolves `task`'s current
  * working directory into `dest`; returns -1 (dest left untouched by the
  * caller, which pre-clears it) on any failure in the chain. */
-statfunc int get_task_cwd(char* dest, int size, struct task_struct* task)
+statfunc long get_task_cwd(char* dest, int size, struct task_struct* task)
 {
     if (!task)
         return -1;
@@ -749,8 +951,9 @@ statfunc int get_task_cwd(char* dest, int size, struct task_struct* task)
     if (!cwd_path)
         return -1;
 
-    bpf_probe_read_kernel_str(dest, size, cwd_path);
-    return 0;
+    /* The length, including the NUL, so a caller packing paths back to back
+     * knows where the next one starts. */
+    return bpf_probe_read_kernel_str(dest, size, cwd_path);
 }
 
 statfunc __u32 get_mnt_ns_inum(struct task_struct* task)
@@ -766,10 +969,41 @@ statfunc __u32 get_mnt_ns_inum(struct task_struct* task)
     return BPF_CORE_READ(mnt_ns, ns.inum);
 }
 
+/* Appends task's cwd to evt->paths at off, or an empty string when it cannot
+ * be read, and returns the offset just past its NUL.
+ *
+ * The bound is what keeps the write inside paths[]: off can only reach here
+ * after at most two previous paths, so refusing anything past 2 * RT_PATH_MAX
+ * leaves a full RT_PATH_MAX for this one. */
+statfunc __u32 append_task_cwd(struct rt_file_event_packed* evt, __u32 off, struct task_struct* task)
+{
+    if (off >= 2 * RT_PATH_MAX)
+    {
+        return off;
+    }
+
+    const __u64 at = rt_limit_paths(off);
+    long len = task ? get_task_cwd(&evt->paths[at], RT_PATH_MAX, task) : -1;
+    if (len <= 0)
+    {
+        evt->paths[at] = '\0';
+        len = 1;
+    }
+    return (__u32)at + (__u32)len;
+}
+
 /* Called only for events cgroup_wanted() let through, with the id it read. */
 statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __u64 dev, __u64 cgroup_id)
 {
-    struct rt_file_event* evt = bpf_ringbuf_reserve(&rb, sizeof(*evt), 0);
+    /* Before anything is reserved or counted. A path this handle never asked
+     * about is not a drop: nothing was lost, it was never wanted. */
+    if (!dir_wanted(filename))
+    {
+        return;
+    }
+
+    __u32 heap_key = 0;
+    struct rt_file_event_packed* evt = bpf_map_lookup_elem(&event_heap, &heap_key);
     if (!evt)
     {
         bump_drop_counter(cgroup_id);
@@ -780,6 +1014,9 @@ statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __
 
     evt->abi_major = RT_ABI_MAJOR;
     evt->event_type = event_type;
+    /* Non-zero only when this handle asked for completions and the operation
+     * is one that is reported after it returns; see begin_operation(). */
+    evt->op_id = (completions_wanted() && holds_until_complete(event_type)) ? begin_operation(event_type) : 0;
     evt->flags = 0;
     evt->_reserved0 = 0;
     evt->timestamp_ns = bpf_ktime_get_boot_ns();
@@ -818,26 +1055,39 @@ statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __
     }
 
     bpf_probe_read_kernel_str(evt->comm, RT_COMM_MAX, (const char*)BPF_CORE_READ(current_task, comm));
-    bpf_probe_read_kernel_str(evt->filename, RT_PATH_MAX, filename);
 
     /* Direct null-byte writes rather than bpf_probe_read_kernel_str(..., "")
      * — see the retired modern.bpf.c's identical comment: libbpf < 0.6 can't resolve
      * relocations against the .rodata.str1.1 section an empty-string literal
      * would otherwise emit here, corrupting the object at load time. */
-    evt->cwd[0] = '\0';
-    evt->parent_cwd[0] = '\0';
     evt->parent_comm[0] = '\0';
+
+    /* filename, then cwd, then parent_cwd, each NUL-terminated, back to back.
+     * `off` is where the next one goes and, at the end, how much of paths[] is
+     * worth sending. */
+    long name_len = bpf_probe_read_kernel_str(evt->paths, RT_PATH_MAX, filename);
+    if (name_len <= 0)
+    {
+        /* No path means no event any consumer can use. Abandoning it is not
+         * itself a drop, but take_drop_counter() above has already moved the
+         * pending count into a record that is now going nowhere, so put it
+         * back rather than losing it with the event. */
+        if (evt->dropped)
+        {
+            bump_drop_counter_by(cgroup_id, evt->dropped, 0);
+        }
+        return;
+    }
+    __u32 off = (__u32)name_len;
 
     /* Two full dentry walks live below. A consumer that routes on cgroup_id and
      * filename reads none of what they produce, and on the kprobe path they are
      * the dominant per-event cost. The fields stay in the record and stay
-     * null-terminated; they just arrive empty. */
+     * null-terminated; they just arrive empty — and now cost one byte each
+     * rather than 4096. */
     const int want_proc_context = (skip_mask() & RT_SKIP_PROC_CONTEXT) == 0;
 
-    if (want_proc_context)
-    {
-        get_task_cwd(evt->cwd, RT_PATH_MAX, current_task);
-    }
+    off = append_task_cwd(evt, off, want_proc_context ? current_task : NULL);
 
     evt->ppid = 0;
     struct task_struct* parent_task = BPF_CORE_READ(current_task, real_parent);
@@ -850,11 +1100,27 @@ statfunc void submit_event(__u16 event_type, const char* filename, __u64 ino, __
         {
             bpf_probe_read_kernel_str(
                 evt->parent_comm, RT_COMM_MAX, (const char*)BPF_CORE_READ(parent_task, comm));
-            get_task_cwd(evt->parent_cwd, RT_PATH_MAX, parent_task);
         }
     }
 
-    bpf_ringbuf_submit(evt, 0);
+    off = append_task_cwd(evt, off, want_proc_context ? parent_task : NULL);
+
+    __u64 size = RT_PACKED_HEAD_SIZE + off;
+
+    /* off is 32 bits wide, so clang keeps the sum in a subregister and widens
+     * it again at the call. Verifiers before 5.9 track no 32-bit bounds, so the
+     * range the check below establishes is lost on the way and the helper's
+     * size argument arrives unbounded ("R3 unbounded memory access"). The
+     * barrier pins the value in a 64-bit register, where the bound survives. */
+    barrier_var(size);
+    if (size > sizeof(*evt) || bpf_ringbuf_output(&rb, evt, size, 0))
+    {
+        /* The ring was full. take_drop_counter() above already folded the
+         * previously pending drops into this record, and the record is now
+         * lost too, so charge all of them again rather than losing the count
+         * with the event. */
+        bump_drop_counter_by(cgroup_id, evt->dropped + 1, 1);
+    }
 }
 
 statfunc bool is_regular_file(struct inode* inode)
@@ -1134,6 +1400,20 @@ int kprobe__mnt_want_write(struct pt_regs* ctx)
     return 0;
 }
 
+/* The fd-based attribute syscalls (fchmod, fchown, ftruncate, futimens) take
+ * their write reference through mnt_want_write_file(), which never reaches
+ * mnt_want_write(), so without this the setattr hook has no mount to walk. */
+SEC("kprobe/mnt_want_write_file")
+int kprobe__mnt_want_write_file(struct pt_regs* ctx)
+{
+    __u64 id = bpf_get_current_pid_tgid();
+    /* Split: BPF_CORE_READ() cannot nest another relocation in its argument. */
+    struct file* file = (struct file*)PT_REGS_PARM1_CORE(ctx);
+    __u64 mnt = (__u64)BPF_CORE_READ(file, f_path.mnt);
+    bpf_map_update_elem(&write_mnt_map, &id, &mnt, BPF_ANY);
+    return 0;
+}
+
 /* Match is_mounted() to exclude private mounts such as overlayfs's upper
  * layer, and require the claimed mount to belong to this superblock.
  * NULL lets the walker stop at the filesystem root. */
@@ -1159,8 +1439,12 @@ int kprobe__security_inode_setattr(struct pt_regs* ctx)
     /* CORE reads avoid conditional direct ctx accesses that strict verifiers
      * reject as modified ctx pointer dereferences. */
     struct dentry* dentry = resolve_dentry((struct dentry*)PT_REGS_PARM1_CORE(ctx));
+    struct iattr* attr = (struct iattr*)PT_REGS_PARM2_CORE(ctx);
     if (!dentry)
+    {
         dentry = resolve_dentry((struct dentry*)PT_REGS_PARM2_CORE(ctx));
+        attr = (struct iattr*)PT_REGS_PARM3_CORE(ctx);
+    }
     if (!dentry)
         return 0;
 
@@ -1175,6 +1459,17 @@ int kprobe__security_inode_setattr(struct pt_regs* ctx)
 
     struct vfsmount* mnt = get_write_mnt(BPF_CORE_READ(d_inode, i_sb));
 
+    /* An fd-based setattr names the mount the caller actually opened, which is
+     * exact where get_write_mnt() only guarantees the same superblock and so
+     * can pick an arbitrary bind mount of it. If ia_file is ever removed from
+     * struct iattr, guard this with bpf_core_field_exists(). */
+    if (BPF_CORE_READ(attr, ia_valid) & ATTR_FILE)
+    {
+        struct vfsmount* ia_mnt = BPF_CORE_READ(attr, ia_file, f_path.mnt);
+        if (ia_mnt)
+            mnt = ia_mnt;
+    }
+
     const char* full_path = rt_slot_str(RT_SLOT_EVENT, rt_walk_path_at(dentry, mnt, RT_SLOT_EVENT));
     if (!full_path)
         return 0;
@@ -1183,6 +1478,42 @@ int kprobe__security_inode_setattr(struct pt_regs* ctx)
     get_inode_dev(d_inode, &inode, &dev);
     submit_event(RT_EV_FILE_ATTR, full_path, inode, dev, cgroup_id);
     return 0;
+}
+
+/* ---- operation completions ----
+ *
+ * The only non-entry programs in this object. Each entry hook above builds its
+ * event before the kernel has decided the operation's fate, so an attribute
+ * change, unlink or rename that then fails would otherwise be reported as if
+ * it had happened. These report the return value so the consumer can release
+ * the event or drop it.
+ *
+ * notify_change rather than security_inode_setattr: the LSM hook is a
+ * permission check that can refuse, while notify_change is the function that
+ * actually applies the change and whose return says whether it worked. They
+ * are attached only when the handle asked for completions.
+ *
+ * vfs_unlink and vfs_rename are the return side of the kprobe entry hooks AND
+ * of the LSM ones: an LSM path hook runs before its VFS call, so on the LSM
+ * path these are what says the operation really went through. An operation
+ * denied before reaching the VFS layer produces no completion at all, which is
+ * why the consumer also has to expire what it is holding. */
+SEC("kretprobe/notify_change")
+int kretprobe__notify_change(struct pt_regs* ctx)
+{
+    return submit_done(RT_EV_FILE_ATTR, PT_REGS_RC(ctx));
+}
+
+SEC("kretprobe/vfs_unlink")
+int kretprobe__vfs_unlink(struct pt_regs* ctx)
+{
+    return submit_done(RT_EV_FILE_UNLINK, PT_REGS_RC(ctx));
+}
+
+SEC("kretprobe/vfs_rename")
+int kretprobe__vfs_rename(struct pt_regs* ctx)
+{
+    return submit_done(RT_EV_FILE_RENAME, PT_REGS_RC(ctx));
 }
 
 /* ---- unlink (kprobe fallback) ---- */
@@ -1498,3 +1829,5 @@ int kprobe__udp_lib_unhash(struct pt_regs* ctx)
 }
 
 char LICENSE[] SEC("license") = "GPL";
+
+#endif /* RT_FILE_OPERATIONS_TEST */

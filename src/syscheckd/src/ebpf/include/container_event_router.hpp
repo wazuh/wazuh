@@ -207,16 +207,21 @@ namespace fim_container_events
                 }
             }
 
-            /* A rename. The engine reports the DESTINATION path only — bpf/
-             * rt_file.bpf.c's kprobe__vfs_rename builds its path from `new_dentry`
-             * — so the source path is never named by any event, before or after.
+            /* A rename. BOTH halves arrive: the engine emits one
+             * RT_EV_FILE_RENAME naming the source and one naming the destination,
+             * in no guaranteed order, each filtered independently — and nothing in
+             * the record says which side a given event is. The two share an op_id,
+             * but only when the handle asked for completion records, which this
+             * consumer does not.
              *
-             * Staging just the destination would therefore be silently wrong:
-             * `mv /etc/passwd /etc/passwd.bak` inside a container would reconcile
-             * the new name and leave the stored row for /etc/passwd describing a
-             * file that no longer exists, with nothing to ever correct it. A
-             * deletion that FIM never reports is the worst class of bug this
-             * consumer can have.
+             * Staging those paths as ordinary modifications would therefore be
+             * silently wrong: for `mv /etc/passwd /etc/passwd.bak` inside a
+             * container, the source event is indistinguishable from a write to
+             * /etc/passwd, so the stored row would be refreshed for a file that no
+             * longer exists, with nothing to ever correct it. A deletion that FIM
+             * never reports is the worst class of bug this consumer can have. The
+             * directory and name filters can also drop one half and keep the other,
+             * so even pairing by arrival would not be safe.
              *
              * So a rename escalates its container instead. That sounds expensive and
              * is not: Suspect is a set keyed by container in the staging buffer, so
@@ -224,10 +229,11 @@ namespace fim_container_events
              * re-walk. A package upgrade renaming a thousand files costs exactly
              * what one renaming a single file costs.
              *
-             * The real fix belongs in the engine — appending the source path to the
-             * event record, a MINOR ABI bump. It is not free: the record grows from
-             * 12,416 to ~16,512 bytes, cutting the 8 MiB ring from ~675 records to
-             * ~508 for every event class to fix one. Worth measuring before taking.
+             * The real fix belongs in the engine — labelling each half so a consumer
+             * can tell source from destination and pair the two, then applying the
+             * deletion and the creation directly instead of re-walking. That is its
+             * own piece of work: a flag in the record, and reconciliation that has
+             * to stay correct when only one half survives the filters.
              */
             void onRename(std::uint64_t cgroup_id)
             {

@@ -35,7 +35,7 @@
 #include <unistd.h>
 
 #define SKIP_EXIT 77
-#define NOISE_FILES 2000 /* well above the ring's ~675-record capacity */
+#define NOISE_FILES 40000 /* well above the ring's ~29,000-record capacity */
 #define MAX_SEEN 256
 
 static int g_failures = 0;

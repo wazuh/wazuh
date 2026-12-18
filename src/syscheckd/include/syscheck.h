@@ -943,6 +943,14 @@ void fim_sync_register_teardown_hook(void);
  * @brief Initializes eBPF and does the healthcheck to check availability.
  */
 void check_ebpf_availability();
+
+/**
+ * @brief Sends the whodata-active directories to the eBPF engine, so events under any other path are dropped
+ * in the kernel instead of being resolved, queued and discarded in userspace.
+ *
+ * Takes directories_lock for reading, so the caller must not hold it.
+ */
+void fim_ebpf_update_dirs();
 #endif /* ENABLE_AUDIT */
 #endif
 #endif /* SYSCHECK_H */

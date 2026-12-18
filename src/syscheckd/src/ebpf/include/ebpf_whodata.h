@@ -38,6 +38,16 @@ void fimebpf_initialize(bool (*fim_conf)(const char*),
                         unsigned int syscheckQueueSize);
 
 /**
+ * @brief Sets the directories the BPF programs report events for, dropping everything else in the kernel.
+ *
+ * Takes effect at once on a running engine, and is remembered so that an engine opened later starts with it.
+ * An empty or NULL list monitors nothing; it does not mean "monitor everything".
+ *
+ * @param paths NULL-terminated array of absolute directory paths (may be NULL).
+ */
+void fimebpf_set_monitored_dirs(char** paths);
+
+/**
  * @brief eBPF whodata healthcheck
  *
  * @return err code.

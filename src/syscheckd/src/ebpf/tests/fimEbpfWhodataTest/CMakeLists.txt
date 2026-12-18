@@ -12,6 +12,9 @@ set(CMAKE_CXX_STANDARD 17)
 include_directories(${SRC_FOLDER}/external/googletest/googletest/include/)
 include_directories(${SRC_FOLDER}/external/googletest/googlemock/include/)
 include_directories(${SRC_FOLDER}/headers/)
+# healthcheck_event_test.cpp compiles bpf/rt_file.bpf.c on the host, with stubs, to drive
+# the real operation bookkeeping (begin_operation/submit_done) without a kernel.
+include_directories(${SRC_FOLDER}/shared_modules/ebpf_provider/)
 link_directories(${SRC_FOLDER}/external/googletest/lib/)
 
 set(TEST_FILES

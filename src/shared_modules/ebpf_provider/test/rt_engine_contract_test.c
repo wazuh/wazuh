@@ -65,7 +65,7 @@ static int g_failures = 0;
  * ------------------------------------------------------------------------- */
 static void test_event_abi_layout(void)
 {
-    CHECK(sizeof(struct rt_file_event) == 12424, "sizeof(struct rt_file_event) is %zu, expected 12424",
+    CHECK(sizeof(struct rt_file_event) == 12440, "sizeof(struct rt_file_event) is %zu, expected 12440",
           sizeof(struct rt_file_event));
 
     /* Head: the fields the engine itself reads before trusting the record. */
@@ -97,8 +97,22 @@ static void test_event_abi_layout(void)
           offsetof(struct rt_file_event, euid));
     CHECK(offsetof(struct rt_file_event, login_uid) == 12420, "login_uid moved to %zu",
           offsetof(struct rt_file_event, login_uid));
-    CHECK(offsetof(struct rt_file_event, login_uid) + sizeof(unsigned int) == sizeof(struct rt_file_event),
-          "login_uid is no longer the last member");
+    /* MAJOR-2 tail: the completion correlation. */
+    CHECK(offsetof(struct rt_file_event, op_id) == 12424, "op_id moved to %zu",
+          offsetof(struct rt_file_event, op_id));
+    CHECK(offsetof(struct rt_file_event, ret) == 12432, "ret moved to %zu", offsetof(struct rt_file_event, ret));
+    CHECK(offsetof(struct rt_file_event, ret) + sizeof(long long) == sizeof(struct rt_file_event),
+          "ret is no longer the last member");
+
+    /* The completion record is its own, much smaller struct, and shares its
+     * first two fields with the file record so the engine can tell them apart
+     * before trusting the rest. */
+    CHECK(offsetof(struct rt_op_done, abi_major) == offsetof(struct rt_file_event_packed, abi_major),
+          "rt_op_done.abi_major is not where a file record's is");
+    CHECK(offsetof(struct rt_op_done, event_type) == offsetof(struct rt_file_event_packed, event_type),
+          "rt_op_done.event_type is not where a file record's is");
+    CHECK(sizeof(struct rt_op_done) < RT_PACKED_MIN_SIZE,
+          "a completion record is not smaller than the shortest file record, so size cannot help tell them apart");
 }
 
 static void test_socket_event_abi_layout(void)
@@ -135,10 +149,67 @@ static void test_socket_event_abi_layout(void)
     CHECK(offsetof(struct rt_socket_event, comm) == 40, "comm moved to %zu", offsetof(struct rt_socket_event, comm));
 }
 
+/* The wire record. struct rt_file_event above is what the consumer sees; this
+ * is what actually crosses the ring buffer, and the engine decodes one into
+ * the other. Its head has to stay in step with the scalars of the fixed
+ * struct, because the decoder copies them across by name. */
+static void test_packed_wire_layout(void)
+{
+    CHECK(offsetof(struct rt_file_event_packed, paths) == RT_PACKED_HEAD_SIZE,
+          "RT_PACKED_HEAD_SIZE is %zu, paths starts at %zu", (size_t)RT_PACKED_HEAD_SIZE,
+          offsetof(struct rt_file_event_packed, paths));
+
+    CHECK(offsetof(struct rt_file_event_packed, abi_major) == 0, "packed abi_major moved to %zu",
+          offsetof(struct rt_file_event_packed, abi_major));
+    CHECK(offsetof(struct rt_file_event_packed, event_type) == 2, "packed event_type moved to %zu",
+          offsetof(struct rt_file_event_packed, event_type));
+
+    /* Every scalar the consumer-facing struct has must be carried on the wire
+     * at the same width, or the decoder would truncate it. */
+#define RT_CHECK_SCALAR(type, name)                                                                                  \
+    CHECK(sizeof(((struct rt_file_event_packed*)0)->name) == sizeof(((struct rt_file_event*)0)->name),               \
+          "packed %s is %zu bytes, fixed %s is %zu", #name, sizeof(((struct rt_file_event_packed*)0)->name), #name,  \
+          sizeof(((struct rt_file_event*)0)->name));
+    RT_FILE_EVENT_SCALARS(RT_CHECK_SCALAR)
+#undef RT_CHECK_SCALAR
+
+    /* The head plus three empty strings is the shortest legal record, and a
+     * full one can never exceed the struct. */
+    CHECK(RT_PACKED_MIN_SIZE == RT_PACKED_HEAD_SIZE + 3, "RT_PACKED_MIN_SIZE is %zu", (size_t)RT_PACKED_MIN_SIZE);
+    CHECK(RT_PACKED_MIN_SIZE < sizeof(struct rt_file_event),
+          "a packed record is not smaller than the fixed struct, so packing buys nothing");
+}
+
+/* The filter_cfg slot numbers and the two flag values the loader writes and
+ * the BPF program reads. They used to be spelled out in both places; now they
+ * come from rt_event_contract.h, and these assertions are what keeps that
+ * header honest. A changed number is a silently mis-filtered engine: the
+ * loader would write the mode into, say, the names slot, so pin the values
+ * rather than re-deriving them from the header they are checking. */
+static void test_filter_cfg_contract(void)
+{
+    CHECK(RT_FILTER_CFG_KEY_MODE == 0, "mode slot is %d", RT_FILTER_CFG_KEY_MODE);
+    CHECK(RT_FILTER_CFG_KEY_SKIP == 1, "skip slot is %d", RT_FILTER_CFG_KEY_SKIP);
+    CHECK(RT_FILTER_CFG_KEY_V1_SUBSYS == 2, "v1 subsystem slot is %d", RT_FILTER_CFG_KEY_V1_SUBSYS);
+    CHECK(RT_FILTER_CFG_KEY_NAMES == 3, "names slot is %d", RT_FILTER_CFG_KEY_NAMES);
+    CHECK(RT_FILTER_CFG_KEY_COMPLETE == 4, "completions slot is %d", RT_FILTER_CFG_KEY_COMPLETE);
+    CHECK(RT_FILTER_CFG_KEY_DIRS == 5, "directories slot is %d", RT_FILTER_CFG_KEY_DIRS);
+
+    /* The BPF program sizes filter_cfg with this, so a slot added without
+     * raising it would be written by the loader and never read. */
+    CHECK(RT_FILTER_CFG_SLOTS == 6, "filter_cfg holds %d slots", RT_FILTER_CFG_SLOTS);
+
+    CHECK(RT_CGROUP_MODE_ALL == 0, "RT_CGROUP_MODE_ALL is %d", RT_CGROUP_MODE_ALL);
+    CHECK(RT_CGROUP_MODE_ALLOWLIST == 1, "RT_CGROUP_MODE_ALLOWLIST is %d", RT_CGROUP_MODE_ALLOWLIST);
+    CHECK(RT_SKIP_PROC_CONTEXT == 1u, "RT_SKIP_PROC_CONTEXT is %u", RT_SKIP_PROC_CONTEXT);
+    CHECK(RT_V1_SUBSYS_MAX == 64, "RT_V1_SUBSYS_MAX is %d", RT_V1_SUBSYS_MAX);
+    CHECK(RT_DIR_FILTER_MAX == (1 << 14), "RT_DIR_FILTER_MAX is %d", RT_DIR_FILTER_MAX);
+}
+
 static void test_abi_accessors(void)
 {
     CHECK(rt_abi_major() == RT_ABI_MAJOR, "rt_abi_major() = %d, header says %d", rt_abi_major(), RT_ABI_MAJOR);
-    CHECK(rt_abi_minor() == 3, "rt_abi_minor() = %d, expected 3", rt_abi_minor());
+    CHECK(rt_abi_minor() == 0, "rt_abi_minor() = %d, expected 0", rt_abi_minor());
     CHECK(rt_abi_minor() == RT_ABI_MINOR, "rt_abi_minor() = %d, header says %d", rt_abi_minor(), RT_ABI_MINOR);
 }
 
@@ -717,6 +788,8 @@ int main(void)
     printf("rt_engine contract tests\n");
     test_event_abi_layout();
     test_socket_event_abi_layout();
+    test_packed_wire_layout();
+    test_filter_cfg_contract();
     test_abi_accessors();
     test_rt_open_rejects_useless_filters();
     test_rt_open_validates_name_filter();
