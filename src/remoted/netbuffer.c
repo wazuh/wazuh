@@ -329,7 +329,8 @@ int nb_queue_nowait(netbuffer_t * buffer, int socket, const char * msg, size_t m
     sockbuffer_t * sockbuf = nb_slot(buffer, socket);
 
     if (sockbuf && sockbuf->bqueue) {
-        retval = nb_push(buffer, socket, data, msg_size + header_size);
+        // At most one pending reply per connection: dropped if anything is already queued
+        retval = bqueue_used(sockbuf->bqueue) ? -1 : nb_push(buffer, socket, data, msg_size + header_size);
     }
 
     w_mutex_unlock(&mutex);
