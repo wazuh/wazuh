@@ -15,7 +15,7 @@ All notable changes to this project will be documented in this file.
 - Fixed two memory leaks in the `wazuh-analysisd` FIM event decoder: it did not release the fields of events that it does not process, nor the previous value of a field when it replaced it. ([#42613](https://github.com/wazuh/wazuh/pull/42613))
 - Fixed the validation of the configuration uploaded through `PUT /manager/configuration` and `PUT /cluster/{node_id}/configuration` so that it matches the configuration the daemons read in more cases. Processing instructions are now rejected. ([#42762](https://github.com/wazuh/wazuh/pull/42762))
 - Fixed `wazuh-analysisd` logtest sessions and ruleset reloads adding their rules to the rule index of the running ruleset, which left `ossec-alert` events without a rule after a reload. ([#42765](https://github.com/wazuh/wazuh/pull/42765))
-- Fixed OS_Regex matching time not being bounded. A pattern now gives up after 10 million matching steps and does not match.
+- Fixed OS_Regex matching time not being bounded. A pattern now gives up after 10 million matching steps and does not match. ([#42773](https://github.com/wazuh/wazuh/pull/42773))
 
 ### Agent
 
