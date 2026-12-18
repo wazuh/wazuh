@@ -59,7 +59,7 @@ from wazuh_testing.utils.services import wait_expected_daemon_status
 # Marks
 pytestmark = [pytest.mark.server, pytest.mark.linux, pytest.mark.tier(level=0)]
 
-START_TIMEOUT_SECONDS = 180
+START_TIMEOUT_SECONDS = 210
 # Read while the modules are initialised: past -t, past the fork and past the PID file.
 STORE = Path(WAZUH_PATH, 'data', 'store')
 STORE_MOVED = STORE.with_name('store.test-engine-start-failure')

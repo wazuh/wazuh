@@ -214,8 +214,8 @@ const char *wm_control_find_config_failure(void) {
 #endif
 
 #if !defined(CLIENT) && defined(__linux__)
-/* The path units are PartOf wazuh-manager.service: a request nobody watches would be answered as accepted and
- * never run. */
+/* The path units are enabled on their own and watch whether wazuh-manager.service is active or not, but one may
+ * have been stopped or disabled: a request nobody watches would be answered as accepted and never run. */
 static bool wm_control_request_watched(const char *action) {
     char cmd[128];
     snprintf(cmd, sizeof(cmd), "systemctl is-active " MANAGER_SERVICE_CONTROL_PATH_UNIT " 2>/dev/null", action);
@@ -288,7 +288,8 @@ size_t wm_control_execute_action(const char *action, const char *service, char *
 #if !defined(CLIENT) && defined(__linux__)
     (void)service;
     /* Under NoNewPrivileges (wazuh-manager.service) the set-user-ID helper cannot gain root, and wherever the
-     * path units are installed it has no set-user-ID bit: a path unit runs it as root once the request exists. */
+     * path units are installed it has no set-user-ID bit: a path unit runs it as root once the request exists.
+     * That holds for a daemon started by hand outside the unit too: the helper brings such daemons into it. */
     struct stat helper;
     if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 ||
         (stat(MANAGER_SERVICE_CONTROL_BIN, &helper) == 0 && !(helper.st_mode & S_ISUID))) {
@@ -297,7 +298,7 @@ size_t wm_control_execute_action(const char *action, const char *service, char *
 
         if (!wm_control_request_watched(action)) {
             mterror(WM_CONTROL_LOGTAG, "Cannot request '%s' from systemd: unit '" MANAGER_SERVICE_CONTROL_PATH_UNIT
-                    "' is not active (start the manager with systemctl)", action, action);
+                    "' is not active (start it with systemctl)", action, action);
             os_strdup("err Service control request unit not active", *output);
             return strlen(*output);
         }

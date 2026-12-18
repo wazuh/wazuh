@@ -744,7 +744,7 @@ static void test_execute_action_helper_not_setuid_writes_request(void **state) {
     assert_request_written("restart", false);
 }
 
-/* With the path unit inactive (the manager started without systemd), failed or unknown, nothing would run it. */
+/* With the path unit inactive (stopped or never started), failed or unknown, nothing would run it. */
 static void test_execute_action_request_unit_not_active(void **state) {
     const char *states[] = {"inactive\n", "failed\n", NULL};
 
@@ -756,7 +756,7 @@ static void test_execute_action_request_unit_not_active(void **state) {
         expect_string(__wrap__mterror, tag, WM_CONTROL_TEST_LOGTAG);
         expect_string(__wrap__mterror, formatted_msg,
                       "Cannot request 'restart' from systemd: unit 'wazuh-manager-service-control-restart.path' "
-                      "is not active (start the manager with systemctl)");
+                      "is not active (start it with systemctl)");
 
         size_t ret = __real_wm_control_execute_action("restart", "wazuh-manager", &output);
 
