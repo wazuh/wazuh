@@ -166,6 +166,307 @@ else
     fail cli_default_file_is_fixed "exit $rc; err='$(cat "$TMP/err")'"
 fi
 
+# --------------------------------------------------------- migrate-to-yml ------------------------------------
+# The conversions run with --skip-file-checks: the defaults name certificates under /etc/wazuh-manager/certs,
+# which the host running the tests may not have. cli_migrate_file_check_names_path covers the checks.
+# abspath <file>: the absolute path with `.` and `..` resolved by name, as the converter's header prints it.
+abspath() { echo "$(cd "$(dirname "$1")" && pwd -L)/$(basename "$1")"; }
+
+MINIMAL="$VALID/minimal-valid.conf"
+KEY=0123456789abcdef0123456789abcdef
+expected=$(printf '%s\n' \
+    "# Converted from $(abspath "$MINIMAL") by wazuh-manager-conf migrate-to-yml." \
+    "# Comments in the original file are not carried over." \
+    "cluster:" "  key: \"$KEY\"" "indexer:" "  hosts:" '    - "https://127.0.0.1:9200"')
+rc=$(run "$CLI" --skip-file-checks -f "$MINIMAL" migrate-to-yml)
+if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "$expected" ] && [ ! -s "$TMP/err" ]; then
+    pass cli_migrate_stdout
+else
+    fail cli_migrate_stdout "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+failed=""
+for vector in "$VALID"/*.conf; do
+    rc=$(run "$CLI" --skip-file-checks -f "$vector" migrate-to-yml --check)
+    if [ "$rc" != 0 ] || [ -s "$TMP/out" ] || [ -s "$TMP/err" ]; then
+        failed="$failed $(basename "$vector")"
+    fi
+done
+if [ -z "$failed" ]; then
+    pass cli_migrate_every_valid_vector
+else
+    fail cli_migrate_every_valid_vector "failed:$failed"
+fi
+
+failed=""
+for vector in "$INVALID/true-false-boolean.conf" "$INVALID/raw-ampersand.conf"; do
+    rc=$(run "$CLI" --skip-file-checks -f "$vector" migrate-to-yml)
+    if [ "$rc" != 1 ] || [ -s "$TMP/out" ] || ! grep -q '^(1244): ' "$TMP/err"; then
+        failed="$failed $(basename "$vector")"
+    fi
+done
+if [ -z "$failed" ]; then
+    pass cli_migrate_invalid
+else
+    fail cli_migrate_invalid "failed:$failed"
+fi
+
+rc=$(run "$CLI" -f "$TMP/no-such.conf" migrate-to-yml)
+if [ "$rc" = 1 ] && grep -q '^(1239): ' "$TMP/err" && [ ! -s "$TMP/out" ]; then
+    pass cli_migrate_missing_file
+else
+    fail cli_migrate_missing_file "exit $rc; err='$(cat "$TMP/err")'"
+fi
+
+# -o: a new file with the source's permissions, and its owner when run as root (only root can give a file away).
+cp "$MINIMAL" "$TMP/source.conf"
+chmod 640 "$TMP/source.conf"
+owner="$(id -u):$(id -g)"
+if [ "$(id -u)" = 0 ]; then
+    chown 65534:65534 "$TMP/source.conf"
+    owner="65534:65534"
+fi
+"$CLI" --skip-file-checks -f "$TMP/source.conf" migrate-to-yml > "$TMP/printed.yml" 2> /dev/null
+rc=$(run "$CLI" --skip-file-checks -f "$TMP/source.conf" -o "$TMP/written.yml" migrate-to-yml)
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] && cmp -s "$TMP/written.yml" "$TMP/printed.yml" \
+    && [ "$(stat -c %a "$TMP/written.yml")" = 640 ] && [ "$(stat -c %u:%g "$TMP/written.yml")" = "$owner" ]; then
+    pass cli_migrate_output_file
+else
+    fail cli_migrate_output_file "exit $rc; err='$(cat "$TMP/err")' mode/owner: $(stat -c '%a %u:%g' "$TMP/written.yml" 2> /dev/null)"
+fi
+
+echo keep > "$TMP/exists.yml"
+rc=$(run "$CLI" -f "$MINIMAL" -o "$TMP/exists.yml" migrate-to-yml)
+if [ "$rc" = 1 ] && [ "$(cat "$TMP/exists.yml")" = keep ] && grep -q 'already exists' "$TMP/err"; then
+    pass cli_migrate_output_exists
+else
+    fail cli_migrate_output_exists "exit $rc; err='$(cat "$TMP/err")' file='$(cat "$TMP/exists.yml")'"
+fi
+
+rc=$(run "$CLI" --skip-file-checks -f "$INVALID/true-false-boolean.conf" -o "$TMP/never.yml" migrate-to-yml)
+if [ "$rc" = 1 ] && [ ! -e "$TMP/never.yml" ]; then
+    pass cli_migrate_output_on_failure
+else
+    fail cli_migrate_output_on_failure "exit $rc; err='$(cat "$TMP/err")'"
+fi
+
+rc=$(run "$CLI" --skip-file-checks -f "$MINIMAL" migrate-to-yml --check)
+rc_invalid=$(run "$CLI" --skip-file-checks -f "$INVALID/true-false-boolean.conf" migrate-to-yml --check)
+rc_both=$(run "$CLI" -f "$MINIMAL" -o "$TMP/check.yml" --check migrate-to-yml)
+if [ "$rc" = 0 ] && [ "$rc_invalid" = 1 ] && [ "$rc_both" = 1 ] && grep -q 'cannot be used together' "$TMP/err" \
+    && [ ! -e "$TMP/check.yml" ]; then
+    pass cli_migrate_check
+else
+    fail cli_migrate_check "exit $rc / $rc_invalid / $rc_both; err='$(cat "$TMP/err")'"
+fi
+
+failed=""
+rc=$(run "$CLI" -f "$MINIMAL" migrate-to-yml extra)
+grep -q 'takes no arguments' "$TMP/err" && [ "$rc" = 1 ] || failed="$failed extra-argument"
+rc=$(run "$CLI" -f "$MINIMAL" -o "$TMP/o.yml" validate)
+grep -q "apply only to 'migrate-to-yml'" "$TMP/err" && [ "$rc" = 1 ] || failed="$failed -o-with-validate"
+rc=$(run "$CLI" -f "$MINIMAL" --check dump)
+grep -q "apply only to 'migrate-to-yml'" "$TMP/err" && [ "$rc" = 1 ] || failed="$failed --check-with-dump"
+"$CLI" --help | grep -q '^  migrate-to-yml ' || failed="$failed help"
+if [ -z "$failed" ] && [ ! -e "$TMP/o.yml" ]; then
+    pass cli_migrate_usage
+else
+    fail cli_migrate_usage "failed:$failed"
+fi
+
+# No message prints a secret: the cluster key of an invalid file stays out of every stream.
+SECRET_VECTOR="$INVALID/cluster-key-length.conf"
+secret=$(sed -n 's/.*<key>\([^<]*\)<\/key>.*/\1/p' "$SECRET_VECTOR")
+leaks=""
+for mode in --check "-o $TMP/secret.yml"; do
+    # $mode unquoted on purpose: one option, or an option and its argument.
+    "$CLI" --skip-file-checks -f "$SECRET_VECTOR" $mode migrate-to-yml > "$TMP/out" 2> "$TMP/err"
+    if [ -n "$secret" ] && grep -qF "$secret" "$TMP/out" "$TMP/err"; then
+        leaks="$leaks $mode"
+    fi
+done
+if [ -n "$secret" ] && [ -z "$leaks" ] && [ ! -e "$TMP/secret.yml" ]; then
+    pass cli_migrate_no_secret
+else
+    fail cli_migrate_no_secret "secret='${secret:+set}' leaked in:$leaks"
+fi
+
+# With file checks on, a certificate that is not there is named by its path; the cluster key still is not.
+missing=/etc/wazuh-manager/certs/missing-for-this-test
+sed "s#</wazuh_config>#<auth><ssl_manager_cert>$missing.pem</ssl_manager_cert><ssl_manager_key>$missing-key.pem</ssl_manager_key></auth></wazuh_config>#" \
+    "$MINIMAL" > "$TMP/missing-cert.conf"
+rc=$(run "$CLI" -f "$TMP/missing-cert.conf" migrate-to-yml)
+if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && grep -qF "/auth/ssl_manager_cert': file not found: $missing.pem" "$TMP/err" \
+    && ! grep -qF "$KEY" "$TMP/err"; then
+    pass cli_migrate_file_check_names_path
+else
+    fail cli_migrate_file_check_names_path "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+# ---------------------------------------------------- migrate-to-yml --replace --------------------------------
+# The upgrade step, each case in a directory of its own: C = wazuh-manager.conf, Y = wazuh-manager.yml beside it,
+# B = C.deprecated_backup.
+# case_dir <name>: a new empty directory. leftovers <dir>: the temporary files a run left behind.
+case_dir() { mkdir "$TMP/replace-$1" && echo "$TMP/replace-$1"; }
+leftovers() { find "$1" -name '.wazuh-manager.yml.*'; }
+replace() { run "$CLI" --skip-file-checks -f "$1/wazuh-manager.conf" migrate-to-yml --replace; }
+
+D=$(case_dir happy)
+cp "$MINIMAL" "$D/wazuh-manager.conf"
+chmod 640 "$D/wazuh-manager.conf"
+[ "$(id -u)" = 0 ] && chown 65534:65534 "$D/wazuh-manager.conf"
+"$CLI" --skip-file-checks -f "$D/wazuh-manager.conf" migrate-to-yml > "$TMP/expected.yml" 2> /dev/null
+rc=$(replace "$D")
+line="$D/wazuh-manager.conf converted to $D/wazuh-manager.yml; original kept as $D/wazuh-manager.conf.deprecated_backup."
+if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "$line" ] && [ ! -s "$TMP/err" ] \
+    && cmp -s "$D/wazuh-manager.yml" "$TMP/expected.yml" && cmp -s "$D/wazuh-manager.conf.deprecated_backup" "$MINIMAL" \
+    && [ ! -e "$D/wazuh-manager.conf" ] && [ -z "$(leftovers "$D")" ] \
+    && [ "$(stat -c %a "$D/wazuh-manager.yml")" = 640 ] && [ "$(stat -c %u:%g "$D/wazuh-manager.yml")" = "$owner" ] \
+    && ! grep -qF "$KEY" "$TMP/out" "$TMP/err"; then
+    pass cli_replace_happy
+else
+    fail cli_replace_happy "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")' files: $(ls -lA "$D" | tr '\n' ' ')"
+fi
+
+# A second run finds the YAML and does nothing.
+before=$(ls -lA "$D")
+rc=$(replace "$D")
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] && [ "$(ls -lA "$D")" = "$before" ] \
+    && cmp -s "$D/wazuh-manager.yml" "$TMP/expected.yml"; then
+    pass cli_replace_twice
+else
+    fail cli_replace_twice "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+D=$(case_dir yaml-present)
+echo 'kept: true' > "$D/wazuh-manager.yml"
+rc=$(replace "$D")
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] && [ "$(cat "$D/wazuh-manager.yml")" = 'kept: true' ] \
+    && [ "$(ls -A "$D")" = wazuh-manager.yml ]; then
+    pass cli_replace_yaml_present
+else
+    fail cli_replace_yaml_present "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
+fi
+
+D=$(case_dir both-present)
+echo 'kept: true' > "$D/wazuh-manager.yml"
+cp "$MINIMAL" "$D/wazuh-manager.conf"
+rc=$(replace "$D")
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && grep -qF "$D/wazuh-manager.conf is ignored" "$TMP/err" \
+    && [ "$(cat "$D/wazuh-manager.yml")" = 'kept: true' ] && cmp -s "$D/wazuh-manager.conf" "$MINIMAL" \
+    && [ ! -e "$D/wazuh-manager.conf.deprecated_backup" ]; then
+    pass cli_replace_both_present
+else
+    fail cli_replace_both_present "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+D=$(case_dir backup-present)
+cp "$MINIMAL" "$D/wazuh-manager.conf"
+echo 'an older backup' > "$D/wazuh-manager.conf.deprecated_backup"
+rc=$(replace "$D")
+if [ "$rc" = 0 ] && [ "$(cat "$TMP/out")" = "$D/wazuh-manager.conf converted to $D/wazuh-manager.yml; $D/wazuh-manager.conf left in place." ] \
+    && grep -qF "$D/wazuh-manager.conf.deprecated_backup already exists" "$TMP/err" && [ -s "$D/wazuh-manager.yml" ] \
+    && cmp -s "$D/wazuh-manager.conf" "$MINIMAL" \
+    && [ "$(cat "$D/wazuh-manager.conf.deprecated_backup")" = 'an older backup' ] && [ -z "$(leftovers "$D")" ]; then
+    pass cli_replace_backup_present
+else
+    fail cli_replace_backup_present "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")'"
+fi
+
+D=$(case_dir nothing)
+rc=$(replace "$D")
+if [ "$rc" = 0 ] && [ ! -s "$TMP/out" ] && [ ! -s "$TMP/err" ] && [ -z "$(ls -A "$D")" ]; then
+    pass cli_replace_nothing
+else
+    fail cli_replace_nothing "exit $rc; out='$(cat "$TMP/out")' err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
+fi
+
+D=$(case_dir invalid)
+cp "$INVALID/true-false-boolean.conf" "$D/wazuh-manager.conf"
+rc=$(replace "$D")
+if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && grep -q '^(1244): ' "$TMP/err" \
+    && cmp -s "$D/wazuh-manager.conf" "$INVALID/true-false-boolean.conf" && [ "$(ls -A "$D")" = wazuh-manager.conf ]; then
+    pass cli_replace_invalid
+else
+    fail cli_replace_invalid "exit $rc; err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
+fi
+
+# A file system without hard links: link() refused with EPERM, as some network volumes do, through a preloaded shim.
+# Nothing changes, the error names the cause and the conversion by hand, and that conversion works there.
+cat > "$TMP/nolink.c" <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <string.h>
+int link(const char *from, const char *to)
+{
+    const char *name = strrchr(to, '/');
+    if (name != NULL && strcmp(name + 1, "wazuh-manager.yml") == 0)
+    {
+        errno = EPERM;
+        return -1;
+    }
+    int (*real)(const char *, const char *) = (int (*)(const char *, const char *))dlsym(RTLD_NEXT, "link");
+    return real(from, to);
+}
+EOF
+D=$(case_dir nolink)
+cp "$MINIMAL" "$D/wazuh-manager.conf"
+"$CLI" --skip-file-checks -f "$D/wazuh-manager.conf" migrate-to-yml > "$TMP/nolink.yml" 2> /dev/null
+if cc -shared -fPIC -o "$TMP/nolink.so" "$TMP/nolink.c" -ldl 2> "$TMP/cc.err"; then
+    rc=$(LD_PRELOAD="$TMP/nolink.so" replace "$D")
+    by_hand="-f $D/wazuh-manager.conf migrate-to-yml -o $D/wazuh-manager.yml', then rename $D/wazuh-manager.conf to $D/wazuh-manager.conf.deprecated_backup"
+    if [ "$rc" = 1 ] && [ ! -s "$TMP/out" ] && grep -qF "may not support hard links" "$TMP/err" \
+        && grep -qF -- "$by_hand" "$TMP/err" \
+        && cmp -s "$D/wazuh-manager.conf" "$MINIMAL" && [ "$(ls -A "$D")" = wazuh-manager.conf ] \
+        && LD_PRELOAD="$TMP/nolink.so" "$CLI" --skip-file-checks -f "$D/wazuh-manager.conf" migrate-to-yml \
+            -o "$D/wazuh-manager.yml" > /dev/null 2>&1 \
+        && mv "$D/wazuh-manager.conf" "$D/wazuh-manager.conf.deprecated_backup" \
+        && cmp -s "$D/wazuh-manager.yml" "$TMP/nolink.yml"; then
+        pass cli_replace_without_hard_links
+    else
+        fail cli_replace_without_hard_links "exit $rc; err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
+    fi
+else
+    fail cli_replace_without_hard_links "cannot build the link() shim: $(cat "$TMP/cc.err")"
+fi
+
+# A relative -f: the YAML and the backup land beside it, nowhere else.
+D=$(case_dir relative)
+cp "$MINIMAL" "$D/wazuh-manager.conf"
+rc=$(cd "$D" && "$CLI" --skip-file-checks -f wazuh-manager.conf migrate-to-yml --replace > "$TMP/out" 2> "$TMP/err"; echo $?)
+if [ "$rc" = 0 ] && [ "$(ls -A "$D" | tr '\n' ' ')" = "wazuh-manager.conf.deprecated_backup wazuh-manager.yml " ] \
+    && [ ! -e "$TMP/wazuh-manager.yml" ]; then
+    pass cli_replace_relative_path
+else
+    fail cli_replace_relative_path "exit $rc; err='$(cat "$TMP/err")' files: $(ls -A "$D" | tr '\n' ' ')"
+fi
+
+failed=""
+rc=$(run "$CLI" -f "$MINIMAL" -o "$TMP/r.yml" --replace migrate-to-yml)
+grep -q 'cannot be used together' "$TMP/err" && [ "$rc" = 1 ] || failed="$failed with-o"
+rc=$(run "$CLI" -f "$MINIMAL" --check --replace migrate-to-yml)
+grep -q 'cannot be used together' "$TMP/err" && [ "$rc" = 1 ] || failed="$failed with--check"
+rc=$(run "$CLI" -f "$MINIMAL" --replace validate)
+grep -q "apply only to 'migrate-to-yml'" "$TMP/err" && [ "$rc" = 1 ] || failed="$failed with-validate"
+"$CLI" --help | grep -q '^  --replace ' || failed="$failed help"
+if [ -z "$failed" ] && [ ! -e "$TMP/r.yml" ]; then
+    pass cli_replace_usage
+else
+    fail cli_replace_usage "failed:$failed"
+fi
+
+# The cluster key of a file that fails conversion stays out of every stream, and the file stays as it was.
+D=$(case_dir secret)
+cp "$SECRET_VECTOR" "$D/wazuh-manager.conf"
+rc=$(replace "$D")
+if [ "$rc" = 1 ] && [ -n "$secret" ] && ! grep -qF "$secret" "$TMP/out" "$TMP/err" \
+    && cmp -s "$D/wazuh-manager.conf" "$SECRET_VECTOR" && [ "$(ls -A "$D")" = wazuh-manager.conf ]; then
+    pass cli_replace_no_secret
+else
+    fail cli_replace_no_secret "exit $rc; files: $(ls -A "$D" | tr '\n' ' ')"
+fi
+
 # ------------------------------------------------------- installer output ------------------------------------
 # The file the installer generates must pass the strict loader untouched (deviation matrix §1: no
 # installer input can produce non-well-formed XML). Scratch mirror: gen_wazuh.sh resolves ./etc relative
@@ -198,6 +499,13 @@ if gen "$TMP/w.conf" \
     pass gen_conf_validates_strict
 else
     fail gen_conf_validates_strict "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' key='${key:-}'"
+fi
+
+# The file the installer generates converts to YAML as it is.
+if [ -s "$TMP/w.conf" ] && "$CLI" --skip-file-checks -f "$TMP/w.conf" migrate-to-yml --check 2> "$TMP/err"; then
+    pass gen_conf_migrates
+else
+    fail gen_conf_migrates "err='$(cat "$TMP/err" 2> /dev/null)'"
 fi
 
 if gen "$TMP/v.conf" \
