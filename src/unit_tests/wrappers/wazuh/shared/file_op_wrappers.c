@@ -149,6 +149,35 @@ void expect_w_fopen_nofollow_errno(const char * basedir, const char * filename, 
 }
 
 // No __real_ fallback, for the same reason as w_fopen_nofollow above.
+FILE *__wrap_w_fopen_nofollow_ex(const char * basedir, const char * filename, const char * mode, mode_t perms) {
+    check_expected(basedir);
+    check_expected(filename);
+    check_expected(mode);
+    check_expected(perms);
+    FILE *ret = mock_type(FILE *);
+    const int error = mock_type(int);
+    if (ret == NULL && error != 0) {
+        errno = error;
+    }
+    return ret;
+}
+
+void expect_w_fopen_nofollow_ex(const char * basedir, const char * filename, const char * mode, mode_t perms,
+                                FILE *ret) {
+    expect_w_fopen_nofollow_ex_errno(basedir, filename, mode, perms, ret, 0);
+}
+
+void expect_w_fopen_nofollow_ex_errno(const char * basedir, const char * filename, const char * mode, mode_t perms,
+                                      FILE *ret, int error) {
+    expect_string(__wrap_w_fopen_nofollow_ex, basedir, basedir);
+    expect_string(__wrap_w_fopen_nofollow_ex, filename, filename);
+    expect_string(__wrap_w_fopen_nofollow_ex, mode, mode);
+    expect_value(__wrap_w_fopen_nofollow_ex, perms, perms);
+    will_return(__wrap_w_fopen_nofollow_ex, ret);
+    will_return(__wrap_w_fopen_nofollow_ex, error);
+}
+
+// No __real_ fallback, for the same reason as w_fopen_nofollow above.
 FILE *__wrap_w_fopen_vetted_follow(const char * path, const char * mode) {
     check_expected(path);
     check_expected(mode);
