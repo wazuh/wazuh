@@ -33,6 +33,7 @@
 #include "packages/berkeleyRpmDbHelper.h"
 #include "packages/packageLinuxDataRetriever.h"
 #include "linuxInfoHelper.h"
+#include "processNameLinux.h"
 #include "groups_linux.hpp"
 #include "user_groups_linux.hpp"
 #include "auth_failures_linux.hpp"
@@ -127,9 +128,7 @@ static nlohmann::json getProcessInfo(const SysInfoProcess& process)
         }
     }
 
-    // comm is capped at TASK_COMM_LEN; fall back to it whenever cmdline can't give a name.
-    const std::string baseName{commandLine.empty() ? std::string{} : std::filesystem::path(commandLine).filename().string()};
-    jsProcessInfo["name"] = baseName.empty() ? process->cmd : baseName;
+    jsProcessInfo["name"]       = linuxProcessName(process->cmd, commandLine);
     jsProcessInfo["cmd"]        = commandLine;
     jsProcessInfo["argvs"]      = commandLineArgs;
     jsProcessInfo["euser"]      = process->euser;
