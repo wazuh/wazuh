@@ -879,6 +879,7 @@ src/syscheckd/src/ebpf/tests/txn/      scoped transaction vs. direct upsert (8 c
 src/syscheckd/src/ebpf/tests/alert/    alert shape and tag inheritance
 src/syscheckd/src/ebpf/tests/settle/   the 500 ms settle and pid-exit release
 src/syscheckd/src/ebpf/tests/unlink/   unlink planning, and that an empty batch deletes nothing
+src/syscheckd/src/ebpf/tests/rename/   rename staging and planning, and that a rename never detects deletions
 src/shared_modules/ebpf_provider/      engine attach/poll/detach, per-cgroup drops
 ```
 
