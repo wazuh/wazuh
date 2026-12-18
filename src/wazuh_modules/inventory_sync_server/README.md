@@ -899,10 +899,17 @@ internal delete-to-flush window — eventually consistent either way. The clean 
 A clean first settles the worker's writes still on the wire, then reads the `wazuh.case` of the agent's documents in
 each index (a point in time, `captureAnnotations`) into the process's `CaseStash`, then deletes the index. What is kept
 is `_id → wazuh.case`, in memory, for one hour, 64 MiB in total and 64 KiB per value (an empty-object annotation is not
-kept). It is restored only for an upsert sent through this manager for the same agent, index and final `_id`, while the
+kept). The total is what `CaseStash` charges: for each entry the bytes of its value and of its three key strings plus
+`ENTRY_OVERHEAD_BYTES` (256, the map node and the allocator's share), and a value that holds more than its text is
+copied at its exact size before it is kept, so the cap bounds the memory of the store and not only its text. The value restored is the JSON that was read,
+serialized again (`dump()`): equivalent, not byte for byte. The entries are kept in the order of their expiries, so
+evicting the expired ones visits only those (one lookup each); a clean evicts them, and so does every session staged
+while the stash holds something. It is restored only for an upsert sent through this manager for the same agent, index and final `_id`, while the
 kept copy is still live when the adapter prepares the write, and only if that write **creates** the document (the write's
-create value, see [Restoring upserts](#the-indexer-adapter-indexer_client)); its result then drops the entry (a failed or
-unread result leaves it until a later result or its expiry). Limits an operator must know:
+create value, see [Restoring upserts](#the-indexer-adapter-indexer_client)); its result then drops the entry (a result that can be
+retried, or one never read, leaves it until a later result or its expiry; a refusal for size, or a 400 of the item in
+which the indexer names a field of the annotation as the one it refuses, gives it up, and any other permanent failure
+keeps it). Limits an operator must know:
 
 - One manager node: a resend that reaches another node is not restored; a manager restart between the clean and the
   resend loses what was kept.
@@ -924,7 +931,8 @@ unread result leaves it until a later result or its expiry). Limits an operator 
   entries carried for that index are given up too. After a time cut or a full stash the later indices of the clean are
   not captured: each gives up its carried entries and has its delete attempted unless an earlier delete failed. A missing
   index is an empty capture. Every open and page has one counted attempt: an answered refusal or failure fails the clean
-  (400, 405 and the cutoff aside); an attempt that reached no node may fail over, and only a 429 is sent again, within
+  (400, 405 and the cutoff aside), always as unavailable (503), whatever the cause, since nothing was deleted (the WARN
+  keeps the cause; an exception inside the manager during the capture is not a read failure and answers 500); an attempt that reached no node may fail over, and only a 429 is sent again, within
   the retry duration (half the time left at the capture's start) and the cutoff.
 - A 401 or 403 that arrives at the very moment the capture's time runs out is not seen: the capture counts as cut by
   time and the delete is attempted with what was read.
@@ -934,15 +942,24 @@ unread result leaves it until a later result or its expiry). Limits an operator 
   `sync.case_stash.captures.incomplete.rejected`.
 - The capture selects documents with an `exists` query on `wazuh.case`: the mapping must make it match every shape of
   annotation in use (object, scalar, array); what it does not match is not captured. Each state alias must have one
-  backing index; the manager's indexer role must allow point in time on the annotable state indices, or the clean fails
-  and the agent retries it (`wazuh-states-vulnerabilities` is cleaned without a capture).
+  backing index; the manager's indexer role must be allowed to open a point in time and search with it on the annotable
+  state indices (the `read` action group of the stock `wazuh_manager` role matches both), or a clean that reads one of
+  them fails with 503 and the agent retries it; closing the point in time is best effort
+  (`wazuh-states-vulnerabilities` is cleaned without a capture).
 - A document that does not fit with its annotation is retried without it (counted and warned): it stays a scripted
-  update when versioned and can still be refused. One the indexer itself refuses for size loses it on the next resend.
+  update when versioned and can still be refused. One the indexer itself refuses for size loses it on the next resend,
+  and so does one the indexer refuses naming a field of the annotation (`rejectsTheAnnotation`: `ItemPermanent`, a 400,
+  and a reason that is `failed to parse field [wazuh.case…]` at its start or `… within [wazuh.case…] is not allowed` at
+  its end): the entry is dropped and counted in `restores.skipped`, so the next resend creates the document without it
+  instead of failing until the entry expires. Only those two messages are read, and only at those positions, since the
+  rest of a reason can quote the document's id and the rejected value; the second is read only in a reason shorter than
+  `OpResult::MAX_REASON`, since a cut one could end like it by accident. Any other permanent failure keeps the entry (a
+  missing index, a denial, another field, a reason in another wording).
 - A stock indexer earlier than 5.1.0 rejects `wazuh.case`: its state mappings do not define the field.
 
 Statistics: `sync.case_stash.restores.applied` / `.settled` / `.skipped` (registered by every adapter); the occupancy
-gauges (`sync.case_stash.entries`, `.bytes`) are refreshed by cleans and agent deletions only, so entries consumed by
-restores show in them at the next refresh.
+gauges (`sync.case_stash.entries`, `.bytes`, `.expired`) are samples: published by cleans, by agent deletions and by a
+staged session that evicted expired entries, so entries consumed by restores show in them at the next of those.
 
 **What the server deliberately does NOT validate**: declared counts (none exist); duplicate or
 out-of-order `id`s inside `values` (last-write-wins in vector order); a re-POST of the same

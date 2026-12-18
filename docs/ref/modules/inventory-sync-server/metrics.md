@@ -203,11 +203,13 @@ fixed allowlist policy — no knob).
 
 Before a clean deletes an index, the manager reads the `wazuh.case` annotation of the agent's documents in it into
 an in-memory stash, bounded in bytes and time. The counters say how many of those reads did not keep every
-annotation; the gauges are the stash's own levels, set after every clean and every agent deletion. The three
+annotation; the gauges are the stash's own levels, set after every clean, every agent deletion and every staged
+session that evicted expired annotations. The three
 `restores.*` counters follow what happens to a kept annotation when the agent resends its document. Only these results
-settle an entry (count it and drop the kept copy): created ⇒ applied; updated or noop ⇒ settled; a refusal for size ⇒
-skipped. A failed or unread result counts nothing and leaves the entry kept until a later result or its expiry. The gauges are refreshed only by cleans
-and agent deletions, so annotations consumed by restores still show in them until the next refresh.
+settle an entry (count it and drop the kept copy): created ⇒ applied; updated or noop ⇒ settled; a refusal for size,
+or a `400` in which the indexer names a field of the annotation as the one it refuses ⇒ skipped. Any other failed
+result, and an unread one, counts nothing and leaves the entry kept until a later result or its expiry. The gauges are
+samples, so annotations consumed by restores still show in them until the next of those refreshes.
 
 | Metric | Type | Unit | Meaning | Tuning |
 |---|---|---|---|---|
@@ -220,12 +222,12 @@ and agent deletions, so annotations consumed by restores still show in them unti
 | `sync.case_stash.captures.skipped` | counter | count | Indices whose read a clean skipped: after a read cut by time or a full stash, or once the read deadline had passed. Their delete is still attempted, and may fail | [`…indexer_sync_max_retry_duration_seconds`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_max_retry_duration_seconds) |
 | `sync.case_stash.entries.oversize` | counter | count | Annotations over the per-entry cap (64 KiB), not kept | diagnostic |
 | `sync.case_stash.capture.duration` | histogram | microseconds | Time one clean spent in read work, failed attempts included; one sample per clean that tried to read at least one index. The reads stop issuing requests at half of the clean's budget, but the sample can pass that cutoff by the processing of the reply already in hand | [`…indexer_sync_max_retry_duration_seconds`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_max_retry_duration_seconds) (sets the clean's budget) |
-| `sync.case_stash.entries` | gauge_int | entries | Annotations the stash holds | diagnostic |
-| `sync.case_stash.bytes` | gauge_int | bytes | Bytes charged to the stash, kept and still being read | diagnostic — the cap (64 MiB) is not configurable |
-| `sync.case_stash.expired` | gauge_int | entries | Annotations evicted unused at their expiry since the module started | diagnostic |
+| `sync.case_stash.entries` | gauge_int | entries | Annotations the stash holds, the expired ones included until a clean or a staged inventory session evicts them. A sample: published by a clean, an agent deletion or a session that evicted something, so an annotation a restore consumed shows at the next of those | diagnostic |
+| `sync.case_stash.bytes` | gauge_int | bytes | Bytes charged to the stash, kept and still being read: for each annotation its value, its agent id, index name and `_id`, plus 256 bytes for the entry. A sample, published when `sync.case_stash.entries` is | diagnostic — the cap (64 MiB) is not configurable |
+| `sync.case_stash.expired` | gauge_int | entries | Annotations evicted unused after their expiry, counted when they are evicted (at the next clean or staged session, which can be later than the expiry) since the stash was created; the module keeps one stash across its own stop and start. A sample, published when `sync.case_stash.entries` is | diagnostic |
 | `sync.case_stash.restores.applied` | counter | count | Upserts carrying a kept annotation whose result was `created`: the document was created with it, and the kept copy is dropped | diagnostic |
 | `sync.case_stash.restores.settled` | counter | count | Upserts carrying a kept annotation whose result was `updated` or `noop`: the document was present and keeps what it has, and the kept copy is dropped | diagnostic |
-| `sync.case_stash.restores.skipped` | counter | count | Kept annotations given up for size, and dropped: the upsert did not fit the bulk limit with its annotation and was retried without it (that retry can still be refused), or the indexer refused the upsert for size (`413`). A rate-limited WARN, at most one per minute per worker, gives the number since the previous line and the first index and `_id` | [`…indexer_sync_connector_max_bulk_size`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_connector_max_bulk_size) |
+| `sync.case_stash.restores.skipped` | counter | count | Kept annotations given up, and dropped: the upsert did not fit the bulk limit with its annotation and was retried without it (that retry can still be refused), the indexer refused the upsert for size (`413`), or the indexer refused it with a `400` that names a field of `wazuh.case` as the one it cannot parse or does not define. A rate-limited WARN, at most one per minute per worker, gives the number since the previous line and the first index and `_id` | [`…indexer_sync_connector_max_bulk_size`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_connector_max_bulk_size) |
 
 ### Vulnerability-detection lane — `vd.*`
 

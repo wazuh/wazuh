@@ -371,11 +371,17 @@ indexer: upgrade every manager writing to these indices before relying on it. A 
 same documents (a full resync) keeps it, within these limits:
 
 - **What is kept and for how long.** `_id` → `wazuh.case`, in the memory of the manager node that ran the clean, for one
-  hour, up to 64 MiB in total and 64 KiB per value. An annotation that is an empty object is not kept.
+  hour, up to 64 MiB in total and 64 KiB per value. The total counts, for every kept annotation, its text (the value, and
+  the agent id, index name and `_id` it is filed under) plus 256 bytes for the entry itself, so it bounds the memory the
+  store takes and not only the text. An annotation that is an empty object is not kept. One that is not restored leaves
+  the store at its expiry: the next clean, or the next inventory session this node stages, evicts it. What is restored is
+  the JSON value that was read, serialized again by the manager: an equivalent value, not the same bytes (the order of
+  the keys and the notation of a number can differ, and an integer beyond 64 bits loses precision).
 - **Which write gets it back.** Only an upsert sent through this manager for the same agent, the same index and the same
   final `_id`, prepared while the kept copy is still live, and only if that write **creates** the document; a document
-  that still exists keeps what it has. The upsert's result drops the kept copy (created, updated or noop, or a refusal for
-  size); a failed or unread result leaves it until a later result or its expiry.
+  that still exists keeps what it has. The upsert's result drops the kept copy (created, updated or noop, a refusal for
+  size, or a refusal in which the indexer names a field of the annotation); any other failed result, or one never read,
+  leaves it until a later result or its expiry.
 - **One node, one process.** A resend that reaches another manager node is not restored, and a manager restart between
   the clean and the resend loses what was kept.
 - **Indexer refresh.** An annotation written or edited less than one index refresh interval before the clean, or after the
@@ -400,18 +406,35 @@ same documents (a full resync) keeps it, within these limits:
   following indices of the same clean are not read: each gives up what an earlier clean kept for it and has its delete
   attempted, unless an earlier delete failed. An index that does not exist is read as empty, and its delete is attempted
   as before. A delete can still fail after any of these; the clean then fails as it always did.
+- **Failed reads.** A read the indexer refuses or cannot serve (a denial, a point in time or an index that went away
+  meanwhile, an indexer that cannot be reached) fails the clean with `503` before the delete of that index, whatever the
+  cause: nothing of that index or of the following ones is deleted, and the agent retries the clean. The WARN of the
+  failed clean carries the cause; one that repeats on every retry (a denial, a request the indexer keeps refusing) needs
+  the operator, since the agent goes on retrying. A failure inside the manager itself during the read (an allocation,
+  for one) answers `500`, as any other does.
 - **A denial at the cutoff.** A `401` or `403` that arrives at the very moment the read's time runs out is not seen: the
   read counts as cut by time and the clean attempts the delete with what it had read.
 - **Indexer version, mapping and permissions.** The read is a point-in-time search sorted by `_shard_doc`, which needs
   OpenSearch 3.3 or later (an older node answers `400` to it, which is handled as an incomplete read: the clean attempts
   the delete without keeping annotations). It selects documents with an `exists` query on `wazuh.case`, so the mapping
   must make that query match every shape of annotation in use (an object, a scalar, an array). A value the query does not
-  match, such as an empty object, is not kept. Each state alias must have one backing index. The manager's indexer role must allow point in time on the state indices that can
-  carry the annotation, or the clean fails (`503`) and the agent retries it; `wazuh-states-vulnerabilities` is cleaned
-  without a read.
+  match, such as an empty object, is not kept. Each state alias must have one backing index. The manager's indexer role must be
+  allowed to open a point in time and to search with it on the state indices that can carry the annotation
+  (`indices:data/read/point_in_time/create`, `indices:data/read/search`): the `read` action group that the stock
+  `wazuh_manager` role has on `wazuh-states-*` matches both. With a role that does not allow them, a clean that reads
+  one of those indices fails (`503`) before deleting it and the agent keeps retrying, so a deployment that gives the
+  manager a role of its own must add them when it upgrades. Closing the point in time afterwards
+  (`indices:data/read/point_in_time/delete`) is best effort: without that permission the clean still succeeds and the
+  point in time ends at its keep-alive. `wazuh-states-vulnerabilities` is cleaned without a read.
 - **Size.** A document that does not fit the bulk limit with its annotation is retried without it (counted in
   `sync.case_stash.restores.skipped` and warned): it stays a scripted update when it is versioned, and it can still be
-  refused. A document the indexer itself refuses for size loses the annotation on the next resend.
+  refused. A document the indexer itself refuses for size loses the annotation on the next resend, and so does one the
+  indexer refuses with a `400` that names a field of `wazuh.case` as the one it cannot parse (`failed to parse field
+  [wazuh.case…]`) or does not define (`dynamic introduction of […] within [wazuh.case…] is not allowed`): the kept copy
+  is dropped, counted in the same metric, and the next resend creates the document without it. Only those two messages
+  are recognised, the second one only in a reason shorter than the 512 bytes the manager keeps of it (a longer one is
+  cut, and is not trusted). Any other refusal of the document keeps the copy until it expires, also when the annotation
+  is its cause but the indexer says so in another wording.
 
 An upsert without a version used to be a plain `index` and is now a scripted `update`, as the versioned one already was. The
 indexer stores the script's result as it serializes it, not necessarily the bytes sent: outside `wazuh.case` and the `wazuh` object that
