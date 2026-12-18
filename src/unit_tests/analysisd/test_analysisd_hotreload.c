@@ -159,7 +159,10 @@ void __wrap_OS_ListLoadRules(ListNode ** l_node, ListRule ** lrule) {
 
 int __wrap__setlevels(RuleNode * node, int nnode) { return mock_type(int); }
 
-int __wrap_AddHash_Rule(RuleNode * node) { return mock_type(int); }
+int __wrap_AddHash_Rule(RuleNode * node, OSHash * rules_hash) {
+    check_expected_ptr(rules_hash);
+    return mock_type(int);
+}
 
 int __wrap_Accumulate_Init(OSHash ** acm_store, int * acm_lookups, time_t * acm_purge_ts) {
     if (g_test_load_acm_store) {
@@ -942,6 +945,7 @@ void test_w_hotreload_create_ruleset_fail_FTS_HotReload(void ** state) {
         will_return(__wrap__setlevels, 100);
 
         will_return(__wrap_OSHash_Create, (OSHash *) 0x1);
+        expect_value(__wrap_AddHash_Rule, rules_hash, 0x1);
         will_return(__wrap_AddHash_Rule, 0);
     }
 
@@ -1010,6 +1014,7 @@ void test_w_hotreload_create_ruleset_fail_acm(void ** state) {
         will_return(__wrap__setlevels, 100);
 
         will_return(__wrap_OSHash_Create, (OSHash *) 0x1);
+        expect_value(__wrap_AddHash_Rule, rules_hash, 0x1);
         will_return(__wrap_AddHash_Rule, 0);
     }
 
@@ -1085,6 +1090,7 @@ static void expect_create_ruleset_success(void) {
         will_return(__wrap__setlevels, 100);
 
         will_return(__wrap_OSHash_Create, (OSHash *) 0x1);
+        expect_value(__wrap_AddHash_Rule, rules_hash, 0x1);
         will_return(__wrap_AddHash_Rule, 0);
     }
 
