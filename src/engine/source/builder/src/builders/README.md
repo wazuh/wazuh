@@ -537,7 +537,7 @@ A `$reference` is parsed by `getHelperRefArgParser()` (`helperParser.hpp`) where
 
 **Stored path.** The parser does not keep the text as written. `Reference::dotPath()` holds a path in which only `\.` and `\\` are still escaped; `\(`, `\)`, `\[`, `\]` and `\,` are stored as the plain character. That is the one form that both readers of a path understand: `json::Json::formatJsonPath` (the JSON pointer used on the event, `Reference::jsonPath()`) and `DotPath` (schema lookups, type checks and allowed-field checks, which receive `dotPath()`). So `$obj.Group\(s\)` reads the event key `Group(s)` and validates the same key. A builder must not re-split or re-escape `dotPath()` by hand.
 
-**Display.** `Reference::str()` returns `$` and the path with the `ESCAPED_CHARS` escaped again, so operation names, traces and error messages show a reference that can be pasted back into an asset.
+**Display.** `Reference::str()` returns `$` and the path with the `ESCAPED_CHARS` escaped again, so operation names show a reference that can be pasted back into an asset. Messages that name a reference on their own (for example `Reference '…' not found`) print the stored path, `dotPath()`.
 
 **Where a reference ends.** The parser stops at the first character that is neither a name character, a separator nor a valid escape, and succeeds: what follows belongs to the caller.
 
@@ -549,7 +549,7 @@ A `$reference` is parsed by `getHelperRefArgParser()` (`helperParser.hpp`) where
 
 A helper call used as a whole value is stricter: `getHelperParser(true)` ends with `getEndOfInputParser(false)`, so not even whitespace may follow the closing parenthesis.
 
-The target of an operation is not parsed as a reference: it is a plain dotted path (`.` separates, `\.` and `\\` are the only escapes) built with `Reference(targetStr)`.
+The target of an operation is not parsed as a reference: it is a plain dotted path built with `Reference(targetStr)`, in which `.` separates and `\.` and `\\` are the supported escapes. A backslash before another character is not rejected and is read differently by `formatJsonPath` (dropped) and by `DotPath` (kept), so it must not be used.
 
 ---
 
