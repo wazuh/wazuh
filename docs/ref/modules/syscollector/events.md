@@ -168,7 +168,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
             "architecture": "amd64",
             "category": "x11",
             "description": null,
-            "installed": null,
+            "installed": "2026-07-28T14:05:31.000Z",
             "multiarch": null,
             "name": "xserver-xorg",
             "path": null,
@@ -699,7 +699,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
 | `package_autoupdate` | `package.autoupdate` (boolean) |
 | `package_persistent` | `package.persistent` (boolean) |
 | `package_from_webstore` | `package.from_webstore` (boolean) |
-| `package_installed` | `package.installed` (epoch integer) |
+| `package_installed` | `package.installed` (ISO 8601 date) |
 | `file_hash_sha256` | `file.hash.sha256` |
 
 ```json
@@ -732,7 +732,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "enabled": true,
             "from_webstore": true,
             "id": "cjpalhdlnbpafiamejdnhcphjbkeiagm",
-            "installed": 1710489821000,
+            "installed": "2024-03-15T08:03:41.000Z",
             "name": "uBlock Origin",
             "path": "/home/user/.config/google-chrome/Default/Extensions/cjpalhdlnbpafiamejdnhcphjbkeiagm/1.52.2_0",
             "permissions": [

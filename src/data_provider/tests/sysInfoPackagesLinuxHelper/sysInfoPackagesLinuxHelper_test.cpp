@@ -10,10 +10,16 @@
 
 #include "sysInfoPackagesLinuxHelper_test.h"
 #include "packages/packageLinuxParserHelper.h"
+#include "packages/packageLinuxDataRetriever.h"
 #include "packages/packageLinuxRpmParserHelper.h"
 #include "packages/packageLinuxRpmParserHelperLegacy.h"
 #include "packages/rpmPackageManager.h"
 #include "sharedDefs.h"
+#include <filesystem>
+#include <fstream>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utime.h>
 
 using ::testing::_;
 using ::testing::Return;
@@ -354,6 +360,112 @@ TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgInformationInvalidSize)
                  std::invalid_argument);
     EXPECT_THROW(PackageLinuxHelper::parseDpkg({"Package: zlib1g-dev", "Status: install ok installed", "Installed-Size: 99999999999999999999"}),
                  std::out_of_range);
+}
+
+class DpkgInstallTimeTest : public ::testing::Test
+{
+    protected:
+        std::string m_infoDir;
+
+        void SetUp() override
+        {
+            const auto dir {std::filesystem::temp_directory_path() / ("dpkg_info_" + std::to_string(::getpid()))};
+            std::filesystem::create_directories(dir);
+            m_infoDir = dir.string() + "/";
+        }
+
+        void TearDown() override
+        {
+            std::filesystem::remove_all(m_infoDir);
+        }
+
+        void createList(const std::string& fileName, time_t mtime) const
+        {
+            const auto path {m_infoDir + fileName};
+            std::ofstream {path} << "/usr/games/sl\n";
+            struct utimbuf times {};
+            times.actime = mtime;
+            times.modtime = mtime;
+            ASSERT_EQ(0, ::utime(path.c_str(), &times));
+        }
+};
+
+TEST_F(DpkgInstallTimeTest, DpkgScanFillsTheInstallTimeFromTheInfoDirectory)
+{
+    createList("sl.list", 1710489821);
+    const auto statusPath {m_infoDir + "status"};
+    std::ofstream {statusPath} << "Package: sl\nStatus: install ok installed\nArchitecture: amd64\nVersion: 5.02-1\n\n"
+                               << "Package: nolist\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.0\n\n";
+
+    std::map<std::string, std::string> installed;
+    getDpkgInfo(statusPath, [&installed](nlohmann::json & package)
+    {
+        installed[package.at("name")] = package.at("installed");
+    }, m_infoDir);
+
+    ASSERT_EQ(2u, installed.size());
+    EXPECT_EQ("2024-03-15T08:03:41.000Z", installed["sl"]);
+    EXPECT_EQ(UNKNOWN_VALUE, installed["nolist"]);
+}
+
+TEST_F(DpkgInstallTimeTest, ListFileMtimeIsTheInstallTime)
+{
+    createList("sl.list", 1710489821);
+    EXPECT_EQ("2024-03-15T08:03:41.000Z", PackageLinuxHelper::dpkgInstallTime(m_infoDir, "sl", "amd64"));
+}
+
+TEST_F(DpkgInstallTimeTest, InfoDirectoryWithoutTrailingSeparatorIsJoined)
+{
+    createList("sl.list", 1710489821);
+    const auto infoDir {m_infoDir.substr(0, m_infoDir.size() - 1)};
+    EXPECT_EQ("2024-03-15T08:03:41.000Z", PackageLinuxHelper::dpkgInstallTime(infoDir, "sl", "amd64"));
+}
+
+TEST_F(DpkgInstallTimeTest, ListFileTimeAfterYear9999IsUnknown)
+{
+    createList("sl.list", 253402300800);
+    struct stat info {};
+
+    // ext4 and XFS clamp such a time; tmpfs, btrfs and ZFS keep it
+    if (::stat((m_infoDir + "sl.list").c_str(), &info) != 0 || info.st_mtime != 253402300800)
+    {
+        GTEST_SKIP() << "the file system cannot store a time after year 9999";
+    }
+
+    EXPECT_EQ(UNKNOWN_VALUE, PackageLinuxHelper::dpkgInstallTime(m_infoDir, "sl", "amd64"));
+}
+
+TEST_F(DpkgInstallTimeTest, MultiArchSameListFileIsPreferred)
+{
+    createList("libc6.list", 1000000000);
+    createList("libc6:amd64.list", 1710489821);
+    EXPECT_EQ("2024-03-15T08:03:41.000Z", PackageLinuxHelper::dpkgInstallTime(m_infoDir, "libc6", "amd64"));
+}
+
+TEST_F(DpkgInstallTimeTest, MissingListFileIsUnknown)
+{
+    EXPECT_EQ(UNKNOWN_VALUE, PackageLinuxHelper::dpkgInstallTime(m_infoDir, "sl", "amd64"));
+    EXPECT_EQ(UNKNOWN_VALUE, PackageLinuxHelper::dpkgInstallTime(m_infoDir, "sl", ""));
+}
+
+TEST_F(DpkgInstallTimeTest, DirectoryNamedLikeAListFileIsUnknown)
+{
+    std::filesystem::create_directory(m_infoDir + "sl.list");
+    EXPECT_EQ(UNKNOWN_VALUE, PackageLinuxHelper::dpkgInstallTime(m_infoDir, "sl", "amd64"));
+}
+
+TEST_F(DpkgInstallTimeTest, NameThatLeavesTheInfoDirectoryIsUnknown)
+{
+    createList("sl.list", 1710489821);
+    EXPECT_EQ(UNKNOWN_VALUE, PackageLinuxHelper::dpkgInstallTime(m_infoDir, "../info/sl", "amd64"));
+    EXPECT_EQ(UNKNOWN_VALUE, PackageLinuxHelper::dpkgInstallTime(m_infoDir, ".sl", "amd64"));
+    EXPECT_EQ(UNKNOWN_VALUE, PackageLinuxHelper::dpkgInstallTime(m_infoDir, "", "amd64"));
+}
+
+TEST_F(DpkgInstallTimeTest, ArchitectureWithSlashFallsBackToThePlainListFile)
+{
+    createList("sl.list", 1710489821);
+    EXPECT_EQ("2024-03-15T08:03:41.000Z", PackageLinuxHelper::dpkgInstallTime(m_infoDir, "sl", "../amd64"));
 }
 
 TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapCorrectMapping)

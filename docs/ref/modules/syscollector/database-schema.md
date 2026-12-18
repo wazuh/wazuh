@@ -133,7 +133,7 @@ CREATE TABLE dbsync_packages(
 **Key Fields:**
 - Composite primary key: `(name,version_,architecture,type,path)`
 - `size`: Package size in bytes
-- `installed`: Installation timestamp
+- `installed`: Installation time as an ISO 8601 date. deb, npm and pypi keep no install time, so it is the modification time of what is created when the package is installed: the package's `.list` file in `/var/lib/dpkg/info/` (deb), the package folder (npm) or its `.dist-info`/`.egg-info` directory (pypi). For deb it reflects the last install, upgrade or reinstall; for npm and pypi, when the installed version was installed, since reinstalling the same version may keep the earlier time. Packages that come with a system image, or folders copied or extracted with their original times, show those times instead. An entry added or removed directly inside the npm package folder or the pypi metadata directory after the install (for example a nested `node_modules` created by a later install) moves the time to that change
 - `type`: Package type (rpm, deb, msi, etc.)
 
 ---
