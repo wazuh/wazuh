@@ -2000,18 +2000,15 @@ nlohmann::json Syscollector::getPortsData()
         std::unordered_set<std::string> seenPortIds;
         seenPortIds.reserve(data.size());
 
-        const auto addPort
+        const auto addPort = [this, &ret, &seenPortIds](nlohmann::json & item)
         {
-            [this, &ret, &seenPortIds](nlohmann::json & item)
-            {
-                // Out of the checksum, so rows with an inode keep the checksum they had before it.
-                item["checksum"] = getItemChecksum(item);
-                item["port_key"] = getPortKey(item);
+            // Out of the checksum, so rows with an inode keep the checksum they had before it.
+            item["checksum"] = getItemChecksum(item);
+            item["port_key"] = getPortKey(item);
 
-                if (seenPortIds.insert(getPrimaryKeys(item, PORTS_TABLE)).second)
-                {
-                    ret.push_back(item);
-                }
+            if (seenPortIds.insert(getPrimaryKeys(item, PORTS_TABLE)).second)
+            {
+                ret.push_back(item);
             }
         };
 

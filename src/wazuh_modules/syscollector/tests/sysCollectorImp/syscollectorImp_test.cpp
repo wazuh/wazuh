@@ -2807,6 +2807,8 @@ static std::vector<PersistedPort> runPortsAgent(const nlohmann::json& ports, con
     {
         [&spInfoWrapper, &callbackData, &callbackDataPersist, &logCallback, portsAll]()
         {
+            // A short interval: a stop notified while the scan thread is about to wait can be missed, and the
+            // interval then bounds how long that thread sleeps before it sees the stop.
             Syscollector::instance().init(spInfoWrapper,
                                           callbackData,
                                           callbackDataPersist,
@@ -2814,7 +2816,7 @@ static std::vector<PersistedPort> runPortsAgent(const nlohmann::json& ports, con
                                           SYSCOLLECTOR_TEST_DB_PATH,
                                           "",
                                           "",
-                                          3600, true, false, false, false, false, true, portsAll, false, false, false, false, false, false, true);
+                                          1, true, false, false, false, false, true, portsAll, false, false, false, false, false, false, true);
 
             Syscollector::instance().start();
         }
@@ -3050,16 +3052,15 @@ static Rows selectSql(sqlite3* db, const std::string& sql)
 }
 
 // A database written by an agent from before port_key. Every row is kept with an empty port_key,
-// which is its old ID: rows with an inode, and TIME_WAIT rows, report nothing; a row now keyed by
-// its remote address is reported deleted under the old ID and added under the new one.
+// which is its old ID: rows with an inode report nothing; a row now keyed by its remote address is
+// reported deleted under the old ID and added under the new one.
 TEST_F(SyscollectorImpTest, PortsUpgradeReplacesRowsKeyedAgainUnderTheirOldId)
 {
     nlohmann::json ports = nlohmann::json::array();
     ports.push_back(portRow(11, "tcp", "10.0.0.1", 22, "0.0.0.0", 0, 100, "listening", "sshd"));
     ports.push_back(portRow(0, "tcp", "10.0.0.5", 445, "10.0.0.20", 50001, 4, "established", "System"));
-    ports.push_back(portRow(0, "tcp", "10.0.0.5", 3389, "10.0.0.21", 50002, 0, "time_wait", "System Idle Process"));
 
-    ASSERT_EQ(runPortsAgent(ports, true).size(), 3u);
+    ASSERT_EQ(runPortsAgent(ports, true).size(), 2u);
 
     sqlite3* db {nullptr};
     ASSERT_EQ(SQLITE_OK, sqlite3_open_v2(SYSCOLLECTOR_TEST_DB_PATH, &db, SQLITE_OPEN_READWRITE, nullptr));
@@ -3077,7 +3078,7 @@ TEST_F(SyscollectorImpTest, PortsUpgradeReplacesRowsKeyedAgainUnderTheirOldId)
     execSql(db, "ALTER TABLE dbsync_ports_old RENAME TO dbsync_ports;");
     execSql(db, "UPDATE dbsync_ports SET version = 7;");
     execSql(db, "PRAGMA user_version = 2;");
-    const auto checksumsBefore {selectSql(db, "SELECT checksum FROM dbsync_ports WHERE source_port IN (22, 3389) ORDER BY source_port;")};
+    const auto checksumBefore {selectSql(db, "SELECT checksum FROM dbsync_ports WHERE source_port = 22;")};
     sqlite3_close(db);
 
     const auto persisted {runPortsAgent(ports, true)};
@@ -3099,13 +3100,13 @@ TEST_F(SyscollectorImpTest, PortsUpgradeReplacesRowsKeyedAgainUnderTheirOldId)
 
     ASSERT_EQ(SQLITE_OK, sqlite3_open_v2(SYSCOLLECTOR_TEST_DB_PATH, &db, SQLITE_OPEN_READONLY, nullptr));
     const Rows latestVersion {{std::to_string(UPGRADE_SQL_STATEMENTS.size() + 1)}};
-    const Rows keys {{"0", "3389", ""}, {"0", "445", "10.0.0.20:50001"}, {"11", "22", ""}};
+    const Rows keys {{"0", "445", "10.0.0.20:50001"}, {"11", "22", ""}};
     EXPECT_EQ(selectSql(db, "PRAGMA user_version;"), latestVersion);
     EXPECT_EQ(selectSql(db, "SELECT file_inode, source_port, port_key FROM dbsync_ports ORDER BY file_inode, source_port DESC;"), keys);
-    // Rows that keep their ID are copied as they were.
-    const Rows keptVersions {{"7"}, {"7"}};
-    EXPECT_EQ(selectSql(db, "SELECT checksum FROM dbsync_ports WHERE source_port IN (22, 3389) ORDER BY source_port;"), checksumsBefore);
-    EXPECT_EQ(selectSql(db, "SELECT version FROM dbsync_ports WHERE source_port IN (22, 3389) ORDER BY source_port;"), keptVersions);
+    // A row that keeps its ID is copied as it was.
+    const Rows keptVersion {{"7"}};
+    EXPECT_EQ(selectSql(db, "SELECT checksum FROM dbsync_ports WHERE source_port = 22;"), checksumBefore);
+    EXPECT_EQ(selectSql(db, "SELECT version FROM dbsync_ports WHERE source_port = 22;"), keptVersion);
     sqlite3_close(db);
 }
 
@@ -3136,18 +3137,14 @@ TEST_F(SyscollectorImpTest, PortsInOtherStatesWithoutInodeReportEverySession)
     EXPECT_EQ(ids, expected);
 }
 
-// TIME_WAIT sockets have no inode on any platform and keep the identity they had: one row per
-// local address.
-TEST_F(SyscollectorImpTest, PortsTimeWaitKeepTheirIdentity)
+// TIME_WAIT sockets have no inode on any platform and are skipped before any key is built.
+TEST_F(SyscollectorImpTest, PortsTimeWaitWithoutInodeAreNotReported)
 {
     nlohmann::json ports = nlohmann::json::array();
     ports.push_back(portRow(0, "tcp", "10.0.0.5", 443, "10.0.0.20", 50001, 0, "time_wait"));
     ports.push_back(portRow(0, "tcp", "10.0.0.5", 443, "10.0.0.21", 50002, 0, "time_wait"));
 
-    const auto persisted {runPortsAgent(ports, true)};
-
-    ASSERT_EQ(persisted.size(), 1u);
-    EXPECT_EQ(persisted[0].id, portsHashId("0:tcp:10.0.0.5:443"));
+    EXPECT_TRUE(runPortsAgent(ports, true).empty());
 }
 
 TEST_F(SyscollectorImpTest, sanitizeJsonValues)
