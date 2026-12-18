@@ -53,6 +53,15 @@ static size_t WriteMemoryCallback(void *contents, size_t size, size_t nmemb, voi
   return realsize;
 }
 
+// Restrict a request to HTTP and HTTPS
+static CURLcode wurl_set_http_protocols(CURL * curl) {
+#if LIBCURL_VERSION_NUM >= 0x075500
+    return curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+#else
+    return curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
+}
+
 #ifndef WIN32
 /*
  * These values ​​were taken from how libcurl looks for the paths at compilation time,
@@ -85,19 +94,29 @@ char const * find_cert_list() {
 
 int wurl_get(const char * url, const char * dest, const char * header, const char *data, const long timeout) {
     CURL *curl;
-    FILE *fp;
+    FILE *fp = NULL;
     CURLcode res;
     w_openssl_init();
     curl = curl_easy_init();
-    char errbuf[CURL_ERROR_SIZE];
+    // libcurl does not fill it for every error
+    char errbuf[CURL_ERROR_SIZE] = "";
     int old_mask;
 
     if (curl) {
         char const *cert = find_cert_list();
+        const char * name = strrchr(dest, '/');
+        char dir[PATH_MAX];
 
-        old_mask = umask(0006);
-        fp = wfopen(dest, "wb");
-        umask(old_mask);
+        // Open relative to the directory, refusing symlinks and hard links.
+        // 0666 less the umask, as fopen() does, so a default ACL on the directory still applies.
+        if (name && name != dest && snprintf(dir, sizeof(dir), "%.*s", (int)(name - dest), dest) < (int)sizeof(dir)) {
+            old_mask = umask(0006);
+            fp = w_fopen_nofollow_ex(dir, name + 1, "wb", 0666);
+            umask(old_mask);
+        } else {
+            errno = EINVAL;
+        }
+
         if (!fp) {
             mdebug1(FOPEN_ERROR, dest, errno, strerror(errno));
             curl_easy_cleanup(curl);
@@ -105,6 +124,7 @@ int wurl_get(const char * url, const char * dest, const char * header, const cha
         }
 
         res = curl_easy_setopt(curl, CURLOPT_URL, url);
+        res += wurl_set_http_protocols(curl);
         res += curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, NULL);
         res += curl_easy_setopt(curl, CURLOPT_WRITEDATA, fp);
 
@@ -269,6 +289,8 @@ int wurl_request(const char * url, const char * dest, const char *header, const 
             retval = OS_FILERR;
         } else if (!strcmp(response, "err timeout")) {
             retval = OS_TIMEOUT;
+        } else if (!strcmp(response, "err invalid file path")) {
+            retval = OS_FILERR;
         } else {
             mdebug1("Couldn't download from '%s': %s", _url, response);
         }
@@ -290,6 +312,8 @@ int wurl_request_gz(const char * url, const char * dest, const char * header, co
     char compressed_file[OS_SIZE_6144 + 1];
     int retval = OS_INVALID;
 
+    // The download module does not accept "tmp" as a destination:
+    // add it to WM_DOWNLOAD_ALLOWED_DIRS before using this function.
     snprintf(compressed_file, OS_SIZE_6144, "tmp/req-%u", os_random());
 
     if (wurl_request(url, compressed_file, header, data, timeout)) {
@@ -332,7 +356,8 @@ char * wurl_http_get(const char * url, size_t max_size, const long timeout) {
     CURLcode res;
     w_openssl_init();
     curl = curl_easy_init();
-    char errbuf[CURL_ERROR_SIZE];
+    // libcurl does not fill it for every error
+    char errbuf[CURL_ERROR_SIZE] = "";
 
     struct MemoryStruct chunk;
 
@@ -345,6 +370,7 @@ char * wurl_http_get(const char * url, size_t max_size, const long timeout) {
         char const *cert = find_cert_list();
 
         res = curl_easy_setopt(curl, CURLOPT_URL, url);
+        res += wurl_set_http_protocols(curl);
         res += curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteMemoryCallback);
         res += curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
 
@@ -391,6 +417,8 @@ int wurl_request_bz2(const char * url, const char * dest, const char * header, c
     char compressed_file[OS_SIZE_6144 + 1];
     int retval = OS_INVALID;
 
+    // The download module does not accept "tmp" as a destination:
+    // add it to WM_DOWNLOAD_ALLOWED_DIRS before using this function.
     snprintf(compressed_file, OS_SIZE_6144, "tmp/req-%u", os_random());
 
     if (wurl_request(url, compressed_file, header, data, timeout)) {
@@ -519,11 +547,7 @@ curl_response* wurl_http_request(char *method, char **headers, const char* url, 
     res += curl_easy_setopt(curl, CURLOPT_HEADERDATA, (void *)&req_header);
     res += curl_easy_setopt(curl, CURLOPT_URL, (void *)url);
 
-#if LIBCURL_VERSION_NUM >= 0x075500
-    res += curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
-#else
-    res += curl_easy_setopt(curl, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
-#endif
+    res += wurl_set_http_protocols(curl);
 
     if (userpass) {
         res += curl_easy_setopt(curl, CURLOPT_USERPWD, userpass);

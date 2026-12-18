@@ -3104,6 +3104,67 @@ void test_w_fopen_nofollow_missing_basedir(void **state) {
     assert_null(w_fopen_nofollow(basedir, "regular", "wb"));
 }
 
+/* Tests w_fopen_nofollow_ex */
+
+static mode_t nofollow_mode(const char * name) {
+    char path[PATH_MAX + 1];
+    struct stat statbuf;
+
+    nofollow_path(path, name);
+    assert_int_equal(stat(path, &statbuf), 0);
+    return statbuf.st_mode & 0777;
+}
+
+void test_w_fopen_nofollow_ex_creation_mode(void **state) {
+    const mode_t old_mask = umask(0006);
+    FILE * fp = w_fopen_nofollow_ex(nofollow_dir, "regular", "wb", 0666);
+
+    umask(old_mask);
+    assert_non_null(fp);
+    assert_int_equal(fclose(fp), 0);
+    assert_int_equal(nofollow_mode("regular"), 0660);
+}
+
+void test_w_fopen_nofollow_default_creation_mode(void **state) {
+    const mode_t old_mask = umask(0006);
+    FILE * fp = w_fopen_nofollow(nofollow_dir, "regular", "wb");
+
+    umask(old_mask);
+    assert_non_null(fp);
+    assert_int_equal(fclose(fp), 0);
+    assert_int_equal(nofollow_mode("regular"), 0640);
+}
+
+void test_w_fopen_nofollow_ex_symlink_rejected(void **state) {
+    char target[PATH_MAX + 1];
+    char link[PATH_MAX + 1];
+
+    nofollow_create_file("victim", "sensitive data");
+    nofollow_path(target, "victim");
+    nofollow_path(link, "link");
+    assert_int_equal(symlink(target, link), 0);
+
+    errno = 0;
+    assert_null(w_fopen_nofollow_ex(nofollow_dir, "link", "wb", 0660));
+    assert_true(errno == ELOOP || errno == EMLINK);
+    assert_int_equal(nofollow_size("victim"), 14);
+}
+
+void test_w_fopen_nofollow_ex_hard_link_rejected(void **state) {
+    char target[PATH_MAX + 1];
+    char hardlink[PATH_MAX + 1];
+
+    nofollow_create_file("victim", "sensitive data");
+    nofollow_path(target, "victim");
+    nofollow_path(hardlink, "link");
+    assert_int_equal(link(target, hardlink), 0);
+
+    errno = 0;
+    assert_null(w_fopen_nofollow_ex(nofollow_dir, "link", "wb", 0660));
+    assert_int_equal(errno, EMLINK);
+    assert_int_equal(nofollow_size("victim"), 14);
+}
+
 /* Tests w_fopen_vetted_follow */
 
 // Same rationale as w_fopen_nofollow above: these run against the real file system.
@@ -3908,6 +3969,11 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_fopen_nofollow_invalid_name, setup_nofollow, teardown_nofollow),
         cmocka_unit_test_setup_teardown(test_w_fopen_nofollow_invalid_mode, setup_nofollow, teardown_nofollow),
         cmocka_unit_test_setup_teardown(test_w_fopen_nofollow_missing_basedir, setup_nofollow, teardown_nofollow),
+        // w_fopen_nofollow_ex
+        cmocka_unit_test_setup_teardown(test_w_fopen_nofollow_ex_creation_mode, setup_nofollow, teardown_nofollow),
+        cmocka_unit_test_setup_teardown(test_w_fopen_nofollow_default_creation_mode, setup_nofollow, teardown_nofollow),
+        cmocka_unit_test_setup_teardown(test_w_fopen_nofollow_ex_symlink_rejected, setup_nofollow, teardown_nofollow),
+        cmocka_unit_test_setup_teardown(test_w_fopen_nofollow_ex_hard_link_rejected, setup_nofollow, teardown_nofollow),
         // w_fopen_vetted_follow
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_reads_regular_file, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_directory_rejected, setup_nofollow, teardown_vetted),
