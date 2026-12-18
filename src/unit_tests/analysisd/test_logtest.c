@@ -374,7 +374,8 @@ int __wrap__setlevels(RuleNode *node, int nnode) {
     return mock_type(int);
 }
 
-int __wrap_AddHash_Rule(RuleNode *node) {
+int __wrap_AddHash_Rule(RuleNode *node, OSHash *rules_hash) {
+    check_expected_ptr(rules_hash);
     return mock_type(int);
 }
 
@@ -1583,6 +1584,7 @@ void test_w_logtest_initialize_session_error_fts_init(void ** state) {
     will_return(__wrap_Rules_OP_ReadRules, 0);
     will_return(__wrap__setlevels, 0);
     will_return(__wrap_OSHash_Create, 8);
+    expect_value(__wrap_AddHash_Rule, rules_hash, 8);
     will_return(__wrap_AddHash_Rule, 0);
 
     /* FTS init fail */
@@ -1651,6 +1653,7 @@ void test_w_logtest_initialize_session_error_accumulate_init(void ** state) {
     will_return(__wrap_Rules_OP_ReadRules, 0);
     will_return(__wrap__setlevels, 0);
     will_return(__wrap_OSHash_Create, 8);
+    expect_value(__wrap_AddHash_Rule, rules_hash, 8);
     will_return(__wrap_AddHash_Rule, 0);
 
     /* FTS init success */
@@ -1734,6 +1737,7 @@ void test_w_logtest_initialize_session_success(void ** state) {
     will_return(__wrap_Rules_OP_ReadRules, 0);
     will_return(__wrap__setlevels, 0);
     will_return(__wrap_OSHash_Create, 8);
+    expect_value(__wrap_AddHash_Rule, rules_hash, 8);
     will_return(__wrap_AddHash_Rule, 0);
 
     /* FTS init success */
@@ -1815,6 +1819,7 @@ void test_w_logtest_initialize_session_success_duplicate_key(void ** state) {
     will_return(__wrap_Rules_OP_ReadRules, 0);
     will_return(__wrap__setlevels, 0);
     will_return(__wrap_OSHash_Create, 8);
+    expect_value(__wrap_AddHash_Rule, rules_hash, 8);
     will_return(__wrap_AddHash_Rule, 0);
 
     /* FTS init success */
@@ -5208,6 +5213,7 @@ void test_w_logtest_process_request_log_processing_ok_session_expired(void ** st
     will_return(__wrap_Rules_OP_ReadRules, 0);
     will_return(__wrap__setlevels, 0);
     will_return(__wrap_OSHash_Create, 8);
+    expect_value(__wrap_AddHash_Rule, rules_hash, 8);
     will_return(__wrap_AddHash_Rule, 0);
 
     /* FTS init success */
@@ -5413,6 +5419,7 @@ void test_w_logtest_process_request_log_processing_options_without_rules_debug(v
     will_return(__wrap_Rules_OP_ReadRules, 0);
     will_return(__wrap__setlevels, 0);
     will_return(__wrap_OSHash_Create, 8);
+    expect_value(__wrap_AddHash_Rule, rules_hash, 8);
     will_return(__wrap_AddHash_Rule, 0);
 
     /* FTS init success */
@@ -5624,6 +5631,7 @@ void test_w_logtest_process_request_log_processing_rules_debug_not_bolean(void *
     will_return(__wrap_Rules_OP_ReadRules, 0);
     will_return(__wrap__setlevels, 0);
     will_return(__wrap_OSHash_Create, 8);
+    expect_value(__wrap_AddHash_Rule, rules_hash, 8);
     will_return(__wrap_AddHash_Rule, 0);
 
     /* FTS init success */
@@ -5841,6 +5849,7 @@ void test_w_logtest_process_request_log_processing_rules_debug_false(void ** sta
     will_return(__wrap_Rules_OP_ReadRules, 0);
     will_return(__wrap__setlevels, 0);
     will_return(__wrap_OSHash_Create, 8);
+    expect_value(__wrap_AddHash_Rule, rules_hash, 8);
     will_return(__wrap_AddHash_Rule, 0);
 
     /* FTS init success */
@@ -6054,6 +6063,7 @@ void test_w_logtest_process_request_log_processing_rules_debug_true(void ** stat
     will_return(__wrap_Rules_OP_ReadRules, 0);
     will_return(__wrap__setlevels, 0);
     will_return(__wrap_OSHash_Create, 8);
+    expect_value(__wrap_AddHash_Rule, rules_hash, 8);
     will_return(__wrap_AddHash_Rule, 0);
 
     /* FTS init success */

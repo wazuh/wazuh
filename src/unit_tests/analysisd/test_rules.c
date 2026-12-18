@@ -857,6 +857,31 @@ void w_free_rules_tmp_params_null(void ** state){
     w_free_rules_tmp_params(NULL);
 }
 
+// AddHash_Rule
+void test_AddHash_Rule_target_hash(void ** state)
+{
+    RuleInfo info[3] = {{.sigid = 100}, {.sigid = 101}, {.sigid = 200}};
+    RuleNode child = {.ruleinfo = &info[1]};
+    RuleNode sibling = {.ruleinfo = &info[2]};
+    RuleNode parent = {.ruleinfo = &info[0], .next = &sibling, .child = &child};
+
+    OSHash * rules_hash = OSHash_Create();
+    OSHash * live_hash = OSHash_Create();
+    Config.g_rules_hash = live_hash;
+
+    assert_int_equal(AddHash_Rule(&parent, rules_hash), 0);
+
+    assert_ptr_equal(OSHash_Get(rules_hash, "100"), &info[0]);
+    assert_ptr_equal(OSHash_Get(rules_hash, "101"), &info[1]);
+    assert_ptr_equal(OSHash_Get(rules_hash, "200"), &info[2]);
+    assert_int_equal(rules_hash->elements, 3);
+    assert_int_equal(live_hash->elements, 0);
+
+    Config.g_rules_hash = NULL;
+    OSHash_Free(rules_hash);
+    OSHash_Free(live_hash);
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -898,6 +923,8 @@ int main(void)
         cmocka_unit_test(w_free_rules_tmp_params_only_rule_arr),
         cmocka_unit_test(w_free_rules_tmp_params_only_params),
         cmocka_unit_test(w_free_rules_tmp_params_null),
+        // Test AddHash_Rule
+        cmocka_unit_test(test_AddHash_Rule_target_hash),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
