@@ -48,7 +48,9 @@ The agent reports every module it can collect statistics from in one push, keyed
 
 The module moves `modules` under `wazuh.agent.statistics`, adds the envelope below, and indexes one
 document into `wazuh-agent-stats` whose **document id is the agent id**, so every push replaces the
-agent's previous report:
+agent's previous report. The agent's statistics report is disabled by default
+([`stats_report`](../client/configuration.md#stats_report)), so the index holds no document for an
+agent until that option is enabled on it:
 
 ```json,fragment
 {
@@ -447,10 +449,12 @@ curl --unix-socket /var/wazuh-manager/queue/sockets/inventory-sync-http.sock htt
 
 A `/config` report, simulating what remoted forwards for an authenticated agent. The report replaces
 that agent's `wazuh-agent-config` document, so use an id no real agent has (`900` here, as the test
-tools do) and remove its documents afterwards with `send_delete_agent.py --agent-id 900`:
+tools do) and remove its documents afterwards with `send_delete_agent.py --agent-id 900`. Send only
+fields real agents report, as below: the deletion removes the document, but a field no agent
+reports stays in the index mapping, which all agents share, and counts against its field limit:
 
 ```bash
 curl --unix-socket /var/wazuh-manager/queue/sockets/inventory-sync-http.sock http://localhost/config \
   -X POST -H "Content-Type: application/json" -H "x-wazuh-agent-id: 900" \
-  -d '{"modules":{"fim":{"frequency":43200},"logcollector":{"localfile":[{"file":"/var/log/syslog","logformat":"syslog"}]}}}'
+  -d '{"modules":{"fim":{"syscheck":{"disabled":"no","frequency":43200}},"logcollector":{"localfile":[{"file":"/var/log/syslog","logformat":"syslog"}]}}}'
 ```

@@ -459,6 +459,65 @@ eTester::Result_Validation validateOutputEvent(const json::Json& outputJson, con
     return validation;
 }
 
+/**
+ * @brief Tells whether the body of a run request names a trace level the endpoint does not have.
+ *
+ * The request parser ignores an enum value it does not know and leaves the default (NONE), so the level is
+ * read from the body as it was sent: one of the names, or its number.
+ *
+ * @return The error for the caller, or nothing when the level is absent or valid.
+ */
+std::optional<std::string> unknownTraceLevelInBody(std::string_view body)
+{
+    const auto isLevelNumber = [](double number)
+    {
+        return number == static_cast<int>(number) && number >= eTester::TraceLevel_MIN
+               && number <= eTester::TraceLevel_MAX;
+    };
+
+    try
+    {
+        // The body is a view into the transport's buffer, not a terminated string
+        const json::Json parsed {std::string {body}.c_str()};
+
+        // The request parser takes the field under both spellings
+        for (const auto* path : {"/trace_level", "/traceLevel"})
+        {
+            if (!parsed.exists(path) || parsed.isNull(path))
+            {
+                continue;
+            }
+
+            std::string level;
+            if (parsed.getString(level, path) == json::RetGet::Success)
+            {
+                // What the parser reads as a level: a name, or a number written as a string. An empty
+                // string is no level (NONE)
+                eTester::TraceLevel known {};
+                const bool isNumber = level.size() == 1 && level[0] >= '0' && isLevelNumber(level[0] - '0');
+                if (level.empty() || isNumber || eTester::TraceLevel_Parse(level, &known))
+                {
+                    continue;
+                }
+                return fmt::format("Invalid trace level: {}. Only support: NONE, ASSET_ONLY, ALL",
+                                   truncateForMessage(level));
+            }
+
+            if (const auto number = parsed.getNumberAsDouble(path); number.has_value() && isLevelNumber(*number))
+            {
+                continue;
+            }
+            return std::string {"Invalid trace level. Only support: NONE, ASSET_ONLY, ALL"};
+        }
+    }
+    catch (const std::exception&)
+    {
+        // Not a JSON document: the request parser has already answered for it
+    }
+
+    return std::nullopt;
+}
+
 } // namespace
 
 adapter::RouteHandler sessionPost(const std::shared_ptr<::router::ITesterAPI>& tester)
@@ -684,6 +743,19 @@ adapter::RouteHandler runPost(const std::shared_ptr<::router::ITesterAPI>& teste
 
         auto [tester, protoReq] = adapter::getRes(result);
 
+        // Both fields are checked before the test is queued: a run without a session name would only end at
+        // the tester timeout, and a trace level the parser does not know would run as NONE
+        if (protoReq.name().empty())
+        {
+            res = adapter::userErrorResponse<ResponseType>("Missing /name: the name of the session is required");
+            return;
+        }
+        if (const auto levelError = unknownTraceLevelInBody(req.body); levelError.has_value())
+        {
+            res = adapter::userErrorResponse<ResponseType>(*levelError);
+            return;
+        }
+
         // Checks params
         using OTraceLavel = ::router::test::Options::TraceLevel;
         OTraceLavel traceLevel = protoReq.trace_level() == eTester::TraceLevel::NONE         ? OTraceLavel::NONE
@@ -762,8 +834,8 @@ adapter::RouteHandler runPost(const std::shared_ptr<::router::ITesterAPI>& teste
         auto futureResult = tester->ingestTest(std::move(event), opt);
         event = nullptr;
 
-        // Bounded by analysisd.server_api_timeout (milliseconds)
-        if (futureResult.wait_for(std::chrono::milliseconds(tester->getTestTimeout())) != std::future_status::ready)
+        // Bounded by analysisd.server_api_timeout (milliseconds). Only an expired wait is a timeout
+        if (futureResult.wait_for(std::chrono::milliseconds(tester->getTestTimeout())) == std::future_status::timeout)
         {
             res = adapter::userErrorResponse<ResponseType>("Timeout waiting for ingestTest");
             return;

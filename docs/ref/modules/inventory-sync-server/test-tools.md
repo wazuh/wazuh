@@ -17,25 +17,28 @@ and to reproduce the transport-level rejections below by hand.
 Run it from the manager's home directory so the default relative socket path resolves, or pass
 `--socket` with an absolute path.
 
+The scripts' shebang asks for a system `python3`, which a manager host may not have, so the
+examples run them with the manager's embedded interpreter; give the path the script was copied to.
+
 ```bash
 # Liveness probe (expects 200)
-./send_sync.py --health
+/var/wazuh-manager/framework/python/bin/python3 send_sync.py --health
 
 # Junk payload to POST /stateful (expects 400: not a valid FullSession)
-./send_sync.py --size 1024
+/var/wazuh-manager/framework/python/bin/python3 send_sync.py --size 1024
 
 # Missing identity header (expects 400)
-./send_sync.py --agent-id ""
+/var/wazuh-manager/framework/python/bin/python3 send_sync.py --agent-id ""
 
 # Unknown route (404) and wrong verb (405 + Allow header)
-./send_sync.py --bad-route
-./send_sync.py --method PUT
+/var/wazuh-manager/framework/python/bin/python3 send_sync.py --bad-route
+/var/wazuh-manager/framework/python/bin/python3 send_sync.py --method PUT
 
 # A session declaring more than the total in-flight budget (expects 413)
-./send_sync.py --size 335544320
+/var/wazuh-manager/framework/python/bin/python3 send_sync.py --size 335544320
 
-# 100 requests in sequence, to watch the throttled log lines aggregate
-./send_sync.py --size 4096 --repeat 100 --quiet
+# 100 requests to an unknown route, to watch the throttled 404 log line aggregate
+/var/wazuh-manager/framework/python/bin/python3 send_sync.py --bad-route --repeat 100 --quiet
 ```
 
 Options: `--socket`, `--path` (default `/stateful`), `--method`, `--size`, `--repeat`,
@@ -66,6 +69,18 @@ The deletion covers the whole scope — `wazuh-states-*` by delete-by-query, `wa
 indexer before and after, which is the only way to see what the `200` actually did: the endpoint
 answers the same `{"status":"ok"}` whether it deleted thousands of documents or none.
 
+`--verify` reads the indexer with the indexer's admin client certificate (`--cert` / `--key`), so it
+works only where that certificate is available: a manager node of a distributed deployment does not
+have it, and the tool exits `2` with `could not read the indexer`. There, run the count on a host
+that holds the certificate, once per index of the scope (`wazuh-states-*`, `wazuh-agent-config`,
+`wazuh-agent-stats`):
+
+```bash
+curl -sk --cert admin.pem --key admin-key.pem -H 'Content-Type: application/json' \
+  "https://<indexer>:9200/wazuh-states-*/_search?size=0" \
+  -d '{"query":{"term":{"wazuh.agent.id":"900"}}}'
+```
+
 `--verify` refreshes the indices itself before counting, which is what makes its numbers meaningful:
 the server does NOT refresh before its delete-by-query (see the
 [deletion semantics](api-reference.md#whole-agent-deletion-semantics)), so a document the agent's
@@ -75,17 +90,17 @@ and re-running the deletion clears it.
 
 ```bash
 # Delete agent 900; proves the UDS hop and the status, nothing more
-./send_delete_agent.py --agent-id 900
+/var/wazuh-manager/framework/python/bin/python3 send_delete_agent.py --agent-id 900
 
 # Count the agent's documents before and after (needs indexer certificates)
-sudo ./send_delete_agent.py --agent-id 900 --verify
+sudo /var/wazuh-manager/framework/python/bin/python3 send_delete_agent.py --agent-id 900 --verify
 
 # Prove the deletion is per agent: 900 goes, 901 is untouched
-sudo ./send_delete_agent.py --agent-id 900 --verify --witness 901
+sudo /var/wazuh-manager/framework/python/bin/python3 send_delete_agent.py --agent-id 900 --verify --witness 901
 
 # Contract checks: missing and non-numeric ids (both expect 400)
-./send_delete_agent.py --agent-id ''
-./send_delete_agent.py --agent-id not-numeric
+/var/wazuh-manager/framework/python/bin/python3 send_delete_agent.py --agent-id ''
+/var/wazuh-manager/framework/python/bin/python3 send_delete_agent.py --agent-id not-numeric
 ```
 
 Options: `--socket`, `--agent-id` (default `900`), `--timeout` (default 60 s — the deletion does

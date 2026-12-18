@@ -122,13 +122,16 @@ Without a usable pair the manager **fails closed**, in four layers, from the out
    which the resolver does not follow, and any other way the service user is denied a file that root
    can read, since the validator runs as root and cannot tell. `wazuh-manager-authd` fails the same way on the same files (`SSL context
    setup failed (certificate '…', key '…'). authd reuses the HTTPS agent listener's pair, …`).
-4. **The module itself** fails to load a pair that passed both probes but is unusable (corrupt PEM,
+4. **`wazuh-manager-remoted`** then loads the files with the listener's own code, still before it
+   writes its PID file, and exits on a pair that passed the probes but is unusable (corrupt PEM,
    key/certificate mismatch): the error names the file it could not load, followed by OpenSSL's
    reason (`Cannot start the HTTPS agent listener: The configured TLS certificate '<c>' cannot be
    loaded (use_certificate_chain_file: no start line (PEM routines))`, and the same with `TLS private key
    '<k>'`, where a key that does not belong to the certificate reads `key values mismatch …`; the
    parenthesised OpenSSL library name at the end varies with the failure) and, as with
-   every other startup failure, `remoted` does not start.
+   every other startup failure, `remoted` does not start. `wazuh-manager-remoted -t` runs the same
+   load, so `wazuh-manager-control check` and the checks before a start report it first when they
+   run.
 
 `remote.https.ca_certificate` must be readable at start, since 5.x agents bootstrap their trust from
 `GET /cacerts`: the credential resolver's check (step 1) refuses it when it is not
@@ -197,7 +200,7 @@ a token is either exactly this profile or it is rejected.
 
 | Part | Value |
 | --- | --- |
-| JOSE header | exactly `{"alg":"HS256","kid":"<agent-id>","typ":"wazuh-agent+jwt"}` — no other member, `kid` in the canonical zero-padded form of the agent id (`001`, not `1`) |
+| JOSE header | exactly these three members, `{"alg":"HS256","kid":"<agent-id>","typ":"wazuh-agent+jwt"}` — no other member and no duplicate; their order and insignificant whitespace are not checked. `kid` in the canonical zero-padded form of the agent id (`001`, not `1`) |
 | Claims | exactly six: `exp`, `iat`, `iss` (`wazuh-agent/<agent-id>`), `jti`, `nbf` (= `iat`), `sub` (= `<agent-id>`). No `aud`: the `typ` fixes the domain of the token, and a fixed audience value would add nothing an operator could vary |
 | `iat`/`nbf`/`exp` | UNIX seconds, integers; the agent always emits `exp - iat` = 60 s, and the verifier accepts `0 < exp - iat <= 60` with `nbf = iat`. A token is accepted while `iat <= now + jwt_clock_skew`, `now <= exp + jwt_clock_skew` and `now - iat <= jwt_max_age + jwt_clock_skew` ([`remoted.jwt_max_age`](configuration.md#remotedjwt_max_age) 60 s, [`remoted.jwt_clock_skew`](configuration.md#remotedjwt_clock_skew) 30 s by default). Because `exp` is at most `iat + 60`, raising `jwt_max_age` above 60 s does not widen the window; only `jwt_clock_skew` does |
 | `jti` | 16 CSPRNG bytes, base64url (22 chars), fresh for every request — the agent never reuses a token, and the manager keeps no replay store (see below) |
@@ -460,6 +463,9 @@ same class ([RFC 6750 §3](https://www.rfc-editor.org/rfc/rfc6750#section-3)). E
 failure keeps the same generic message — the class is the machine-readable part, and it is
 deliberately coarser than the manager's own diagnosis (which stays in its log and in the
 `remoted.auth.reject.*` metrics): it tells the agent **what to do**, not what failed.
+`POST /enroll` carries the same class and message in its own nested envelope,
+`{"error":{"code":"<class>","message":"Invalid client authentication"}}`
+([Enrollment endpoint](#error-handling-2)).
 
 | `code` / `error_description` | `WWW-Authenticate` | Meaning | The agent should |
 |---|---|---|---|

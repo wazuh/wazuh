@@ -184,7 +184,7 @@ The token is read from `--token-file` or standard input, never from the command 
 | `--token-file <path>` | Read the token from `<path>`, or from standard input with `-` |
 | `-n`, `--dry-run` | Report what would change. Contacts nothing, writes nothing |
 | `-d` | Debug output, repeatable |
-| `--force-enroll` | Required when the agent already has a key. It is registered again and receives a **new** id. The previous id is named; what becomes of it is the manager's replacement policy |
+| `--force-enroll` | Required when the agent already has a key. It is registered again and receives a **new** id. The previous id is named; what becomes of it is the manager's replacement policy ([`force`](../authd/configuration.md#force)). A manager that still holds this agent's record accepts the registration only when that policy allows the replacement: with the default one, an agent registered or connected within the last hour is refused, exit code `4` with `The manager said: Duplicate name` |
 
 The agent name, groups and address come from `<enrollment>` in `ossec.conf`, so the command takes none of them and a later re-enrollment by the agent itself registers the same name and address; its groups stay those on the manager.
 
@@ -214,7 +214,7 @@ wazuh-agent-auth: the manager refused the enrollment.
 **Moving an agent to another manager.** Which action applies depends on whether the new manager already knows this agent:
 
 - **The same deployment, after the manager rotated its certificate authority or changed its address** — `--certs-only`. The agent keeps its id and its history.
-- **A different deployment, which has never seen this agent** — `--force-enroll`. The agent registers from scratch and receives a new id.
+- **A different deployment, which has never seen this agent** — `--force-enroll`. The agent registers from scratch and receives a new id. Run against the deployment that already holds the agent, the same option is subject to that manager's replacement policy (see the option above).
 
 Behind a load balancer there is nothing to re-point between nodes: the agent addresses the balancer, and which node answers a given request is not something it tracks.
 

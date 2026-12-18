@@ -247,15 +247,23 @@ Before it daemonizes, while still in the foreground and after dropping privilege
 
 ### Retry on a busy port
 
-A bind that fails with `EADDRINUSE` is retried 5 times on top of the first attempt, with an exponential backoff of `2 ** attempt * 2` seconds plus up to a second of jitter, i.e. roughly 62 seconds of waiting in the worst case. This covers a port that is momentarily held by something else, for example an unrelated outbound connection that was given it as an ephemeral source port.
+A bind that fails with `EADDRINUSE` is retried 7 times on top of the first attempt, with an exponential backoff of `2 ** attempt * 2` seconds plus up to a second of jitter, i.e. roughly 254 seconds of waiting in the worst case. This covers a port that is momentarily held by something else, for example an unrelated outbound connection that was given it as an ephemeral source port, and a `TIME-WAIT` socket left by such a connection, which holds the port for 60 seconds even when it starts after the first attempt.
 
 - Each failed attempt is logged in `api.log` at `WARNING` level with the hosts, the port, the attempt number and the wait before the next one.
 - Any other `OSError` (for example `EACCES` on a privileged port) is not retried: retrying cannot change the outcome. The exception is an address family that isn't available on this host (see above), which is tolerated by skipping that address rather than by retrying -- it only reaches this retry/exit logic if it leaves every address skipped.
-- Exhausting every attempt logs error `2010`, *Error while attempting to bind on address: address already in use*, at `ERROR` level, and the process exits. **This failure is only visible in `api.log`**: it is not written to `logs/wazuh-manager.log`, and it does not change `wazuh-manager.service`'s own unit state, which stays `active` because the other manager daemons are still running.
+- Exhausting every attempt logs error `2010` at `ERROR` level, and the process exits: `Error when trying to start the Wazuh API. 2010 - Error while attempting to bind on address: address already in use: port <port> is held by a listener or by a connection that uses it as its local port, such as an outbound one; 'ss -tan' shows both, 'ss -ltn' only listeners.` **This failure is only visible in `api.log`**: it is not written to `logs/wazuh-manager.log`, and it does not change `wazuh-manager.service`'s own unit state, which stays `active` because the other manager daemons are still running.
 
 Because the bind succeeds before uvicorn is started, the `Listening on ...` line emitted from the ASGI lifespan startup hook (`api/api/signals.py`) can only be logged once a real socket exists. uvicorn's own `Uvicorn running on http://...` line is not logged at all when it is given pre-bound sockets.
 
 The process daemonizes and writes its PID files before it reaches this point, so for as long as the retry loop keeps waiting the daemon exists and `wazuh-manager-control status` reports `wazuh-manager-apid is running...` while nothing is bound and the API answers nothing. `api.log`'s retry warnings are what distinguish that window from a served API.
+
+Any other failure after daemonizing (an absent or corrupt `rbac.db`, an unreadable API specification, an error raised by uvicorn's startup) is logged in `api.log` at `ERROR` level too, as `Error when trying to start the Wazuh API. <code> - <reason>` for an API error or `Internal error when trying to start the Wazuh API. <reason>` followed by its traceback for anything else, and the process exits with code 1. stdout is `/dev/null` by then, so the same line printed to the terminal is only seen with `-f`.
+
+### Ephemeral port reservation
+
+The default port, `55000`, is inside Linux's default ephemeral port range (`net.ipv4.ip_local_port_range`, `32768 60999`). An outbound TCP connection that the kernel gives `55000` as its local port makes the API's bind fail with `EADDRINUSE` although nothing listens on it, and it shows in `ss -tan`, not in `ss -ltn`. A connection that outlives the retry budget leaves the API down.
+
+At every start, while still root and before dropping privileges, the launcher adds the configured `port` to `net.ipv4.ip_local_reserved_ports` (`/proc/sys/net/ipv4/ip_local_reserved_ports`), after the ports already listed there, unless a listed port or range already covers it. The kernel does not give a reserved port to an outbound connection. Adding it is logged at `INFO` level (`Added port 55000 to net.ipv4.ip_local_reserved_ports`). A failure to read or write the file (a read-only `/proc/sys`, as in most containers) is logged as a `WARNING` and the start goes on. The reservation is not removed when the API stops, and it does not survive a reboot: the next start adds it again. A connection that already holds the port when the reservation is added keeps it.
 
 ### Shutdown during startup
 

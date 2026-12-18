@@ -167,7 +167,7 @@ checks:
       - https://dev.mysql.com/doc/refman/5.6/en/environment-variables.html
     condition: none
     rules:
-      - "c:find /home -maxdepth 2 -type f -exec grep MYSQL_PWD {} + -> r:\\.profile|\\.bashrc|\\.bash_profile && r:$MYSQL_PWD"
+      - "c:find /home -maxdepth 2 -type f -exec grep -H MYSQL_PWD {} + -> r:\\.profile|\\.bashrc|\\.bash_profile && r:\\bMYSQL_PWD\\s*="
 
   #4 General
   - id: 10503

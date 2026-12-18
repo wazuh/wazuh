@@ -1363,7 +1363,9 @@ The key syntax is `parse|<source_field>: [<expr1>, <expr2>, ...]`.
 - **`map`** *(optional)*: Array of field assignments in the form `{target_field: value_or_expression}`. Maps and transforms values into the event.
 
 Within a block the sub-stages run in this order (`check`, then `parse|<field>`, then `map`): the Engine stores the block
-in that order whatever order it was written in, and drops any other key. A block can hold at most one
+in that order whatever order it was written in. Any other key in a block is refused when the decoder is stored or
+validated through the content API (`Decoder normalize block has the unsupported key '<key>'`); in a whole space loaded
+from the indexer it is dropped. A block can hold at most one
 `parse|<field>`; a second one is refused when the decoder is imported
 (`Decoder normalize block contains multiple parse| keys (<n>). Only one is allowed`), as a second top-level
 `parse|<field>` is.
@@ -1374,7 +1376,7 @@ in that order whatever order it was written in, and drops any other key. A block
 
 **`outputs`** — An array of output operations that deliver the event to external destinations. Each element in the array can be:
 - A **direct output operation** (e.g. `wazuh-indexer:`, `file:`), executed unconditionally.
-- A **`first_of`** block: an ordered list of branches, each with a required `check` condition and a `then` list of output operations. In an output file of the outputs directory a branch must have exactly these two keys, `check` first and `then` second; a missing, extra or reordered key fails the build of the output. An output stored through the content API is stored with these two keys only, in that order, other keys dropped; a missing key still fails the build. The first branch whose `check` passes executes its `then` and the remaining branches are skipped.
+- A **`first_of`** block: an ordered list of branches, each with a required `check` condition and a `then` list of output operations. In an output file of the outputs directory a branch must have exactly these two keys, `check` first and `then` second; a missing, extra or reordered key fails the build of the output. An output stored through the content API is stored with these two keys only, in that order; any other key in a branch, or beside `first_of` in its element, is refused (`Output first_of branch has the unsupported key '<key>'`) and a missing key still fails the build. The first branch whose `check` passes executes its `then` and the remaining branches are skipped.
 
 Cannot modify the event.
 
@@ -1531,7 +1533,9 @@ The syntax for calling a helper function is `helper_name(args…)`. Helper funct
 - **Check helpers**: used in `check` stages — in the checklist form or inside a conditional expression — and in `first_of` branches. They test a condition on the target field: the operation succeeds when the condition holds and fails otherwise, and the event is never modified.
 - **Map helpers**: used in `map` operations. They compute a value for the target field; some of them instead read the target field and modify it in place (for example `array_append`, `trim`, `merge` or `delete`).
 
-The complete list of helpers, grouped by topic, is in the [helper functions reference](ref-helper-functions.md). Their names follow one convention:
+The complete list of helpers, grouped by topic, is in the [helper functions reference](ref-helper-functions.md). In its examples `target_field` and the other field names are placeholders, not schema fields: an asset that uses them as written fails to build (`Field 'target_field' is not defined in WCS schema and is not a temporary field`), so replace them with a schema field or a temporary one such as `_target`. The input event printed for an example does not always tell a `null` value from a missing field (a field set to `null` may be printed as absent); the sentence above each example says which case it is.
+
+Helper names follow one convention:
 
 - Names are `snake_case` English words; the only abbreviations are `ip`, `ipv4`, `ipv6`, `cidr`, `json`, `xml`, `csv`, `dsv`, `kv`, `kvdb`, `regex`, `uri`, `fqdn`, `sha1`, `hex`, `iana`, `asn`, `epoch`, `int`, `bool` and the comparison operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`.
 - A check helper reads as a sentence about the target field: `exists($f)`, `contains($f, 'x')`, `one_of($f, [...])`, `is_key_of($f, $table)`, `in_kvdb($f, 'db')`, `in_cidr($f, '10.0.0.0/8')`, `is_string($f)`. A negated check puts `not` right before the verb: `not_exists`, `is_not_string`, `not_in_kvdb`, `regex_not_match`.
@@ -1853,8 +1857,10 @@ kanban
   does not keep it either: a decoder read back from the store (a `GET`) comes without `metadata` (see
   [Asset Adaptation](https://github.com/wazuh/wazuh/blob/5.0.1/src/engine/source/cmstore/README.md#asset-adaptation)
   in the content store README; whether it should be kept is unresolved). The decoder schema
-  (`src/engine/ruleset/schemas/wazuh-decoders.json`, `metadata`) accepts only these fields; `title`, `author` and
-  `description` are required:
+  (`src/engine/ruleset/schemas/wazuh-decoders.json`, `metadata`) accepts only these fields and requires `title`,
+  `author` and `description`. The Engine does not apply that schema: it accepts a decoder without
+  `metadata.title` or with other metadata keys, on validation and on a policy build alike. The schema is for the
+  tools that author and validate content before it reaches the Engine:
     - `title` (string): Human-readable label (e.g., `Windows Event Log Decoder`).
     - `author` (string): Author of the decoder (e.g., `Wazuh, Inc.`).
     - `description` (string): Brief description of the decoder.
@@ -2087,6 +2093,17 @@ kanban
 ### Filters
 
 Filters are assets with a single stage (`check`) used to evaluate conditions without modifying the event. They do not support `parse|*` or `normalize` stages.
+
+A key an asset type does not take is refused when a single asset is stored or validated through the content API
+(`POST /content/validate/resource`, a resource upsert, a namespace import without `force`),
+whether it is a stage of another type (a `normalize` in a filter, a top-level `check` in an output) or a
+misspelt one: `<Type> document has the unsupported key '<key>' (supported: ...)`. A decoder takes `name`, `id`,
+`enabled`, `metadata`, `parents`, `definitions`, `check`, `parse|<field>` and `normalize`; a filter `name`, `id`,
+`enabled`, `type`, `metadata`, `parents`, `definitions` and `check`; an output `name`, `id`, `enabled`, `metadata`,
+`parents`, `definitions` and `outputs`. A key longer than 128 characters is cut in the message. A whole space
+loaded from the indexer keeps the tolerant reading, where such a key is dropped: a synchronized space,
+`POST /content/validate/policy` and a namespace import with `force`. An output file of the outputs directory is
+judged as described in [Outputs stage](#output).
 
 A policy lists its filters in its `filters` array. Each filter's `type` places it in the pipeline: `pre-filter`
 filters decide whether an event reaches the decoders, `post-filter` filters whether it reaches the outputs. When a

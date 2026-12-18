@@ -1960,9 +1960,10 @@ components:
       description: |
         Statistics of the `wazuh-manager-remoted` daemon, covering both of its agent channels.
 
-        The keys directly under `metrics` count the **legacy** TCP/UDP channel, which is
-        disabled unless `remote.legacy.enabled` is set — on a default installation they all
-        report `0`. Everything the HTTPS agent server does is reported under
+        The keys directly under `metrics` count the **legacy** TCP/UDP channel, which listens
+        only while `remote.legacy.enabled` is set. The installer writes it enabled, so on a
+        default installation they report `0` until a 4.x agent or any other client connects to
+        that port. Everything the HTTPS agent server does is reported under
         `metrics.http_server` instead.
       properties:
         uptime:
@@ -2525,6 +2526,10 @@ components:
                       type: integer
                       format: int64
                       description: "Scan requests naming an agent that could not be resolved"
+                    invalid_request:
+                      type: integer
+                      format: int64
+                      description: "Scan requests refused because their body was not valid"
                     vd_error:
                       type: integer
                       format: int64
@@ -7308,6 +7313,7 @@ paths:
                             version_mismatch: 0
                             queue_full: 0
                             invalid_agent: 0
+                            invalid_request: 0
                             vd_error: 0
                             indexer_unavailable: 0
                     - status: OK

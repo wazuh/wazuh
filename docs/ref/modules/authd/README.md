@@ -247,7 +247,7 @@ sudo /var/wazuh-manager/bin/wazuh-manager-authd --create-enrollment-token --addr
 
 The CLI prints the token alone on stdout and, on stderr, its id, endpoint, expiry, pin (when it
 pins rather than embeds the CA) and whether it carries a credential; `--show-token` decodes one offline (argument, `--token-file` or stdin), printing
-its id but not its credential. An inline token requires `--show-token=<token>`; a separate positional argument
+its id but not its credential. A relative `--token-file` path is read from the directory the command is run in; when that directory cannot be resolved (it was removed, or the joined path is too long) the path is refused, so give an absolute one. An inline token requires `--show-token=<token>`; a separate positional argument
 is not consumed. `--purge-enrollment-tokens` removes dead tokens by default; `--all` also removes
 usable tokens and requires interactive confirmation or `--force`. The server API offers the same
 operations as `POST`/`GET /agents/enrollment-tokens`, `DELETE /agents/enrollment-tokens/{token_id}`
@@ -506,8 +506,8 @@ A request is a single-line JSON object:
   315360000), `max_uses` (`0` = unlimited), `description`, `embed_ca`, `no_credential` (booleans).
   `ttl` out of range, an `address` over 253 characters, and a `description` or `prefix` over 256
   characters, or any of the three carrying a control character, answer `9025` with the reason; a
-  missing `address` answers `9004`, and an argument of the wrong type or a `max_uses` above
-  4294967295 answers `9002`. Answers
+  missing or empty `address`, or one that is not a string, answers `9004`, and any other argument
+  of the wrong type or a `max_uses` above 4294967295 answers `9002`. Answers
   `{"error": 0, "data": {"token": "<token>", "id": "<id>", "adr": "<endpoint>", "expires": <epoch>, "pin_hex": "<sha256>"}}`
   (`pin_hex` only when the token pins rather than embeds the CA)
 - **`token_list`** — no arguments. Answers `{"error": 0, "data": [{"id", "adr", "created", "expires",
@@ -558,7 +558,9 @@ request and the master applies its own `<force>` block.
 The socket also accepts a small set of plain-text (non-JSON) administrative commands, handled
 separately from the JSON API above: `getconfig auth` returns the daemon's current effective
 `auth` section as JSON (`ok {"auth": {...}}`, schema defaults applied; the internal options are not
-included); any other section name or unrecognized command returns an `err <message>` response.
+included); any other section name or unrecognized command returns an `err <message>` response. Any
+input that is not a JSON object takes this path, so a malformed JSON request answers
+`err Unrecognized command`, not `9002`.
 
 ## Manager certificate
 

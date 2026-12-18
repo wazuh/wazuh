@@ -1230,6 +1230,65 @@ TEST(RunPostTimeout, UsesConfiguredTestTimeout)
     EXPECT_LT(elapsed, std::chrono::seconds(4));
 }
 
+// A run without a session name or with a trace level the endpoint does not have is refused before the test
+// is queued (the strict mock fails the test if ingestTest is reached)
+TEST(RunPostValidation, MissingNameAndUnknownTraceLevelAreRefused)
+{
+    // A value of another JSON type is refused by the request parser itself, with its own message
+    const std::vector<std::pair<std::string, std::string>> cases {
+        {R"({"event": "1:/var/log/test:some event"})", "Missing /name"},
+        {R"({"name": "", "event": "1:/var/log/test:some event"})", "Missing /name"},
+        {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": "VERBOSE"})",
+         "Invalid trace level: VERBOSE"},
+        {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": 7})", "Invalid trace level"},
+        {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": true})", "invalid value true"},
+        {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": 1.5})", "invalid value 1.5"},
+        {R"({"name": "s", "event": "1:/var/log/test:some event", "trace_level": "all"})", "Invalid trace level: all"},
+        {R"({"name": "s", "event": "1:/var/log/test:some event", "traceLevel": "BOGUS"})",
+         "Invalid trace level: BOGUS"}};
+
+    for (const auto& [body, expected] : cases)
+    {
+        auto tester = std::make_shared<testing::StrictMock<MockTesterAPI>>();
+
+        const auto req =
+            httpsrv::Request::fromOwned(httpsrv::Method::POST, "/", body, {{"Content-Type", "application/json"}});
+
+        httpsrv::Response res;
+        runPost(tester, base::eventParsers::parseLegacyEvent, makeSchemaMock({}))(req, res);
+
+        EXPECT_EQ(res.status, 400) << body;
+        EXPECT_NE(res.body.find(expected), std::string::npos) << body << " -> " << res.body;
+    }
+}
+
+// The names and the numbers of the levels the endpoint has are accepted
+TEST(RunPostValidation, KnownTraceLevelsReachTheTester)
+{
+    for (const auto* level : {R"("NONE")", "0", "null", R"("")", R"("0")", "0.0"})
+    {
+        auto tester = std::make_shared<MockTesterAPI>();
+        EXPECT_CALL(*tester, ingestTest(testing::_, testing::_))
+            .WillOnce(
+                [](auto&&, auto&&)
+                {
+                    std::promise<base::RespOrError<::router::test::Output>> p;
+                    p.set_value(makeOutput(R"({"code":"42"})"));
+                    return p.get_future();
+                });
+
+        const auto body =
+            fmt::format(R"({{"name": "s", "event": "1:/var/log/test:some event", "trace_level": {}}})", level);
+        const auto req =
+            httpsrv::Request::fromOwned(httpsrv::Method::POST, "/", body, {{"Content-Type", "application/json"}});
+
+        httpsrv::Response res;
+        runPost(tester, base::eventParsers::parseLegacyEvent, makeSchemaMock({{"code", schemf::Type::KEYWORD}}))(req,
+                                                                                                                 res);
+        EXPECT_EQ(res.status, 200) << level << " -> " << res.body;
+    }
+}
+
 class LogtestDeleteTest : public ::testing::TestWithParam<LogtestDeleteCase>
 {
 };

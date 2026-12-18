@@ -622,7 +622,23 @@ static int cli_show(const token_cli_opts_t *opts, FILE *in, FILE *out, FILE *err
     int result = 1;
 
     if (text == NULL && opts->token_file != NULL) {
-        FILE *fp = wfopen(opts->token_file, "r");
+        char path[PATH_MAX + 1];
+        FILE *fp;
+
+        /* authd changes to the manager home before it gets here, so a relative path is read from
+         * the directory the command was run in. */
+        if (opts->token_file[0] != '/' && opts->caller_cwd != NULL) {
+            /* Never the path as given: by now it would name a file of the manager home. */
+            if (opts->caller_cwd[0] != '/'
+                || snprintf(path, sizeof(path), "%s/%s", opts->caller_cwd, opts->token_file) >= (int)sizeof(path)) {
+                fprintf(err, "ERROR: cannot resolve '%s' against the directory the command was run in; "
+                        "give an absolute path\n", opts->token_file);
+                return 1;
+            }
+            fp = wfopen(path, "r");
+        } else {
+            fp = wfopen(opts->token_file, "r");
+        }
 
         if (fp == NULL) {
             fprintf(err, "ERROR: cannot read '%s': %s\n", opts->token_file, strerror(errno));

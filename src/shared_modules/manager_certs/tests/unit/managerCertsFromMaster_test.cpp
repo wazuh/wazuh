@@ -436,6 +436,28 @@ TEST(ManagerCertsFromMaster, EqualGenerationIsNoop)
     EXPECT_EQ(outcome.hash, before);
 }
 
+TEST(ManagerCertsFromMaster, EqualGenerationOverABundleCheckRefusesIsNotANoop)
+{
+    SKIP_UNLESS_ROOT();
+    const TempDir directory;
+    const Pki pki = makePki();
+    const Pki reissued = makePki();
+    const auto bundlePath = seedBundle(directory, pki);
+    const std::string before = sha256Of(bundlePath);
+
+    // Same generation and same certificates as the master, but this node's certificate was
+    // reissued under a CA the bundle does not carry: "nothing to do" would call that complete.
+    StubMaster stub;
+    stub.response = answer(ca_bundle::serializeCertificates(justOne(pki.ca.get())), std::to_string(kLocalPublication));
+
+    const PullOutcome outcome = pull(bundlePath, reissued.leaf.get(), stub);
+    EXPECT_EQ(outcome.exitCode, 1);
+    EXPECT_EQ(outcome.out.find("nothing to do"), std::string::npos) << outcome.out;
+    EXPECT_NE(outcome.err.find("check:"), std::string::npos) << outcome.err;
+    EXPECT_NE(outcome.err.find("does not pass 'check'"), std::string::npos) << outcome.err;
+    EXPECT_EQ(outcome.hash, before);
+}
+
 TEST(ManagerCertsFromMaster, EqualGenerationWithDifferentContentIsRepaired)
 {
     SKIP_UNLESS_ROOT();
@@ -767,6 +789,31 @@ TEST(ManagerCertsFromMaster, TransferFailureSuggestsTheWayOut)
     // The way out must be one a worker accepts: `add` refuses on a worker (G7), `check` does not.
     EXPECT_NE(outcome.err.find("wazuh-manager-certs check"), std::string::npos) << outcome.err;
     EXPECT_EQ(outcome.err.find("wazuh-manager-certs add"), std::string::npos) << outcome.err;
+    EXPECT_EQ(outcome.hash, before);
+}
+
+TEST(ManagerCertsFromMaster, VerificationFailureNamesTheBundleAndTheRotationOrder)
+{
+    SKIP_UNLESS_ROOT();
+    const TempDir directory;
+    const Pki pki = makePki();
+    const auto bundlePath = seedBundle(directory, pki);
+    const std::string before = sha256Of(bundlePath);
+
+    StubMaster stub;
+    stub.response.failure = MasterFetchFailure::verification;
+    stub.response.message = "SSL peer certificate or SSH remote key was not OK (CURLcode 60)";
+
+    const PullOutcome outcome = pull(bundlePath, pki.leaf.get(), stub);
+    EXPECT_EQ(outcome.exitCode, 2);
+    // The cause is this node's bundle, not the network: no "--port" advice.
+    EXPECT_NE(outcome.err.find(bundlePath.string()), std::string::npos) << outcome.err;
+    EXPECT_NE(outcome.err.find("does not verify the certificate the master presents"), std::string::npos)
+        << outcome.err;
+    EXPECT_NE(outcome.err.find("before the master's certificate is reissued"), std::string::npos) << outcome.err;
+    EXPECT_EQ(outcome.err.find("--port"), std::string::npos) << outcome.err;
+    EXPECT_NE(outcome.err.find("scp"), std::string::npos) << outcome.err;
+    EXPECT_NE(outcome.err.find("wazuh-manager-certs check"), std::string::npos) << outcome.err;
     EXPECT_EQ(outcome.hash, before);
 }
 
@@ -1235,7 +1282,8 @@ TEST(ManagerCertsMasterTransport, OnlyACompleteTwoHundredCounts)
     servedBy(refused, "pem bytes", "4242");
     refused.performResult = CURLE_PEER_FAILED_VERIFICATION;
     const MasterFetchResult result = curlMasterTransport(portOf(refused)).get(queryFor());
-    EXPECT_EQ(result.failure, MasterFetchFailure::transfer);
+    // Its own failure: the master answered and this node's bundle did not verify it.
+    EXPECT_EQ(result.failure, MasterFetchFailure::verification);
     EXPECT_EQ(refused.performCalls, 1);
     EXPECT_TRUE(result.body.empty());
     EXPECT_FALSE(result.generation.has_value());

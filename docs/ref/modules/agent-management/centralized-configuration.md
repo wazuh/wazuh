@@ -169,7 +169,8 @@ verify-agent-conf: OK
 | `-V` | Print the version |
 | `-h` | Print the help and exit `1` |
 
-It exits `0` when every file is valid and `1` otherwise. Errors are printed on standard error; an XML
+It exits `0` when every file is valid and `1` otherwise. Errors are printed on standard error only,
+never written to the manager's log; an XML
 syntax error names the line (`(1226): Error reading XML file '<file>': <error> (line <n>).`). The
 `os`, `name` and `profile` filters are not evaluated here: every block is checked.
 

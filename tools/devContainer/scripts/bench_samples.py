@@ -168,6 +168,7 @@ REMOTED_MODULE_SCALARS: tuple[tuple[str, str], ...] = (
     ("remoted.scanvd.queue_full", "scanvd_queue_full"),
     ("remoted.scanvd.version_mismatch", "scanvd_version_mismatch"),
     ("remoted.scanvd.invalid_agent", "scanvd_invalid_agent"),
+    ("remoted.scanvd.invalid_request", "scanvd_invalid_request"),
     ("remoted.scanvd.vd_error", "scanvd_vd_error"),
     ("remoted.scanvd.indexer_unavailable", "scanvd_indexer_unavailable"),
     # Auth-gateway rejection taxonomy: the PRE-collapse cause of every client-visible auth
