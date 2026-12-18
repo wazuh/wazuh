@@ -58,12 +58,19 @@ struct GroupBaselineRow : ContainerScoped
 /// @brief Parse one group(5) line ("name:passwd:gid:member1,member2").
 [[nodiscard]] bool ParseGroupLine(std::string_view line, GroupBaselineRow& row);
 
-/// @brief Read /proc/<pid>/root/etc/passwd for a live PID inside the target
-/// container. A distroless/scratch image simply has no such file — that is an
-/// empty result, not an error (spike edge-case decision).
+/// @brief Read /etc/passwd of the container whose root is `rootfs`, resolved
+/// inside that root (a symlink never leads to the host's file) and only when it
+/// is a regular file of at most MAX_ROOTFS_FILE_SIZE. A distroless/scratch image
+/// simply has no such file: that is an empty result, not an error.
+[[nodiscard]] std::vector<UserBaselineRow> ScanRootfsUsers(const std::string& rootfs);
+
+/// @brief Read /etc/group of `rootfs`. Same semantics.
+[[nodiscard]] std::vector<GroupBaselineRow> ScanRootfsGroups(const std::string& rootfs);
+
+/// @brief ScanRootfsUsers() on /proc/<pid>/root for a live PID inside the target container.
 [[nodiscard]] std::vector<UserBaselineRow> ScanContainerUsers(pid_t pid);
 
-/// @brief Read /proc/<pid>/root/etc/group. Same absent-file semantics.
+/// @brief ScanRootfsGroups() on /proc/<pid>/root.
 [[nodiscard]] std::vector<GroupBaselineRow> ScanContainerGroups(pid_t pid);
 
 /// @brief Give the rows the membership syscollector reports for the host,

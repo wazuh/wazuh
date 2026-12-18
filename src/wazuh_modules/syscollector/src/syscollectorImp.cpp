@@ -553,22 +553,10 @@ void Syscollector::updateChanges(const std::string& table,
             }
         }
     };
-    DBSyncTxn txn
+    // container_id is part of every table's PK, so each row must carry it
+    // explicitly (the engine reads PK values from the row data).
+    const auto syncInput = [&values, &table, &containerId]()
     {
-        m_spDBSync->handle(),
-        scopedTxnTables(nlohmann::json{table}, containerId),
-        0,
-        QUEUE_SIZE,
-        callback
-    };
-
-    // An empty row set is valid (e.g. a container that no longer has rows in
-    // this table): skipping syncTxnRow leaves every scoped row marked for
-    // delete, so getDeletedRows reports them all as DELETED.
-    if (!values.empty())
-    {
-        // container_id is part of every table's PK, so each row must carry it
-        // explicitly (the engine reads PK values from the row data).
         nlohmann::json stampedValues = values;
 
         for (auto& row : stampedValues)
@@ -583,14 +571,52 @@ void Syscollector::updateChanges(const std::string& table,
         input["table"] = table;
         input["data"] = stampedValues;
         input["options"]["return_old_data"] = true;
+        return input;
+    };
 
-        txn.syncTxnRow(input);
-    }
-
-    if (detectDeletions)
+    if (!detectDeletions)
     {
-        txn.getDeletedRows(callback);
+        // An incomplete view of the scope: write what was read and leave every other row alone. A scoped
+        // transaction cannot do that, since closing it deletes the rows it did not refresh whether or not
+        // they are reported.
+        if (!values.empty())
+        {
+            // The transaction turns an engine error into a result the callback drops; this call throws, and
+            // an error here must not take the rest of the pass with it.
+            try
+            {
+                m_spDBSync->syncRow(syncInput(), callback);
+            }
+            catch (const std::exception& e)
+            {
+                // Logged as an error once a day per table, like a failed scan task: a database that keeps failing
+                // would otherwise repeat this for every container on every pass.
+                const std::string message {"Could not write the " + table + " rows of a container: " + e.what()};
+                m_logFunction(m_scanErrors.failed("updateChanges," + table, message), message);
+            }
+        }
+
+        return;
     }
+
+    DBSyncTxn txn
+    {
+        m_spDBSync->handle(),
+        scopedTxnTables(nlohmann::json{table}, containerId),
+        0,
+        QUEUE_SIZE,
+        callback
+    };
+
+    // An empty row set is valid (e.g. a container that no longer has rows in
+    // this table): skipping syncTxnRow leaves every scoped row marked for
+    // delete, so getDeletedRows reports them all as DELETED.
+    if (!values.empty())
+    {
+        txn.syncTxnRow(syncInput());
+    }
+
+    txn.getDeletedRows(callback);
 }
 
 Syscollector::Syscollector()
@@ -633,6 +659,10 @@ Syscollector::Syscollector()
     , m_failedItems { nullptr }
     , m_itemsToUpdateSync { nullptr }
 {
+#if defined(__linux__)
+    // The library's flag follows m_stopping, which starts true.
+    cbaseline_set_stopping(1);
+#endif
     m_asyncFlushController = std::make_unique<Utils::AsyncFlushController>(
                                  "Syscollector",
                                  [this]()
@@ -1148,6 +1178,16 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     m_reportDiffFunction = std::move(reportDiffFunction);
     m_persistDiffFunction = std::move(persistDiffFunction);
     m_logFunction = std::move(logFunction);
+#if defined(__linux__)
+    // What the container package scan could not read is logged with this module's tag.
+    cbaseline_set_log_function([](cb_log_level_t level, const char* message)
+    {
+        if (const auto & log {Syscollector::instance().m_logFunction}; log)
+        {
+            log(level == CB_LOG_WARNING ? LOG_WARNING : LOG_DEBUG, message);
+        }
+    });
+#endif
     m_intervalValue = interval;
     m_scanOnStart = scanOnStart;
     m_hardware = hardware;
@@ -1171,6 +1211,9 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     m_containerBaseline = containerBaseline;
     m_containerBaselineInterval = containerBaselineInterval;
     m_stopping = false;
+#if defined(__linux__)
+    cbaseline_set_stopping(0);
+#endif
     m_scanErrors.clear();
 
     // The singleton outlives a module restart; requests from the last run
@@ -1235,6 +1278,9 @@ void Syscollector::start()
         }
 
         m_stopping = false;
+#if defined(__linux__)
+        cbaseline_set_stopping(0);
+#endif
     }
 
     // Reset sync protocol stop flag to allow restarting operations
@@ -1548,6 +1594,10 @@ void Syscollector::quiesce()
         // (e.g. a scan/sync finishing on its own) happens to wake it instead.
         std::lock_guard<std::mutex> lock(m_pauseMutex);
         m_stopping = true;
+#if defined(__linux__)
+        // A container package read in progress is cancelled, not waited for.
+        cbaseline_set_stopping(1);
+#endif
         m_pauseCv.notify_all();
     }
     m_cv.notify_all();
@@ -3261,6 +3311,8 @@ void Syscollector::forgetContainerContexts()
 {
     std::lock_guard<std::mutex> lock {m_containerContextMutex};
     m_knownContainerIds.clear();
+    m_packagesSeededContainerIds.clear();
+    m_packagesGapSeededContainerIds.clear();
     m_containerContexts.clear();
     m_lastContainerId.clear();
     m_lastContainerBlock = nlohmann::json {};
@@ -3383,6 +3435,8 @@ std::size_t Syscollector::sweepContainerRowsNotIn(const std::set<std::string>& k
         {
             std::lock_guard<std::mutex> lock {m_containerContextMutex};
             m_knownContainerIds.erase(staleId);
+            m_packagesSeededContainerIds.erase(staleId);
+            m_packagesGapSeededContainerIds.erase(staleId);
         }
 
         releaseContainerCounts(staleId);
@@ -3462,6 +3516,8 @@ std::size_t Syscollector::sweepContainerRows(const std::vector<std::string>& con
         {
             std::lock_guard<std::mutex> lock {m_containerContextMutex};
             m_knownContainerIds.erase(containerId);
+            m_packagesSeededContainerIds.erase(containerId);
+            m_packagesGapSeededContainerIds.erase(containerId);
         }
 
         // Deliberately no prune pass here: this path is told which containers
@@ -3701,6 +3757,17 @@ bool Syscollector::runContainerBaselinePass(bool delta_only, const ContainerTabl
     std::vector<std::pair<std::string, nlohmann::json>> failedItems;
     m_failedItems = &failedItems;
 
+    // Both point at locals of this function: an exception must not leave them dangling.
+    struct PointersReset
+    {
+        Syscollector& self;
+        ~PointersReset()
+        {
+            self.m_failedItems = nullptr;
+            self.m_itemsToUpdateSync = nullptr;
+        }
+    } pointersReset {*this};
+
     if (!refresh.empty())
     {
         std::string tables;
@@ -3845,6 +3912,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             bool partial{false};          // scan truncated / path missing
             bool netnsHostScoped{false};  // shares the host netns; rows are the node's, not the container's
             bool netnsUnreadable{false};  // could not enter the netns (CAP_SYS_ADMIN)
+            bool packagesIncomplete{false}; // a package database could not be read in full
+            bool packagesGapPermanent{false}; // ...and every walk will find it that way: the image's own state
         };
 
         // Delete detection must be suppressed for exactly the tables whose rows
@@ -3855,6 +3924,11 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
         static bool detectDeletionsFor(const std::string& table, const Absence& absence)
         {
             if (absence.partial)
+            {
+                return false;
+            }
+
+            if (absence.packagesIncomplete && table == PACKAGES_TABLE)
             {
                 return false;
             }
@@ -3900,20 +3974,55 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             // behaviour; every sync after that follows m_notify normally. Only
             // a walk of every table makes it known: the tables a partial one
             // skipped would otherwise be seeded loudly later.
+            //
+            // The packages are seeded on their own: a package database that
+            // could not be read in full leaves packages out, and the walk that
+            // finally reads them must not report them as installs. Nothing else
+            // waits for it, so a container whose packages never read in full
+            // still alerts on its other tables. A gap that is the image's own
+            // (every walk meets it) seeds too, or the container would never
+            // alert a package change; deletions stay suppressed meanwhile. Such a
+            // seed is partial, so the reads after it are quiet until a complete one.
             bool isFirstSync {false};
+            bool packagesSeeded {false};
+            bool packagesQuiet {false};
             {
                 std::lock_guard<std::mutex> lock {self->m_containerContextMutex};
                 isFirstSync = self->m_knownContainerIds.count(current) == 0;
+                packagesSeeded = self->m_packagesSeededContainerIds.count(current) > 0;
 
                 if (isFirstSync && classes == CB_CLASS_ALL)
                 {
                     self->m_knownContainerIds.insert(current);
                 }
+
+                // After a seed on a gap the list is partial until a complete read: whatever a read finds
+                // that the seed lacked is not an install, so the reads are quiet, a complete one included,
+                // unless they meet the same permanent gap as the seed (then the rows are as partial as it
+                // was, and an install alerts). Only a complete read ends this.
+                const bool gapSeeded = packagesSeeded && self->m_packagesGapSeededContainerIds.count(current) > 0;
+                const bool permanentGap = absence.packagesIncomplete && absence.packagesGapPermanent;
+                packagesQuiet = !packagesSeeded || (gapSeeded && !permanentGap);
+
+                if ((classes & CB_CLASS_PACKAGES) != 0)
+                {
+                    if (!packagesSeeded && (!absence.packagesIncomplete || absence.packagesGapPermanent))
+                    {
+                        self->m_packagesSeededContainerIds.insert(current);
+
+                        if (absence.packagesIncomplete)
+                        {
+                            self->m_packagesGapSeededContainerIds.insert(current);
+                        }
+                    }
+                    else if (gapSeeded && !absence.packagesIncomplete)
+                    {
+                        self->m_packagesGapSeededContainerIds.erase(current);
+                    }
+                }
             }
 
-            const std::optional<bool> notifyOverride =
-                isFirstSync ? std::optional<bool> {false} :
-                std::nullopt;
+            const std::optional<bool> quiet {false};
 
             for (const auto& table : CONTAINER_BASELINE_TABLES)
             {
@@ -3932,7 +4041,9 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                     row["checksum"] = getRowChecksum(row);
                 }
 
-                self->updateChanges(table, tableRows, current, notifyOverride,
+                const bool seeding = isFirstSync || (table == PACKAGES_TABLE && packagesQuiet);
+
+                self->updateChanges(table, tableRows, current, seeding ? quiet : std::nullopt,
                                     detectDeletionsFor(table, absence));
             }
 
@@ -3975,7 +4086,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             ++rowCount;
         }
 
-        void onStatus(const char* containerId, bool partial, bool hostNetns, bool unreadableNetns)
+        void onStatus(const char* containerId, bool partial, bool hostNetns, bool unreadableNetns, bool packagesIncomplete,
+                      bool packagesGapPermanent)
         {
             if (!containerId)
             {
@@ -3994,6 +4106,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             absence.partial = partial;
             absence.netnsHostScoped = hostNetns;
             absence.netnsUnreadable = unreadableNetns;
+            absence.packagesIncomplete = packagesIncomplete;
+            absence.packagesGapPermanent = packagesGapPermanent;
 
             if (partial)
             {
@@ -4063,7 +4177,9 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             a->onStatus(status->container_id,
                         status->partial != 0,
                         status->netns_host_scoped != 0,
-                        status->netns_unreadable != 0);
+                        status->netns_unreadable != 0,
+                        status->packages_incomplete != 0,
+                        status->packages_gap_permanent != 0);
         }
     };
 
@@ -4270,6 +4386,17 @@ bool Syscollector::scan()
     // All scan functions will use this shared vector to collect items to update
     std::vector<std::pair<std::string, nlohmann::json>> itemsToUpdateSync;
     m_itemsToUpdateSync = &itemsToUpdateSync;
+
+    // Both point at locals of this function: an exception must not leave them dangling.
+    struct PointersReset
+    {
+        Syscollector& self;
+        ~PointersReset()
+        {
+            self.m_failedItems = nullptr;
+            self.m_itemsToUpdateSync = nullptr;
+        }
+    } pointersReset {*this};
 
     int64_t firstScanCompleted = 0;
     const bool isFirstScan = !getMetadataValue(SYSCOLLECTOR_FIRST_SCAN_COMPLETED_METADATA_KEY, firstScanCompleted)

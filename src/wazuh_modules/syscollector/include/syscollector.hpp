@@ -376,10 +376,11 @@ class EXPORTED Syscollector final
         // already flipped m_notify to true for everything else.
         // detectDeletions must be false when `values` is known to be an
         // INCOMPLETE view of the scope (a container whose baseline scan was
-        // capped, or whose namespace could not be read): the scoped
-        // transaction would otherwise report every row the partial scan did
-        // not refresh as DELETED, turning a truncated scan into a flood of
-        // false deletions.
+        // capped, or whose namespace could not be read). The rows are then
+        // written without a scoped transaction, because closing one deletes
+        // every row it did not refresh: the rows that were read are inserted
+        // or updated as usual, the others are left alone, and nothing is
+        // reported as DELETED.
         void updateChanges(const std::string& table,
                            const nlohmann::json& values,
                            const std::string& containerId = "",
@@ -1197,6 +1198,20 @@ class EXPORTED Syscollector final
         // interval instead of once. Like the sibling memos below, forgotten
         // whenever the database they describe is closed, deleted or replaced.
         std::set<std::string>                                                    m_knownContainerIds;
+
+        // Container ids whose packages have been read in full at least once.
+        // Until then the packages table is seeded quietly, whatever
+        // m_knownContainerIds says: the packages a first, incomplete read left
+        // out are not installs when a later read finds them. Guarded by, and
+        // forgotten together with, m_knownContainerIds.
+        std::set<std::string>                                                    m_packagesSeededContainerIds;
+
+        // The subset of m_packagesSeededContainerIds that was seeded on a permanent gap:
+        // the packages it holds are partial, so the reads after it are quiet until a
+        // complete one, which is quiet too (the packages the gap left out are not
+        // installs); a read that meets a permanent gap again still alerts. Erased by
+        // the complete read, and forgotten together with m_packagesSeededContainerIds.
+        std::set<std::string>                                                    m_packagesGapSeededContainerIds;
 
         // Memo for containerContextBlock(), so a container's context is read
         // once per flush instead of once per row. Rows reach ecsData() grouped

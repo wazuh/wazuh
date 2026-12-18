@@ -315,7 +315,7 @@ static wmodule *get_container_images_module(wmodule **wmodules)
 
 /* Reads the <images> section of <container_security>. The children runtime security reads belong to it
  * and are stepped over (it only runs on Linux agents and parses its own half of the element); any other
- * child is reported as an unknown tag, on every platform. */
+ * child is reported as an unknown tag, except on a Linux agent where the runtime reader reports it. */
 int Read_ContainerSecurityImages(const OS_XML *xml, xml_node *node, void *d1, void *d2)
 {
     wmodule **wmodules = (wmodule**)d1;
@@ -327,6 +327,11 @@ int Read_ContainerSecurityImages(const OS_XML *xml, xml_node *node, void *d1, vo
     const bool runtime_supported = true;
 #else
     const bool runtime_supported = false;
+#endif
+#if defined(__linux__) && defined(CLIENT)
+    const bool runtime_reads = true;
+#else
+    const bool runtime_reads = false;
 #endif
     xml_node **children = OS_GetElementsbyNode(xml, node);
     int retval = 0;
@@ -347,7 +352,7 @@ int Read_ContainerSecurityImages(const OS_XML *xml, xml_node *node, void *d1, vo
         }
 
         if (strcmp(children[i]->element, "images") != 0) {
-            wm_container_images_skip_security_tag(children[i]->element, runtime_supported);
+            wm_container_images_skip_security_tag(children[i]->element, runtime_supported, runtime_reads);
             continue;
         }
 

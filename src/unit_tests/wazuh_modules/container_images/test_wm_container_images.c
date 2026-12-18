@@ -265,7 +265,7 @@ void test_read_unknown_tag(void **state) {
 
 
 void test_skip_security_tag_runtime_only_is_reported_off_linux(void **state) {
-    const char *runtime_tags[] = {"container_instances", "syscheck", "syscollector", "docker", "kubernetes"};
+    const char *runtime_tags[] = {"container_instances", "syscheck", "syscollector"};
 
     for (size_t i = 0; i < sizeof(runtime_tags) / sizeof(runtime_tags[0]); i++) {
         char expected[OS_SIZE_256];
@@ -273,30 +273,50 @@ void test_skip_security_tag_runtime_only_is_reported_off_linux(void **state) {
         snprintf(expected, sizeof(expected), "The '%s' tag inside 'container_security' is only supported on Linux agents, ignoring it.", runtime_tags[i]);
         expect_any(__wrap__mtwarn, tag);
         expect_string(__wrap__mtwarn, formatted_msg, expected);
-        wm_container_images_skip_security_tag(runtime_tags[i], false);
+        wm_container_images_skip_security_tag(runtime_tags[i], false, false);
     }
 }
 
 void test_skip_security_tag_unknown_is_reported_off_linux(void **state) {
     expect_any(__wrap__mtwarn, tag);
     expect_string(__wrap__mtwarn, formatted_msg, "No such tag 'unknown' inside 'container_security', ignoring it.");
-    wm_container_images_skip_security_tag("unknown", false);
+    wm_container_images_skip_security_tag("unknown", false, false);
 }
 
 void test_skip_security_tag_is_silent_on_linux(void **state) {
     // Runtime security reads these children there: nothing is logged for them here.
-    const char *runtime_tags[] = {"container_instances", "syscheck", "syscollector", "docker", "kubernetes"};
+    const char *runtime_tags[] = {"container_instances", "syscheck", "syscollector"};
 
     for (size_t i = 0; i < sizeof(runtime_tags) / sizeof(runtime_tags[0]); i++) {
-        wm_container_images_skip_security_tag(runtime_tags[i], true);
+        wm_container_images_skip_security_tag(runtime_tags[i], true, true);
     }
 }
 
 void test_skip_security_tag_unknown_is_reported_on_linux(void **state) {
-    // Nothing else validates a child that runtime security does not read, so a typo is reported there too.
+    // Nothing validates a child that runtime security does not read where its reader does not run, so a typo is
+    // reported there too.
     expect_any(__wrap__mtwarn, tag);
     expect_string(__wrap__mtwarn, formatted_msg, "No such tag 'image' inside 'container_security', ignoring it.");
-    wm_container_images_skip_security_tag("image", true);
+    wm_container_images_skip_security_tag("image", true, false);
+}
+
+void test_skip_security_tag_unknown_is_left_to_the_runtime_reader(void **state) {
+    // The runtime reader of the same daemon reports an unknown child, so it is not repeated here.
+    wm_container_images_skip_security_tag("image", true, true);
+}
+
+void test_skip_security_tag_docker_is_no_longer_a_runtime_tag(void **state) {
+    // The <docker> and <kubernetes> sections are not read by runtime security, so they are unknown tags.
+    const char *tags[] = {"docker", "kubernetes"};
+
+    for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
+        char expected[OS_SIZE_256];
+
+        snprintf(expected, sizeof(expected), "No such tag '%s' inside 'container_security', ignoring it.", tags[i]);
+        expect_any(__wrap__mtwarn, tag);
+        expect_string(__wrap__mtwarn, formatted_msg, expected);
+        wm_container_images_skip_security_tag(tags[i], true, false);
+    }
 }
 
 
@@ -1206,6 +1226,8 @@ int main(void) {
         cmocka_unit_test(test_skip_security_tag_unknown_is_reported_off_linux),
         cmocka_unit_test(test_skip_security_tag_is_silent_on_linux),
         cmocka_unit_test(test_skip_security_tag_unknown_is_reported_on_linux),
+        cmocka_unit_test(test_skip_security_tag_unknown_is_left_to_the_runtime_reader),
+        cmocka_unit_test(test_skip_security_tag_docker_is_no_longer_a_runtime_tag),
         cmocka_unit_test_setup_teardown(test_read_registry_auth, setup_test_read, teardown_test_read),
         cmocka_unit_test_setup_teardown(test_read_several_registries, setup_test_read, teardown_test_read),
         cmocka_unit_test_setup_teardown(test_read_registry_with_only_a_passkey_is_skipped, setup_test_read, teardown_test_read),

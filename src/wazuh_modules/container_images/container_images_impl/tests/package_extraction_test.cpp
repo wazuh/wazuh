@@ -1033,6 +1033,64 @@ TEST_F(PackageExtractionTest, ComposerTriesTheFallbackWhenTheEtcFileStatesNothin
     EXPECT_EQ(composer.operatingSystem().id, "alpine");
 }
 
+TEST_F(PackageExtractionTest, AnRpmDatabaseOverTheBoundIsNotReadLikeAnyOther)
+{
+    // Whatever the format, an image database over 64 MiB is skipped: the image holds every database of every layer.
+    const std::string database(65 * 1024 * 1024, 'x');
+
+    LayerComposer composer;
+    composer.apply(snapshotOf(tarMember("var/lib/rpm/rpmdb.sqlite", database) + tarEnd()));
+
+    EXPECT_EQ(composer.databases().count("var/lib/rpm/rpmdb.sqlite"), 0U);
+}
+
+TEST_F(PackageExtractionTest, ADatabaseOverTheBoundInALaterLayerDropsTheOlderCopyAndIsReportedUnreadable)
+{
+    const auto small {dpkgStanza("old", "1")};
+    const std::string database(65 * 1024 * 1024, 'x');
+
+    LayerComposer composer;
+    composer.apply(snapshotOf(tarMember(DPKG_STATUS_PATH, small) + tarEnd()));
+    ASSERT_EQ(composer.databases().count(DPKG_STATUS_PATH), 1U);
+
+    composer.apply(snapshotOf(tarMember(DPKG_STATUS_PATH, database) + tarEnd()));
+
+    EXPECT_EQ(composer.databases().count(DPKG_STATUS_PATH), 0U) << "the earlier layer's copy is not the image's";
+
+    bool unreadable {false};
+    EXPECT_TRUE(composer.packages("image", nullptr, nullptr, nullptr, &unreadable).empty());
+    EXPECT_TRUE(unreadable);
+
+    // A later layer that provides the database again at that path replaces the one that was too large.
+    composer.apply(snapshotOf(tarMember(DPKG_STATUS_PATH, small) + tarEnd()));
+
+    unreadable = false;
+    EXPECT_EQ(packageNames(composer.packages("image", nullptr, nullptr, nullptr, &unreadable)), std::vector<std::string>({"old"}));
+    EXPECT_FALSE(unreadable);
+}
+
+TEST_F(PackageExtractionTest, ADpkgDatabaseOverTheBoundIsNotRead)
+{
+    std::vector<std::string> warnings;
+    LoggingHelper::setLogCallback([&warnings](const modules_log_level_t level, const char* message)
+    {
+        if (level == LOG_WARNING)
+        {
+            warnings.push_back(message);
+        }
+    });
+    const LogCallbackGuard logGuard;
+
+    const std::string database(65 * 1024 * 1024, 'x');
+
+    LayerComposer composer;
+    composer.apply(snapshotOf(tarMember(DPKG_STATUS_PATH, database) + tarEnd()));
+
+    EXPECT_EQ(composer.databases().count(DPKG_STATUS_PATH), 0U);
+    ASSERT_EQ(warnings.size(), 1U);
+    EXPECT_NE(warnings.front().find("is larger than the supported size"), std::string::npos) << warnings.front();
+}
+
 TEST_F(PackageExtractionTest, AStatusDDirectoryOverTheSizeBoundIsDroppedAsAWholeAndReportedOnce)
 {
     std::vector<std::string> warnings;

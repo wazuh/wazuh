@@ -45,9 +45,9 @@ static const char *XML_CI_REGION = "region";
 // machine that built the package, not necessarily one that exists on this host.
 static const char *XML_CI_CA_BUNDLE = "ca_bundle";
 
-// Engine blocks of runtime security that <local> binds to. Read here only for the socket of the Docker
-// engine: the runtime parser validates them. Both shapes are recognised, the one runtime security parses today
-// (<container_instances> with <type>docker</type>) and the <docker> tag its configuration proposal moves to.
+// Engine block of runtime security that <local> binds to. Read here only for the socket of the Docker
+// engine: the runtime parser validates it. Only the shape runtime security parses is recognised
+// (<container_instances> with <type>docker</type>), so both readers agree on which engine is configured.
 #ifdef __linux__
 static const char *XML_CI_CONTAINER_INSTANCES = "container_instances";
 static const char *XML_CI_TYPE = "type";
@@ -62,7 +62,7 @@ static const char *DOCKER_DEFAULT_SOCKET = "/var/run/docker.sock";
 // Children of <container_security> that belong to runtime security, which only Linux agents run. The runtime
 // security parser owns these names: a child it starts to read must be added here too, or it is reported as an
 // unknown tag by every agent.
-static const char *RUNTIME_SECURITY_TAGS[] = {"container_instances", "syscheck", "syscollector", "docker", "kubernetes", NULL};
+static const char *RUNTIME_SECURITY_TAGS[] = {"container_instances", "syscheck", "syscollector", NULL};
 
 #ifdef WAZUH_UNIT_TESTING
 #define static
@@ -585,7 +585,7 @@ int wm_container_images_read(const OS_XML *xml, xml_node **nodes, wmodule *modul
     return 0;
 }
 
-void wm_container_images_skip_security_tag(const char *element, bool runtime_supported) {
+void wm_container_images_skip_security_tag(const char *element, bool runtime_supported, bool runtime_reads) {
     for (int i = 0; RUNTIME_SECURITY_TAGS[i]; i++) {
         if (!strcmp(element, RUNTIME_SECURITY_TAGS[i])) {
             if (!runtime_supported) {
@@ -594,6 +594,11 @@ void wm_container_images_skip_security_tag(const char *element, bool runtime_sup
 
             return;
         }
+    }
+
+    // The runtime reader reports every child it does not know, so a second warning here would repeat it.
+    if (runtime_reads) {
+        return;
     }
 
     mwarn("No such tag '%s' inside 'container_security', ignoring it.", element);
@@ -611,11 +616,11 @@ static bool is_switched_off(const char *content) {
     return content && (!strcmp(content, "no") || !strcmp(content, "false"));
 }
 
-// Read one engine block. A <docker> block is the Docker engine; a <container_instances> block is only when its
-// <type> says so, whatever order its options come in. The socket is set only for an enabled Docker block.
-static docker_engine_state_t read_docker_block(const OS_XML *xml, xml_node *block, bool is_container_instances, char **socket_path) {
+// Read one <container_instances> block. It is the Docker engine only when its <type> says so, whatever order its
+// options come in. The socket is set only for an enabled Docker block.
+static docker_engine_state_t read_docker_block(const OS_XML *xml, xml_node *block, char **socket_path) {
     xml_node **options = OS_GetElementsbyNode(xml, block);
-    bool is_docker = !is_container_instances;
+    bool is_docker = false;
     bool enabled = true;
     char *block_socket = NULL;
 
@@ -665,13 +670,11 @@ static docker_engine_state_t find_docker_engine(const OS_XML *xml, xml_node **se
             continue;
         }
 
-        if (!strcmp(security_children[i]->element, XML_CI_CONTAINER_INSTANCES)) {
-            block_state = read_docker_block(xml, security_children[i], true, socket_path);
-        } else if (!strcmp(security_children[i]->element, XML_CI_DOCKER)) {
-            block_state = read_docker_block(xml, security_children[i], false, socket_path);
-        } else {
+        if (strcmp(security_children[i]->element, XML_CI_CONTAINER_INSTANCES)) {
             continue;
         }
+
+        block_state = read_docker_block(xml, security_children[i], socket_path);
 
         if (block_state != DOCKER_ENGINE_ABSENT) {
             state = block_state;

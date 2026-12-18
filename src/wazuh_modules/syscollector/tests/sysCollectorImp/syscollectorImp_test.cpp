@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <vector>
 #include <sqlite3.h>
 #include <stdexcept>
 #include <thread>
@@ -86,7 +87,33 @@ namespace
     // can answer a targeted walk with rows. Takes precedence when set.
     std::function<int(const ContainerTables&, cb_dbsync_row_sink_t, cb_container_status_sink_t, void*)>
     containerScanForTablesHook;
+
+    // What the module told the library about logging and about stopping, in order.
+    std::mutex containerLifecycleMutex;
+    cb_log_fn_t containerLogFunction {nullptr};
+    std::vector<int> containerStoppingCalls;
 } // namespace
+
+extern "C" void __real_cbaseline_set_log_function(cb_log_fn_t);
+extern "C" void __real_cbaseline_set_stopping(int);
+
+extern "C" void __wrap_cbaseline_set_log_function(cb_log_fn_t log)
+{
+    {
+        std::lock_guard<std::mutex> lock {containerLifecycleMutex};
+        containerLogFunction = log;
+    }
+    __real_cbaseline_set_log_function(log);
+}
+
+extern "C" void __wrap_cbaseline_set_stopping(int stopping)
+{
+    {
+        std::lock_guard<std::mutex> lock {containerLifecycleMutex};
+        containerStoppingCalls.push_back(stopping);
+    }
+    __real_cbaseline_set_stopping(stopping);
+}
 
 extern "C" int __real_cbaseline_run_syscollector_dbsync(
     const char*, cb_dbsync_row_sink_t, cb_container_context_sink_t, cb_container_status_sink_t, void*);
@@ -1431,6 +1458,89 @@ TEST_F(SyscollectorImpTest, releaseResourcesReleasesSysInfoThreadResourcesOnStar
         t.join();
     }
 }
+
+#if defined(__linux__)
+// The container package scan reports through the module's log function, and is cancelled by the
+// module's stop. Both are wired by calls the unit tests wrap, so a removed call fails here.
+TEST_F(SyscollectorImpTest, initRegistersTheContainerPackageScanLogFunctionWithTheModuleLevels)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    std::vector<std::pair<modules_log_level_t, std::string>> logged;
+    containerLogFunction = nullptr;
+
+    Syscollector::instance().init(spInfoWrapper,
+                                  reportFunction,
+                                  persistFunction,
+                                  [&logged](const modules_log_level_t level, const std::string & message)
+    {
+        logged.emplace_back(level, message);
+    },
+    SYSCOLLECTOR_DB_PATH,
+    "",
+    "",
+    3600, false);
+
+    ASSERT_NE(containerLogFunction, nullptr) << "init() must register the package scan's log function";
+
+    logged.clear();
+    containerLogFunction(CB_LOG_WARNING, "a database could not be read");
+    containerLogFunction(CB_LOG_DEBUG, "a detail");
+
+    const std::vector<std::pair<modules_log_level_t, std::string>> expected
+    {
+        {LOG_WARNING, "a database could not be read"},
+        {LOG_DEBUG, "a detail"}
+    };
+    EXPECT_EQ(logged, expected);
+}
+
+TEST_F(SyscollectorImpTest, theContainerPackageScanStopFlagFollowsTheModuleLifecycle)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    const auto lastStoppingCall = []
+    {
+        std::lock_guard<std::mutex> lock {containerLifecycleMutex};
+        return containerStoppingCalls.empty() ? -1 : containerStoppingCalls.back();
+    };
+
+    // A stop left over from an earlier run: init() starts from a clean one.
+    __real_cbaseline_set_stopping(1);
+    {
+        std::lock_guard<std::mutex> lock {containerLifecycleMutex};
+        containerStoppingCalls.clear();
+    }
+
+    Syscollector::instance().init(spInfoWrapper, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600, false);
+    EXPECT_EQ(lastStoppingCall(), 0) << "init() clears it, with m_stopping";
+
+    Syscollector::instance().quiesce();
+    EXPECT_EQ(lastStoppingCall(), 1) << "quiesce() sets it, so a package read in progress is cancelled";
+
+    std::thread t
+    {
+        []()
+        {
+            Syscollector::instance().start();
+            Syscollector::instance().releaseResources();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds{1});
+    EXPECT_EQ(lastStoppingCall(), 0) << "start() clears it again";
+
+    Syscollector::instance().quiesce();
+    EXPECT_EQ(lastStoppingCall(), 1);
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+}
+#endif
 
 TEST_F(SyscollectorImpTest, noHardware)
 {
@@ -8059,6 +8169,8 @@ TEST_F(SyscollectorImpTest, BaselineSweepKeepsContainersObservedAfterThePoll)
     module.m_containerDocumentCounts.clear();
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -8155,6 +8267,8 @@ TEST_F(SyscollectorImpTest, BaselineSweepKeepsContainersObservedAfterThePoll)
     module.m_containerDocumentCounts.clear();
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -8363,6 +8477,8 @@ TEST_F(SyscollectorImpTest, ForgettingContainerContextsRestoresFirstSync)
 {
     auto& module = Syscollector::instance();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     EXPECT_TRUE(module.m_knownContainerIds.insert("seen").second);
     EXPECT_FALSE(module.m_knownContainerIds.insert("seen").second);
 
@@ -8850,6 +8966,8 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
     module.m_containerRowsPurged = false;
     module.m_containerDocumentCounts.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
     module.m_containerDocumentLimits["wazuh-states-inventory-processes"] = 1;
@@ -9006,6 +9124,8 @@ TEST_F(SyscollectorImpTest, RetractionSeesRowsReportedInTheSamePass)
     module.m_containerRowsPurged = false;
     module.m_containerDocumentCounts.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
     module.m_admissionReconciled = false;
@@ -9098,6 +9218,8 @@ TEST_F(SyscollectorImpTest, RetractionSeesRowsReportedInTheSamePass)
     module.m_containerDocumentCounts.clear();
     module.m_admittedContainers.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admissionKnown = false;
     module.m_containerAdmissionWithholding = false;
     module.m_containerRowsPurged = false;
@@ -9210,6 +9332,8 @@ TEST_F(SyscollectorImpTest, APartialListingNeitherSweepsNorDeAdmits)
     module.m_containerDocumentCounts.clear();
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -9281,6 +9405,8 @@ TEST_F(SyscollectorImpTest, APartialListingNeitherSweepsNorDeAdmits)
     module.m_containerDocumentLimits.clear();
     module.m_admittedContainers.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
     module.m_admissionKnown = false;
@@ -9358,6 +9484,8 @@ TEST_F(SyscollectorImpTest, LoweringTheCapRetractsOnADeltaTickThatRewalksNothing
     // the sync=1 assertion below pass or fail on the order of the suite.
     module.m_containerDocumentLimits[SYSCOLLECTOR_SYNC_INDEX_PROCESSES] = 0;
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -9442,6 +9570,8 @@ TEST_F(SyscollectorImpTest, LoweringTheCapRetractsOnADeltaTickThatRewalksNothing
     module.m_containerDocumentLimits.clear();
     module.m_admittedContainers.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
     module.m_admissionKnown = false;
@@ -9547,6 +9677,8 @@ TEST_F(SyscollectorImpTest, ARefreshIsWalkedOnceWithTheDeltaAndCoveredByAFullPas
     module.destroy();
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
 #else
     GTEST_SKIP() << "Container baseline transport is Linux-only";
@@ -9618,6 +9750,8 @@ TEST_F(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone)
     module.m_containerBaseline = true;
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 
@@ -9720,6 +9854,1045 @@ TEST_F(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone)
     module.destroy();
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// An incomplete walk reads only some of the rows of a container. The rows it did not read are not gone, and the
+// scoped transaction that would find them gone also deletes them when it closes, reported or not.
+TEST_F(SyscollectorImpTest, APartialWalkThatReadNothingLeavesEveryStoredRowAndDeletesNothing)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::pair<Operation_t, std::string>> events;
+    module.init(info, reportFunction,
+                [&events](const std::string&, Operation_t op, const std::string & index, const std::string&, uint64_t)
+    {
+        events.emplace_back(op, index);
+    },
+    logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    // The container's first walk reads every table.
+    bool partial = false;
+    bool rows = true;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        if (rows)
+        {
+            sink("c1", PROCESSES_TABLE, R"({"container_id":"c1","pid":"123","name":"worker"})", ctx);
+            sink("c1", PACKAGES_TABLE,
+                 R"({"container_id":"c1","name":"bash","version_":"1","architecture":"amd64","type":"deb","path":" "})", ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.partial = partial ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    module.runContainerBaselinePass();
+    const auto stored = [&](const std::string & table, const std::string & column)
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(table).columnList({column}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at(column).get<std::string>());
+        });
+        std::sort(values.begin(), values.end());
+        return values;
+    };
+    const auto count = [&](Operation_t operation, const std::string & index)
+    {
+        return std::count(events.begin(), events.end(), std::make_pair(operation, index));
+    };
+    ASSERT_EQ(stored(PROCESSES_TABLE, "name"), (std::vector<std::string> {"worker"}));
+    ASSERT_EQ(stored(PACKAGES_TABLE, "name"), (std::vector<std::string> {"bash"}));
+
+    // A walk that could not look reads no row, and says so.
+    rows = false;
+    partial = true;
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_EQ(stored(PROCESSES_TABLE, "name"), (std::vector<std::string> {"worker"}));
+    EXPECT_EQ(stored(PACKAGES_TABLE, "name"), (std::vector<std::string> {"bash"}));
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PROCESSES), 0);
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PACKAGES), 0);
+
+    // The same walk, complete: the rows are gone, and reported.
+    partial = false;
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_TRUE(stored(PROCESSES_TABLE, "name").empty());
+    EXPECT_TRUE(stored(PACKAGES_TABLE, "name").empty());
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PROCESSES), 1);
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PACKAGES), 1);
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// A container that shares the host's network namespace has no network rows of its own to report: their absence is
+// not a deletion, and the tables that do belong to the container are still swept.
+TEST_F(SyscollectorImpTest, AHostScopedNetworkNamespaceKeepsTheStoredPortRows)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::pair<Operation_t, std::string>> events;
+    module.init(info, reportFunction,
+                [&events](const std::string&, Operation_t op, const std::string & index, const std::string&, uint64_t)
+    {
+        events.emplace_back(op, index);
+    },
+    logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    bool hostScoped = false;
+    bool rows = true;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        if (rows)
+        {
+            sink("c1", PROCESSES_TABLE, R"({"container_id":"c1","pid":"123","name":"worker"})", ctx);
+            sink("c1", PORTS_TABLE,
+                 R"({"container_id":"c1","file_inode":1,"network_transport":"tcp","source_ip":"0.0.0.0","source_port":80,"process_name":"web"})",
+                 ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.netns_host_scoped = hostScoped ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    module.runContainerBaselinePass();
+    const auto stored = [&](const std::string & table, const std::string & column)
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(table).columnList({column}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at(column).get<std::string>());
+        });
+        std::sort(values.begin(), values.end());
+        return values;
+    };
+    const auto count = [&](Operation_t operation, const std::string & index)
+    {
+        return std::count(events.begin(), events.end(), std::make_pair(operation, index));
+    };
+    ASSERT_EQ(stored(PORTS_TABLE, "process_name"), (std::vector<std::string> {"web"}));
+    ASSERT_EQ(stored(PROCESSES_TABLE, "name"), (std::vector<std::string> {"worker"}));
+
+    rows = false;
+    hostScoped = true;
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_EQ(stored(PORTS_TABLE, "process_name"), (std::vector<std::string> {"web"})) << "the node's namespace is not read";
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PORTS), 0);
+    EXPECT_TRUE(stored(PROCESSES_TABLE, "name").empty()) << "the processes were read and are gone";
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PROCESSES), 1);
+
+    hostScoped = false;
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_TRUE(stored(PORTS_TABLE, "process_name").empty());
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PORTS), 1);
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// The pass keeps two pointers to its own locals for the document-limit bookkeeping. An exception out of the walk
+// must not leave them pointing at what is destroyed.
+TEST_F(SyscollectorImpTest, APassThatThrowsLeavesNoPointerToItsLocals)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+                false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+    containerScanHook = [](cb_dbsync_row_sink_t, cb_container_status_sink_t, void*) -> int
+    {
+        throw std::runtime_error("the walk failed");
+    };
+
+    ASSERT_EQ(module.m_failedItems, nullptr);
+    ASSERT_EQ(module.m_itemsToUpdateSync, nullptr);
+    EXPECT_THROW(module.runContainerBaselinePass(), std::runtime_error);
+    const bool failedItemsReset = module.m_failedItems == nullptr;
+    const bool itemsToUpdateSyncReset = module.m_itemsToUpdateSync == nullptr;
+    // Whatever the outcome, later tests must not meet a dangling pointer.
+    module.m_failedItems = nullptr;
+    module.m_itemsToUpdateSync = nullptr;
+    EXPECT_TRUE(failedItemsReset);
+    EXPECT_TRUE(itemsToUpdateSyncReset);
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// The same for the full scan, which also keeps those two pointers while it runs.
+TEST_F(SyscollectorImpTest, AScanThatThrowsLeavesNoPointerToItsLocals)
+{
+#ifdef _WIN32
+    // An exception thrown from the log function through the scan ends the test process under wine.
+    GTEST_SKIP() << "A scan that throws from its log function cannot be run under wine";
+#endif
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    bool armed = false;
+    module.init(info, reportFunction, persistFunction,
+                [&armed](const modules_log_level_t, const std::string & message)
+    {
+        // Past the point where the scan has handed out the pointers.
+        if (armed && message == "Starting evaluation.")
+        {
+            throw std::runtime_error("the scan failed");
+        }
+    },
+    SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+
+    ASSERT_EQ(module.m_failedItems, nullptr);
+    ASSERT_EQ(module.m_itemsToUpdateSync, nullptr);
+    armed = true;
+    EXPECT_THROW(module.scan(), std::runtime_error);
+    armed = false;
+    const bool failedItemsReset = module.m_failedItems == nullptr;
+    const bool itemsToUpdateSyncReset = module.m_itemsToUpdateSync == nullptr;
+    // Whatever the outcome, later tests must not meet a dangling pointer.
+    module.m_failedItems = nullptr;
+    module.m_itemsToUpdateSync = nullptr;
+    EXPECT_TRUE(failedItemsReset);
+    EXPECT_TRUE(itemsToUpdateSyncReset);
+
+    module.destroy();
+}
+
+// The packages a first, incomplete read left out are not installs when a later read finds them: the packages table is
+// seeded quietly until they were read in full, while the container's other tables follow the usual rule from the walk
+// that made the container known.
+TEST_F(SyscollectorImpTest, APackageListThatWasIncompleteIsSeededQuietlyWhileOtherTablesAlert)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::string> reports;
+    module.init(info, [&reports](const std::string & payload)
+    {
+        reports.push_back(payload);
+    },
+    persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+    module.m_notify = true;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    bool incomplete = true;
+    std::vector<std::string> packages;
+    std::vector<std::string> processes;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        for (const auto& name : packages)
+        {
+            const auto row = nlohmann::json {{"container_id", "c1"}, {"name", name}, {"version_", "1"},
+                {"architecture", "amd64"}, {"type", "deb"}, {"path", " "}}.dump();
+            sink("c1", PACKAGES_TABLE, row.c_str(), ctx);
+        }
+
+        for (const auto& name : processes)
+        {
+            const auto row = nlohmann::json {{"container_id", "c1"}, {"pid", name}, {"name", name}}.dump();
+            sink("c1", PROCESSES_TABLE, row.c_str(), ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.packages_incomplete = incomplete ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    const auto reported = [&](const std::string & name)
+    {
+        return std::any_of(reports.begin(), reports.end(), [&](const std::string & report)
+        {
+            return report.find(name) != std::string::npos;
+        });
+    };
+
+    packages = {"pkg-first"};
+    processes = {"proc-one"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reports.empty()) << "the container's first walk is quiet";
+
+    // The packages are read in full now, and a package the first walk missed is found, next to a new process.
+    incomplete = false;
+    packages = {"pkg-first", "pkg-missed"};
+    processes = {"proc-one", "proc-two"};
+    module.runContainerBaselinePass();
+    EXPECT_FALSE(reported("pkg-missed")) << "the package the first walk missed is part of the seed, not an install";
+    EXPECT_TRUE(reported("proc-two")) << "the processes of a known container are reported as usual";
+
+    packages = {"pkg-first", "pkg-missed", "pkg-installed-later"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reported("pkg-installed-later")) << "a package installed after the seed is reported";
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// A gap that is the image's own (a database over the size cap, a damaged one) is found by every walk, so waiting for a
+// complete read would keep the container's packages quiet for good: the first walk seeds them, a package installed
+// after that is reported, and the rows a gap left out are still never read as removals.
+TEST_F(SyscollectorImpTest, APermanentPackageGapSeedsTheContainerSoLaterInstallsAlertAndNothingIsDeleted)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::string> reports;
+    module.init(info, [&reports](const std::string & payload)
+    {
+        reports.push_back(payload);
+    },
+    persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+    module.m_notify = true;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    bool permanent = true;
+    std::vector<std::string> packages;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        for (const auto& name : packages)
+        {
+            const auto row = nlohmann::json {{"container_id", "c1"}, {"name", name}, {"version_", "1"},
+                {"architecture", "amd64"}, {"type", "deb"}, {"path", " "}}.dump();
+            sink("c1", PACKAGES_TABLE, row.c_str(), ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.packages_incomplete = 1;
+        outcome.packages_gap_permanent = permanent ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    const auto reported = [&](const std::string & name)
+    {
+        return std::any_of(reports.begin(), reports.end(), [&](const std::string & report)
+        {
+            return report.find(name) != std::string::npos;
+        });
+    };
+    const auto stored = [&]()
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(PACKAGES_TABLE).columnList({"name"}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at("name").get<std::string>());
+        });
+        std::sort(values.begin(), values.end());
+        return values;
+    };
+
+    packages = {"pkg-first"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reports.empty()) << "the container's first walk is quiet";
+
+    packages = {"pkg-first", "pkg-installed-later"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reported("pkg-installed-later")) << "the gap is permanent, so the first walk was the seed";
+
+    // Deletions stay suppressed while the read is incomplete.
+    packages = {"pkg-first"};
+    module.runContainerBaselinePass();
+    EXPECT_EQ(stored(), (std::vector<std::string> {"pkg-first", "pkg-installed-later"})) << "a gap deletes nothing";
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// The packages a permanent gap left out are not installs when a later read finds them: after a gap-seeded state the reads
+// are quiet (a read with another transient gap included) until a complete one, and the walk after that alerts as usual.
+TEST_F(SyscollectorImpTest, TheReadsAfterAPermanentPackageGapAreQuietUntilACompleteOne)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::string> reports;
+    module.init(info, [&reports](const std::string & payload)
+    {
+        reports.push_back(payload);
+    },
+    persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+    module.m_notify = true;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    bool permanent = true;
+    bool incomplete = true;
+    std::vector<std::string> packages;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        for (const auto& name : packages)
+        {
+            const auto row = nlohmann::json {{"container_id", "c1"}, {"name", name}, {"version_", "1"},
+                {"architecture", "amd64"}, {"type", "deb"}, {"path", " "}}.dump();
+            sink("c1", PACKAGES_TABLE, row.c_str(), ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.packages_incomplete = incomplete ? 1 : 0;
+        outcome.packages_gap_permanent = permanent ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    const auto reported = [&](const std::string & name)
+    {
+        return std::any_of(reports.begin(), reports.end(), [&](const std::string & report)
+        {
+            return report.find(name) != std::string::npos;
+        });
+    };
+
+    packages = {"pkg-first"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reports.empty()) << "the container's first walk is quiet";
+
+    packages = {"pkg-first", "pkg-installed-later"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reported("pkg-installed-later")) << "with the gap still there, an install alerts";
+    reports.clear();
+
+    // A read with another gap, one that may pass, sees packages the seed lacked: still no installs.
+    permanent = false;
+    incomplete = true;
+    packages = {"pkg-first", "pkg-installed-later", "pkg-left-out-0"};
+    module.runContainerBaselinePass();
+    EXPECT_FALSE(reported("pkg-left-out-0")) << "a read with a transient gap does not end the seed";
+
+    // The gap is gone and the read is complete: it finds packages the gapped reads left out.
+    incomplete = false;
+    packages = {"pkg-first", "pkg-installed-later", "pkg-left-out-0", "pkg-left-out-1", "pkg-left-out-2", "pkg-left-out-3"};
+    module.runContainerBaselinePass();
+    EXPECT_FALSE(reported("pkg-left-out-1")) << "the first complete read after the gap is part of the seed";
+    EXPECT_FALSE(reported("pkg-left-out-3"));
+
+    packages.push_back("pkg-installed-after");
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reported("pkg-installed-after")) << "the walk after that alerts as usual";
+    EXPECT_TRUE(module.m_packagesGapSeededContainerIds.empty());
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// A package database that never reads in full (a damaged one, an unreadable root) must not silence the rest of the
+// container: its other tables alert from the second walk, as they did before packages were seeded apart.
+TEST_F(SyscollectorImpTest, AContainerWhosePackagesNeverReadInFullStillAlertsOnItsOtherTables)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::string> reports;
+    module.init(info, [&reports](const std::string & payload)
+    {
+        reports.push_back(payload);
+    },
+    persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+    module.m_notify = true;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    std::vector<std::string> processes;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        for (const auto& name : processes)
+        {
+            const auto row = nlohmann::json {{"container_id", "c1"}, {"pid", name}, {"name", name}}.dump();
+            sink("c1", PROCESSES_TABLE, row.c_str(), ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.packages_incomplete = 1;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+
+    processes = {"proc-one"};
+    module.runContainerBaselinePass();
+    EXPECT_TRUE(reports.empty());
+
+    processes = {"proc-one", "proc-two"};
+    module.runContainerBaselinePass();
+    EXPECT_FALSE(reports.empty()) << "a process of a container whose packages never read in full is still reported";
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// A row the database refuses on the path of an incomplete walk is an error of that row's table: it is logged, and
+// the rest of the pass, other tables included, goes on.
+TEST_F(SyscollectorImpTest, ARowTheDatabaseRefusesOnAnIncompleteWalkDoesNotStopThePass)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::pair<modules_log_level_t, std::string>> logs;
+    module.init(info, reportFunction, persistFunction,
+                [&logs](const modules_log_level_t level, const std::string & message)
+    {
+        logs.emplace_back(level, message);
+    },
+    SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+    containerScanHook = [](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        // No primary key: the table cannot store it.
+        sink("c1", PROCESSES_TABLE, R"({"container_id":"c1","name":"nameless"})", ctx);
+        sink("c1", USERS_TABLE, R"({"container_id":"c1","user_name":"root"})", ctx);
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.partial = 1;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+
+    EXPECT_NO_THROW(module.runContainerBaselinePass());
+
+    const auto stored = [&](const std::string & table, const std::string & column)
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(table).columnList({column}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at(column).get<std::string>());
+        });
+        return values;
+    };
+    EXPECT_EQ(stored(USERS_TABLE, "user_name"), (std::vector<std::string> {"root"})) << "the other table is still written";
+    EXPECT_TRUE(stored(PROCESSES_TABLE, "name").empty());
+    EXPECT_TRUE(std::any_of(logs.begin(), logs.end(), [](const auto & log)
+    {
+        return log.first == LOG_ERROR && log.second.find("Could not write the dbsync_processes rows") != std::string::npos;
+    }));
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// A package database that could not be read in full yields no rows, which is
+// not "the packages were removed". The flag suppresses the deletion for that
+// table of that container alone.
+TEST_F(SyscollectorImpTest, APackageDatabaseThatWasNotReadInFullDoesNotDeleteStoredPackages)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::pair<Operation_t, std::string>> events;
+    module.init(info, reportFunction,
+                [&events](const std::string&, Operation_t op, const std::string & index, const std::string&, uint64_t)
+    {
+        events.emplace_back(op, index);
+    },
+    logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    const auto package = [](const std::string & name)
+    {
+        return nlohmann::json {{"container_id", "c1"}, {"name", name}, {"version_", "1"}, {"architecture", "amd64"},
+            {"type", "deb"}, {"path", " "}}.dump();
+    };
+
+    // The container's first walk reads every table.
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        sink("c1", PROCESSES_TABLE, R"({"container_id":"c1","pid":"123","name":"worker"})", ctx);
+        sink("c1", PACKAGES_TABLE, package("bash").c_str(), ctx);
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    module.runContainerBaselinePass();
+
+    const auto stored = [&](const std::string & table, const std::string & column)
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(table).columnList({column}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at(column).get<std::string>());
+        });
+        return values;
+    };
+    const auto packageDeletes = [&]()
+    {
+        return std::count(events.begin(), events.end(),
+                          std::make_pair(OPERATION_DELETE, std::string {"wazuh-states-inventory-packages"}));
+    };
+    ASSERT_EQ(stored(PACKAGES_TABLE, "name"), (std::vector<std::string> {"bash"}));
+    ASSERT_EQ(stored(PROCESSES_TABLE, "name"), (std::vector<std::string> {"worker"}));
+
+    // The next walk reads no package and no process. The package database was not read in full: its rows stay,
+    // and the processes, which were read, are swept.
+    bool packagesIncomplete = true;
+    containerScanHook = [&](cb_dbsync_row_sink_t, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.packages_incomplete = packagesIncomplete ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_EQ(stored(PACKAGES_TABLE, "name"), (std::vector<std::string> {"bash"})) << "the failed read deletes nothing";
+    EXPECT_EQ(packageDeletes(), 0);
+    EXPECT_TRUE(stored(PROCESSES_TABLE, "name").empty()) << "the flag is per table: processes are still swept";
+
+    // The same walk with the database read in full and empty: the packages are gone.
+    packagesIncomplete = false;
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_TRUE(stored(PACKAGES_TABLE, "name").empty());
+    EXPECT_EQ(packageDeletes(), 1);
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
+#endif
+}
+
+// An incomplete walk still writes what it read: a new package is created, a changed one modified, an unchanged one
+// reported by nothing, and a package it did not read stays.
+TEST_F(SyscollectorImpTest, AnIncompleteWalkStillCreatesAndModifiesWhatItReadAndKeepsTheRest)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    std::vector<std::pair<Operation_t, std::string>> events;
+    module.init(info, reportFunction,
+                [&events](const std::string&, Operation_t op, const std::string & index, const std::string&, uint64_t)
+    {
+        events.emplace_back(op, index);
+    },
+    logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+    {
+        return 0;
+    };
+
+    const auto package = [](const std::string & name, const std::string & description)
+    {
+        return nlohmann::json {{"container_id", "c1"}, {"name", name}, {"version_", "1"}, {"architecture", "amd64"},
+            {"type", "deb"}, {"path", " "}, {"description", description}}.dump();
+    };
+
+    bool incomplete = false;
+    std::vector<std::pair<std::string, std::string>> walk;
+    containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t statusSink, void* ctx)
+    {
+        for (const auto& entry : walk)
+        {
+            sink("c1", PACKAGES_TABLE, package(entry.first, entry.second).c_str(), ctx);
+        }
+
+        cb_container_status_t outcome {};
+        outcome.container_id = "c1";
+        outcome.packages_incomplete = incomplete ? 1 : 0;
+        statusSink(&outcome, ctx);
+        return 1;
+    };
+    const auto stored = [&](const std::string & table, const std::string & column)
+    {
+        std::vector<std::string> values;
+        auto query = SelectQuery::builder().table(table).columnList({column}).rowFilter("WHERE container_id='c1'").build();
+        module.m_spDBSync->selectRows(query.query(), [&](ReturnTypeCallback result, const nlohmann::json & row)
+        {
+            if (result == SELECTED) values.push_back(row.at(column).get<std::string>());
+        });
+        std::sort(values.begin(), values.end());
+        return values;
+    };
+    const auto count = [&](Operation_t operation, const std::string & index)
+    {
+        return std::count(events.begin(), events.end(), std::make_pair(operation, index));
+    };
+
+    walk = {{"unchanged", "same"}, {"changed", "before"}, {"untouched", "same"}};
+    module.runContainerBaselinePass();
+    ASSERT_EQ(stored(PACKAGES_TABLE, "name"), (std::vector<std::string> {"changed", "unchanged", "untouched"}));
+
+    // The package database could not be read in full: "untouched" is not in it, and is not gone.
+    incomplete = true;
+    walk = {{"unchanged", "same"}, {"changed", "after"}, {"new", "fresh"}};
+    events.clear();
+    module.runContainerBaselinePass();
+
+    EXPECT_EQ(stored(PACKAGES_TABLE, "name"), (std::vector<std::string> {"changed", "new", "unchanged", "untouched"}));
+    EXPECT_EQ(stored(PACKAGES_TABLE, "description"), (std::vector<std::string> {"after", "fresh", "same", "same"}));
+    EXPECT_EQ(count(OPERATION_CREATE, SYSCOLLECTOR_SYNC_INDEX_PACKAGES), 1);
+    EXPECT_EQ(count(OPERATION_MODIFY, SYSCOLLECTOR_SYNC_INDEX_PACKAGES), 1);
+    EXPECT_EQ(count(OPERATION_DELETE, SYSCOLLECTOR_SYNC_INDEX_PACKAGES), 0);
+    EXPECT_EQ(events.size(), 2u) << "the unchanged package reports nothing";
+
+    module.destroy();
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_admissionKnown = false;
 #else
@@ -10282,6 +11455,8 @@ TEST_F(SyscollectorImpTest, APendingVerdictLeavesTheStoredAdmissionAlone)
     // leaving it to init() makes the sync assertions depend on run order.
     module.m_containerDocumentLimits[SYSCOLLECTOR_SYNC_INDEX_PROCESSES] = 0;
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -10533,6 +11708,8 @@ TEST_F(SyscollectorImpTest, APendingVerdictLeavesTheStoredAdmissionAlone)
     module.m_containerDocumentLimits.clear();
     module.m_admittedContainers.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
     module.m_admissionKnown = false;
@@ -10825,6 +12002,8 @@ TEST_F(SyscollectorImpTest, AnIncompleteListingThatNamesItsUnkeyedIdsStillArmsTh
     module.m_containerDocumentCounts.clear();
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -10858,6 +12037,8 @@ TEST_F(SyscollectorImpTest, AnIncompleteListingThatNamesItsUnkeyedIdsStillArmsTh
     module.m_containerDocumentCounts.clear();
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -10916,6 +12097,8 @@ TEST_F(SyscollectorImpTest, AnUnkeyableContainerKeepsItsRowsWithoutBlockingClean
     module.m_containerDocumentCounts.clear();
     module.m_containerDocumentLimits.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
@@ -10987,6 +12170,8 @@ TEST_F(SyscollectorImpTest, AnUnkeyableContainerKeepsItsRowsWithoutBlockingClean
     module.m_containerDocumentCounts.clear();
     module.m_admittedContainers.clear();
     module.m_knownContainerIds.clear();
+    module.m_packagesSeededContainerIds.clear();
+    module.m_packagesGapSeededContainerIds.clear();
     module.m_pendingRetractions.clear();
     module.m_globalReconcilePending = false;
     module.m_admissionKnown = false;

@@ -1,9 +1,11 @@
 #include "user_scanner.hpp"
 
+#include "package_scanner.hpp"
+
 #include <charconv>
-#include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -86,16 +88,27 @@ bool ParseGroupLine(std::string_view line, GroupBaselineRow& row)
 namespace {
 
 template <typename Row, typename Parser>
-std::vector<Row> ScanRootfsAccountFile(pid_t pid, const char* rel_path, Parser parse)
+std::vector<Row> ScanRootfsAccountFile(const std::string& rootfs, const char* rel_path, Parser parse)
 {
     std::vector<Row> out;
 
-    // ENOENT here is the distroless case; EACCES/ESRCH means the PID died or
-    // the rootfs is unreadable — all yield the same empty (not error) result,
-    // and the caller decides whether to retry with another PID.
-    std::ifstream file{"/proc/" + std::to_string(pid) + "/root" + rel_path};
-    if (!file) return out;
+    // Absent (the distroless case), not a regular file, too big or unreadable (a PID that died, a rootfs
+    // that cannot be entered) all yield the same empty result, and the caller decides whether to retry
+    // with another PID. The file is resolved inside the container's root, never on the host.
+    const RootDir root{rootfs};
+    std::string content;
+    if (!root) return out;
 
+    const auto status = ReadFileInRoot(root.get(), rel_path, MAX_ROOTFS_FILE_SIZE, content);
+    if (status != InRootReadStatus::Ok) {
+        if (status != InRootReadStatus::Absent) {
+            LogScan(ScanLogLevel::Debug, std::string{"The file '"} + rel_path + "' of '" + rootfs +
+                    "' was skipped: it is not a regular file, is over the size limit or could not be read.");
+        }
+        return out;
+    }
+
+    std::istringstream file{content};
     std::string line;
     while (std::getline(file, line)) {
         Row row;
@@ -106,14 +119,24 @@ std::vector<Row> ScanRootfsAccountFile(pid_t pid, const char* rel_path, Parser p
 
 } // namespace
 
+std::vector<UserBaselineRow> ScanRootfsUsers(const std::string& rootfs)
+{
+    return ScanRootfsAccountFile<UserBaselineRow>(rootfs, "/etc/passwd", ParsePasswdLine);
+}
+
+std::vector<GroupBaselineRow> ScanRootfsGroups(const std::string& rootfs)
+{
+    return ScanRootfsAccountFile<GroupBaselineRow>(rootfs, "/etc/group", ParseGroupLine);
+}
+
 std::vector<UserBaselineRow> ScanContainerUsers(pid_t pid)
 {
-    return ScanRootfsAccountFile<UserBaselineRow>(pid, "/etc/passwd", ParsePasswdLine);
+    return ScanRootfsUsers("/proc/" + std::to_string(pid) + "/root");
 }
 
 std::vector<GroupBaselineRow> ScanContainerGroups(pid_t pid)
 {
-    return ScanRootfsAccountFile<GroupBaselineRow>(pid, "/etc/group", ParseGroupLine);
+    return ScanRootfsGroups("/proc/" + std::to_string(pid) + "/root");
 }
 
 void ResolveAccountMemberships(std::vector<UserBaselineRow>& users, std::vector<GroupBaselineRow>& groups)

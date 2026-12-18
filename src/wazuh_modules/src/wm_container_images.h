@@ -57,14 +57,15 @@ int wm_container_images_read(const OS_XML *xml, xml_node **nodes, wmodule *modul
 
 // Bind the `<local>` entries a block of <images> added (from first_reference on) to the engine configured in
 // the same <container_security>: `security_children` are the children of that element. `<local>docker` takes the
-// socket of its Docker engine block, written either as `<container_instances><type>docker</type>` or as `<docker>`,
-// and any other name, an absent or disabled engine, or a platform without engines drops that entry with one warning.
+// socket of its Docker engine block, written as `<container_instances><type>docker</type>`, and any other name,
+// an absent or disabled engine, or a platform without engines drops that entry with one warning.
 void wm_container_images_bind_local(const OS_XML *xml, xml_node **security_children, wm_container_images_t *module, int first_reference);
 
 // Handle a <container_security> child that is not <images>. A child runtime security reads (the names in
 // RUNTIME_SECURITY_TAGS) is its own: it is stepped over silently where runtime security runs
-// (runtime_supported) and reported as Linux only elsewhere. Any other child is reported as an unknown tag
-// on every platform, since nothing else validates it. The agent keeps running.
-void wm_container_images_skip_security_tag(const char *element, bool runtime_supported);
+// (runtime_supported) and reported as Linux only elsewhere. Any other child is reported as an unknown tag,
+// since nothing else validates it, unless the runtime reader runs in the same daemon (runtime_reads) and
+// reports it itself. The agent keeps running.
+void wm_container_images_skip_security_tag(const char *element, bool runtime_supported, bool runtime_reads);
 
 #endif // WM_CONTAINER_IMAGES_H

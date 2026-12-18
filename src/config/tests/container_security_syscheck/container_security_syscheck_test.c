@@ -476,6 +476,35 @@ static void CaseFrequencyBareUnit(void)
     Check(log_contains("Invalid <frequency>"), "the invalid element is named");
 }
 
+/* The other halves of the block belong to modulesd's readers: this reader steps over every child that is not
+ * <syscheck>, so each unknown child is reported once per agent, by the runtime reader. */
+static void CaseOtherChildrenSilent(void)
+{
+    printf("case 25: children other than <syscheck> are stepped over silently\n");
+    log_reset();
+    syscheck_config* c = ParseXml("<container_security>"
+                                  "  <container_instances><type>docker</type></container_instances>"
+                                  "  <syscollector><interval>1h</interval></syscollector>"
+                                  "  <images><enabled>yes</enabled></images>"
+                                  "  <syscheck><directories>/data</directories></syscheck>"
+                                  "</container_security>");
+    Check(c && CountDirs(c) == 1, "<syscheck> is still read");
+    Check(g_warn_count == 0, "no warning");
+    Check(!log_contains("Unknown option"), "<images> is not reported as an unknown option");
+}
+
+static void CaseUnknownSiblingSilent(void)
+{
+    printf("case 26: an unknown child of <container_security> is left to the runtime reader\n");
+    log_reset();
+    ParseXml("<container_security>"
+             "  <image><enabled>yes</enabled></image>"
+             "  <docker><enabled>yes</enabled></docker>"
+             "  <syscheck><directories>/data</directories></syscheck>"
+             "</container_security>");
+    Check(g_warn_count == 0, "no warning");
+}
+
 int main(void)
 {
     printf("<container_security><syscheck> configuration parser contract\n\n");
@@ -504,6 +533,8 @@ int main(void)
     CaseFrequencyAbsent();
     CaseFrequencyEmpty();
     CaseFrequencyBareUnit();
+    CaseOtherChildrenSilent();
+    CaseUnknownSiblingSilent();
 
     printf("\n%d check(s), %d failure(s)\n", g_checks, g_failures);
 

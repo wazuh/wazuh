@@ -22,9 +22,10 @@
 
 namespace
 {
-    // Ceiling for one package database. A dpkg status file on a large image is a few
-    // megabytes; past this the file is not inventoried rather than read into memory,
-    // because the size comes from the image being scanned.
+    // Ceiling for one package database, whatever its format. A dpkg status file on a large image is a few
+    // megabytes; past this the file is not inventoried rather than read into memory, because the size comes
+    // from the image being scanned. The container runtime scan reads an rpm database up to 256 MiB, as it
+    // holds only the one it reads; an image holds every database of every layer, so its ceiling stays here.
     constexpr std::uint64_t MAX_DATABASE_SIZE {64 * 1024 * 1024};
 
     // Ceiling for an os-release file, which is a few hundred bytes. The size comes from the
@@ -216,9 +217,16 @@ namespace containerimages
                 return true;
             }
 
+            // Skipped, and reported unreadable: the copy an earlier layer holds is not what the image has
+            // now, and must not be read as if it were. A status.d entry takes its directory with it, as
+            // the bound on the directory does.
             if (entry.size > MAX_DATABASE_SIZE)
             {
                 logWarn("Package database '" + entry.path + "' is larger than the supported size, skipping it.");
+                const std::string dropped {PackageDb::isStatusDEntry(entry.path) ? PackageDb::DPKG_STATUS_D_DIRECTORY : entry.path};
+                snapshot.oversizedDatabases.insert(dropped);
+                // A tar may carry the path twice: the later entry wins, so a smaller copy read before it goes.
+                snapshot.databases.erase(entry.path);
                 return true;
             }
 
@@ -307,9 +315,12 @@ namespace containerimages
         }
 
         // What this layer provides wins over the earlier layers. A directory dropped for its size stays
-        // dropped, whatever a later layer adds to it, until a layer deletes it.
+        // dropped, whatever a later layer adds to it, until a layer deletes it. A file dropped for its
+        // size is replaced by the one a later layer provides at the same path.
         for (const auto& [path, content] : snapshot.databases)
         {
+            m_oversizedDatabases.erase(path);
+
             const auto dropped {std::any_of(m_oversizedDatabases.begin(), m_oversizedDatabases.end(), [&path](const std::string & directory)
             {
                 return isUnderDirectory(path, directory);

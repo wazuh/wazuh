@@ -16,6 +16,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <filesystem>
 #include <fstream>
@@ -60,6 +61,15 @@ namespace
 #else
     constexpr bool UNDER_ADDRESS_SANITIZER { false };
 #endif
+
+    // Valgrind runs a forked child too, and replaces the child's exit status with its own error code when the child
+    // ends with a memory error or a leak, so a check of what such a child reports cannot pass there. Valgrind is
+    // recognised by its preload library, which needs no valgrind headers in the build.
+    bool underValgrind()
+    {
+        const char* preload { std::getenv("LD_PRELOAD") };
+        return preload != nullptr && std::strstr(preload, "vgpreload") != nullptr;
+    }
 
     constexpr int32_t TYPE_INT32 { 4 };
     constexpr int32_t TYPE_STRING { 6 };
@@ -286,18 +296,18 @@ namespace
     }
 
 #if defined(__linux__)
-    /// @brief Build a Berkeley DB `Packages` file with libdb: a hash database keyed by the header number.
+    /// @brief Write a Berkeley DB `Packages` file with libdb, in the calling process.
     ///
-    /// The first record is rpm's own bookkeeping (the next header number), not a header blob.
-    std::string berkeleyDatabase(const std::vector<std::string>& blobs)
+    /// @return libdb's status: 0 when every record was written.
+    int writeBerkeleyDatabase(const std::filesystem::path& file, const std::vector<std::string>& blobs)
     {
-        std::random_device device;
-        const auto directory { std::filesystem::temp_directory_path() / ("package_db_fixture_" + std::to_string(device())) };
-        std::filesystem::create_directories(directory);
-        const auto file { directory / "Packages" };
-
         DB* database { nullptr };
-        EXPECT_EQ(db_create(&database, nullptr, 0), 0);
+
+        if (db_create(&database, nullptr, 0) != 0)
+        {
+            return -1;
+        }
+
         database->set_lorder(database, 1234);
 
         const auto put = [database](uint32_t number, const std::string & value)
@@ -325,8 +335,55 @@ namespace
             status = put(static_cast<uint32_t>(package + 1), blobs[package]);
         }
 
-        database->close(database, 0);
-        EXPECT_EQ(status, 0);
+        const int closed { database->close(database, 0) };
+        return status != 0 ? status : closed;
+    }
+
+    /// @brief Build a Berkeley DB `Packages` file with libdb: a hash database keyed by the header number.
+    ///
+    /// The first record is rpm's own bookkeeping (the next header number), not a header blob. libdb writes
+    /// pages with uninitialised padding, which valgrind counts as an error of the process that writes them;
+    /// a forked child inherits that count and exits with valgrind's error code, so the file is written in a
+    /// child of its own and the test process, which forks the readers, keeps no error.
+    std::string berkeleyDatabase(const std::vector<std::string>& blobs)
+    {
+        std::random_device device;
+        const auto directory { std::filesystem::temp_directory_path() / ("package_db_fixture_" + std::to_string(device())) };
+        std::filesystem::create_directories(directory);
+        const auto file { directory / "Packages" };
+
+        int report[2] { -1, -1 };
+
+        if (::pipe(report) != 0)
+        {
+            ADD_FAILURE() << "no pipe for the fixture writer: " << std::strerror(errno);
+            std::filesystem::remove_all(directory);
+            return {};
+        }
+
+        const pid_t writer { ::fork() };
+
+        if (writer == 0)
+        {
+            ::close(report[0]);
+            // The exit code is not used: valgrind replaces it once libdb's write is reported.
+            const char written { writeBerkeleyDatabase(file, blobs) == 0 ? '1' : '0' };
+            const auto sent { ::write(report[1], &written, 1) };
+            ::_exit(sent == 1 ? 0 : 1);
+        }
+
+        ::close(report[1]);
+        char written { '0' };
+
+        while (::read(report[0], &written, 1) < 0 && errno == EINTR) {}
+
+        ::close(report[0]);
+        int status { 0 };
+
+        while (writer > 0 && ::waitpid(writer, &status, 0) < 0 && errno == EINTR) {}
+
+        EXPECT_GT(writer, 0);
+        EXPECT_EQ(written, '1');
 
         std::ifstream input { file, std::ios::binary };
         std::string content { std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>() };
@@ -1071,11 +1128,16 @@ TEST_F(SysInfoPackageDbParserTest, AChildThatExitsAbnormallyOrAnswersNonsenseIsR
     }));
     EXPECT_EQ(error, "the read exited with status 5");
 
-    PackageDb::parseRpmBerkeleyDb(database, RPM_BDB, error, childThat([](const std::string&, const std::string&) -> std::string
+    // Under valgrind, the exception still in flight when the child exits is a leak of the child, and valgrind
+    // replaces the status.
+    if (!underValgrind())
     {
-        throw std::runtime_error { "unexpected" };
-    }));
-    EXPECT_EQ(error, "the read exited with status 2");
+        PackageDb::parseRpmBerkeleyDb(database, RPM_BDB, error, childThat([](const std::string&, const std::string&) -> std::string
+        {
+            throw std::runtime_error { "unexpected" };
+        }));
+        EXPECT_EQ(error, "the read exited with status 2");
+    }
 
     const std::vector<std::string> nonsense { std::string {}, "?", "P", "Pabcd", "E", std::string { "E\0\0\0\0", 5 } };
 
@@ -1129,10 +1191,30 @@ TEST_F(SysInfoPackageDbParserTest, AReplyLargerThanTheLimitIsRefused)
 
     PackageDb::parseRpmBerkeleyDb(berkeleyDatabase({rpmBlob("bash", "4.2.46")}), RPM_BDB, error, childThat([](const std::string&, const std::string&)
     {
-        return std::string(PackageDb::detail::BERKELEY_REPLY_LIMIT + 1, 'x');
+        // Just over 64 MiB, whatever the cap on the database the reply comes from.
+        return std::string(64UL * 1024 * 1024 + 1, 'x');
     }, std::chrono::seconds { 20 }));
 
     EXPECT_EQ(error, "the reply was larger than the supported size");
+    EXPECT_TRUE(noChildLeft());
+}
+
+TEST_F(SysInfoPackageDbParserTest, AReplyJustUnderTheLimitIsRead)
+{
+    // The limit is on the reply, 64 MiB, whatever the size of the database.
+    constexpr std::size_t DESCRIPTION_SIZE { 64UL * 1024 * 1024 - 1024 };
+
+    std::string error;
+    const auto packages { PackageDb::parseRpmBerkeleyDb(berkeleyDatabase({rpmBlob("bash", "4.2.46")}), RPM_BDB, error, childThat([](const std::string&, const std::string&)
+    {
+        std::vector<PackageDb::Package> seen(1);
+        seen[0].name = "large";
+        seen[0].description = std::string(DESCRIPTION_SIZE, 'd');
+        return PackageDb::detail::serializePackages(seen);
+    }, std::chrono::seconds { 60 })) };
+
+    ASSERT_EQ(packages.size(), 1U) << error;
+    EXPECT_EQ(packages.front().description.size(), DESCRIPTION_SIZE);
     EXPECT_TRUE(noChildLeft());
 }
 
@@ -1164,6 +1246,11 @@ TEST_F(SysInfoPackageDbParserTest, SeveralThreadsReadBerkeleyDatabasesAtTheSameT
     if (UNDER_ADDRESS_SANITIZER)
     {
         GTEST_SKIP() << "A child forked while another thread holds the sanitizer's allocator lock blocks until its read deadline";
+    }
+
+    if (underValgrind())
+    {
+        GTEST_SKIP() << "A child forked while other threads run inherits their allocations as leaks, and valgrind replaces its exit status";
     }
 
     const auto database { fixture("bdb_valid_200_packages.bin") };
@@ -1274,9 +1361,9 @@ TEST_F(SysInfoPackageDbParserTest, TheChildMemoryLimitSaturatesInsteadOfOverflow
 
 TEST_F(SysInfoPackageDbParserTest, AChildThatAllocatesPastItsLimitIsReportedAndTheParentLivesOn)
 {
-    if (UNDER_ADDRESS_SANITIZER)
+    if (UNDER_ADDRESS_SANITIZER || underValgrind())
     {
-        GTEST_SKIP() << "The sanitizer ends a child whose allocation fails instead of throwing std::bad_alloc";
+        GTEST_SKIP() << "The sanitizer and valgrind end a child whose allocation fails instead of throwing std::bad_alloc";
     }
 
     std::string error;
@@ -2002,12 +2089,17 @@ TEST_F(SysInfoPackageDbParserTest, AFailureOfTheMachineIsTransientAndOneOfTheFil
         EXPECT_FALSE(result.transient) << signalNumber;
     }
 
-    result = run([](const std::string&, const std::string&) -> std::string
+    // Under valgrind, the exception still in flight when the child exits is a leak of the child, and valgrind
+    // replaces the status.
+    if (!underValgrind())
     {
-        throw std::runtime_error { "unexpected" };
-    });
-    EXPECT_EQ(result.error, "the read exited with status 2");
-    EXPECT_FALSE(result.transient);
+        result = run([](const std::string&, const std::string&) -> std::string
+        {
+            throw std::runtime_error { "unexpected" };
+        });
+        EXPECT_EQ(result.error, "the read exited with status 2");
+        EXPECT_FALSE(result.transient);
+    }
 
     result = run([](const std::string&, const std::string&) -> std::string
     {
@@ -2231,6 +2323,11 @@ TEST_F(SysInfoPackageDbParserTest, ReadCarriesTheTransientFlagOfADatabaseToItsRe
 
 TEST_F(SysInfoPackageDbParserTest, ADatabaseDamagedAfterItsFirstRecordsIsAnErrorAndNotAShorterList)
 {
+    if (underValgrind())
+    {
+        GTEST_SKIP() << "libdb leaves its handles allocated when the read stops at the damage, and valgrind replaces the child's report";
+    }
+
     std::vector<std::string> blobs;
 
     for (int i = 0; i < 400; ++i)

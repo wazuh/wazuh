@@ -129,8 +129,8 @@ namespace PackageDb
     constexpr auto FORMAT_RPM { "rpm" };
 
     constexpr auto DPKG_STATUS_PATH { "var/lib/dpkg/status" };
-    /// Read only when `status` is absent: a distroless image has no `status`, and a
-    /// Debian one that has both is described by `status`.
+    /// Read together with `status`: a distroless image has no `status`, and when an image has both,
+    /// a package in both is the one `status` describes.
     constexpr auto DPKG_STATUS_D_DIRECTORY { "var/lib/dpkg/status.d" };
     constexpr auto DPKG_CHECKSUM_SUFFIX { ".md5sums" };
 
@@ -602,9 +602,11 @@ namespace PackageDb
                 std::filesystem::path m_path;
         };
 
-        /// A reply holds the packages of one database, so it is as large as they are. The module has no cap
-        /// on the packages of an image, so the limit is the one on the database the packages come from.
-        constexpr std::size_t BERKELEY_REPLY_LIMIT { 64 * 1024 * 1024 };
+        /// A reply holds the packages of one database, so it is as large as they are, whatever the size of the
+        /// database. Its limit bounds the packages the parent builds from it: at the shortest a package takes
+        /// BERKELEY_MIN_PACKAGE_REPLY bytes (about 1.2 million packages in 64 MiB), and each one becomes a few
+        /// hundred bytes of objects. It is not tied to the cap on the database, which can be larger.
+        constexpr std::size_t BERKELEY_REPLY_LIMIT { 64UL * 1024 * 1024 };
 
         /// The shortest a serialized package can be: twelve strings with their lengths, and the size.
         constexpr std::size_t BERKELEY_MIN_PACKAGE_REPLY { 12 * sizeof(uint32_t) + sizeof(int64_t) };
@@ -622,8 +624,10 @@ namespace PackageDb
         /// How much more address space than the parent had at the fork the child may use. The limit is
         /// relative because the parent's own size is not a constant: a modulesd with many modules loaded
         /// is far larger than a test binary, and a sanitizer build reserves terabytes. The child starts as
-        /// a copy of the parent, so what counts is what it adds, and reading a database of 64 MiB at most
-        /// needs a fraction of this.
+        /// a copy of the parent, so what counts is what it adds. libdb reads a page at a time and the packages
+        /// of a real database are a small part of it, so reading one of 256 MiB, the most the runtime scan takes,
+        /// needs a fraction of this. A database made of headers that hold next to nothing grows into many more
+        /// bytes of packages than it has, and one that outgrows this ends as a failed read of that database.
         constexpr std::size_t CHILD_MEMORY_HEADROOM { 768UL * 1024 * 1024 };
 
         /// How often a running child is checked against the stop request, in milliseconds.

@@ -35,11 +35,15 @@ struct OsBaselineRow : ContainerScoped
 /// @return false for comments, blank lines, or lines without KEY=.
 [[nodiscard]] bool ParseOsReleaseLine(std::string_view line, std::string& key, std::string& value);
 
-/// @brief Read /proc/<pid>/root/etc/os-release (falling back to
-/// /usr/lib/os-release, the documented precedence) for a live PID inside the
-/// target container. A scratch image has neither file — empty result, not an
-/// error, same semantics as the other rootfs scanners.
+/// @brief Read /etc/os-release of the container whose root is `rootfs` (falling
+/// back to /usr/lib/os-release, the documented precedence), resolved inside that
+/// root and only when it is a regular file of at most MAX_ROOTFS_FILE_SIZE. A
+/// scratch image has neither file: empty result, not an error, same semantics as
+/// the other rootfs scanners.
 /// @return 0 or 1 rows.
+[[nodiscard]] std::vector<OsBaselineRow> ScanRootfsOs(const std::string& rootfs);
+
+/// @brief ScanRootfsOs() on /proc/<pid>/root for a live PID inside the target container.
 [[nodiscard]] std::vector<OsBaselineRow> ScanContainerOs(pid_t pid);
 
 } // namespace wazuh::container_baseline

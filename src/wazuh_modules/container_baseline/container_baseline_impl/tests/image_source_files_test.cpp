@@ -1,7 +1,10 @@
 #include "image_source_files.hpp"
 
+#include "packageDbParser.hpp"
+
 #include <gtest/gtest.h>
 
+#include <set>
 #include <string>
 
 using wazuh::container_baseline::ImageSourceFiles;
@@ -49,4 +52,23 @@ TEST(ImageSourceFiles, EachFileFeedsOneCachedPart)
 
         EXPECT_EQ(files[i].classes, expected) << path;
     }
+}
+
+TEST(ImageSourceFiles, EveryFileTheSharedParserReadsIsFingerprinted)
+{
+    std::size_t count = 0;
+    const auto* files = ImageSourceFiles(count);
+    std::set<std::string> listed;
+
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        listed.insert(files[i].path);
+    }
+
+    for (const auto& location : PackageDb::databaseLocations())
+    {
+        EXPECT_EQ(listed.count(std::string {"/"} + location.path), 1u) << location.path;
+    }
+
+    EXPECT_EQ(listed.count(std::string {"/"} + PackageDb::DPKG_STATUS_D_DIRECTORY), 1u);
 }
