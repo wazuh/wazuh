@@ -17,6 +17,9 @@
 #include "../wrappers/common.h"
 #include "../wrappers/wazuh/shared/file_op_wrappers.h"
 #include "../wrappers/wazuh/os_net/os_net_wrappers.h"
+#ifndef TEST_WINAGENT
+#include "../wrappers/posix/unistd_wrappers.h"
+#endif
 
 #if LIBCURL_VERSION_NUM >= 0x075500
 #define EXPECTED_PROTOCOLS_OPT CURLOPT_PROTOCOLS_STR
@@ -31,8 +34,9 @@ ssize_t __wrap_send(__attribute__((unused)) int sockfd, const void *buf, size_t 
 }
 
 ssize_t __wrap_recv(__attribute__((unused)) int sockfd, void *buf, __attribute__((unused)) size_t len, __attribute__((unused)) int flags) {
-    memcpy(buf, "ok", 2);
-    return 2;
+    const char * reply = mock_type(const char *);
+    memcpy(buf, reply, strlen(reply));
+    return strlen(reply);
 }
 #endif
 
@@ -800,6 +804,7 @@ void test_wurl_request_escape_delimiter(void **state)
     will_return(__wrap_OS_ConnectUnixDomain, 4);
 
     expect_string(__wrap_send, buf, "download http://host/a%7Cb%7Cc%20d|var/download/x\\|y|H\\|1|d\\|2|5|");
+    will_return(__wrap_recv, "ok");
 
     assert_int_equal(wurl_request("http://host/a|b|c d", "var/download/x|y", "H|1", "d|2", 5), 0);
 }
@@ -813,8 +818,146 @@ void test_wurl_request_encode_url_escape_char(void **state)
     will_return(__wrap_OS_ConnectUnixDomain, 4);
 
     expect_string(__wrap_send, buf, "download http://host/a%5C%7Cb%5C|var/download/f|||0|");
+    will_return(__wrap_recv, "ok");
 
     assert_int_equal(wurl_request("http://host/a\\|b\\", "var/download/f", NULL, NULL, 0), 0);
+}
+
+void test_wurl_request_invalid_file_path(void **state)
+{
+    expect_string(__wrap_OS_ConnectUnixDomain, path, WM_DOWNLOAD_SOCK);
+    expect_value(__wrap_OS_ConnectUnixDomain, type, SOCK_STREAM);
+    expect_value(__wrap_OS_ConnectUnixDomain, max_msg_size, OS_MAXSTR);
+    will_return(__wrap_OS_ConnectUnixDomain, 4);
+
+    expect_string(__wrap_send, buf, "download http://host/f|var/download/a/b|||0|");
+    will_return(__wrap_recv, "err invalid file path");
+
+    assert_int_equal(wurl_request("http://host/f", "var/download/a/b", NULL, NULL, 0), OS_FILERR);
+}
+
+static void expect_curl_setopt(CURL * curl, CURLoption option) {
+    expect_value(__wrap_curl_easy_setopt, option, option);
+    expect_value(__wrap_curl_easy_setopt, curl, curl);
+    will_return(__wrap_curl_easy_setopt, CURLE_OK);
+}
+
+// curl_easy_init() and the CA bundle lookup run before the destination is opened
+static void expect_wurl_get_init(CURL * curl) {
+    will_return(__wrap_curl_easy_init, curl);
+    expect_FileSize("/etc/ssl/certs/ca-certificates.crt", 1);
+}
+
+// Options set by wurl_get() for an https URL without header, data or timeout
+static void expect_wurl_get_setopts(CURL * curl) {
+    expect_curl_setopt(curl, CURLOPT_URL);
+    expect_curl_setopt(curl, EXPECTED_PROTOCOLS_OPT);
+    expect_curl_setopt(curl, CURLOPT_WRITEFUNCTION);
+    expect_curl_setopt(curl, CURLOPT_WRITEDATA);
+    expect_curl_setopt(curl, CURLOPT_CAINFO);
+    expect_curl_setopt(curl, CURLOPT_ERRORBUFFER);
+    expect_curl_setopt(curl, CURLOPT_FAILONERROR);
+}
+
+// Test wurl_get
+void test_wurl_get_success(void **state)
+{
+    CURL * curl = (CURL *) 1;
+    // wurl_get() closes it with the real fclose()
+    FILE * fp = tmpfile();
+
+    assert_non_null(fp);
+
+    expect_wurl_get_init(curl);
+    expect_w_fopen_nofollow_ex("var/upgrade", "a.wpk", "wb", 0666, fp);
+    expect_wurl_get_setopts(curl);
+
+    expect_value(__wrap_curl_easy_perform, curl, curl);
+    will_return(__wrap_curl_easy_perform, CURLE_OK);
+    expect_value(__wrap_curl_easy_cleanup, curl, curl);
+
+    // The file is opened with others masked out, and the caller's umask is put back
+    const mode_t old_mask = umask(0022);
+
+    test_w_fopen_nofollow_ex_umask = 0;
+    assert_int_equal(wurl_get("https://host/a.wpk", "var/upgrade/a.wpk", NULL, NULL, 0), 0);
+    assert_int_equal(test_w_fopen_nofollow_ex_umask, 0006);
+    assert_int_equal(umask(old_mask), 0022);
+}
+
+void test_wurl_get_dest_without_directory(void **state)
+{
+    CURL * curl = (CURL *) 1;
+    char msg[OS_SIZE_1024];
+
+    expect_wurl_get_init(curl);
+    snprintf(msg, sizeof(msg), FOPEN_ERROR, "a.wpk", EINVAL, strerror(EINVAL));
+    expect_string(__wrap__mdebug1, formatted_msg, msg);
+    expect_value(__wrap_curl_easy_cleanup, curl, curl);
+
+    assert_int_equal(wurl_get("https://host/a.wpk", "a.wpk", NULL, NULL, 0), OS_FILERR);
+}
+
+void test_wurl_get_open_symlink(void **state)
+{
+    CURL * curl = (CURL *) 1;
+    char msg[OS_SIZE_1024];
+
+    expect_wurl_get_init(curl);
+    expect_w_fopen_nofollow_ex_errno("var/upgrade", "a.wpk", "wb", 0666, NULL, ELOOP);
+    snprintf(msg, sizeof(msg), FOPEN_ERROR, "var/upgrade/a.wpk", ELOOP, strerror(ELOOP));
+    expect_string(__wrap__mdebug1, formatted_msg, msg);
+    expect_value(__wrap_curl_easy_cleanup, curl, curl);
+
+    assert_int_equal(wurl_get("https://host/a.wpk", "var/upgrade/a.wpk", NULL, NULL, 0), OS_FILERR);
+}
+
+void test_wurl_get_unsupported_protocol(void **state)
+{
+    CURL * curl = (CURL *) 1;
+    // wurl_get() closes it with the real fclose()
+    FILE * fp = tmpfile();
+
+    assert_non_null(fp);
+
+    expect_wurl_get_init(curl);
+    expect_w_fopen_nofollow_ex("var/upgrade", "a.wpk", "wb", 0666, fp);
+    expect_wurl_get_setopts(curl);
+
+    expect_value(__wrap_curl_easy_perform, curl, curl);
+    will_return(__wrap_curl_easy_perform, CURLE_UNSUPPORTED_PROTOCOL);
+    expect_string(__wrap__mdebug1, formatted_msg, "CURL ERROR: ");
+    expect_value(__wrap_curl_easy_cleanup, curl, curl);
+    expect_string(__wrap_unlink, file, "var/upgrade/a.wpk");
+    will_return(__wrap_unlink, 0);
+
+    assert_int_equal(wurl_get("https://host/a.wpk", "var/upgrade/a.wpk", NULL, NULL, 0), OS_CONNERR);
+}
+
+// Test wurl_http_get
+void test_wurl_http_get_protocols(void **state)
+{
+    CURL * curl = (CURL *) 1;
+    char * response;
+
+    will_return(__wrap_curl_easy_init, curl);
+    expect_FileSize("/etc/ssl/certs/ca-certificates.crt", 1);
+
+    expect_curl_setopt(curl, CURLOPT_URL);
+    expect_curl_setopt(curl, EXPECTED_PROTOCOLS_OPT);
+    expect_curl_setopt(curl, CURLOPT_WRITEFUNCTION);
+    expect_curl_setopt(curl, CURLOPT_WRITEDATA);
+    expect_curl_setopt(curl, CURLOPT_CAINFO);
+    expect_curl_setopt(curl, CURLOPT_ERRORBUFFER);
+    expect_curl_setopt(curl, CURLOPT_FAILONERROR);
+
+    expect_value(__wrap_curl_easy_perform, curl, curl);
+    will_return(__wrap_curl_easy_perform, CURLE_OK);
+    expect_value(__wrap_curl_easy_cleanup, curl, curl);
+
+    response = wurl_http_get("https://host/versions", 1024, 0);
+    assert_non_null(response);
+    os_free(response);
 }
 #endif
 
@@ -835,6 +978,14 @@ int main(void)
         // Tests wurl_request
         cmocka_unit_test(test_wurl_request_escape_delimiter),
         cmocka_unit_test(test_wurl_request_encode_url_escape_char),
+        cmocka_unit_test(test_wurl_request_invalid_file_path),
+        // Tests wurl_get
+        cmocka_unit_test(test_wurl_get_success),
+        cmocka_unit_test(test_wurl_get_dest_without_directory),
+        cmocka_unit_test(test_wurl_get_open_symlink),
+        cmocka_unit_test(test_wurl_get_unsupported_protocol),
+        // Tests wurl_http_get
+        cmocka_unit_test(test_wurl_http_get_protocols),
 #endif
     };
 

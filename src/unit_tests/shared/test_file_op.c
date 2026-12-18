@@ -3117,7 +3117,7 @@ static mode_t nofollow_mode(const char * name) {
 
 void test_w_fopen_nofollow_ex_creation_mode(void **state) {
     const mode_t old_mask = umask(0006);
-    FILE * fp = w_fopen_nofollow_ex(nofollow_dir, "regular", "wb", 0660);
+    FILE * fp = w_fopen_nofollow_ex(nofollow_dir, "regular", "wb", 0666);
 
     umask(old_mask);
     assert_non_null(fp);

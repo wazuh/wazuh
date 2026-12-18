@@ -148,8 +148,16 @@ void expect_w_fopen_nofollow_errno(const char * basedir, const char * filename, 
     will_return(__wrap_w_fopen_nofollow, error);
 }
 
+#ifndef WIN32
+mode_t test_w_fopen_nofollow_ex_umask = 0;
+#endif
+
 // No __real_ fallback, for the same reason as w_fopen_nofollow above.
 FILE *__wrap_w_fopen_nofollow_ex(const char * basedir, const char * filename, const char * mode, mode_t perms) {
+#ifndef WIN32
+    test_w_fopen_nofollow_ex_umask = umask(0);
+    umask(test_w_fopen_nofollow_ex_umask);
+#endif
     check_expected(basedir);
     check_expected(filename);
     check_expected(mode);
