@@ -98,6 +98,7 @@
 | [#42133](https://github.com/wazuh/wazuh/issues/42133) | Reported the device of the filesystem a file is on in whodata events, so deletions and renames of files that are already gone match their file integrity database entry. |
 | [#42133](https://github.com/wazuh/wazuh/issues/42133) | Reported attribute changes made through a bind mount under the path they were made through, instead of another mount of the same filesystem. |
 | [#42133](https://github.com/wazuh/wazuh/issues/42133) | Stopped reporting attribute changes, deletions and renames that the kernel then refused. |
+| [#42610](https://github.com/wazuh/wazuh/issues/42610) | Stopped reporting a container's own file as a host file when its path matches a monitored one, while still reporting changes other mount namespaces make to the monitored files themselves. |
 
 ## Prior versions
 

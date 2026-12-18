@@ -297,6 +297,154 @@ static void apply_monitored_dirs()
     }
 }
 
+/* The BPF program resolves every path in the mount namespace of the task that
+ * performed the operation, so a process in another namespace -- a container,
+ * or anything under `unshare -m` -- can emit a path string textually
+ * identical to a monitored host path while naming a completely different
+ * file.
+ *
+ * A different namespace is NOT on its own a reason to drop the event. A new
+ * mount namespace inherits a copy of the mount table, so its paths normally
+ * resolve to the very files being monitored: `unshare -m` appending to
+ * /etc/passwd changes the real one, and a systemd unit with ProtectSystem=
+ * writing /etc is the same story. Dropping on the namespace alone threw those
+ * away and handed root a one-command way past whodata. So the namespace only
+ * decides whether the question is worth asking; what answers it is the file's
+ * identity.
+ *
+ * `stat()` on the nsfs symlink yields the same inode number the BPF side
+ * reads as `mnt_namespace.ns.inum`, truncated to the contract's width on
+ * both sides.
+ *
+ * Filtering is best effort: a zero on either side means the namespace is
+ * unknown -- the kernel could not read the task's nsproxy
+ * (`get_mnt_ns_inum` in rt_file.bpf.c), or `/proc` is not available here --
+ * and such an event is kept, so an unreadable namespace costs a check rather
+ * than creating a FIM blind spot. The failure to read our own disables the
+ * check for the whole run, and is reported once because the lookup is
+ * cached.
+ *
+ * Resolved on first use rather than at startup so the unit tests, which
+ * drive the callbacks directly, exercise the same path production does. */
+unsigned int read_mnt_ns(const char* path)
+{
+    struct stat st = {};
+
+    if (stat(path, &st) != 0)
+    {
+        if (auto logFn = fimebpf::instance().m_loggingFunction)
+        {
+            logFn(LOG_WARNING, FIM_WARN_EBPF_NO_MNT_NS);
+        }
+
+        return 0U;
+    }
+
+    return static_cast<unsigned int>(st.st_ino);
+}
+
+static unsigned int agent_mnt_ns()
+{
+    /* The cache is what makes the warning above a once-per-run line: the
+     * lookup itself runs exactly once, however many events arrive. */
+    static const unsigned int ns = read_mnt_ns("/proc/self/ns/mnt");
+    return ns;
+}
+
+/* Pure, so both the drop rule and its three-way fail-open can be exercised
+ * without a live /proc. */
+bool is_foreign_mount_namespace(unsigned int event_mnt_ns, unsigned int own_mnt_ns)
+{
+    return own_mnt_ns != 0U && event_mnt_ns != 0U && event_mnt_ns != own_mnt_ns;
+}
+
+/* Only ever touched from the single thread inside rt_poll(), like g_pending. */
+static bool foreign_mnt_ns_reported = false;
+
+/* The notice below is a once-per-run line, which in a test binary means only
+ * the first test to reach it can observe it. Clearing it per test is what
+ * keeps the check independent of declaration order. */
+void reset_foreign_mnt_ns_report()
+{
+    foreign_mnt_ns_reported = false;
+}
+
+/* Whether an operation is expected to leave nothing at the path it names.
+ *
+ * The kernel reports these at an entry hook, before the operation, but this
+ * agent only reads them a ring poll later, by which time the file is
+ * normally gone: an unlink that finds its target still present is the
+ * exception, not the rule. A rename is worse, because its two halves carry
+ * no marker saying which is which (rt_event_contract.h), so the half whose
+ * path has just been vacated cannot be told from the half that now holds the
+ * file. Both are treated as vacating. */
+static bool may_leave_nothing_behind(unsigned short event_type)
+{
+    return event_type == RT_EV_FILE_UNLINK || event_type == RT_EV_FILE_RENAME;
+}
+
+/* Whether the event's path names something other than the file it would be
+ * reported as. Only ever asked of an event from another mount namespace, so
+ * the lstat() costs nothing on the ordinary path.
+ *
+ * Nothing of ours at the path means the event is about a file this agent does
+ * not have, which is the case the filter exists for -- a container writing
+ * its own /etc/passwd over a private mount.
+ *
+ * Except after a deletion or a rename, where an empty path is the expected
+ * result of the very operation being reported, so it identifies nothing and
+ * the event is kept. That costs no false alert: FIM resolves the path against
+ * its own database, and a path it never held produces nothing. The container
+ * case survives, because a container deleting its own file at a path a host
+ * file also occupies finds that host file here -- the lstat() succeeds and
+ * the inode settles it.
+ *
+ * An lstat() that fails for any other reason -- no permission to the
+ * directory, an unreadable filesystem -- has identified nothing either way,
+ * and an unknown is kept, as it is everywhere else in this filter.
+ *
+ * The device comes from the parent directory, as every other device this file
+ * reports does, because the kernel's s_dev and the st_dev userspace sees are
+ * not the same number on a btrfs subvolume. */
+static bool names_another_file(const struct rt_file_event* e)
+{
+    struct stat st = {};
+
+    if (lstat(e->filename, &st) != 0)
+    {
+        const bool nothing_at_path = errno == ENOENT || errno == ENOTDIR;
+        return nothing_at_path && !may_leave_nothing_behind(e->event_type);
+    }
+
+    return st.st_ino != e->inode || st.st_dev != get_st_dev(e->filename, e->dev);
+}
+
+/* Whether this event is about a file host whodata is not watching.
+ *
+ * Says so once per run: dropping silently would leave an operator unable to
+ * tell "nothing changed" from "we discarded it". */
+static bool drop_foreign_namespace(const struct rt_file_event* e)
+{
+    if (!is_foreign_mount_namespace(e->mnt_ns, agent_mnt_ns()) || !names_another_file(e))
+    {
+        return false;
+    }
+
+    if (!foreign_mnt_ns_reported)
+    {
+        foreign_mnt_ns_reported = true;
+
+        if (auto logFn = fimebpf::instance().m_loggingFunction)
+        {
+            char message[4200] = {0};
+            snprintf(message, sizeof(message), FIM_EBPF_FOREIGN_MNT_NS, e->mnt_ns, e->filename);
+            logFn(LOG_INFO, message);
+        }
+    }
+
+    return true;
+}
+
 void handle_event(const struct rt_file_event* e, void* ctx)
 {
     (void)ctx;
@@ -311,6 +459,16 @@ void handle_event(const struct rt_file_event* e, void* ctx)
     if (e->event_type == RT_EV_OP_DONE)
     {
         complete_pending(e->op_id, e->ret);
+        return;
+    }
+
+    /* After the completion branch on purpose. A completion is expanded from a
+     * much smaller record with everything else zeroed (rt_engine.c), so it
+     * carries neither a namespace nor a path and must never be judged on
+     * either -- dropping it would strand the pending event it came to
+     * release. */
+    if (drop_foreign_namespace(e))
+    {
         return;
     }
 
@@ -370,6 +528,15 @@ void healthcheck_event(const struct rt_file_event* e, void* ctx)
         }
 
         handle_event(e, nullptr);
+        return;
+    }
+
+    /* The probe path is matched on the string alone, so another namespace's
+     * file of the same name could otherwise satisfy an action the agent never
+     * performed, or claim the op_id the real probe's completion is waited
+     * on. */
+    if (drop_foreign_namespace(e))
+    {
         return;
     }
 

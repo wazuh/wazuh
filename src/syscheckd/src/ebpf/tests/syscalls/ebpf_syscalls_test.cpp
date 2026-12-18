@@ -31,8 +31,10 @@
 #include <mutex>
 #include <optional>
 #include <pwd.h>
+#include <sched.h>
 #include <string>
 #include <string_view>
+#include <sys/mount.h>
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
@@ -362,8 +364,8 @@ int main(int argc, char** argv)
         }
     }
 
-    /* Two things no single syscall can show, on the first filesystem only:
-     * both are independent of what the file sits on, and each costs a timeout
+    /* Three things no single syscall can show, on the first filesystem only:
+     * all are independent of what the file sits on, and each costs a timeout
      * that is waited out in full. */
     for (const auto& dir : g_dirs.empty() ? std::vector<fs::path> {} : std::vector<fs::path> {g_dirs.front()})
     {
@@ -407,7 +409,195 @@ int main(int argc, char** argv)
         }
         unlink(outside);
 
-        checks += 2;
+        /* And a path resolved in another mount namespace must not match a
+         * monitored host directory. The BPF program builds the string from
+         * the dentry tree of the task that acted, so a private namespace with
+         * its own filesystem over `dir` produces a path textually identical
+         * to a monitored one while naming a completely different file
+         * (#42610). The decoy is only ever visible inside that namespace, so
+         * the mount needs no cleanup: it dies with the child.
+         *
+         * Not run through run_in_child(): unshare() and mount() need the
+         * privileges that body() runs after dropping. */
+        const fs::path decoy = dir / "foreign-ns-decoy";
+        /* Three outcomes, not two: a runner that cannot build the namespace is
+         * skipped, while a write that fails inside one it did build is a real
+         * failure. Collapsing them would report a broken test as an
+         * unsupported runner and quietly drop the check. */
+        enum : int
+        {
+            DECOY_OK = 0,
+            DECOY_WRITE_FAILED = 1,
+            DECOY_NO_NAMESPACE = 2
+        };
+        const pid_t decoy_pid = fork();
+        if (decoy_pid == 0)
+        {
+            if (unshare(CLONE_NEWNS) != 0 || mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0 ||
+                mount("tmpfs", dir.c_str(), "tmpfs", 0, nullptr) != 0)
+            {
+                _exit(DECOY_NO_NAMESPACE);
+            }
+            _exit(close(open(decoy.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0644)) == 0 ? DECOY_OK
+                                                                                    : DECOY_WRITE_FAILED);
+        }
+        int decoy_status = 0;
+        pid_t decoy_waited = -1;
+        while (decoy_pid > 0 && (decoy_waited = waitpid(decoy_pid, &decoy_status, 0)) == -1 && errno == EINTR)
+        {
+        }
+
+        /* A fork that never happened leaves decoy_waited and decoy_pid both -1,
+         * so the pid must be checked in its own right: comparing them alone
+         * would let an absent child stand in for a filtered event. */
+        const bool decoy_reaped = decoy_pid > 0 && decoy_waited == decoy_pid && WIFEXITED(decoy_status);
+        const int decoy_result = decoy_reaped ? WEXITSTATUS(decoy_status) : DECOY_WRITE_FAILED;
+        const bool decoy_ran = decoy_result == DECOY_OK;
+
+        if (decoy_reaped && decoy_result == DECOY_NO_NAMESPACE)
+        {
+            printf("skipped: this runner could not create a private mount namespace\n");
+        }
+        else if (!decoy_ran)
+        {
+            errors.emplace_back("the decoy write in another mount namespace could not be performed");
+        }
+        else if (!no_event(decoy_pid, decoy.native()))
+        {
+            errors.emplace_back("a write in another mount namespace was reported as a host event");
+        }
+
+        /* The check above passes if nothing is reported, which a directory
+         * filter that had stopped emitting this path entirely would also
+         * satisfy. So prove the other half: the same write, at the same path,
+         * from this namespace, must still be reported. Without this an
+         * unrelated change could hollow the namespace check out and leave it
+         * green. */
+        if (decoy_ran)
+        {
+            fs::remove(decoy);
+            const auto host_pid =
+                run_in_child(dir, [&]() { return close(open(decoy.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0644)) == 0; });
+
+            if (!host_pid)
+            {
+                errors.emplace_back("could not write the decoy path from this mount namespace");
+            }
+            else if (!wait_event(*host_pid, decoy.native()))
+            {
+                errors.emplace_back("the decoy path is not reported even from this mount namespace, so the "
+                                    "namespace check above proves nothing");
+            }
+
+            fs::remove(decoy);
+            checks++;
+        }
+
+        /* The counterpart, and the case the first version of this filter got
+         * wrong. A new mount namespace inherits a COPY of the mount table, so
+         * without a mount of its own the very same path is the very same file:
+         * `unshare -m` writing /etc/passwd changes the real one. Those events
+         * must still be reported, or whodata is bypassed by one command. */
+        const fs::path inherited = dir / "inherited-ns-file";
+        fs::remove(inherited);
+        const pid_t inherited_pid = fork();
+        if (inherited_pid == 0)
+        {
+            if (unshare(CLONE_NEWNS) != 0 || mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0)
+            {
+                _exit(DECOY_NO_NAMESPACE);
+            }
+            /* No mount over `dir`: the namespace keeps the host's view of it. */
+            _exit(close(open(inherited.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0644)) == 0 ? DECOY_OK
+                                                                                        : DECOY_WRITE_FAILED);
+        }
+        int inherited_status = 0;
+        pid_t inherited_waited = -1;
+        while (inherited_pid > 0 &&
+                (inherited_waited = waitpid(inherited_pid, &inherited_status, 0)) == -1 && errno == EINTR)
+        {
+        }
+
+        const bool inherited_reaped =
+            inherited_pid > 0 && inherited_waited == inherited_pid && WIFEXITED(inherited_status);
+        const int inherited_result = inherited_reaped ? WEXITSTATUS(inherited_status) : DECOY_WRITE_FAILED;
+
+        if (inherited_reaped && inherited_result == DECOY_NO_NAMESPACE)
+        {
+            printf("skipped: this runner could not create a private mount namespace\n");
+        }
+        else if (inherited_result != DECOY_OK)
+        {
+            errors.emplace_back("the write from an inherited mount namespace could not be performed");
+        }
+        else
+        {
+            /* It is the host's own file: it is still here after the child exited. */
+            if (!fs::exists(inherited))
+            {
+                errors.emplace_back("the inherited-namespace write did not land on the host filesystem");
+            }
+            else if (!wait_event(inherited_pid, inherited.native()))
+            {
+                errors.emplace_back("a real change to a monitored host file was dropped because the writer "
+                                    "was in another mount namespace");
+            }
+        }
+        fs::remove(inherited);
+
+        /* The same namespace, deleting a real host file. Reported at the
+         * kernel's entry hook but read a ring poll later, by which time the
+         * file is gone: judging the event by what is at its path then
+         * silenced every cross-namespace deletion, so `unshare -m rm` walked
+         * past whodata entirely. */
+        const fs::path victim = dir / "inherited-ns-victim";
+        fs::remove(victim);
+        close(open(victim.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0644));
+        const pid_t victim_pid = fork();
+        if (victim_pid == 0)
+        {
+            if (unshare(CLONE_NEWNS) != 0 || mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0)
+            {
+                _exit(DECOY_NO_NAMESPACE);
+            }
+            _exit(unlink(victim.c_str()) == 0 ? DECOY_OK : DECOY_WRITE_FAILED);
+        }
+        int victim_status = 0;
+        pid_t victim_waited = -1;
+        while (victim_pid > 0 && (victim_waited = waitpid(victim_pid, &victim_status, 0)) == -1 && errno == EINTR)
+        {
+        }
+
+        const bool victim_reaped =
+            victim_pid > 0 && victim_waited == victim_pid && WIFEXITED(victim_status);
+        const int victim_result = victim_reaped ? WEXITSTATUS(victim_status) : DECOY_WRITE_FAILED;
+
+        if (victim_reaped && victim_result == DECOY_NO_NAMESPACE)
+        {
+            printf("skipped: this runner could not create a private mount namespace\n");
+        }
+        else if (victim_result != DECOY_OK)
+        {
+            errors.emplace_back("the deletion from an inherited mount namespace could not be performed");
+        }
+        else if (fs::exists(victim))
+        {
+            errors.emplace_back("the inherited-namespace deletion did not remove the host file");
+        }
+        else if (!wait_event(victim_pid, victim.native()))
+        {
+            errors.emplace_back("a real deletion of a monitored host file was dropped because the writer "
+                                "was in another mount namespace");
+        }
+        fs::remove(victim);
+
+        /* A namespace this runner could not build is skipped and counts
+         * nothing. One it did build counts its check either way: a write that
+         * failed inside it is a failed check, not an absent one, and leaving
+         * it out would report one more failure than there were checks. */
+        checks += 2 + static_cast<int>(decoy_result != DECOY_NO_NAMESPACE) +
+                  static_cast<int>(inherited_result != DECOY_NO_NAMESPACE) +
+                  static_cast<int>(victim_result != DECOY_NO_NAMESPACE);
         failures += static_cast<int>(errors.size());
         for (const auto& error : errors)
         {

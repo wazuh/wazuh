@@ -119,6 +119,22 @@ struct dynamic_file_event
 
 void handle_event(const struct rt_file_event* event, void* ctx);
 
+/* The agent's own mount-namespace id, read from a nsfs symlink, or 0 when it
+ * cannot be read -- which also logs FIM_WARN_EBPF_NO_MNT_NS. Named rather
+ * than inlined so the unreadable case can be reached with a path that does
+ * not exist. */
+unsigned int read_mnt_ns(const char* path);
+
+/* Whether an event's mount namespace is one host whodata does not report on.
+ * A zero on either side means unknown and is kept. Takes the agent's own id
+ * instead of looking it up, so every branch is reachable from a test. */
+bool is_foreign_mount_namespace(unsigned int event_mnt_ns, unsigned int own_mnt_ns);
+
+/* Clears the one-shot that makes the drop notice a once-per-run line, so a
+ * test can observe it whatever order the tests run in. */
+void reset_foreign_mnt_ns_report();
+
+
 /* Releases every event still waiting for a completion that is not coming.
  * Called when the ring goes idle, and on teardown. */
 void flush_pending();

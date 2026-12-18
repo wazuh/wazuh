@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
+#include <fstream>
 #include <optional>
 #include <vector>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include "ebpf_mock_utils.hpp"
 
 namespace
@@ -35,6 +38,14 @@ static __u32 bpf_get_smp_processor_id() { return 0; }
 #undef statfunc
 
 static std::optional<rt_inflight> inflight;
+
+/* The same number the production code compares against, read the same way.
+ * Every event the kernel produces for this process carries it. */
+static unsigned int own_mnt_ns()
+{
+    struct stat st = {};
+    return stat("/proc/self/ns/mnt", &st) == 0 ? static_cast<unsigned int>(st.st_ino) : 0U;
+}
 
 static rt_inflight* bpf_map_lookup_elem(const void*, const __u64*)
 {
@@ -73,6 +84,7 @@ class HealthcheckEventTest : public ::testing::Test
             MockFimebpf::mock_fim_conf = mock_fim_conf_success;
             MockFimebpf::SetMockFunctions();
             kernelEventQueue.setMaxSize(16);
+            reset_foreign_mnt_ns_report();
         }
         void TearDown() override
         {
@@ -414,4 +426,297 @@ TEST_F(HealthcheckEventTest, RenameHalvesAreIndependentInEitherOrder)
     EXPECT_EQ(copied->filename, "/destination");
     ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
     EXPECT_EQ(copied->filename, "/source");
+}
+
+/* A path from another mount namespace that names nothing here: the file lives
+ * on a mount this agent does not have, so the event is not about anything it
+ * watches. See issue #42610. */
+TEST_F(HealthcheckEventTest, ForeignNamespaceEventNamingNoFileHereIsDropped)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    /* The drop is announced once per run, so an operator can tell "nothing
+     * changed" from "we discarded it". SetUp() clears that one-shot, so this
+     * holds whatever order the tests run in. */
+    static int notices;
+    notices = 0;
+    fimebpf::instance().m_loggingFunction = [](modules_log_level_t level, const char* message)
+    {
+        if (level == LOG_INFO && strstr(message, "(6059)"))
+        {
+            ++notices;
+        }
+    };
+
+    rt_file_event event {};
+    strcpy(event.filename, "/monitored/file");
+    event.event_type = RT_EV_FILE_OPEN;
+    event.mnt_ns = own + 1U;
+    ASSERT_NE(event.mnt_ns, 0U);
+    handle_event(&event, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "a foreign namespace reached host whodata";
+    EXPECT_EQ(notices, 1) << "the drop was not announced";
+
+    /* Announced once, not once per event. */
+    handle_event(&event, nullptr);
+    EXPECT_EQ(notices, 1) << "the drop was announced more than once";
+
+    event.mnt_ns = own;
+    handle_event(&event, nullptr);
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
+    EXPECT_EQ(copied->filename, "/monitored/file");
+}
+
+/* Best effort: zero means the kernel could not read the task's namespace, and
+ * dropping on that would turn an unreadable field into a FIM blind spot. */
+TEST_F(HealthcheckEventTest, UnknownMountNamespaceEventIsKept)
+{
+    rt_file_event event {};
+    strcpy(event.filename, "/monitored/file");
+    event.event_type = RT_EV_FILE_OPEN;
+    event.mnt_ns = 0U;
+    handle_event(&event, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
+    EXPECT_EQ(copied->filename, "/monitored/file");
+}
+
+/* Dropped before it is held, so its completion -- which carries no namespace
+ * of its own -- cannot release it later. */
+TEST_F(HealthcheckEventTest, ForeignMountNamespaceEventIsNeverHeldPending)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    /* An attribute change, not an unlink: a dropped event must still never be
+     * held, and an unlink is the one operation whose vacated path is kept. */
+    rt_file_event event {};
+    strcpy(event.filename, "/monitored/file");
+    event.event_type = RT_EV_FILE_ATTR;
+    event.op_id = 31;
+    event.mnt_ns = own + 1U;
+    handle_event(&event, nullptr);
+
+    rt_file_event done {};
+    done.event_type = RT_EV_OP_DONE;
+    done.op_id = 31;
+    done.ret = 0;
+    handle_event(&done, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "a foreign namespace was released by its completion";
+
+    flush_pending();
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "a foreign namespace was left held";
+}
+
+/* The probe is matched on its filename alone, so without the namespace check
+ * another namespace could report an action the agent never performed, or
+ * claim the op_id the real probe's completion is waited on. */
+TEST_F(HealthcheckEventTest, ForeignMountNamespaceCannotSatisfyOrClaimTheProbe)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    healthcheck_context expected {"/tmp/ebpf_hc", RT_EV_FILE_ATTR, 0};
+    rt_file_event event {};
+    strcpy(event.filename, "/tmp/ebpf_hc");
+    event.event_type = RT_EV_FILE_ATTR;
+    event.mnt_ns = own + 1U;
+    healthcheck_event(&event, &expected);
+    EXPECT_FALSE(event_received) << "a foreign namespace passed the healthcheck";
+
+    event.op_id = 33;
+    healthcheck_event(&event, &expected);
+    EXPECT_EQ(expected.op_id, 0ULL) << "a foreign namespace claimed the probe operation";
+
+    /* The agent's own probe still satisfies it. */
+    event.mnt_ns = own;
+    event.op_id = 35;
+    healthcheck_event(&event, &expected);
+    ASSERT_EQ(expected.op_id, 35ULL);
+
+    rt_file_event done {};
+    done.event_type = RT_EV_OP_DONE;
+    done.op_id = 35;
+    done.ret = 0;
+    healthcheck_event(&done, &expected);
+    EXPECT_TRUE(event_received);
+}
+
+
+/* The three-way rule, straight from the predicate: only two namespaces that
+ * are both known and different mean "not ours". Driving this through
+ * handle_event cannot reach the own==0 arm, because the agent's own id is
+ * read once from a live /proc and cached. */
+TEST_F(HealthcheckEventTest, OnlyTwoKnownAndDifferentNamespacesAreForeign)
+{
+    EXPECT_TRUE(is_foreign_mount_namespace(4026531841U, 4026531840U));
+
+    EXPECT_FALSE(is_foreign_mount_namespace(4026531840U, 4026531840U)) << "our own namespace was called foreign";
+
+    /* Fail open on either side being unknown: a namespace nobody could read
+     * must cost a check, never create a blind spot. */
+    EXPECT_FALSE(is_foreign_mount_namespace(0U, 4026531840U)) << "an unreadable event namespace was dropped";
+    EXPECT_FALSE(is_foreign_mount_namespace(4026531841U, 0U)) << "events were dropped with our own namespace unknown";
+    EXPECT_FALSE(is_foreign_mount_namespace(0U, 0U));
+}
+
+/* The fail-open arm above is only reachable in production when this lookup
+ * fails, which is also the only thing that emits 6994. */
+TEST_F(HealthcheckEventTest, UnreadableNamespaceReadsAsZeroAndWarns)
+{
+    static int warnings;
+    warnings = 0;
+    fimebpf::instance().m_loggingFunction = [](modules_log_level_t level, const char* message)
+    {
+        if (level == LOG_WARNING && strstr(message, "(6994)"))
+        {
+            ++warnings;
+        }
+    };
+
+    EXPECT_EQ(read_mnt_ns("/proc/self/ns/there-is-no-such-namespace"), 0U);
+    EXPECT_EQ(warnings, 1) << "an unreadable mount namespace was not reported";
+
+    /* And the real one reads as a usable id, so the zero above means the
+     * failure and not the lookup being broken outright. */
+    EXPECT_NE(read_mnt_ns("/proc/self/ns/mnt"), 0U);
+    EXPECT_EQ(warnings, 1) << "a successful read reported a failure";
+}
+
+
+/* The case dropping on the namespace alone got wrong, and the reason this
+ * filter compares files instead. A new mount namespace inherits a copy of the
+ * mount table, so unless something was mounted over the path it names the very
+ * file being monitored -- `unshare -m` appending to /etc/passwd changes the
+ * real one. Those events must survive. */
+TEST_F(HealthcheckEventTest, ForeignNamespaceEventNamingTheSameFileIsKept)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    /* A real file, so the event can carry its real identity. */
+    const std::string path = "/tmp/wz-inherited-ns-test";
+    std::ofstream(path) << "data";
+    struct stat st = {};
+    ASSERT_EQ(stat(path.c_str(), &st), 0);
+
+    rt_file_event event {};
+    strcpy(event.filename, path.c_str());
+    event.event_type = RT_EV_FILE_OPEN;
+    event.mnt_ns = own + 1U;
+    event.inode = st.st_ino;
+    /* The engine reports the kernel's encoded s_dev; the parent directory is
+     * what get_st_dev() reads, and it is the same filesystem. */
+    event.dev = (major(st.st_dev) << 20) | minor(st.st_dev);
+    handle_event(&event, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0))
+            << "a real change to a monitored file was dropped because the writer was in another namespace";
+    EXPECT_EQ(copied->filename, path);
+
+    /* The same path, but naming a different file: that one is not ours. */
+    event.inode = st.st_ino + 1U;
+    handle_event(&event, nullptr);
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "an event naming a different file was reported";
+
+    std::remove(path.c_str());
+}
+
+/* The case the identity check got wrong at first. A deletion is reported at
+ * the kernel's entry hook but read a ring poll later, when the file it named
+ * is normally already gone, so an empty path proves nothing about whose file
+ * it was. Dropping on that silenced every cross-namespace deletion of a real
+ * host file -- `unshare -m rm /etc/<monitored>` raised no alert at all. */
+TEST_F(HealthcheckEventTest, ForeignNamespaceDeletionOfAVanishedPathIsKept)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    rt_file_event event {};
+    /* Nothing is at this path, exactly as after the deletion being reported. */
+    strcpy(event.filename, "/tmp/wz-foreign-ns-deleted");
+    event.mnt_ns = own + 1U;
+    event.inode = 424242U;
+
+    std::unique_ptr<dynamic_file_event> copied;
+
+    for (const auto type : {RT_EV_FILE_UNLINK, RT_EV_FILE_RENAME})
+    {
+        event.event_type = static_cast<unsigned short>(type);
+        handle_event(&event, nullptr);
+        ASSERT_TRUE(kernelEventQueue.pop(copied, 0))
+                << "a cross-namespace deletion or rename of a host file was dropped";
+        EXPECT_EQ(copied->filename, "/tmp/wz-foreign-ns-deleted");
+    }
+
+    /* Only those two. Anything else is expected to leave the file in place,
+     * so an empty path still means the file is not one of ours. */
+    event.event_type = RT_EV_FILE_OPEN;
+    handle_event(&event, nullptr);
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "a foreign create at an absent path was reported";
+}
+
+/* The rule above must not reopen the hole it was built around: a container
+ * deleting its own file at a path a host file also occupies still finds that
+ * host file here, so the inode settles it and the event is dropped. */
+TEST_F(HealthcheckEventTest, ForeignNamespaceDeletionOfAnotherFileAtALivePathIsDropped)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    const std::string path = "/tmp/wz-foreign-ns-collision";
+    std::ofstream(path) << "host";
+    struct stat st = {};
+    ASSERT_EQ(stat(path.c_str(), &st), 0);
+
+    rt_file_event event {};
+    strcpy(event.filename, path.c_str());
+    event.event_type = RT_EV_FILE_UNLINK;
+    event.mnt_ns = own + 1U;
+    event.inode = st.st_ino + 1U;
+    event.dev = (major(st.st_dev) << 20) | minor(st.st_dev);
+    handle_event(&event, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0))
+            << "a container deleting its own file was reported as a host deletion";
+
+    /* The host's own file, at the same path: that deletion is ours. */
+    event.inode = st.st_ino;
+    handle_event(&event, nullptr);
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0)) << "a real host deletion was dropped";
+    EXPECT_EQ(copied->filename, path);
+
+    std::remove(path.c_str());
 }

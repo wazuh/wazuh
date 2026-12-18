@@ -75,6 +75,7 @@
 #define FIM_AUDIT_PLUGIN_REMOVED            "(6056): Removed the Audit plugin configuration file '%s': who-data via Audit is not enabled. Auditd will apply it on its next restart."
 #define FIM_AUDIT_PLUGIN_OWNER              "(6057): Changed the owner of the Audit plugin configuration file '%s' from %u:%u to root:root."
 #define FIM_AUDIT_PLUGIN_MODE               "(6058): Changed the mode of the Audit plugin configuration file '%s' from %04o to %04o."
+#define FIM_EBPF_FOREIGN_MNT_NS             "(6059): eBPF whodata ignored a file event from another mount namespace: the path resolves there to a different file than the monitored one (first seen: mnt_ns=%u, path '%s'). Changes other namespaces make to the monitored files themselves, deletions and renames included, are still reported."
 
 /* wazuh-logtest information messages */
 #define LOGTEST_INITIALIZED                 "(7200): Logtest started"

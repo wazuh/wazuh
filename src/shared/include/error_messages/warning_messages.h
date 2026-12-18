@@ -110,6 +110,7 @@
 #define FIM_WARN_AUDIT_PLUGIN_STAT              "(6991): Could not check the permissions of the Audit plugin configuration file '%s': %s (%d). Who-data is not affected."
 #define FIM_WARN_AUDIT_PLUGIN_CHOWN             "(6992): Could not set the owner of the Audit plugin configuration file '%s' to root:root: %s (%d). Who-data is not affected."
 #define FIM_WARN_AUDIT_PLUGIN_CHMOD             "(6993): Could not set the mode of the Audit plugin configuration file '%s' to %04o: %s (%d). Who-data is not affected."
+#define FIM_WARN_EBPF_NO_MNT_NS                 "(6994): Could not read the agent's own mount namespace from '/proc/self/ns/mnt'. eBPF whodata cannot tell events from another mount namespace apart from host events."
 
 /* Log rotation warning messages. Unused -- no emitter on either product -- and kept only because
  * the codes are published. Rotation itself lives in shared/src/log_rotate.c.
