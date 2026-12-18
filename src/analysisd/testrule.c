@@ -475,7 +475,7 @@ int main(int argc, char **argv)
         if (!Config.g_rules_hash) {
             merror_exit(MEM_ERROR, errno, strerror(errno));
         }
-        AddHash_Rule(tmp_node);
+        AddHash_Rule(tmp_node, Config.g_rules_hash);
     }
 
     if (test_config == 1) {
