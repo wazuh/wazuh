@@ -60,6 +60,8 @@
 #include <chrono>
 #include <cstddef>
 #include <memory>
+#include <string>
+#include <string_view>
 
 namespace indexer_client::detail
 {
@@ -72,6 +74,10 @@ namespace indexer_client::detail::logging
     constexpr std::size_t SUMMARY_KEYS = 8;
     /// Bytes of the sample reason logged at DEBUG.
     constexpr std::size_t SAMPLE_REASON_MAX = 256;
+
+    /// `text` with its control bytes (< 0x20 and 0x7F) shown as '?': one log line stays one line. For any text that
+    /// did not come from this module (a server's itemErrorType, a caller's index or `_id`) logged at WARN or above.
+    std::string printable(std::string_view text);
 
     class LogSummary
     {

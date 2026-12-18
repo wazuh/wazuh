@@ -26,7 +26,7 @@
 // below.
 //
 // add(op), Building only (else InvalidState); no path ⇒ Shutdown; no bucket (its client is gone) ⇒ Unavailable; then
-// the effective conflict policy and encode() exactly as submit (failure ⇒ InvalidArgument, reason kept for
+// the effective conflict policy and encodeForAdmission() exactly as submit (failure ⇒ InvalidArgument, reason kept for
 // Group::lastAddReason()); then Bucket::reserveForGroup(payload, wire, reservedBytes, blockUntil) (bucket.hpp). On
 // success a new OpState (no ticket, no callback, `group` = this GroupState (strong), `groupIndex` = its position,
 // `conflictRetry`, `reserveCharged`) is appended to GroupState::ops; reservedBytes += payload + RESULT_RESERVE;
@@ -78,8 +78,23 @@ namespace indexer_client::detail
 namespace indexer_client::detail::write
 {
     class Bucket;
+    class HeadTable;
     class WritePath;
+    struct Encoded;
     struct OpState;
+
+    /// encode() at admission, shared by Group::add, submit and both paths of post (direct and striped), with the
+    /// preserving fallback: an Index + ReplacePreserving op whose scripted wire size is above `bucket`'s
+    /// bulk.maxBytes is encoded in its plain `index` form (WriteMode::Replace, the same body moved in with its
+    /// capacity, no retry_on_conflict) and `plain` is set. The original op is validated first (its index, `_id`, tag,
+    /// policy and paths, then its body): an invalid one fails exactly as encode() fails it, never replaced. Any other
+    /// op — versioned, or one that fits as a script — is encode()'s. A plain form that does not fit bulk.maxBytes or
+    /// the quota either is refused by the bucket (PayloadTooLarge) as the scripted one would be. Only an Index +
+    /// ReplacePreserving op whose size bound (body, source, index, escaped `_id`, paths and frames) exceeds
+    /// bulk.maxBytes pays for the size probe. The caller counts the fallback (Bucket::notePreservingFallback) only
+    /// once the op is admitted: a refused attempt is not counted, an admitted one is even if it is dropped later.
+    Outcome<Encoded>
+    encodeForAdmission(Op&& op, const ConflictPolicy& effective, const Bucket& bucket, HeadTable* heads, bool& plain);
 
     /// A new Building group of `bucket` (Writer::group()).
     std::shared_ptr<GroupState>
