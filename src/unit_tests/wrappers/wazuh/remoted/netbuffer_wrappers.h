@@ -23,6 +23,8 @@ int __wrap_nb_claim_close(__attribute__((unused)) netbuffer_t * recv, int sock, 
 
 int __wrap_nb_mark_associated(__attribute__((unused)) netbuffer_t * buffer, int sock, size_t counter);
 
+int __wrap_nb_queue_nowait(__attribute__((unused)) netbuffer_t * buffer, int socket, const char * msg, size_t msg_size);
+
 void __wrap_nb_open(__attribute__((unused)) netbuffer_t * buffer, int sock, const struct sockaddr_storage * peer_info);
 
 int __wrap_nb_queue(__attribute__((unused)) netbuffer_t * buffer, int socket, char * crypt_msg, ssize_t msg_size, char * agent_id);

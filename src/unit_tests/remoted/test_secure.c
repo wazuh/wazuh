@@ -3052,6 +3052,74 @@ void test_router_message_forward_too_large(void** state) {
 
 
 
+/* Tests for the #ping reply */
+
+#define PING_SOCK 13
+
+static void run_ping(int sock)
+{
+    char buffer[OS_MAXSTR + 1] = "#ping";
+    message_t message = {.buffer = buffer, .size = 5, .sock = sock, .counter = 1};
+    struct sockaddr_in peer_info;
+    w_indexed_queue_t * control_msg_queue = indexed_queue_init(10);
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = 0x0100007F;
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    HandleSecureMessage(&message, control_msg_queue);
+
+    indexed_queue_free(control_msg_queue);
+}
+
+static void expect_ping_queued(int queue_ret)
+{
+    expect_value(__wrap_nb_queue_nowait, socket, PING_SOCK);
+    expect_string(__wrap_nb_queue_nowait, msg, "#pong");
+    expect_value(__wrap_nb_queue_nowait, msg_size, 5);
+    will_return(__wrap_nb_queue_nowait, queue_ret);
+}
+
+void test_HandleSecureMessage_ping_tcp_queued(void** state)
+{
+    expect_ping_queued(0);
+
+    run_ping(PING_SOCK);
+}
+
+// A full send queue drops the reply: the connection is neither closed nor waited on.
+void test_HandleSecureMessage_ping_tcp_queue_full(void** state)
+{
+    expect_ping_queued(-1);
+    expect_string(__wrap__mdebug1, formatted_msg, "Ping operation could not be delivered completely (-1)");
+
+    run_ping(PING_SOCK);
+}
+
+// The connection was closed after the ping was queued for processing.
+void test_HandleSecureMessage_ping_tcp_not_open(void** state)
+{
+    expect_ping_queued(NB_NOT_OPEN);
+    expect_string(__wrap__mdebug1, formatted_msg, "Ping operation could not be delivered completely (-3)");
+
+    run_ping(PING_SOCK);
+}
+
+void test_HandleSecureMessage_ping_udp(void** state)
+{
+    will_return(__wrap_sendto, 5);
+
+    run_ping(USING_UDP_NO_CLIENT_SOCKET);
+}
+
+void test_HandleSecureMessage_ping_udp_fail(void** state)
+{
+    will_return(__wrap_sendto, -1);
+    expect_string(__wrap__mdebug1, formatted_msg, "Ping operation could not be delivered completely (-1)");
+
+    run_ping(USING_UDP_NO_CLIENT_SOCKET);
+}
+
 int main(void)
 {
     const struct CMUnitTest tests[] = {
@@ -3135,6 +3203,12 @@ int main(void)
         cmocka_unit_test(test_handle_outgoing_data_to_tcp_socket_success),
         cmocka_unit_test(test_handle_outgoing_data_to_tcp_socket_not_open),
         // Tests the main-loop same-batch rule
-        cmocka_unit_test(test_fd_accepted_in_batch)};
+        cmocka_unit_test(test_fd_accepted_in_batch),
+        // Tests the #ping reply
+        cmocka_unit_test(test_HandleSecureMessage_ping_tcp_queued),
+        cmocka_unit_test(test_HandleSecureMessage_ping_tcp_queue_full),
+        cmocka_unit_test(test_HandleSecureMessage_ping_tcp_not_open),
+        cmocka_unit_test(test_HandleSecureMessage_ping_udp),
+        cmocka_unit_test(test_HandleSecureMessage_ping_udp_fail)};
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

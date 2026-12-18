@@ -726,13 +726,17 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
             ssize_t msg_size = strlen(msg);
 
             if (protocol == REMOTED_NET_PROTOCOL_UDP) {
-                retval = sendto(logr.udp_sock, msg, msg_size, 0, (struct sockaddr *)&message->addr, logr.peer_size) == msg_size ? 0 : -1;
+                retval = sendto(logr.udp_sock, msg, msg_size, MSG_DONTWAIT, (struct sockaddr *)&message->addr, logr.peer_size) == msg_size ? 0 : -1;
             } else {
-                retval = OS_SendSecureTCP(message->sock, msg_size, msg);
+                // Queued for the event loop, which sends it without blocking, like the other messages to the
+                // peer. The reply is best effort: if another message is still pending it is dropped, and the
+                // connection is kept.
+                retval = nb_queue_nowait(&netbuffer_send, message->sock, msg, (size_t)msg_size);
             }
 
+            // Ping replies are best effort: an undelivered one is not an error
             if (retval < 0) {
-                mwarn("Ping operation could not be delivered completely (%d)", retval);
+                mdebug1("Ping operation could not be delivered completely (%d)", retval);
             }
 
             rem_inc_recv_ping();
