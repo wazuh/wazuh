@@ -66,6 +66,7 @@
 | [#41806](https://github.com/wazuh/wazuh/issues/41806) | Fixed Chromium-based browser extensions showing an install date in January 1970 in the inventory. |
 | [#41806](https://github.com/wazuh/wazuh/issues/41806) | Reported the install time of Debian and Ubuntu packages instead of leaving it empty. |
 | [#41806](https://github.com/wazuh/wazuh/issues/41806) | Reported the install time of Homebrew packages on macOS instead of leaving it empty. |
+| [#41806](https://github.com/wazuh/wazuh/issues/41806) | Reported the install time of npm and Python (pypi) packages instead of leaving it empty. |
 
 ## Prior versions
 
