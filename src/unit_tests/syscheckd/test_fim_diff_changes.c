@@ -719,6 +719,91 @@ void test_fim_diff_check_limits_estimate_compression(void **state) {
     assert_int_equal(ret, 2);
 }
 
+void test_fim_diff_check_limits_size_at_limit(void **state) {
+    diff_data *diff = *state;
+
+    diff->size_limit = 2;
+    diff->file_origin = strdup(GENERIC_PATH);
+    syscheck.file_size_enabled = 1;
+    syscheck.disk_quota_enabled = 0;
+
+    expect_FileSize(diff->file_origin, 2048);
+
+    int ret = fim_diff_check_limits(diff);
+
+    assert_int_equal(ret, 0);
+}
+
+void test_fim_diff_check_limits_size_one_byte_over_limit(void **state) {
+    diff_data *diff = *state;
+
+    diff->size_limit = 2;
+    diff->file_origin = strdup(GENERIC_PATH);
+    diff->compress_folder = strdup(COMPRESS_FOLDER);
+    syscheck.file_size_enabled = 1;
+    syscheck.disk_quota_enabled = 0;
+
+    expect_FileSize(diff->file_origin, 2049);
+
+    expect_string(__wrap_IsDir, file, diff->compress_folder);
+    will_return(__wrap_IsDir, -1);
+
+    int ret = fim_diff_check_limits(diff);
+
+    assert_int_equal(ret, 1);
+}
+
+void test_fim_diff_check_limits_size_1023_bytes_over_limit(void **state) {
+    diff_data *diff = *state;
+
+    diff->size_limit = 2;
+    diff->file_origin = strdup(GENERIC_PATH);
+    diff->compress_folder = strdup(COMPRESS_FOLDER);
+    syscheck.file_size_enabled = 1;
+    syscheck.disk_quota_enabled = 0;
+
+    expect_FileSize(diff->file_origin, 3071);
+
+    expect_string(__wrap_IsDir, file, diff->compress_folder);
+    will_return(__wrap_IsDir, -1);
+
+    int ret = fim_diff_check_limits(diff);
+
+    assert_int_equal(ret, 1);
+}
+
+void test_fim_diff_check_limits_size_limit_of_2gb(void **state) {
+    diff_data *diff = *state;
+
+    // 2 GB in KB: the limit in bytes does not fit in an int
+    diff->size_limit = 2 * 1024 * 1024;
+    diff->file_origin = strdup(GENERIC_PATH);
+    syscheck.file_size_enabled = 1;
+    syscheck.disk_quota_enabled = 0;
+
+    expect_FileSize(diff->file_origin, 1024 * 1024 * 1024);
+
+    int ret = fim_diff_check_limits(diff);
+
+    assert_int_equal(ret, 0);
+}
+
+void test_fim_diff_check_limits_size_not_truncated(void **state) {
+    diff_data *diff = *state;
+
+    diff->size_limit = 2;
+    diff->file_origin = strdup(GENERIC_PATH);
+    syscheck.file_size_enabled = 1;
+    syscheck.disk_quota_enabled = 0;
+
+    expect_FileSize(diff->file_origin, 1536);
+
+    int ret = fim_diff_check_limits(diff);
+
+    assert_int_equal(ret, 0);
+    assert_float_equal(diff->file_size, 1.5, 0.001);
+}
+
 void test_fim_diff_delete_compress_folder(void **state) {
     char *folder = strdup("/path/to/folder");
 
@@ -900,6 +985,28 @@ void test_fim_diff_create_compress_file_quota_reached(void **state) {
     expect_FileSize(diff->compress_tmp_file, 1024 * 1024);
 
     expect_string(__wrap__mdebug2, formatted_msg, "(6350): The calculate of the file size '/path/file/origin' exceeds the disk_quota. Operation discarded.");
+
+    expect_quota_update();
+
+    int ret = fim_diff_create_compress_file(diff);
+
+    assert_int_equal(ret, -2);
+}
+
+void test_fim_diff_create_compress_file_quota_reached_by_less_than_1kb(void **state) {
+    diff_data *diff = *state;
+    diff->file_origin = strdup("/path/file/origin");
+    diff->compress_tmp_file = strdup("/path/compress/tmp/file");
+    syscheck.disk_quota_enabled = 1;
+    syscheck.diff_folder_size = 3.8;
+    syscheck.disk_quota_limit = 4;
+    syscheck.disk_quota_full_msg = false;
+
+    expect_string(__wrap_w_compress_gzfile, filesrc, diff->file_origin);
+    expect_string(__wrap_w_compress_gzfile, filedst, diff->compress_tmp_file);
+    will_return(__wrap_w_compress_gzfile, 0);
+
+    expect_FileSize(diff->compress_tmp_file, 300);
 
     expect_quota_update();
 
@@ -2753,6 +2860,11 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_diff_check_limits, setup_diff_data, teardown_free_diff_data),
         cmocka_unit_test_setup_teardown(test_fim_diff_check_limits_size_limit_reached, setup_diff_data, teardown_free_diff_data),
         cmocka_unit_test_setup_teardown(test_fim_diff_check_limits_estimate_compression, setup_diff_data, teardown_free_diff_data),
+        cmocka_unit_test_setup_teardown(test_fim_diff_check_limits_size_at_limit, setup_diff_data, teardown_free_diff_data),
+        cmocka_unit_test_setup_teardown(test_fim_diff_check_limits_size_one_byte_over_limit, setup_diff_data, teardown_free_diff_data),
+        cmocka_unit_test_setup_teardown(test_fim_diff_check_limits_size_1023_bytes_over_limit, setup_diff_data, teardown_free_diff_data),
+        cmocka_unit_test_setup_teardown(test_fim_diff_check_limits_size_limit_of_2gb, setup_diff_data, teardown_free_diff_data),
+        cmocka_unit_test_setup_teardown(test_fim_diff_check_limits_size_not_truncated, setup_diff_data, teardown_free_diff_data),
 
         // fim_diff_delete_compress_folder
         cmocka_unit_test_teardown(test_fim_diff_delete_compress_folder, teardown_disk_quota_exceeded),
@@ -2769,6 +2881,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_diff_create_compress_file_rejected, setup_diff_data, teardown_free_diff_data),
         cmocka_unit_test_setup_teardown(test_fim_diff_create_compress_file_ok, setup_diff_data, teardown_free_diff_data),
         cmocka_unit_test_setup_teardown(test_fim_diff_create_compress_file_quota_reached, setup_diff_data, teardown_free_diff_data),
+        cmocka_unit_test_setup_teardown(test_fim_diff_create_compress_file_quota_reached_by_less_than_1kb, setup_diff_data, teardown_free_diff_data),
 
         // fim_diff_modify_compress_estimation
         cmocka_unit_test(test_fim_diff_modify_compress_estimation_small_compresion_rate),

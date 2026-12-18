@@ -655,10 +655,13 @@ void free_diff_data(diff_data *diff) {
 }
 
 int fim_diff_check_limits(diff_data *diff) {
-    diff->file_size = (float)FileSize(diff->file_origin) / 1024;
+    const int64_t file_size = FileSize(diff->file_origin);
+
+    diff->file_size = file_size / 1024.0f;
 
     if (syscheck.file_size_enabled) {
-        if (diff->file_size > diff->size_limit) {
+        // Compare in bytes, not in truncated KB
+        if (file_size > (int64_t)diff->size_limit * 1024) {
             fim_diff_delete_compress_folder(diff->compress_folder);
             return 1;
         }
@@ -723,7 +726,7 @@ int fim_diff_create_compress_file(const diff_data *diff) {
         mwarn(FIM_WARN_GENDIFF_SNAPSHOT, diff->file_origin);
         return -1;
     } else if (syscheck.disk_quota_enabled) {
-        unsigned int zip_size = FileSize(diff->compress_tmp_file) / 1024;
+        float zip_size = FileSize(diff->compress_tmp_file) / 1024.0f;
         int full = 0;
 
         w_mutex_lock(&fim_diff_quota_mutex);

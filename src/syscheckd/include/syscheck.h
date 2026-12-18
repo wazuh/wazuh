@@ -97,7 +97,7 @@ typedef struct fim_tmp_file {
 } fim_tmp_file;
 
 typedef struct diff_data {
-    int file_size;
+    float file_size;    // In KB, not truncated
     int size_limit;
     unsigned int lock_slot;
 
