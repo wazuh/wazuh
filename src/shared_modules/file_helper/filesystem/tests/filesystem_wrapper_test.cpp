@@ -4,6 +4,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <optional>
 #include <fstream>
@@ -184,4 +185,50 @@ TEST_F(FileSystemWrapperTest, DirectorySizeOfLinkedRootReturnsNoValue)
     EXPECT_EQ(m_fs.directory_size(m_root / "alias_dir", 1000, std::chrono::milliseconds(1000)), std::nullopt);
     EXPECT_TRUE(m_fs.is_symlink(m_root / "alias_dir"));
     EXPECT_FALSE(m_fs.is_symlink(m_root / "real_dir"));
+}
+
+TEST_F(FileSystemWrapperTest, LastWriteTimeOfNewDirectoryIsNow)
+{
+    std::filesystem::create_directories(m_root / "pkg");
+
+    const auto modified {m_fs.last_write_time(m_root / "pkg")};
+
+    ASSERT_TRUE(modified.has_value());
+    EXPECT_LE(std::llabs(*modified - static_cast<int64_t>(std::time(nullptr))), 5);
+}
+
+TEST_F(FileSystemWrapperTest, LastWriteTimeFollowsTheModificationTime)
+{
+    const auto filePath {m_root / "file.bin"};
+    writeFile(filePath, 1);
+
+    const auto before {m_fs.last_write_time(filePath)};
+    ASSERT_TRUE(before.has_value());
+
+    // Moved back exactly one day; std::filesystem is only used here to set it
+    std::filesystem::last_write_time(filePath, std::filesystem::last_write_time(filePath) - std::chrono::hours(24));
+
+    EXPECT_EQ(m_fs.last_write_time(filePath), *before - 86400);
+}
+
+TEST_F(FileSystemWrapperTest, LastWriteTimeOfMissingPathReturnsNoValue)
+{
+    EXPECT_EQ(m_fs.last_write_time(m_root / "does_not_exist"), std::nullopt);
+}
+
+TEST_F(FileSystemWrapperTest, LastWriteTimeOfLinkReturnsNoValue)
+{
+    std::filesystem::create_directories(m_root / "real_dir");
+
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(m_root / "real_dir", m_root / "alias_dir", ec);
+
+    if (ec)
+    {
+        GTEST_SKIP() << "symbolic links are not permitted here: " << ec.message();
+    }
+
+    // The link's target was installed at another time
+    EXPECT_EQ(m_fs.last_write_time(m_root / "alias_dir"), std::nullopt);
+    EXPECT_TRUE(m_fs.last_write_time(m_root / "real_dir").has_value());
 }
