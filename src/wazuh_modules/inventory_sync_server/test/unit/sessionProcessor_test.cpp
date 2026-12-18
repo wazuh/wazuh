@@ -174,14 +174,13 @@ TEST_F(SessionProcessorTest, TheUnchangedDocumentChoiceReachesEveryVersionedWrit
 }
 
 /**
- * An agent must not send the user's annotation, but a body that carries `wazuh.case` reaches the connector with it
- * unchanged after the overlay and the merge. When the write is applied as a scripted update, the indexer client library
- * stores it if the stored document has no `wazuh.case` (on create or later) and keeps the stored one otherwise; an
- * over-size unversioned upsert written plain replaces it, and a stale versioned one changes nothing. The document's own
- * version survives as well. This case characterizes the pass-through to the connector; it does not exercise the
- * preserving write.
+ * The annotation belongs to the user and is written on the indexer side only: a body that carries `wazuh.case` reaches
+ * the connector without it, so an agent cannot create a value that later upserts would keep. Nothing else of the
+ * document changes: its other `wazuh` members get the overlay as usual, its own version survives and a null it carries
+ * elsewhere stays. A value of any JSON type is removed (an object, a scalar, a null, an array), and a document
+ * without the member is unchanged.
  */
-TEST_F(SessionProcessorTest, AgentSuppliedCaseIsKeptAsSent)
+TEST_F(SessionProcessorTest, AgentSuppliedCaseIsDropped)
 {
     ValueSpec annotated;
     annotated.id = "doc-case";
@@ -189,20 +188,44 @@ TEST_F(SessionProcessorTest, AgentSuppliedCaseIsKeptAsSent)
     annotated.data = R"({"package":{"name":"vim"},"state":{"document_version":3},)"
                      R"("wazuh":{"case":{"q7x":"open","n0de":{"k":[1,2]}},"agent":{"id":"999"}}})";
 
-    const auto prepared = prepare(invsync::test::buildSyncDataSession(SessionSpec {}, {annotated}));
+    ValueSpec scalar;
+    scalar.id = "doc-scalar";
+    scalar.data = R"({"package":{"name":"nano"},"wazuh":{"case":"open"}})";
+
+    ValueSpec null;
+    null.id = "doc-null";
+    null.data = R"({"package":{"name":"sed","note":null},"wazuh":{"case":null}})";
+
+    ValueSpec array;
+    array.id = "doc-array";
+    array.data = R"({"package":{"name":"awk"},"wazuh":{"case":[{"status":"open"}]}})";
+
+    ValueSpec plain;
+    plain.id = "doc-plain";
+    plain.data = R"({"package":{"name":"less"}})";
+
+    const auto prepared =
+        prepare(invsync::test::buildSyncDataSession(SessionSpec {}, {annotated, scalar, null, array, plain}));
     const auto outcome = processor.stageBulk(prepared.session, connector);
 
     EXPECT_EQ(200, outcome.status);
     EXPECT_TRUE(outcome.staged);
     const auto ops = events->syncOps();
-    ASSERT_EQ(1U, ops.size());
+    ASSERT_EQ(5U, ops.size());
     EXPECT_EQ("3", std::get<4>(ops[0]));
-    const auto document = nlohmann::json::parse(std::get<3>(ops[0]));
-    EXPECT_EQ(nlohmann::json::parse(R"({"q7x":"open","n0de":{"k":[1,2]}})"), document["wazuh"]["case"])
-        << "the agent's annotation was changed on its way to the connector";
-    EXPECT_EQ(3, document["state"]["document_version"]);
-    EXPECT_EQ("001", document["wazuh"]["agent"]["id"]) << "the overlay still applies";
-    EXPECT_EQ(CLUSTER, document["wazuh"]["cluster"]["name"]);
+    for (const auto& op : ops)
+    {
+        const auto document = nlohmann::json::parse(std::get<3>(op));
+        EXPECT_FALSE(document["wazuh"].contains("case")) << "an agent's wazuh.case reached the connector: " << document;
+        EXPECT_EQ("001", document["wazuh"]["agent"]["id"]) << "the overlay still applies";
+        EXPECT_EQ(CLUSTER, document["wazuh"]["cluster"]["name"]);
+    }
+    const auto first = nlohmann::json::parse(std::get<3>(ops[0]));
+    EXPECT_EQ(3, first["state"]["document_version"]);
+    EXPECT_EQ("vim", first["package"]["name"]);
+    const auto third = nlohmann::json::parse(std::get<3>(ops[2]));
+    ASSERT_TRUE(third["package"].contains("note")) << "a null the agent sent elsewhere stays";
+    EXPECT_TRUE(third["package"]["note"].is_null());
 }
 
 /**

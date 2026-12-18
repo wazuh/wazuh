@@ -207,6 +207,10 @@ namespace invsync::sync
         // (`"wazuh":"x"`, `"wazuh":{"agent":[1]}`), where operator[] would throw out of this
         // function and fail every co-batched session with it (D29). Its strings are the Start's,
         // which validation proved serializable.
+        // `wazuh.case` is the user's annotation, written on the indexer side only: the null member makes
+        // merge_patch() remove it from the agent's document, so an agent cannot plant a value that every
+        // later upsert would then keep as if a user had written it. The stored one is not touched: the
+        // write keeps it (PRESERVED_PATH).
         nlohmann::json overlay;
         overlay["wazuh"]["agent"]["id"] = session.agentId;
         overlay["wazuh"]["agent"]["name"] = session.agentName;
@@ -219,6 +223,7 @@ namespace invsync::sync
         overlay["wazuh"]["agent"]["host"]["os"]["type"] = session.ostype;
         overlay["wazuh"]["agent"]["host"]["os"]["version"] = session.osversion;
         overlay["wazuh"]["cluster"]["name"] = session.clusterName;
+        overlay["wazuh"]["case"] = nullptr;
 
         std::size_t staged {0};
         std::size_t skipped {0};
