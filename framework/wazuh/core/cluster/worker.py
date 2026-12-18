@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -12,19 +12,75 @@ import shutil
 from collections import defaultdict
 from datetime import datetime, timezone
 from time import perf_counter
-from typing import Awaitable, Any, Tuple, Dict, Callable, List
+from typing import Awaitable, Any, Tuple, Dict, Callable, List, Set
 from typing import Union
 
 from wazuh.core import cluster as metadata, common, exception, utils
 from wazuh.core.cluster import client, cluster, common as c_common
+from wazuh.core.cluster import utils as cluster_utils
 from wazuh.core.cluster.common import IndexerTaskManager
 from wazuh.core.cluster.dapi import dapi
-from wazuh.core.cluster.utils import log_subprocess_execution, safe_join
-from wazuh.core.configuration import get_ossec_conf
+from wazuh.core.cluster.registry_publisher import RegistryPublisher
+from wazuh.core.cluster.utils import local_path, log_subprocess_execution, manager_reload, safe_join
+from wazuh.core.configuration import get_manager_conf
+from wazuh.core.engine_http import VdHTTPClient
 from wazuh.core.exception import WazuhException
 from wazuh.core.indexer.active_response import ActiveResponseFetchTask
 from wazuh.core.utils import safe_move, get_utc_now
 from wazuh.core.wdb import AsyncWazuhDBConnection
+
+
+# Where a worker keeps the master's `vulnerability-detection.enabled`. wazuh-manager-modulesd reads it when it starts
+# and applies it instead of the local value (src/config/src/wmodules-vulnerability-detection.c).
+MASTER_VD_ENABLED_PATH = os.path.join(common.WAZUH_PATH, 'queue', 'vd', 'master_enabled')
+# The value this node last reloaded itself for. Stops a node that cannot apply the master's value from reloading
+# on every reconnection.
+MASTER_VD_RELOADED_PATH = MASTER_VD_ENABLED_PATH + '.reloaded'
+# Seconds between two attempts to ask the local vulnerability scanner for its status.
+LOCAL_VD_STATUS_INTERVAL = 5
+# Failed attempts after which the silence of the local scanner is reported once, at warning level.
+LOCAL_VD_STATUS_WARN_AFTER = 12
+
+
+def write_text_atomically(path: str, content: str) -> None:
+    """Replace `path` with `content` so a reader never sees half of it.
+
+    Parameters
+    ----------
+    path : str
+        File to write.
+    content : str
+        Its new content.
+    """
+    tmp_path = f'{path}.tmp'
+    with open(tmp_path, 'w') as f:
+        f.write(content)
+    os.chmod(tmp_path, 0o640)
+    os.replace(tmp_path, path)
+
+
+def read_text(path: str) -> str:
+    """Return the stripped content of `path`, or an empty string when it cannot be read."""
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def local_vulnerability_detection_enabled() -> bool:
+    """Ask this node's vulnerability scanner whether it is running enabled.
+
+    Returns
+    -------
+    bool
+        The `enabled` field of the scanner's status; a scanner that does not report it is enabled.
+    """
+    vd_client = VdHTTPClient()
+    try:
+        return bool(vd_client.get_status().get('enabled', True))
+    finally:
+        vd_client.close()
 
 
 class ReceiveAgentGroupsTask(c_common.ReceiveStringTask):
@@ -164,6 +220,13 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
         self.integrity_sync_status = {'date_start': 0.0}
         self.agent_groups_mismatch_counter = 0
         self.agent_groups_mismatch_limit = self.cluster_items['intervals']['worker']['agent_groups_mismatch_limit']
+        # Incremented on every agent-groups reception and used to stamp 'agent_groups_generation_by_agent'.
+        self.agent_groups_recv_generation = 0
+        # Generation that last carried data for each agent, so a pending retry only aborts when a newer
+        # reception carries data for one of its own agents, not on every unrelated agent-groups push.
+        self.agent_groups_generation_by_agent: Dict[int, int] = {}
+        # Handle on the most recent detached agent-groups retry task, if any.
+        self.agent_groups_retry_task = None
 
         # Maximum zip size allowed when syncing Integrity files.
         self.current_zip_limit = self.cluster_items['intervals']['communication']['max_zip_size']
@@ -497,16 +560,146 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
         """
         logger.info('Starting.')
         start_time = datetime.now(timezone.utc)
+        self.agent_groups_recv_generation += 1
+        generation = self.agent_groups_recv_generation
         data = await super().get_chunks_in_task_id(task_id, error_command)
-        result = await super().update_chunks_wdb(data, info_type, logger, error_command, timeout)
-        response = await self.send_request(command=command, data=json.dumps(result).encode())
+        self._mark_agent_groups_generation(data, generation)
+        result = await super().update_chunks_wdb(data, info_type, logger, error_command, timeout,
+                                                 chunk_errors_as_debug=True)
+        # 'retrying_chunks' tells the master the rejected chunks are kept and reapplied here, so it
+        # reports them as a synchronization in progress instead of logging an error for a condition
+        # this node recovers on its own.
+        payload = {**result, 'retrying_chunks': True} if result['error_messages'] else result
+        response = await self.send_request(command=command, data=json.dumps(payload).encode())
         await self.check_agent_groups_checksums(data, logger)
 
         end_time = datetime.now(timezone.utc)
         logger.info(f'Finished in {(end_time - start_time).total_seconds():.3f}s. '
                     f'Updated {result["updated_chunks"]} chunks.')
 
+        if result['error_messages']:
+            # Run detached: the master already got 'response' above, and retrying can take up to
+            # agent_groups_mismatch_limit * sync_integrity seconds, well past this reception's own lifetime.
+            # The handle is kept so the task is observable instead of fire-and-forget.
+            self.agent_groups_retry_task = asyncio.create_task(self.log_exceptions(
+                self.retry_agent_groups_chunks(data, info_type, logger, error_command, timeout, generation, result)))
+
         return response
+
+    def publish_agent_groups(self, publications: list) -> None:
+        """Queue the per-chunk publications of an agent-groups apply for the local remoted.
+
+        Called by `update_chunks_wdb` after every apply -- the periodic reception, the full resync and the retry of
+        rejected chunks -- so remoted's registry of memberships follows this node's wazuh-manager-db without waiting
+        for its cached memberships to expire. Synchronous and never raises: the publisher posts them from its own task.
+
+        Parameters
+        ----------
+        publications : list of dict
+            One publication per chunk, in chunk order.
+        """
+        publisher = getattr(self.server, 'registry_publisher', None)
+        if publisher is not None:
+            publisher.enqueue(publications)
+
+    @staticmethod
+    def _agent_groups_chunk_agent_ids(data: dict) -> Set[int]:
+        """Collect the IDs of every agent referenced in an agent-groups chunk list.
+
+        Parameters
+        ----------
+        data : dict
+            Dict containing the list of chunks received from the master node.
+
+        Returns
+        -------
+        Set[int]
+            Agent IDs present in 'data'.
+        """
+        agent_ids = set()
+        for chunk in data.get('chunks', []):
+            try:
+                agent_ids.update(agent['id'] for agent in json.loads(chunk)[0]['data'])
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+
+        return agent_ids
+
+    def _mark_agent_groups_generation(self, data: dict, generation: int):
+        """Record 'generation' as the last reception that carried data for every agent in 'data'.
+
+        Parameters
+        ----------
+        data : dict
+            Dict containing the list of chunks received from the master node.
+        generation : int
+            Value of 'agent_groups_recv_generation' for this reception.
+        """
+        for agent_id in self._agent_groups_chunk_agent_ids(data):
+            self.agent_groups_generation_by_agent[agent_id] = generation
+
+    async def retry_agent_groups_chunks(self, data: dict, info_type: str, logger: logging.Logger,
+                                        error_command: bytes, timeout: int, generation: int, result: dict) -> dict:
+        """Retry updating the agent-groups chunks that wazuh-manager-db rejected.
+
+        On worker nodes, the agent-groups information sent by the master node can reference a group
+        whose files have not arrived through the integrity synchronization yet, making
+        wazuh-manager-db reject the chunk. Since the chunks are already available locally, they are
+        retried periodically instead of waiting for the checksum mismatch limit to trigger a full
+        resync. Chunk errors themselves stay at debug level: they name neither the agents nor the
+        cause, and the condition is recovered either by a retry or by the checksum comparison. Only
+        exhausting every retry is reported, as a warning naming the agents that stayed unapplied.
+
+        Parameters
+        ----------
+        data : dict
+            Dict containing command and list of chunks to be sent to wazuh-manager-db.
+        info_type : str
+            Information type handled.
+        logger : logging.Logger
+            Logger used to print the function messages.
+        error_command : bytes
+            Command that will be sent to the master node in case of error.
+        timeout : int
+            Maximum time to send the information to the database.
+        generation : int
+            Value of 'agent_groups_recv_generation' when the chunks were received. Retries stop as soon
+            as a newer reception carries data for one of these same agents.
+        result : dict
+            Result of the first attempt, returned unchanged if no retry is performed.
+
+        Returns
+        -------
+        result : dict
+            Result of the last attempt performed.
+        """
+        retry_interval = self.cluster_items['intervals']['worker']['sync_integrity']
+        agent_ids = self._agent_groups_chunk_agent_ids(data)
+        logger.info(f'wazuh-manager-db could not apply {len(result["error_messages"])} chunk(s), possibly due to '
+                    f'groups not synchronized yet. Retrying every {retry_interval}s up to '
+                    f'{self.agent_groups_mismatch_limit} times.')
+
+        for attempt in range(1, self.agent_groups_mismatch_limit + 1):
+            await asyncio.sleep(retry_interval)
+            if any(self.agent_groups_generation_by_agent.get(agent_id, generation) > generation
+                   for agent_id in agent_ids):
+                logger.info('More recent agent-groups information was received for one of these agents. '
+                            'Stopping retries.')
+                break
+            result = await super().update_chunks_wdb(data, info_type, logger, error_command, timeout,
+                                                     chunk_errors_as_debug=True)
+            if not result['error_messages']:
+                logger.info(f'Agent-groups information was successfully applied on retry {attempt}.')
+                break
+        else:
+            agents = ', '.join(f'{agent_id:03d}' for agent_id in sorted(agent_ids)) or 'unknown'
+            logger.warning(f'wazuh-manager-db still rejects {len(result["error_messages"])} agent-groups chunk(s) for '
+                           f'agent(s) {agents} after {self.agent_groups_mismatch_limit} retries over '
+                           f'{self.agent_groups_mismatch_limit * retry_interval}s. Their groups are still missing '
+                           f'locally, so the checksum comparison will request the entire agent-groups database from '
+                           f'the master node to recover them.')
+
+        return result
 
     async def sync_integrity(self):
         """Obtain files status and send it to the master.
@@ -548,6 +741,92 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
                     await self.send_request(command=b'syn_i_w_m_r', data=f"None {exc}".encode())
 
             await asyncio.sleep(self.cluster_items['intervals']['worker']['sync_integrity'])
+
+    async def follow_master_vulnerability_detection(self):
+        """Apply the master's `vulnerability-detection.enabled` on this node.
+
+        Vulnerability detection is on or off for the whole cluster and the master decides. A node that stores the
+        agents' inventory without scanning it while another node scans leaves findings that depend on which node the
+        load balancer picked for each agent.
+
+        Asynchronous task that runs once per connection to the master:
+
+        1. Ask the master for its setting and keep it in `queue/vd/master_enabled`, which the vulnerability scanner
+           reads at its next start. The file is also the answer while the master cannot be reached.
+        2. Compare it with what the local scanner is running with. When they differ, reload this node so the scanner
+           starts again with the master's value.
+
+        A node is never reloaded twice in a row for the same value: if the first reload did not make the scanner
+        follow, a second one will not either, and the mismatch is reported as an error instead. A reload request that
+        was refused does not count as one.
+
+        The local scanner is asked until it answers or the connection to the master is lost.
+
+        Nothing here may raise: the tasks of a connection are gathered, and an exception would close it.
+        """
+        logger = self.logger
+
+        try:
+            while not self.connected:
+                await asyncio.sleep(1)
+
+            answer = (await self.send_request(command=b'vd_enabled', data=b'')).decode()
+            if answer not in ('yes', 'no'):
+                logger.debug(f"The master did not report its vulnerability detection setting ('{answer}'); "
+                             "this node keeps its own.")
+                return
+            master_enabled = answer == 'yes'
+
+            write_text_atomically(MASTER_VD_ENABLED_PATH, answer + '\n')
+
+            # Asked until it answers, for as long as this connection lasts: the scanner's socket is not up right
+            # after a start, and giving up would leave this node on the other value until its next reconnection,
+            # which may be days away.
+            local_enabled = None
+            attempts = 0
+            while local_enabled is None:
+                if not self.connected:
+                    return
+                try:
+                    local_enabled = await self.loop.run_in_executor(None, local_vulnerability_detection_enabled)
+                except Exception as e:
+                    attempts += 1
+                    if attempts == LOCAL_VD_STATUS_WARN_AFTER:
+                        logger.warning("The local vulnerability scanner is not answering; it cannot be checked that it "
+                                       "follows the master's setting (vulnerability detection "
+                                       f"{'enabled' if master_enabled else 'disabled'}) yet. Still trying.")
+                    else:
+                        logger.debug(f"Could not ask the local vulnerability scanner for its status: {e}")
+                    await asyncio.sleep(LOCAL_VD_STATUS_INTERVAL)
+
+            if local_enabled == master_enabled:
+                with contextlib.suppress(OSError):
+                    os.remove(MASTER_VD_RELOADED_PATH)
+                return
+
+            states = {True: 'enabled', False: 'disabled'}
+            if read_text(MASTER_VD_RELOADED_PATH) == answer:
+                logger.error(f"Vulnerability detection is {states[master_enabled]} on the master node and still "
+                             f"{states[local_enabled]} on this node after reloading it. Check that "
+                             f"'{MASTER_VD_ENABLED_PATH}' can be read by wazuh-manager-modulesd and restart this node.")
+                return
+
+            logger.warning(f"Vulnerability detection is {states[master_enabled]} on the master node and "
+                           f"{states[local_enabled]} on this node. Reloading this node to apply the master's setting.")
+            # Recorded before the request, not after: a reload stops this daemon, and a node that reloaded without
+            # the record would reload again on every connection if its scanner cannot follow. A request that was
+            # refused is not a reload, so the record is taken back and the next connection tries again.
+            write_text_atomically(MASTER_VD_RELOADED_PATH, answer + '\n')
+            try:
+                await self.loop.run_in_executor(None, manager_reload)
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.remove(MASTER_VD_RELOADED_PATH)
+                raise
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"Could not apply the master's vulnerability detection setting: {e}")
 
     async def sync_agent_info(self):
         """Obtain information from agents reporting this worker and send it to the master.
@@ -726,22 +1005,22 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
             data_ : dict
                 File metadata such as modification time, whether it's a merged file or not, etc.
             """
-            full_filename_path = safe_join(common.WAZUH_PATH, filename)
+            full_filename_path = local_path(filename)
 
             if data_['merged']:  # worker nodes can only receive agent-groups files
                 item_key = data_['cluster_item_key']
                 if item_key not in cluster_items['files']:
-                    raise exception.WazuhClusterError(3022, extra_message=f"Invalid cluster_item_key: {item_key}")
+                    raise exception.WazuhClusterError(3061, extra_message=item_key)
 
                 # Split merged file into individual files inside zipdir (directory containing unzipped files),
-                # and then move each one to the destination directory (<wazuh_path>/filename).
+                # and then move each one to the destination directory (local_path(filename)).
                 # The TYPE string used in the 'unmerge_info' function is a placeholder. It corresponds to the
                 # directory inside '{wazuh_path}/queue/' path.
                 for name, content, _ in cluster.unmerge_info('TYPE', zip_path, filename_):
-                    full_unmerged_name = safe_join(common.WAZUH_PATH, name)
-                    expected_base = safe_join(common.WAZUH_PATH, item_key)
+                    full_unmerged_name = local_path(name)
+                    expected_base = local_path(item_key)
                     if not os.path.commonpath([full_unmerged_name, expected_base]).startswith(expected_base):
-                        raise exception.WazuhClusterError(3022,
+                        raise exception.WazuhClusterError(3062,
                             extra_message=f"File path outside allowed directory: {name}")
                     tmp_unmerged_path = full_unmerged_name + '.tmp'
                     with open(tmp_unmerged_path, 'wb') as f:
@@ -751,17 +1030,32 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
                               ownership=(common.wazuh_uid(), common.wazuh_gid())
                               )
             else:
-                # Create destination dir if it doesn't exist.
-                if not os.path.exists(os.path.dirname(full_filename_path)):
-                    utils.mkdir_with_mode(os.path.dirname(full_filename_path))
-                # Move the file from zipdir (directory containing unzipped files) to <wazuh_path>/filename.
+                item_key = data_['cluster_item_key']
+                if item_key not in cluster_items['files']:
+                    raise exception.WazuhClusterError(3061, extra_message=item_key)
+                expected_base = local_path(item_key)
+                if not os.path.commonpath([full_filename_path, expected_base]).startswith(expected_base):
+                    raise exception.WazuhClusterError(3062,
+                        extra_message=f"File path outside allowed directory: {filename_}")
+                if cluster.is_excluded(os.path.basename(full_filename_path),
+                                       cluster_items['files'].get('excluded_files', []),
+                                       cluster_items['files'].get('excluded_extensions', [])):
+                    raise exception.WazuhClusterError(3062, extra_message=f"File is in excluded list: {filename_}")
+                # Create destination dir if it doesn't exist. A group directory directly under shared/
+                # gets 0700, the mode the API gives it on the master.
+                dest_dir = os.path.dirname(full_filename_path)
+                if not os.path.exists(dest_dir):
+                    is_group_dir = os.path.dirname(os.path.normpath(dest_dir)) == os.path.normpath(common.SHARED_PATH)
+                    utils.mkdir_with_mode(dest_dir, 0o700 if is_group_dir else 0o770)
+                # Move the file from zipdir (directory containing unzipped files) to local_path(filename).
                 safe_move(safe_join(zip_path, filename_), full_filename_path,
-                          permissions=cluster_items['files'][data_['cluster_item_key']]['permissions'],
+                          permissions=cluster_items['files'][item_key]['permissions'],
                           ownership=(common.wazuh_uid(), common.wazuh_gid())
                           )
 
         errors = {'shared': 0, 'missing': 0, 'extra': 0}
         result_logs = {'debug2': defaultdict(list), 'error': defaultdict(list), 'generic_errors': []}
+        validated_extra = {}  # extra entries that cleared all security checks, used for dir cleanup
 
         for filetype, files in ko_files.items():
             # Overwrite local files marked as shared or missing.
@@ -777,14 +1071,28 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
                         continue
             # Remove local files marked as extra.
             elif filetype == 'extra':
-                for file_to_remove in files:
+                for file_to_remove, file_data in files.items():
                     try:
                         result_logs['debug2'][file_to_remove].append(f"Remove file: '{file_to_remove}'")
-                        file_path = safe_join(common.WAZUH_PATH, file_to_remove)
+                        item_key = file_data['cluster_item_key']
+                        if item_key not in cluster_items['files']:
+                            raise exception.WazuhClusterError(3061, extra_message=item_key)
+                        file_path = local_path(file_to_remove)
+                        expected_base = local_path(item_key)
+                        if not os.path.commonpath([file_path, expected_base]).startswith(expected_base):
+                            raise exception.WazuhClusterError(3062,
+                                extra_message=f"File path outside allowed directory: {file_to_remove}")
+                        if cluster.is_excluded(os.path.basename(file_path),
+                                               cluster_items['files'].get('excluded_files', []),
+                                               cluster_items['files'].get('excluded_extensions', [])):
+                            raise exception.WazuhClusterError(3062,
+                                extra_message=f"File is in excluded list: {file_to_remove}")
                         try:
                             os.remove(file_path)
+                            validated_extra[file_to_remove] = file_data
                         except OSError as e:
                             if e.errno == errno.ENOENT:
+                                validated_extra[file_to_remove] = file_data
                                 result_logs['debug2'][file_to_remove].append(f"File {file_to_remove} "
                                                                              f"doesn't exist.")
                                 continue
@@ -792,26 +1100,30 @@ class WorkerHandler(client.AbstractClient, c_common.WazuhCommon):
                                 raise e
                     except Exception as e:
                         errors['extra'] += 1
-                        result_logs["debug2"][file_to_remove].append(f"Error removing file "
-                                                                     f"'{file_to_remove}': {e}")
+                        result_logs['error']['extra'].append(f"Error removing file '{file_to_remove}': {e}")
                         continue
 
         # Once files are deleted, check and remove subdirectories which are now empty, as specified in cluster.json.
-        directories_to_check = set(os.path.dirname(f) for f, data in ko_files['extra'].items()
+        # A directory may already be gone (the worker's remoted removes stale multigroup directories on its own) or
+        # hold a file again by the time it is removed: neither leaves the worker out of sync, so neither is an error.
+        directories_to_check = set(os.path.dirname(f) for f, data in validated_extra.items()
                                    if cluster_items['files'][data['cluster_item_key']]['remove_subdirs_if_empty'])
         for directory in directories_to_check:
             try:
-                full_path = safe_join(common.WAZUH_PATH, directory)
-                dir_files = set(os.listdir(full_path))
-                if not dir_files or dir_files.issubset(set(cluster_items['files']['excluded_files'])):
-                    shutil.rmtree(full_path)
+                full_path = local_path(directory)
+                if not os.listdir(full_path):
+                    os.rmdir(full_path)
+            except OSError as e:
+                if e.errno == errno.ENOENT:
+                    result_logs['debug2'][directory].append(f"Directory {directory} doesn't exist.")
+                elif e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    result_logs['debug2'][directory].append(f"Directory {directory} is not empty.")
+                else:
+                    errors['extra'] += 1
+                    result_logs['error']['extra'].append(f"Error removing directory '{directory}': {e}")
             except Exception as e:
                 errors['extra'] += 1
-                result_logs["debug2"][directory].append(f"Error removing directory '{directory}': {e}")
-                continue
-
-            except Exception as e:
-                result_logs['generic_errors'].append(f"Error reloading ruleset {e}")
+                result_logs['error']['extra'].append(f"Error removing directory '{directory}': {e}")
 
         if sum(errors.values()) > 0:
             result_logs['generic_errors'].append(f"Found errors: {errors['shared']} overwriting, "
@@ -860,6 +1172,11 @@ class Worker(client.AbstractClientManager):
         self.run_active_response_job = None
         self.active_response_task = ActiveResponseFetchTask(self)
         self.indexer_task_manager = IndexerTaskManager()
+        # Publishes the agent-groups memberships this node applies to the local remoted. Owned here, not by the
+        # handler, so its queue survives reconnections to the master.
+        publisher_logger = self.logger.getChild('Registry publish')
+        publisher_logger.addFilter(cluster_utils.ClusterFilter(tag=self.tag, subtag='Registry publish'))
+        self.registry_publisher = RegistryPublisher(logger=publisher_logger)
 
     def add_tasks(self) -> List[Tuple[Awaitable[Any], Tuple]]:
         """Define the tasks that the worker will always run in an infinite loop.
@@ -872,9 +1189,11 @@ class Worker(client.AbstractClientManager):
         """
         tasks = super().add_tasks() + [(self.client.sync_integrity, tuple()),
                                       (self.client.sync_agent_info, tuple()),
-                                      (self.dapi.run, tuple())]
+                                      (self.client.follow_master_vulnerability_detection, tuple()),
+                                      (self.dapi.run, tuple()),
+                                      (self.registry_publisher.run, tuple())]
         try:
-            _indexer_conf = get_ossec_conf(section="indexer")
+            _indexer_conf = get_manager_conf(section="indexer")["indexer"].get("hosts")
         except Exception:
             _indexer_conf = {}
 
@@ -883,10 +1202,7 @@ class Worker(client.AbstractClientManager):
                 [self.active_response_task.run]
             )
         else:
-            self.logger.warning(
-                "Indexer is not configured in wazuh-manager.conf or it is unavailable; "
-                "Indexer tasks will not be started."
-            )
+            self.logger.warning("Indexer configuration is unavailable; Indexer tasks will not be started.")
         if self.run_active_response_job:
             tasks.append((self.run_active_response_job, tuple()))
         return tasks

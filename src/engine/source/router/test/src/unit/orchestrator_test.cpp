@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -143,6 +144,11 @@ public:
         m_contentionStartUsec.store(startUsec, std::memory_order_relaxed);
         m_lastContentionWarningUsec.store(lastWarningUsec, std::memory_order_relaxed);
         m_droppedEventsInContention.store(dropped, std::memory_order_relaxed);
+    }
+
+    void setDroppedInputCounter(std::shared_ptr<fastmetrics::ICounter> counter)
+    {
+        m_droppedInputCounter = std::move(counter);
     }
 
     bool isQueueContended() const { return m_eventQueueContended.load(std::memory_order_relaxed); }
@@ -1019,6 +1025,63 @@ TEST_F(OrchestratorTest, postEventLowLoadResetsContentionState)
     EXPECT_EQ(m_orchestrator->droppedEventsInContention(), 0U);
 }
 
+TEST_F(OrchestratorTest, postEventRefusedUnderLowLoadIsCounted)
+{
+    // The queue refuses on bytes alone while it is far from full by count: an event larger than the room left.
+    auto dropped = std::make_shared<testing::NiceMock<fastmetrics::MockCounter>>();
+    m_orchestrator->setDroppedInputCounter(dropped);
+    EXPECT_CALL(*dropped, add(1)).Times(1);
+
+    IngestEvent event {std::make_shared<json::Json>(R"({"k":"v"})"), "raw-event"};
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, push(testing::_)).WillOnce(testing::Return(false));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, size()).WillOnce(testing::Return(10));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, aproxFreeSlots()).WillOnce(testing::Return(90));
+
+    m_orchestrator->postEvent(std::move(event));
+
+    // Counted, without opening a contention window.
+    EXPECT_FALSE(m_orchestrator->isQueueContended());
+    EXPECT_EQ(m_orchestrator->droppedEventsInContention(), 0U);
+    m_orchestrator->setDroppedInputCounter(nullptr);
+}
+
+TEST_F(OrchestratorTest, postEventRefusedDuringContentionIsCountedOnce)
+{
+    auto dropped = std::make_shared<testing::NiceMock<fastmetrics::MockCounter>>();
+    m_orchestrator->setDroppedInputCounter(dropped);
+    EXPECT_CALL(*dropped, add(1)).Times(1);
+
+    const auto nowUsec =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    m_orchestrator->setContentionState(true, nowUsec, nowUsec, 0);
+
+    IngestEvent event {std::make_shared<json::Json>(R"({"k":"v"})"), "raw-event"};
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, push(testing::_)).WillOnce(testing::Return(false));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, size()).WillOnce(testing::Return(95));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, aproxFreeSlots()).WillOnce(testing::Return(5));
+
+    m_orchestrator->postEvent(std::move(event));
+
+    EXPECT_EQ(m_orchestrator->droppedEventsInContention(), 1U);
+    m_orchestrator->setDroppedInputCounter(nullptr);
+}
+
+TEST_F(OrchestratorTest, postEventAcceptedIsNotCountedAsDropped)
+{
+    auto dropped = std::make_shared<testing::NiceMock<fastmetrics::MockCounter>>();
+    m_orchestrator->setDroppedInputCounter(dropped);
+    EXPECT_CALL(*dropped, add(testing::_)).Times(0);
+
+    IngestEvent event {std::make_shared<json::Json>(R"({"k":"v"})"), "raw-event"};
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, push(testing::_)).WillOnce(testing::Return(true));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, size()).WillOnce(testing::Return(10));
+    EXPECT_CALL(*m_orchestrator->m_mockEventQueue, aproxFreeSlots()).WillOnce(testing::Return(90));
+
+    m_orchestrator->postEvent(std::move(event));
+    m_orchestrator->setDroppedInputCounter(nullptr);
+}
+
 /**************************************************************************
  * hotSwapNamespace tests
  *************************************************************************/
@@ -1179,6 +1242,136 @@ TEST_F(OrchestratorTest, renameTestEntrySuccess)
         .WillOnce(::testing::Return(store::mocks::storeOk()));
 
     EXPECT_FALSE(m_orchestrator->renameTestEntry("oldName", "newName").has_value());
+}
+
+/**************************************************************************
+ * replaceTestEntry tests
+ *************************************************************************/
+
+namespace
+{
+test::Entry makeTestEntry(const std::string& name, const std::string& ns)
+{
+    return test::Entry {test::EntryPost {name, cm::store::NamespaceId {ns}, 0}};
+}
+} // namespace
+
+TEST_F(OrchestratorTest, replaceTestEntryFromEmpty)
+{
+    EXPECT_TRUE(base::isError(m_orchestrator->replaceTestEntry("", "final")));
+}
+
+TEST_F(OrchestratorTest, replaceTestEntryToEmpty)
+{
+    EXPECT_TRUE(base::isError(m_orchestrator->replaceTestEntry("tmp", "")));
+}
+
+TEST_F(OrchestratorTest, replaceTestEntrySameName)
+{
+    EXPECT_TRUE(base::isError(m_orchestrator->replaceTestEntry("final", "final")));
+}
+
+TEST_F(OrchestratorTest, replaceTestEntryWorkerFails)
+{
+    auto testerMock = std::make_shared<MockTester>();
+    auto itesterMock = std::static_pointer_cast<router::ITester>(testerMock);
+
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).WillRepeatedly(testing::Return(itesterMock));
+    EXPECT_CALL(*testerMock, replaceEntry("tmp", "final")).WillOnce(testing::Return(base::Error {"replace failed"}));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+
+    EXPECT_TRUE(base::isError(m_orchestrator->replaceTestEntry("tmp", "final")));
+}
+
+TEST_F(OrchestratorTest, replaceTestEntryTargetAbsent)
+{
+    auto testerMock = std::make_shared<MockTester>();
+    auto itesterMock = std::static_pointer_cast<router::ITester>(testerMock);
+
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).WillRepeatedly(testing::Return(itesterMock));
+    EXPECT_CALL(*testerMock, replaceEntry("tmp", "final")).WillOnce(testing::Return(std::optional<test::Entry> {}));
+    EXPECT_CALL(*testerMock, getEntries()).WillOnce(testing::Return(std::list<test::Entry> {}));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_))
+        .WillOnce(::testing::Return(store::mocks::storeOk()));
+
+    auto result = m_orchestrator->replaceTestEntry("tmp", "final");
+    ASSERT_FALSE(base::isError(result));
+    EXPECT_FALSE(base::getResponse(result).has_value());
+}
+
+TEST_F(OrchestratorTest, replaceTestEntryTargetPresent)
+{
+    auto testerMock = std::make_shared<MockTester>();
+    auto itesterMock = std::static_pointer_cast<router::ITester>(testerMock);
+
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).WillRepeatedly(testing::Return(itesterMock));
+    EXPECT_CALL(*testerMock, replaceEntry("tmp", "final"))
+        .WillOnce(testing::Return(std::optional<test::Entry> {makeTestEntry("final", "ns_old")}));
+    EXPECT_CALL(*testerMock, getEntries()).WillOnce(testing::Return(std::list<test::Entry> {}));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_))
+        .WillOnce(::testing::Return(store::mocks::storeOk()));
+
+    auto result = m_orchestrator->replaceTestEntry("tmp", "final");
+    ASSERT_FALSE(base::isError(result));
+    const auto& replaced = base::getResponse(result);
+    ASSERT_TRUE(replaced.has_value());
+    EXPECT_EQ(replaced->namespaceId().toStr(), "ns_old");
+}
+
+/**************************************************************************
+ * extractTestEntry tests
+ *************************************************************************/
+
+TEST_F(OrchestratorTest, extractTestEntryEmpty)
+{
+    EXPECT_TRUE(base::isError(m_orchestrator->extractTestEntry("")));
+}
+
+TEST_F(OrchestratorTest, extractTestEntryMissing)
+{
+    auto testerMock = std::make_shared<MockTester>();
+    auto itesterMock = std::static_pointer_cast<router::ITester>(testerMock);
+
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).WillRepeatedly(testing::Return(itesterMock));
+    EXPECT_CALL(*testerMock, getEntry("test")).WillOnce(testing::Return(base::Error {"missing"}));
+    EXPECT_CALL(*testerMock, removeEntry(testing::_)).Times(0);
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+
+    auto result = m_orchestrator->extractTestEntry("test");
+    ASSERT_FALSE(base::isError(result));
+    EXPECT_FALSE(base::getResponse(result).has_value());
+}
+
+TEST_F(OrchestratorTest, extractTestEntryPresent)
+{
+    auto testerMock = std::make_shared<MockTester>();
+    auto itesterMock = std::static_pointer_cast<router::ITester>(testerMock);
+
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).WillRepeatedly(testing::Return(itesterMock));
+    EXPECT_CALL(*testerMock, getEntry("test")).WillOnce(testing::Return(makeTestEntry("test", "ns_test")));
+    EXPECT_CALL(*testerMock, removeEntry("test")).WillOnce(testing::Return(std::nullopt));
+    EXPECT_CALL(*testerMock, getEntries()).WillOnce(testing::Return(std::list<test::Entry> {}));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_))
+        .WillOnce(::testing::Return(store::mocks::storeOk()));
+
+    auto result = m_orchestrator->extractTestEntry("test");
+    ASSERT_FALSE(base::isError(result));
+    const auto& extracted = base::getResponse(result);
+    ASSERT_TRUE(extracted.has_value());
+    EXPECT_EQ(extracted->namespaceId().toStr(), "ns_test");
+}
+
+TEST_F(OrchestratorTest, extractTestEntryRemoveFails)
+{
+    auto testerMock = std::make_shared<MockTester>();
+    auto itesterMock = std::static_pointer_cast<router::ITester>(testerMock);
+
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).WillRepeatedly(testing::Return(itesterMock));
+    EXPECT_CALL(*testerMock, getEntry("test")).WillOnce(testing::Return(makeTestEntry("test", "ns_test")));
+    EXPECT_CALL(*testerMock, removeEntry("test")).WillOnce(testing::Return(base::Error {"remove failed"}));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+
+    EXPECT_TRUE(base::isError(m_orchestrator->extractTestEntry("test")));
 }
 
 /**************************************************************************

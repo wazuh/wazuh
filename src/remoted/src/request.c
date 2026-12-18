@@ -1,6 +1,5 @@
 /* Remote request listener
- * Copyright (C) 2015, Wazuh Inc.
- * May 31, 2017.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,7 +12,6 @@
 #include "os_net.h"
 #include <request_op.h>
 #include "remoted.h"
-#include "state.h"
 #include "wmodules.h"
 
 #define COUNTER_LENGTH 64
@@ -31,6 +29,8 @@ static const char * WR_INTERNAL_ERROR = "err Internal error";
 static const char * WR_SEND_ERROR = "err Cannot send request";
 static const char * WR_ATTEMPT_ERROR = "err Maximum attempts exceeded";
 static const char * WR_TIMEOUT_ERROR = "err Response timeout";
+static const char * WR_NO_AGENT_ID_ERROR = "err Request has no agent id";
+static const char * WR_NO_AGENT_ERROR = "err Agent not found";
 
 static OSHash * req_table;
 static pthread_mutex_t mutex_table = PTHREAD_MUTEX_INITIALIZER;
@@ -112,8 +112,11 @@ void * req_dispatch(req_node_t * node) {
     w_mutex_lock(&node->mutex);
 
     // Get agent ID and payload
+    // Debug, not error: the caller is answered with the reason, and the caller's mistake is not a
+    // manager failure.
     if (_payload = strchr(node->buffer, ' '), !_payload) {
-        merror("Request has no agent id.");
+        mdebug1("Request has no agent id.");
+        OS_SendSecureTCP(node->sock, strlen(WR_NO_AGENT_ID_ERROR), WR_NO_AGENT_ID_ERROR);
         goto cleanup;
     }
 
@@ -121,6 +124,7 @@ void * req_dispatch(req_node_t * node) {
     _payload++;
 
     os_strdup(node->buffer, agentid);
+    os_strdup(agentid, node->agent_id);
     ldata = strlen(CONTROL_HEADER) + strlen(HC_REQUEST) + strlen(node->counter) + 1 + node->length - (_payload - node->buffer);
     os_malloc(ldata + 1, payload);
     ploff = snprintf(payload, ldata, CONTROL_HEADER HC_REQUEST "%s ", node->counter);
@@ -138,7 +142,8 @@ void * req_dispatch(req_node_t * node) {
     protocol = w_get_agent_net_protocol_from_keystore(&keys, agentid);
     key_unlock();
     if (protocol < 0) {
-        merror(AR_NOAGENT_ERROR, agentid);
+        mdebug1(AR_NOAGENT_ERROR, agentid);
+        OS_SendSecureTCP(node->sock, strlen(WR_NO_AGENT_ERROR), WR_NO_AGENT_ERROR);
         goto cleanup;
     }
 
@@ -148,8 +153,6 @@ void * req_dispatch(req_node_t * node) {
             merror("Cannot send request to agent '%s'", agentid);
             OS_SendSecureTCP(node->sock, strlen(WR_SEND_ERROR), WR_SEND_ERROR);
             goto cleanup;
-        } else {
-            rem_inc_send_request(agentid);
         }
 
         // Wait for ACK or response, only in UDP mode
@@ -202,9 +205,7 @@ void * req_dispatch(req_node_t * node) {
         // Example: #!-req 16 ack
         mdebug2("Sending ack (%s).", node->counter);
         snprintf(response, REQ_RESPONSE_LENGTH, CONTROL_HEADER HC_REQUEST "%s ack", node->counter);
-        if (send_msg(agentid, response, -1) >= 0) {
-            rem_inc_send_request(agentid);
-        }
+        send_msg(agentid, response, -1);
     }
 
     // Send response to local peer
@@ -235,8 +236,86 @@ cleanup:
     return NULL;
 }
 
-// Save request data (ack or response). Return 0 on success or -1 on error.
-int req_save(const char * counter, const char * buffer, size_t length) {
+// Send a request to an agent and synchronously wait for its ack/response. See remoted.h.
+int req_send_and_wait(const char * agent_id, const char * payload, size_t length, char ** response, int timeout_sec) {
+    unsigned int counter = (unsigned int)os_random();
+    char counter_s[COUNTER_LENGTH];
+    req_node_t * node;
+    char * full_payload;
+    size_t ploff;
+    int add_result;
+    int retval = -1;
+    struct timespec timeout;
+    struct timeval now = { 0, 0 };
+
+    if (!agent_id || !payload || !response) {
+        return -1;
+    }
+
+    *response = NULL;
+
+    snprintf(counter_s, COUNTER_LENGTH, "%x", counter);
+
+    // No local peer to reply to: sock = -1, req_free() won't try to close it.
+    node = req_create(-1, counter_s, "legacy_task_delivery", payload, length);
+    os_strdup(agent_id, node->agent_id);
+
+    // The outgoing payload has already been handed to send_msg() below; drop it so the buffer
+    // field is free to receive the agent's asynchronous response, exactly like req_dispatch()
+    // does after building its own outgoing frame.
+    os_free(node->buffer);
+    node->buffer = NULL;
+    node->length = 0;
+
+    w_mutex_lock(&mutex_table);
+    add_result = OSHash_Add(req_table, counter_s, node);
+    w_mutex_unlock(&mutex_table);
+
+    if (add_result != 2) {
+        merror("req_send_and_wait(): OSHash_Add() failed for counter '%s'.", counter_s);
+        req_free(node);
+        return -1;
+    }
+
+    ploff = strlen(CONTROL_HEADER) + strlen(HC_REQUEST) + strlen(counter_s) + 1;
+    os_malloc(ploff + length + 1, full_payload);
+    snprintf(full_payload, ploff + 1, CONTROL_HEADER HC_REQUEST "%s ", counter_s);
+    memcpy(full_payload + ploff, payload, length);
+    full_payload[ploff + length] = '\0';
+
+    w_mutex_lock(&node->mutex);
+
+    if (send_msg(agent_id, full_payload, ploff + length) < 0) {
+        merror("req_send_and_wait(): cannot send request to agent '%s'.", agent_id);
+    } else {
+        gettimeofday(&now, NULL);
+        timeout.tv_sec = now.tv_sec + timeout_sec;
+        timeout.tv_nsec = now.tv_usec * 1000;
+
+        if (pthread_cond_timedwait(&node->available, &node->mutex, &timeout) == 0 && node->buffer) {
+            os_strdup(node->buffer, *response);
+            retval = 0;
+        } else {
+            mdebug1("req_send_and_wait(): timeout waiting for response from agent '%s' (counter '%s').", agent_id, counter_s);
+        }
+    }
+
+    w_mutex_unlock(&node->mutex);
+
+    w_mutex_lock(&mutex_table);
+    if (!OSHash_Delete(req_table, counter_s)) {
+        merror("req_send_and_wait(): OSHash_Delete(): no such key.");
+    }
+    w_mutex_unlock(&mutex_table);
+
+    req_free(node);
+    os_free(full_payload);
+
+    return retval;
+}
+
+// Save request data (ack or response) sent by an agent. Return 0 on success or -1 on error.
+int req_save(const char * agent_id, const char * counter, const char * buffer, size_t length) {
     req_node_t * node;
     int retval = 0;
 
@@ -245,7 +324,18 @@ int req_save(const char * counter, const char * buffer, size_t length) {
     w_mutex_lock(&mutex_table);
 
     if (node = OSHash_Get(req_table, counter), node) {
-        req_update(node, buffer, length);
+        // A request is answered by the agent it was sent to. The counter alone names the request,
+        // and every agent can send any counter.
+        w_mutex_lock(&node->mutex);
+        const bool from_target = node->agent_id && agent_id && strcmp(node->agent_id, agent_id) == 0;
+        w_mutex_unlock(&node->mutex);
+
+        if (from_target) {
+            req_update(node, buffer, length);
+        } else {
+            mdebug1("Request counter (%s) was not sent to agent '%s'. Ignoring its answer.", counter, agent_id ? agent_id : "");
+            retval = -1;
+        }
     } else {
         mdebug1("Request counter (%s) not found. Duplicated message?", counter);
         retval = -1;

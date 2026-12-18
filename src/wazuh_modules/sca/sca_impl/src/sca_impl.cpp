@@ -5,6 +5,7 @@
 #include <sca_policy.hpp>
 #include <sca_policy_loader.hpp>
 #include <sca_sync_manager.hpp>
+#include "defer.hpp"
 
 #include <dbsync.hpp>
 #include <filesystem_wrapper.hpp>
@@ -18,8 +19,10 @@
 #include "agent_sync_protocol_types.hpp"
 #include "logging_helper.hpp"
 #include "hashHelper.h"
+#include "stringHelper.h"
 #include "sca.h"
 #include "schemaValidator.hpp"
+#include "wazuhCommon.hpp"
 
 // Static member definitions
 int (*SecurityConfigurationAssessment::s_wmExecFunc)(char*, char**, int*, int, const char*) = nullptr;
@@ -65,6 +68,22 @@ constexpr auto METADATA_SQL_STATEMENT
 
 constexpr auto SCA_LAST_INTEGRITY_CHECK_METADATA_KEY {"last_integrity_check"};
 constexpr auto SCA_FIRST_SYNC_COMPLETED_METADATA_KEY {"first_sync_completed"};
+// Persists across restarts, independent of first_sync_completed: whether SCA
+// has ever completed a full scan. Its absence IS "a scan is still owed" --
+// checked so a scan_on_start scan that got interrupted (issue 38428: the
+// Windows startup/shutdown race, or being paused right at the first
+// opportunity) is retried on the next chance instead of silently waiting a
+// full <interval>.
+constexpr auto SCA_FIRST_SCAN_COMPLETED_METADATA_KEY {"first_scan_completed"};
+// The agent id whose manager-side copy of this module's data is the one first_sync_completed
+// refers to. Absence means "never recorded" and is adopted without resyncing -- which is what
+// keeps an in-place upgrade of an existing fleet from making every agent resync at once. Stored
+// as a number: OS_IsValidID() has already rejected anything but at most 8 digits by the time an
+// id reaches client.keys, so it fits the INTEGER column the table already has.
+constexpr auto SCA_SYNCED_AGENT_ID_METADATA_KEY {"synced_agent_id"};
+// How long the identity resend waits for Run() to apply the document limits before giving the
+// cycle up; the sync thread's next identity poll tries again.
+constexpr std::chrono::seconds RUN_INITIALIZED_WAIT {30};
 
 SecurityConfigurationAssessment::SecurityConfigurationAssessment(std::string dbPath,
                                                                  std::shared_ptr<IDBSync> dbSync,
@@ -121,7 +140,14 @@ void SecurityConfigurationAssessment::Run()
         return;
     }
 
-    m_keepRunning = true;
+    {
+        // Sharing m_pauseMutex with quiesce()'s own m_keepRunning write closes
+        // a TOCTOU: without it, a quiesce() landing between this reset and the
+        // loop's first check below could still be overwritten back to true by
+        // this line racing it (issue 38428, code-map.md §3 row 2).
+        std::lock_guard<std::mutex> lock(m_pauseMutex);
+        m_keepRunning = true;
+    }
 
     // Reset sync protocol stop flag to allow restarting operations
     if (m_spSyncProtocol)
@@ -129,14 +155,38 @@ void SecurityConfigurationAssessment::Run()
         m_spSyncProtocol->reset();
     }
 
+    // The identity resend waits for the document limits below (see checkAgentIdentity()). Closed
+    // again for a restarted Run(), and opened on every way out, a throw included: once Run() is
+    // gone nothing else demotes rows, and a waiter must not sit out its whole timeout for it.
+    {
+        std::lock_guard<std::mutex> lock(m_pauseMutex);
+        m_runInitialized.store(false);
+    }
+
+    DEFER([this]()
+    {
+        std::lock_guard<std::mutex> lock(m_pauseMutex);
+        m_runInitialized.store(true);
+        m_pauseCv.notify_all();
+    });
+
     LoggingHelper::getInstance().log(LOG_DEBUG, "SCA module running.");
 
     refreshFirstSyncCompletedState();
+    refreshFirstScanCompletedState();
 
     if (m_syncManager)
     {
         const auto limitResult = m_syncManager->initialize();
         handleLimitEvents(limitResult.demotedIds, limitResult.promotedIds);
+    }
+
+    // From here on a resync reads settled rows; see checkAgentIdentity(). The DEFER above covers a
+    // Run() that throws before getting here.
+    {
+        std::lock_guard<std::mutex> lock(m_pauseMutex);
+        m_runInitialized.store(true);
+        m_pauseCv.notify_all();
     }
 
     // Reset the in-memory scan-completed flag only when the first sync has not yet happened.
@@ -180,10 +230,31 @@ void SecurityConfigurationAssessment::Run()
         }
     };
 
+    // A scan_on_start scan that gets interrupted before it runs (issue 38428)
+    // must not be silent, and must not just be lost until the next full
+    // <interval> -- log it, once, right where each early exit happens.
+    auto logSkippedFirstScanIfNeeded = [this]()
+    {
+        if (m_scanOnStart && !m_firstScanCompleted.load())
+        {
+            LoggingHelper::getInstance().log(LOG_DEBUG,
+                                             "SCA module stopped before its scan_on_start scan could run; "
+                                             "will retry automatically on the next opportunity.");
+        }
+    };
+
     while (m_keepRunning)
     {
-        // If scan on start is enabled and this is the first iteration, scan immediately
-        // Otherwise, wait for the scan interval before scanning
+        // Scan immediately if scan_on_start is enabled and no real scan has
+        // completed yet this run -- whether this is the very first iteration,
+        // or a scan_on_start scan is still owed after being interrupted one or
+        // more times by a pause/resume cycle (issue 38428) -- otherwise wait
+        // for the interval before scanning. Deliberately NOT gated on the
+        // persisted m_firstScanCompleted: that marker is write-once for the
+        // installation's whole lifetime, so on any agent already past its
+        // first-ever scan it would make this condition permanently true and
+        // silently swallow the retry for a scan_on_start dropped by a later
+        // interruption, waiting the full interval instead (issue 38428).
         if (!m_scanOnStart || !firstScan)
         {
             std::unique_lock<std::mutex> lock(m_mutex);
@@ -192,6 +263,7 @@ void SecurityConfigurationAssessment::Run()
 
         if (!m_keepRunning)
         {
+            logSkippedFirstScanIfNeeded();
             return;
         }
 
@@ -200,7 +272,20 @@ void SecurityConfigurationAssessment::Run()
         {
             // LCOV_EXCL_START
             LoggingHelper::getInstance().log(LOG_DEBUG, "SCA scanning paused, skipping scan iteration");
-            firstScan = false;  // Clear first scan flag even when paused
+            // firstScan is deliberately left untouched here: no scan actually ran, so a
+            // scan_on_start attempt interrupted by a pause is still owed once resumed
+            // (issue 38428). It is only cleared below, after policy->Run() actually
+            // completes.
+
+            // Block here instead of looping straight back to the top: the wait above is
+            // skipped whenever a scan_on_start scan is still owed (issue 38428), so a pause
+            // landing in exactly that window would otherwise busy-spin this thread at 100%
+            // CPU -- m_paused and firstScan both stay true, so the loop condition above
+            // never becomes true on its own. resume() only calls
+            // m_cv.notify_one(), so waiting on the same condition variable here is what
+            // actually wakes this back up promptly once coordination clears.
+            std::unique_lock<std::mutex> pauseLock(m_mutex);
+            m_cv.wait(pauseLock, [this] { return !m_paused.load() || !m_keepRunning.load(); });
             continue;
             // LCOV_EXCL_STOP
         }
@@ -212,6 +297,13 @@ void SecurityConfigurationAssessment::Run()
 
         // Mark scan as in progress
         setScanInProgress(true);
+
+        // Cleared on every way out of this iteration, an exception included: pause() waits for it with no
+        // timeout, so a flag left set would block it for good.
+        DEFER([&setScanInProgress]()
+        {
+            setScanInProgress(false);
+        });
 
         // Load policies on each run iteration
         // *INDENT-OFF*
@@ -257,6 +349,7 @@ void SecurityConfigurationAssessment::Run()
             // LCOV_EXCL_START
             // Mark scan as complete before returning
             setScanInProgress(false);
+            logSkippedFirstScanIfNeeded();
             return;
             // LCOV_EXCL_STOP
         }
@@ -286,11 +379,22 @@ void SecurityConfigurationAssessment::Run()
                 // LCOV_EXCL_START
                 // Mark scan as complete before returning
                 setScanInProgress(false);
+                logSkippedFirstScanIfNeeded();
                 return;
                 // LCOV_EXCL_STOP
             }
 
-            policy->Run(reportCheckResult);
+            // A policy that fails during its scan must not stop the other policies, the periodic scans or the
+            // synchronization: log it and continue with the next one.
+            try
+            {
+                policy->Run(reportCheckResult);
+            }
+            catch (const std::exception& e)
+            {
+                LoggingHelper::getInstance().log(LOG_ERROR,
+                                                 "Scan of policy '" + policy->GetId() + "' stopped: " + e.what());
+            }
         }
 
         firstScan = false;
@@ -300,6 +404,16 @@ void SecurityConfigurationAssessment::Run()
         // Mark scan as complete
         setScanInProgress(false);
 
+        // A full scan has now genuinely completed at least once: persist that
+        // (once) so a future interrupted scan_on_start attempt knows a first
+        // scan was never lost, and so this one -- if it was the delayed retry
+        // of one -- isn't retried again (issue 38428).
+        if (!m_firstScanCompleted.load())
+        {
+            updateMetadataValue(SCA_FIRST_SCAN_COMPLETED_METADATA_KEY, 1);
+            m_firstScanCompleted.store(true);
+        }
+
         // Signal that a full scan iteration has completed. Only written until the first
         // sync completes — after that the sync thread no longer polls this flag.
         if (!m_firstSyncCompleted.load())
@@ -307,6 +421,8 @@ void SecurityConfigurationAssessment::Run()
             m_scanCompleted.store(Utils::getSecondsFromEpoch());
         }
     }
+
+    logSkippedFirstScanIfNeeded();
 }
 
 void SecurityConfigurationAssessment::Setup(bool enabled,
@@ -468,14 +584,14 @@ std::string SecurityConfigurationAssessment::calculateSyncedChecksChecksum()
     Utils::HashData hash(Utils::HashType::Sha1);
     hash.update(concatenatedChecksums.c_str(), concatenatedChecksums.length());
     const std::vector<unsigned char> hashResult = hash.hash();
-    return Utils::asciiToHex(hashResult);
+    return wazuh::hex_encode(hashResult.data(), hashResult.size());
 }
 
 // LCOV_EXCL_START
 
 // Sync protocol methods implementation
-void SecurityConfigurationAssessment::initSyncProtocol(const std::string& moduleName, const std::string& syncDbPath, MQ_Functions mqFuncs, std::chrono::seconds syncEndDelay,
-                                                       std::chrono::seconds timeout, unsigned int retries, size_t maxEps, std::chrono::seconds integrityInterval)
+void SecurityConfigurationAssessment::initSyncProtocol(const std::string& moduleName, const std::string& syncDbPath,
+                                                       std::chrono::seconds integrityInterval)
 {
     auto logger_func = [](modules_log_level_t level, const std::string & msg)
     {
@@ -488,7 +604,7 @@ void SecurityConfigurationAssessment::initSyncProtocol(const std::string& module
             // Publish under the exclusive lock: wcom queries can arrive while the module
             // is still starting up, and they read the pointer under the shared lock.
             std::unique_lock<std::shared_mutex> lock(m_resourcesMutex);
-            m_spSyncProtocol = std::make_shared<AgentSyncProtocol>(moduleName, syncDbPath, mqFuncs, logger_func, syncEndDelay, timeout, retries, maxEps, nullptr);
+            m_spSyncProtocol = std::make_shared<AgentSyncProtocol>(moduleName, syncDbPath, logger_func);
         }
         LoggingHelper::getInstance().log(LOG_DEBUG, "SCA sync protocol initialized successfully with database: " + syncDbPath);
 
@@ -536,6 +652,18 @@ bool SecurityConfigurationAssessment::syncModule(Mode mode)
             return false;
         }
 
+        if (m_flushInProgress.load())
+        {
+            LoggingHelper::getInstance().log(LOG_DEBUG, "SCA sync skipped - flush in progress");
+            return false;
+        }
+
+        if (m_recoveryInProgress.load())
+        {
+            LoggingHelper::getInstance().log(LOG_DEBUG, "SCA sync skipped - DataClean in progress");
+            return false;
+        }
+
         if (!m_spSyncProtocol)
         {
             return false;
@@ -548,6 +676,24 @@ bool SecurityConfigurationAssessment::syncModule(Mode mode)
     // Log
     LoggingHelper::getInstance().log(LOG_INFO, "Starting SCA synchronization.");
 
+    // Before deciding snapshot-vs-delta, make sure the identity that decision is about
+    // has not changed underneath us. Runs inside the sync entry point so it cannot interleave
+    // with this module's own cycle, and it may complete the whole snapshot itself -- in which
+    // case first_sync_completed is already true below and the delta branch is the right one.
+    if (!checkAgentIdentity())
+    {
+        // Neither the resend nor a delta: a delta now would go out under an id the manager holds
+        // no baseline for. The next cycle, or the next identity poll, tries again.
+        {
+            std::lock_guard<std::mutex> lock(m_pauseMutex);
+            m_syncInProgress.store(false);
+            m_pauseCv.notify_all();
+        }
+
+        LoggingHelper::getInstance().log(LOG_DEBUG, "SCA synchronization postponed: the agent id change was not resent");
+        return false;
+    }
+
     refreshFirstSyncCompletedState();
 
     const bool firstSyncPending = !m_firstSyncCompleted.load();
@@ -559,7 +705,7 @@ bool SecurityConfigurationAssessment::syncModule(Mode mode)
         LoggingHelper::getInstance().log(
             LOG_DEBUG,
             "SCA first synchronization is pending. Sending a full snapshot after scan completion.");
-        result = synchronizeDatabaseSnapshot(false, "initial synchronization");
+        result = synchronizeDatabaseSnapshot(false, "initial synchronization").sync;
     }
     else
     {
@@ -584,38 +730,63 @@ bool SecurityConfigurationAssessment::syncModule(Mode mode)
 
     if (result.success)
     {
-        LoggingHelper::getInstance().log(LOG_INFO, "SCA synchronization finished successfully.");
+        // Success alone cannot tell "the manager took everything" from "there was
+        // nothing queued, so no session was opened". Both are fine outcomes, but only one of
+        // them means the manager has our data.
+        LoggingHelper::getInstance().log(LOG_INFO,
+                                         result.sentAnything
+                                         ? "SCA synchronization finished successfully."
+                                         : "SCA synchronization finished: nothing to send.");
     }
     else
     {
-        if (result.stopped || !m_keepRunning.load())
-        {
-            // Not a real failure: the sync was aborted because the module is stopping.
-            // Report it as an expected event, not a WARNING.
-            LoggingHelper::getInstance().log(LOG_INFO, "SCA synchronization aborted: the module is stopping.");
-        }
-        else if (result.managerNotReady && result.consecutiveFailures <= SYNC_MANAGER_NOT_READY_TOLERANCE)
-        {
-            // The manager is not ready for this agent yet, mostly right after a restart, and the sync
-            // has not failed enough times in a row to suspect it will not clear. Not a WARNING yet.
-            LoggingHelper::getInstance().log(LOG_INFO, "SCA synchronization deferred: " + result.failureReason +
-                                             " Will retry next cycle.");
-        }
-        else if (result.managerNotReady)
-        {
-            // The manager has not been ready for several cycles in a row: this is no longer a restart
-            // hiccup, so it must stay visible.
-            LoggingHelper::getInstance().log(LOG_WARNING, "SCA synchronization failed " +
-                                             std::to_string(result.consecutiveFailures) + " times in a row: " +
-                                             result.failureReason);
-        }
-        else
-        {
-            LoggingHelper::getInstance().log(LOG_WARNING, "SCA synchronization failed" + (result.failureReason.empty() ? "." : ": " + result.failureReason));
-        }
+        logSyncFailure(result, "synchronization");
     }
 
     return result.success;
+}
+
+void SecurityConfigurationAssessment::logSyncFailure(const SyncModuleResult& result, const std::string& operationLabel,
+                                                     modules_log_level_t genericFailureLevel,
+                                                     const std::optional<std::string>& retryNote)
+{
+    const std::string failureRetry = retryNote ? " " + *retryNote : "";
+
+    if (result.stopped || !m_keepRunning.load())
+    {
+        // Not a real failure: the operation was aborted because the module is stopping.
+        // Report it as an expected event, not a WARNING.
+        LoggingHelper::getInstance().log(LOG_INFO, "SCA " + operationLabel + " aborted: the module is stopping.");
+    }
+    else if (result.awaitingPrerequisite)
+    {
+        // Not a real failure either: the manager hasn't synchronized this agent's groups yet,
+        // most commonly right after enrollment/restart. Expected to clear on its own.
+        LoggingHelper::getInstance().log(LOG_INFO, "SCA " + operationLabel + " deferred: " + result.failureReason);
+    }
+    else if ((result.managerNotReady || result.localTransportUnavailable) &&
+             result.consecutiveFailures <= SYNC_MANAGER_NOT_READY_TOLERANCE)
+    {
+        // Either the manager is not ready for this agent yet, or the local sync intake itself
+        // isn't reachable yet -- both mostly right after a restart -- and the operation has not
+        // failed enough times in a row to suspect it will not clear. Not a WARNING yet.
+        LoggingHelper::getInstance().log(LOG_INFO, "SCA " + operationLabel + " deferred: " + result.failureReason +
+                                         " " + retryNote.value_or("Will retry next cycle."));
+    }
+    else if (result.managerNotReady || result.localTransportUnavailable)
+    {
+        // Neither condition has cleared for several cycles in a row: this is no longer a restart
+        // hiccup, so it must stay visible.
+        LoggingHelper::getInstance().log(LOG_WARNING, "SCA " + operationLabel + " failed " +
+                                         std::to_string(result.consecutiveFailures) + " times in a row: " +
+                                         result.failureReason + failureRetry);
+    }
+    else
+    {
+        LoggingHelper::getInstance().log(genericFailureLevel, "SCA " + operationLabel + " failed" +
+                                         (result.failureReason.empty() ? "." : ": " + result.failureReason) +
+                                         failureRetry);
+    }
 }
 
 void SecurityConfigurationAssessment::persistDifference(const std::string& id, Operation operation, const std::string& index, const std::string& data, uint64_t version)
@@ -667,7 +838,7 @@ bool SecurityConfigurationAssessment::notifyDataClean(const std::vector<std::str
 
     if (m_spSyncProtocol)
     {
-        return m_spSyncProtocol->notifyDataClean(indices);
+        return m_spSyncProtocol->notifyDataClean(indices).success;
     }
 
     return false;
@@ -845,6 +1016,39 @@ int SecurityConfigurationAssessment::executeFlushSync()
         return 0;  // Not an error - just nothing to flush
     }
 
+    // Never overlap a synchronization of the sync thread's. agent-info flushes right after a
+    // re-enrollment, which is also when the sync thread resends the whole snapshot, and that
+    // snapshot's DataClean has no session guard in the sync protocol: overlapping this session it
+    // would clear the queue this flush is still sending. So the flush waits for a sync already
+    // running, or for a recovery DataClean (m_recoveryInProgress) for the same reason, and
+    // syncModule() and the integrity check stand back while the flush runs. A flag
+    // of its own rather than m_syncInProgress: pause() waits for that one, and agent-info resumes
+    // SCA while its flush is still running, so scans must not stay blocked behind it. agent-info
+    // polls the flush without a deadline, so waiting here only delays its version handover.
+    {
+        std::unique_lock<std::mutex> lock(m_pauseMutex);
+        m_pauseCv.wait(lock, [this]
+        {
+            return (!m_syncInProgress.load() && !m_recoveryInProgress.load()) || !m_keepRunning.load();
+        });
+
+        if (!m_keepRunning.load())
+        {
+            LoggingHelper::getInstance().log(LOG_DEBUG, "SCA flush aborted: the module is stopping");
+            return -1;
+        }
+
+        m_flushInProgress.store(true);
+    }
+
+    // Released on every path out, exceptions included.
+    DEFER([this]()
+    {
+        std::lock_guard<std::mutex> lock(m_pauseMutex);
+        m_flushInProgress.store(false);
+        m_pauseCv.notify_all();
+    });
+
     // Trigger immediate synchronization to flush pending messages
     SyncModuleResult result = m_spSyncProtocol->synchronizeModule(Mode::DELTA);
 
@@ -853,34 +1057,9 @@ int SecurityConfigurationAssessment::executeFlushSync()
         LoggingHelper::getInstance().log(LOG_DEBUG, "SCA flush completed successfully");
         return 0;
     }
-    else if (result.stopped || !m_keepRunning.load())
-    {
-        // Not a real failure: the flush sync was aborted because the module is stopping.
-        LoggingHelper::getInstance().log(LOG_INFO, "SCA flush aborted: the module is stopping.");
-        return -1;
-    }
-    else if (result.managerNotReady && result.consecutiveFailures <= SYNC_MANAGER_NOT_READY_TOLERANCE)
-    {
-        // The manager is not ready for this agent yet, mostly right after a restart, and the sync
-        // has not failed enough times in a row to suspect it will not clear. Not an error yet.
-        LoggingHelper::getInstance().log(LOG_INFO, "SCA flush deferred: " + result.failureReason +
-                                         " Will retry next cycle.");
-        return -1;
-    }
-    else if (result.managerNotReady)
-    {
-        // The manager has not been ready for several cycles in a row: this is no longer a restart
-        // hiccup, so it must stay visible.
-        LoggingHelper::getInstance().log(LOG_WARNING, "SCA flush failed " +
-                                         std::to_string(result.consecutiveFailures) + " times in a row: " +
-                                         result.failureReason);
-        return -1;
-    }
-    else
-    {
-        LoggingHelper::getInstance().log(LOG_ERROR, "SCA flush failed");
-        return -1;
-    }
+
+    logSyncFailure(result, "flush", LOG_ERROR);
+    return -1;
 }
 
 void SecurityConfigurationAssessment::resume()
@@ -1016,6 +1195,15 @@ std::string SecurityConfigurationAssessment::query(const std::string& jsonQuery)
                 response["data"]["module"] = "sca";
             }
         }
+        else if (command == "get_identity_changed")
+        {
+            response["error"] = 0;
+            response["message"] = "SCA identity change retrieved successfully";
+            response["data"]["action"] = "get_identity_changed";
+            response["data"]["module"] = "sca";
+            response["data"]["identity_changed"] = agentIdentityChangeState();
+            response["data"]["resync_attempts"] = m_identityResyncAttempts.load();
+        }
         else if (command == "get_scan_completed")
         {
             const int64_t scanCompleted = m_scanCompleted.load();
@@ -1075,10 +1263,49 @@ std::string SecurityConfigurationAssessment::query(const std::string& jsonQuery)
         else if (command == "check_integrity")
         {
             int64_t currentTime = Utils::getSecondsFromEpoch();
+            const bool intervalElapsed = integrityIntervalElapsed(currentTime);
 
-            if (integrityIntervalElapsed(currentTime))
+            // The recovery below sends a DataClean, which has no session guard in the sync
+            // protocol: beside a running flush it would reset that session and clear its queue. So
+            // it stands back from a flush, and a flush waits for it. Claimed under the mutex the
+            // flush checks it with, so the two never both start.
+            bool recoverySlotClaimed = false;
+
+            if (intervalElapsed)
+            {
+                std::lock_guard<std::mutex> lock(m_pauseMutex);
+
+                if (!m_flushInProgress.load() && !m_recoveryInProgress.load())
+                {
+                    m_recoveryInProgress.store(true);
+                    recoverySlotClaimed = true;
+                }
+            }
+
+            DEFER([this, recoverySlotClaimed]()
+            {
+                if (recoverySlotClaimed)
+                {
+                    std::lock_guard<std::mutex> lock(m_pauseMutex);
+                    m_recoveryInProgress.store(false);
+                    m_pauseCv.notify_all();
+                }
+            });
+
+            if (intervalElapsed && !recoverySlotClaimed)
+            {
+                // The check time is left alone, so the next cycle runs it.
+                LoggingHelper::getInstance().log(LOG_DEBUG, "SCA integrity check deferred - flush or DataClean in progress");
+                response["error"] = 0;
+                response["message"] = "Integrity check deferred: flush in progress";
+                response["data"]["module"] = "sca";
+                response["data"]["action"] = "check_integrity";
+                response["data"]["recovery_performed"] = false;
+            }
+            else if (intervalElapsed)
             {
                 LoggingHelper::getInstance().log(LOG_DEBUG, "Integrity interval elapsed, performing integrity check");
+                bool stampIntegrityCheck = true;
 
                 // Calculate local checksum
                 std::string checksum;
@@ -1104,12 +1331,59 @@ std::string SecurityConfigurationAssessment::query(const std::string& jsonQuery)
                 else
                 {
                     // Check with manager if recovery needed
-                    bool recoveryNeeded = checkIfRecoveryRequired(checksum);
+                    const auto check = checkIfRecoveryRequired(checksum);
 
-                    if (recoveryNeeded)
+                    if (check.status == IntegrityCheckStatus::NOT_CHECKED && (check.stopped || !m_keepRunning.load()))
                     {
+                        // Not a failed check: left unstamped, so it runs again after the restart.
+                        LoggingHelper::getInstance().log(
+                            LOG_INFO, "Integrity check for " + std::string(SCA_SYNC_INDEX) + " interrupted: module is stopping" +
+                            (check.mismatchUnconfirmed ? "; a checksum mismatch reported by the manager was not confirmed" : "") +
+                            ". It will be checked again after the restart.");
+                        stampIntegrityCheck = false;
+                        response["error"] = 1;
+                        response["message"] = "Integrity check interrupted: module is stopping";
+                        response["data"]["module"] = "sca";
+                        response["data"]["action"] = "check_integrity";
+                        response["data"]["recovery_performed"] = false;
+                    }
+                    else if (check.status == IntegrityCheckStatus::NOT_CHECKED)
+                    {
+                        // Sync-protocol reasons are full sentences; drop the trailing period inside the parentheses.
+                        const auto reason = Utils::rightTrim(check.failureReason, ".");
+
+                        LoggingHelper::getInstance().log(
+                            LOG_WARNING, "Integrity check could not be performed for " + std::string(SCA_SYNC_INDEX) + " (" + reason +
+                            (check.mismatchUnconfirmed ? ", after a checksum mismatch reported by the manager" : "") +
+                            "); it will be checked again in the next integrity_interval (" + integrityIntervalText() + ").");
+                        response["error"] = 1;
+                        response["message"] = "Integrity check could not be performed: " + check.failureReason;
+                        response["data"]["module"] = "sca";
+                        response["data"]["action"] = "check_integrity";
+                        response["data"]["recovery_performed"] = false;
+                    }
+                    else if (check.status == IntegrityCheckStatus::MISMATCH)
+                    {
+                        LoggingHelper::getInstance().log(LOG_INFO, "Checksum mismatch confirmed for " + std::string(SCA_SYNC_INDEX) +
+                                                         "; starting recovery (index cleanup and full resend).");
+
                         // Perform full recovery
-                        bool success = performRecovery();
+                        const auto outcome = performRecovery();
+                        const bool success = outcome == RecoveryOutcome::COMPLETED;
+
+                        if (success)
+                        {
+                            LoggingHelper::getInstance().log(LOG_INFO, "Recovery of index " + std::string(SCA_SYNC_INDEX) + " completed.");
+                        }
+                        else if (outcome == RecoveryOutcome::FAILED && !m_keepRunning.load())
+                        {
+                            // A confirmed mismatch whose recovery a stop cut short before the snapshot was
+                            // queued must not wait a whole integrity_interval: left unstamped, so it runs
+                            // again after the restart. Once queued, the next regular synchronization
+                            // delivers it, so the check is stamped as Syscollector and FIM do.
+                            stampIntegrityCheck = false;
+                        }
+
                         response["error"] = success ? 0 : 1;
                         response["message"] = success ? "Recovery completed successfully" : "Recovery failed";
                         response["data"]["module"] = "sca";
@@ -1127,8 +1401,12 @@ std::string SecurityConfigurationAssessment::query(const std::string& jsonQuery)
                     }
                 }
 
-                // Update last check time regardless of outcome
-                updateLastIntegrityCheckTime(currentTime);
+                // Stamped whatever the outcome -- a failed check or recovery is re-evaluated in the
+                // next integrity_interval -- except when a stop cut it short.
+                if (stampIntegrityCheck)
+                {
+                    updateLastIntegrityCheckTime(currentTime);
+                }
             }
             else
             {
@@ -1160,45 +1438,81 @@ std::string SecurityConfigurationAssessment::query(const std::string& jsonQuery)
 }
 
 // Recovery methods implementation
-bool SecurityConfigurationAssessment::checkIfRecoveryRequired(const std::string& checksum)
+IntegrityCheckResult SecurityConfigurationAssessment::checkIfRecoveryRequired(const std::string& checksum)
 {
+    IntegrityCheckResult notChecked;
+
     if (!m_spSyncProtocol)
     {
         LoggingHelper::getInstance().log(LOG_DEBUG, "Sync protocol not initialized, cannot check recovery status");
-        return false;
+        notChecked.failureReason = "Sync protocol not initialized.";
+        return notChecked;
     }
 
     LoggingHelper::getInstance().log(LOG_DEBUG, "Checking with manager if recovery required");
 
     try
     {
-        // Use AgentSyncProtocol::requiresFullSync
-        // Note: returns true only if manager explicitly reports checksum mismatch
-        // Returns false for: success (checksums match) OR communication errors
-        // The sync protocol logs detailed messages for each case
-        bool needsRecovery = m_spSyncProtocol->requiresFullSync(SCA_SYNC_INDEX, checksum);
+        auto result = m_spSyncProtocol->requiresFullSync(SCA_SYNC_INDEX, checksum);
 
-        if (needsRecovery)
+        if (result.status == IntegrityCheckStatus::MISMATCH)
         {
             LoggingHelper::getInstance().log(LOG_DEBUG, "Checksum mismatch detected, full recovery required");
         }
 
-        return needsRecovery;
+        return result;
     }
     catch (const std::exception& err)
     {
         LoggingHelper::getInstance().log(LOG_ERROR, "Error checking recovery status: " + std::string(err.what()));
-        return false;
+        notChecked.failureReason = "Error checking recovery status: " + std::string(err.what());
+        return notChecked;
     }
 }
 
-bool SecurityConfigurationAssessment::performRecovery()
+std::string SecurityConfigurationAssessment::integrityIntervalText() const
 {
-    return synchronizeDatabaseSnapshot(true, "recovery").success;
+    const auto seconds = m_integrityInterval.count();
+
+    if (seconds != 0 && seconds % 3600 == 0)
+    {
+        return std::to_string(seconds / 3600) + "h";
+    }
+
+    if (seconds != 0 && seconds % 60 == 0)
+    {
+        return std::to_string(seconds / 60) + "m";
+    }
+
+    return std::to_string(seconds) + "s";
 }
 
-SyncModuleResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(bool increaseVersions, const std::string& syncReason)
+RecoveryOutcome SecurityConfigurationAssessment::performRecovery()
 {
+    const auto [result, queued] = synchronizeDatabaseSnapshot(true, "recovery");
+
+    if (result.success)
+    {
+        return RecoveryOutcome::COMPLETED;
+    }
+
+    // Unlike syncModule(), performRecovery() has no periodic-cycle caller to log this for it
+    // (it runs on demand from the check_integrity command), so it must log its own outcome. (#38579)
+    // Once the index is cleared the snapshot is already queued, and the next regular
+    // synchronization delivers it; only a recovery that failed before that waits for the next
+    // integrity_interval.
+    logSyncFailure(result, "recovery", LOG_WARNING,
+                   queued ? std::string("The queued checks will be delivered by the next regular synchronization.")
+                   : "It will be retried in the next integrity_interval (" + integrityIntervalText() + ").");
+
+    return queued ? RecoveryOutcome::QUEUED : RecoveryOutcome::FAILED;
+}
+
+SnapshotSyncResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(bool increaseVersions,
+                                                                                const std::string& syncReason)
+{
+    bool queued = false;
+
     LoggingHelper::getInstance().log(LOG_DEBUG, "Starting SCA " + syncReason + " full synchronization");
 
     try
@@ -1206,13 +1520,13 @@ SyncModuleResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(bo
         if (!m_dBSync)
         {
             LoggingHelper::getInstance().log(LOG_ERROR, "DBSync is null, cannot synchronize SCA snapshot");
-            return {false, {}};
+            return {{false, {}}, false};
         }
 
         if (!m_spSyncProtocol)
         {
             LoggingHelper::getInstance().log(LOG_DEBUG, "Sync protocol not initialized, cannot synchronize SCA snapshot");
-            return {false, {}};
+            return {{false, {}}, false};
         }
 
         if (increaseVersions)
@@ -1244,7 +1558,25 @@ SyncModuleResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(bo
             LOG_DEBUG,
             "Retrieved " + std::to_string(checks.size()) + " synced checks from database for SCA " + syncReason);
 
-        m_spSyncProtocol->clearInMemoryData();
+        // Clear the manager's index before resending: a full-replace sync is now a
+        // DataClean followed by a DELTA sync of the fresh snapshot, never Mode::FULL (which
+        // used to make the manager unconditionally deleteByQuery over a byte-capped/truncated
+        // payload and could permanently drop whatever didn't fit in that one session).
+        // trackConsecutiveFailures=true: this DataClean is part of the periodic sync/recovery cycle,
+        // so its outcome should feed the same manager-not-ready streak synchronizeModule() relies on.
+        SyncModuleResult dataCleanResult = m_spSyncProtocol->notifyDataClean({SCA_SYNC_INDEX}, Option::SYNC, true);
+
+        if (!dataCleanResult.success)
+        {
+            // Transient sync failure (manager not ready yet / communication issue) clearing the
+            // index before a full resync -- most commonly right after an agent restart, before the
+            // manager can serve this agent again. The caller (syncModule() or performRecovery())
+            // emits the single WARNING, with tolerance for manager-not-ready hiccups, same policy as
+            // the DELTA sync failure below. (#36724, #38579)
+            LoggingHelper::getInstance().log(
+                LOG_DEBUG, "Failed to clear SCA index before " + syncReason + "; will retry later");
+            return {std::move(dataCleanResult), false};
+        }
 
         for (const auto& check : checks)
         {
@@ -1265,7 +1597,19 @@ SyncModuleResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(bo
                 continue;
             }
 
-            nlohmann::json statefulMessage = sca::recovery::buildStatefulMessage(check, policy);
+            std::string payload;
+
+            try
+            {
+                payload = sca::recovery::buildStatefulMessage(check, policy).dump();
+            }
+            catch (const std::exception& err)
+            {
+                LoggingHelper::getInstance().log(
+                    LOG_ERROR,
+                    "Skipping SCA " + syncReason + " event for check " + checkId + ": " + err.what());
+                continue;
+            }
 
             auto& validatorFactory = SchemaValidator::SchemaValidatorFactory::getInstance();
             bool shouldPersist = true;
@@ -1276,7 +1620,7 @@ SyncModuleResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(bo
 
                 if (validator)
                 {
-                    auto validationResult = validator->validate(statefulMessage.dump());
+                    auto validationResult = validator->validate(payload);
 
                     if (!validationResult.isValid)
                     {
@@ -1290,7 +1634,7 @@ SyncModuleResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(bo
                         }
 
                         LoggingHelper::getInstance().log(LOG_ERROR, errorMsg);
-                        LoggingHelper::getInstance().log(LOG_ERROR, "Raw event that failed validation: " + statefulMessage.dump());
+                        LoggingHelper::getInstance().log(LOG_ERROR, "Raw event that failed validation: " + payload);
                         LoggingHelper::getInstance().log(LOG_DEBUG, "Skipping invalid SCA snapshot event for check " + checkId);
                         shouldPersist = false;
                     }
@@ -1310,22 +1654,25 @@ SyncModuleResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(bo
                 Utils::HashData hash(Utils::HashType::Sha1);
                 hash.update(baseId.c_str(), baseId.length());
                 const std::vector<unsigned char> hashResult = hash.hash();
-                std::string hashedId = Utils::asciiToHex(hashResult);
+                std::string hashedId = wazuh::hex_encode(hashResult.data(), hashResult.size());
 
-                m_spSyncProtocol->persistDifferenceInMemory(
+                m_spSyncProtocol->persistDifference(
                     hashedId,
                     Operation::CREATE,
                     SCA_SYNC_INDEX,
-                    statefulMessage.dump(),
+                    payload,
                     check["version"].get<uint64_t>()
                 );
 
-                LoggingHelper::getInstance().log(LOG_DEBUG_VERBOSE, "Stateful event queued: " + statefulMessage.dump());
+                LoggingHelper::getInstance().log(LOG_DEBUG_VERBOSE, "Stateful event queued: " + payload);
             }
         }
 
         LoggingHelper::getInstance().log(LOG_DEBUG, "Triggering full synchronization for SCA " + syncReason);
-        SyncModuleResult result = m_spSyncProtocol->synchronizeModule(Mode::FULL);
+
+        queued = true;
+
+        SyncModuleResult result = m_spSyncProtocol->synchronizeModule(Mode::DELTA);
 
         if (result.success)
         {
@@ -1338,12 +1685,12 @@ SyncModuleResult SecurityConfigurationAssessment::synchronizeDatabaseSnapshot(bo
             LoggingHelper::getInstance().log(LOG_DEBUG, "SCA " + syncReason + " failed");
         }
 
-        return result;
+        return {std::move(result), queued};
     }
     catch (const std::exception& err)
     {
         LoggingHelper::getInstance().log(LOG_ERROR, "Error during SCA " + syncReason + ": " + std::string(err.what()));
-        return {false, {}};
+        return {{false, {}}, queued};
     }
 }
 
@@ -1393,6 +1740,150 @@ void SecurityConfigurationAssessment::refreshFirstSyncCompletedState()
     if (getMetadataValue(SCA_FIRST_SYNC_COMPLETED_METADATA_KEY, firstSyncCompleted))
     {
         m_firstSyncCompleted.store(firstSyncCompleted > 0);
+    }
+}
+
+SecurityConfigurationAssessment::AgentIdentity SecurityConfigurationAssessment::readAgentIdentity(long& currentId,
+                                                                                                  int64_t& syncedId)
+{
+    currentId = AgentSyncProtocol::currentAgentId();
+    syncedId = 0;
+
+    if (currentId == 0)
+    {
+        // Nothing published yet. "Unknown" -- an unavailable provider, or one still holding the
+        // previous id, must never read as a new identity.
+        return AgentIdentity::Unknown;
+    }
+
+    if (!getMetadataValue(SCA_SYNCED_AGENT_ID_METADATA_KEY, syncedId))
+    {
+        // The read itself failed -- a busy database, not an answer. Adopting here would be the
+        // worst outcome available: a single transient failure in the window right after a
+        // re-enrollment would record the new id as already synchronized and suppress the resync
+        // permanently. Treat it like an unknown id and try again next cycle.
+        return AgentIdentity::Unknown;
+    }
+
+    if (syncedId == 0)
+    {
+        // Read cleanly, and nothing recorded: a clean install, or a database from before this
+        // marker existed. The caller adopts it and resyncs nothing -- on a clean install
+        // first_sync_completed is absent too and the ordinary snapshot covers it, and on an
+        // upgraded agent the manager's copy is exactly the one this agent has been maintaining
+        // all along.
+        return AgentIdentity::Unrecorded;
+    }
+
+    return syncedId == currentId ? AgentIdentity::Unchanged : AgentIdentity::Changed;
+}
+
+bool SecurityConfigurationAssessment::checkAgentIdentity()
+{
+    long currentId = 0;
+    int64_t syncedId = 0;
+    const auto identity = readAgentIdentity(currentId, syncedId);
+
+    if (identity == AgentIdentity::Unrecorded)
+    {
+        updateMetadataValue(SCA_SYNCED_AGENT_ID_METADATA_KEY, currentId);
+        return true;
+    }
+
+    if (identity != AgentIdentity::Changed)
+    {
+        return true;
+    }
+
+    // The sync thread starts before Run(), and asks about the id right away: wait until Run() has
+    // applied the document limits, or the snapshot could send rows that are about to be demoted.
+    // Bounded, since this runs holding m_syncInProgress, which pause() waits for: a Run() that
+    // never gets there (it threw, or returned early) must not keep the slot taken for good.
+    {
+        std::unique_lock<std::mutex> lock(m_pauseMutex);
+        m_pauseCv.wait_for(lock, RUN_INITIALIZED_WAIT, [this]
+        {
+            return m_runInitialized.load() || !m_keepRunning.load();
+        });
+    }
+
+    if (!m_keepRunning.load() || !m_runInitialized.load())
+    {
+        return false;
+    }
+
+    m_identityResyncAttempts.fetch_add(1);
+
+    LoggingHelper::getInstance().log(
+        LOG_INFO,
+        "SCA was last synchronized as agent " + std::to_string(syncedId) + ", now running as agent " +
+        std::to_string(currentId) + ". Resending a full snapshot.");
+
+    // increaseVersions stays false: the manager builds indexer document ids as
+    // clusterName_agentId_id, so under a new identity every document this snapshot writes is one
+    // the indexer has never seen and there is nothing of ours left to outrank. Recovery needs
+    // true only because it is repairing documents written under this same id, where the stale
+    // versions really are present.
+    const auto result = synchronizeDatabaseSnapshot(false, "agent id change").sync;
+
+    if (!result.success || !m_keepRunning.load())
+    {
+        // Leave both markers untouched so this re-fires next cycle. Recording it now would
+        // claim the manager holds data it never received -- and on shutdown the snapshot is
+        // cut short rather than finished. Nor does a delta follow: it would go out under an id
+        // the manager holds no baseline for.
+        if (!result.success && m_keepRunning.load())
+        {
+            logSyncFailure(result, "agent id change resync");
+        }
+
+        return false;
+    }
+
+    // Advanced together, and only here: synchronizeDatabaseSnapshot() reports success only
+    // after the manager accepted the DataClean, so this cannot record a cycle that never
+    // reached it. Gating on a plain sync result would, since an empty queue reports success
+    // without opening a session at all.
+    updateMetadataValue(SCA_SYNCED_AGENT_ID_METADATA_KEY, currentId);
+    updateMetadataValue(SCA_FIRST_SYNC_COMPLETED_METADATA_KEY, Utils::getSecondsFromEpoch());
+    m_firstSyncCompleted.store(true);
+    return true;
+}
+
+int SecurityConfigurationAssessment::agentIdentityChangeState()
+{
+    // Without a sync protocol syncModule() returns before checkAgentIdentity(), so a change would
+    // never be acted on and the sync thread would wake for it every poll period.
+    if (!m_spSyncProtocol)
+    {
+        return -1;
+    }
+
+    long currentId = 0;
+    int64_t syncedId = 0;
+
+    switch (readAgentIdentity(currentId, syncedId))
+    {
+        case AgentIdentity::Changed:
+            return 1;
+
+        case AgentIdentity::Unknown:
+            return -1;
+
+        case AgentIdentity::Unrecorded:
+        case AgentIdentity::Unchanged:
+        default:
+            return 0;
+    }
+}
+
+void SecurityConfigurationAssessment::refreshFirstScanCompletedState()
+{
+    int64_t firstScanCompleted = 0;
+
+    if (getMetadataValue(SCA_FIRST_SCAN_COMPLETED_METADATA_KEY, firstScanCompleted))
+    {
+        m_firstScanCompleted.store(firstScanCompleted > 0);
     }
 }
 
@@ -1460,7 +1951,12 @@ bool SecurityConfigurationAssessment::updateMetadataValue(const std::string& key
 int64_t SecurityConfigurationAssessment::getLastIntegrityCheckTime()
 {
     int64_t timestamp = 0;
-    getMetadataValue(SCA_LAST_INTEGRITY_CHECK_METADATA_KEY, timestamp);
+
+    if (!getMetadataValue(SCA_LAST_INTEGRITY_CHECK_METADATA_KEY, timestamp))
+    {
+        LoggingHelper::getInstance().log(LOG_WARNING, "Failed to get last integrity check time from metadata");
+    }
+
     return timestamp;
 }
 
@@ -1606,27 +2102,24 @@ bool SecurityConfigurationAssessment::handleAllPoliciesRemoved()
         return false;
     }
 
-    // Wait for any in-progress sync to complete before sending DataClean.
-    // We must lock m_pauseMutex BEFORE checking m_syncInProgress to avoid TOCTOU race:
-    // Otherwise, sync could start between our check and the wait.
+    // Same reason as the integrity recovery: a flush must not start beside this DataClean. Held
+    // for each attempt, and on success until the databases are deleted, so a flush cannot resend
+    // the removed policies' queued rows after the DataClean. Released while a failed attempt
+    // waits to retry, so a flush is not held off for a whole scan interval.
+    bool recoverySlotHeld = false;
+
+    const auto releaseRecoverySlot = [this, &recoverySlotHeld]()
     {
-        std::unique_lock<std::mutex> lock(m_pauseMutex);
-
-        if (m_syncInProgress.load())
+        if (recoverySlotHeld)
         {
-            LoggingHelper::getInstance().log(LOG_DEBUG, "Waiting for sync to complete before DataClean...");
+            std::lock_guard<std::mutex> lock(m_pauseMutex);
+            m_recoveryInProgress.store(false);
+            recoverySlotHeld = false;
+            m_pauseCv.notify_all();
         }
+    };
 
-        m_pauseCv.wait(lock, [this] { return !m_syncInProgress.load() || !m_keepRunning; });
-
-        if (!m_keepRunning)
-        {
-            LoggingHelper::getInstance().log(LOG_DEBUG, "DataClean aborted - module shutdown during sync wait");
-            return false;
-        }
-    }
-
-    LoggingHelper::getInstance().log(LOG_DEBUG, "Proceeding with DataClean (sync not in progress)");
+    DEFER(releaseRecoverySlot);
 
     // Send DataClean notification to manager with retry logic (similar to FIM)
     std::vector<std::string> indices = {SCA_SYNC_INDEX};
@@ -1634,7 +2127,38 @@ bool SecurityConfigurationAssessment::handleAllPoliciesRemoved()
 
     while (!dataCleanSent && m_keepRunning)
     {
-        dataCleanSent = m_spSyncProtocol->notifyDataClean(indices);
+        // Wait for any in-progress sync, flush or integrity recovery to complete before sending
+        // DataClean. We must lock m_pauseMutex BEFORE checking the flags to avoid TOCTOU race:
+        // Otherwise, sync could start between our check and the wait.
+        {
+            std::unique_lock<std::mutex> lock(m_pauseMutex);
+
+            if (m_syncInProgress.load())
+            {
+                LoggingHelper::getInstance().log(LOG_DEBUG, "Waiting for sync to complete before DataClean...");
+            }
+
+            m_pauseCv.wait(lock, [this]
+            {
+                return (!m_syncInProgress.load() && !m_flushInProgress.load() && !m_recoveryInProgress.load()) || !m_keepRunning;
+            });
+
+            if (!m_keepRunning)
+            {
+                break;
+            }
+
+            m_recoveryInProgress.store(true);
+            recoverySlotHeld = true;
+        }
+
+        LoggingHelper::getInstance().log(LOG_DEBUG, "Proceeding with DataClean (sync not in progress)");
+        dataCleanSent = m_spSyncProtocol->notifyDataClean(indices).success;
+
+        if (!dataCleanSent)
+        {
+            releaseRecoverySlot();
+        }
 
         if (!dataCleanSent && m_keepRunning)
         {

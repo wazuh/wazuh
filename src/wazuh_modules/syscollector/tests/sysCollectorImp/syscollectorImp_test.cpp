@@ -1,19 +1,22 @@
 /*
  * Wazuh SyscollectorImp
- * Copyright (C) 2015, Wazuh Inc.
- * November 9, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
  * License (version 2) as published by the FSF - Free Software
  * Foundation.
  */
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <functional>
 #include <future>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <sqlite3.h>
 #include <thread>
 
@@ -24,6 +27,7 @@
 #include "schemaValidator.hpp"
 
 #include <mock_sysinfo.hpp>
+#include "mock_agent_sync_protocol.hpp"
 
 constexpr auto SYSCOLLECTOR_DB_PATH {":memory:"};
 constexpr auto SYSCOLLECTOR_TEST_DB_PATH {"syscollector_test.db"};
@@ -61,7 +65,10 @@ void populateTestDb()
         auto callbackErrorLogWrapper = [](const std::string& /*data*/) {};
         // Ensure DBSync is initialized with our dummy logger
         DBSync::initialize(callbackErrorLogWrapper);
-        DBSync dbSync(HostType::AGENT, DbEngineType::SQLITE3, SYSCOLLECTOR_TEST_DB_PATH, sql, DbManagement::PERSISTENT);
+        // With the upgrade statements, as Syscollector::init() does: the schema above is the
+        // latest one, so the database must be stamped with the latest version too.
+        DBSync dbSync(HostType::AGENT, DbEngineType::SQLITE3, SYSCOLLECTOR_TEST_DB_PATH, sql, DbManagement::PERSISTENT,
+                      UPGRADE_SQL_STATEMENTS);
     }
 
     sqlite3* db = nullptr;
@@ -110,26 +117,26 @@ void populateTestDb()
 }
 
 // Defines to replace inline JSON in EXPECT_CALLs
-#define EXPECT_CALL_HARDWARE_JSON R"({"serial_number":"Intel Corporation", "cpu_speed":2904,"cpu_cores":2,"cpu_name":"Intel(R) Core(TM) i5-9400 CPU @ 2.90GHz", "memory_free":2257872,"memory_total":4972208,"memory_used":54})"
-#define EXPECT_CALL_OS_JSON R"({"architecture":"x86_64", "hostname":"UBUNTU","os_build":"7601","os_major":"6","os_minor":"1","os_name":"Microsoft Windows 7","os_distribution_release":"sp1","os_version":"6.1.7601","os_type":"windows"})"
-#define EXPECT_CALL_NETWORKS_JSON R"({"iface":[{"network_ip":"127.0.0.1", "host_mac":"d4:5d:64:51:07:5d", "network_gateway":"192.168.0.1|600","network_broadcast":"127.255.255.255", "interface_mtu":1500, "interface_name":"enp4s0", "interface_alias":" ", "interface_type":"ethernet", "interface_state":"up", "network_dhcp":0,"network_metric":"75","network_netmask":"255.0.0.0","network_type":"IPv4","host_network_ingress_bytes":0,"host_network_ingress_drops":0,"host_network_ingress_errors":0,"host_network_ingress_packages":0,"host_network_egress_bytes":0,"host_network_egress_drops":0,"host_network_egress_errors":0,"host_network_egress_packages":0, "IPv4":[{"network_ip":"192.168.153.1","network_broadcast":"192.168.153.255","network_dhcp":0,"network_metric":" ","network_netmask":"255.255.255.0"}], "IPv6":[{"network_ip":"fe80::250:56ff:fec0:8","network_dhcp":0,"network_metric":" ","network_netmask":"ffff:ffff:ffff:ffff::"}]}]})"
+#define EXPECT_CALL_HARDWARE_JSON R"({"serial_number":"Intel Corporation", "cpu_speed":2904,"cpu_cores":2,"cpu_name":"Intel(R) Core(TM) i5-9400 CPU @ 2.90GHz", "memory_free":1000000,"memory_total":4000000,"memory_used":3000000})"
+#define EXPECT_CALL_OS_JSON R"({"architecture":"x86_64", "hostname":"UBUNTU","os_build":"7601","os_major":"6","os_minor":"1","os_name":"Microsoft Windows 7","os_display_version":"sp1","os_full":"Microsoft Windows 7 sp1","os_version":"6.1.7601","os_kernel_release":"6.1.7601","os_type":"windows"})"
+#define EXPECT_CALL_NETWORKS_JSON R"({"iface":[{"network_ip":"127.0.0.1", "host_mac":"d4:5d:64:51:07:5d", "network_gateway":"192.168.0.1|600", "network_gateway6":"fe80::1","network_broadcast":"127.255.255.255", "interface_mtu":1500, "interface_name":"enp4s0", "interface_alias":" ", "interface_type":"ethernet", "interface_state":"up", "network_dhcp":0,"network_metric":"75","network_netmask":"255.0.0.0","network_type":"IPv4","host_network_ingress_bytes":0,"host_network_ingress_drops":0,"host_network_ingress_errors":0,"host_network_ingress_packages":0,"host_network_egress_bytes":0,"host_network_egress_drops":0,"host_network_egress_errors":0,"host_network_egress_packages":0, "IPv4":[{"network_ip":"192.168.153.1","network_broadcast":"192.168.153.255","network_dhcp":0,"network_metric":" ","network_netmask":"255.255.255.0"}], "IPv6":[{"network_ip":"fe80::250:56ff:fec0:8","network_dhcp":0,"network_metric":" ","network_netmask":"ffff:ffff:ffff:ffff::"}]}]})"
 #define EXPECT_CALL_PORTS_JSON R"([{"file_inode":0,"source_ip":"127.0.0.1", "source_port":631,"process_pid":0,"process_name":"System Idle Process","network_transport":"tcp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0}])"
 #define EXPECT_CALL_PORTS_ALL_JSON R"([{"file_inode":0,"source_ip":"127.0.0.1", "source_port":631,"process_pid":0,"process_name":"System Idle Process","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0},{"file_inode":0,"source_ip":"127.0.0.1", "source_port":631,"process_pid":0,"process_name":"System Idle Process","network_transport":"tcp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0}])"
 #define EXPECT_CALL_PACKAGES_JSON R"({"architecture":"amd64", "category":"x11","name":"xserver-xorg","priority":"optional","size":4111222333,"source":"xorg","version_":"1:7.7+19ubuntu14","type":"deb","path":" "})"
 #define EXPECT_CALL_HOTFIXES_JSON R"([{"hotfix_name":"KB12345678"}])"
 #define EXPECT_CALL_PROCESSES_JSON R"({"name":"kworker/u256:2-","pid":"431625","parent_pid":2,"start":9302261,"state":"I","stime":3,"utime":0})"
-#define EXPECT_CALL_GROUPS_JSON R"([{"group_description": null, "group_id": 1, "group_id_signed": 1, "group_is_hidden": 0, "group_name": "daemon", "group_users": "daemon:pollinate:vboxadd", "group_uuid": null }])"
-#define EXPECT_CALL_USERS_JSON R"([{"host_ip":"192.168.0.84","login_status":0,"login_tty":"pts/0","login_type":"user","process_pid":"129870","user_auth_failed_count":0,"user_auth_failed_timestamp":0,"user_created":0,"user_full_name":"root","user_group_id":0,"user_group_id_signed":0,"user_groups":0,"user_home":"/root","user_id":0,"user_is_hidden":0,"user_is_remote":1,"user_last_login":"1749605216","user_name":"root","user_password_expiration_date":-1,"user_password_hash_algorithm":"y","user_password_inactive_days":-1,"user_password_last_change":1745971200.0,"user_password_max_days_between_changes":99999,"user_password_min_days_between_changes":0,"user_password_status":"active","user_password_warning_days_before_expiration":7,"user_roles":"sudo","user_shell":"/bin/bash","user_type":null,"user_uid_signed":0,"user_uuid":null}])"
+#define EXPECT_CALL_GROUPS_JSON R"([{"group_description": null, "group_id": 1, "group_id_signed": 1, "group_is_hidden": 0, "group_name": "daemon", "group_users": "daemon,pollinate,vboxadd", "group_uuid": null }])"
+#define EXPECT_CALL_USERS_JSON R"([{"host_ip":"192.168.0.84","login_status":0,"login_tty":"pts/0","login_type":"user","process_pid":"129870","user_auth_failed_count":0,"user_auth_failed_timestamp":0,"user_created":0,"user_full_name":"root","user_group_id":0,"user_group_id_signed":0,"user_groups":"root,adm,sudo","user_home":"/root","user_id":0,"user_is_hidden":0,"user_is_remote":1,"user_last_login":"1749605216","user_name":"root","user_password_expiration_date":-1,"user_password_hash_algorithm":"y","user_password_inactive_days":-1,"user_password_last_change":1745971200.0,"user_password_max_days_between_changes":99999,"user_password_min_days_between_changes":0,"user_password_status":"active","user_password_warning_days_before_expiration":7,"user_roles":"sudo","user_shell":"/bin/bash","user_type":null,"user_uid_signed":0,"user_uuid":null}])"
 #define EXPECT_CALL_SERVICES_JSON R"([{"service_id":"wazuh-agent","service_name":"Wazuh Agent","service_description":"Monitors system activity","service_state":"running","service_sub_state":"subState","service_start_type":"auto","service_type":"type","process_pid":1234,"service_exit_code":0,"service_win32_exit_code":0,"process_executable":"/usr/bin/wazuh-agent","service_address":"/lib/systemd/system/wazuh-agent.service","user_name":"root","service_enabled":"enabled","service_following":"following","service_object_path":"objectPath","service_target_ephemeral_id":0,"service_target_type":"jobType","service_target_address":"jobPath","file_path":"sourcePath"}])"
 #define EXPECT_CALL_BROWSER_EXTENSIONS_JSON R"([{"browser_name":"chrome","user_id":"S-1-5-21-1234567890-987654321-1122334455-1001","package_name":"uBlock Origin","package_id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","package_version_":"1.52.2","package_description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","package_vendor":"Raymond Hill","package_build_version":"","package_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","browser_profile_name":"Default","browser_profile_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","package_reference":"https://clients2.google.com/service/update2/crx","package_permissions":"[\\\"activeTab\\\",\\\"storage\\\",\\\"tabs\\\",\\\"webNavigation\\\"]","package_type":"extension","package_enabled":1,"package_visible":0,"package_autoupdate":1,"package_persistent":0,"package_from_webstore":1,"browser_profile_referenced":1,"package_installed":"1710489821000","file_hash_sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234","scan_time":"2020/12/28 21:49:50"}])"
 
 const auto expected_dbsync_hwinfo
 {
-    R"({"collector":"dbsync_hwinfo","data":{"event":{"changed_fields":[],"type":"created"},"host":{"cpu":{"cores":2,"name":"Intel(R) Core(TM) i5-9400 CPU @ 2.90GHz","speed":2904},"memory":{"free":2257872,"total":4972208,"used":54},"serial_number":"Intel Corporation"}},"module":"inventory"})"
+    R"({"collector":"dbsync_hwinfo","data":{"event":{"changed_fields":[],"type":"created"},"host":{"cpu":{"cores":2,"name":"Intel(R) Core(TM) i5-9400 CPU @ 2.90GHz","speed":2904},"memory":{"free":1000000,"total":4000000,"usage":0.75,"used":3000000},"serial_number":"Intel Corporation"}},"module":"inventory"})"
 };
 const auto expected_dbsync_osinfo
 {
-    R"({"collector":"dbsync_osinfo","data":{"event":{"changed_fields":[],"type":"created"},"host":{"architecture":"x86_64","hostname":"UBUNTU","os":{"build":"7601","codename":null,"distribution":{"release":"sp1"},"full":null,"kernel":{"name":null,"release":null,"version":null},"major":"6","minor":"1","name":"Microsoft Windows 7","patch":null,"platform":null,"type":"windows","version":"6.1.7601"}}},"module":"inventory"})"
+    R"({"collector":"dbsync_osinfo","data":{"event":{"changed_fields":[],"type":"created"},"host":{"architecture":"x86_64","hostname":"UBUNTU","os":{"build":"7601","codename":null,"display_version":"sp1","full":"Microsoft Windows 7 sp1","kernel":"6.1.7601","major":"6","minor":"1","name":"Microsoft Windows 7","patch":null,"platform":null,"type":"windows","version":"6.1.7601"}}},"module":"inventory"})"
 };
 const auto expected_dbsync_network_iface
 {
@@ -141,7 +148,7 @@ const auto expected_dbsync_network_protocol_1
 };
 const auto expected_dbsync_network_protocol_2
 {
-    R"({"collector":"dbsync_network_protocol","data":{"event":{"changed_fields":[],"type":"created"},"interface":{"name":"enp4s0"},"network":{"dhcp":false,"gateway":["192.168.0.1|600"],"metric":null,"type":"ipv6"}},"module":"inventory"})"
+    R"({"collector":"dbsync_network_protocol","data":{"event":{"changed_fields":[],"type":"created"},"interface":{"name":"enp4s0"},"network":{"dhcp":false,"gateway":["fe80::1"],"metric":null,"type":"ipv6"}},"module":"inventory"})"
 };
 const auto expected_dbsync_network_address_1
 {
@@ -173,11 +180,11 @@ const auto expected_dbsync_hotfixes
 };
 const auto expected_dbsync_groups
 {
-    R"({"collector":"dbsync_groups","data":{"event":{"changed_fields":[],"type":"created"},"group":{"description":null,"id":1,"id_signed":1,"is_hidden":false,"name":"daemon","users":["daemon:pollinate:vboxadd"],"uuid":null}},"module":"inventory"})"
+    R"({"collector":"dbsync_groups","data":{"event":{"changed_fields":[],"type":"created"},"group":{"description":null,"id":1,"id_signed":1,"is_hidden":false,"name":"daemon","users":["daemon","pollinate","vboxadd"],"uuid":null}},"module":"inventory"})"
 };
 const auto expected_dbsync_users
 {
-    R"({"collector":"dbsync_users","data":{"event":{"changed_fields":[],"type":"created"},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":[0],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":-1,"last_change":1745971200.0,"max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}},"module":"inventory"})"
+    R"({"collector":"dbsync_users","data":{"event":{"changed_fields":[],"type":"created"},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":["root","adm","sudo"],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":-1,"last_change":1745971200.0,"max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}},"module":"inventory"})"
 };
 const auto expected_dbsync_services
 {
@@ -350,11 +357,11 @@ static bool waitUntil(const std::function<bool()>& predicate,
 // Expected results for persist callback - shared across all tests
 static const auto expectedPersistHW
 {
-    R"({"checksum":{"hash":{"sha1":"06e5046d8e8b1605f81b648e1289a2cb2ad6e7b3"}},"host":{"cpu":{"cores":2,"name":"Intel(R) Core(TM) i5-9400 CPU @ 2.90GHz","speed":2904},"memory":{"free":2257872,"total":4972208,"used":54},"serial_number":"Intel Corporation"}})"
+    R"({"checksum":{"hash":{"sha1":"05de049f5eaaf072b338a135039930089535cdc4"}},"host":{"cpu":{"cores":2,"name":"Intel(R) Core(TM) i5-9400 CPU @ 2.90GHz","speed":2904},"memory":{"free":1000000,"total":4000000,"usage":0.75,"used":3000000},"serial_number":"Intel Corporation"}})"
 };
 static const auto expectedPersistOS
 {
-    R"({"checksum":{"hash":{"sha1":"5f16f23e53a4549d34861187bf592a76bee51282"}},"host":{"architecture":"x86_64","hostname":"UBUNTU","os":{"build":"7601","codename":null,"distribution":{"release":"sp1"},"full":null,"kernel":{"name":null,"release":null,"version":null},"major":"6","minor":"1","name":"Microsoft Windows 7","patch":null,"platform":null,"type":"windows","version":"6.1.7601"}}})"
+    R"({"checksum":{"hash":{"sha1":"d320a2a019f99d06b7019020bdf710ba4d609088"}},"host":{"architecture":"x86_64","hostname":"UBUNTU","os":{"build":"7601","codename":null,"display_version":"sp1","full":"Microsoft Windows 7 sp1","kernel":"6.1.7601","major":"6","minor":"1","name":"Microsoft Windows 7","patch":null,"platform":null,"type":"windows","version":"6.1.7601"}}})"
 };
 static const auto expectedPersistNetIface
 {
@@ -370,7 +377,7 @@ static const auto expectedPersistNetAddrIPv4
 };
 static const auto expectedPersistNetProtoIPv6
 {
-    R"({"checksum":{"hash":{"sha1":"53a9aa90a75f0264beae6beb9bf19192cfc23df1"}},"interface":{"name":"enp4s0"},"network":{"dhcp":false,"gateway":["192.168.0.1|600"],"metric":null,"type":"ipv6"}})"
+    R"({"checksum":{"hash":{"sha1":"6f792a94b75cbf6f34960104f6f0a9d582ef906c"}},"interface":{"name":"enp4s0"},"network":{"dhcp":false,"gateway":["fe80::1"],"metric":null,"type":"ipv6"}})"
 };
 static const auto expectedPersistNetAddrIPv6
 {
@@ -390,7 +397,7 @@ static const auto expectedPersistProcess
 };
 static const auto expectedPersistPackage
 {
-    R"({"checksum":{"hash":{"sha1":"403cf592e642409153762c635d50c05415f74dc0"}},"package":{"architecture":"amd64","category":"x11","description":null,"installed":null,"multiarch":null,"name":"xserver-xorg","path":null,"priority":"optional","size":4111222333,"source":"xorg","type":"deb","vendor":null,"version":"1:7.7+19ubuntu14"}})"
+    R"({"checksum":{"hash":{"sha1":"ca4acded6b5f748d7b812b535877b56fc2f9365e"}},"package":{"architecture":"amd64","category":"x11","description":null,"installed":null,"multiarch":null,"name":"xserver-xorg","path":null,"priority":"optional","size":4111222333,"source":"xorg","type":"deb","vendor":null,"version":"1:7.7+19ubuntu14"}})"
 };
 static const auto expectedPersistHotfix
 {
@@ -398,11 +405,11 @@ static const auto expectedPersistHotfix
 };
 static const auto expectedPersistGroup
 {
-    R"({"checksum":{"hash":{"sha1":"81793e529c565256a60eff6c6345e2f5c5ee8cb0"}},"group":{"description":null,"id":1,"id_signed":1,"is_hidden":false,"name":"daemon","users":["daemon:pollinate:vboxadd"],"uuid":null}})"
+    R"({"checksum":{"hash":{"sha1":"3b38856f559a47b64607873afcd02add2c83b05f"}},"group":{"description":null,"id":1,"id_signed":1,"is_hidden":false,"name":"daemon","users":["daemon","pollinate","vboxadd"],"uuid":null}})"
 };
 static const auto expectedPersistUser
 {
-    R"({"checksum":{"hash":{"sha1":"11769088416d594d547a508e084cec990e282ece"}},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":[0],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":-1,"last_change":1745971200.0,"max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}})"
+    R"({"checksum":{"hash":{"sha1":"953afad272bd71146fd17507337d5b9e891f215a"}},"host":{"ip":["192.168.0.84"]},"login":{"status":false,"tty":"pts/0","type":"user"},"process":{"pid":"129870"},"user":{"auth_failures":{"count":0,"timestamp":0},"created":0,"full_name":"root","group":{"id":0,"id_signed":0},"groups":["root","adm","sudo"],"home":"/root","id":"0","is_hidden":false,"is_remote":true,"last_login":"1749605216","name":"root","password":{"expiration_date":-1,"hash_algorithm":"y","inactive_days":-1,"last_change":1745971200.0,"max_days_between_changes":99999,"min_days_between_changes":0,"status":"active","warning_days_before_expiration":7},"roles":["sudo"],"shell":"/bin/bash","type":null,"uid_signed":0,"uuid":null}})"
 };
 static const auto expectedPersistService
 {
@@ -416,6 +423,7 @@ static const auto expectedPersistBrowserExtension
 TEST_F(SyscollectorImpTest, defaultCtor)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -544,6 +552,7 @@ TEST_F(SyscollectorImpTest, intervalSeconds)
     GTEST_SKIP() << "Skipping intervalSeconds test on Windows due to sync protocol issues in Wine environment";
 #endif
     const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -590,6 +599,7 @@ TEST_F(SyscollectorImpTest, intervalSeconds)
 TEST_F(SyscollectorImpTest, noScanOnStart)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
     EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
@@ -683,6 +693,7 @@ TEST_F(SyscollectorImpTest, releaseResourcesReleasesSysInfoThreadResourcesOnStar
 TEST_F(SyscollectorImpTest, noHardware)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -805,6 +816,7 @@ TEST_F(SyscollectorImpTest, noHardware)
 TEST_F(SyscollectorImpTest, noOs)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
     EXPECT_CALL(*spInfoWrapper, ports()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_PORTS_JSON)));
@@ -926,6 +938,7 @@ TEST_F(SyscollectorImpTest, noOs)
 TEST_F(SyscollectorImpTest, noNetwork)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
@@ -1039,6 +1052,7 @@ TEST_F(SyscollectorImpTest, noNetwork)
 TEST_F(SyscollectorImpTest, noPackages)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -1155,6 +1169,7 @@ TEST_F(SyscollectorImpTest, noPackages)
 TEST_F(SyscollectorImpTest, noPorts)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -1276,6 +1291,7 @@ TEST_F(SyscollectorImpTest, noPorts)
 TEST_F(SyscollectorImpTest, noPortsAll)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -1402,6 +1418,7 @@ TEST_F(SyscollectorImpTest, noPortsAll)
 TEST_F(SyscollectorImpTest, noProcesses)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -1518,6 +1535,7 @@ TEST_F(SyscollectorImpTest, noProcesses)
 TEST_F(SyscollectorImpTest, noHotfixes)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -1639,6 +1657,7 @@ TEST_F(SyscollectorImpTest, noHotfixes)
 TEST_F(SyscollectorImpTest, noUsers)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -1760,6 +1779,7 @@ TEST_F(SyscollectorImpTest, noUsers)
 TEST_F(SyscollectorImpTest, noGroups)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -1881,6 +1901,7 @@ TEST_F(SyscollectorImpTest, noGroups)
 TEST_F(SyscollectorImpTest, noServices)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -2002,6 +2023,7 @@ TEST_F(SyscollectorImpTest, noServices)
 TEST_F(SyscollectorImpTest, noBrowserExtensions)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -2123,6 +2145,7 @@ TEST_F(SyscollectorImpTest, noBrowserExtensions)
 TEST_F(SyscollectorImpTest, portAllEnable)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, ports()).WillRepeatedly(Return(nlohmann::json::parse(R"(
     [
         {
@@ -2311,6 +2334,7 @@ TEST_F(SyscollectorImpTest, portAllEnable)
 TEST_F(SyscollectorImpTest, portAllDisable)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, ports()).WillRepeatedly(Return(nlohmann::json::parse(R"(
     [
         {
@@ -2487,6 +2511,7 @@ TEST_F(SyscollectorImpTest, portAllDisable)
 TEST_F(SyscollectorImpTest, PackagesDuplicated)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     EXPECT_CALL(*spInfoWrapper, packages(_))
     .Times(::testing::AtLeast(1))
@@ -2566,15 +2591,180 @@ TEST_F(SyscollectorImpTest, PackagesDuplicated)
     }
 }
 
+static void runPortsScan(const bool portsAll,
+                         const nlohmann::json& ports,
+                         const std::vector<std::string>& expectedPorts,
+                         const char* dbPath = SYSCOLLECTOR_DB_PATH)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    EXPECT_CALL(*spInfoWrapper, ports()).WillRepeatedly(Return(ports));
+
+    CallbackMock wrapper;
+    std::function<void(const std::string&)> callbackData
+    {
+        [&wrapper](const std::string & data)
+        {
+            const auto delta = nlohmann::json::parse(data);
+
+            if (delta.at("collector") == "dbsync_ports")
+            {
+                const auto& port = delta.at("data");
+                wrapper.callbackMock(port.at("event").at("type").get<std::string>() + ":" +
+                                     port.at("network").at("transport").get<std::string>() + ":" +
+                                     std::to_string(port.at("source").at("port").get<int>()) + ":" +
+                                     port.at("process").at("name").get<std::string>());
+            }
+        }
+    };
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [](const std::string&, Operation_t, const std::string&, const std::string&, uint64_t) {}
+    };
+
+    EXPECT_CALL(wrapper, callbackMock(testing::_)).Times(0);
+
+    for (const auto& expected : expectedPorts)
+    {
+        EXPECT_CALL(wrapper, callbackMock(expected)).Times(1);
+    }
+
+    std::promise<void> portsScanned;
+    std::once_flag portsScannedOnce;
+    std::function<void(const modules_log_level_t, const std::string&)> logCallback
+    {
+        [&portsScanned, &portsScannedOnce](const modules_log_level_t /*level*/, const std::string & log)
+        {
+            if (log == "Ending ports scan")
+            {
+                std::call_once(portsScannedOnce, [&portsScanned]()
+                {
+                    portsScanned.set_value();
+                });
+            }
+        }
+    };
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackData, &callbackDataPersist, &logCallback, portsAll, dbPath]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackData,
+                                          callbackDataPersist,
+                                          logCallback,
+                                          dbPath,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, true, portsAll, false, false, false, false, false, false, true);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    const auto scanResult {portsScanned.get_future().wait_for(std::chrono::seconds{30})};
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    ASSERT_EQ(std::future_status::ready, scanResult);
+}
+
+static const auto DUPLICATED_PORTS = nlohmann::json::parse(
+                                         R"([{"file_inode":10,"source_ip":"127.0.0.1","source_port":631,"process_pid":0,"process_name":"cupsd","network_transport":"tcp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0},
+                                                                       {"file_inode":10,"source_ip":"127.0.0.1","source_port":631,"process_pid":0,"process_name":"cupsd-dup","network_transport":"tcp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0},
+                                                                       {"file_inode":11,"source_ip":"10.0.0.1","source_port":22,"process_pid":0,"process_name":"sshd","network_transport":"tcp","destination_ip":"10.0.0.2","destination_port":5000,"host_network_ingress_queue":0,"interface_state":"established","host_network_egress_queue":0},
+                                                                       {"file_inode":11,"source_ip":"10.0.0.1","source_port":22,"process_pid":0,"process_name":"sshd-dup","network_transport":"tcp","destination_ip":"10.0.0.2","destination_port":5000,"host_network_ingress_queue":0,"interface_state":"established","host_network_egress_queue":0},
+                                                                       {"file_inode":20,"source_ip":"127.0.0.53","source_port":53,"process_pid":0,"process_name":"resolved","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0},
+                                                                       {"file_inode":20,"source_ip":"127.0.0.53","source_port":53,"process_pid":0,"process_name":"resolved-dup","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0},
+                                                                       {"file_inode":21,"source_ip":"0.0.0.0","source_port":5353,"process_pid":0,"process_name":"avahi","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0}])");
+
+TEST_F(SyscollectorImpTest, PortsDuplicated)
+{
+    runPortsScan(false, DUPLICATED_PORTS, {"created:tcp:631:cupsd", "created:udp:53:resolved", "created:udp:5353:avahi"});
+}
+
+TEST_F(SyscollectorImpTest, PortsAllDuplicated)
+{
+    runPortsScan(true, DUPLICATED_PORTS, {"created:tcp:631:cupsd", "created:tcp:22:sshd", "created:udp:53:resolved", "created:udp:5353:avahi"});
+}
+
+static nlohmann::json tcpPortRow(const int64_t inode, const int port, const int remotePort, const std::string& state,
+                                 const std::string& process)
+{
+    return nlohmann::json
+    {
+        {"file_inode", inode}, {"source_ip", "10.0.0.1"}, {"source_port", port}, {"process_pid", 0},
+        {"process_name", process}, {"network_transport", "tcp"}, {"destination_ip", "10.0.0.2"},
+        {"destination_port", remotePort}, {"host_network_ingress_queue", 0}, {"interface_state", state},
+        {"host_network_egress_queue", 0}
+    };
+}
+
+TEST_F(SyscollectorImpTest, PortsAllSkipsTimeWait)
+{
+    auto ports = nlohmann::json::array();
+    ports.push_back(tcpPortRow(10, 80, 0, "listening", "nginx"));
+    ports.push_back(tcpPortRow(11, 22, 5000, "established", "sshd"));
+    ports.push_back(tcpPortRow(12, 40001, 443, "syn_sent", "curl"));
+    ports.push_back(tcpPortRow(13, 40002, 443, "close_wait", "java"));
+    ports.push_back(tcpPortRow(14, 40003, 443, "fin_wait2", "python"));
+    ports.push_back(tcpPortRow(0, 40004, 443, "time_wait", "outbound"));
+    ports.push_back(tcpPortRow(0, 80, 50000, "time_wait", "inbound"));
+    // Windows reports inode 0: a TIME_WAIT row listed first must not hide the live session sharing its key.
+    ports.push_back(tcpPortRow(0, 445, 50001, "time_wait", "smb-closed"));
+    ports.push_back(tcpPortRow(0, 445, 50002, "established", "smb"));
+    ports.push_back(nlohmann::json::parse(
+                        R"({"file_inode":20,"source_ip":"127.0.0.53","source_port":53,"process_pid":0,"process_name":"resolved","network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0})"));
+
+    runPortsScan(true, ports,
+    {
+        "created:tcp:80:nginx", "created:tcp:22:sshd", "created:tcp:40001:curl", "created:tcp:40002:java",
+        "created:tcp:40003:python", "created:tcp:445:smb", "created:udp:53:resolved"
+    });
+}
+
+TEST_F(SyscollectorImpTest, PortsListeningOnlyReportsListenersOnly)
+{
+    auto ports = nlohmann::json::array();
+    ports.push_back(tcpPortRow(10, 80, 0, "listening", "nginx"));
+    ports.push_back(tcpPortRow(11, 22, 5000, "established", "sshd"));
+    ports.push_back(tcpPortRow(0, 40004, 443, "time_wait", "outbound"));
+
+    runPortsScan(false, ports, {"created:tcp:80:nginx"});
+}
+
+TEST_F(SyscollectorImpTest, PortsAllNewTimeWaitSetReportsNoChange)
+{
+    auto firstWalk = nlohmann::json::array();
+    firstWalk.push_back(tcpPortRow(11, 22, 5000, "established", "sshd"));
+    firstWalk.push_back(tcpPortRow(0, 40001, 443, "time_wait", "outbound"));
+    firstWalk.push_back(tcpPortRow(0, 40002, 443, "time_wait", "outbound"));
+
+    auto secondWalk = nlohmann::json::array();
+    secondWalk.push_back(tcpPortRow(11, 22, 5000, "established", "sshd"));
+    secondWalk.push_back(tcpPortRow(0, 40003, 443, "time_wait", "outbound"));
+    secondWalk.push_back(tcpPortRow(0, 40004, 443, "time_wait", "outbound"));
+
+    runPortsScan(true, firstWalk, {"created:tcp:22:sshd"}, SYSCOLLECTOR_TEST_DB_PATH);
+    runPortsScan(true, secondWalk, {}, SYSCOLLECTOR_TEST_DB_PATH);
+}
+
 TEST_F(SyscollectorImpTest, sanitizeJsonValues)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(
-                                                                      R"({"serial_number":" Intel Corporation", "cpu_speed":2904,"cpu_cores":2,"cpu_name":" Intel(R) Core(TM) i5-9400 CPU @ 2.90GHz ", "memory_free":2257872,"memory_total":4972208,"memory_used":54})")));
+                                                                      R"({"serial_number":" Intel Corporation", "cpu_speed":2904,"cpu_cores":2,"cpu_name":" Intel(R) Core(TM) i5-9400 CPU @ 2.90GHz ", "memory_free":1000000,"memory_total":4000000,"memory_used":3000000})")));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(
-                                                                R"({"architecture":" x86_64", "hostname":" UBUNTU ","os_build":"  7601","os_major":"6  ","os_minor":"  1  ","os_name":" Microsoft Windows 7 ","os_distribution_release":"   sp1","os_version":"6.1.7601   ","os_type":" windows "})")));
+                                                                R"({"architecture":" x86_64", "hostname":" UBUNTU ","os_build":"  7601","os_major":"6  ","os_minor":"  1  ","os_name":" Microsoft Windows 7 ","os_display_version":"   sp1","os_full":" Microsoft Windows 7 sp1  ","os_version":"6.1.7601   ","os_kernel_release":"  6.1.7601 ","os_kernel_name":" Windows_NT ","os_kernel_version":" 6.1 ","os_type":" windows "})")));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(
-                                                                      R"({"iface":[{"network_ip":"127.0.0.1", "host_mac":"d4:5d:64:51:07:5d", "network_gateway":"192.168.0.1|600","network_broadcast":"127.255.255.255", "interface_name":"enp4s0", "interface_alias":" ", "interface_type":"   ethernet", "interface_state":"up   ", "network_dhcp":0,"interface_mtu":1500,"host_network_ingress_bytes":0,"host_network_ingress_drops":0,"host_network_ingress_errors":0,"host_network_ingress_packages":0,"host_network_egress_bytes":0,"host_network_egress_drops":0,"host_network_egress_errors":0,"host_network_egress_packages":0, "IPv4":[{"network_ip":"192.168.153.1","network_broadcast":"192.168.153.255","network_dhcp":0,"network_metric":" ","network_netmask":"255.255.255.0"}], "IPv6":[{"network_ip":"fe80::250:56ff:fec0:8","network_dhcp":0,"network_metric":" ","network_netmask":"ffff:ffff:ffff:ffff::"}]}]})")));
+                                                                      R"({"iface":[{"network_ip":"127.0.0.1", "host_mac":"d4:5d:64:51:07:5d", "network_gateway":"192.168.0.1|600", "network_gateway6":"fe80::1","network_broadcast":"127.255.255.255", "interface_name":"enp4s0", "interface_alias":" ", "interface_type":"   ethernet", "interface_state":"up   ", "network_dhcp":0,"interface_mtu":1500,"host_network_ingress_bytes":0,"host_network_ingress_drops":0,"host_network_ingress_errors":0,"host_network_ingress_packages":0,"host_network_egress_bytes":0,"host_network_egress_drops":0,"host_network_egress_errors":0,"host_network_egress_packages":0, "IPv4":[{"network_ip":"192.168.153.1","network_broadcast":"192.168.153.255","network_dhcp":0,"network_metric":" ","network_netmask":"255.255.255.0"}], "IPv6":[{"network_ip":"fe80::250:56ff:fec0:8","network_dhcp":0,"network_metric":" ","network_netmask":"ffff:ffff:ffff:ffff::"}]}]})")));
     EXPECT_CALL(*spInfoWrapper, ports()).WillRepeatedly(Return(nlohmann::json::parse(
                                                                    R"([{"file_inode":0,"source_ip":" 127.0.0.1 ", "source_port":631,"process_pid":0,"process_name":"System Idle Process","network_transport":"tcp   ","destination_ip":"   0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0}])")));
     EXPECT_CALL(*spInfoWrapper, packages(_))
@@ -2590,10 +2780,10 @@ TEST_F(SyscollectorImpTest, sanitizeJsonValues)
               (R"({"name":" kworker/u256:2-  ","pid":"431625","parent_pid":2,"start":9302261,"state":"I","stime":3,"utime":0})"_json));
 
     EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(
-                                                             R"([{"group_description": null, "group_id": 1, "group_id_signed": 1, "group_is_hidden": 0, "group_name": "daemon", "group_users": "daemon:pollinate:vboxadd", "group_uuid": null }])"_json));
+                                                             R"([{"group_description": null, "group_id": 1, "group_id_signed": 1, "group_is_hidden": 0, "group_name": "daemon", "group_users": " daemon,pollinate,vboxadd ", "group_uuid": null }])"_json));
 
     EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return
-                                                        (R"([{"host_ip":"192.168.0.84","login_status":0,"login_tty":"pts/0","login_type":"user","process_pid":"129870","user_auth_failed_count":0,"user_auth_failed_timestamp":0,"user_created":0,"user_full_name":"root","user_group_id":0,"user_group_id_signed":0,"user_groups":0,"user_home":"/root","user_id":0,"user_is_hidden":0,"user_is_remote":1,"user_last_login":"1749605216","user_name":"root","user_password_expiration_date":-1,"user_password_hash_algorithm":"y","user_password_inactive_days":-1,"user_password_last_change":1745971200.0,"user_password_max_days_between_changes":99999,"user_password_min_days_between_changes":0,"user_password_status":"active","user_password_warning_days_before_expiration":7,"user_roles":"sudo","user_shell":"/bin/bash","user_type":null,"user_uid_signed":0,"user_uuid":null}])"_json));
+                                                        (R"([{"host_ip":"192.168.0.84","login_status":0,"login_tty":"pts/0","login_type":"user","process_pid":"129870","user_auth_failed_count":0,"user_auth_failed_timestamp":0,"user_created":0,"user_full_name":"root","user_group_id":0,"user_group_id_signed":0,"user_groups":" root,adm,sudo ","user_home":"/root","user_id":0,"user_is_hidden":0,"user_is_remote":1,"user_last_login":"1749605216","user_name":"root","user_password_expiration_date":-1,"user_password_hash_algorithm":"y","user_password_inactive_days":-1,"user_password_last_change":1745971200.0,"user_password_max_days_between_changes":99999,"user_password_min_days_between_changes":0,"user_password_status":"active","user_password_warning_days_before_expiration":7,"user_roles":"sudo","user_shell":"/bin/bash","user_type":null,"user_uid_signed":0,"user_uuid":null}])"_json));
 
     EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_SERVICES_JSON)));
     EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_BROWSER_EXTENSIONS_JSON)));
@@ -2696,6 +2886,66 @@ TEST_F(SyscollectorImpTest, sanitizeJsonValues)
     }
 }
 
+TEST_F(SyscollectorImpTest, sanitizeJsonValuesReplacesInvalidUtf8)
+{
+    // A process can set its name to arbitrary bytes, which then reach the ports inventory.
+    auto ports = nlohmann::json::parse(
+                     R"([{"file_inode":43481,"source_ip":"0.0.0.0","source_port":47748,"process_pid":1234,"network_transport":"udp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"","host_network_egress_queue":0}])");
+    ports[0]["process_name"] = std::string {"evil\xFF"};
+
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+    EXPECT_CALL(*spInfoWrapper, ports()).WillRepeatedly(Return(ports));
+
+    CallbackMock wrapper;
+    std::function<void(const std::string&)> callbackData
+    {
+        [&wrapper](const std::string & data)
+        {
+            wrapper.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    const std::string expectedName {R"("name":"evil)" "\xEF\xBF\xBD" R"(")"};
+
+    EXPECT_CALL(wrapper, callbackMock(testing::HasSubstr(expectedName))).Times(1);
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, testing::HasSubstr(expectedName), testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackData, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackData,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, true, true, false, false, false, false, false, false, true);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+}
+
 // ========================================
 // Tests for query method and coordination commands
 // ========================================
@@ -2703,6 +2953,7 @@ TEST_F(SyscollectorImpTest, sanitizeJsonValues)
 TEST_F(SyscollectorImpTest, queryCommandPause)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -2755,6 +3006,7 @@ TEST_F(SyscollectorImpTest, queryCommandPause)
 TEST_F(SyscollectorImpTest, queryCommandResume)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -2811,6 +3063,7 @@ TEST_F(SyscollectorImpTest, queryCommandResume)
 TEST_F(SyscollectorImpTest, queryCommandFlushNoSyncProtocol)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -2843,86 +3096,10 @@ TEST_F(SyscollectorImpTest, queryCommandFlushNoSyncProtocol)
     Syscollector::instance().destroy();
 }
 
-TEST_F(SyscollectorImpTest, queryCommandFlushReportsInProgressAndThenSuccess)
-{
-    static std::atomic<bool> s_blockStart {false};
-    static std::atomic<bool> s_startEntered {false};
-    s_blockStart = true;
-    s_startEntered = false;
-
-    const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
-    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
-    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
-
-    Syscollector::instance().init(spInfoWrapper,
-                                  reportFunction,
-                                  persistFunction,
-                                  logFunction,
-                                  SYSCOLLECTOR_DB_PATH,
-                                  "",
-                                  "",
-                                  3600, false, false, false, false, false, false,
-                                  false, false, false, false, false, false, false, false);
-
-    MQ_Functions blockingMq {};
-    blockingMq.start = [](const char*, short, short) -> int
-    {
-        s_startEntered = true;
-
-        while (s_blockStart)
-        {
-            std::this_thread::yield();
-        }
-
-        return 1;
-    };
-    blockingMq.send_binary = [](int, const void*, size_t, const char*, char) -> int
-    {
-        return 0;
-    };
-
-    Syscollector::instance().initSyncProtocol("syscollector",
-                                              ":memory:",
-                                              ":memory:",
-                                              blockingMq,
-                                              std::chrono::seconds(0),
-                                              std::chrono::seconds(1),
-                                              1,
-                                              100,
-                                              0);
-
-    auto flushResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"flush"})"));
-    EXPECT_EQ(flushResponse["error"], MQ_SUCCESS);
-    EXPECT_EQ(flushResponse["data"]["action"], "flush");
-
-    EXPECT_TRUE(waitUntil([]()
-    {
-        return s_startEntered.load();
-    }));
-
-    auto inProgressResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-    EXPECT_EQ(inProgressResponse["error"], MQ_SUCCESS);
-    EXPECT_EQ(inProgressResponse["data"]["status"], "in_progress");
-
-    s_blockStart = false;
-
-    EXPECT_TRUE(waitUntil([]()
-    {
-        auto completedResponse =
-            nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-        return completedResponse["data"]["status"] == "completed";
-    }));
-
-    auto completedResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-    EXPECT_EQ(completedResponse["data"]["status"], "completed");
-    EXPECT_EQ(completedResponse["data"]["result"], "success");
-
-    Syscollector::instance().destroy();
-}
-
 TEST_F(SyscollectorImpTest, queryCommandFlushReportsCompletedError)
 {
     const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -2936,26 +3113,10 @@ TEST_F(SyscollectorImpTest, queryCommandFlushReportsCompletedError)
                                   3600, false, false, false, false, false, false,
                                   false, false, false, false, false, false, false, false);
 
-    MQ_Functions failingMq {};
-    failingMq.start = [](const char*, short, short) -> int
-    {
-        return -1;
-    };
-    failingMq.send_binary = [](int, const void*, size_t, const char*, char) -> int
-    {
-        return 0;
-    };
+    Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 0);
 
-    Syscollector::instance().initSyncProtocol("syscollector",
-                                              ":memory:",
-                                              ":memory:",
-                                              failingMq,
-                                              std::chrono::seconds(0),
-                                              std::chrono::seconds(1),
-                                              1,
-                                              100,
-                                              0);
-
+    // No sync intake socket is available in the test environment, so the flush
+    // synchronization fails and the query must report completed with error.
     auto flushResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"flush"})"));
     EXPECT_EQ(flushResponse["error"], MQ_SUCCESS);
     EXPECT_EQ(flushResponse["data"]["action"], "flush");
@@ -2974,321 +3135,10 @@ TEST_F(SyscollectorImpTest, queryCommandFlushReportsCompletedError)
     Syscollector::instance().destroy();
 }
 
-TEST_F(SyscollectorImpTest, executeFlushSync_VDEnabled_FirstSyncNotDone_FlushSucceeds)
-{
-    const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
-    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
-    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
-
-    Syscollector::instance().init(spInfoWrapper,
-                                  reportFunction,
-                                  persistFunction,
-                                  logFunction,
-                                  SYSCOLLECTOR_DB_PATH,
-                                  "",
-                                  "",
-                                  3600,
-                                  false,    // scanOnStart
-                                  false,    // hardware
-                                  true,     // os  (VD requires os)
-                                  false,    // network
-                                  true,     // packages (VD requires packages)
-                                  false,    // ports
-                                  false,    // portsAll
-                                  false,    // processes
-                                  false,    // hotfixes
-                                  false,    // groups
-                                  false,    // users
-                                  false,    // services
-                                  false,    // browserExtensions
-                                  false);   // notifyOnFirstScan
-
-    MQ_Functions successMq {};
-    successMq.start = [](const char*, short, short) -> int { return 0; };
-    successMq.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-    Syscollector::instance().initSyncProtocol("syscollector",
-                                              ":memory:",
-                                              ":memory:",
-                                              successMq,
-                                              std::chrono::seconds(0),
-                                              std::chrono::seconds(1),
-                                              1,
-                                              100,
-                                              0);
-
-    auto flushResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"flush"})"));
-    EXPECT_EQ(flushResponse["error"], MQ_SUCCESS);
-
-    EXPECT_TRUE(waitUntil([]()
-    {
-        auto r = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-        return r["data"]["status"] == "completed";
-    }));
-
-    auto r = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-    EXPECT_EQ(r["data"]["status"], "completed");
-    EXPECT_EQ(r["data"]["result"], "success");
-
-    Syscollector::instance().destroy();
-}
-
-TEST_F(SyscollectorImpTest, executeFlushSync_VDEnabled_FirstSyncAlreadyDone_FlushSucceeds)
-{
-    const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
-    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
-    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
-
-    // Initialize once to create the schema (including table_metadata), then destroy to
-    // release the DB so we can seed the VD first-sync marker directly.
-    Syscollector::instance().init(spInfoWrapper,
-                                  reportFunction,
-                                  persistFunction,
-                                  logFunction,
-                                  SYSCOLLECTOR_TEST_DB_PATH,
-                                  "",
-                                  "",
-                                  3600,
-                                  false,    // scanOnStart
-                                  false,    // hardware
-                                  true,     // os
-                                  false,    // network
-                                  true,     // packages
-                                  false,    // ports
-                                  false,    // portsAll
-                                  false,    // processes
-                                  false,    // hotfixes
-                                  false,    // groups
-                                  false,    // users
-                                  false,    // services
-                                  false,    // browserExtensions
-                                  false);   // notifyOnFirstScan
-    Syscollector::instance().destroy();
-
-    {
-        sqlite3* rawDb = nullptr;
-        ASSERT_EQ(sqlite3_open_v2(SYSCOLLECTOR_TEST_DB_PATH, &rawDb, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
-        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db {rawDb, &sqlite3_close};
-
-        char* rawErrMsg = nullptr;
-        const int execResult = sqlite3_exec(db.get(),
-                                            "INSERT OR REPLACE INTO table_metadata (table_name, last_sync_time) VALUES ('vd_first_sync_completed', 123456);",
-                                            nullptr,
-                                            nullptr,
-                                            &rawErrMsg);
-        std::unique_ptr<char, decltype(&sqlite3_free)> errMsg {rawErrMsg, &sqlite3_free};
-        ASSERT_EQ(execResult, SQLITE_OK) << (errMsg ? errMsg.get() : "");
-    }
-
-    Syscollector::instance().init(spInfoWrapper,
-                                  reportFunction,
-                                  persistFunction,
-                                  logFunction,
-                                  SYSCOLLECTOR_TEST_DB_PATH,
-                                  "",
-                                  "",
-                                  3600,
-                                  false,    // scanOnStart
-                                  false,    // hardware
-                                  true,     // os  (VD requires os)
-                                  false,    // network
-                                  true,     // packages (VD requires packages)
-                                  false,    // ports
-                                  false,    // portsAll
-                                  false,    // processes
-                                  false,    // hotfixes
-                                  false,    // groups
-                                  false,    // users
-                                  false,    // services
-                                  false,    // browserExtensions
-                                  false);   // notifyOnFirstScan
-
-    MQ_Functions successMq {};
-    successMq.start = [](const char*, short, short) -> int { return 0; };
-    successMq.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-    Syscollector::instance().initSyncProtocol("syscollector",
-                                              ":memory:",
-                                              ":memory:",
-                                              successMq,
-                                              std::chrono::seconds(0),
-                                              std::chrono::seconds(1),
-                                              1,
-                                              100,
-                                              0);
-
-    auto flushResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"flush"})"));
-    EXPECT_EQ(flushResponse["error"], MQ_SUCCESS);
-
-    EXPECT_TRUE(waitUntil([]()
-    {
-        auto r = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-        return r["data"]["status"] == "completed";
-    }));
-
-    auto r = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-    EXPECT_EQ(r["data"]["status"], "completed");
-    EXPECT_EQ(r["data"]["result"], "success");
-
-    Syscollector::instance().destroy();
-}
-
-TEST_F(SyscollectorImpTest, executeFlushSync_VDSyncDisabled_FlushSucceeds)
-{
-    const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
-    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
-    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
-
-    // os=false, packages=false → m_vdSyncEnabled=false → VD protocol uses Option::SYNC
-    Syscollector::instance().init(spInfoWrapper,
-                                  reportFunction,
-                                  persistFunction,
-                                  logFunction,
-                                  SYSCOLLECTOR_DB_PATH,
-                                  "",
-                                  "",
-                                  3600, false, false, false, false, false, false,
-                                  false, false, false, false, false, false, false, false);
-
-    MQ_Functions successMq {};
-    successMq.start = [](const char*, short, short) -> int { return 0; };
-    successMq.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-    Syscollector::instance().initSyncProtocol("syscollector",
-                                              ":memory:",
-                                              ":memory:",
-                                              successMq,
-                                              std::chrono::seconds(0),
-                                              std::chrono::seconds(1),
-                                              1,
-                                              100,
-                                              0);
-
-    auto flushResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"flush"})"));
-    EXPECT_EQ(flushResponse["error"], MQ_SUCCESS);
-
-    EXPECT_TRUE(waitUntil([]()
-    {
-        auto r = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-        return r["data"]["status"] == "completed";
-    }));
-
-    auto r = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-    EXPECT_EQ(r["data"]["status"], "completed");
-    EXPECT_EQ(r["data"]["result"], "success");
-
-    Syscollector::instance().destroy();
-}
-
-TEST_F(SyscollectorImpTest, executeFlushSync_RegularQueueFails_VDSucceeds_FlushFails)
-{
-    static std::atomic<int> s_startCallCount {0};
-    s_startCallCount = 0;
-
-    const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
-    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
-    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
-
-    Syscollector::instance().init(spInfoWrapper,
-                                  reportFunction,
-                                  persistFunction,
-                                  logFunction,
-                                  SYSCOLLECTOR_DB_PATH,
-                                  "",
-                                  "",
-                                  3600, false, false, false, false, false, false,
-                                  false, false, false, false, false, false, false, false);
-
-    // First start call (regular protocol) fails; second (VD protocol) succeeds
-    MQ_Functions partialMq {};
-    partialMq.start = [](const char*, short, short) -> int
-    {
-        return (++s_startCallCount == 1) ? -1 : 0;
-    };
-    partialMq.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-    Syscollector::instance().initSyncProtocol("syscollector",
-                                              ":memory:",
-                                              ":memory:",
-                                              partialMq,
-                                              std::chrono::seconds(0),
-                                              std::chrono::seconds(1),
-                                              1,
-                                              100,
-                                              0);
-
-    auto flushResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"flush"})"));
-    EXPECT_EQ(flushResponse["error"], MQ_SUCCESS);
-
-    EXPECT_TRUE(waitUntil([]()
-    {
-        auto r = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-        return r["data"]["status"] == "completed";
-    }));
-
-    auto r = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-    EXPECT_EQ(r["data"]["status"], "completed");
-    EXPECT_EQ(r["data"]["result"], "error");
-
-    Syscollector::instance().destroy();
-}
-
-TEST_F(SyscollectorImpTest, executeFlushSync_RegularQueueSucceeds_VDQueueFails_FlushFails)
-{
-    static std::atomic<int> s_startCallCount {0};
-    s_startCallCount = 0;
-
-    const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
-    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
-    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
-
-    Syscollector::instance().init(spInfoWrapper,
-                                  reportFunction,
-                                  persistFunction,
-                                  logFunction,
-                                  SYSCOLLECTOR_DB_PATH,
-                                  "",
-                                  "",
-                                  3600, false, false, false, false, false, false,
-                                  false, false, false, false, false, false, false, false);
-
-    // First start call (regular protocol) succeeds; second (VD protocol) fails
-    MQ_Functions partialMq {};
-    partialMq.start = [](const char*, short, short) -> int
-    {
-        return (++s_startCallCount == 1) ? 0 : -1;
-    };
-    partialMq.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-    Syscollector::instance().initSyncProtocol("syscollector",
-                                              ":memory:",
-                                              ":memory:",
-                                              partialMq,
-                                              std::chrono::seconds(0),
-                                              std::chrono::seconds(1),
-                                              1,
-                                              100,
-                                              0);
-
-    auto flushResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"flush"})"));
-    EXPECT_EQ(flushResponse["error"], MQ_SUCCESS);
-
-    EXPECT_TRUE(waitUntil([]()
-    {
-        auto r = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-        return r["data"]["status"] == "completed";
-    }));
-
-    auto r = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-    EXPECT_EQ(r["data"]["status"], "completed");
-    EXPECT_EQ(r["data"]["result"], "error");
-
-    Syscollector::instance().destroy();
-}
-
 TEST_F(SyscollectorImpTest, queryCommandGetVersion)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -3359,6 +3209,7 @@ TEST_F(SyscollectorImpTest, queryCommandGetVersion)
 TEST_F(SyscollectorImpTest, queryCommandGetFirstSyncCompletedDefaultsToFalse)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -3383,6 +3234,7 @@ TEST_F(SyscollectorImpTest, queryCommandGetFirstSyncCompletedDefaultsToFalse)
 TEST_F(SyscollectorImpTest, queryCommandGetFirstSyncCompletedReturnsTrueWhenMetadataExists)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -3434,12 +3286,104 @@ TEST_F(SyscollectorImpTest, queryCommandGetFirstSyncCompletedReturnsTrueWhenMeta
     Syscollector::instance().destroy();
 }
 
+
+// ── #38601: synced_agent_id marker and query ─────────────────────────────────
+//
+// An agent deleted on the manager re-enrolls under a new id while local.db -- the first-sync
+// marker in it included -- survives untouched, so every later cycle sends a delta against a
+// baseline the manager no longer has for this identity. This marker is what lets a cycle notice.
+
+TEST_F(SyscollectorImpTest, queryCommandGetSyncedAgentIdDefaultsToZero)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+
+    Syscollector::instance().init(spInfoWrapper,
+                                  reportFunction,
+                                  persistFunction,
+                                  logFunction,
+                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                  "",
+                                  "",
+                                  3600, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+
+    // Zero, not an error: a database that has never recorded one is the normal state of every
+    // agent before its first cycle, and of every agent upgrading in place.
+    std::string response = Syscollector::instance().query(R"({"command":"get_synced_agent_id"})");
+    auto responseJson = nlohmann::json::parse(response);
+
+    EXPECT_EQ(responseJson["error"], MQ_SUCCESS);
+    EXPECT_EQ(responseJson["data"]["synced_agent_id"], 0);
+
+    Syscollector::instance().destroy();
+}
+
+TEST_F(SyscollectorImpTest, queryCommandGetSyncedAgentIdReturnsStoredValue)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+
+    Syscollector::instance().init(spInfoWrapper,
+                                  reportFunction,
+                                  persistFunction,
+                                  logFunction,
+                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                  "",
+                                  "",
+                                  3600, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+
+    Syscollector::instance().destroy();
+
+    sqlite3* db = nullptr;
+    ASSERT_EQ(sqlite3_open_v2(SYSCOLLECTOR_TEST_DB_PATH, &db, SQLITE_OPEN_READWRITE, nullptr), SQLITE_OK);
+
+    char* errMsg = nullptr;
+    // Stored as a plain number: OS_IsValidID() has already rejected anything but at most 8
+    // digits by the time an id reaches client.keys, so it fits the INTEGER column.
+    ASSERT_EQ(sqlite3_exec(db,
+                           "INSERT OR REPLACE INTO table_metadata (table_name, last_sync_time) VALUES ('synced_agent_id', 42);",
+                           nullptr,
+                           nullptr,
+                           &errMsg),
+              SQLITE_OK)
+            << (errMsg ? errMsg : "");
+
+    if (errMsg)
+    {
+        sqlite3_free(errMsg);
+    }
+
+    sqlite3_close(db);
+
+    Syscollector::instance().init(spInfoWrapper,
+                                  reportFunction,
+                                  persistFunction,
+                                  logFunction,
+                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                  "",
+                                  "",
+                                  3600, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+
+    std::string response = Syscollector::instance().query(R"({"command":"get_synced_agent_id"})");
+    auto responseJson = nlohmann::json::parse(response);
+
+    EXPECT_EQ(responseJson["error"], MQ_SUCCESS);
+    EXPECT_EQ(responseJson["data"]["synced_agent_id"], 42);
+
+    Syscollector::instance().destroy();
+}
+
 // ── first_scan_completed marker and query ────────────────────────────────────
 
 TEST_F(SyscollectorImpTest, queryCommandGetFirstScanCompletedDefaultsToFalse)
 {
     // No scan has run and no marker is present: expect first_scan_completed == 0.
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -3465,6 +3409,7 @@ TEST_F(SyscollectorImpTest, queryCommandGetFirstScanCompletedReturnsTrueWhenMeta
 {
     // Seed the marker directly into the DB, then verify the query reports it.
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -3521,6 +3466,7 @@ TEST_F(SyscollectorImpTest, scanSetsFirstScanCompletedMarkerAfterFullScan)
     // After a complete scan() the first_scan_completed marker must be written
     // with a positive Unix timestamp.
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -3586,6 +3532,7 @@ TEST_F(SyscollectorImpTest, scanFirstScanCompletedMarkerIsIdempotent)
 {
     // If the marker is already set, a subsequent scan must NOT overwrite the timestamp.
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -3679,6 +3626,7 @@ TEST_F(SyscollectorImpTest, scanFirstScanCompletedMarkerIsIdempotent)
 TEST_F(SyscollectorImpTest, queryCommandSetVersion)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON)));
@@ -3756,6 +3704,7 @@ TEST_F(SyscollectorImpTest, queryCommandSetVersion)
 TEST_F(SyscollectorImpTest, queryCommandUnknown)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -3793,6 +3742,7 @@ TEST_F(SyscollectorImpTest, queryInvalidJson)
     GTEST_SKIP() << "Skipping queryInvalidJson test on Windows due to exception handling issues in Wine environment";
 #endif
     const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -3825,6 +3775,7 @@ TEST_F(SyscollectorImpTest, queryInvalidJson)
 TEST_F(SyscollectorImpTest, queryMissingCommand)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -3857,6 +3808,7 @@ TEST_F(SyscollectorImpTest, queryMissingCommand)
 TEST_F(SyscollectorImpTest, querySetVersionMissingParameter)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -3889,6 +3841,7 @@ TEST_F(SyscollectorImpTest, querySetVersionMissingParameter)
 TEST_F(SyscollectorImpTest, querySetVersionInvalidParameterType)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -3930,6 +3883,7 @@ TEST_F(SyscollectorImpTest, initSyncProtocol_AllModulesEnabled)
      */
 
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -3961,25 +3915,11 @@ TEST_F(SyscollectorImpTest, initSyncProtocol_AllModulesEnabled)
                                   false,   // browserExtensions
                                   false);  // notifyOnFirstScan
 
-    // Mock MQ functions
-    MQ_Functions mqFuncs;
-    mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-    mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
     // Test initSyncProtocol - should not throw
     EXPECT_NO_THROW(
     {
-        Syscollector::instance().initSyncProtocol(
-            "syscollector",
-            ":memory:",
-            ":memory:",
-            mqFuncs,
-            std::chrono::seconds(10),
-            std::chrono::seconds(5),
-            3,
-            100,
-            86400
-        );
+        Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                 );
     });
 
     Syscollector::instance().destroy();
@@ -3993,6 +3933,7 @@ TEST_F(SyscollectorImpTest, initSyncProtocol_PackagesDisabled)
      */
 
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -4020,25 +3961,11 @@ TEST_F(SyscollectorImpTest, initSyncProtocol_PackagesDisabled)
                                   false,   // browserExtensions
                                   false);  // notifyOnFirstScan
 
-    // Mock MQ functions
-    MQ_Functions mqFuncs;
-    mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-    mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
     // Test initSyncProtocol - should not throw
     EXPECT_NO_THROW(
     {
-        Syscollector::instance().initSyncProtocol(
-            "syscollector",
-            ":memory:",
-            ":memory:",
-            mqFuncs,
-            std::chrono::seconds(10),
-            std::chrono::seconds(5),
-            3,
-            100,
-            86400
-        );
+        Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                 );
     });
 
     Syscollector::instance().destroy();
@@ -4052,6 +3979,7 @@ TEST_F(SyscollectorImpTest, initSyncProtocol_OsDisabled)
      */
 
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -4079,25 +4007,11 @@ TEST_F(SyscollectorImpTest, initSyncProtocol_OsDisabled)
                                   false,   // browserExtensions
                                   false);  // notifyOnFirstScan
 
-    // Mock MQ functions
-    MQ_Functions mqFuncs;
-    mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-    mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
     // Test initSyncProtocol - should not throw
     EXPECT_NO_THROW(
     {
-        Syscollector::instance().initSyncProtocol(
-            "syscollector",
-            ":memory:",
-            ":memory:",
-            mqFuncs,
-            std::chrono::seconds(10),
-            std::chrono::seconds(5),
-            3,
-            100,
-            86400
-        );
+        Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                 );
     });
 
     Syscollector::instance().destroy();
@@ -4107,10 +4021,11 @@ TEST_F(SyscollectorImpTest, initSyncProtocol_DifferentParameters)
 {
     /**
      * Test: Verify initSyncProtocol accepts and handles different parameter values
-     * Tests various timeout, retry, and maxEps values
+     * Tests various timeout and retry values
      */
 
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -4138,25 +4053,12 @@ TEST_F(SyscollectorImpTest, initSyncProtocol_DifferentParameters)
                                   false,   // browserExtensions
                                   false);  // notifyOnFirstScan
 
-    // Mock MQ functions
-    MQ_Functions mqFuncs;
-    mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-    mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
     // Test with different parameter values
     EXPECT_NO_THROW(
     {
-        Syscollector::instance().initSyncProtocol(
-            "syscollector",
-            ":memory:",
-            ":memory:",
-            mqFuncs,
-            std::chrono::seconds(30),  // Different syncEndDelay
-            std::chrono::seconds(15),  // Different timeout
-            5,                          // Different retries
-            500,                        // Different maxEps
-            86400
-        );
+        Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", // Different retries
+                                                  86400
+                                                 );
     });
 
     Syscollector::instance().destroy();
@@ -4166,6 +4068,7 @@ TEST_F(SyscollectorImpTest, notifyDisableCollectorsDataCleanNoDisabledCollectors
 {
     // Test case: All collectors enabled, no data to clean
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Setup log capturing
     LogCapture logCapture;
@@ -4214,6 +4117,7 @@ TEST_F(SyscollectorImpTest, notifyDisableCollectorsDataCleanWithDisabledCollecto
 {
     // Test case: Some collectors disabled but no data in database
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Setup log capturing
     LogCapture logCapture;
@@ -4262,6 +4166,7 @@ TEST_F(SyscollectorImpTest, notifyDisableCollectorsDataCleanWithDisabledCollecto
 {
     // Test case: Disabled collectors with data in database
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Manually populate test DB
     populateTestDb();
@@ -4317,6 +4222,7 @@ TEST_F(SyscollectorImpTest, deleteDisableCollectorsDataNoDisabledCollectors)
 {
     // Test case: No disabled collectors, nothing to delete
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Setup log capturing
     LogCapture logCapture;
@@ -4361,6 +4267,7 @@ TEST_F(SyscollectorImpTest, deleteDisableCollectorsDataWithDisabledCollectorsAnd
 {
     // Test case: Delete data for disabled collectors
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Manually populate test DB
     populateTestDb();
@@ -4414,6 +4321,7 @@ TEST_F(SyscollectorImpTest, allCollectorsDisabledWithData)
 {
     // Test case: All collectors disabled - should detect it during initialization
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Manually populate test DB
     populateTestDb();
@@ -4475,6 +4383,7 @@ TEST_F(SyscollectorImpTest, networkCollectorDisabledThreeIndices)
 {
     // Test case: Network collector disabled - should detect 3 indices (interfaces, protocols, networks)
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Manually populate test DB
     populateTestDb();
@@ -4536,12 +4445,189 @@ TEST_F(SyscollectorImpTest, networkCollectorDisabledThreeIndices)
     Syscollector::instance().destroy();
 }
 
+TEST_F(SyscollectorImpTest, invalidUtf8DoesNotAbortScan)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    auto badProcess = R"({"name":"","pid":"1","parent_pid":0,"state":"S"})"_json;
+    badProcess["name"] = std::string{"bad\xff"};
+    const auto goodProcess = R"({"name":"good","pid":"2","parent_pid":0,"state":"S"})"_json;
+
+    auto badPort =
+        R"({"file_inode":1,"source_ip":"127.0.0.1","source_port":631,"process_pid":1,"process_name":"","network_transport":"tcp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0})"_json;
+    badPort["process_name"] = std::string{"bad\xff"};
+    const auto goodPort =
+        R"({"file_inode":2,"source_ip":"127.0.0.1","source_port":632,"process_pid":2,"process_name":"good","network_transport":"tcp","destination_ip":"0.0.0.0","destination_port":0,"host_network_ingress_queue":0,"interface_state":"listening","host_network_egress_queue":0})"_json;
+
+    EXPECT_CALL(*spInfoWrapper, ports()).WillRepeatedly(Return(nlohmann::json::array({badPort, goodPort})));
+    EXPECT_CALL(*spInfoWrapper, processes(_))
+    .Times(::testing::AtLeast(1))
+    .WillOnce(::testing::DoAll(::testing::InvokeArgument<0>(badProcess),
+                               ::testing::InvokeArgument<0>(goodProcess)));
+
+    std::mutex insertedMutex;
+    std::vector<std::string> inserted;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&inserted, &insertedMutex](const std::string & data)
+        {
+            const auto delta = nlohmann::json::parse(data);
+            const auto namePointer = nlohmann::json::json_pointer("/data/process/name");
+
+            if (delta.contains("collector") && delta.contains(namePointer))
+            {
+                std::lock_guard<std::mutex> lock(insertedMutex);
+                inserted.push_back(delta.at("collector").get<std::string>() + ":" +
+                                   delta.at(namePointer).get<std::string>());
+            }
+        }
+    };
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          persistFunction,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, true, false, true, false, false, false, false, false, true);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds{2});
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    std::sort(inserted.begin(), inserted.end());
+    const std::vector<std::string> expected
+    {
+        "dbsync_ports:bad\xEF\xBF\xBD",
+        "dbsync_ports:good",
+        "dbsync_processes:bad\xEF\xBF\xBD",
+        "dbsync_processes:good",
+    };
+    EXPECT_EQ(inserted, expected);
+}
+
+TEST_F(SyscollectorImpTest, incompleteInterfaceDoesNotAbortNetworkScan)
+{
+#ifdef WIN32
+    GTEST_SKIP() << "Skipping incompleteInterfaceDoesNotAbortNetworkScan test on Windows due to exception handling issues in Wine environment";
+#endif
+    const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    auto networks = nlohmann::json::parse(EXPECT_CALL_NETWORKS_JSON);
+    networks["iface"].insert(networks["iface"].begin(),
+                             R"({"IPv4":[{"network_ip":"192.0.2.10","network_broadcast":"192.0.2.10","network_dhcp":0,"network_metric":"","network_netmask":"255.255.255.255"}]})"_json);
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(networks));
+
+    std::mutex insertedMutex;
+    std::vector<std::string> inserted;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&inserted, &insertedMutex](const std::string & data)
+        {
+            const auto delta = nlohmann::json::parse(data);
+
+            if (!delta.contains("collector"))
+            {
+                return;
+            }
+
+            const auto& item {delta.at("data")};
+            std::string detail;
+
+            if (item.contains(nlohmann::json::json_pointer("/network/ip")))
+            {
+                detail = item.at(nlohmann::json::json_pointer("/network/ip")).at(0).get<std::string>();
+            }
+            else if (item.contains(nlohmann::json::json_pointer("/network/type")))
+            {
+                detail = item.at(nlohmann::json::json_pointer("/network/type")).get<std::string>();
+            }
+            else if (item.contains(nlohmann::json::json_pointer("/interface/type")))
+            {
+                detail = item.at(nlohmann::json::json_pointer("/interface/type")).get<std::string>();
+            }
+
+            std::lock_guard<std::mutex> lock(insertedMutex);
+            inserted.push_back(delta.at("collector").get<std::string>() + ":" +
+                               item.at(nlohmann::json::json_pointer("/interface/name")).get<std::string>() + ":" + detail);
+        }
+    };
+
+    std::mutex warningsMutex;
+    std::vector<std::string> warnings;
+    std::function<void(const modules_log_level_t, const std::string&)> captureLog
+    {
+        [&warnings, &warningsMutex](const modules_log_level_t level, const std::string & log)
+        {
+            if (LOG_WARNING == level && log.find("Skipping network interface") != std::string::npos)
+            {
+                std::lock_guard<std::mutex> lock(warningsMutex);
+                warnings.push_back(log);
+            }
+        }
+    };
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &captureLog]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          persistFunction,
+                                          captureLog,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, true, false, false, false, false, false, false, false, false, false, true);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds{2});
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    std::sort(inserted.begin(), inserted.end());
+    const std::vector<std::string> expected
+    {
+        "dbsync_network_address:enp4s0:192.168.153.1",
+        "dbsync_network_address:enp4s0:fe80::250:56ff:fec0:8",
+        "dbsync_network_iface:enp4s0:ethernet",
+        "dbsync_network_protocol:enp4s0:ipv4",
+        "dbsync_network_protocol:enp4s0:ipv6",
+    };
+    EXPECT_EQ(inserted, expected);
+    ASSERT_EQ(1u, warnings.size());
+    EXPECT_NE(std::string::npos, warnings[0].find("192.0.2.10"));
+}
+
 TEST_F(SyscollectorImpTest, destroyWaitsForSyncLoopCompletion)
 {
     auto spInfoWrapper
     {
         std::make_shared<MockSysInfo>()
     };
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     CallbackMock wrapper;
     std::function<void(const std::string&)> callbackDataDelta
@@ -4621,6 +4707,7 @@ TEST_F(SyscollectorImpTest, stoppingDuringScanSkipsRemainingTasks)
     {
         std::make_shared<MockSysInfo>()
     };
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     CallbackMock wrapper;
     std::function<void(const std::string&)> callbackDataDelta
@@ -4705,6 +4792,7 @@ TEST_F(SyscollectorImpTest, stoppingDuringScanSkipsRemainingTasks)
 TEST_F(SyscollectorImpTest, initSyncProtocolWithIntegrityInterval)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     Syscollector::instance().init(spInfoWrapper,
                                   reportFunction,
@@ -4716,28 +4804,9 @@ TEST_F(SyscollectorImpTest, initSyncProtocolWithIntegrityInterval)
                                   3600, false, false, false, false, false, false, false, false, false, false, false, false, false, false);
 
     // Initialize sync protocol with integrity interval
-    MQ_Functions mqFuncs{};
-    mqFuncs.start = [](const char*, short, short)
-    {
-        return 0;
-    };
-    mqFuncs.send_binary = [](int, const void*, size_t, const char*, char)
-    {
-        return 0;
-    };
-
     EXPECT_NO_THROW(
-        Syscollector::instance().initSyncProtocol(
-            "syscollector",
-            ":memory:",
-            ":memory:",
-            mqFuncs,
-            std::chrono::seconds(10),
-            std::chrono::seconds(30),
-            3,
-            1000,
-            86400  // 24 hours integrity interval
-        )
+        Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400  // 24 hours integrity interval
+                                                 )
     );
 
     Syscollector::instance().destroy();
@@ -4746,6 +4815,7 @@ TEST_F(SyscollectorImpTest, initSyncProtocolWithIntegrityInterval)
 TEST_F(SyscollectorImpTest, runRecoveryProcessWithoutSyncProtocol)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     Syscollector::instance().init(spInfoWrapper,
                                   reportFunction,
@@ -4765,6 +4835,7 @@ TEST_F(SyscollectorImpTest, runRecoveryProcessWithoutSyncProtocol)
 TEST_F(SyscollectorImpTest, runRecoveryProcessWithSyncProtocol)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     Syscollector::instance().init(spInfoWrapper,
                                   reportFunction,
@@ -4776,27 +4847,8 @@ TEST_F(SyscollectorImpTest, runRecoveryProcessWithSyncProtocol)
                                   3600, false, true, false, false, false, false, false, false, false, false, false, false, false, false);
 
     // Initialize sync protocol
-    MQ_Functions mqFuncs{};
-    mqFuncs.start = [](const char*, short, short)
-    {
-        return 0;
-    };
-    mqFuncs.send_binary = [](int, const void*, size_t, const char*, char)
-    {
-        return 0;
-    };
-
-    Syscollector::instance().initSyncProtocol(
-        "syscollector",
-        ":memory:",
-        ":memory:",
-        mqFuncs,
-        std::chrono::seconds(10),
-        std::chrono::seconds(30),
-        3,
-        1000,
-        86400
-    );
+    Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                             );
 
     // Run recovery process - should execute without throwing
     EXPECT_NO_THROW(Syscollector::instance().runRecoveryProcess());
@@ -4808,10 +4860,11 @@ TEST_F(SyscollectorImpTest, runRecoveryProcessWithSyncProtocol)
 TEST_F(SyscollectorImpTest, schemaValidationAcceptsValidDataAfterCorrections)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Return valid hardware data (cpu_speed as integer, which our correction handles)
     const std::string validHardwareJson =
-        R"({"serial_number":"Intel Corporation", "cpu_speed":2904,"cpu_cores":2,"cpu_name":"Intel(R) Core(TM) i5-9400","memory_free":2257872,"memory_total":4972208,"memory_used":54})";
+        R"({"serial_number":"Intel Corporation", "cpu_speed":2904,"cpu_cores":2,"cpu_name":"Intel(R) Core(TM) i5-9400","memory_free":1000000,"memory_total":4000000,"memory_used":3000000})";
 
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(validHardwareJson)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
@@ -4860,21 +4913,8 @@ TEST_F(SyscollectorImpTest, schemaValidationAcceptsValidDataAfterCorrections)
                                           3600, true, true, false, false, false, false, false, false, false, false, false, false, false, false);
 
             // Initialize sync protocol to enable schema validation
-            MQ_Functions mqFuncs;
-            mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-            mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-            Syscollector::instance().initSyncProtocol(
-                "syscollector",
-                ":memory:",
-                ":memory:",
-                mqFuncs,
-                std::chrono::seconds(10),
-                std::chrono::seconds(5),
-                3,
-                100,
-                86400
-            );
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
 
             Syscollector::instance().start();
         }
@@ -4895,6 +4935,7 @@ TEST_F(SyscollectorImpTest, schemaValidationAcceptsValidDataAfterCorrections)
 TEST_F(SyscollectorImpTest, schemaValidationWithCorrectedDataTypes)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Data that our corrections should handle:
     // - file_inode as number (will be converted to string)
@@ -4967,21 +5008,8 @@ TEST_F(SyscollectorImpTest, schemaValidationWithCorrectedDataTypes)
                                           3600, true, true, false, false, false, true, false, false, false, false, false, false, false, false);
 
             // Initialize sync protocol to enable schema validation
-            MQ_Functions mqFuncs;
-            mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-            mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-            Syscollector::instance().initSyncProtocol(
-                "syscollector",
-                ":memory:",
-                ":memory:",
-                mqFuncs,
-                std::chrono::seconds(10),
-                std::chrono::seconds(5),
-                3,
-                100,
-                86400
-            );
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
 
             Syscollector::instance().start();
         }
@@ -4999,9 +5027,549 @@ TEST_F(SyscollectorImpTest, schemaValidationWithCorrectedDataTypes)
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
 }
 
+TEST_F(SyscollectorImpTest, packageWithoutSizeKeepsTheStoredSizeInThePersistedDocument)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // First scan measures the package. Later scans fail to measure it and, in the same scan, the
+    // vendor changes. The row is therefore modified, and the document sent to the inventory is
+    // built only from what that scan carried. Without the stored size being put back, the document
+    // would report no size while the database still holds 4558446240, and no later scan would
+    // correct it because the measurement then matches what is stored.
+    const std::string measured =
+        R"({"architecture":"amd64","category":"x11","name":"xserver-xorg","priority":"optional","size":4558446240,"source":"xorg","vendor":"before","version_":"1:7.7+19ubuntu14","type":"deb","path":" "})";
+    const std::string unmeasuredAndChanged =
+        R"({"architecture":"amd64","category":"x11","name":"xserver-xorg","priority":"optional","source":"xorg","vendor":"after","version_":"1:7.7+19ubuntu14","type":"deb","path":" "})";
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    std::atomic<int> scanCount{0};
+    EXPECT_CALL(*spInfoWrapper, packages(_))
+    .WillOnce(testing::Invoke([&measured, &scanCount](std::function<void(nlohmann::json&)> callback)
+    {
+        ++scanCount;
+        auto item = nlohmann::json::parse(measured);
+        callback(item);
+    }))
+    .WillRepeatedly(testing::Invoke([&unmeasuredAndChanged, &scanCount](std::function<void(nlohmann::json&)> callback)
+    {
+        ++scanCount;
+        auto item = nlohmann::json::parse(unmeasuredAndChanged);
+        callback(item);
+    }));
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::mutex sizesMutex;
+    std::vector<nlohmann::json> reportedSizes;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist, &sizesMutex, &reportedSizes](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            if (index == "wazuh-states-inventory-packages")
+            {
+                auto jsonData = nlohmann::json::parse(data);
+                std::lock_guard<std::mutex> lock{sizesMutex};
+                reportedSizes.push_back(jsonData["package"]["size"]);
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperDelta, callbackMock(testing::_)).Times(testing::AnyNumber());
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, testing::_, testing::_)).Times(testing::AnyNumber());
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          1, true, false, false, false, true, false, false, false, false, false, false, false, false, false);
+
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock{sizesMutex};
+        // Without a second report the check would pass by never having exercised the case.
+        ASSERT_GE(scanCount.load(), 2) << "only " << scanCount.load() << " scan(s) ran";
+        ASSERT_GE(reportedSizes.size(), 2u)
+                << "the package was reported " << reportedSizes.size()
+                << " time(s); the scan that omits the size must still report the modified row";
+
+        for (size_t i = 0; i < reportedSizes.size(); ++i)
+        {
+            EXPECT_FALSE(reportedSizes[i].is_null())
+                    << "report " << i << " carries no size, although the stored one was 4558446240";
+            EXPECT_EQ(reportedSizes[i], 4558446240)
+                    << "report " << i << " carries " << reportedSizes[i].dump()
+                    << " instead of the stored size";
+        }
+    }
+
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+TEST_F(SyscollectorImpTest, packageWithoutSizeRaisesNoChangeEvent)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // First scan measures the package. Every later scan fails to measure it and leaves the key
+    // out, which is what a collector does when the walk cannot establish a size. Nothing about
+    // the package changed, so no change event may be raised: the size takes no part in the
+    // checksum, and an absent column is not compared.
+    const std::string withSize =
+        R"({"architecture":"amd64","category":"x11","name":"xserver-xorg","priority":"optional","size":4558446240,"source":"xorg","version_":"1:7.7+19ubuntu14","type":"deb","path":" "})";
+    const std::string withoutSize =
+        R"({"architecture":"amd64","category":"x11","name":"xserver-xorg","priority":"optional","source":"xorg","version_":"1:7.7+19ubuntu14","type":"deb","path":" "})";
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    std::atomic<int> scanCount{0};
+    EXPECT_CALL(*spInfoWrapper, packages(_))
+    .WillOnce(testing::Invoke([&withSize, &scanCount](std::function<void(nlohmann::json&)> callback)
+    {
+        ++scanCount;
+        auto item = nlohmann::json::parse(withSize);
+        callback(item);
+    }))
+    .WillRepeatedly(testing::Invoke([&withoutSize, &scanCount](std::function<void(nlohmann::json&)> callback)
+    {
+        ++scanCount;
+        auto item = nlohmann::json::parse(withoutSize);
+        callback(item);
+    }));
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::mutex versionsMutex;
+    std::vector<uint64_t> packageVersions;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist, &versionsMutex, &packageVersions](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            if (index == "wazuh-states-inventory-packages")
+            {
+                std::lock_guard<std::mutex> lock{versionsMutex};
+                packageVersions.push_back(version);
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperDelta, callbackMock(testing::_)).Times(testing::AnyNumber());
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::_, testing::_, testing::_)).Times(testing::AnyNumber());
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          1, true, false, false, false, true, false, false, false, false, false, false, false, false, false);
+
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock{versionsMutex};
+        // Without several scans the check would pass by never having exercised the omission.
+        ASSERT_GE(scanCount.load(), 2) << "only " << scanCount.load() << " scan(s) ran";
+        // The package is reported once, when it is inserted. Every later scan omits the size and
+        // changes nothing else, so it must not be reported again.
+        EXPECT_EQ(packageVersions.size(), 1u)
+                << "the package was reported " << packageVersions.size()
+                << " times across " << scanCount.load() << " scans: omitting the size modified it";
+    }
+
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+TEST_F(SyscollectorImpTest, packageSizeZeroIsReportedAsNull)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // A package never occupies 0 bytes: collectors store 0 when the size is unknown, and it
+    // has to reach the document as null rather than as a misleading 0.
+    const std::string packagesJson =
+        R"([{"architecture":"amd64","category":"x11","name":"xserver-xorg","priority":"optional","size":0,"source":"xorg","version_":"1:7.7+19ubuntu14","type":"deb","path":" "}])";
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).WillRepeatedly(testing::Invoke(
+                                                                [&packagesJson](std::function<void(nlohmann::json&)> callback)
+    {
+        for (auto& item : nlohmann::json::parse(packagesJson))
+        {
+            callback(item);
+        }
+    }));
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            if (index == "wazuh-states-inventory-packages")
+            {
+                auto jsonData = nlohmann::json::parse(data);
+
+                // A stored 0 must reach the document as null, not as a literal 0
+                EXPECT_TRUE(jsonData["package"]["size"].is_null());
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-packages"), testing::_, testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, true, false, false, false, false, false, false, false, false, false);
+
+            // Initialize sync protocol to enable schema validation
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    // Reset factory after test
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+TEST_F(SyscollectorImpTest, serviceArrayFieldsDecodeJsonArrayStrings)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // launchd stores plist arrays as JSON array strings. Elements may contain spaces, commas and
+    // quotes, and each one must reach the document as its own array entry. A value that is not a
+    // JSON string array, such as one stored by an older agent, is kept as a single entry.
+    const std::string servicesJson = R"([
+        {"service_id":"com.example.encoded","service_name":"encoded","process_executable":"/Applications/My App.app/Contents/MacOS/My App",
+         "process_args":"[\"/Applications/My App.app/Contents/MacOS/My App\",\"--x=a,b\",\"say \\\"hi\\\"\",\"\"]",
+         "service_starts_on_path_modified":"[\"/Applications/\",\"/Applications/Utilities/\"]",
+         "service_starts_on_not_empty_directory":"[\"/var/spool/my queue\"]","file_path":"/Library/LaunchDaemons/com.example.encoded.plist"},
+        {"service_id":"com.example.legacy","service_name":"legacy","process_executable":"/usr/bin/tool",
+         "process_args":"/usr/bin/tool --flag","service_starts_on_path_modified":"[1,2]",
+         "service_starts_on_not_empty_directory":" ","file_path":"/Library/LaunchDaemons/com.example.legacy.plist"}
+    ])";
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json::parse(servicesJson)));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    std::map<std::string, nlohmann::json> documents;
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist, &documents](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            if (index == "wazuh-states-inventory-services")
+            {
+                auto jsonData = nlohmann::json::parse(data);
+                documents[jsonData["service"]["id"].get<std::string>()] = jsonData;
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-services"), testing::_, testing::_)).Times(2);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, false, true, false, false);
+
+            // Initialize sync protocol to enable schema validation
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    ASSERT_EQ(documents.count("com.example.encoded"), 1u);
+    const auto& encoded = documents["com.example.encoded"];
+    EXPECT_EQ(encoded["process"]["args"],
+              nlohmann::json::parse(R"(["/Applications/My App.app/Contents/MacOS/My App","--x=a,b","say \"hi\"",""])"));
+    EXPECT_EQ(encoded["service"]["starts"]["on_path_modified"], nlohmann::json::parse(R"(["/Applications/","/Applications/Utilities/"])"));
+    EXPECT_EQ(encoded["service"]["starts"]["on_not_empty_directory"], nlohmann::json::parse(R"(["/var/spool/my queue"])"));
+
+    ASSERT_EQ(documents.count("com.example.legacy"), 1u);
+    const auto& legacy = documents["com.example.legacy"];
+    EXPECT_EQ(legacy["process"]["args"], nlohmann::json::parse(R"(["/usr/bin/tool --flag"])"));
+    EXPECT_EQ(legacy["service"]["starts"]["on_path_modified"], nlohmann::json::parse(R"(["[1,2]"])"));
+    EXPECT_TRUE(legacy["service"]["starts"]["on_not_empty_directory"].is_null());
+
+    // Reset factory after test
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+TEST_F(SyscollectorImpTest, processArgsDecodeJsonArrayStringsAndDropNul)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // The providers store the arguments as a JSON array string, so an argument with a comma or a
+    // space must reach the document as one element. A plain string (stored by an older agent) is
+    // kept whole, and an empty one becomes null. A NUL in any string is stored as a space.
+    const std::string processesJson = R"([
+        {"pid":"101","name":"python3","state":"S","parent_pid":1,"utime":1,"stime":1,
+         "command_line":"/usr/bin/python3 -c a,b c d","args":"[\"-c\",\"a,b\",\"c d\"]","args_count":3,"start":"2026-01-01T00:00:00.000Z"},
+        {"pid":"102","name":"tool","state":"S","parent_pid":1,"utime":1,"stime":1,
+         "command_line":"/usr/bin/tool -v","args":"-v","args_count":1,"start":"2026-01-01T00:00:00.000Z"},
+        {"pid":"103","name":"sshd","state":"S","parent_pid":1,"utime":1,"stime":1,
+         "command_line":"/usr/sbin/sshd","args":"","args_count":0,"start":"2026-01-01T00:00:00.000Z"}
+    ])";
+
+    auto processes = nlohmann::json::parse(processesJson);
+    processes.push_back(nlohmann::json
+    {
+        {"pid", "104"}, {"name", "wmiprvse.exe"}, {"state", "S"}, {"parent_pid", 1}, {"utime", 1}, {"stime", 1},
+        {"command_line", std::string {"wmiprvse.exe\0-Embedding", 23}}, {"args", R"(["-Embedding"])"}, {"args_count", 1},
+        {"start", "2026-01-01T00:00:00.000Z"}
+    });
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).WillRepeatedly(testing::Invoke(
+                                                                 [&processes](std::function<void(nlohmann::json&)> callback)
+    {
+        for (auto item : processes)
+        {
+            callback(item);
+        }
+    }));
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    std::map<std::string, nlohmann::json> documents;
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist, &documents](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            if (index == "wazuh-states-inventory-processes")
+            {
+                auto jsonData = nlohmann::json::parse(data);
+                documents[std::to_string(jsonData["process"]["pid"].get<int64_t>())] = jsonData;
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    // One document per process: the second scan of the same rows (including the one whose
+    // command line held a NUL) must not report them as modified.
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-processes"), testing::_, testing::_)).Times(4);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          1, true, false, false, false, false, false, false, true, false, false, false, false, false, false);
+
+            // Initialize sync protocol to enable schema validation
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    ASSERT_EQ(documents.count("101"), 1u);
+    EXPECT_EQ(documents["101"]["process"]["args"], nlohmann::json::parse(R"(["-c","a,b","c d"])"));
+    EXPECT_EQ(documents["101"]["process"]["args_count"], 3);
+
+    ASSERT_EQ(documents.count("102"), 1u);
+    EXPECT_EQ(documents["102"]["process"]["args"], nlohmann::json::parse(R"(["-v"])"));
+
+    ASSERT_EQ(documents.count("103"), 1u);
+    EXPECT_TRUE(documents["103"]["process"]["args"].is_null());
+
+    ASSERT_EQ(documents.count("104"), 1u);
+    EXPECT_EQ(documents["104"]["process"]["command_line"], "wmiprvse.exe -Embedding");
+
+    // Reset factory after test
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
 TEST_F(SyscollectorImpTest, hardwareCpuSpeedZeroIsReportedAsNull)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // cpu_speed as 0.0 represents an unavailable value (e.g. macOS ARM) and must be
     // reported as null instead of a misleading 0.
@@ -5061,21 +5629,8 @@ TEST_F(SyscollectorImpTest, hardwareCpuSpeedZeroIsReportedAsNull)
                                           3600, true, true, false, false, false, false, false, false, false, false, false, false, false, false);
 
             // Initialize sync protocol to enable schema validation
-            MQ_Functions mqFuncs;
-            mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-            mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-            Syscollector::instance().initSyncProtocol(
-                "syscollector",
-                ":memory:",
-                ":memory:",
-                mqFuncs,
-                std::chrono::seconds(10),
-                std::chrono::seconds(5),
-                3,
-                100,
-                86400
-            );
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
 
             Syscollector::instance().start();
         }
@@ -5093,22 +5648,189 @@ TEST_F(SyscollectorImpTest, hardwareCpuSpeedZeroIsReportedAsNull)
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
 }
 
-// End-to-end check that the per-table "ignore" lists (HW_IGNORED_FIELDS, PROCESSES_IGNORED_FIELDS,
-// NET_IFACE_IGNORED_FIELDS) actually suppress dbsync MODIFIED events across several scan cycles.
-// Hardware memory, process CPU times and network byte/packet counters change on every scan below
-// (as real monotonic counters do), while every other field stays constant: each collector must
-// still persist exactly once (the initial insert), never again on the following cycles.
-TEST_F(SyscollectorImpTest, ignoredCountersDoNotTriggerModifiedEventsAcrossScans)
+// host.memory.usage is not collected: it is derived from memory_used over memory_total. The schema
+// stores it as a fraction between 0 and 1, not as a 0-100 percentage.
+TEST_F(SyscollectorImpTest, hardwareMemoryUsageIsComputedAsFraction)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    const std::string hardwareJson =
+        R"({"serial_number":"Intel","cpu_speed":2688.0,"cpu_cores":2,"cpu_name":"Intel i5","memory_free":1000000,"memory_total":4000000,"memory_used":3000000})";
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(hardwareJson)));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            if (index == "wazuh-states-inventory-hardware")
+            {
+                auto jsonData = nlohmann::json::parse(data);
+
+                EXPECT_TRUE(jsonData["host"]["memory"]["usage"].is_number());
+                EXPECT_DOUBLE_EQ(jsonData["host"]["memory"]["usage"].get<double>(), 0.75);
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-hardware"), testing::_, testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, true, false, false, false, false, false, false, false, false, false, false, false, false);
+
+            // Initialize sync protocol to enable schema validation
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    // Reset factory after test
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+// A zero memory_total (reported by collectors that cannot read the value) must not divide.
+TEST_F(SyscollectorImpTest, hardwareMemoryUsageIsNullWhenTotalIsZero)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    const std::string hardwareJson =
+        R"({"serial_number":"Intel","cpu_speed":2688.0,"cpu_cores":2,"cpu_name":"Intel i5","memory_free":0,"memory_total":0,"memory_used":0})";
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(hardwareJson)));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            if (index == "wazuh-states-inventory-hardware")
+            {
+                auto jsonData = nlohmann::json::parse(data);
+
+                EXPECT_TRUE(jsonData["host"]["memory"]["usage"].is_null());
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-hardware"), testing::_, testing::_)).Times(1);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, true, false, false, false, false, false, false, false, false, false, false, false, false);
+
+            // Initialize sync protocol to enable schema validation
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    // Reset factory after test
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+// End-to-end check that the volatile counters stay current without being reported as changes.
+// Hardware memory, process CPU times and network byte/packet counters change on every scan below
+// (as real monotonic counters do), while every other field stays constant: each collector must
+// keep refreshing its state document on every cycle, and must report none of those cycles as a
+// change on the stateless path.
+TEST_F(SyscollectorImpTest, volatileCountersRefreshStateWithoutStatelessNoise)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    constexpr int64_t FIRST_MEMORY_FREE {1000000};
 
     int hwCallCount{0};
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(testing::Invoke(
                                                                [&hwCallCount]()
     {
         auto data = nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON);
-        data["memory_free"] = 2257872 + (hwCallCount * 4096);
-        data["memory_used"] = 54 + hwCallCount;
+        data["memory_free"] = FIRST_MEMORY_FREE + (hwCallCount * 4096);
+        data["memory_used"] = 3000000 + hwCallCount;
         // dbsync_hwinfo.cpu_speed is a DOUBLE column; the shared fixture's plain "2904"
         // literal parses as a JSON integer, which permanently mismatches the DB-stored
         // value on every diff comparison. Force it to the float type the column expects.
@@ -5162,39 +5884,50 @@ TEST_F(SyscollectorImpTest, ignoredCountersDoNotTriggerModifiedEventsAcrossScans
     EXPECT_CALL(*spInfoWrapper, services()).Times(0);
     EXPECT_CALL(*spInfoWrapper, browserExtensions()).Times(0);
 
-    CallbackMockPersist wrapperPersist;
+    std::mutex countsMutex;
+    std::map<std::string, int> statefulCount;
+    std::map<std::string, int> statelessCount;
+    std::map<std::string, nlohmann::json> lastStateful;
+
     std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
     {
-        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        [&countsMutex, &statefulCount, &lastStateful](const std::string&, Operation_t, const std::string & index,
+                                                      const std::string & data, uint64_t)
         {
-            wrapperPersist.callbackMock(id, operation, index, data, version);
+            std::lock_guard<std::mutex> lock{countsMutex};
+            ++statefulCount[index];
+            lastStateful[index] = nlohmann::json::parse(data);
         }
     };
 
-    // Exactly one persisted event per collector: the initial insert. None of the following
-    // scan cycles - which only ever change ignored fields - may produce a second (MODIFIED) event.
-    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-hardware"), testing::_, testing::_)).Times(1);
-    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-processes"), testing::_, testing::_)).Times(1);
-    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-interfaces"), testing::_, testing::_)).Times(1);
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&countsMutex, &statelessCount](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+            std::lock_guard<std::mutex> lock{countsMutex};
+            ++statelessCount[parsed.at("collector").get<std::string>()];
+        }
+    };
 
     std::thread t
     {
-        [&spInfoWrapper, &callbackDataPersist]()
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
         {
             Syscollector::instance().init(spInfoWrapper,
-                                          reportFunction,
+                                          callbackDataDelta,
                                           callbackDataPersist,
                                           logFunction,
                                           SYSCOLLECTOR_DB_PATH,
                                           "",
                                           "",
-                                          1, true, true, false, true, false, false, false, true, false, false, false, false, false, false);
+                                          1, true, true, false, true, false, false, false, true, false, false, false, false, false, true);
 
             Syscollector::instance().start();
         }
     };
 
-    // interval=1s: initial scan at t=0, second (noise-only-change) scan at ~t=1s.
+    // interval=1s: initial scan at t=0, further counter-only scans roughly once per second.
     std::this_thread::sleep_for(std::chrono::seconds(5));
     Syscollector::instance().destroy();
 
@@ -5202,6 +5935,178 @@ TEST_F(SyscollectorImpTest, ignoredCountersDoNotTriggerModifiedEventsAcrossScans
     {
         t.join();
     }
+
+    // Sanity check: more than one scan actually ran, otherwise the rest proves nothing.
+    ASSERT_GT(hwCallCount, 1);
+    ASSERT_GT(procCallCount, 1);
+    ASSERT_GT(netCallCount, 1);
+
+    // Every scan refreshes the state document, so the inventory keeps up with the host.
+    EXPECT_GT(statefulCount["wazuh-states-inventory-hardware"], 1);
+    EXPECT_GT(statefulCount["wazuh-states-inventory-processes"], 1);
+    EXPECT_GT(statefulCount["wazuh-states-inventory-interfaces"], 1);
+
+    // notifyOnFirstScan is enabled, so the initial insert is reported. Every scan after it only
+    // moves the volatile counters, and none of those is reported.
+    EXPECT_EQ(statelessCount["dbsync_hwinfo"], 1);
+    EXPECT_EQ(statelessCount["dbsync_processes"], 1);
+    EXPECT_EQ(statelessCount["dbsync_network_iface"], 1);
+
+    // The last state document carries a later value than the first scan's, which is the whole
+    // point: before this behavior the document stayed pinned to the first-scan snapshot.
+    ASSERT_TRUE(lastStateful.count("wazuh-states-inventory-hardware"));
+    EXPECT_GT(lastStateful["wazuh-states-inventory-hardware"]["host"]["memory"]["free"].get<int64_t>(),
+              FIRST_MEMORY_FREE);
+}
+
+// Rows stored by an agent that joined members with ':' must be reported again, split into one
+// element per member, on the first scan after the agent restarts on the upgraded version.
+TEST_F(SyscollectorImpTest, colonJoinedMembersAreResentSplitAfterUpgrade)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // Only read from the scan thread, and only switched while no instance is running.
+    bool upgraded{false};
+
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(testing::Invoke(
+                                                             [&upgraded]()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_GROUPS_JSON);
+        data[0]["group_users"] = upgraded ? "daemon,pollinate,vboxadd" : "daemon:pollinate:vboxadd";
+        // The shared fixture's nulls never match the stored row, so every scan would report a
+        // change. Providers send UNKNOWN_VALUE (" ") for missing values.
+        data[0]["group_description"] = " ";
+        data[0]["group_uuid"] = " ";
+        return data;
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(testing::Invoke(
+                                                            [&upgraded]()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_USERS_JSON);
+        data[0]["user_groups"] = upgraded ? "root,adm,sudo" : "root:adm:sudo";
+        // Same for the shared fixture's nulls and for values whose type differs from their column:
+        // use what the providers send, so only user_groups differs between scans.
+        data[0]["user_type"] = " ";
+        data[0]["user_uuid"] = " ";
+        data[0]["user_created"] = " ";
+        data[0]["user_auth_failed_timestamp"] = " ";
+        data[0]["user_password_expiration_date"] = " ";
+        data[0]["process_pid"] = 129870;
+        return data;
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, services()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).Times(0);
+
+    std::mutex eventsMutex;
+    std::condition_variable eventsCv;
+    std::map<std::string, std::vector<nlohmann::json>> stateful;
+    std::map<std::string, std::vector<nlohmann::json>> stateless;
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&eventsMutex, &eventsCv, &stateful](const std::string&, Operation_t, const std::string & index, const std::string & data, uint64_t)
+        {
+            {
+                std::lock_guard<std::mutex> lock{eventsMutex};
+                stateful[index].push_back(nlohmann::json::parse(data));
+            }
+            eventsCv.notify_all();
+        }
+    };
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&eventsMutex, &stateless](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateless[parsed.at("collector").get<std::string>()].push_back(parsed);
+        }
+    };
+
+    // One agent run on the on-disk database: a single scan (the interval is never reached), then
+    // stop once both documents of that scan are persisted.
+    const auto runAgent
+    {
+        [&](size_t expectedDocs)
+        {
+            std::thread t
+            {
+                [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+                {
+                    Syscollector::instance().init(spInfoWrapper,
+                                                  callbackDataDelta,
+                                                  callbackDataPersist,
+                                                  logFunction,
+                                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                                  "",
+                                                  "",
+                                                  3600, true, false, false, false, false, false, false, false, false, true, true, false, false, false);
+
+                    Syscollector::instance().start();
+                }
+            };
+
+            {
+                std::unique_lock<std::mutex> lock{eventsMutex};
+                eventsCv.wait_for(lock, std::chrono::seconds(30), [&stateful, expectedDocs]()
+                {
+                    return stateful["wazuh-states-inventory-groups"].size() >= expectedDocs &&
+                           stateful["wazuh-states-inventory-users"].size() >= expectedDocs;
+                });
+            }
+
+            Syscollector::instance().destroy();
+
+            if (t.joinable())
+            {
+                t.join();
+            }
+        }
+    };
+
+    runAgent(1);
+    upgraded = true;
+    runAgent(2);
+
+    // One document from the run before the upgrade and one replacing it after the restart.
+    const auto& groupDocs = stateful["wazuh-states-inventory-groups"];
+    const auto& userDocs = stateful["wazuh-states-inventory-users"];
+    ASSERT_EQ(groupDocs.size(), 2u);
+    ASSERT_EQ(userDocs.size(), 2u);
+
+    EXPECT_EQ(groupDocs[0]["group"]["users"], R"(["daemon:pollinate:vboxadd"])"_json);
+    EXPECT_EQ(groupDocs[1]["group"]["users"], R"(["daemon","pollinate","vboxadd"])"_json);
+    EXPECT_NE(groupDocs[0]["checksum"]["hash"]["sha1"], groupDocs[1]["checksum"]["hash"]["sha1"]);
+
+    EXPECT_EQ(userDocs[0]["user"]["groups"], R"(["root:adm:sudo"])"_json);
+    EXPECT_EQ(userDocs[1]["user"]["groups"], R"(["root","adm","sudo"])"_json);
+    EXPECT_NE(userDocs[0]["checksum"]["hash"]["sha1"], userDocs[1]["checksum"]["hash"]["sha1"]);
+
+    // notifyOnFirstScan is disabled, so the first run reports nothing, and the run after the restart
+    // reports the change itself.
+    const auto& groupEvents = stateless["dbsync_groups"];
+    const auto& userEvents = stateless["dbsync_users"];
+    ASSERT_EQ(groupEvents.size(), 1u);
+    ASSERT_EQ(userEvents.size(), 1u);
+
+    EXPECT_EQ(groupEvents[0]["data"]["event"]["type"], "modified");
+    EXPECT_EQ(groupEvents[0]["data"]["event"]["changed_fields"], R"(["group.users"])"_json);
+    EXPECT_EQ(groupEvents[0]["data"]["group"]["previous"]["users"], R"(["daemon:pollinate:vboxadd"])"_json);
+
+    EXPECT_EQ(userEvents[0]["data"]["event"]["type"], "modified");
+    EXPECT_EQ(userEvents[0]["data"]["event"]["changed_fields"], R"(["user.groups"])"_json);
+    EXPECT_EQ(userEvents[0]["data"]["user"]["previous"]["groups"], R"(["root:adm:sudo"])"_json);
 }
 
 // Windows reports interface_mtu as 4294967295 (UINT32_MAX) when the MTU is not available;
@@ -5209,6 +6114,7 @@ TEST_F(SyscollectorImpTest, ignoredCountersDoNotTriggerModifiedEventsAcrossScans
 TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnWindows)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // No "IPv4"/"IPv6" sub-arrays are included on purpose, so that only the
     // "dbsync_network_iface" table (and its "wazuh-states-inventory-interfaces" index)
@@ -5270,21 +6176,8 @@ TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnWindows)
                                           3600, true, false, false, true, false, false, false, false, false, false, false, false, false, false);
 
             // Initialize sync protocol to enable schema validation
-            MQ_Functions mqFuncs;
-            mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-            mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-            Syscollector::instance().initSyncProtocol(
-                "syscollector",
-                ":memory:",
-                ":memory:",
-                mqFuncs,
-                std::chrono::seconds(10),
-                std::chrono::seconds(5),
-                3,
-                100,
-                86400
-            );
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
 
             Syscollector::instance().start();
         }
@@ -5307,6 +6200,7 @@ TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnWindows)
 TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnUnix)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // No "IPv4"/"IPv6" sub-arrays are included on purpose, so that only the
     // "dbsync_network_iface" table (and its "wazuh-states-inventory-interfaces" index)
@@ -5368,21 +6262,8 @@ TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnUnix)
                                           3600, true, false, false, true, false, false, false, false, false, false, false, false, false, false);
 
             // Initialize sync protocol to enable schema validation
-            MQ_Functions mqFuncs;
-            mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-            mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-            Syscollector::instance().initSyncProtocol(
-                "syscollector",
-                ":memory:",
-                ":memory:",
-                mqFuncs,
-                std::chrono::seconds(10),
-                std::chrono::seconds(5),
-                3,
-                100,
-                86400
-            );
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
 
             Syscollector::instance().start();
         }
@@ -5404,10 +6285,11 @@ TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnUnix)
 TEST_F(SyscollectorImpTest, schemaValidationRejectsInvalidDataWithMock)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Return any hardware data (content doesn't matter, mock will force failure)
     const std::string hardwareJson =
-        R"({"serial_number":"Intel Corporation", "cpu_speed":2688,"cpu_cores":2,"cpu_name":"Intel(R) Core(TM) i5-9400","memory_free":2257872,"memory_total":4972208,"memory_used":54})";
+        R"({"serial_number":"Intel Corporation", "cpu_speed":2688,"cpu_cores":2,"cpu_name":"Intel(R) Core(TM) i5-9400","memory_free":1000000,"memory_total":4000000,"memory_used":3000000})";
 
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(hardwareJson)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
@@ -5485,21 +6367,8 @@ TEST_F(SyscollectorImpTest, schemaValidationRejectsInvalidDataWithMock)
             SchemaValidator::SchemaValidatorFactory::getInstance().initialize(mockValidators);
 
             // Initialize sync protocol
-            MQ_Functions mqFuncs;
-            mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-            mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-            Syscollector::instance().initSyncProtocol(
-                "syscollector",
-                ":memory:",
-                ":memory:",
-                mqFuncs,
-                std::chrono::seconds(10),
-                std::chrono::seconds(5),
-                3,
-                100,
-                86400
-            );
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
 
             Syscollector::instance().start();
         }
@@ -5552,9 +6421,10 @@ TEST_F(SyscollectorImpTest, schemaValidationRejectsInvalidDataWithMock)
 TEST_F(SyscollectorImpTest, schemaValidationDiscardsWhenValidatorNotFound)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     const std::string hardwareJson =
-        R"({"serial_number":"Intel Corporation", "cpu_speed":2688,"cpu_cores":2,"cpu_name":"Intel(R) Core(TM) i5-9400","memory_free":2257872,"memory_total":4972208,"memory_used":54})";
+        R"({"serial_number":"Intel Corporation", "cpu_speed":2688,"cpu_cores":2,"cpu_name":"Intel(R) Core(TM) i5-9400","memory_free":1000000,"memory_total":4000000,"memory_used":3000000})";
 
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(hardwareJson)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
@@ -5625,21 +6495,8 @@ TEST_F(SyscollectorImpTest, schemaValidationDiscardsWhenValidatorNotFound)
             SchemaValidator::SchemaValidatorFactory::getInstance().initialize(mockValidators);
 
             // Initialize sync protocol
-            MQ_Functions mqFuncs;
-            mqFuncs.start = [](const char*, short, short) -> int { return 0; };
-            mqFuncs.send_binary = [](int, const void*, size_t, const char*, char) -> int { return 0; };
-
-            Syscollector::instance().initSyncProtocol(
-                "syscollector",
-                ":memory:",
-                ":memory:",
-                mqFuncs,
-                std::chrono::seconds(10),
-                std::chrono::seconds(5),
-                3,
-                100,
-                86400
-            );
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
 
             Syscollector::instance().start();
         }
@@ -5702,6 +6559,7 @@ TEST_F(SyscollectorImpTest, DocumentLimits_InvalidInput_NotAnObject)
 
     // Set up minimal mock sysinfo (no scan data needed for this test)
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse("[]")));
@@ -5788,6 +6646,7 @@ TEST_F(SyscollectorImpTest, DocumentLimits_ValidInput_UnlimitedPackages)
 
     // Set up minimal mock sysinfo
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse("[]")));
@@ -5876,6 +6735,7 @@ TEST_F(SyscollectorImpTest, DocumentLimits_InvalidLimitValue_NotANumber)
 
     // Set up minimal mock sysinfo
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse("[]")));
@@ -5965,6 +6825,7 @@ TEST_F(SyscollectorImpTest, DocumentLimits_UnknownIndexName)
 
     // Set up minimal mock sysinfo
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse("[]")));
@@ -6055,6 +6916,7 @@ TEST_F(SyscollectorImpTest, DocumentLimits_ValidInput_NumericLimit)
 
     // Set up minimal mock sysinfo
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse("[]")));
@@ -6147,6 +7009,7 @@ TEST_F(SyscollectorImpTest, DocumentLimits_EndToEnd_Summary)
 
     // Set up minimal mock sysinfo
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_HARDWARE_JSON)));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json::parse(EXPECT_CALL_OS_JSON)));
     EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json::parse("[]")));
@@ -6212,96 +7075,11 @@ TEST_F(SyscollectorImpTest, DocumentLimits_EndToEnd_Summary)
             << "Expected hotfixes limit to be set to 10";
 }
 
-TEST_F(SyscollectorImpTest, destroyWaitsForOngoingFlush)
-{
-    // Static atomics used by the plain C function pointers in MQ_Functions.
-    // They are reset to initial values at the top of the test.
-    static std::atomic<bool> s_blockStart{false};
-    static std::atomic<bool> s_startEntered{false};
-    s_blockStart  = true;
-    s_startEntered = false;
-
-    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
-    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
-    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
-
-    Syscollector::instance().init(spInfoWrapper,
-                                  reportFunction,
-                                  persistFunction,
-                                  logFunction,
-                                  SYSCOLLECTOR_DB_PATH,
-                                  "",
-                                  "",
-                                  3600, false, false, false, false, false, false,
-                                  false, false, false, false, false, false, false, false);
-
-    MQ_Functions blockingMq{};
-    // Block inside start(), which is called unconditionally from checkStatus() at the
-    // top of synchronizeModule() — before the empty-queue early-return.  This ensures
-    // the async flush worker remains active while we verify that destroy() waits for it,
-    // regardless of whether the persistent queue has any data to send.
-    blockingMq.start = [](const char*, short, short) -> int
-    {
-        s_startEntered = true;
-
-        while (s_blockStart)
-        {
-            std::this_thread::yield();
-        }
-
-        return 1; // valid queue descriptor
-    };
-    blockingMq.send_binary = [](int, const void*, size_t, const char*, char) -> int
-    {
-        return 0;
-    };
-
-    Syscollector::instance().initSyncProtocol(
-        "syscollector", ":memory:", ":memory:",
-        blockingMq,
-        std::chrono::seconds(0),
-        std::chrono::seconds(1),
-        1, 100, 0);
-
-    std::atomic<bool> destroyDone{false};
-
-    auto flushResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"flush"})"));
-    EXPECT_EQ(flushResponse["error"], MQ_SUCCESS);
-    EXPECT_EQ(flushResponse["data"]["action"], "flush");
-
-    // Wait until the async worker has entered start().
-    while (!s_startEntered)
-    {
-        std::this_thread::yield();
-    }
-
-    auto inProgressResponse = nlohmann::json::parse(Syscollector::instance().query(R"({"command":"is_flush_completed"})"));
-    EXPECT_EQ(inProgressResponse["data"]["status"], "in_progress");
-
-    // destroy() signals stop on the protocol and waits for the async worker to finish.
-    std::thread destroyThread([&]()
-    {
-        Syscollector::instance().destroy();
-        destroyDone = true;
-    });
-
-    // Give destroy time to start and block waiting for the worker.
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-    EXPECT_FALSE(destroyDone) << "destroy should be waiting for the async flush to finish";
-
-    // Release the blocking start — the worker completes, then destroy can proceed.
-    s_blockStart = false;
-
-    destroyThread.join();
-
-    EXPECT_TRUE(destroyDone);
-}
-
 TEST_F(SyscollectorImpTest, queryCommandGetVDFirstSyncCompletedDefaultsToFalse)
 {
     // No VD sync has run and no marker is present: expect vd_first_sync_completed == 0.
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -6327,6 +7105,7 @@ TEST_F(SyscollectorImpTest, queryCommandGetVDFirstSyncCompletedReturnsTrueWhenMe
 {
     // Seed the marker directly into the DB, then verify the query reports it.
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -6378,6 +7157,7 @@ TEST_F(SyscollectorImpTest, queryCommandGetVDFirstSyncCompletedIgnoresZeroTimest
 {
     // A row with last_sync_time=0 must NOT be reported as completed (boolean is "> 0").
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
     EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
     EXPECT_CALL(*spInfoWrapper, os()).Times(0);
 
@@ -6423,4 +7203,473 @@ TEST_F(SyscollectorImpTest, queryCommandGetVDFirstSyncCompletedIgnoresZeroTimest
     EXPECT_EQ(responseJson["data"]["vd_first_sync_completed"], 0);
 
     Syscollector::instance().destroy();
+}
+
+// Test-only access to Syscollector's private getMetadataValue()/updateMetadataValue(), without
+// modifying Syscollector itself. Naming a private member as the non-type template argument of an
+// explicit template instantiation is not access-checked at that point (a long-standing, widely
+// used C++ idiom for reaching private members from test code with zero production-code changes).
+namespace syscollector_test_access
+{
+    template <typename Tag, typename Tag::type Member>
+    struct Rob
+    {
+        friend typename Tag::type stealAccess(Tag)
+        {
+            return Member;
+        }
+    };
+
+    struct GetMetadataValueTag
+    {
+        using type = bool (Syscollector::*)(const std::string&, int64_t&);
+        friend type stealAccess(GetMetadataValueTag);
+    };
+
+    struct UpdateMetadataValueTag
+    {
+        using type = bool (Syscollector::*)(const std::string&, int64_t);
+        friend type stealAccess(UpdateMetadataValueTag);
+    };
+
+    template struct Rob<GetMetadataValueTag, &Syscollector::getMetadataValue>;
+    template struct Rob<UpdateMetadataValueTag, &Syscollector::updateMetadataValue>;
+}
+
+// init() leaves m_spDBSync null if constructing DBSync fails (e.g. an unopenable db path,
+// mirroring a locked database file in the field) -- its very first statement constructs DBSync,
+// before any member is assigned, so a throw there leaves the object in exactly that state.
+// Calling both metadata accessors directly here bypasses syncModule()/persistVDFirstSyncIfNeeded(),
+// their only two production callers -- both currently skip this path via m_stopping, but that's an
+// accidental side effect of init()'s statement order, not a deliberate safeguard.
+TEST_F(SyscollectorImpTest, updateMetadataValueNullDBSyncAfterFailedInit)
+{
+#ifdef WIN32
+    GTEST_SKIP() << "Skipping updateMetadataValueNullDBSyncAfterFailedInit test on Windows: opening "
+                 "an unopenable db path crashes the process at a lower level than a catchable "
+                 "std::exception under Wine, instead of the clean throw this test relies on";
+#endif
+    const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    bool initThrew = false;
+
+    try
+    {
+        Syscollector::instance().init(spInfoWrapper,
+                                      reportFunction,
+                                      persistFunction,
+                                      logFunction,
+                                      "/nonexistent-dir/local.db",
+                                      "",
+                                      "",
+                                      3600, false);
+    }
+    catch (const std::exception&)
+    {
+        initThrew = true;
+    }
+
+    ASSERT_TRUE(initThrew) << "Expected DBSync construction to throw for an unopenable db path";
+
+    // Unqualified on purpose: stealAccess() is a hidden friend, only reachable via ADL on its
+    // Tag argument's namespace -- explicit qualification (syscollector_test_access::stealAccess)
+    // does not find it.
+    const auto getMetadataValuePtr = stealAccess(syscollector_test_access::GetMetadataValueTag{});
+    const auto updateMetadataValuePtr = stealAccess(syscollector_test_access::UpdateMetadataValueTag{});
+
+    int64_t value = -1;
+    // Guarded: returns false safely instead of dereferencing a null m_spDBSync.
+    EXPECT_FALSE((Syscollector::instance().*getMetadataValuePtr)("test_key", value));
+
+    // Unguarded: dereferences a null m_spDBSync -- crashes without the fix applied above.
+    EXPECT_FALSE((Syscollector::instance().*updateMetadataValuePtr)("test_key", 1));
+}
+
+// --- Local-transport-unavailable log-level decision (issue #38621) ------------------------------
+// These inject a MockAgentSyncProtocol via m_spSyncProtocol/m_spSyncProtocolVD (through the
+// FRIEND_TEST grants in syscollector_defs.hpp) so the classification logic in syncModule() is
+// exercised without a live transport.
+
+namespace
+{
+    // VD sync isn't the subject of these tests; make it succeed trivially so it never adds noise
+    // (a WARNING/INFO log or a failed overall result) to the assertions on the regular-sync path.
+    void expectVDSyncSucceeds(MockAgentSyncProtocol& mockSyncProtocolVD)
+    {
+        EXPECT_CALL(mockSyncProtocolVD, synchronizeModule(testing::_, testing::_))
+        .WillRepeatedly(testing::Return(SyncModuleResult{true}));
+    }
+}
+
+/// Initializes Syscollector and injects fresh mocks for both the regular and VD sync protocols,
+/// wiring the regular one to return `result` for a Mode::DELTA/Option::SYNC call. Declares
+/// `logCapture` for the caller to assert against. Written as a macro, not a helper function, for
+/// the same reason as INJECT_MOCK_PROTOCOLS() in syscollector_identity_tests.cpp: FRIEND_TEST
+/// grants access to the test body, not to a function it calls.
+#define INIT_SYSCOLLECTOR_WITH_MOCKED_SYNC(spInfoWrapper, ...)                                                        \
+    auto logCapture = std::make_unique<LogCapture>();                                                                \
+    auto captureLogFunction = [logCapturePtr = logCapture.get()](modules_log_level_t level, const std::string & log) \
+    {                                                                                                                 \
+        logCapturePtr->capture(level, log);                                                                          \
+    };                                                                                                                \
+    Syscollector::instance().init(spInfoWrapper,                                                                     \
+                                  reportFunction,                                                                     \
+                                  persistFunction,                                                                    \
+                                  captureLogFunction,                                                                 \
+                                  SYSCOLLECTOR_DB_PATH,                                                               \
+                                  "",                                                                                 \
+                                  "",                                                                                 \
+                                  3600, false, false, false, false, false, false, false, false, false, false, false, false, false, false); \
+    Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400);                        \
+    auto mockSyncProtocol = std::make_unique<MockAgentSyncProtocol>();                                               \
+    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))                                     \
+    .WillOnce(testing::Return(__VA_ARGS__));                                                                         \
+    Syscollector::instance().m_spSyncProtocol = std::move(mockSyncProtocol);                                         \
+    auto mockSyncProtocolVD = std::make_unique<MockAgentSyncProtocol>();                                             \
+    expectVDSyncSucceeds(*mockSyncProtocolVD);                                                                       \
+    Syscollector::instance().m_spSyncProtocolVD = std::move(mockSyncProtocolVD)
+
+// While the local sync intake itself isn't reachable yet (streak within tolerance), the
+// synchronization is reported at INFO as deferred, not as a WARNING.
+TEST_F(SyscollectorImpTest, SyncModule_LocalTransportUnavailableWithinToleranceLogsDeferred)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    INIT_SYSCOLLECTOR_WITH_MOCKED_SYNC(
+        spInfoWrapper,
+        SyncModuleResult{.failureReason = "Local sync intake is unreachable.",
+                         .consecutiveFailures = 1u,
+                         .localTransportUnavailable = true});
+
+    Syscollector::instance().syncModule(Mode::DELTA);
+
+    EXPECT_TRUE(logCapture->contains(LOG_INFO,
+                                     "Syscollector synchronization deferred: Local sync intake is unreachable. Will retry next cycle."));
+    EXPECT_FALSE(logCapture->contains(LOG_WARNING, "Syscollector synchronization failed"));
+
+    Syscollector::instance().destroy();
+}
+
+// Right at the tolerance boundary, still deferred at INFO.
+TEST_F(SyscollectorImpTest, SyncModule_LocalTransportUnavailableAtToleranceLogsDeferred)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    INIT_SYSCOLLECTOR_WITH_MOCKED_SYNC(
+        spInfoWrapper,
+        SyncModuleResult{.failureReason = "Local sync intake is unreachable.",
+                         .consecutiveFailures = SYNC_MANAGER_NOT_READY_TOLERANCE,
+                         .localTransportUnavailable = true});
+
+    Syscollector::instance().syncModule(Mode::DELTA);
+
+    EXPECT_TRUE(logCapture->contains(LOG_INFO,
+                                     "Syscollector synchronization deferred: Local sync intake is unreachable. Will retry next cycle."));
+    EXPECT_FALSE(logCapture->contains(LOG_WARNING, "Syscollector synchronization failed"));
+
+    Syscollector::instance().destroy();
+}
+
+// Past the tolerance, escalates to a WARNING that names the streak.
+TEST_F(SyscollectorImpTest, SyncModule_LocalTransportUnavailablePastToleranceLogsWarning)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    const unsigned int streak = SYNC_MANAGER_NOT_READY_TOLERANCE + 1;
+    INIT_SYSCOLLECTOR_WITH_MOCKED_SYNC(
+        spInfoWrapper,
+        SyncModuleResult{.failureReason = "Local sync intake is unreachable.",
+                         .consecutiveFailures = streak,
+                         .localTransportUnavailable = true});
+
+    Syscollector::instance().syncModule(Mode::DELTA);
+
+    EXPECT_TRUE(logCapture->contains(LOG_WARNING,
+                                     "Syscollector synchronization failed " + std::to_string(streak) +
+                                     " times in a row: Local sync intake is unreachable."));
+
+    Syscollector::instance().destroy();
+}
+
+// --- Generic-failure (e.g. 409 checksum/version mismatch) log-level decision (issue #39543) ----
+// A session rejection that isn't stopped/awaitingPrerequisite/managerNotReady/
+// localTransportUnavailable -- most commonly a 409 on synchronizeModule() (CHECKSUM_ERROR,
+// see determineSyncFailureReasonBasedOnSyncResult()) -- used to always log at WARNING, even on
+// the very first occurrence. A fresh agent's first VD sync racing the manager's already-loaded
+// feed hits exactly this path every time, which made a self-healing, one-cycle condition look
+// like a persistent failure. Same grace as the managerNotReady/localTransportUnavailable tests
+// above: INFO while within SYNC_MANAGER_NOT_READY_TOLERANCE, WARNING only once it persists.
+
+namespace
+{
+    // Regular sync isn't the subject of the VD-focused tests below; make it succeed trivially,
+    // mirroring expectVDSyncSucceeds() above.
+    void expectRegularSyncSucceeds(MockAgentSyncProtocol& mockSyncProtocol)
+    {
+        EXPECT_CALL(mockSyncProtocol, synchronizeModule(testing::_, testing::_))
+        .WillOnce(testing::Return(SyncModuleResult{true}));
+    }
+}
+
+/// Same shape as INIT_SYSCOLLECTOR_WITH_MOCKED_SYNC, but wires the VD protocol to `result` and
+/// lets the regular one succeed trivially -- for exercising the VD-sync branch of syncModule().
+#define INIT_SYSCOLLECTOR_WITH_MOCKED_VD_SYNC(spInfoWrapper, ...)                                                    \
+    auto logCapture = std::make_unique<LogCapture>();                                                               \
+    auto captureLogFunction = [logCapturePtr = logCapture.get()](modules_log_level_t level, const std::string & log) \
+    {                                                                                                                 \
+        logCapturePtr->capture(level, log);                                                                          \
+    };                                                                                                                \
+    Syscollector::instance().init(spInfoWrapper,                                                                     \
+                                  reportFunction,                                                                     \
+                                  persistFunction,                                                                    \
+                                  captureLogFunction,                                                                 \
+                                  SYSCOLLECTOR_DB_PATH,                                                               \
+                                  "",                                                                                 \
+                                  "",                                                                                 \
+                                  3600, false, false, false, false, false, false, false, false, false, false, false, false, false, false); \
+    Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400);                        \
+    auto mockSyncProtocol = std::make_unique<MockAgentSyncProtocol>();                                               \
+    expectRegularSyncSucceeds(*mockSyncProtocol);                                                                     \
+    Syscollector::instance().m_spSyncProtocol = std::move(mockSyncProtocol);                                         \
+    auto mockSyncProtocolVD = std::make_unique<MockAgentSyncProtocol>();                                             \
+    EXPECT_CALL(*mockSyncProtocolVD, synchronizeModule(testing::_, testing::_))                                      \
+    .WillOnce(testing::Return(__VA_ARGS__));                                                                         \
+    Syscollector::instance().m_spSyncProtocolVD = std::move(mockSyncProtocolVD)
+
+TEST_F(SyscollectorImpTest, SyncModule_GenericFailureWithinToleranceLogsDeferred)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    INIT_SYSCOLLECTOR_WITH_MOCKED_SYNC(
+        spInfoWrapper,
+        SyncModuleResult{.failureReason = "Manager reported a checksum/version mismatch (409).",
+                         .consecutiveFailures = 1u});
+
+    Syscollector::instance().syncModule(Mode::DELTA);
+
+    EXPECT_TRUE(logCapture->contains(LOG_INFO,
+                                     "Syscollector synchronization deferred: Manager reported a checksum/version "
+                                     "mismatch (409). Will retry next cycle."));
+    EXPECT_FALSE(logCapture->contains(LOG_WARNING, "Syscollector synchronization failed"));
+
+    Syscollector::instance().destroy();
+}
+
+TEST_F(SyscollectorImpTest, SyncModule_GenericFailurePastToleranceLogsWarning)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    const unsigned int streak = SYNC_MANAGER_NOT_READY_TOLERANCE + 1;
+    INIT_SYSCOLLECTOR_WITH_MOCKED_SYNC(
+        spInfoWrapper,
+        SyncModuleResult{.failureReason = "Manager reported a checksum/version mismatch (409).",
+                         .consecutiveFailures = streak});
+
+    Syscollector::instance().syncModule(Mode::DELTA);
+
+    EXPECT_TRUE(logCapture->contains(LOG_WARNING,
+                                     "Syscollector synchronization failed " + std::to_string(streak) +
+                                     " times in a row: Manager reported a checksum/version mismatch (409)."));
+
+    Syscollector::instance().destroy();
+}
+
+// The exact #39543 shape: a fresh agent's first VD sync, offset 0 racing the manager's
+// already-loaded feed -- one 409, consecutiveFailures == 1, logged at INFO, not WARNING.
+TEST_F(SyscollectorImpTest, SyncModule_VDGenericFailureWithinToleranceLogsDeferred)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    INIT_SYSCOLLECTOR_WITH_MOCKED_VD_SYNC(
+        spInfoWrapper,
+        SyncModuleResult{.failureReason =
+                             "Manager reported a feed version mismatch (409) for this session; it will be "
+                             "retried on the next sync cycle.",
+                         .consecutiveFailures = 1u});
+
+    Syscollector::instance().syncModule(Mode::DELTA);
+
+    EXPECT_TRUE(logCapture->contains(
+                    LOG_INFO,
+                    "Syscollector VD synchronization deferred: Manager reported a feed version mismatch (409) for "
+                    "this session; it will be retried on the next sync cycle. Will retry next cycle."));
+    EXPECT_FALSE(logCapture->contains(LOG_WARNING, "Syscollector VD synchronization failed"));
+
+    Syscollector::instance().destroy();
+}
+
+TEST_F(SyscollectorImpTest, SyncModule_VDGenericFailurePastToleranceLogsWarning)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    const unsigned int streak = SYNC_MANAGER_NOT_READY_TOLERANCE + 1;
+    INIT_SYSCOLLECTOR_WITH_MOCKED_VD_SYNC(
+        spInfoWrapper,
+        SyncModuleResult{.failureReason = "Manager reported a feed version mismatch (409) for this session.",
+                         .consecutiveFailures = streak});
+
+    Syscollector::instance().syncModule(Mode::DELTA);
+
+    EXPECT_TRUE(logCapture->contains(LOG_WARNING,
+                                     "Syscollector VD synchronization failed " + std::to_string(streak) +
+                                     " times in a row: Manager reported a feed version mismatch (409) for this session."));
+
+    Syscollector::instance().destroy();
+}
+
+// --- Vulnerability feed not ready (issue #40683) ------------------------------------------------
+// A new manager answers every VD session this way while it loads its CVE feed, which can take more
+// than half an hour. It is expected, so it stays at INFO however long the streak gets: it must
+// never reach the "failed N times in a row" WARNING that sends the operator to check the network.
+TEST_F(SyscollectorImpTest, SyncModule_VDFeedNotReadyLogsDeferredEvenPastTolerance)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    INIT_SYSCOLLECTOR_WITH_MOCKED_VD_SYNC(
+        spInfoWrapper,
+        SyncModuleResult{.failureReason = "The manager's vulnerability feed is not ready yet; this "
+                                          "synchronization will complete on a later cycle, once it is.",
+                         .managerNotReady = true,
+                         .consecutiveFailures = SYNC_MANAGER_NOT_READY_TOLERANCE + 1,
+                         .feedNotReady = true});
+
+    Syscollector::instance().syncModule(Mode::DELTA);
+
+    EXPECT_TRUE(logCapture->contains(LOG_INFO,
+                                     "Syscollector VD synchronization deferred: The manager's vulnerability feed "
+                                     "is not ready yet; this synchronization will complete on a later cycle, once "
+                                     "it is."));
+    EXPECT_FALSE(logCapture->contains(LOG_WARNING, "Syscollector VD synchronization failed"));
+
+    Syscollector::instance().destroy();
+}
+
+TEST(ScanErrorLogTest, LogsARepeatedErrorOnceUntilTheTaskSucceeds)
+{
+    ScanErrorLog scanErrors;
+
+    EXPECT_EQ(scanErrors.failed("scanServices", "bus down"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("scanServices", "bus down"), LOG_DEBUG);
+    // Another task, or another message, is a new error.
+    EXPECT_EQ(scanErrors.failed("scanPackages", "bus down"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("scanServices", "other error"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("scanServices", "other error"), LOG_DEBUG);
+
+    // After a successful run the same error is logged as an error again.
+    scanErrors.succeeded("scanServices");
+    EXPECT_EQ(scanErrors.failed("scanServices", "other error"), LOG_ERROR);
+}
+
+// A failure that lasts is logged as an error again once per reminder interval.
+TEST(ScanErrorLogTest, LogsALastingErrorAgainOncePerInterval)
+{
+    ScanErrorLog::Clock::time_point now {};
+    ScanErrorLog scanErrors {[&now]()
+    {
+        return now;
+    }};
+
+    EXPECT_EQ(scanErrors.failed("scanServices", "bus down"), LOG_ERROR);
+    now += ScanErrorLog::REMINDER_INTERVAL - std::chrono::seconds {1};
+    EXPECT_EQ(scanErrors.failed("scanServices", "bus down"), LOG_DEBUG);
+    now += std::chrono::seconds {1};
+    EXPECT_EQ(scanErrors.failed("scanServices", "bus down"), LOG_ERROR);
+    // The interval counts from the last error, not from the first failure.
+    now += std::chrono::hours {1};
+    EXPECT_EQ(scanErrors.failed("scanServices", "bus down"), LOG_DEBUG);
+    now += ScanErrorLog::REMINDER_INTERVAL;
+    EXPECT_EQ(scanErrors.failed("scanServices", "bus down"), LOG_ERROR);
+}
+
+// A restarted module logs a repeated error as an error again.
+TEST(ScanErrorLogTest, ClearLogsRepeatedErrorsAgain)
+{
+    ScanErrorLog scanErrors;
+
+    EXPECT_EQ(scanErrors.failed("scanServices", "bus down"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("scanServices", "bus down"), LOG_DEBUG);
+    scanErrors.clear();
+    EXPECT_EQ(scanErrors.failed("scanServices", "bus down"), LOG_ERROR);
+}
+
+// A scan that fails the same way on every interval (for example the services scan while the
+// system bus does not answer) logs one error, not one per scan.
+TEST_F(SyscollectorImpTest, RepeatedScanFailureIsLoggedAsErrorOnce)
+{
+#ifdef WIN32
+    GTEST_SKIP() << "Skipping RepeatedScanFailureIsLoggedAsErrorOnce on Windows: an exception thrown on the scan thread aborts the process under Wine";
+#endif
+    const std::string failure {"Unable to list the systemd units, services scan skipped"};
+    std::mutex logMutex;
+    std::vector<std::pair<modules_log_level_t, std::string>> logs;
+    const std::function<void(const modules_log_level_t, const std::string&)> captureLogFunction
+    {
+        [&logMutex, &logs](modules_log_level_t level, const std::string & message)
+        {
+            std::lock_guard<std::mutex> lock {logMutex};
+            logs.emplace_back(level, message);
+        }
+    };
+
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    std::atomic<int> servicesCalls {0};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(testing::Invoke([&servicesCalls, &failure]() -> nlohmann::json
+    {
+        ++servicesCalls;
+        throw std::runtime_error {failure};
+    }));
+
+    std::function<void(const std::string&)> callbackDataDelta {[](const std::string&) {}};
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [](const std::string&, Operation_t, const std::string&, const std::string&, uint64_t) {}
+    };
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &captureLogFunction]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          captureLogFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          1, true, false, false, false, false, false, false, false, false, false, false, true, false, false);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    std::lock_guard<std::mutex> lock {logMutex};
+    const auto count = [&logs, &failure](modules_log_level_t level)
+    {
+        return std::count_if(logs.begin(), logs.end(), [&](const auto & entry)
+        {
+            return entry.first == level && entry.second == failure;
+        });
+    };
+
+    ASSERT_GE(servicesCalls.load(), 2);
+    EXPECT_EQ(count(LOG_ERROR), 1);
+    EXPECT_EQ(count(LOG_DEBUG), servicesCalls.load() - 1);
 }

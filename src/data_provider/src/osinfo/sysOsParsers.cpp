@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 28, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -10,8 +9,17 @@
  */
 
 #include "osinfo/sysOsParsers.h"
+#include "json.hpp"
 #include "stringHelper.h"
-#include "sharedDefs.h"
+#include <cstddef>
+#include <istream>
+#include <iterator>
+#include <map>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
 
 static bool parseUnixFile(const std::vector<std::pair<std::string, std::string>>& keyMapping,
                           const char separator,
@@ -27,7 +35,7 @@ static bool parseUnixFile(const std::vector<std::pair<std::string, std::string>>
 
     for (const auto& keyMappingEntry : keyMapping)
     {
-        if (info.find(keyMappingEntry.second) == info.end())
+        if (!info.contains(keyMappingEntry.second))
         {
             if ((itFileKeyValue = fileKeyValueMap.find(keyMappingEntry.first)) != fileKeyValueMap.end())
             {
@@ -44,8 +52,8 @@ static bool parseUnixFile(const std::vector<std::pair<std::string, std::string>>
 static bool findCodeNameInString(const std::string& in,
                                  std::string& output)
 {
-    const auto end{in.rfind(")")};
-    const auto start{in.rfind("(")};
+    const auto end{in.rfind(')')};
+    const auto start{in.rfind('(')};
     const bool ret
     {
         start != std::string::npos&& end != std::string::npos
@@ -62,27 +70,22 @@ static bool findCodeNameInString(const std::string& in,
 static void findMajorMinorVersionInString(const std::string& in,
                                           nlohmann::json& output)
 {
-    constexpr auto PATCH_VERSION_PATTERN{"^[0-9]+\\.[0-9]+\\.([0-9]+)\\.*"};
-    constexpr auto MINOR_VERSION_PATTERN{"^[0-9]+\\.([0-9]+)\\.*"};
-    constexpr auto MAJOR_VERSION_PATTERN{"^([0-9]+)\\.*"};
+    static const std::regex MAJOR_VERSION_PATTERN{"^([0-9]+)\\.*"};
+    static const std::regex MINOR_VERSION_PATTERN{"^[0-9]+\\.([0-9]+)\\.*"};
+    static const std::regex PATCH_VERSION_PATTERN{"^[0-9]+\\.[0-9]+\\.([0-9]+)\\.*"};
     std::string version;
-    std::regex pattern{MAJOR_VERSION_PATTERN};
 
-    if (Utils::findRegexInString(in, version, pattern, 1))
+    if (Utils::findRegexInString(in, version, MAJOR_VERSION_PATTERN, 1))
     {
         output["os_major"] = version;
     }
 
-    pattern = MINOR_VERSION_PATTERN;
-
-    if (Utils::findRegexInString(in, version, pattern, 1))
+    if (Utils::findRegexInString(in, version, MINOR_VERSION_PATTERN, 1))
     {
         output["os_minor"] = version;
     }
 
-    pattern = PATCH_VERSION_PATTERN;
-
-    if (Utils::findRegexInString(in, version, pattern, 1))
+    if (Utils::findRegexInString(in, version, PATCH_VERSION_PATTERN, 1))
     {
         output["os_patch"] = version;
     }
@@ -120,7 +123,7 @@ static bool findVersionInStream(std::istream& in,
     return ret;
 }
 
-bool UnixOsParser::parseFile(std::istream& in, nlohmann::json& info)
+bool UnixOsParser::parseFile(std::istream& in, nlohmann::json& output)
 {
     constexpr auto SEPARATOR{'='};
     static const std::vector<std::pair<std::string, std::string>> KEY_MAPPING
@@ -130,31 +133,49 @@ bool UnixOsParser::parseFile(std::istream& in, nlohmann::json& info)
         {"VERSION_ID",       "version_id"},
         {"ID",               "os_platform"},
         {"BUILD_ID",         "os_build"},
-        {"VERSION_CODENAME", "os_codename"}
+        {"VERSION_CODENAME", "os_codename"},
+        {"RHEL_VERSION",     "rhel_version"}
     };
-    const auto ret {parseUnixFile(KEY_MAPPING, SEPARATOR, in, info)};
+    const auto ret {parseUnixFile(KEY_MAPPING, SEPARATOR, in, output)};
 
     if (ret)
     {
-        if (info.find("os_version") != info.end())
+        if (output.find("os_version") != output.end())
         {
-            findMajorMinorVersionInString(info["os_version"], info);
+            findMajorMinorVersionInString(output["os_version"], output);
 
             // If VERSION doesn't have major.minor, try VERSION_ID as fallback
-            if ((!info.contains("os_major") || !info.contains("os_minor")) && info.find("version_id") != info.end())
+            if ((!output.contains("os_major") || !output.contains("os_minor")) && output.find("version_id") != output.end())
             {
-                findMajorMinorVersionInString(info["version_id"], info);
+                findMajorMinorVersionInString(output["version_id"], output);
             }
         }
-        else if (info.find("version_id") != info.end())
+        else if (output.find("version_id") != output.end())
         {
             // If VERSION is not found, use VERSION_ID as os_version
-            info["os_version"] = info["version_id"];
-            findMajorMinorVersionInString(info["os_version"], info);
+            output["os_version"] = output["version_id"];
+            findMajorMinorVersionInString(output["os_version"], output);
         }
 
-        // Clean up temporary field
-        info.erase("version_id");
+        // RHCOS up to OpenShift 4.19 reports the OpenShift release in VERSION/VERSION_ID; the RHEL base is only in RHEL_VERSION.
+        if (output.contains("os_platform") && output.at("os_platform") == "rhcos" && output.contains("rhel_version"))
+        {
+            nlohmann::json rhelVersion;
+            findMajorMinorVersionInString(output["rhel_version"], rhelVersion);
+
+            if (rhelVersion.contains("os_major"))
+            {
+                output.erase("os_major");
+                output.erase("os_minor");
+                output.erase("os_patch");
+                output["os_version"] = output["rhel_version"];
+                output.update(rhelVersion);
+            }
+        }
+
+        // Clean up temporary fields
+        output.erase("version_id");
+        output.erase("rhel_version");
     }
 
     return ret;
@@ -165,9 +186,9 @@ bool UbuntuOsParser::parseFile(std::istream& in, nlohmann::json& output)
     constexpr auto PATTERN_MATCH{R"([0-9].*\.[0-9]*)"};
     constexpr auto DISTRIB_FIELD{"DISTRIB_DESCRIPTION"};
     static const std::string CODENAME_FIELD{"DISTRIB_CODENAME"};
+    static const std::regex pattern{PATTERN_MATCH};
     bool ret{false};
     std::string line;
-    std::regex pattern{PATTERN_MATCH};
 
     while (std::getline(in, line))
     {
@@ -209,8 +230,8 @@ bool CentosOsParser::parseFile(std::istream& in, nlohmann::json& output)
 bool BSDOsParser::parseUname(const std::string& in, nlohmann::json& output)
 {
     constexpr auto PATTERN_MATCH{R"([0-9].*\.[0-9]*)"};
+    static const std::regex pattern{PATTERN_MATCH};
     std::string match;
-    std::regex pattern{PATTERN_MATCH};
     const auto ret {Utils::findRegexInString(in, match, pattern)};
 
     if (ret)
@@ -375,12 +396,14 @@ bool MacOsParser::parseSystemProfiler(const std::string& in, nlohmann::json& out
     if (ret)
     {
         constexpr auto PATTERN_MATCH{R"(^([^\s]+) [^\s]+ [^\s]+$)"};
+        static const std::regex pattern{PATTERN_MATCH};
         std::string match;
-        std::regex pattern{PATTERN_MATCH};
 
         if (Utils::findRegexInString(info["os_name"], match, pattern, 1))
         {
             output["os_name"] = std::move(match);
+            // The whole line, e.g. "macOS 26.6.2 (25G83)": setOsFull() keeps it.
+            output["os_full"] = Utils::trim(info["os_name"].get<std::string>());
         }
         else
         {
@@ -411,11 +434,11 @@ bool MacOsParser::parseUname(const std::string& in, nlohmann::json& output)
         {"23", "Sonoma"},
         {"24", "Sequoia"},
         {"25", "Tahoe"},
-        {"26", "Golden Gate"},
+        {"27", "Golden Gate"},
     };
     constexpr auto PATTERN_MATCH{"[0-9]+"};
+    static const std::regex pattern{PATTERN_MATCH};
     std::string match;
-    std::regex pattern{PATTERN_MATCH};
     const auto ret {Utils::findRegexInString(in, match, pattern, 0)};
 
     if (ret)

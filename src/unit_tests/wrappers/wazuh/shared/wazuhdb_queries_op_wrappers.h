@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -12,14 +12,12 @@
 
 #include "wdb.h"
 
-int __wrap_wdb_find_agent(const char* name, const char* ip, __attribute__((unused)) int* sock);
 int* __wrap_wdb_disconnect_agents(int keepalive, const char* sync_status, __attribute__((unused)) int* sock);
+/* Optional: runs inside the wrapped call, after the id was checked and before the answer is handed
+ * back -- where a test stands in for whatever else happens while a caller waits for wazuh-db. */
+extern void (*wdb_get_agent_info_hook)(int id);
+
 cJSON* __wrap_wdb_get_agent_info(int id, __attribute__((unused)) int* sock);
-int* __wrap_wdb_get_agents_by_connection_status(const char* status, __attribute__((unused)) int* sock);
-int* __wrap_wdb_get_agents_ids_of_current_node(const char* status,
-                                               __attribute__((unused)) int* sock,
-                                               int last_id,
-                                               int limit);
 rb_tree* __wrap_wdb_get_all_agents_rbtree(int* sock);
 int __wrap_wdb_update_agent_keepalive(int id,
                                       const char* connection_status,
@@ -50,21 +48,22 @@ int __wrap_wdb_set_agent_groups(int id,
 
 char* __wrap_wdb_get_agent_group(int id, int* wdb_sock);
 
-char* __wrap_wdb_get_agent_name(int id, __attribute__((unused)) int* wdb_sock);
-
-int __wrap_wdb_remove_agent_db(int id, const char* name);
-
 cJSON* __wrap_wdb_get_distinct_agent_groups(__attribute__((unused)) int* sock);
+
+time_t __wrap_get_agent_date_added(int agent_id);
 
 int __wrap_wdb_insert_agent(int id,
                             const char* name,
                             __attribute__((unused)) const char* ip,
                             const char* register_ip,
                             const char* internal_key,
+                            const char* reenroll_secret,
                             const char* group,
                             int keep_date,
                             __attribute__((unused)) int* sock);
 
 int __wrap_wdb_remove_agent(int id, __attribute__((unused)) int* sock);
+
+int __wrap_wdb_remove_group_db(const char* name, __attribute__((unused)) int* sock);
 
 #endif

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef ROUTER_TEST_INTERNAL_MOCKS_TESTER_HPP
 #define ROUTER_TEST_INTERNAL_MOCKS_TESTER_HPP
 
@@ -15,6 +16,10 @@ public:
     MOCK_METHOD(base::OptError, removeEntry, (const std::string&), (override));
     MOCK_METHOD(base::OptError, rebuildEntry, (const std::string&), (override));
     MOCK_METHOD(base::OptError, renameEntry, (const std::string&, const std::string&), (override));
+    MOCK_METHOD(base::RespOrError<std::optional<test::Entry>>,
+                replaceEntry,
+                (const std::string&, const std::string&),
+                (override));
     MOCK_METHOD(base::OptError, enableEntry, (const std::string&), (override));
     MOCK_METHOD(std::list<test::Entry>, getEntries, (), (const, override));
     MOCK_METHOD(base::RespOrError<test::Entry>, getEntry, (const std::string&), (const, override));

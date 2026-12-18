@@ -1,7 +1,6 @@
 /*
  * Wazuh Module Manager
- * Copyright (C) 2015, Wazuh Inc.
- * April 27, 2016.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -15,6 +14,11 @@
 #include "sha1_op.h"
 #include "sha256_op.h"
 #include "os_net.h"
+#ifndef CLIENT
+#include "mconf-config.h"
+#include "indexer-config.h"
+#include "wm_indexer_runtime.h"
+#endif
 #include <sys/types.h>
 
 #ifdef WIN32
@@ -27,8 +31,31 @@ int wm_task_nice = 0;       // Nice value for tasks.
 static gid_t wm_gid;               // Group ID.
 int wm_max_eps;             // Maximum events per second
 int wm_kill_timeout;        // Time for a process to quit before killing it
+int wm_socket_timeout;      // Longest a local client can stay silent, or not read the reply
+int wm_unmask_credentials;  // Module dumps report credentials in clear, not masked
 int wm_debug_level;
+#ifndef CLIENT
+// Manager configuration (/etc/wazuh-manager/wazuh-manager.conf), -c overrides it.
+const char *wm_config_path = WAZUHCONF;
+#endif
 volatile sig_atomic_t wm_shutdown_requested = 0;
+
+char *wm_resolve_config_path(const char *path, const char *cwd) {
+    char *resolved = NULL;
+
+    if (path[0] == '/' || cwd == NULL || cwd[0] == '\0') {
+        os_strdup(path, resolved);
+        return resolved;
+    }
+
+    const size_t cwd_len = strlen(cwd);
+    const char *separator = cwd[cwd_len - 1] == '/' ? "" : "/";
+    const size_t size = cwd_len + strlen(separator) + strlen(path) + 1;
+
+    os_malloc(size, resolved);
+    snprintf(resolved, size, "%s%s%s", cwd, separator, path);
+    return resolved;
+}
 
 void wm_sleep_interruptible(int seconds) {
     for (int i = 0; i < seconds && !wm_shutdown_requested; i++) {
@@ -62,10 +89,10 @@ int wm_select_interruptible(int sock, fd_set *fdset) {
  * last position should be NULL
  * */
 static const void *default_modules[] = {
-    wm_agent_upgrade_read,
 #ifndef CLIENT
     wm_task_manager_read,
 #else
+    wm_agent_upgrade_read,
     wm_agent_info_read,
 #endif
 
@@ -81,6 +108,9 @@ static const void *default_modules[] = {
  * @retval OS_INVALID if there is an error
  * */
 static int wm_initialize_default_modules(wmodule **wmodules);
+#ifndef CLIENT
+static bool wm_vulnerability_scanner_enabled(void);
+#endif
 
 // Read XML configuration and internal options
 
@@ -96,7 +126,9 @@ void wm_setGroupID(const gid_t gid)
 
 int wm_config() {
 
+#ifdef CLIENT
     int agent_cfg = 0;
+#endif
 
     // Get defined values from internal_options
 
@@ -109,36 +141,98 @@ int wm_config() {
     wm_max_eps = getDefine_Int_default("wazuh_modules", "max_eps", 1, 1000, 100);
     wm_kill_timeout = getDefine_Int_default("wazuh_modules", "kill_timeout", 0, 3600, 10);
 #endif
+    // With a compiled-in default on both builds, so an agent that kept an internal_options.conf
+    // from before this option existed still starts.
+    wm_socket_timeout = getDefine_Int_default("wazuh_modules", "socket_timeout", 1, 60, 1);
+    wm_unmask_credentials = getDefine_Int_default("wazuh_modules", "unmask_credentials", 0, 1, 0);
 
     if(wm_initialize_default_modules(&wmodules) < 0) {
         return OS_INVALID;
     }
 
 
-    // Read configuration
+#ifdef CLIENT
+    // Read configuration: ossec.conf
 
     if (ReadConfig(CWMODULE, WAZUHCONF, &wmodules, &agent_cfg) < 0) {
         return -1;
     }
 
-#ifdef CLIENT
     // Read configuration: agent.conf
     agent_cfg = 1;
     ReadConfig(CWMODULE | CAGENT_CONFIG, AGENTCONFIG, &wmodules, &agent_cfg);
 #else
+    // Read the manager configuration (/etc/wazuh-manager/wazuh-manager.conf): loaded once (the helper logs the error),
+    // then each section of the effective document as cJSON. task-manager always exists
+    // (default_modules[]), and so does vulnerability-detection: the effective document always carries
+    // its section (absent sections are inserted with their defaults), so `enabled` is the only switch.
+    //
+    // There is no `agent-upgrade` section here, and none in the schema: that module is agent-only.
+    // The manager serves upgrades from the task manager, which reads their two settings from its own
+    // section -- along with `global` and `remote`, which its recurring work and its delivery gates
+    // need and which it reads for itself.
+
+    if (w_mconf_load(wm_config_path) < 0) {
+        return OS_INVALID;
+    }
+
+    static const char *manager_sections[] = { "vulnerability-detection", "indexer", "task-manager" };
+    // Set when a reader answers with a positive value: it read its section, but another one it also needs
+    // was refused and it fell back to its defaults. The daemon still starts; `-t` fails on it (main.c).
+    bool degraded = false;
+
+    for (size_t i = 0; i < sizeof(manager_sections) / sizeof(manager_sections[0]); i++) {
+        cJSON *section = w_mconf_section(manager_sections[i]);
+        int rc;
+
+        switch (i) {
+        case 0:
+            rc = Read_Vulnerability_Detection_JSON(section, &wmodules);
+            break;
+        case 1:
+            rc = Read_Indexer_JSON(section);
+            break;
+        default:
+            rc = wm_task_manager_read_json(section, wm_find_module(WM_TASK_MANAGER_CONTEXT.name));
+            break;
+        }
+
+        cJSON_Delete(section);
+
+        if (rc < 0) {
+            return OS_INVALID;
+        }
+
+        if (rc > 0) {
+            degraded = true;
+        }
+    }
+
     wmodule *module;
 
-    if ((module = wm_router_read())) {
-        wm_add(module);
-    }
+    // No content_manager module: it is a library, not a module. Its only job here was to install a
+    // log function into the shared object, which the vulnerability scanner -- the only thing in
+    // this process that registers a content topic -- now does itself in its own start(), before any
+    // topic exists. Registering it separately also started it AFTER the scanner, so anything the
+    // updater logged in between went nowhere.
 
-    if ((module = wm_content_manager_read())) {
+    // Keystore server: hosts queue/sockets/keystore.sock for the Python framework's credential
+    // manager, so the API's indexer access does not depend on any other module.
+    if ((module = wm_keystore_server_read()))
         wm_add(module);
-    }
 
-    // Inventory sync
-    if ((module = wm_inventory_sync_read()))
+    // Inventory sync server: the POST /stateful ingestion pipeline plus the agent-deletion route.
+    if ((module = wm_inventory_sync_server_read()))
         wm_add(module);
+
+    // indexer_client runtime: when a consumer exists (inventory sync, or an enabled vulnerability scanner), loads its
+    // library and validates the wazuh_modules.indexer_client_* options against <indexer> before the fork (so "-t"
+    // fails on them too); without one it does nothing. It logs why it fails.
+    if (wm_indexer_runtime_configure(indexer_config,
+                                     wm_find_module(WM_INVENTORY_SYNC_SERVER_CONTEXT.name) != NULL
+                                         || wm_vulnerability_scanner_enabled()) < 0) {
+        return OS_INVALID;
+    }
 
     // The database module won't be available on agents
     if ((module = wm_database_read()))
@@ -150,6 +244,12 @@ int wm_config() {
     wmodule * control_module;
     control_module = wm_control_read();
     wm_add(control_module);
+#endif
+
+#ifndef CLIENT
+    if (degraded) {
+        return 1;
+    }
 #endif
 
     return 0;
@@ -297,6 +397,35 @@ char* wm_read_http_header_element(char *header, char *regex) {
     return element;
 }
 
+bool wm_url_is_allowed(const char *url, const char *host) {
+    if (!url || strncasecmp(url, "https://", 8)) {
+        return false;
+    }
+
+    if (!host) {
+        return true;
+    }
+
+    size_t host_len = strlen(host);
+
+    if (strncasecmp(url + 8, host, host_len)) {
+        return false;
+    }
+
+    const char *end = url + 8 + host_len;
+
+    if (*end == ':') {
+        if (!isdigit((unsigned char)*++end)) {
+            return false;
+        }
+        while (isdigit((unsigned char)*end)) {
+            end++;
+        }
+    }
+
+    return (*end == '/') || (*end == '?') || (*end == '#') || (*end == '\0');
+}
+
 void wm_free(wmodule * config) {
     wmodule *cur_module;
     wmodule *next_module;
@@ -341,6 +470,31 @@ cJSON *getModulesConfig(void) {
     return root;
 }
 
+/**
+ * @brief Tell whether a sync frame is addressed to a module.
+ *
+ * A sync frame starts with "<module>_sync " or, for the vulnerability detection stream of a
+ * module, "<module>_vd_sync ". Only that leading header names the destination: the payload that
+ * follows is arbitrary data and may contain any module name.
+ *
+ * @param frame Sync frame.
+ * @param name Module name.
+ * @return true if the frame header names the module.
+ */
+static bool wm_sync_frame_targets(const char * frame, const char * name) {
+    static const char VD_SYNC_HEADER[] = "_vd" SYNC_HEADER;
+    const size_t name_len = strlen(name);
+
+    if (strncmp(frame, name, name_len) != 0) {
+        return false;
+    }
+
+    frame += name_len;
+
+    return strncmp(frame, SYNC_HEADER, strlen(SYNC_HEADER)) == 0
+           || strncmp(frame, VD_SYNC_HEADER, strlen(VD_SYNC_HEADER)) == 0;
+}
+
 // sync data
 int modulesSync(char* args, size_t length) {
     int ret = -1;
@@ -354,9 +508,9 @@ int modulesSync(char* args, size_t length) {
         }
 
         for (cur_module = wmodules; cur_module; cur_module = cur_module->next) {
-            if (strstr(args, cur_module->context->name)) {
+            if (wm_sync_frame_targets(args, cur_module->context->name)) {
                 ret = 0;
-                if (strstr(args, "_sync ") && cur_module->context->sync != NULL) {
+                if (cur_module->context->sync != NULL) {
                     ret = cur_module->context->sync(args, length);
                 }
                 break;
@@ -472,8 +626,13 @@ static size_t wm_module_query_json_internal(const char* module_name, const char*
         return strlen(*output);
     }
 
-    // For SCA and Syscollector, pass the JSON command directly (it already contains all needed fields)
-    if (strcmp(module_name, SCA_WM_NAME) == 0 || strcmp(module_name, SYSCOLLECTOR_WM_NAME) == 0) {
+    // For SCA, Syscollector, and agent-info (the durable task_id registry query,
+    // the only in-process query path available on Windows -- POSIX instead reaches
+    // agent-info's query through wmcom_dispatch()'s own generic "query <module> <args>"
+    // verb, which has no such allow-list), pass the JSON command directly (it already
+    // contains all needed fields).
+    if (strcmp(module_name, SCA_WM_NAME) == 0 || strcmp(module_name, SYSCOLLECTOR_WM_NAME) == 0 ||
+            strcmp(module_name, AGENT_INFO_WM_NAME) == 0) {
         // Pass the original JSON directly - no need to reconstruct
         // Cast to non-const as required by the query function signature
         size_t result = module->context->query(module->data, (char*)json_command, output);
@@ -557,7 +716,8 @@ size_t wm_fim_query_json(const char* command, char** response) {
     }
 
     // Allocate buffer for response
-    os_calloc(OS_MAXSTR, sizeof(char), response_buffer);
+    // One byte more than the limit, so a response of exactly OS_MAXSTR bytes stays terminated.
+    os_calloc(OS_MAXSTR + 1, sizeof(char), response_buffer);
 
     // Receive response from syscheck
     recv_length = OS_RecvSecureTCP(sock, response_buffer, OS_MAXSTR);
@@ -611,49 +771,13 @@ cJSON *getModulesInternalOptions(void) {
     cJSON_AddNumberToObject(internals,"wazuh_modules.task_nice",wm_task_nice);
     cJSON_AddNumberToObject(internals,"wazuh_modules.max_eps",wm_max_eps);
     cJSON_AddNumberToObject(internals,"wazuh_modules.kill_timeout",wm_kill_timeout);
+    cJSON_AddNumberToObject(internals,"wazuh_modules.socket_timeout",wm_socket_timeout);
+    cJSON_AddNumberToObject(internals,"wazuh_modules.unmask_credentials",wm_unmask_credentials);
     cJSON_AddNumberToObject(internals,"wazuh_modules.debug",wm_debug_level);
 
     cJSON_AddItemToObject(root,"internal_options",internals);
 
     return root;
-}
-
-// Send message to a queue waiting for a specific delay
-int wm_sendmsg(int usec, int queue, const char *message, const char *locmsg, char loc) {
-
-#ifdef WIN32
-    int msec = usec / 1000;
-    Sleep(msec);
-#else
-    struct timeval timeout = {0, usec};
-    select(0, NULL, NULL, NULL, &timeout);
-#endif
-
-    if (SendMSG(queue, message, locmsg, loc) < 0) {
-        mdebug1("Unable to send message to queue: (%s)", strerror(errno));
-        return -1;
-    }
-
-    return 0;
-}
-
-// Send message to a queue waiting for a specific delay
-int wm_sendmsg_ex(int usec, int queue, const char *message, const char *locmsg, char loc, bool (*fn_prd)()) {
-
-#ifdef WIN32
-    int msec = usec / 1000;
-    Sleep(msec);
-#else
-    struct timeval timeout = {0, usec};
-    select(0, NULL, NULL, NULL, &timeout);
-#endif
-
-    if (SendMSGPredicated(queue, message, locmsg, loc, fn_prd) < 0) {
-        mdebug1("Unable to send message to queue: (%s)", strerror(errno));
-        return -1;
-    }
-
-    return 0;
 }
 
 /**
@@ -732,3 +856,38 @@ static int wm_initialize_default_modules(wmodule **wmodules) {
     }
     return OS_SUCCESS;
 }
+
+#ifndef CLIENT
+/**
+ * @brief Whether the vulnerability scanner will run: its module exists and `enabled` says yes.
+ *
+ * Same decision tree as wm_inventory_sync_server.c's vd_configured_enabled and the scanner's own
+ * start(): no "enabled" key -> enabled; a boolean as is; a string through w_parse_bool() (anything
+ * it does not read as "yes" is disabled); any other type -> enabled. Keep the three in step.
+ *
+ * @return true when the scanner is a consumer of the indexer_client runtime.
+ */
+static bool wm_vulnerability_scanner_enabled(void) {
+    const wmodule *module = wm_find_module(WM_VULNERABILITY_SCANNER_CONTEXT.name);
+    const wm_vulnerability_scanner_t *data;
+    const cJSON *enabled;
+
+    if (!module || !module->data) {
+        return false;
+    }
+
+    data = (const wm_vulnerability_scanner_t *)module->data;
+    enabled = data->vulnerability_detection ? cJSON_GetObjectItem(data->vulnerability_detection, "enabled") : NULL;
+
+    if (!enabled) {
+        return true;
+    }
+    if (cJSON_IsBool(enabled)) {
+        return cJSON_IsTrue(enabled);
+    }
+    if (cJSON_IsString(enabled)) {
+        return w_parse_bool(enabled->valuestring) == 1;
+    }
+    return true;
+}
+#endif

@@ -12,7 +12,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 set(CMAKE_CXX_FLAGS
-    "-Wall -Wextra -Wshadow -Wnon-virtual-dtor -Woverloaded-virtual -Wunused -Wcast-align -Wformat=2 -fPIC"
+    "${CMAKE_CXX_FLAGS} -Wall -Wextra -Wshadow -Wnon-virtual-dtor -Woverloaded-virtual -Wunused -Wcast-align -Wformat=2 -fPIC"
 )
 
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
@@ -204,12 +204,17 @@ elseif(APPLE)
   if(NOT corefoundation_lib)
     message(FATAL_ERROR "CoreFoundation library not found! Aborting...")
   endif()
+  find_library(systemconfiguration_lib SystemConfiguration)
+  if(NOT systemconfiguration_lib)
+    message(FATAL_ERROR "SystemConfiguration library not found! Aborting...")
+  endif()
   target_link_libraries(
     sysinfo
     PRIVATE cjson
             plist
             ${iokit_lib}
             ${corefoundation_lib}
+            ${systemconfiguration_lib}
             groups
             users
             services

@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -8,7 +8,6 @@ from unittest.mock import call, patch
 
 import pytest
 import scripts.wazuh_manager_clusterd as wazuh_manager_clusterd
-from wazuh.core.cluster.utils import HAPROXY_DISABLED, HAPROXY_HELPER
 
 
 def test_set_logging():
@@ -21,6 +20,46 @@ def test_set_logging():
         clusterlogger_mock.assert_called_once_with(
             foreground_mode=False, log_path='logs/cluster.log', debug_level=0,
             tag='%(asctime)s %(levelname)s: [%(tag)s] [%(subtag)s] %(message)s')
+
+
+@pytest.mark.parametrize('option_value, cmd_level, expected', [
+    (None, None, 0),
+    (None, 1, 1),
+    (None, 2, 2),
+    (0, 2, 2),
+    (0, None, 0),
+    (1, None, 1),
+    (2, 1, 2),
+])
+def test_get_debug_level(option_value, cmd_level, expected):
+    """Check that an absent or zero internal option leaves the command-line level in effect."""
+    from wazuh.core.exception import WazuhInternalError
+
+    side_effect = WazuhInternalError(1108) if option_value is None else None
+    with patch('wazuh.core.configuration.get_internal_options_value', return_value=option_value,
+               side_effect=side_effect) as get_option_mock:
+        assert wazuh_manager_clusterd.get_debug_level(cmd_level) == expected
+        get_option_mock.assert_called_once_with('wazuh_clusterd', 'debug', 2, 0)
+
+
+def test_get_debug_level_missing_file():
+    """Check that a missing internal options file leaves the command-line level in effect."""
+    from wazuh.core.exception import WazuhInternalError
+
+    with patch('wazuh.core.configuration.get_internal_options_value', side_effect=WazuhInternalError(1107)):
+        assert wazuh_manager_clusterd.get_debug_level(2) == 2
+
+
+@pytest.mark.parametrize('error_code', [1109, 1110])
+def test_get_debug_level_invalid_value(error_code, capsys):
+    """Check that a non-digit or out-of-range internal option is reported and stops the daemon."""
+    from wazuh.core.exception import WazuhError
+
+    with patch('wazuh.core.configuration.get_internal_options_value', side_effect=WazuhError(error_code)):
+        with pytest.raises(SystemExit) as exit_info:
+            wazuh_manager_clusterd.get_debug_level(1)
+    assert exit_info.value.code == 1
+    assert 'wazuh_clusterd.debug' in capsys.readouterr().err
 
 
 @patch('builtins.print')
@@ -90,12 +129,11 @@ def test_exit_handler(os_getpid_mock, os_kill_mock):
                         delete_pid_mock.assert_called_once_with('wazuh-manager-clusterd', 1001)
                         original_sig_handler_mock.assert_not_called()
 
-@pytest.mark.parametrize('helper_disabled', (True, False))
 @pytest.mark.asyncio
-async def test_master_main(helper_disabled: bool):
+async def test_master_main():
     """Check and set the behavior of master_main function."""
     import wazuh.core.cluster.utils as cluster_utils
-    cluster_config = {'test': 'config', HAPROXY_HELPER: {HAPROXY_DISABLED: helper_disabled}}
+    cluster_config = {'test': 'config'}
 
     class Arguments:
         def __init__(self, performance_test, concurrency_test):
@@ -133,17 +171,9 @@ async def test_master_main(helper_disabled: bool):
         def start(self):
             return 'LOCALSERVER_START'
 
-    class HAPHElperMock:
-        @classmethod
-        def start(cls):
-            return 'HAPHELPER_START'
-
-
-    async def gather(first, second, third=None):
+    async def gather(first, second):
         assert first == 'MASTER_START'
         assert second == 'LOCALSERVER_START'
-        if third is not None:
-            assert third == 'HAPHELPER_START'
 
 
     wazuh_manager_clusterd.cluster_utils = cluster_utils
@@ -151,13 +181,12 @@ async def test_master_main(helper_disabled: bool):
     with patch('scripts.wazuh_manager_clusterd.asyncio.gather', gather):
         with patch('wazuh.core.cluster.master.Master', MasterMock):
             with patch('wazuh.core.cluster.local_server.LocalServerMaster', LocalServerMasterMock):
-                with patch('wazuh.core.cluster.hap_helper.hap_helper.HAPHelper', HAPHElperMock):
-                    await wazuh_manager_clusterd.master_main(
-                        args=args,
-                        cluster_config=cluster_config,
-                        cluster_items={'node': 'item'},
-                        logger='test_logger'
-                    )
+                await wazuh_manager_clusterd.master_main(
+                    args=args,
+                    cluster_config=cluster_config,
+                    cluster_items={'node': 'item'},
+                    logger='test_logger'
+                )
 
 
 @pytest.mark.asyncio
@@ -258,7 +287,7 @@ def test_get_script_arguments(argument_parser_mock):
     from wazuh.core import common
 
     wazuh_manager_clusterd.common = common
-    with patch.object(wazuh_manager_clusterd.common, 'OSSEC_CONF', 'testing/path'):
+    with patch.object(wazuh_manager_clusterd.common, 'MANAGER_CONF', 'testing/path'):
         wazuh_manager_clusterd.get_script_arguments()
         argument_parser_mock.assert_called_once_with()
         argument_parser_mock.return_value.add_argument.assert_has_calls(
@@ -273,18 +302,16 @@ def test_get_script_arguments(argument_parser_mock):
              call('-r', help='Run as root', action='store_true', dest='root'),
              call('-t', help='Test configuration', action='store_true', dest='test_config'),
              call('-c', help='Configuration file to use', type=str, metavar='config', dest='config_file',
-                  default=common.OSSEC_CONF)])
+                  default=common.MANAGER_CONF)])
 
 
 @patch('scripts.wazuh_manager_clusterd.sys.exit', side_effect=sys.exit)
 @patch('scripts.wazuh_manager_clusterd.os.getpid', return_value=543)
+@patch('scripts.wazuh_manager_clusterd.os.setgroups')
 @patch('scripts.wazuh_manager_clusterd.os.setgid')
 @patch('scripts.wazuh_manager_clusterd.os.setuid')
-@patch('scripts.wazuh_manager_clusterd.os.chmod')
-@patch('scripts.wazuh_manager_clusterd.os.chown')
-@patch('scripts.wazuh_manager_clusterd.os.path.exists', return_value=True)
 @patch('builtins.print')
-def test_main(print_mock, path_exists_mock, chown_mock, chmod_mock, setuid_mock, setgid_mock, getpid_mock, exit_mock):
+def test_main(print_mock, setuid_mock, setgid_mock, setgroups_mock, getpid_mock, exit_mock):
     """Check and set the behavior of wazuh_manager_clusterd main function."""
     import wazuh.core.cluster.utils as cluster_utils
     from wazuh.core import common, pyDaemonModule
@@ -306,7 +333,7 @@ def test_main(print_mock, path_exists_mock, chown_mock, chmod_mock, setuid_mock,
         def error(self, msg):
             pass
 
-    args = Arguments(config_file='test', test_config=True, foreground=False, root=False)
+    args = Arguments(config_file=common.MANAGER_CONF, test_config=True, foreground=False, root=False)
     wazuh_manager_clusterd.main_logger = LoggerMock()
     wazuh_manager_clusterd.args = args
     wazuh_manager_clusterd.common = common
@@ -319,22 +346,37 @@ def test_main(print_mock, path_exists_mock, chown_mock, chmod_mock, setuid_mock,
                               return_value={'node_type': 'master'}):
                 with patch.object(wazuh_manager_clusterd.main_logger, 'error') as main_logger_mock:
                     with patch.object(wazuh_manager_clusterd.main_logger, 'info') as main_logger_info_mock:
-                        with patch.object(wazuh_manager_clusterd.cluster_utils, 'read_config', side_effect=Exception):
+                        with patch.object(wazuh_manager_clusterd.cluster_utils, 'read_config',
+                                          side_effect=Exception('Error 3006 - Invalid configuration')):
                             with pytest.raises(SystemExit):
                                 wazuh_manager_clusterd.main()
                             main_logger_mock.assert_called_once()
+                            # Under -t the reason also reaches the terminal, not only cluster.log.
+                            print_mock.assert_called_once_with('ERROR: Error 3006 - Invalid configuration',
+                                                               file=sys.stderr)
+                            print_mock.reset_mock()
                             main_logger_mock.reset_mock()
-                            path_exists_mock.assert_any_call(f'{common.WAZUH_PATH}/logs/cluster.log')
-                            chown_mock.assert_called_with(f'{common.WAZUH_PATH}/logs/cluster.log', 'uid_test',
-                                                          'gid_test')
-                            chmod_mock.assert_called_with(f'{common.WAZUH_PATH}/logs/cluster.log', 432)
                             exit_mock.assert_called_once_with(1)
                             exit_mock.reset_mock()
+
+                            # A -t run on a copy prints its verdict but leaves the live cluster.log alone.
+                            args.config_file = '/tmp/copy-of-wazuh-manager.conf'
+                            with pytest.raises(SystemExit):
+                                wazuh_manager_clusterd.main()
+                            main_logger_mock.assert_not_called()
+                            print_mock.assert_called_once_with('ERROR: Error 3006 - Invalid configuration',
+                                                               file=sys.stderr)
+                            exit_mock.assert_called_once_with(1)
+                            print_mock.reset_mock()
+                            exit_mock.reset_mock()
+                            args.config_file = common.MANAGER_CONF
 
                         with patch('wazuh.core.cluster.cluster.check_cluster_config', side_effect=IndexError):
                             with pytest.raises(SystemExit):
                                 wazuh_manager_clusterd.main()
                             main_logger_mock.assert_called_once()
+                            print_mock.assert_called_once()
+                            print_mock.reset_mock()
                             exit_mock.assert_called_once_with(1)
                             exit_mock.reset_mock()
 
@@ -362,8 +404,10 @@ def test_main(print_mock, path_exists_mock, chown_mock, chmod_mock, setuid_mock,
                                                     clean_up_mock.assert_called_once()
                                                     clean_pid_files_mock.assert_called_once_with('wazuh-manager-clusterd')
                                                     pyDaemon_mock.assert_called_once()
-                                                    setuid_mock.assert_called_once_with('uid_test')
-                                                    setgid_mock.assert_called_once_with('gid_test')
+                                                    # The drop happens before main(), in drop_privileges().
+                                                    setgroups_mock.assert_not_called()
+                                                    setuid_mock.assert_not_called()
+                                                    setgid_mock.assert_not_called()
                                                     getpid_mock.assert_called()
                                                     create_pid_mock.assert_called_once_with('wazuh-manager-clusterd', 543)
                                                     delete_pid_mock.assert_called_once_with('wazuh-manager-clusterd', 543)
@@ -386,3 +430,130 @@ def test_main(print_mock, path_exists_mock, chown_mock, chmod_mock, setuid_mock,
                                                         main_logger_mock.assert_any_call(
                                                             "Directory '/tmp' needs read, write & execution "
                                                             "permission for 'wazuh-manager' user")
+
+@pytest.fixture
+def cluster_log_home(tmp_path):
+    """Installation tree with logs/, set as WAZUH_PATH, with the current user standing in for wazuh-manager."""
+    import os
+    from wazuh.core import common
+
+    (tmp_path / 'logs').mkdir()
+    with patch.object(wazuh_manager_clusterd, 'common', common, create=True), \
+            patch.object(common, 'WAZUH_PATH', str(tmp_path)), \
+            patch.object(common, 'wazuh_uid', return_value=os.getuid()), \
+            patch.object(common, 'wazuh_gid', return_value=os.getgid()):
+        yield tmp_path
+
+
+def test_fix_cluster_log_ownership(cluster_log_home):
+    """Check that an existing cluster.log is given mode 0660 through its descriptor."""
+    import os
+
+    log = cluster_log_home / 'logs' / 'cluster.log'
+    log.write_text('previous\n')
+    os.chmod(log, 0o600)
+
+    wazuh_manager_clusterd.fix_cluster_log_ownership()
+
+    assert os.stat(log).st_mode & 0o7777 == 0o660
+    assert log.read_text() == 'previous\n'
+
+
+def test_fix_cluster_log_ownership_of_another_user(cluster_log_home, capsys):
+    """Check that a cluster.log that belongs neither to this user nor to wazuh-manager is left as it is, and that
+    the start is refused naming the file and its owner."""
+    import os
+    from wazuh.core import common
+
+    log = cluster_log_home / 'logs' / 'cluster.log'
+    log.write_text('previous\n')
+    os.chmod(log, 0o600)
+
+    with patch.object(common, 'wazuh_uid', return_value=os.getuid() + 1), \
+            patch('os.geteuid', return_value=os.getuid() + 2), \
+            patch('os.fchown') as fchown, patch('os.fchmod') as fchmod:
+        with pytest.raises(SystemExit) as exit_info:
+            wazuh_manager_clusterd.fix_cluster_log_ownership()
+
+    assert exit_info.value.code == 1
+    assert capsys.readouterr().err == ('Error when trying to start the Wazuh cluster. Refusing a log file that '
+                                       f'belongs to another user (uid {os.getuid()}): {log}\n')
+    fchown.assert_not_called()
+    fchmod.assert_not_called()
+    assert os.stat(log).st_mode & 0o7777 == 0o600
+
+
+def test_fix_cluster_log_ownership_left_by_this_user(cluster_log_home):
+    """Check that a cluster.log this user left is given to wazuh-manager through its descriptor."""
+    import os
+    from wazuh.core import common
+
+    log = cluster_log_home / 'logs' / 'cluster.log'
+    log.write_text('previous\n')
+
+    with patch.object(common, 'wazuh_uid', return_value=os.getuid() + 1), patch('os.fchown') as fchown:
+        wazuh_manager_clusterd.fix_cluster_log_ownership()
+
+    fchown.assert_called_once()
+    assert fchown.call_args.args[1:] == (os.getuid() + 1, os.getgid())
+    assert os.stat(log).st_mode & 0o7777 == 0o660
+
+
+def test_fix_cluster_log_ownership_missing(cluster_log_home):
+    """Check that a missing cluster.log is not created."""
+    wazuh_manager_clusterd.fix_cluster_log_ownership()
+
+    assert not (cluster_log_home / 'logs' / 'cluster.log').exists()
+
+
+@pytest.mark.parametrize('link', ['symlink', 'hardlink'])
+def test_fix_cluster_log_ownership_link_not_followed(cluster_log_home, link):
+    """Check that a link planted at logs/cluster.log leaves its target's owner and mode alone."""
+    import os
+
+    victim = cluster_log_home / 'victim'
+    victim.write_text('victim\n')
+    os.chmod(victim, 0o600)
+    log = cluster_log_home / 'logs' / 'cluster.log'
+    if link == 'symlink':
+        log.symlink_to(victim)
+    else:
+        os.link(victim, log)
+
+    with patch('scripts.wazuh_manager_clusterd.os.fchown') as fchown_mock:
+        wazuh_manager_clusterd.fix_cluster_log_ownership()
+        fchown_mock.assert_not_called()
+
+    assert os.stat(victim).st_mode & 0o7777 == 0o600
+
+
+@pytest.mark.parametrize('root, euid, dropped', [(False, 0, True), (True, 0, False), (False, 1000, False)])
+@patch('scripts.wazuh_manager_clusterd.fix_cluster_log_ownership')
+@patch('scripts.wazuh_manager_clusterd.os.setgroups')
+@patch('scripts.wazuh_manager_clusterd.os.setgid')
+@patch('scripts.wazuh_manager_clusterd.os.setuid')
+def test_drop_privileges(setuid_mock, setgid_mock, setgroups_mock, fix_log_mock, root, euid, dropped):
+    """Check that the privileges are dropped, after the log fix-up, only for a root run without -r."""
+    from wazuh.core import common
+
+    class Arguments:
+        def __init__(self, root):
+            self.root = root
+
+    with patch.object(wazuh_manager_clusterd, 'args', Arguments(root), create=True), \
+            patch.object(wazuh_manager_clusterd, 'common', common, create=True), \
+            patch.object(common, 'wazuh_uid', return_value='uid_test'), \
+            patch.object(common, 'wazuh_gid', return_value='gid_test'), \
+            patch('scripts.wazuh_manager_clusterd.os.geteuid', return_value=euid):
+        wazuh_manager_clusterd.drop_privileges()
+
+    if dropped:
+        fix_log_mock.assert_called_once_with()
+        setgroups_mock.assert_called_once_with([])
+        setgid_mock.assert_called_once_with('gid_test')
+        setuid_mock.assert_called_once_with('uid_test')
+    else:
+        fix_log_mock.assert_not_called()
+        setgroups_mock.assert_not_called()
+        setgid_mock.assert_not_called()
+        setuid_mock.assert_not_called()

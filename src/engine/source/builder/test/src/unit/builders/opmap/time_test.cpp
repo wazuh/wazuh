@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "builders/baseBuilders_test.hpp"
 
 #include "builders/opmap/opBuilderHelperMap.hpp"
@@ -58,15 +59,15 @@ INSTANTIATE_TEST_SUITE_P(
     Builders,
     MapBuilderTest,
     testing::Values(
-        /*** Epoch From System ***/
+        /*** Epoch From System (now_epoch) ***/
         MapT({}, opBuilderHelperEpochTimeFromSystem, SUCCESS()),
         MapT({makeValue(R"("value")")}, opBuilderHelperEpochTimeFromSystem, FAILURE()),
         MapT({makeRef("ref")}, opBuilderHelperEpochTimeFromSystem, FAILURE()),
-        /*** Get Date ***/
+        /*** Get Date (now) ***/
         MapT({}, opBuilderHelperGetDate, SUCCESS()),
         MapT({makeValue(R"("value")")}, opBuilderHelperGetDate, FAILURE()),
         MapT({makeRef("ref")}, opBuilderHelperGetDate, FAILURE()),
-        /*** Date From Epoch ***/
+        /*** Date From Epoch (epoch_to_date) ***/
         MapT({}, opBuilderHelperDateFromEpochTime, FAILURE()),
         MapT({makeValue(R"("value")")}, opBuilderHelperDateFromEpochTime, FAILURE()),
         MapT({makeValue(R"(123456789)")}, opBuilderHelperDateFromEpochTime, FAILURE()),
@@ -78,7 +79,7 @@ INSTANTIATE_TEST_SUITE_P(
         MapT({makeRef("ref")}, opBuilderHelperDateFromEpochTime, FAILURE(jTypeRefExpected(json::Json::Type::Array))),
         MapT({makeRef("ref")}, opBuilderHelperDateFromEpochTime, FAILURE(jTypeRefExpected(json::Json::Type::Boolean))),
         MapT({makeRef("ref")}, opBuilderHelperDateFromEpochTime, FAILURE(jTypeRefExpected(json::Json::Type::Null))),
-        /*** Date To Epoch ***/
+        /*** Date To Epoch (date_to_epoch) ***/
         MapT({}, opBuilderHelperDateToEpochTime, FAILURE()),
         MapT({makeValue(R"("2024-05-17T15:10:58Z")")}, opBuilderHelperDateToEpochTime, FAILURE()),
         MapT({makeRef("ref")}, opBuilderHelperDateToEpochTime, SUCCESS(customRefExpected())),
@@ -94,7 +95,7 @@ INSTANTIATE_TEST_SUITE_P(
         MapT({makeRef("ref")}, opBuilderHelperDateToEpochTime, FAILURE(stypeRefExpected(schemf::Type::BOOLEAN))),
         MapT({makeRef("ref")}, opBuilderHelperDateToEpochTime, FAILURE(stypeRefExpected(schemf::Type::WILDCARD))),
         MapT({makeRef("ref")}, opBuilderHelperDateToEpochTime, FAILURE(stypeRefExpected(schemf::Type::TEXT))),
-        // empty format literal → build-time FAILURE
+        // empty format literal -> build-time FAILURE
         MapT({makeRef("ref"), makeValue(R"("")")}, opBuilderHelperDateToEpochTime, FAILURE()),
         MapT({makeRef("ref"), makeValue(R"("%FT%TZ%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%")")},
              opBuilderHelperDateToEpochTime,
@@ -112,11 +113,11 @@ INSTANTIATE_TEST_SUITE_P(
     Builders,
     MapOperationTest,
     testing::Values(
-        /*** Epoch From System ***/
+        /*** Epoch From System (now_epoch) ***/
         MapT("{}", opBuilderHelperEpochTimeFromSystem, {}, SUCCESS(IGNORE_MAP_RESULT)),
-        /*** Get date ***/
+        /*** Get date (now) ***/
         MapT("{}", opBuilderHelperGetDate, {}, SUCCESS(IGNORE_MAP_RESULT)),
-        /*** Date From Epoch ***/
+        /*** Date From Epoch (epoch_to_date) ***/
         MapT(R"({"ref": 1706172785})",
              opBuilderHelperDateFromEpochTime,
              {makeRef("ref")},
@@ -149,7 +150,93 @@ INSTANTIATE_TEST_SUITE_P(
         MapT(R"({"ref": {}})", opBuilderHelperDateFromEpochTime, {makeRef("ref")}, FAILURE(customRefExpected())),
         MapT(R"({"ref": true})", opBuilderHelperDateFromEpochTime, {makeRef("ref")}, FAILURE(customRefExpected())),
         MapT(R"({"ref": null})", opBuilderHelperDateFromEpochTime, {makeRef("ref")}, FAILURE(customRefExpected())),
-        /*** Date To Epoch ***/
+        // The first and the last instant of a four-digit year
+        MapT(R"({"ref": -62167219200})",
+             opBuilderHelperDateFromEpochTime,
+             {makeRef("ref")},
+             SUCCESS(customRefExpected(json::Json(R"("0000-01-01T00:00:00.000000Z")")))),
+        MapT(R"({"ref": 253402300799})",
+             opBuilderHelperDateFromEpochTime,
+             {makeRef("ref")},
+             SUCCESS(customRefExpected(json::Json(R"("9999-12-31T23:59:59.000000Z")")))),
+        // One second outside each of them
+        MapT(R"({"ref": -62167219201})",
+             opBuilderHelperDateFromEpochTime,
+             {makeRef("ref")},
+             FAILURE(customRefExpected())),
+        MapT(R"({"ref": 253402300800})",
+             opBuilderHelperDateFromEpochTime,
+             {makeRef("ref")},
+             FAILURE(customRefExpected())),
+        // Values a day count cannot hold: below any date, and inside the 64-bit range
+        MapT(R"({"ref": -1e300})", opBuilderHelperDateFromEpochTime, {makeRef("ref")}, FAILURE(customRefExpected())),
+        MapT(R"({"ref": 1e300})", opBuilderHelperDateFromEpochTime, {makeRef("ref")}, FAILURE(customRefExpected())),
+        MapT(R"({"ref": 9000000000000000000})",
+             opBuilderHelperDateFromEpochTime,
+             {makeRef("ref")},
+             FAILURE(customRefExpected())),
+        MapT(R"({"ref": -9000000000000000000})",
+             opBuilderHelperDateFromEpochTime,
+             {makeRef("ref")},
+             FAILURE(customRefExpected())),
+        /*** Date To Epoch (date_to_epoch) ***/
+        // Years a nanosecond count cannot hold: converted, not overflowed
+        MapT(R"({"ref": "0000-01-01T00:00:00Z"})",
+             opBuilderHelperDateToEpochTime,
+             {makeRef("ref"), makeValue(R"("%FT%TZ")")},
+             SUCCESS(customRefExpected(
+                 []
+                 {
+                     json::Json j;
+                     j.setDouble(-62167219200.0);
+                     return j;
+                 }()))),
+        MapT(R"({"ref": "1600-01-01T00:00:00Z"})",
+             opBuilderHelperDateToEpochTime,
+             {makeRef("ref"), makeValue(R"("%FT%TZ")")},
+             SUCCESS(customRefExpected(
+                 []
+                 {
+                     json::Json j;
+                     j.setDouble(-11676096000.0);
+                     return j;
+                 }()))),
+        MapT(R"({"ref": "9999-12-31T23:59:59Z"})",
+             opBuilderHelperDateToEpochTime,
+             {makeRef("ref"), makeValue(R"("%FT%TZ")")},
+             SUCCESS(customRefExpected(
+                 []
+                 {
+                     json::Json j;
+                     j.setDouble(253402300799.0);
+                     return j;
+                 }()))),
+        // An offset that moves the instant past the last accepted second
+        MapT(R"({"ref": "9999-12-31T23:59:59-01:00"})",
+             opBuilderHelperDateToEpochTime,
+             {makeRef("ref"), makeValue(R"("%FT%T%Ez")")},
+             FAILURE(customRefExpected())),
+        // Before the epoch the digits below the microsecond are cut towards zero
+        MapT(R"({"ref": "1969-12-31T23:59:59.9999999Z"})",
+             opBuilderHelperDateToEpochTime,
+             {makeRef("ref"), makeValue(R"("%FT%TZ")")},
+             SUCCESS(customRefExpected(
+                 []
+                 {
+                     json::Json j;
+                     j.setDouble(0.0);
+                     return j;
+                 }()))),
+        MapT(R"({"ref": "1969-12-31T23:59:59.5000009Z"})",
+             opBuilderHelperDateToEpochTime,
+             {makeRef("ref"), makeValue(R"("%FT%TZ")")},
+             SUCCESS(customRefExpected(
+                 []
+                 {
+                     json::Json j;
+                     j.setDouble(-0.499999);
+                     return j;
+                 }()))),
         // Epoch start
         MapT(R"({"ref": "1970-01-01T00:00:00Z"})",
              opBuilderHelperDateToEpochTime,
@@ -216,7 +303,7 @@ INSTANTIATE_TEST_SUITE_P(
                      j.setDouble(1715958658.0);
                      return j;
                  }()))),
-        // No timezone → assume UTC
+        // No timezone -> assume UTC
         MapT(R"({"ref": "2024-05-17T15:10:58"})",
              opBuilderHelperDateToEpochTime,
              {makeRef("ref"), makeValue(R"("%FT%T")")},
@@ -283,7 +370,7 @@ INSTANTIATE_TEST_SUITE_P(
                      j.setDouble(static_cast<double>(us) / 1'000'000.0);
                      return j;
                  }()))),
-        // Date-only with explicit format (%F) → success at midnight UTC
+        // Date-only with explicit format (%F) -> success at midnight UTC
         MapT(R"({"ref": "1970-01-02"})",
              opBuilderHelperDateToEpochTime,
              {makeRef("ref"), makeValue(R"("%F")")},
@@ -336,17 +423,17 @@ INSTANTIATE_TEST_SUITE_P(
                      j.setDouble(1715958658.0);
                      return j;
                  }()))),
-        // Without format but offset present → should fail
+        // Without format but offset present -> should fail
         MapT(R"({"ref": "2024-05-17T12:10:58-03:00"})",
              opBuilderHelperDateToEpochTime,
              {makeRef("ref")},
              FAILURE(customRefExpected())),
-        // Invalid format token → parse fails
+        // Invalid format token -> parse fails
         MapT(R"({"ref": "2024-05-17T15:10:58Z"})",
              opBuilderHelperDateToEpochTime,
              {makeRef("ref"), makeValue(R"("%Q")")},
              FAILURE(customRefExpected())),
-        // format ok but not matching → parse fails
+        // format ok but not matching -> parse fails
         MapT(R"({"ref": "2024/05/17 15:10:58Z"})",
              opBuilderHelperDateToEpochTime,
              {makeRef("ref"), makeValue(R"("%FT%TZ")")},

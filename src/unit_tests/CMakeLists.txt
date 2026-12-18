@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 #
 # This program is free software; you can redistribute it and/or modify it under
 # the terms of the GNU General Public License (version 2) as published by the
@@ -44,7 +44,6 @@ include_directories(${SRC_FOLDER}/external/sqlite/)
 include_directories(${SRC_FOLDER}/external/cJSON)
 include_directories(${SRC_FOLDER}/shared_modules)
 include_directories(${SRC_FOLDER}/shared_modules/common)
-include_directories(${SRC_FOLDER}/shared_modules/router/include/)
 include_directories(${SRC_FOLDER}/shared_modules/sync_protocol/include/)
 include_directories(${SRC_FOLDER}/shared_modules/agent_metadata/include/)
 include_directories(${SRC_FOLDER}/shared_modules/dbsync/include/)
@@ -52,8 +51,6 @@ include_directories(${SRC_FOLDER}/wazuh_modules/include/)
 include_directories(${SRC_FOLDER}/wazuh_modules/src/)
 include_directories(${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/)
 include_directories(${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/agent/)
-include_directories(${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/manager/)
-include_directories(${SRC_FOLDER}/wazuh_modules/src/task_manager/)
 include_directories(${SRC_FOLDER}/wazuh_db/include/)
 add_definitions(-DWAZUH_UNIT_TESTING)
 
@@ -99,30 +96,33 @@ if(NOT TARGET)
   message(FATAL_ERROR "No TARGET specified. Aborting...")
 elseif(${TARGET} STREQUAL "manager")
   include("./server.cmake")
-  configure_file(
-    "config_files/test_vulnerability_detection_multiple_configuration.conf"
-    "wazuh_modules/vulnerability_detection/test_vulnerability_detection_multiple_configuration.conf"
-    COPYONLY)
-  configure_file(
-    "config_files/test_vulnerability_detection_duplicate_configuration.conf"
-    "wazuh_modules/vulnerability_detection/test_vulnerability_detection_duplicate_configuration.conf"
-    COPYONLY)
-  configure_file(
-    "config_files/test_vulnerability_detection.conf"
-    "wazuh_modules/vulnerability_detection/test_vulnerability_detection.conf"
-    COPYONLY)
-  configure_file(
-    "config_files/test_vulnerability_detection_invalid_index_status_setting.conf"
-    "wazuh_modules/vulnerability_detection/test_vulnerability_detection_invalid_index_status_setting.conf"
-    COPYONLY)
-elseif(${TARGET} STREQUAL "agent")
+        elseif(${TARGET} STREQUAL "agent")
   include("./agent.cmake")
+  # ClientConf() itself reads agent.remote_conf via getDefine_Int() -- unlike every
+  # other client-agent test, which stays below the layer that hits it -- so
+  # test_client_conf_ssl_resolution needs a real internal_options.conf at its
+  # working directory (WAZUH_DEFINES, defs.h) or it aborts the whole test binary.
+  # It also unconditionally reaches wm_agent_upgrade_read_ca_verification_old()
+  # (legacy <active-response><ca_verification> migration, pre-dates and is
+  # unrelated to #38684), which reads the hardcoded WAZUHCONF path
+  # ("etc/ossec.conf") regardless of the file ClientConf() itself was given --
+  # a trivial empty one satisfies it without affecting what's under test.
+  configure_file("config_files/test_internal_options.conf"
+                 "client-agent/internal_options.conf" COPYONLY)
+  configure_file("config_files/test_empty_config.conf"
+                 "client-agent/etc/ossec.conf" COPYONLY)
   configure_file("config_files/test_anti_tampering.conf"
                  "client-agent/test_anti_tampering.conf" COPYONLY)
   configure_file("config_files/test_anti_tampering_no.conf"
                  "client-agent/test_anti_tampering_no.conf" COPYONLY)
   configure_file("config_files/test_anti_tampering_invalid.conf"
                  "client-agent/test_anti_tampering_invalid.conf" COPYONLY)
+  configure_file("config_files/test_config_report_default.conf"
+                 "client-agent/test_config_report_default.conf" COPYONLY)
+  configure_file("config_files/test_config_report_disabled.conf"
+                 "client-agent/test_config_report_disabled.conf" COPYONLY)
+  configure_file("config_files/test_config_report_custom_interval.conf"
+                 "client-agent/test_config_report_custom_interval.conf" COPYONLY)
 elseif(${TARGET} STREQUAL "winagent")
   include("./winagent.cmake")
 else()
@@ -176,6 +176,12 @@ if(${TARGET} STREQUAL "winagent")
                  "syscheckd/test_syscheck_top_level.conf" NEWLINE_STYLE WIN32)
   configure_file("config_files/test_syscheck_config_win.conf"
                  "syscheckd/test_syscheck_config.conf" NEWLINE_STYLE WIN32)
+  configure_file("config_files/test_syscheck_invalid_diff_limit.conf"
+                 "syscheckd/test_syscheck_invalid_diff_limit.conf" NEWLINE_STYLE WIN32)
+  configure_file("config_files/test_syscheck_diff_nodiff_mixed.conf"
+                 "syscheckd/test_syscheck_diff_nodiff_mixed.conf" NEWLINE_STYLE WIN32)
+  configure_file("config_files/test_syscheck_registry_wildcards_win.conf"
+                 "syscheckd/test_syscheck_registry_wildcards.conf" NEWLINE_STYLE WIN32)
 else()
   configure_file("config_files/test_syscheck.conf"
                  "syscheckd/test_syscheck.conf" COPYONLY)
@@ -197,6 +203,10 @@ else()
                  "syscheckd/test_syscheck_top_level.conf" COPYONLY)
   configure_file("config_files/test_syscheck.conf"
                  "syscheckd/test_syscheck_config.conf" COPYONLY)
+  configure_file("config_files/test_syscheck_invalid_diff_limit.conf"
+                 "syscheckd/test_syscheck_invalid_diff_limit.conf" COPYONLY)
+  configure_file("config_files/test_syscheck_diff_nodiff_mixed.conf"
+                 "syscheckd/test_syscheck_diff_nodiff_mixed.conf" COPYONLY)
 endif()
 
 # Coverage
@@ -268,11 +278,11 @@ add_custom_target(
   #     project code).
   #   - engine/: wazuh-engine has its own coverage workflow (5_testunit_engine.yml);
   #     legacy UT cmocka does not exercise any of its sources.
-  #   - wazuh_modules/{agent_info,sca,vulnerability_scanner,router,inventory_sync,
-  #     content_manager,indexer_connector}/: C++ modules with their own coverage
+  #   - wazuh_modules/{agent_info,sca,vulnerability_scanner,inventory_sync_server,
+  #     content_manager}/: C++ modules with their own coverage
   #     workflow (5_testunit_<module>.yml + coverage_cpp action); legacy UT cmocka
   #     does not exercise them in any target.
-  #   - wazuh_modules/src/wm_{router,content_manager,inventory_sync,
+  #   - wazuh_modules/src/wm_{inventory_sync_server,
   #     vulnerability_scanner}.c: C bridge files for the above C++ modules. Their
   #     wm_*_read() entry points are registered only under #ifndef CLIENT, but no
   #     cmocka test exercises them in either target — the logic is covered by each
@@ -290,13 +300,9 @@ add_custom_target(
     --remove coverage.total "*wazuh_modules/agent_info/*" --remove coverage.total
     "*wazuh_modules/sca/*" --remove coverage.total
     "*wazuh_modules/vulnerability_scanner/*" --remove coverage.total
-    "*wazuh_modules/router/*" --remove coverage.total
-    "*wazuh_modules/inventory_sync/*" --remove coverage.total
     "*wazuh_modules/content_manager/*" --remove coverage.total
-    "*wazuh_modules/indexer_connector/*" --remove coverage.total
-    "*wazuh_modules/src/wm_router.c" --remove coverage.total
-    "*wazuh_modules/src/wm_content_manager.c" --remove coverage.total
-    "*wazuh_modules/src/wm_inventory_sync.c" --remove coverage.total
+    "*wazuh_modules/src/wm_inventory_sync_server.c" --remove coverage.total
+    "*wazuh_modules/inventory_sync_server/*" --remove coverage.total
     "*wazuh_modules/src/wm_vulnerability_scanner.c"
     ${TARGET_LCOV_EXTRA_REMOVE} --rc branch_coverage=1
     --ignore-errors mismatch,mismatch,unused,unused --output-file coverage.info.cleaned

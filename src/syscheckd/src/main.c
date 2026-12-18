@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All rights reserved.
  *
@@ -13,6 +13,9 @@
  */
 #include "rootcheck.h"
 #include "agent_sync_protocol_c_interface.h"
+#ifdef CLIENT
+#include "client-config.h"
+#endif
 #include "db.h"
 #include "shared.h"
 #include "syscheck.h"
@@ -24,11 +27,6 @@
 
 #define Q(x) #x
 #define QUOTE(x) Q(x)
-
-/* Milliseconds fim_shutdown_waiter() waits for the synchronization thread to report its
- * exit before giving up on the teardown; wazuh-control escalates to SIGKILL after ~30
- * seconds (MAX_KILL_TRIES in init/wazuh-client.sh), so stay well under that. */
-#define FIM_SYNC_EXIT_TIMEOUT_MS 20000
 
 // LCOV_EXCL_START
 
@@ -49,7 +47,6 @@ __attribute__((noreturn)) static void help_syscheckd()
     exit(1);
 }
 
-extern bool is_fim_shutdown;
 extern volatile int fim_sync_module_running;
 extern pthread_t fim_sync_thread;
 extern bool fim_sync_thread_initialized;
@@ -155,15 +152,8 @@ static void *fim_shutdown_waiter(__attribute__((unused)) void *arg)
         }
         w_rwlock_unlock(&fim_sync_handle_rwlock);
 
-        /* fim.db itself runs journal_mode=truncate (no -wal/-shm files): this teardown
-         * releases the DBSync context in a controlled order before exit(), it is not WAL
-         * cleanup. FIMDB's internal guards turn the event/query paths into graceful
-         * no-ops after it, but the scan transaction path (fim_db_transaction_*) is not
-         * covered by them. The scan transaction lives entirely inside fim_scan_mutex, so
-         * tear down only when no scan is in flight and keep the mutex so a new scan
-         * cannot start a transaction against the released context; otherwise skip it —
-         * exiting with fim.db open is safe (the truncate journal recovers on the next
-         * start), closing it under a live transaction is not. */
+        fim_syscom_cleanup_pause();
+
         if (pthread_mutex_trylock(&syscheck.fim_scan_mutex) == 0)
         {
             fim_db_teardown();
@@ -282,6 +272,29 @@ int main(int argc, char **argv)
         merror_exit(NO_CONFIG, cfg);
     }
 
+#ifdef CLIENT
+    /* The sync protocol bounds one session by <agent><batch><size>, the same limit
+     * that bounds a /stateless request. The block belongs to the agent rather than
+     * to this daemon, and the protocol reads no configuration of its own, so it is
+     * read here and handed down before fim_initialize() builds the instance. */
+    agent_batch batch = { .size = 0, .interval = 0 };
+    w_read_agent_batch(WAZUHCONF, AGENTCONFIG, &batch);
+    asp_set_session_max_bytes((uint64_t)batch.size);
+
+    if (batch.size > 0) {
+        mdebug1("Sync sessions bounded to %lld bytes by <agent><batch><size>.", batch.size);
+    }
+
+    /* agent.sync_max_blocks_per_cycle is handed down the same way: how many of those
+     * sessions one sync cycle may send before the rest waits for the next cycle. */
+    const int sync_max_blocks = getDefine_Int_default("agent", "sync_max_blocks_per_cycle", 1, 1000, 0);
+    asp_set_max_blocks_per_sync((uint32_t)sync_max_blocks);
+
+    if (sync_max_blocks > 0) {
+        mdebug1("Sync cycles bounded to %d blocks by agent.sync_max_blocks_per_cycle.", sync_max_blocks);
+    }
+#endif
+
     /* Read syscheck config */
     if ((r = Read_Syscheck_Config(cfg)) < 0) {
         mwarn(RCONFIG_ERROR, SYSCHECK, cfg);
@@ -306,9 +319,18 @@ int main(int argc, char **argv)
 
     /* Exit if testing config */
     if (test_config) {
-        // Validate rootcheck config too; rootcheck_init() with test_config=1
-        // only parses and exits without emitting STARTUP_MSG.
-        rootcheck_init(test_config);
+        // Validate rootcheck config too, from the same file; rootcheck_init()
+        // with test_config=1 only parses and exits without emitting STARTUP_MSG.
+        // Both sections are read before failing so that every error is reported.
+        // An invalid configuration fails the test, as the other daemons' -t does:
+        // outside the test it only disables the module, so the agent would start
+        // without FIM or rootcheck and wazuh-control would report success.
+        const int rootcheck_r = rootcheck_init(test_config, cfg);
+
+        if (r < 0 || rootcheck_r != 0) {
+            mlerror_exit(LOGLEVEL_ERROR, CONFIG_ERROR, cfg);
+        }
+
         exit(0);
     }
 
@@ -352,14 +374,17 @@ int main(int argc, char **argv)
         merror_exit(PID_ERROR);
     }
 
-    startup_gate_wait_for_ready(ARGV0);
+    if (startup_gate_wait_for_ready(ARGV0) != STARTUP_GATE_READY) {
+        mdebug1("'%s' shutdown requested while waiting for the startup gate; exiting without starting.", ARGV0);
+        exit(0);
+    }
 
     // Rootcheck initialization is deferred until after the startup hash
     // gate releases. rootcheck_init() emits STARTUP_MSG ("wazuh-rootcheck:
     // INFO: Started"); running it before the gate would make rootcheck
     // appear as "Started" while every module is in fact still blocked
     // waiting for the manager's merged.mg hash to validate (issue 36239).
-    if (rootcheck_init(0) == 0) {
+    if (rootcheck_init(0, cfg) == 0) {
         syscheck.rootcheck = 1;
     } else {
         syscheck.rootcheck = 0;
@@ -372,6 +397,12 @@ int main(int argc, char **argv)
     /* Connect to the queue */
 
     if ((syscheck.queue = StartMQPredicated(DEFAULTQUEUE, WRITE, INFINITE_OPENQ_ATTEMPTS, fim_shutdown_process_on)) < 0) {
+        /* A termination signal aborted the connection: fim_shutdown_waiter() ends the process */
+        if (fim_shutdown_process_on()) {
+            while (1) {
+                pause();
+            }
+        }
         merror_exit(QUEUE_FATAL, DEFAULTQUEUE);
     }
 
@@ -472,12 +503,10 @@ int main(int argc, char **argv)
 
     // Launch Whodata ebpf real-time thread
     if (!syscheck.disabled && syscheck.enable_whodata && syscheck.whodata_provider == EBPF_PROVIDER) {
-#ifdef __linux__
-#ifdef ENABLE_AUDIT
+#if defined(__linux__) && defined(ENABLE_AUDIT)
         check_ebpf_availability();
 #else
         merror(FIM_ERROR_EBPF_NOT_SUPPORTED);
-#endif
 #endif
     }
 
@@ -527,6 +556,11 @@ int main(int argc, char **argv)
         merror(FIM_ERROR_WHODATA_AUDIT_SUPPORT);
 #endif
     }
+#ifdef ENABLE_AUDIT
+    else {
+        audit_remove_plugin_config();
+    }
+#endif
 
     /* Start the daemon */
     start_daemon();

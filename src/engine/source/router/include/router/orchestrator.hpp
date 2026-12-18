@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _ROUTER_ORCHESTATOR_HPP
 #define _ROUTER_ORCHESTATOR_HPP
 
@@ -234,6 +235,17 @@ public:
      * @copydoc router::ITesterAPI::renameTestEnvironment
      */
     base::OptError renameTestEntry(const std::string& from, const std::string& to) override;
+
+    /**
+     * @copydoc router::ITesterAPI::replaceTestEntry
+     */
+    base::RespOrError<std::optional<test::Entry>> replaceTestEntry(const std::string& from,
+                                                                   const std::string& to) override;
+
+    /**
+     * @copydoc router::ITesterAPI::extractTestEntry
+     */
+    base::RespOrError<std::optional<test::Entry>> extractTestEntry(const std::string& name) override;
 
     /**
      * @copydoc router::ITesterAPI::getTestEntries

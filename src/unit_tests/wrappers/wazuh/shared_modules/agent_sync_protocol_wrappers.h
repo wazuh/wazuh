@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -17,9 +17,9 @@
 #include <stdbool.h>
 #include "agent_sync_protocol_c_interface.h"
 
-AgentSyncProtocolHandle* __wrap_asp_create(const char* module, const char* db_path, const MQ_Functions* mq_funcs, asp_logger_t logger, unsigned int sync_end_delay, unsigned int timeout, unsigned int retries, size_t max_eps);
-
-void __wrap_asp_destroy(AgentSyncProtocolHandle* handle);
+AgentSyncProtocolHandle* __wrap_asp_create(const char* module, const char* db_path, asp_logger_t logger,
+                                           uint64_t flush_batch_size, uint64_t flush_interval_ms,
+                                           uint64_t wal_autocheckpoint_pages, uint64_t cache_size_kib);
 
 void __wrap_asp_persist_diff(AgentSyncProtocolHandle* handle,
                              const char* id,
@@ -28,29 +28,37 @@ void __wrap_asp_persist_diff(AgentSyncProtocolHandle* handle,
                              const char* data,
                              uint64_t version);
 
-void __wrap_asp_persist_diff_in_memory(AgentSyncProtocolHandle* handle,
-                                       const char* id,
-                                       int operation,
-                                       const char* index,
-                                       const char* data);
-
 SyncModuleResult_t __wrap_asp_sync_module(AgentSyncProtocolHandle* handle,
                                           int mode);
 
-bool __wrap_asp_requires_full_sync(AgentSyncProtocolHandle* handle,
-                                   const char* index,
-                                   const char* checksum);
+/**
+ * @brief Wrapper for asp_get_agent_id. Scripted with will_return(): 0 means "the provider has
+ *        published nothing", which callers must read as unknown rather than as a new identity.
+ */
+long __wrap_asp_get_agent_id(void);
+
+/// @brief Switches __wrap_asp_sync_module() between its default behavior (a single
+/// will_return(bool) populates only SyncModuleResult_t.success, everything else zeroed) and full
+/// mode (a single will_return(SyncModuleResult_t*) supplies the whole struct). Off by default so
+/// existing will_return(__wrap_asp_sync_module, <bool>) call sites keep working unchanged; tests
+/// that need to drive classification flags (e.g. local_transport_unavailable) call this with true.
+void __wrap_asp_sync_module_use_full_result(bool enable);
+
+/// will_return(IntegrityCheckResult_t*) supplies the whole result.
+IntegrityCheckResult_t __wrap_asp_requires_full_sync(AgentSyncProtocolHandle* handle,
+                                                     const char* index,
+                                                     const char* checksum);
 
 bool __wrap_asp_parse_response_buffer(AgentSyncProtocolHandle* handle, const uint8_t* data, size_t length);
-
-void __wrap_asp_clear_in_memory_data(AgentSyncProtocolHandle* handle);
-
-SyncModuleResult_t __wrap_asp_sync_metadata_or_groups(AgentSyncProtocolHandle* handle,
-                                                      int mode);
 
 bool __wrap_asp_notify_data_clean(AgentSyncProtocolHandle* handle,
                                   const char** indices,
                                   size_t indices_count);
+
+/// will_return(SyncModuleResult_t*) supplies the whole result.
+SyncModuleResult_t __wrap_asp_notify_data_clean_result(AgentSyncProtocolHandle* handle,
+                                                       const char** indices,
+                                                       size_t indices_count);
 
 void __wrap_asp_delete_database(AgentSyncProtocolHandle* handle);
 

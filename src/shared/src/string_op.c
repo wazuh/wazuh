@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All rights reserved.
  *
@@ -156,7 +156,7 @@ char *os_shell_escape(const char *src)
 /* Count the number of repetitions of needle at haystack */
 size_t os_strcnt(const char *haystack, char needle) {
     size_t count = 0;
-    char *ptr;
+    const char *ptr;
 
     if (haystack == NULL) {
         return 0;
@@ -187,7 +187,7 @@ void W_JSON_AddField(cJSON *root, const char *key, const char *value) {
 
     cJSON *object;
     char *current;
-    char *nest = strchr(key, '.');
+    const char *nest = strchr(key, '.');
     size_t length;
 
     if (nest) {
@@ -220,6 +220,35 @@ void W_JSON_AddField(cJSON *root, const char *key, const char *value) {
             }
             cJSON_AddStringToObject(root, key, value);
         }
+    }
+}
+
+// Remove the members of a JSON object that a dynamic field with object nesting would collide with
+void W_JSON_RemoveField(cJSON *root, const char *key) {
+
+    cJSON *item = root->child;
+
+    // analysisd flattens nested members by joining their names with dots and looks fields up with a
+    // case-insensitive comparison, so a member collides with the key when its name, compared the same way, is
+    // the whole key or a dot-separated prefix of it ("tags.env" and "tags" for "tags.env"). An object may repeat
+    // a name, so every member is checked in a single pass.
+    while (item) {
+        cJSON *next = item->next;
+        size_t length = item->string ? strlen(item->string) : 0;
+
+        if (length && strncasecmp(item->string, key, length) == 0) {
+            if (key[length] == '\0') {
+                cJSON_Delete(cJSON_DetachItemViaPointer(root, item));
+            } else if (key[length] == '.') {
+                if (cJSON_IsObject(item)) {
+                    W_JSON_RemoveField(item, key + length + 1);
+                } else {
+                    cJSON_Delete(cJSON_DetachItemViaPointer(root, item));
+                }
+            }
+        }
+
+        item = next;
     }
 }
 

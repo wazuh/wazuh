@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -8,19 +8,29 @@
  */
 
 #include "gtest/gtest.h"
+#include "mock_sync_transport.hpp"
 #include "gmock/gmock.h"
+#include "integrity_progress_printer.hpp"
 
 #include "agent_sync_protocol.hpp"
 #include "agent_sync_protocol_types.hpp"
 #include "ipersistent_queue.hpp"
+#include "persistent_queue.hpp"
 #include "agent_sync_protocol_c_interface.h"
+#include "agent_sync_protocol_c_wrapper.hpp"
 #include "metadata_provider.h"
 
+#include <filesystem>
+#include <functional>
+#include <stdexcept>
 #include <future>
+#include <atomic>
+#include <tuple>
 #include <mutex>
 #include <optional>
 #include <thread>
 #include <iostream>
+#include <limits>
 #include <utility>
 
 using ::testing::_;
@@ -37,14 +47,16 @@ class MockPersistentQueue : public IPersistentQueue
                                    Operation operation,
                                    uint64_t version,
                                    bool isDataContext), (override));
-        MOCK_METHOD(std::vector<PersistedData>, fetchAndMarkForSync, (), (override));
+        MOCK_METHOD(std::vector<PersistedData>, fetchAndMarkForSync, (size_t maxItems), (override));
         MOCK_METHOD(std::vector<PersistedData>, fetchPendingItems, (bool onlyDataValues), (override));
         MOCK_METHOD(void, clearSyncedItems, (), (override));
         MOCK_METHOD(void, resetSyncingItems, (), (override));
         MOCK_METHOD(void, clearItemsByIndex, (const std::string& index), (override));
         MOCK_METHOD(void, clearAllDataContext, (), (override));
         MOCK_METHOD(void, deleteDatabase, (), (override));
-
+        MOCK_METHOD(std::optional<IntegrityProgress>, getIntegrityProgress, (const std::string& index), (override));
+        MOCK_METHOD(void, setIntegrityProgress, (const std::string& index, const IntegrityProgress& progress), (override));
+        MOCK_METHOD(void, clearIntegrityProgress, (const std::string& index), (override));
 };
 
 class AgentSyncProtocolTest : public ::testing::Test
@@ -66,27 +78,18 @@ class AgentSyncProtocolTest : public ::testing::Test
             char* groups[] = {const_cast<char*>("group1")};
             metadata.groups = groups;
             metadata.groups_count = 1;
+            // vd_feed_offset here is inert: update() deliberately never copies that field (it is
+            // solely owned by metadata_provider_update_vd_feed_offset(), see metadata_provider.cpp).
+            // A test that needs a real, non-zero live offset calls that function directly instead.
+            metadata.vd_feed_offset = 12345;
             metadata_provider_update(&metadata);
 
             // Set logger via asp_create
-            MQ_Functions tmpMq
-            {
-                [](const char*, short, short) { return 0; },
-                [](int, const void*, size_t, const char*, char)
-                {
-                    return 0;
-                }
-            };
 
-            auto handle = asp_create(
-                              "test_module",
-                              ":memory:",
-                              &tmpMq,
-                              +[](modules_log_level_t, const char* s)
+            auto handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char* s)
             {
                 std::cout << s << std::endl;
-            }
-            , syncEndDelay, max_timeout, retries, maxEps);
+            }, 0, 0, 0, 0);
             asp_destroy(handle);
         }
 
@@ -96,14 +99,121 @@ class AgentSyncProtocolTest : public ::testing::Test
             metadata_provider_reset();
         }
 
+        /// Builds the wire format https_client_bridge.c sends for a /stateful outcome:
+        /// "HCRESULT:<session>:<http_code>:<body>".
+        static std::vector<uint8_t> buildHcResult(int httpCode, const std::string& body,
+                                                  uint64_t forSession)
+        {
+            const std::string text = "HCRESULT:" + std::to_string(forSession) + ":" +
+                                     std::to_string(httpCode) + ":" + body;
+            return std::vector<uint8_t>(text.begin(), text.end());
+        }
+
+        /// Feeds a /stateful HTTP result to the protocol, as https_client_bridge.c would.
+        /// Unless @p forSession says otherwise, it answers the last session the protocol
+        /// handed to the transport, as the real bridge does.
+        bool feedHttpResult(int httpCode, const std::string& body = "{}",
+                            std::optional<uint64_t> forSession = std::nullopt)
+        {
+            const auto buf = buildHcResult(httpCode, body, forSession.value_or(mockSyncTransport->session()));
+            return protocol->parseResponseBuffer(buf.data(), buf.size());
+        }
+
+        /// Runs one DELTA sync, acknowledging every block, and returns how many blocks the cycle
+        /// sent before it stopped on its own. The queue never runs dry, so the cycle must stop at
+        /// its block limit and report it; with @p queueRunsDry, it holds exactly
+        /// @p expectedBlocks blocks, so the cycle must stop on the empty queue and not report it.
+        int sendBlocksUntilTheCycleStops(size_t expectedBlocks, bool queueRunsDry = false)
+        {
+            std::vector<PersistedData> testData =
+            {
+                {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+            };
+
+            if (queueRunsDry)
+            {
+                // gMock tries the newest expectation first: the blocks below, then this empty
+                // fetch once they retire.
+                EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+                .WillOnce(Return(std::vector<PersistedData> {}));
+                EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+                .Times(static_cast<int>(expectedBlocks))
+                .WillRepeatedly(Return(testData))
+                .RetiresOnSaturation();
+            }
+            else
+            {
+                EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+                .Times(static_cast<int>(expectedBlocks))
+                .WillRepeatedly(Return(testData));
+            }
+
+            EXPECT_CALL(*mockQueue, clearSyncedItems())
+            .Times(static_cast<int>(expectedBlocks));
+            EXPECT_CALL(*mockQueue, resetSyncingItems())
+            .Times(0);
+
+            std::atomic<bool> syncDone{false};
+            auto syncFuture = std::async(std::launch::async, [this, &syncDone]()
+            {
+                auto result = protocol->synchronizeModule(Mode::DELTA);
+                syncDone.store(true, std::memory_order_release);
+                return result;
+            });
+
+            // One acknowledgement more than expected, so a cycle that does not stop shows up
+            // as an extra block instead of hanging the test.
+            std::thread ackThread([this, &syncDone, expectedBlocks]()
+            {
+                size_t handled = 0;
+                int lastSendCount = 0;
+
+                while (handled <= expectedBlocks)
+                {
+                    const int currentSendCount = mockSyncTransport->sendCount();
+
+                    if (currentSendCount > lastSendCount)
+                    {
+                        lastSendCount = currentSendCount;
+                        feedHttpResult(200);
+                        ++handled;
+                        continue;
+                    }
+
+                    if (syncDone.load(std::memory_order_acquire))
+                    {
+                        break;
+                    }
+
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            });
+
+            if (syncFuture.wait_for(std::chrono::seconds(10)) == std::future_status::timeout)
+            {
+                protocol->stop();
+                syncFuture.wait();
+                ackThread.join();
+                ADD_FAILURE() << "Sync thread did not finish in time; block limit may be broken";
+                return mockSyncTransport->sendCount();
+            }
+
+            const SyncModuleResult result = syncFuture.get();
+            ackThread.join();
+
+            EXPECT_TRUE(result.success);
+            EXPECT_EQ(result.reachedBlockLimit, !queueRunsDry);
+            return mockSyncTransport->sendCount();
+        }
+
         std::shared_ptr<MockPersistentQueue> mockQueue;
+        std::shared_ptr<MockSyncTransport> mockSyncTransport =
+            std::make_shared<MockSyncTransport>();
         std::unique_ptr<AgentSyncProtocol> protocol;
         const uint64_t session = 1234;
         const uint64_t session2 = 5678;
         const unsigned int retries = 1;
-        const unsigned int maxEps = 100;
         const unsigned int delay = 100;
-        const unsigned int syncEndDelay = 1;
         const uint8_t min_timeout = 1;
         const uint8_t max_timeout = 3;
 };
@@ -111,16 +221,8 @@ class AgentSyncProtocolTest : public ::testing::Test
 TEST_F(AgentSyncProtocolTest, PersistDifferenceSuccess)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     const std::string testId = "test_id";
     const std::string testIndex = "test_index";
@@ -137,16 +239,8 @@ TEST_F(AgentSyncProtocolTest, PersistDifferenceSuccess)
 TEST_F(AgentSyncProtocolTest, PersistDifferenceCatchesException)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     const std::string testId = "test_id";
     const std::string testIndex = "test_index";
@@ -160,51 +254,56 @@ TEST_F(AgentSyncProtocolTest, PersistDifferenceCatchesException)
     EXPECT_NO_THROW(protocol->persistDifference(testId, testOperation, testIndex, testData, testVersion));
 }
 
-TEST_F(AgentSyncProtocolTest, PersistDifferenceInMemorySuccess)
+// Only the answer for the session in flight may complete it. A result for session 0 (no real
+// session ever has that id) or for another session must be discarded, leaving the sync waiting.
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleDiscardsResultForOtherSession)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    const std::string testId = "memory_test_id";
-    const std::string testIndex = "memory_test_index";
-    const std::string testData = "memory_test_data";
-    const Operation testOperation = Operation::CREATE;
-    const uint64_t testVersion = 456;
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+    // After the session is acknowledged the cycle asks for more and finds the queue empty
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+    .WillOnce(Return(testData))
+    .WillRepeatedly(Return(std::vector<PersistedData> {}));
+    EXPECT_CALL(*mockQueue, clearSyncedItems()).Times(1);
 
-    EXPECT_NO_THROW(protocol->persistDifferenceInMemory(testId, testOperation, testIndex, testData, testVersion));
+    auto syncFuture = std::async(std::launch::async, [this]()
+    {
+        return protocol->synchronizeModule(Mode::DELTA);
+    });
+
+    ASSERT_TRUE(mockSyncTransport->waitForSession());
+    const uint64_t inFlight = mockSyncTransport->session();
+    ASSERT_NE(inFlight, 0u);
+
+    EXPECT_TRUE(feedHttpResult(200, "{}", 0));
+    EXPECT_TRUE(feedHttpResult(200, "{}", inFlight + 1));
+    EXPECT_EQ(syncFuture.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+
+    EXPECT_TRUE(feedHttpResult(200, "{}", inFlight));
+    ASSERT_EQ(syncFuture.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_TRUE(syncFuture.get().success);
 }
 
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleNoQueueAvailable)
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleTransportUnavailable)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions failingStartMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return -1; }, // Fail to start queue
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingStartMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+    mockSyncTransport->setAvailable(false);
 
     SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::DELTA
-                  );
+                                  Mode::DELTA
+                              );
 
     EXPECT_FALSE(result.success);
-    EXPECT_EQ(result.failureReason, "Failed to open the local message queue.");
+    EXPECT_EQ(result.failureReason, "Failed to reach the sync intake socket.");
     // No stop was requested, so the failure must not be flagged as shutdown-induced.
     EXPECT_FALSE(result.stopped);
 }
@@ -212,74 +311,125 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleNoQueueAvailable)
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleReportsStoppedWhenStopRequested)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions failingStartMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return -1; }, // Fail to start queue
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingStartMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+    mockSyncTransport->setAvailable(false);
 
     // Simulate a shutdown/stop being requested before the sync runs.
     protocol->stop();
 
     SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::DELTA
-                  );
+                                  Mode::DELTA
+                              );
 
     EXPECT_FALSE(result.success);
     // The failure happened while a stop was in progress: the module can demote its log.
     EXPECT_TRUE(result.stopped);
 }
 
-// A local queue-open failure is not a "manager not ready yet" condition, so it must not be reported as
-// manager-not-ready: the calling module keeps it at WARNING.
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleDoesNotReportTransientOnQueueFailure)
+// A local transport failure is not a "manager not ready yet" condition, so it must not be reported as
+// manager-not-ready -- nothing was sent, so this says nothing about the manager. It is reported via
+// localTransportUnavailable instead (see SynchronizeModuleTransportFailureReportsLocalTransportUnavailable),
+// which the calling module demotes to INFO the same way, just under a distinct, accurate label.
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleDoesNotReportTransientOnTransportFailure)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions failingStartMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return -1; }, // Fail to start queue
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingStartMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+    mockSyncTransport->setAvailable(false);
 
     SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::DELTA
-                  );
+                                  Mode::DELTA
+                              );
 
     EXPECT_FALSE(result.success);
     EXPECT_FALSE(result.managerNotReady);
+}
+
+// Companion to SynchronizeModuleDoesNotReportTransientOnTransportFailure: checkStatus() failing never
+// reaches the handshake, so it is classified as localTransportUnavailable, on its own streak separate
+// from the manager-facing m_consecutiveSyncFailures -- and that streak grows across repeated failures.
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleTransportFailureReportsLocalTransportUnavailable)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+    mockSyncTransport->setAvailable(false);
+
+    SyncModuleResult first = protocol->synchronizeModule(Mode::DELTA);
+    EXPECT_FALSE(first.success);
+    EXPECT_FALSE(first.managerNotReady);
+    EXPECT_TRUE(first.localTransportUnavailable);
+    EXPECT_EQ(first.consecutiveFailures, 1U);
+
+    SyncModuleResult second = protocol->synchronizeModule(Mode::DELTA);
+    EXPECT_TRUE(second.localTransportUnavailable);
+    EXPECT_EQ(second.consecutiveFailures, 2U);
+}
+
+// Regression guard for a race trackLocalTransportFailure() used to have: it called shouldStop()
+// itself instead of taking the caller's already-computed value, so a stop() landing between the
+// caller's read (for the "stopped" field) and trackLocalTransportFailure()'s own read could leave
+// the two disagreeing -- stopped=false in the result, but the streak silently not incremented
+// (the internal read saw the stop and skipped the bump). A background thread hammers
+// stop()/reset() throughout to make that window likely to be hit at least once; with the caller's
+// single read now threaded through as a parameter, the two can no longer disagree regardless of
+// timing, so this passes deterministically post-fix and would fail intermittently pre-fix.
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleStoppedAndStreakStayConsistentUnderConcurrentStop)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+    mockSyncTransport->setAvailable(false);
+
+    std::atomic<bool> keepToggling {true};
+    std::thread toggler(
+        [&]()
+    {
+        while (keepToggling.load(std::memory_order_relaxed))
+        {
+            protocol->stop();
+            protocol->reset();
+        }
+    });
+
+    unsigned int previousFailures = 0;
+    constexpr int ITERATIONS = 20000;
+
+    for (int i = 0; i < ITERATIONS; ++i)
+    {
+        const SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
+
+        if (!result.stopped)
+        {
+            // Not reported as a shutdown-time abort, so this attempt must have been counted: the
+            // streak has to have grown. A streak that failed to grow here is exactly the
+            // inconsistency the pre-fix double read could produce.
+            EXPECT_GT(result.consecutiveFailures, previousFailures)
+                    << "iteration " << i << ": stopped=false but the local-transport-failure "
+                    "streak did not grow.";
+            previousFailures = result.consecutiveFailures;
+        }
+    }
+
+    keepToggling.store(false, std::memory_order_relaxed);
+    toggler.join();
+    protocol->reset();
 }
 
 // Exercises the C interface (asp_sync_module -> SyncModuleResult_t.stopped): this is the path
 // FIM depends on to distinguish a shutdown-aborted sync from a genuine failure.
 TEST_F(AgentSyncProtocolTest, CInterfacePropagatesStoppedFlag)
 {
-    // A queue that always fails to open, so synchronizeModule() returns at the checkStatus early
-    // out (no persistent-queue data needed).
-    MQ_Functions failingStartMq
-    {
-        [](const char*, short, short) { return -1; },
-        [](int, const void*, size_t, const char*, char) { return 0; }
-    };
+    // asp_create wires the real socket transport and its intake socket does not
+    // exist here, so synchronizeModule() returns at the checkStatus early out
+    // (no persistent-queue data needed).
 
-    auto* handle = asp_create("test_module",
-                              ":memory:",
-                              &failingStartMq,
-                              +[](modules_log_level_t, const char*) {},
-                              syncEndDelay, max_timeout, retries, maxEps);
+    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0, 0);
     ASSERT_NE(handle, nullptr);
 
     // No stop requested: a real failure must not be flagged as shutdown-induced.
@@ -296,26 +446,205 @@ TEST_F(AgentSyncProtocolTest, CInterfacePropagatesStoppedFlag)
     asp_destroy(handle);
 }
 
+// asp_notify_data_clean_result() hands the C caller what asp_notify_data_clean() drops: the reason and
+// the flags that let FIM tell a sync intake or manager that is not ready from any other failure. It
+// must not feed the periodic sync's consecutive-failure streak.
+TEST_F(AgentSyncProtocolTest, CInterfaceNotifyDataCleanResultPropagatesReasonAndFlags)
+{
+    // As in CInterfacePropagatesStoppedFlag, the intake socket does not exist here, so the DataClean
+    // returns at the checkStatus early out.
+    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0, 0);
+    ASSERT_NE(handle, nullptr);
+
+    const char* indices[] = {"test_index"};
+
+    SyncModuleResult_t first = asp_notify_data_clean_result(handle, indices, 1);
+    EXPECT_FALSE(first.success);
+    EXPECT_FALSE(first.stopped);
+    EXPECT_TRUE(first.local_transport_unavailable);
+    EXPECT_STREQ(first.failure_reason, "Failed to reach the sync intake socket.");
+    EXPECT_EQ(first.consecutive_failures, 0U);
+
+    SyncModuleResult_t second = asp_notify_data_clean_result(handle, indices, 1);
+    EXPECT_EQ(second.consecutive_failures, 0U);
+
+    // The bool variant reports the same outcome.
+    EXPECT_FALSE(asp_notify_data_clean(handle, indices, 1));
+
+    asp_stop(handle);
+    SyncModuleResult_t afterStop = asp_notify_data_clean_result(handle, indices, 1);
+    EXPECT_FALSE(afterStop.success);
+    EXPECT_TRUE(afterStop.stopped);
+
+    // Invalid arguments fail without a reason or any flag.
+    SyncModuleResult_t invalid = asp_notify_data_clean_result(handle, nullptr, 0);
+    EXPECT_FALSE(invalid.success);
+    EXPECT_STREQ(invalid.failure_reason, "");
+
+    asp_destroy(handle);
+}
+
+namespace
+{
+    // Stands in for the protocol behind a C handle, so a test can choose what notifyDataClean() does
+    // without a manager or a sync intake: answer with a given result, or throw.
+    class ScriptedDataCleanProtocol : public AgentSyncProtocol
+    {
+        public:
+            explicit ScriptedDataCleanProtocol(std::function<SyncModuleResult()> answer)
+                : AgentSyncProtocol("test_module", ":memory:", [](modules_log_level_t, const std::string&) {})
+            , m_answer(std::move(answer))
+            {
+            }
+
+            SyncModuleResult notifyDataClean(const std::vector<std::string>&, Option, bool) override
+            {
+                return m_answer();
+            }
+
+        private:
+            std::function<SyncModuleResult()> m_answer;
+    };
+
+    void scriptDataClean(AgentSyncProtocolHandle* handle, std::function<SyncModuleResult()> answer)
+    {
+        reinterpret_cast<AgentSyncProtocolWrapper*>(handle)->impl =
+            std::make_unique<ScriptedDataCleanProtocol>(std::move(answer));
+    }
+}
+
+// A manager that is not ready reaches the C caller as such, with its reason: the flag FIM uses to
+// keep a busy manager at INFO for a few cycles.
+TEST_F(AgentSyncProtocolTest, CInterfaceNotifyDataCleanResultPropagatesManagerNotReady)
+{
+    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0, 0);
+    ASSERT_NE(handle, nullptr);
+
+    scriptDataClean(handle, []
+    {
+        SyncModuleResult result;
+        result.failureReason = "Manager is not ready.";
+        result.managerNotReady = true;
+        return result;
+    });
+
+    const char* indices[] = {"test_index"};
+    SyncModuleResult_t result = asp_notify_data_clean_result(handle, indices, 1);
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(result.manager_not_ready);
+    EXPECT_FALSE(result.local_transport_unavailable);
+    EXPECT_STREQ(result.failure_reason, "Manager is not ready.");
+
+    asp_destroy(handle);
+}
+
+// Whatever escapes notifyDataClean() still gives the caller a reason to log: a clear that failed
+// with no reason is what asp_notify_data_clean_result() exists to avoid.
+TEST_F(AgentSyncProtocolTest, CInterfaceNotifyDataCleanResultKeepsTheExceptionMessage)
+{
+    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0, 0);
+    ASSERT_NE(handle, nullptr);
+
+    const char* indices[] = {"test_index"};
+
+    scriptDataClean(handle, []() -> SyncModuleResult { throw std::runtime_error("queue unavailable"); });
+    SyncModuleResult_t withMessage = asp_notify_data_clean_result(handle, indices, 1);
+    EXPECT_FALSE(withMessage.success);
+    EXPECT_STREQ(withMessage.failure_reason, "Data clean error: queue unavailable");
+
+    scriptDataClean(handle, []() -> SyncModuleResult { throw 42; });
+    SyncModuleResult_t withoutMessage = asp_notify_data_clean_result(handle, indices, 1);
+    EXPECT_FALSE(withoutMessage.success);
+    EXPECT_STREQ(withoutMessage.failure_reason, "Data clean error.");
+
+    // The bool variant fails the same way.
+    EXPECT_FALSE(asp_notify_data_clean(handle, indices, 1));
+
+    asp_destroy(handle);
+}
+
+// Out-of-range queue options must not be applied: they would wrap negative as int32_t (turning
+// WAL checkpointing off) or overflow the flush wait. The handle is still created with defaults.
+TEST_F(AgentSyncProtocolTest, CInterfaceRejectsOutOfRangeQueueOptionsWithWarning)
+{
+    static std::vector<std::string> warnings;
+    warnings.clear();
+    const auto logger = +[](modules_log_level_t level, const char* msg)
+    {
+        if (level == LOG_WARNING)
+        {
+            warnings.emplace_back(msg);
+        }
+    };
+
+    const uint64_t overRange = static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) + 1;
+
+    auto* handle = asp_create("test_module", ":memory:", logger, overRange, overRange, overRange, overRange);
+    ASSERT_NE(handle, nullptr);
+    asp_destroy(handle);
+
+    ASSERT_EQ(warnings.size(), 4u);
+    EXPECT_NE(warnings[0].find("flush_batch_size"), std::string::npos);
+    EXPECT_NE(warnings[1].find("flush_interval_ms"), std::string::npos);
+    EXPECT_NE(warnings[2].find("wal_autocheckpoint_pages"), std::string::npos);
+    EXPECT_NE(warnings[3].find("cache_size_kib"), std::string::npos);
+
+    // 0 (default) and the largest accepted value are not warned about.
+    warnings.clear();
+    const uint64_t maxValid = std::numeric_limits<int32_t>::max();
+    handle = asp_create("test_module", ":memory:", logger, 0, maxValid, maxValid, maxValid);
+    ASSERT_NE(handle, nullptr);
+    asp_destroy(handle);
+    EXPECT_TRUE(warnings.empty());
+}
+
+// Exercises the C interface of the integrity check (asp_requires_full_sync ->
+// IntegrityCheckResult_t), the path FIM relies on: a check that did not run must cross it as
+// NOT_CHECKED with its reason and flags, and bad arguments must not reach the C++ layer.
+TEST_F(AgentSyncProtocolTest, CInterfaceIntegrityCheckCarriesTheResult)
+{
+    auto* handle = asp_create("test_module", ":memory:", +[](modules_log_level_t, const char*) {}, 0, 0, 0, 0);
+    ASSERT_NE(handle, nullptr);
+
+    for (const auto& [h, index, checksum] : std::vector<std::tuple<AgentSyncProtocolHandle*, const char*, const char*>> {
+             {nullptr, "index", "checksum"}, {handle, nullptr, "checksum"}, {handle, "index", nullptr}})
+    {
+        const IntegrityCheckResult_t invalid = asp_requires_full_sync(h, index, checksum);
+        EXPECT_EQ(invalid.status, INTEGRITY_CHECK_NOT_CHECKED);
+        EXPECT_STREQ(invalid.failure_reason, "Invalid integrity check arguments.");
+        EXPECT_FALSE(invalid.stopped);
+        EXPECT_FALSE(invalid.mismatch_unconfirmed);
+    }
+
+    // asp_create wires the real socket transport and its intake socket does not exist here, so
+    // the check returns at the checkStatus early out.
+    const IntegrityCheckResult_t unreachable = asp_requires_full_sync(handle, "index", "checksum");
+    EXPECT_EQ(unreachable.status, INTEGRITY_CHECK_NOT_CHECKED);
+    EXPECT_STREQ(unreachable.failure_reason, "Failed to reach the sync intake socket.");
+    EXPECT_TRUE(unreachable.local_transport_unavailable);
+    EXPECT_FALSE(unreachable.manager_not_ready);
+    EXPECT_FALSE(unreachable.stopped);
+
+    asp_stop(handle);
+    const IntegrityCheckResult_t afterStop = asp_requires_full_sync(handle, "index", "checksum");
+    EXPECT_EQ(afterStop.status, INTEGRITY_CHECK_NOT_CHECKED);
+    EXPECT_TRUE(afterStop.stopped);
+
+    asp_destroy(handle);
+}
+
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleFetchAndMarkForSyncThrowsException)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .WillOnce(::testing::Throw(std::runtime_error("Test exception")));
 
     SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::DELTA
-                  );
+                                  Mode::DELTA
+                              );
 
     EXPECT_FALSE(result.success);
 }
@@ -323,168 +652,58 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleFetchAndMarkForSyncThrowsExceptio
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleDataToSyncEmpty)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .WillOnce(Return(std::vector<PersistedData> {}));
 
     SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::DELTA
-                  );
+                                  Mode::DELTA
+                              );
 
     EXPECT_TRUE(result.success);
+    // #38601: an empty queue is a success -- a routine "nothing changed" cycle is not a failure,
+    // and every module's log ladder and failure streak depend on that staying true. What it must
+    // NOT do is look like a cycle that reached the manager, because durable markers gated on a
+    // sync result would then record data the manager never received.
+    EXPECT_FALSE(result.sentAnything);
 }
 
-// Tests for synchronizeModule with Mode::FULL (using in-memory data)
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleFullModeWithEmptyInMemoryData)
+// The agent id every session is stamped with, read the way a module reads it before deciding
+// whether its own identity changed. Zero has to mean "nothing published yet": a module that read
+// an unavailable provider as a new identity would resynchronize on every cycle.
+TEST_F(AgentSyncProtocolTest, CurrentAgentIdReportsThePublishedId)
 {
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
-
-    // Expect NO calls to fetchAndMarkForSync since FULL mode uses in-memory data
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .Times(0);
-
-    SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::FULL
-                  );
-
-    EXPECT_TRUE(result.success);  // Should return true for empty in-memory data
+    EXPECT_EQ(AgentSyncProtocol::currentAgentId(), 1);
 }
 
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleFullModeWithInMemoryData)
+TEST_F(AgentSyncProtocolTest, CurrentAgentIdIsZeroWhenNothingPublished)
 {
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    metadata_provider_reset();
 
-    // Add some in-memory data
-    protocol->persistDifferenceInMemory("memory_id_1", Operation::CREATE, "memory_index_1", "memory_data_1", 1);
-    protocol->persistDifferenceInMemory("memory_id_2", Operation::MODIFY, "memory_index_2", "memory_data_2", 2);
-
-    // Expect NO calls to fetchAndMarkForSync since FULL mode uses in-memory data
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .Times(0);
-
-    // Expect NO calls to clearSyncedItems or resetSyncingItems since FULL mode clears in-memory data
-    EXPECT_CALL(*mockQueue, clearSyncedItems())
-    .Times(0);
-    EXPECT_CALL(*mockQueue, resetSyncingItems())
-    .Times(0);
-
-    // Start synchronization in FULL mode
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::FULL
-                      );
-        EXPECT_TRUE(result.success);
-    });
-
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
-
-    // Wait for data messages
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // EndAck
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
-
-    syncThread.join();
+    EXPECT_EQ(AgentSyncProtocol::currentAgentId(), 0);
 }
 
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleFullModeFailureKeepsInMemoryData)
+// Zero-padding does not change which agent this is: "007" is agent 7.
+TEST_F(AgentSyncProtocolTest, CurrentAgentIdIgnoresZeroPadding)
 {
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    agent_metadata_t metadata = {};
+    strncpy(metadata.agent_id, "007", sizeof(metadata.agent_id) - 1);
+    metadata_provider_update(&metadata);
 
-    // Add some in-memory data
-    protocol->persistDifferenceInMemory("memory_id_1", Operation::CREATE, "memory_index_1", "memory_data_1", 1);
+    EXPECT_EQ(AgentSyncProtocol::currentAgentId(), 7);
+}
 
-    // Expect NO calls to database methods since FULL mode uses in-memory data
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .Times(0);
-    EXPECT_CALL(*mockQueue, resetSyncingItems())
-    .Times(0);
+// Anything that is not a plain number reads as unknown rather than as an identity, so a corrupt
+// or unexpected value cannot trigger a resynchronization.
+TEST_F(AgentSyncProtocolTest, CurrentAgentIdIsZeroForANonNumericId)
+{
+    agent_metadata_t metadata = {};
+    strncpy(metadata.agent_id, "00x", sizeof(metadata.agent_id) - 1);
+    metadata_provider_update(&metadata);
 
-    // Simulate synchronization failure (timeout)
-    SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::FULL
-                  );
-
-    EXPECT_FALSE(result.success);  // Should fail due to timeout
-    EXPECT_EQ(result.failureReason, "Timed out waiting for manager response to Start message.");
-    // The manager did not answer the handshake.
-    EXPECT_TRUE(result.managerNotReady);
-    // First failure of the streak: the module reports it at INFO and retries.
-    EXPECT_EQ(result.consecutiveFailures, 1u);
-
-    // In-memory data should be kept for potential retry, so we can add more data
-    EXPECT_NO_THROW(protocol->persistDifferenceInMemory("memory_id_2", Operation::MODIFY, "memory_index_2", "memory_data_2", 2));
+    EXPECT_EQ(AgentSyncProtocol::currentAgentId(), 0);
 }
 
 // The consecutive-failure streak is what tells a brief post-restart hiccup apart from a lasting
@@ -496,34 +715,24 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleCountsConsecutiveFailures)
     // The queue opens fine and messages are sent, but no StartAck is ever parsed, so every attempt
     // ends in a Start timeout: the manager is never ready. A queue-open failure would not do, since
     // it returns before the streak is tracked.
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .Times(0);
-    EXPECT_CALL(*mockQueue, resetSyncingItems())
-    .Times(0);
+    // There must be something to synchronize on every attempt, otherwise the sync short-circuits
+    // as a success and never reaches the handshake.
+    std::vector<PersistedData> testData =
+    {
+        {0, "memory_id_1", "memory_index_1", "memory_data_1", Operation::CREATE, 1}
+    };
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
+    .WillRepeatedly(Return(testData));
 
     unsigned int previous = 0;
 
     for (unsigned int attempt = 1; attempt <= SYNC_MANAGER_NOT_READY_TOLERANCE + 1; ++attempt)
     {
-        // There must be something to synchronize on every attempt, otherwise the sync short-circuits
-        // as a success and never reaches the handshake.
-        protocol->clearInMemoryData();
-        protocol->persistDifferenceInMemory("memory_id_1", Operation::CREATE, "memory_index_1", "memory_data_1", 1);
-
-        SyncModuleResult result = protocol->synchronizeModule(Mode::FULL);
+        SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
         EXPECT_FALSE(result.success);
         EXPECT_TRUE(result.managerNotReady);
         // The count grows while the condition does not clear, so the module escalates to WARNING once
@@ -541,16 +750,8 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleCountsConsecutiveFailures)
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleOfflineStartAckReportsManagerNotReady)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     SyncModuleResult result;
     std::thread syncThread([this, &result]()
@@ -559,7 +760,7 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleOfflineStartAckReportsManagerNotR
         {
             {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
         };
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
         .WillOnce(Return(testData));
 
         result = protocol->synchronizeModule(Mode::DELTA);
@@ -568,17 +769,6 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleOfflineStartAckReportsManagerNotR
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck with Offline status
-    flatbuffers::FlatBufferBuilder builder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Offline);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-    protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
 
     syncThread.join();
 
@@ -591,16 +781,8 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleOfflineStartAckReportsManagerNotR
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleOfflineEndAckReportsManagerNotReady)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     SyncModuleResult result;
     std::thread syncThread([this, &result]()
@@ -609,7 +791,7 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleOfflineEndAckReportsManagerNotRea
         {
             {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
         };
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
         .WillOnce(Return(testData));
 
         result = protocol->synchronizeModule(Mode::DELTA);
@@ -618,32 +800,11 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleOfflineEndAckReportsManagerNotRea
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck Ok to open the session
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-    protocol->parseResponseBuffer(startBuilder.GetBufferPointer(), startBuilder.GetSize());
 
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck with Offline status
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Offline);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-    protocol->parseResponseBuffer(endBuilder.GetBufferPointer(), endBuilder.GetSize());
+    feedHttpResult(503);  // was Status::Offline
 
     syncThread.join();
 
@@ -657,16 +818,8 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleOfflineEndAckReportsManagerNotRea
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleEndTimeoutReportsManagerNotReady)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     SyncModuleResult result;
     std::thread syncThread([this, &result]()
@@ -675,7 +828,7 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleEndTimeoutReportsManagerNotReady)
         {
             {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
         };
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
         .WillOnce(Return(testData));
 
         result = protocol->synchronizeModule(Mode::DELTA);
@@ -684,17 +837,6 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleEndTimeoutReportsManagerNotReady)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck Ok to open the session, then never send the EndAck so the End wait times out.
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-    protocol->parseResponseBuffer(startBuilder.GetBufferPointer(), startBuilder.GetSize());
 
     syncThread.join();
 
@@ -708,30 +850,74 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleEndTimeoutReportsManagerNotReady)
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleStoppedDoesNotCountTowardsStreak)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    // There must be something to synchronize on every attempt, otherwise the sync short-circuits
+    // as a success and never reaches the handshake.
+    std::vector<PersistedData> testData =
+    {
+        {0, "memory_id_1", "memory_index_1", "memory_data_1", Operation::CREATE, 1}
+    };
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
+    .WillRepeatedly(Return(testData));
 
     // First failure (Start timeout) puts the streak at 1.
-    protocol->persistDifferenceInMemory("memory_id_1", Operation::CREATE, "memory_index_1", "memory_data_1", 1);
-    SyncModuleResult firstFailure = protocol->synchronizeModule(Mode::FULL);
+    SyncModuleResult firstFailure = protocol->synchronizeModule(Mode::DELTA);
     EXPECT_FALSE(firstFailure.success);
     EXPECT_EQ(firstFailure.consecutiveFailures, 1u);
 
     // A stop-aborted sync must leave the streak where it was.
     protocol->stop();
-    protocol->persistDifferenceInMemory("memory_id_2", Operation::MODIFY, "memory_index_2", "memory_data_2", 2);
-    SyncModuleResult stoppedResult = protocol->synchronizeModule(Mode::FULL);
+    SyncModuleResult stoppedResult = protocol->synchronizeModule(Mode::DELTA);
     EXPECT_FALSE(stoppedResult.success);
     EXPECT_TRUE(stoppedResult.stopped);
     EXPECT_EQ(stoppedResult.consecutiveFailures, 1u);
+}
+
+// A new manager answers every VD session this way for as long as its feed loads, several sync
+// cycles (#40683). The first session after the load is then answered 409, because the agent still
+// carries the feed offset it had before. If the not-ready answers counted, that 409 would already be
+// past SYNC_MANAGER_NOT_READY_TOLERANCE and reported as "failed N times in a row" at WARNING. They
+// leave the streak where it was, as a stop does.
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleFeedNotReadyDoesNotCountTowardsStreak)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module_vd", ":memory:", testLogger, mockQueue,
+                                                   mockSyncTransport, /*isFeedBased=*/true);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "memory_id_1", "memory_index_1", "memory_data_1", Operation::CREATE, 1}
+    };
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
+    .WillRepeatedly(Return(testData));
+
+    const auto syncAnsweredWith = [this](int httpCode, const std::string & body)
+    {
+        SyncModuleResult result;
+        std::thread syncThread([this, &result]()
+        {
+            result = protocol->synchronizeModule(Mode::DELTA);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        feedHttpResult(httpCode, body);
+        syncThread.join();
+        return result;
+    };
+
+    for (unsigned int answer = 1; answer <= SYNC_MANAGER_NOT_READY_TOLERANCE + 1; ++answer)
+    {
+        const auto notReady = syncAnsweredWith(503, R"({"error":"vulnerability feed not ready","code":503})");
+        EXPECT_TRUE(notReady.feedNotReady);
+        EXPECT_EQ(notReady.consecutiveFailures, 0u) << "not-ready answer " << answer;
+    }
+
+    const auto mismatch = syncAnsweredWith(409, R"({"current_version":1176036,"error":"version_mismatch"})");
+    EXPECT_FALSE(mismatch.success);
+    EXPECT_FALSE(mismatch.feedNotReady);
+    EXPECT_EQ(mismatch.consecutiveFailures, 1u);
 }
 
 // The first successful sync clears the streak, so a later manager-not-ready failure starts again at 1
@@ -739,61 +925,43 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleStoppedDoesNotCountTowardsStreak)
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleSuccessResetsConsecutiveFailures)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    // There must be something to synchronize on every attempt, otherwise the sync short-circuits
+    // as a success and never reaches the handshake. The first (failing) attempt aborts after its
+    // one block, so it only ever fetches once; the second (successful) attempt's block loop keeps
+    // going after that block succeeds, so it needs an empty fetch afterwards to stop cleanly
+    // instead of trying (and hanging on) a second block.
+    std::vector<PersistedData> testData =
+    {
+        {0, "memory_id_1", "memory_index_1", "memory_data_1", Operation::CREATE, 1}
+    };
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
+    .WillOnce(Return(testData))
+    .WillOnce(Return(testData))
+    .WillRepeatedly(Return(std::vector<PersistedData> {}));
 
     // First failure (Start timeout) puts the streak at 1.
-    protocol->persistDifferenceInMemory("memory_id_1", Operation::CREATE, "memory_index_1", "memory_data_1", 1);
-    SyncModuleResult firstFailure = protocol->synchronizeModule(Mode::FULL);
+    SyncModuleResult firstFailure = protocol->synchronizeModule(Mode::DELTA);
     EXPECT_FALSE(firstFailure.success);
     EXPECT_EQ(firstFailure.consecutiveFailures, 1u);
 
     // Second sync: drive a full successful handshake, which must reset the streak to 0.
-    protocol->persistDifferenceInMemory("memory_id_2", Operation::MODIFY, "memory_index_2", "memory_data_2", 2);
-
     SyncModuleResult successResult;
     std::thread syncThread([this, &successResult]()
     {
-        successResult = protocol->synchronizeModule(Mode::FULL);
+        successResult = protocol->synchronizeModule(Mode::DELTA);
     });
 
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck Ok
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-    protocol->parseResponseBuffer(startBuilder.GetBufferPointer(), startBuilder.GetSize());
 
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck Ok
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-    protocol->parseResponseBuffer(endBuilder.GetBufferPointer(), endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 
@@ -804,19 +972,11 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleSuccessResetsConsecutiveFailures)
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleInvalidModeValidation)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Expect NO calls to any queue methods since validation should fail early
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .Times(0);
     EXPECT_CALL(*mockQueue, clearSyncedItems())
     .Times(0);
@@ -827,26 +987,17 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleInvalidModeValidation)
     Mode invalidMode = static_cast<Mode>(999);
 
     SyncModuleResult result = protocol->synchronizeModule(
-                      invalidMode
-                  );
+                                  invalidMode
+                              );
 
     EXPECT_FALSE(result.success);  // Should fail due to invalid mode validation
 }
 
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleSendStartFails)
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleSendSessionFails)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions failingSendStartMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return -1;    // Fail to send Start message
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingSendStartMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<PersistedData> testData =
     {
@@ -854,37 +1005,61 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleSendStartFails)
         {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
     };
 
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .WillOnce(Return(testData));
 
     EXPECT_CALL(*mockQueue, resetSyncingItems())
     .Times(1);
 
     SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::DELTA
-                  );
+                                  Mode::DELTA
+                              );
 
     EXPECT_FALSE(result.success);
-    EXPECT_EQ(result.failureReason, "Timed out waiting for manager response to Start message.");
+    EXPECT_EQ(result.failureReason, "Timed out waiting for manager response.");
+}
+
+// runSession() gives up after SYNC_HANDOFF_RETRIES failed hand-offs to the transport
+// without ever setting lastSyncResult, so the caller used to get an empty
+// failureReason (issue #38939: bare "synchronization failed" warning, no reason).
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleHandoffExhaustedHasReason)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+    mockSyncTransport->setAccept(false);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+    .WillOnce(Return(testData));
+
+    EXPECT_CALL(*mockQueue, resetSyncingItems())
+    .Times(1);
+
+    SyncModuleResult result = protocol->synchronizeModule(
+                                  Mode::DELTA
+                              );
+
+    EXPECT_FALSE(result.success);
+    EXPECT_FALSE(result.failureReason.empty());
 }
 
 TEST_F(AgentSyncProtocolTest, SendStartWaitsUntilMetadataAvailable)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger,
-                                                   std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout),
-                                                   retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    protocol->persistDifferenceInMemory("id1", Operation::CREATE, "index1", "data1", 1);
+    std::vector<PersistedData> testData =
+    {
+        {0, "id1", "index1", "data1", Operation::CREATE, 1}
+    };
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
+    .WillRepeatedly(Return(testData));
 
     // Remove metadata so provider returns -1 on the first polls
     metadata_provider_reset();
@@ -892,7 +1067,7 @@ TEST_F(AgentSyncProtocolTest, SendStartWaitsUntilMetadataAvailable)
     std::atomic<bool> syncDone{false};
     auto syncFuture = std::async(std::launch::async, [&]()
     {
-        SyncModuleResult result = protocol->synchronizeModule(Mode::FULL);
+        SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
         syncDone = true;
         return result;
     });
@@ -934,27 +1109,22 @@ TEST_F(AgentSyncProtocolTest, SendStartWaitsUntilMetadataAvailable)
 TEST_F(AgentSyncProtocolTest, SendStartAbortedOnStopWhileWaitingForMetadata)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger,
-                                                   std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout),
-                                                   retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    protocol->persistDifferenceInMemory("id1", Operation::CREATE, "index1", "data1", 1);
+    std::vector<PersistedData> testData =
+    {
+        {0, "id1", "index1", "data1", Operation::CREATE, 1}
+    };
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
+    .WillRepeatedly(Return(testData));
 
     // Remove metadata so provider returns -1 indefinitely
     metadata_provider_reset();
 
     auto syncFuture = std::async(std::launch::async, [&]()
     {
-        return protocol->synchronizeModule(Mode::FULL);
+        return protocol->synchronizeModule(Mode::DELTA);
     });
 
     // Let the thread enter the metadata polling loop
@@ -974,19 +1144,11 @@ TEST_F(AgentSyncProtocolTest, SendStartAbortedOnStopWhileWaitingForMetadata)
     EXPECT_FALSE(syncFuture.get().success);
 }
 
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleStartFailDueToManager)
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleSessionTimeout)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<PersistedData> testData =
     {
@@ -994,77 +1156,18 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleStartFailDueToManager)
         {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
     };
 
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .WillOnce(Return(testData));
-
-    EXPECT_CALL(*mockQueue, resetSyncingItems())
-    .Times(1);
-
-    // Start synchronization
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
-        EXPECT_FALSE(result.success);
-        EXPECT_EQ(result.failureReason, "Manager sent an unexpected or invalid response.");
-    });
-
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck with ERROR status
-    flatbuffers::FlatBufferBuilder builder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Error); // syncFailed = true
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    protocol->parseResponseBuffer(buffer, builder.GetSize());
-
-    syncThread.join();
-}
-
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleStartAckTimeout)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-        {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .WillOnce(Return(testData));
 
     EXPECT_CALL(*mockQueue, resetSyncingItems())
     .Times(1);
 
     SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::DELTA
-                  );
+                                  Mode::DELTA
+                              );
 
     EXPECT_FALSE(result.success);
-    EXPECT_EQ(result.failureReason, "Timed out waiting for manager response to Start message.");
+    EXPECT_EQ(result.failureReason, "Timed out waiting for manager response.");
 }
 
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleSendDataMessagesFails)
@@ -1072,24 +1175,8 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleSendDataMessagesFails)
     mockQueue = std::make_shared<MockPersistentQueue>();
 
     static int callCount = 0;
-    MQ_Functions failingSendDataMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            callCount++;
-
-            if (callCount > 1)
-            {
-                return -1; // Fail data messages
-            }
-
-            return 0; // Allow Start message to succeed
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingSendDataMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<PersistedData> testData =
     {
@@ -1097,7 +1184,7 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleSendDataMessagesFails)
         {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
     };
 
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .WillOnce(Return(testData));
 
     EXPECT_CALL(*mockQueue, resetSyncingItems())
@@ -1107,131 +1194,636 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleSendDataMessagesFails)
     std::thread syncThread([this]()
     {
         SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
+                                      Mode::DELTA
+                                  );
         EXPECT_FALSE(result.success);
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // StartAck
-    flatbuffers::FlatBufferBuilder builder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    protocol->parseResponseBuffer(buffer, builder.GetSize());
 
     syncThread.join();
 }
 
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleSendEndFails)
+/// Puts the built-in block limit back when it goes out of scope. The limit is
+/// process-wide, so a test that changes it would otherwise leak into the next one.
+class MaxBlocksPerSyncGuard final
+{
+    public:
+        explicit MaxBlocksPerSyncGuard(size_t blocks)
+        {
+            AgentSyncProtocol::setMaxBlocksPerSync(blocks);
+        }
+
+        ~MaxBlocksPerSyncGuard()
+        {
+            AgentSyncProtocol::setMaxBlocksPerSync(50U);
+        }
+
+        MaxBlocksPerSyncGuard(const MaxBlocksPerSyncGuard&) = delete;
+        MaxBlocksPerSyncGuard& operator=(const MaxBlocksPerSyncGuard&) = delete;
+};
+
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleDeltaStopsAfterFiftyBlocksByDefault)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-
-    static int callCount = 0;
-    MQ_Functions failingSendEndMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            callCount++;
-
-            if (callCount > 3)
-            {
-                return -1; // Fail End message
-            }
-
-            return 0; // Allow Start and Data messages to succeed
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingSendEndMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-        {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .WillOnce(Return(testData));
-
-    EXPECT_CALL(*mockQueue, resetSyncingItems())
-    .Times(1);
-
-    // Start synchronization
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
-        EXPECT_FALSE(result.success);
-        EXPECT_EQ(result.failureReason, "Timed out waiting for manager response to End message.");
-    });
-
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck
-    flatbuffers::FlatBufferBuilder builder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    protocol->parseResponseBuffer(buffer, builder.GetSize());
-
-    syncThread.join();
+    EXPECT_EQ(sendBlocksUntilTheCycleStops(50U), 50);
 }
 
-TEST_F(AgentSyncProtocolTest, SendEndAbortedOnStopDuringSyncEndDelay)
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleDeltaStopsAtTheConfiguredBlockLimit)
 {
-    // syncEndDelay is intentionally large: without the cv.wait_for fix the
-    // sendEndAndWaitAck path would block here for the full duration, so a
-    // stop() call would never finish the sync inside this test's deadline.
-    constexpr unsigned int largeSyncEndDelay = 30;
+    const MaxBlocksPerSyncGuard guard {3U};
 
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger,
-                                                   std::chrono::seconds(largeSyncEndDelay),
-                                                   std::chrono::seconds(max_timeout),
-                                                   retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    EXPECT_EQ(sendBlocksUntilTheCycleStops(3U), 3);
+}
+
+TEST_F(AgentSyncProtocolTest, AnUnsetBlockLimitKeepsTheBuiltInDefault)
+{
+    // Zero is what an absent agent.sync_max_blocks_per_cycle reaches the module as.
+    const MaxBlocksPerSyncGuard guard {0U};
+
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    EXPECT_EQ(sendBlocksUntilTheCycleStops(50U), 50);
+}
+
+TEST_F(AgentSyncProtocolTest, ABlockLimitSetAfterConstructionDoesNotChangeTheInstance)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    const MaxBlocksPerSyncGuard guard {3U};
+
+    EXPECT_EQ(sendBlocksUntilTheCycleStops(50U), 50);
+}
+
+TEST_F(AgentSyncProtocolTest, ACycleThatEmptiesTheQueueDoesNotReportTheBlockLimit)
+{
+    const MaxBlocksPerSyncGuard guard {3U};
+
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    EXPECT_EQ(sendBlocksUntilTheCycleStops(2U, true), 2);
+}
+
+TEST_F(AgentSyncProtocolTest, AnEmptyQueueDoesNotReportTheBlockLimit)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_)).WillOnce(Return(std::vector<PersistedData> {}));
+
+    const SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
+
+    EXPECT_TRUE(result.success);
+    EXPECT_FALSE(result.reachedBlockLimit);
+}
+
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleDeltaUsesBytePrefilterBudgetForSyncOption)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    constexpr size_t FULLSESSION_MAX_BYTES = 1U * 1024U * 1024U;
+    constexpr size_t FULLSESSION_PREFILTER_GRACE_BYTES = 64U * 1024U;
+    constexpr size_t EXPECTED_BUDGET = FULLSESSION_MAX_BYTES - FULLSESSION_PREFILTER_GRACE_BYTES;
 
     std::vector<PersistedData> testData =
     {
         {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
     };
 
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(EXPECTED_BUDGET))
+    .WillOnce(Return(testData))
+    .WillOnce(Return(std::vector<PersistedData> {}));
+    EXPECT_CALL(*mockQueue, clearSyncedItems())
+    .Times(1);
+    EXPECT_CALL(*mockQueue, resetSyncingItems())
+    .Times(0);
+
+    SyncModuleResult result;
+    std::thread syncThread([this, &result]()
+    {
+        result = protocol->synchronizeModule(Mode::DELTA, Option::SYNC);
+    });
+
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
+
+    feedHttpResult(200);  // was Status::Ok
+
+    syncThread.join();
+    EXPECT_TRUE(result.success);
+}
+
+/// Puts the built-in default back when it goes out of scope. The limit is
+/// process-wide, so a test that changes it would otherwise leak into the next one.
+class SessionMaxBytesGuard final
+{
+    public:
+        explicit SessionMaxBytesGuard(size_t bytes)
+        {
+            AgentSyncProtocol::setSessionMaxBytes(bytes);
+        }
+
+        ~SessionMaxBytesGuard()
+        {
+            AgentSyncProtocol::setSessionMaxBytes(1U * 1024U * 1024U);
+        }
+
+        SessionMaxBytesGuard(const SessionMaxBytesGuard&) = delete;
+        SessionMaxBytesGuard& operator=(const SessionMaxBytesGuard&) = delete;
+};
+
+TEST_F(AgentSyncProtocolTest, SessionByteBudgetFollowsTheConfiguredSessionMax)
+{
+    // <agent><batch><size> bounds a sync session the same way it bounds a
+    // /stateless request; before it was configurable this budget was fixed
+    // whatever the agent had been told.
+    constexpr size_t CONFIGURED_MAX_BYTES = 512U * 1024U;
+    constexpr size_t FULLSESSION_PREFILTER_GRACE_BYTES = 64U * 1024U;
+    constexpr size_t EXPECTED_BUDGET = CONFIGURED_MAX_BYTES - FULLSESSION_PREFILTER_GRACE_BYTES;
+
+    const SessionMaxBytesGuard guard {CONFIGURED_MAX_BYTES};
+
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(EXPECTED_BUDGET))
+    .WillOnce(Return(testData))
+    .WillOnce(Return(std::vector<PersistedData> {}));
+    EXPECT_CALL(*mockQueue, clearSyncedItems())
+    .Times(1);
+
+    SyncModuleResult result;
+    std::thread syncThread([this, &result]()
+    {
+        result = protocol->synchronizeModule(Mode::DELTA, Option::SYNC);
+    });
+
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
+
+    feedHttpResult(200);
+
+    syncThread.join();
+    EXPECT_TRUE(result.success);
+}
+
+TEST_F(AgentSyncProtocolTest, AnUnsetSessionMaxKeepsTheBuiltInDefault)
+{
+    // Zero is what an absent <batch><size> reaches the module as, so it has to
+    // read as "leave the default alone" rather than as a zero-byte session.
+    constexpr size_t FULLSESSION_MAX_BYTES = 1U * 1024U * 1024U;
+    constexpr size_t FULLSESSION_PREFILTER_GRACE_BYTES = 64U * 1024U;
+    constexpr size_t EXPECTED_BUDGET = FULLSESSION_MAX_BYTES - FULLSESSION_PREFILTER_GRACE_BYTES;
+
+    AgentSyncProtocol::setSessionMaxBytes(0);
+
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(EXPECTED_BUDGET))
+    .WillOnce(Return(testData))
+    .WillOnce(Return(std::vector<PersistedData> {}));
+    EXPECT_CALL(*mockQueue, clearSyncedItems())
+    .Times(1);
+
+    SyncModuleResult result;
+    std::thread syncThread([this, &result]()
+    {
+        result = protocol->synchronizeModule(Mode::DELTA, Option::SYNC);
+    });
+
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
+
+    feedHttpResult(200);
+
+    syncThread.join();
+    EXPECT_TRUE(result.success);
+}
+
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleDeltaBypassesBytePrefilterBudgetForVDOptions)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(0))
+    .WillOnce(Return(testData))
+    .WillOnce(Return(std::vector<PersistedData> {}))
+    .WillOnce(Return(testData))
+    .WillOnce(Return(std::vector<PersistedData> {}));
+    EXPECT_CALL(*mockQueue, clearSyncedItems())
+    .Times(2);
+    EXPECT_CALL(*mockQueue, resetSyncingItems())
+    .Times(0);
+
+    auto runAndAck = [this](Option option)
+    {
+        SyncModuleResult result;
+        const int sendCountBefore = mockSyncTransport->sendCount();
+        std::thread syncThread([this, option, &result]()
+        {
+            result = protocol->synchronizeModule(Mode::DELTA, option);
+        });
+
+        auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+
+        while (mockSyncTransport->sendCount() <= sendCountBefore &&
+                std::chrono::steady_clock::now() < waitDeadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        EXPECT_GT(mockSyncTransport->sendCount(), sendCountBefore);
+
+        feedHttpResult(200);  // was Status::Ok
+
+        syncThread.join();
+        EXPECT_TRUE(result.success);
+    };
+
+    runAndAck(Option::VDFIRST);
+    runAndAck(Option::VDSYNC);
+}
+
+// A VD sync takes the whole queue in its first block, so nothing is left behind even when the
+// lowest block limit ends the cycle right after that block.
+TEST_F(AgentSyncProtocolTest, AVDSyncAtABlockLimitOfOneDoesNotReportTheBlockLimit)
+{
+    const MaxBlocksPerSyncGuard guard {1U};
+
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+
+    // One fetch per option: the limit of one ends each cycle before it looks at the queue again.
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(0))
+    .Times(2)
+    .WillRepeatedly(Return(testData));
+    EXPECT_CALL(*mockQueue, clearSyncedItems())
+    .Times(2);
+    EXPECT_CALL(*mockQueue, resetSyncingItems())
+    .Times(0);
+
+    const Option vdOptions[] = {Option::VDFIRST, Option::VDSYNC};
+
+    for (const Option option : vdOptions)
+    {
+        SyncModuleResult result;
+        const int sendCountBefore = mockSyncTransport->sendCount();
+        std::thread syncThread([this, option, &result]()
+        {
+            result = protocol->synchronizeModule(Mode::DELTA, option);
+        });
+
+        auto waitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+
+        while (mockSyncTransport->sendCount() <= sendCountBefore &&
+                std::chrono::steady_clock::now() < waitDeadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        EXPECT_GT(mockSyncTransport->sendCount(), sendCountBefore);
+
+        feedHttpResult(200);
+
+        syncThread.join();
+        EXPECT_TRUE(result.success);
+        EXPECT_FALSE(result.reachedBlockLimit);
+    }
+}
+
+// A call that collides with an in-flight synchronization runs no session, and says so: it is
+// reported as a success (the sync already running drains the same queue), but a caller that
+// records something about the session -- syscollector's VD first-sync marker -- must be able to
+// tell it apart from a session that actually went out.
+TEST_F(AgentSyncProtocolTest, ConcurrentCallReportsThatItRanNoSession)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+    .WillOnce(Return(testData))
+    .WillOnce(Return(std::vector<PersistedData> {}));
+    EXPECT_CALL(*mockQueue, clearSyncedItems())
+    .Times(1);
+
+    SyncModuleResult inFlight;
+    std::thread syncThread([this, &inFlight]()
+    {
+        inFlight = protocol->synchronizeModule(Mode::DELTA, Option::VDFIRST);
+    });
+
+    // While that one waits for its response, a second caller must be turned away.
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
+    const SyncModuleResult concurrent = protocol->synchronizeModule(Mode::DELTA, Option::VDFIRST);
+
+    EXPECT_TRUE(concurrent.success);
+    EXPECT_TRUE(concurrent.sessionSkipped);
+
+    feedHttpResult(200);
+    syncThread.join();
+
+    EXPECT_TRUE(inFlight.success);
+    EXPECT_FALSE(inFlight.sessionSkipped);
+}
+
+// A VD sync is never held back for want of a feed offset: the agent reports whatever it last
+// heard (0 until the manager tells it otherwise) and the manager decides what that session is
+// worth -- 503 while its feed loads, accepted and indexed unscanned when its scanner is not
+// running. Gating here instead left agents on a manager with vulnerability detection disabled
+// with their packages never indexed at all (#38599).
+TEST_F(AgentSyncProtocolTest, VdSyncWithoutAFeedOffsetIsStillSent)
+{
+    agent_metadata_t metadata = {};
+    strncpy(metadata.agent_id, "001", sizeof(metadata.agent_id) - 1);
+    strncpy(metadata.agent_name, "test-agent", sizeof(metadata.agent_name) - 1);
+    char* groups[] = {const_cast<char*>("group1")};
+    metadata.groups = groups;
+    metadata.groups_count = 1;
+    metadata.vd_feed_offset = 0; // Never received one.
+    metadata_provider_update(&metadata);
+
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+    .WillOnce(Return(testData))
+    .WillOnce(Return(std::vector<PersistedData> {}));
+    EXPECT_CALL(*mockQueue, clearSyncedItems())
+    .Times(1);
+
+    SyncModuleResult result;
+    std::thread syncThread([this, &result]()
+    {
+        result = protocol->synchronizeModule(Mode::DELTA, Option::VDFIRST);
+    });
+
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
+    feedHttpResult(200);
+
+    syncThread.join();
+
+    EXPECT_TRUE(result.success);
+    EXPECT_FALSE(result.awaitingPrerequisite);
+
+    // The session went out as a VD one, carrying the offset verbatim so the manager can judge it.
+    const auto raw = mockSyncTransport->lastMessage();
+    const auto* message = flatbuffers::GetRoot<Wazuh::SyncSchema::Message>(raw.data());
+    ASSERT_NE(message, nullptr);
+    const auto* fullSession = message->content_as_FullSession();
+    ASSERT_NE(fullSession, nullptr);
+    ASSERT_NE(fullSession->start(), nullptr);
+    EXPECT_EQ(fullSession->start()->option(), Wazuh::SyncSchema::Option::VDFirst);
+    EXPECT_EQ(fullSession->start()->feed_offset(), 0u);
+}
+
+// The manager requires Start.agentid to equal, byte for byte, the canonical id remoted authenticated
+// (JwtSigner canonicalizes the same client.keys text). An agent whose client.keys spells its id
+// another way ("0001", as /agents/insert could register it) must still claim "001", or every one of
+// its sessions would be rejected.
+TEST_F(AgentSyncProtocolTest, StartCarriesTheCanonicalAgentId)
+{
+    for (const auto& [stored, claimed] : std::vector<std::pair<std::string, std::string>> {
+             {"001", "001"}, {"0001", "001"}, {"1", "001"}, {"1000", "1000"}, {"01000", "1000"}})
+    {
+        agent_metadata_t metadata = {};
+        strncpy(metadata.agent_id, stored.c_str(), sizeof(metadata.agent_id) - 1);
+        strncpy(metadata.agent_name, "test-agent", sizeof(metadata.agent_name) - 1);
+        char* groups[] = {const_cast<char*>("group1")};
+        metadata.groups = groups;
+        metadata.groups_count = 1;
+        metadata_provider_update(&metadata);
+
+        // A fresh transport per spelling: its session counter is cumulative.
+        mockSyncTransport = std::make_shared<MockSyncTransport>();
+        mockQueue = std::make_shared<MockPersistentQueue>();
+        LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+        protocol =
+            std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+        std::vector<PersistedData> testData = {{0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}};
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+            .WillOnce(Return(testData))
+            .WillOnce(Return(std::vector<PersistedData> {}));
+        EXPECT_CALL(*mockQueue, clearSyncedItems()).Times(1);
+
+        SyncModuleResult result;
+        std::thread syncThread([this, &result]() { result = protocol->synchronizeModule(Mode::DELTA); });
+
+        EXPECT_TRUE(mockSyncTransport->waitForSession());
+        feedHttpResult(200);
+        syncThread.join();
+        EXPECT_TRUE(result.success);
+
+        const auto raw = mockSyncTransport->lastMessage();
+        const auto* message = flatbuffers::GetRoot<Wazuh::SyncSchema::Message>(raw.data());
+        ASSERT_NE(message, nullptr);
+        const auto* fullSession = message->content_as_FullSession();
+        ASSERT_NE(fullSession, nullptr);
+        ASSERT_NE(fullSession->start(), nullptr);
+        ASSERT_NE(fullSession->start()->agentid(), nullptr);
+        EXPECT_EQ(fullSession->start()->agentid()->str(), claimed) << "client.keys id '" << stored << "'";
+    }
+}
+
+// The groups gate is untouched by that: it is the one prerequisite the agent still cannot
+// synchronize without, and it applies to every option.
+TEST_F(AgentSyncProtocolTest, MissingGroupsStillAbortsAVdSyncWithoutSendingStart)
+{
+    agent_metadata_t metadata = {};
+    strncpy(metadata.agent_id, "001", sizeof(metadata.agent_id) - 1);
+    metadata.groups = nullptr;
+    metadata.groups_count = 0;
+    metadata.vd_feed_offset = 0;
+    metadata_provider_update(&metadata);
+
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+    .WillRepeatedly(Return(testData));
+
+    const int sendCountBefore = mockSyncTransport->sendCount();
+    const SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA, Option::VDFIRST);
+
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(mockSyncTransport->sendCount(), sendCountBefore); // No Start was ever built/sent.
+    EXPECT_THAT(result.failureReason, ::testing::HasSubstr("No groups available"));
+    EXPECT_TRUE(result.awaitingPrerequisite);
+    EXPECT_FALSE(result.managerNotReady);
+}
+
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleDeltaAllowsOversizedRealPayloadWhenPrefilterSelectedIt)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<PersistedData> oversizedBlock =
+    {
+        {0, "test_id_1", "test_index_1", std::string(6U * 1024U * 1024U, 'x'), Operation::CREATE, 1}
+    };
+
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+    .WillOnce(Return(oversizedBlock))
+    .WillOnce(Return(std::vector<PersistedData> {}));
+    EXPECT_CALL(*mockQueue, resetSyncingItems())
+    .Times(0);
+    EXPECT_CALL(*mockQueue, clearSyncedItems())
+    .Times(1);
+
+    SyncModuleResult result;
+    std::thread syncThread([this, &result]()
+    {
+        result = protocol->synchronizeModule(Mode::DELTA, Option::SYNC);
+    });
+
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
+    feedHttpResult(200);  // was Status::Ok
+
+    syncThread.join();
+
+    EXPECT_TRUE(result.success);
+    EXPECT_EQ(mockSyncTransport->sendCount(), 1);
+}
+
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleDeltaAbortsRemainingBlocksAfterSecondBlockFailure)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_))
+    .Times(2)
+    .WillOnce(Return(testData))
+    .WillOnce(Return(testData));
+    EXPECT_CALL(*mockQueue, clearSyncedItems())
+    .Times(1);
+    EXPECT_CALL(*mockQueue, resetSyncingItems())
+    .Times(1);
+
+    std::atomic<bool> syncDone{false};
+    auto syncFuture = std::async(std::launch::async, [this, &syncDone]()
+    {
+        auto result = protocol->synchronizeModule(Mode::DELTA, Option::SYNC);
+        syncDone.store(true, std::memory_order_release);
+        return result;
+    });
+
+    std::thread ackThread([this, &syncDone]()
+    {
+        int handled = 0;
+        int lastSendCount = 0;
+
+        while (handled < 2)
+        {
+            const int currentSendCount = mockSyncTransport->sendCount();
+
+            if (currentSendCount > lastSendCount)
+            {
+                lastSendCount = currentSendCount;
+                ++handled;
+
+                feedHttpResult(handled == 1 ? 200 : 500);  // was Status::Ok : Status::Error
+                continue;
+            }
+
+            if (syncDone.load(std::memory_order_acquire) && currentSendCount == lastSendCount)
+            {
+                break;
+            }
+
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    });
+
+    if (syncFuture.wait_for(std::chrono::seconds(10)) == std::future_status::timeout)
+    {
+        syncDone.store(true, std::memory_order_release);
+        ackThread.join();
+        FAIL() << "Sync thread did not finish in time while validating block-failure abort behavior";
+    }
+
+    const SyncModuleResult result = syncFuture.get();
+    syncDone.store(true, std::memory_order_release);
+    ackThread.join();
+
+    EXPECT_FALSE(result.success);
+    EXPECT_EQ(result.failureReason, "Manager reported synchronization failure.");
+    EXPECT_EQ(mockSyncTransport->sendCount(), 2);
+}
+
+TEST_F(AgentSyncProtocolTest, SynchronizeModuleStopWakesEndAckWait)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<PersistedData> testData =
+    {
+        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+    };
+
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .WillOnce(Return(testData));
 
     EXPECT_CALL(*mockQueue, resetSyncingItems())
@@ -1242,40 +1834,26 @@ TEST_F(AgentSyncProtocolTest, SendEndAbortedOnStopDuringSyncEndDelay)
         return protocol->synchronizeModule(Mode::DELTA);
     });
 
-    // Let the worker reach sendStartAndWaitAck and wait for StartAck.
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // Deliver StartAck so the worker continues into sendData and then into
-    // sendEndAndWaitAck's sync_end_delay wait.
-    flatbuffers::FlatBufferBuilder builder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder, Wazuh::SyncSchema::MessageType::StartAck, startAckOffset.Union());
-    builder.Finish(message);
-    protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-
-    // Give the worker time to park inside cv.wait_for(m_syncEndDelay, ...).
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    // Once the session is handed over, the worker is parked waiting for the
+    // manager's answer.
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // stop() should wake the wait_for immediately via cv.notify_all().
     protocol->stop();
 
-    // Without the fix this future would not be ready until largeSyncEndDelay
-    // seconds had elapsed. Give a generous bound to avoid CI flakiness.
+    // Without that wake-up the future would not be ready until the full answer
+    // timeout had elapsed. Give a generous bound to avoid CI flakiness.
     constexpr auto testTimeout = std::chrono::seconds(5);
 
     if (syncFuture.wait_for(testTimeout) == std::future_status::timeout)
     {
-        FAIL() << "Sync thread did not respond to stop() during sync_end_delay; "
+        FAIL() << "Sync thread did not respond to stop() while waiting for the answer; "
                << "cv.wait_for may not be interruptible";
     }
 
     const SyncModuleResult endResult = syncFuture.get();
     EXPECT_FALSE(endResult.success);
-    // stop() was requested during the sync-end wait, so the final return must flag the failure
+    // stop() was requested during the answer wait, so the final return must flag the failure
     // as shutdown-induced (exercises the end-of-sync `stopped = shouldStop()` capture path).
     EXPECT_TRUE(endResult.stopped);
 }
@@ -1283,16 +1861,8 @@ TEST_F(AgentSyncProtocolTest, SendEndAbortedOnStopDuringSyncEndDelay)
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleEndFailDueToManager)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<PersistedData> testData =
     {
@@ -1300,7 +1870,7 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleEndFailDueToManager)
         {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
     };
 
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .WillOnce(Return(testData));
 
     EXPECT_CALL(*mockQueue, resetSyncingItems())
@@ -1310,322 +1880,21 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleEndFailDueToManager)
     std::thread syncThread([this]()
     {
         SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
+                                      Mode::DELTA
+                                  );
         EXPECT_FALSE(result.success);
-        EXPECT_EQ(result.failureReason, "Manager sent an unexpected or invalid response.");
+        EXPECT_EQ(result.failureReason, "Manager reported synchronization failure.");
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for data messages to be sent
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck with ERROR status
-    flatbuffers::FlatBufferBuilder endBuilder;
-
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Error); // syncFailed = true
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
-
-    syncThread.join();
-}
-
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleWithReqRetAndRangesEmpty)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-        {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .WillOnce(Return(testData));
-
-    EXPECT_CALL(*mockQueue, resetSyncingItems())
-    .Times(1);
-
-    // Start synchronization
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
-        EXPECT_FALSE(result.success);
-        EXPECT_EQ(result.failureReason, "Manager sent an unexpected or invalid response.");
-    });
-
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
-
-    // Wait for data messages to be sent
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // ReqRet with EMPTY ranges
-    flatbuffers::FlatBufferBuilder reqRetBuilder;
-
-    Wazuh::SyncSchema::ReqRetBuilder reqRetBuilderObj(reqRetBuilder);
-    reqRetBuilderObj.add_session(session);
-    // No seq ranges
-    auto reqRetOffset = reqRetBuilderObj.Finish();
-
-    auto reqRetMessage = Wazuh::SyncSchema::CreateMessage(
-                             reqRetBuilder,
-                             Wazuh::SyncSchema::MessageType::ReqRet,
-                             reqRetOffset.Union());
-    reqRetBuilder.Finish(reqRetMessage);
-
-    const uint8_t* reqRetBuffer = reqRetBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(reqRetBuffer, reqRetBuilder.GetSize());
-
-    syncThread.join();
-}
-
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleWithReqRetAndRangesDataEmpty)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-        {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .WillOnce(Return(testData));
-
-    EXPECT_CALL(*mockQueue, resetSyncingItems())
-    .Times(1);
-
-    // Start synchronization
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
-        EXPECT_FALSE(result.success);
-        EXPECT_EQ(result.failureReason, "Manager sent an unexpected or invalid response.");
-    });
-
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
-
-    // Wait for data messages to be sent
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // ReqRet with no valid data ranges
-    // Test data seq numbers 1-2, but request ranges 10-15 and 20-25
-    flatbuffers::FlatBufferBuilder reqRetBuilder;
-
-    std::vector<flatbuffers::Offset<Wazuh::SyncSchema::Pair>> seqRanges;
-
-    // Range 10-15
-    auto range1 = Wazuh::SyncSchema::CreatePair(reqRetBuilder, 10, 15);
-    seqRanges.push_back(range1);
-
-    // Range 20-25
-    auto range2 = Wazuh::SyncSchema::CreatePair(reqRetBuilder, 20, 25);
-    seqRanges.push_back(range2);
-
-    auto seqRangesVector = reqRetBuilder.CreateVector(seqRanges);
-
-    Wazuh::SyncSchema::ReqRetBuilder reqRetBuilderObj(reqRetBuilder);
-    reqRetBuilderObj.add_session(session);
-    reqRetBuilderObj.add_seq(seqRangesVector);
-    auto reqRetOffset = reqRetBuilderObj.Finish();
-
-    auto reqRetMessage = Wazuh::SyncSchema::CreateMessage(
-                             reqRetBuilder,
-                             Wazuh::SyncSchema::MessageType::ReqRet,
-                             reqRetOffset.Union());
-    reqRetBuilder.Finish(reqRetMessage);
-
-    const uint8_t* reqRetBuffer = reqRetBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(reqRetBuffer, reqRetBuilder.GetSize());
-
-    syncThread.join();
-}
-
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleWithReqRetAndDataResendFails)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-
-    static int callCount = 0;
-    MQ_Functions failingReqRetDataMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            callCount++;
-
-            if (callCount > 3)
-            {
-                return -1; // Fail data resend for ReqRet
-            }
-
-            return 0; // Allow Start, single DataBatch (both items), and End
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingReqRetDataMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps,
-                                                   mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-        {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .WillOnce(Return(testData));
-
-    EXPECT_CALL(*mockQueue, resetSyncingItems())
-    .Times(1);
-
-    // Start synchronization
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
-        EXPECT_FALSE(result.success);
-        EXPECT_EQ(result.failureReason, "Failed to communicate with the manager.");
-        // Failing to resend data in an established session is a real send failure, not the
-        // "manager is not ready yet" case: it must not be reported as such.
-        EXPECT_FALSE(result.managerNotReady);
-    });
-
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
-
-    // Wait for initial data messages to be sent
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // ReqRet with valid ranges 1-2
-    flatbuffers::FlatBufferBuilder reqRetBuilder;
-
-    std::vector<flatbuffers::Offset<Wazuh::SyncSchema::Pair>> seqRanges;
-
-    // Range 1-2
-    auto range1 = Wazuh::SyncSchema::CreatePair(reqRetBuilder, 1, 2);
-    seqRanges.push_back(range1);
-
-    auto seqRangesVector = reqRetBuilder.CreateVector(seqRanges);
-
-    Wazuh::SyncSchema::ReqRetBuilder reqRetBuilderObj(reqRetBuilder);
-    reqRetBuilderObj.add_session(session);
-    reqRetBuilderObj.add_seq(seqRangesVector);
-    auto reqRetOffset = reqRetBuilderObj.Finish();
-
-    auto reqRetMessage = Wazuh::SyncSchema::CreateMessage(
-                             reqRetBuilder,
-                             Wazuh::SyncSchema::MessageType::ReqRet,
-                             reqRetOffset.Union());
-    reqRetBuilder.Finish(reqRetMessage);
-
-    const uint8_t* reqRetBuffer = reqRetBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(reqRetBuffer, reqRetBuilder.GetSize());
+    feedHttpResult(500);  // was Status::Error
 
     syncThread.join();
 }
@@ -1634,16 +1903,8 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleEndAckTimeout)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<PersistedData> testData =
     {
@@ -1651,7 +1912,7 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleEndAckTimeout)
         {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
     };
 
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .WillOnce(Return(testData));
 
     EXPECT_CALL(*mockQueue, resetSyncingItems())
@@ -1661,31 +1922,15 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleEndAckTimeout)
     std::thread syncThread([this]()
     {
         SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
+                                      Mode::DELTA
+                                  );
         EXPECT_FALSE(result.success);
-        EXPECT_EQ(result.failureReason, "Timed out waiting for manager response to End message.");
+        EXPECT_EQ(result.failureReason, "Timed out waiting for manager response.");
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // StartAck
-    flatbuffers::FlatBufferBuilder builder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    protocol->parseResponseBuffer(buffer, builder.GetSize());
 
     syncThread.join();
 }
@@ -1694,16 +1939,8 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleSuccessWithNoReqRet)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<PersistedData> testData =
     {
@@ -1711,8 +1948,9 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleSuccessWithNoReqRet)
         {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
     };
 
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .WillOnce(Return(testData));
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
+    .WillOnce(Return(testData))
+    .WillRepeatedly(Return(std::vector<PersistedData> {}));
 
     EXPECT_CALL(*mockQueue, clearSyncedItems())
     .Times(1);
@@ -1721,157 +1959,20 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleSuccessWithNoReqRet)
     std::thread syncThread([this]()
     {
         SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
+                                      Mode::DELTA
+                                  );
         EXPECT_TRUE(result.success);
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // StartAck
-    flatbuffers::FlatBufferBuilder builder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    protocol->parseResponseBuffer(buffer, builder.GetSize());
 
     // Wait for data messages
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck
-    flatbuffers::FlatBufferBuilder endBuilder;
-
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
-
-    syncThread.join();
-}
-
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleSuccessWithReqRet)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-        {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2}
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .WillOnce(Return(testData));
-
-    EXPECT_CALL(*mockQueue, clearSyncedItems())
-    .Times(1);
-
-    // Start synchronization
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
-        EXPECT_TRUE(result.success);
-    });
-
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
-
-    // Wait for initial data messages to be sent
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // ReqRet with valid ranges 1-2
-    flatbuffers::FlatBufferBuilder reqRetBuilder;
-
-    std::vector<flatbuffers::Offset<Wazuh::SyncSchema::Pair>> seqRanges;
-
-    // Range 1-2
-    auto range1 = Wazuh::SyncSchema::CreatePair(reqRetBuilder, 1, 2);
-    seqRanges.push_back(range1);
-
-    auto seqRangesVector = reqRetBuilder.CreateVector(seqRanges);
-
-    Wazuh::SyncSchema::ReqRetBuilder reqRetBuilderObj(reqRetBuilder);
-    reqRetBuilderObj.add_session(session);
-    reqRetBuilderObj.add_seq(seqRangesVector);
-    auto reqRetOffset = reqRetBuilderObj.Finish();
-
-    auto reqRetMessage = Wazuh::SyncSchema::CreateMessage(
-                             reqRetBuilder,
-                             Wazuh::SyncSchema::MessageType::ReqRet,
-                             reqRetOffset.Union());
-    reqRetBuilder.Finish(reqRetMessage);
-
-    const uint8_t* reqRetBuffer = reqRetBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(reqRetBuffer, reqRetBuilder.GetSize());
-
-    // Wait for data resend
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // EndAck
-    flatbuffers::FlatBufferBuilder endBuilder;
-
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 }
@@ -1879,26 +1980,18 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleSuccessWithReqRet)
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleFinalizeSyncStateException)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     // Logger to capture error messages
     std::string loggedMessage;
     LoggerFunc testLogger = [&loggedMessage](modules_log_level_t level, const std::string & message)
     {
-        if (level == LOG_ERROR && message.find("Failed to finalize sync state") != std::string::npos)
+        if (level == LOG_ERROR && message.find("Failed to finalize DELTA sync block") != std::string::npos)
         {
             loggedMessage = message;
         }
     };
 
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Create some sample data for synchronization to make it successful
     std::vector<PersistedData> testData =
@@ -1907,7 +2000,7 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleFinalizeSyncStateException)
     };
 
     // Set up mock expectations for successful sync until the finalization phase
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .WillOnce(testing::Return(testData));
 
     // The clearSyncedItems call will throw an exception
@@ -1918,104 +2011,35 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleFinalizeSyncStateException)
     std::thread syncThread([this]()
     {
         SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
-        EXPECT_TRUE(result.success); // Should still return true despite the exception in finalization
+        EXPECT_FALSE(result.success); // Finalization failed and must abort the DELTA cycle
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for data messages
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 
     // Verify that the error was logged
-    EXPECT_TRUE(loggedMessage.find("Failed to finalize sync state") != std::string::npos);
+    EXPECT_TRUE(loggedMessage.find("Failed to finalize DELTA sync block") != std::string::npos);
     EXPECT_TRUE(loggedMessage.find("Simulated clearSyncedItems exception") != std::string::npos);
 }
 
 TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithNullBuffer)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     bool response = protocol->parseResponseBuffer(nullptr, 0);
 
     EXPECT_FALSE(response);
-}
-
-TEST_F(AgentSyncProtocolTest, ParseResponseBufferWhenNotWaitingForStartAck)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    flatbuffers::FlatBufferBuilder builder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(buffer, builder.GetSize());
-
-    EXPECT_TRUE(response);
 }
 
 // Thread-safe capture of (level, message) pairs emitted by the protocol logger,
@@ -2055,209 +2079,13 @@ struct LogCapture
     }
 };
 
-TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithStartAckError)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LogCapture logCapture;
-    LoggerFunc testLogger = logCapture.logger();
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    // Enter in WaitingStartAck phase
-    std::thread syncThread([this]()
-    {
-        std::vector<PersistedData> testData =
-        {
-            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
-        };
-
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-        .WillOnce(Return(testData));
-
-        protocol->synchronizeModule(
-            Mode::DELTA
-        );
-    });
-
-    // Wait for WaitingStartAck phase
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck with ERROR status
-    flatbuffers::FlatBufferBuilder builder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Error); // Status Error
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(buffer, builder.GetSize());
-
-    EXPECT_TRUE(response);
-
-    syncThread.join();
-
-    // Transient manager-reported failures must be debug, not error (issue #36724).
-    logCapture.expectDebugNotError("Received StartAck with error status");
-    logCapture.expectDebugNotError("Synchronization failed due to manager error.");
-}
-
-TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithStartAckOffline)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LogCapture logCapture;
-    LoggerFunc testLogger = logCapture.logger();
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    // Enter in WaitingStartAck phase
-    std::thread syncThread([this]()
-    {
-        std::vector<PersistedData> testData =
-        {
-            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
-        };
-
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-        .WillOnce(Return(testData));
-
-        protocol->synchronizeModule(
-            Mode::DELTA
-        );
-    });
-
-    // Wait for WaitingStartAck phase
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck with OFFLINE status
-    flatbuffers::FlatBufferBuilder builder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Offline); // Status Offline
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(buffer, builder.GetSize());
-
-    EXPECT_TRUE(response);
-
-    syncThread.join();
-
-    // Offline StartAck is the same transient class: debug, not error (issue #36724).
-    logCapture.expectDebugNotError("Received StartAck with error status");
-}
-
-TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithStartAckSuccess)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    // Enter in WaitingStartAck phase
-    std::thread syncThread([this]()
-    {
-        std::vector<PersistedData> testData =
-        {
-            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
-        };
-
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-        .WillOnce(Return(testData));
-
-        protocol->synchronizeModule(
-            Mode::DELTA
-        );
-    });
-
-    // Wait for WaitingStartAck phase
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck
-    flatbuffers::FlatBufferBuilder builder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(buffer, builder.GetSize());
-
-    EXPECT_TRUE(response);
-
-    syncThread.join();
-}
-
 TEST_F(AgentSyncProtocolTest, ParseResponseBufferWhenNotWaitingForEndAck)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    flatbuffers::FlatBufferBuilder builder;
-
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(builder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::EndAck,
-                       endAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(buffer, builder.GetSize());
+    bool response = feedHttpResult(200);  // was Status::Ok
 
     EXPECT_TRUE(response);
 }
@@ -2265,17 +2093,9 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWhenNotWaitingForEndAck)
 TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckError)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LogCapture logCapture;
     LoggerFunc testLogger = logCapture.logger();
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Enter in WaitingEndAck phase
     std::thread syncThread([this]()
@@ -2285,7 +2105,7 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckError)
             {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
         };
 
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
         .WillOnce(Return(testData));
 
         protocol->synchronizeModule(
@@ -2297,65 +2117,28 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckError)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for WaitingEndAck phase
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck with ERROR status
-    flatbuffers::FlatBufferBuilder endBuilder;
-
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Error); // Status Error
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    bool response = feedHttpResult(500);  // was Status::Error
 
     EXPECT_TRUE(response);
 
     syncThread.join();
 
     // Transient manager-reported failures must be debug, not error (issue #36724).
-    logCapture.expectDebugNotError("Received EndAck with Error status");
+    logCapture.expectDebugNotError("Manager reported a protocol error (500)");
     logCapture.expectDebugNotError("Synchronization failed: Manager reported an error status.");
 }
 
 TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckOffline)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LogCapture logCapture;
     LoggerFunc testLogger = logCapture.logger();
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Enter in WaitingEndAck phase
     std::thread syncThread([this]()
@@ -2365,7 +2148,7 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckOffline)
             {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
         };
 
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
         .WillOnce(Return(testData));
 
         protocol->synchronizeModule(
@@ -2377,63 +2160,71 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckOffline)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for WaitingEndAck phase
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck with OFFLINE status
-    flatbuffers::FlatBufferBuilder endBuilder;
-
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Offline); // Status Offline
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    bool response = feedHttpResult(503);  // was Status::Offline
 
     EXPECT_TRUE(response);
 
     syncThread.join();
 
     // Offline EndAck is the same transient class: debug, not error (issue #36724).
-    logCapture.expectDebugNotError("Received EndAck with Offline status");
+    logCapture.expectDebugNotError("Manager reported not ready (503)");
+}
+
+TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckCompressionRejected)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LogCapture logCapture;
+    LoggerFunc testLogger = logCapture.logger();
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    // Enter in WaitingEndAck phase
+    std::thread syncThread([this]()
+    {
+        std::vector<PersistedData> testData =
+        {
+            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+        };
+
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
+        .WillOnce(Return(testData));
+
+        protocol->synchronizeModule(
+            Mode::DELTA
+        );
+    });
+
+    // Wait for WaitingStartAck phase
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+
+    // StartAck
+
+    // Wait for WaitingEndAck phase
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+
+    // EndAck with 415: the manager rejected Content-Encoding: zstd. RetrySender's
+    // own one-shot retry already absorbs this in the common case; this is the
+    // rare compound-failure path where a raw 415 reaches the protocol layer.
+    bool response = feedHttpResult(415);
+
+    EXPECT_TRUE(response);
+
+    syncThread.join();
+
+    // Treated like 503 -- transient, retried next cycle, not a hard protocol
+    // violation that would drop the session's data.
+    logCapture.expectDebugNotError("Manager rejected the compressed encoding (415)");
 }
 
 TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckSuccess)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Enter in WaitingEndAck phase
     std::thread syncThread([this]()
@@ -2443,8 +2234,9 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckSuccess)
             {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
         };
 
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-        .WillOnce(Return(testData));
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
+        .WillOnce(Return(testData))
+        .WillRepeatedly(Return(std::vector<PersistedData> {}));
 
         protocol->synchronizeModule(
             Mode::DELTA
@@ -2455,235 +2247,12 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckSuccess)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for WaitingEndAck phase
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck with OK status
-    flatbuffers::FlatBufferBuilder endBuilder;
-
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok); // Status Ok
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
-
-    EXPECT_TRUE(response);
-
-    syncThread.join();
-}
-
-TEST_F(AgentSyncProtocolTest, ParseResponseBufferWhenNotWaitingForReqRet)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    flatbuffers::FlatBufferBuilder builder;
-
-    // ReqRet message
-    std::vector<flatbuffers::Offset<Wazuh::SyncSchema::Pair>> seqRanges;
-    auto range1 = Wazuh::SyncSchema::CreatePair(builder, 1, 2); // Range 1-2
-    seqRanges.push_back(range1);
-    auto seqRangesVector = builder.CreateVector(seqRanges);
-
-    Wazuh::SyncSchema::ReqRetBuilder reqRetBuilder(builder);
-    reqRetBuilder.add_session(session);
-    reqRetBuilder.add_seq(seqRangesVector);
-    auto reqRetOffset = reqRetBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::ReqRet,
-                       reqRetOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(buffer, builder.GetSize());
-
-    EXPECT_TRUE(response);
-}
-
-TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithReqRetAndNoRanges)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    // Enter in WaitingEndAck phase
-    std::thread syncThread([this]()
-    {
-        std::vector<PersistedData> testData =
-        {
-            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
-        };
-
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-        .WillOnce(Return(testData));
-
-        protocol->synchronizeModule(
-            Mode::DELTA
-        );
-    });
-
-    // Wait for WaitingStartAck phase
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
-
-    // Wait for WaitingEndAck phase
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // ReqRet with no ranges
-    flatbuffers::FlatBufferBuilder reqRetBuilder;
-
-    Wazuh::SyncSchema::ReqRetBuilder reqRetBuilderObj(reqRetBuilder);
-    reqRetBuilderObj.add_session(session);
-    // No seq field
-    auto reqRetOffset = reqRetBuilderObj.Finish();
-
-    auto reqRetMessage = Wazuh::SyncSchema::CreateMessage(
-                             reqRetBuilder,
-                             Wazuh::SyncSchema::MessageType::ReqRet,
-                             reqRetOffset.Union());
-    reqRetBuilder.Finish(reqRetMessage);
-
-    const uint8_t* reqRetBuffer = reqRetBuilder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(reqRetBuffer, reqRetBuilder.GetSize());
-
-    EXPECT_TRUE(response);
-
-    syncThread.join();
-}
-
-TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithReqRetSuccess)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    // Enter in WaitingEndAck phase
-    std::thread syncThread([this]()
-    {
-        std::vector<PersistedData> testData =
-        {
-            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
-        };
-
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-        .WillOnce(Return(testData));
-
-        protocol->synchronizeModule(
-            Mode::DELTA
-        );
-    });
-
-    // Wait for WaitingStartAck phase
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
-
-    // Wait for WaitingEndAck phase
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // ReqRet
-    flatbuffers::FlatBufferBuilder reqRetBuilder;
-
-    std::vector<flatbuffers::Offset<Wazuh::SyncSchema::Pair>> seqRanges;
-    auto range1 = Wazuh::SyncSchema::CreatePair(reqRetBuilder, 1, 2);
-    seqRanges.push_back(range1);
-    auto seqRangesVector = reqRetBuilder.CreateVector(seqRanges);
-
-    Wazuh::SyncSchema::ReqRetBuilder reqRetBuilderObj(reqRetBuilder);
-    reqRetBuilderObj.add_session(session);
-    reqRetBuilderObj.add_seq(seqRangesVector);
-    auto reqRetOffset = reqRetBuilderObj.Finish();
-
-    auto reqRetMessage = Wazuh::SyncSchema::CreateMessage(
-                             reqRetBuilder,
-                             Wazuh::SyncSchema::MessageType::ReqRet,
-                             reqRetOffset.Union());
-    reqRetBuilder.Finish(reqRetMessage);
-
-    const uint8_t* reqRetBuffer = reqRetBuilder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(reqRetBuffer, reqRetBuilder.GetSize());
+    bool response = feedHttpResult(200);  // was Status::Ok
 
     EXPECT_TRUE(response);
 
@@ -2694,16 +2263,8 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithReqRetSuccess)
 TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithUnknownMessageType)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     flatbuffers::FlatBufferBuilder builder;
 
@@ -2720,603 +2281,544 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithUnknownMessageType)
 TEST_F(AgentSyncProtocolTest, RequiresFullSyncWithMatchingChecksum)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     const std::string testIndex = "test_index";
     const std::string testChecksum = "matching_checksum";
 
     // Expect NO calls to database methods since no data needs to be sent
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .Times(0);
 
     // Start requiresFullSync in a separate thread
     std::thread syncThread([this, &testIndex, &testChecksum]()
     {
-        bool result = protocol->requiresFullSync(
-                          testIndex,
-                          testChecksum
-                      );
-        EXPECT_FALSE(result);
+        const auto result = protocol->requiresFullSync(
+                                testIndex,
+                                testChecksum
+                            );
+        EXPECT_EQ(result.status, IntegrityCheckStatus::VALID);
+        EXPECT_TRUE(result.failureReason.empty());
     });
 
     // Wait for start message
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck with matching checksum status
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for checksum message
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck with matching checksum (Status::Ok)
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 }
 
+// A single 409 no longer means "full sync required" -- the manager's old internal
+// retry-against-indexer loop moved to the agent (2026-08-04, #38117/#38128), so this
+// now takes CHECKSUM_MISMATCH_MAX_ATTEMPTS (5) consecutive 409s before the agent
+// trusts the mismatch as genuine.
 TEST_F(AgentSyncProtocolTest, RequiresFullSyncWithNonMatchingChecksum)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     const std::string testIndex = "test_index";
     const std::string testChecksum = "non_matching_checksum";
 
     // Expect NO calls to database methods since no data needs to be sent
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .Times(0);
 
-    // Start requiresFullSync in a separate thread
-    std::thread syncThread([this, &testIndex, &testChecksum]()
+    IntegrityCheckResult result;
+    std::thread syncThread([this, &testIndex, &testChecksum, &result]()
     {
-        bool result = protocol->requiresFullSync(
-                          testIndex,
-                          testChecksum
-                      );
-        EXPECT_TRUE(result);
+        result = protocol->requiresFullSync(testIndex, testChecksum);
     });
 
-    // Wait for start message
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    int handled = 0;
+    int lastSendCount = 0;
 
-    // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
+    while (handled < 5)
+    {
+        const int currentSendCount = mockSyncTransport->sendCount();
 
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
+        if (currentSendCount > lastSendCount)
+        {
+            lastSendCount = currentSendCount;
+            feedHttpResult(409);  // was Status::ChecksumMismatch
+            ++handled;
+            continue;
+        }
 
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
-
-    // Wait for checksum message
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // EndAck with non-matching checksum (Status::ChecksumMismatch indicates mismatch)
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::ChecksumMismatch);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 
     syncThread.join();
+    EXPECT_EQ(result.status, IntegrityCheckStatus::MISMATCH);
+    EXPECT_EQ(mockSyncTransport->sendCount(), 5);
+}
+
+// The whole point of moving the retry budget to the agent: a checksum mismatch caused
+// by the indexer not having caught up with a recent bulk write yet must resolve on
+// retry, not force a full sync.
+TEST_F(AgentSyncProtocolTest, RequiresFullSyncRecoversAfterTransientMismatch)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    const std::string testIndex = "test_index";
+    const std::string testChecksum = "test_checksum";
+
+    IntegrityCheckResult result;
+    std::thread syncThread([this, &testIndex, &testChecksum, &result]()
+    {
+        result = protocol->requiresFullSync(testIndex, testChecksum);
+    });
+
+    // First attempt: 409 (indexer hasn't caught up yet).
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
+    feedHttpResult(409);
+
+    // Second attempt: 200 (indexer caught up) -- must NOT need all 5 attempts.
+    const int sendCountBefore = mockSyncTransport->sendCount();
+
+    while (mockSyncTransport->sendCount() <= sendCountBefore)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    feedHttpResult(200);
+
+    syncThread.join();
+    EXPECT_EQ(result.status, IntegrityCheckStatus::VALID);
+    EXPECT_EQ(mockSyncTransport->sendCount(), 2);
 }
 
 TEST_F(AgentSyncProtocolTest, RequiresFullSyncNoQueueAvailable)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions failingStartMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return -1; }, // Fail to start queue
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingStartMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     const std::string testIndex = "test_index";
     const std::string testChecksum = "test_checksum";
 
-    bool result = protocol->requiresFullSync(
-                      testIndex,
-                      testChecksum
-                  );
+    // No answer: the session times out, which says nothing about the checksum.
+    const auto result = protocol->requiresFullSync(
+                            testIndex,
+                            testChecksum
+                        );
 
-    EXPECT_FALSE(result);
+    EXPECT_EQ(result.status, IntegrityCheckStatus::NOT_CHECKED);
+    EXPECT_TRUE(result.managerNotReady);
+    EXPECT_FALSE(result.stopped);
+    EXPECT_FALSE(result.failureReason.empty());
 }
 
 TEST_F(AgentSyncProtocolTest, RequiresFullSyncSendStartFails)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions failingSendStartMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return -1;    // Fail to send Start message
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingSendStartMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     const std::string testIndex = "test_index";
     const std::string testChecksum = "test_checksum";
 
-    bool result = protocol->requiresFullSync(
-                      testIndex,
-                      testChecksum
-                  );
+    // No answer: the session times out, which says nothing about the checksum.
+    const auto result = protocol->requiresFullSync(
+                            testIndex,
+                            testChecksum
+                        );
 
-    EXPECT_FALSE(result);
+    EXPECT_EQ(result.status, IntegrityCheckStatus::NOT_CHECKED);
+    EXPECT_TRUE(result.managerNotReady);
+    EXPECT_FALSE(result.stopped);
+    EXPECT_FALSE(result.failureReason.empty());
 }
 
 TEST_F(AgentSyncProtocolTest, RequiresFullSyncStartAckTimeout)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     const std::string testIndex = "test_index";
     const std::string testChecksum = "test_checksum";
 
-    bool result = protocol->requiresFullSync(
-                      testIndex,
-                      testChecksum
-                  );
+    // No answer: the session times out, which says nothing about the checksum.
+    const auto result = protocol->requiresFullSync(
+                            testIndex,
+                            testChecksum
+                        );
 
-    EXPECT_FALSE(result);
+    EXPECT_EQ(result.status, IntegrityCheckStatus::NOT_CHECKED);
+    EXPECT_TRUE(result.managerNotReady);
+    EXPECT_FALSE(result.stopped);
+    EXPECT_FALSE(result.failureReason.empty());
 }
 
-TEST_F(AgentSyncProtocolTest, RequiresFullSyncSendChecksumMessageFails)
+// A check that cannot reach the local sync intake sends nothing, so it must not read as VALID.
+TEST_F(AgentSyncProtocolTest, RequiresFullSyncNotCheckedWhenLocalTransportUnavailable)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    static int callCount = 0;
-    MQ_Functions failingChecksumMqFuncs =
+    mockSyncTransport->setAvailable(false);
+
+    const auto result = protocol->requiresFullSync("test_index", "test_checksum");
+
+    EXPECT_EQ(result.status, IntegrityCheckStatus::NOT_CHECKED);
+    EXPECT_TRUE(result.localTransportUnavailable);
+    EXPECT_FALSE(result.managerNotReady);
+    EXPECT_FALSE(result.stopped);
+    EXPECT_FALSE(result.failureReason.empty());
+    EXPECT_EQ(mockSyncTransport->sendCount(), 0);
+}
+
+TEST_F(AgentSyncProtocolTest, RequiresFullSyncNotCheckedWhenManagerNotReady)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    IntegrityCheckResult result;
+    std::thread syncThread([this, &result]()
     {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            callCount++;
-
-            if (callCount == 1)
-            {
-                // First call is Start message - let it succeed
-                return 0;
-            }
-            else
-            {
-                // Second call is ChecksumModule message - make it fail
-                return -1;
-            }
-        }
-    };
-
-    // Logger to capture error messages
-    std::string loggedMessage;
-    LoggerFunc testLogger = [&loggedMessage](modules_log_level_t level, const std::string & message)
-    {
-        if (level == LOG_DEBUG && message.find("Failed to send ChecksumModule message") != std::string::npos)
-        {
-            loggedMessage = message;
-        }
-    };
-
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingChecksumMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
-
-    const std::string testIndex = "test_index";
-    const std::string testChecksum = "test_checksum";
-
-    // Start the integrity check in background
-    std::thread syncThread([this, testIndex, testChecksum]()
-    {
-        bool result = protocol->requiresFullSync(
-                          testIndex,
-                          testChecksum
-                      );
-        EXPECT_FALSE(result); // Should fail due to ChecksumModule message failure
+        result = protocol->requiresFullSync("test_index", "test_checksum");
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // Send StartAck with OK status to get past the start phase
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
+    feedHttpResult(503);
 
     syncThread.join();
-
-    // Verify that the error was logged
-    EXPECT_TRUE(loggedMessage.find("Failed to send ChecksumModule message") != std::string::npos);
+    EXPECT_EQ(result.status, IntegrityCheckStatus::NOT_CHECKED);
+    EXPECT_TRUE(result.managerNotReady);
+    EXPECT_FALSE(result.stopped);
+    EXPECT_FALSE(result.mismatchUnconfirmed);
+    EXPECT_FALSE(result.failureReason.empty());
+    // A 503 does not spend the 409 retry budget.
+    EXPECT_EQ(mockSyncTransport->sendCount(), 1);
 }
 
-TEST_F(AgentSyncProtocolTest, EnsureQueueAvailableException)
+TEST_F(AgentSyncProtocolTest, RequiresFullSyncNotCheckedWhenHandOffFails)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    MQ_Functions throwingMqFuncs =
-    {
-        .start = [](const char*, short int, short int) -> int {
-            throw std::runtime_error("Simulated MQ start exception");
-        },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
+    mockSyncTransport->setAccept(false);
 
-    // Logger to capture error messages
-    std::string loggedMessage;
-    LoggerFunc testLogger = [&loggedMessage](modules_log_level_t level, const std::string & message)
-    {
-        if (level == LOG_ERROR && message.find("Exception when checking queue availability") != std::string::npos)
-        {
-            loggedMessage = message;
-        }
-    };
+    const auto result = protocol->requiresFullSync("test_index", "test_checksum");
 
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", throwingMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
-
-    // Try to synchronize, which should trigger ensureQueueAvailable() and catch the exception
-    SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::DELTA
-                  );
-
-    EXPECT_FALSE(result.success); // Should fail due to exception in ensureQueueAvailable
-
-    // Verify that the exception error was logged
-    EXPECT_TRUE(loggedMessage.find("Exception when checking queue availability") != std::string::npos);
-    EXPECT_TRUE(loggedMessage.find("Simulated MQ start exception") != std::string::npos);
+    EXPECT_EQ(result.status, IntegrityCheckStatus::NOT_CHECKED);
+    EXPECT_FALSE(result.stopped);
+    EXPECT_FALSE(result.failureReason.empty());
 }
 
-TEST_F(AgentSyncProtocolTest, SendStartAndWaitAckException)
+TEST_F(AgentSyncProtocolTest, RequiresFullSyncNotCheckedWhenStoppedBeforeStart)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    MQ_Functions throwingMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; }, // Let start succeed
-        .send_binary = [](int, const void*, size_t, const char*, char) -> int
-        {
-            // Throw exception when trying to send the Start message
-            throw std::runtime_error("Simulated send_binary exception in Start message");
-            return -1; // This line will never be reached, but needed for compilation
-        }
-    };
+    protocol->stop();
 
-    // Logger to capture error messages
-    std::string loggedMessage;
-    LoggerFunc testLogger = [&loggedMessage](modules_log_level_t level, const std::string & message)
-    {
-        if (level == LOG_ERROR && message.find("Exception when sending Start message") != std::string::npos)
-        {
-            loggedMessage = message;
-        }
-    };
+    const auto result = protocol->requiresFullSync("test_index", "test_checksum");
 
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", throwingMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps,
-                                                   mockQueue);
-
-    // Set up mock data for synchronization to trigger sendStartAndWaitAck
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .WillOnce(testing::Return(testData));
-
-    // Try to synchronize, which should trigger sendStartAndWaitAck and catch the exception
-    SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::DELTA
-                  );
-
-    EXPECT_FALSE(result.success); // Should fail due to exception in sendStartAndWaitAck
-
-    // Verify that the exception error was logged
-    EXPECT_TRUE(loggedMessage.find("Exception when sending Start message") != std::string::npos);
-    EXPECT_TRUE(loggedMessage.find("Simulated send_binary exception in Start message") != std::string::npos);
+    EXPECT_EQ(result.status, IntegrityCheckStatus::NOT_CHECKED);
+    EXPECT_TRUE(result.stopped);
+    EXPECT_FALSE(result.mismatchUnconfirmed);
+    EXPECT_EQ(mockSyncTransport->sendCount(), 0);
 }
 
-TEST_F(AgentSyncProtocolTest, SendDataMessagesException)
+// A stop while a 409 is still being confirmed abandons that mismatch; the result must say so
+// instead of reading as VALID.
+TEST_F(AgentSyncProtocolTest, RequiresFullSyncReportsUnconfirmedMismatchWhenStopped)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
-    static int callCount = 0;
-    MQ_Functions throwingMqFuncs =
+    IntegrityCheckResult result;
+    std::thread syncThread([this, &result]()
     {
-        .start = [](const char*, short int, short int) { return 0; }, // Let start succeed
-        .send_binary = [](int, const void*, size_t, const char*, char) -> int
-        {
-            callCount++;
-
-            if (callCount == 1)
-            {
-                // First call is Start message - let it succeed
-                return 0;
-            }
-            else
-            {
-                // Subsequent calls are Data messages - throw exception
-                throw std::runtime_error("Simulated send_binary exception in Data message");
-                return -1; // This line will never be reached, but needed for compilation
-            }
-        }
-    };
-
-    // Logger to capture error messages
-    std::string loggedMessage;
-    LoggerFunc testLogger = [&loggedMessage](modules_log_level_t level, const std::string & message)
-    {
-        if (level == LOG_ERROR && message.find("Exception when sending Data messages") != std::string::npos)
-        {
-            loggedMessage = message;
-        }
-    };
-
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", throwingMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps,
-                                                   mockQueue);
-
-    // Set up mock data for synchronization to trigger sendDataMessages
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-        {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 1}
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .WillOnce(testing::Return(testData));
-
-    // Start synchronization in background
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(
-                          Mode::DELTA
-                      );
-        EXPECT_FALSE(result.success); // Should fail due to exception in sendDataMessages
+        result = protocol->requiresFullSync("test_index", "test_checksum");
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // Send StartAck with OK status to get past the start phase
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
+    feedHttpResult(409);
+    protocol->stop();
 
     syncThread.join();
-
-    // Verify that the exception error was logged
-    EXPECT_TRUE(loggedMessage.find("Exception when sending Data messages") != std::string::npos);
-    EXPECT_TRUE(loggedMessage.find("Simulated send_binary exception in Data message") != std::string::npos);
+    EXPECT_EQ(result.status, IntegrityCheckStatus::NOT_CHECKED);
+    EXPECT_TRUE(result.stopped);
+    EXPECT_TRUE(result.mismatchUnconfirmed);
+    EXPECT_FALSE(result.managerNotReady);
 }
 
-// Tests for clearInMemoryData
-TEST_F(AgentSyncProtocolTest, ClearInMemoryDataWithEmptyData)
+// requiresFullSync() on a real queue, so the mismatch progress outlives the protocol instance.
+class AgentSyncProtocolIntegrityProgressTest : public AgentSyncProtocolTest
 {
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
+    protected:
+        void SetUp() override
         {
-            return 0;
+            AgentSyncProtocolTest::SetUp();
+            dbPath = (std::filesystem::temp_directory_path() /
+                      ("asp_integrity_progress_" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".db"))
+                     .string();
+            restart();
         }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
 
-    // Clear empty in-memory data should not throw
-    EXPECT_NO_THROW(protocol->clearInMemoryData());
+        void TearDown() override
+        {
+            protocol.reset();
+            queue.reset();
+
+            std::filesystem::remove(dbPath);
+            std::filesystem::remove(dbPath + "-wal");
+            std::filesystem::remove(dbPath + "-shm");
+
+            AgentSyncProtocolTest::TearDown();
+        }
+
+        /// Replaces the queue and the protocol with new ones on the same database.
+        void restart()
+        {
+            protocol.reset();
+            queue.reset();
+            queue = std::make_shared<PersistentQueue>(dbPath, logger);
+            protocol = std::make_unique<AgentSyncProtocol>("test_module", dbPath, logger, queue, mockSyncTransport);
+        }
+
+        /// Answers every session sent from @p sentBefore on with @p httpCode until @p done is set.
+        /// Stops the protocol and fails the test if that takes more than 10 s.
+        void answerEverySessionUntil(int httpCode, const std::atomic<bool>& done, int sentBefore)
+        {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            int answered = sentBefore;
+
+            while (!done)
+            {
+                if (std::chrono::steady_clock::now() > deadline)
+                {
+                    ADD_FAILURE() << "The protocol did not return within 10 s";
+                    protocol->stop();
+                    return;
+                }
+
+                if (mockSyncTransport->sendCount() > answered)
+                {
+                    ++answered;
+                    feedHttpResult(httpCode);
+                    continue;
+                }
+
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+
+        /// Runs requiresFullSync() answering every session it sends with @p httpCode.
+        /// @return The result and the number of sessions sent.
+        std::pair<IntegrityCheckResult, int> checkAnsweringEverySession(int httpCode)
+        {
+            const int sentBefore = mockSyncTransport->sendCount();
+            std::atomic<bool> done {false};
+            IntegrityCheckResult result;
+
+            std::thread checkThread([this, &done, &result]()
+            {
+                result = protocol->requiresFullSync(INDEX, "checksum");
+                done = true;
+            });
+
+            answerEverySessionUntil(httpCode, done, sentBefore);
+            checkThread.join();
+            return {result, mockSyncTransport->sendCount() - sentBefore};
+        }
+
+        static int64_t nowMs()
+        {
+            return std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch()).count();
+        }
+
+        static constexpr auto INDEX = "test_index";
+        std::string dbPath;
+        std::shared_ptr<PersistentQueue> queue;
+        LoggerFunc logger = [](modules_log_level_t, const std::string&) {};
+};
+
+TEST_F(AgentSyncProtocolIntegrityProgressTest, ResumesMismatchConfirmationAfterRestart)
+{
+    // The first instance gets one 409 and stops while confirming it.
+    IntegrityCheckResult first;
+    std::thread checkThread([this, &first]()
+    {
+        first = protocol->requiresFullSync(INDEX, "checksum");
+    });
+
+    ASSERT_TRUE(mockSyncTransport->waitForSession());
+    feedHttpResult(409);
+    protocol->stop();
+    checkThread.join();
+
+    EXPECT_EQ(first.status, IntegrityCheckStatus::NOT_CHECKED);
+    EXPECT_TRUE(first.mismatchUnconfirmed);
+    const auto stored = queue->getIntegrityProgress(INDEX);
+    ASSERT_TRUE(stored.has_value());
+    EXPECT_EQ(stored->mismatches, 1u);
+
+    // After the restart, the 409 already reported counts: four more confirm the mismatch.
+    restart();
+    const auto [result, sessions] = checkAnsweringEverySession(409);
+
+    EXPECT_EQ(result.status, IntegrityCheckStatus::MISMATCH);
+    EXPECT_EQ(sessions, 4);
+
+    // The mismatches stay stored until the index is cleaned.
+    const auto kept = queue->getIntegrityProgress(INDEX);
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_EQ(kept->mismatches, 4u);
 }
 
-TEST_F(AgentSyncProtocolTest, ClearInMemoryDataWithData)
+TEST_F(AgentSyncProtocolIntegrityProgressTest, RetriesAnInterruptedRecoveryAfterOneMismatch)
 {
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    const auto confirmed = checkAnsweringEverySession(409);
+    ASSERT_EQ(confirmed.first.status, IntegrityCheckStatus::MISMATCH);
+    ASSERT_EQ(confirmed.second, 5);
 
-    // Add some in-memory data
-    protocol->persistDifferenceInMemory("memory_id_1", Operation::CREATE, "memory_index_1", "memory_data_1", 1);
-    protocol->persistDifferenceInMemory("memory_id_2", Operation::MODIFY, "memory_index_2", "memory_data_2", 2);
-    protocol->persistDifferenceInMemory("memory_id_3", Operation::DELETE_, "memory_index_3", "memory_data_3", 3);
+    // The process stops before the recovery cleans the index: one 409 confirms it again.
+    restart();
+    const auto [result, sessions] = checkAnsweringEverySession(409);
 
-    // Clear in-memory data should not throw
-    EXPECT_NO_THROW(protocol->clearInMemoryData());
+    EXPECT_EQ(result.status, IntegrityCheckStatus::MISMATCH);
+    EXPECT_EQ(sessions, 1);
 }
 
-TEST_F(AgentSyncProtocolTest, ClearInMemoryDataAfterFailedFullSync)
+TEST_F(AgentSyncProtocolIntegrityProgressTest, ConfirmedMismatchRenewsTheStoredTimestamp)
 {
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    const auto halfHourAgo = nowMs() - 30 * 60 * 1000;
+    queue->setIntegrityProgress(INDEX, {.mismatches = 4, .lastMismatchMs = halfHourAgo});
 
-    // Add some in-memory data
-    protocol->persistDifferenceInMemory("memory_id_1", Operation::CREATE, "memory_index_1", "memory_data_1", 1);
-    protocol->persistDifferenceInMemory("memory_id_2", Operation::MODIFY, "memory_index_2", "memory_data_2", 2);
+    const auto [result, sessions] = checkAnsweringEverySession(409);
 
-    // Expect NO calls to database methods since FULL mode uses in-memory data
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .Times(0);
-    EXPECT_CALL(*mockQueue, resetSyncingItems())
-    .Times(0);
+    EXPECT_EQ(result.status, IntegrityCheckStatus::MISMATCH);
+    EXPECT_EQ(sessions, 1);
 
-    // Simulate synchronization failure (timeout)
-    SyncModuleResult result = protocol->synchronizeModule(
-                      Mode::FULL
-                  );
-
-    EXPECT_FALSE(result.success);  // Should fail due to timeout
-    EXPECT_EQ(result.failureReason, "Timed out waiting for manager response to Start message.");
-
-    // Clear in-memory data after failed sync
-    EXPECT_NO_THROW(protocol->clearInMemoryData());
-
-    // Verify data is cleared by attempting to add new data and sync with empty state
-    protocol->persistDifferenceInMemory("memory_id_3", Operation::CREATE, "memory_index_3", "memory_data_3", 3);
-
-    // This should work without issues
-    EXPECT_NO_THROW(protocol->clearInMemoryData());
+    // The TTL counts from the 409 that confirmed it, not from the one before.
+    const auto kept = queue->getIntegrityProgress(INDEX);
+    ASSERT_TRUE(kept.has_value());
+    EXPECT_EQ(kept->mismatches, 4u);
+    EXPECT_GT(kept->lastMismatchMs, halfHourAgo + 60 * 1000);
 }
 
-TEST_F(AgentSyncProtocolTest, ClearInMemoryDataMultipleTimes)
+TEST_F(AgentSyncProtocolIntegrityProgressTest, ClearsMismatchProgressWhenTheIndexIsCleaned)
 {
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
+    queue->setIntegrityProgress(INDEX, {.mismatches = 4, .lastMismatchMs = nowMs() - 60000});
+    queue->setIntegrityProgress("other_index", {.mismatches = 2, .lastMismatchMs = nowMs() - 60000});
+
+    const int sentBefore = mockSyncTransport->sendCount();
+    std::atomic<bool> done {false};
+    SyncModuleResult result;
+
+    std::thread cleanThread([this, &done, &result]()
     {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+        result = protocol->notifyDataClean({INDEX});
+        done = true;
+    });
 
-    // Add data and clear multiple times
-    protocol->persistDifferenceInMemory("memory_id_1", Operation::CREATE, "memory_index_1", "memory_data_1", 1);
-    EXPECT_NO_THROW(protocol->clearInMemoryData());
+    answerEverySessionUntil(200, done, sentBefore);
+    cleanThread.join();
 
-    protocol->persistDifferenceInMemory("memory_id_2", Operation::MODIFY, "memory_index_2", "memory_data_2", 2);
-    EXPECT_NO_THROW(protocol->clearInMemoryData());
+    EXPECT_TRUE(result.success);
+    EXPECT_FALSE(queue->getIntegrityProgress(INDEX).has_value());
+    EXPECT_TRUE(queue->getIntegrityProgress("other_index").has_value());
+}
 
-    protocol->persistDifferenceInMemory("memory_id_3", Operation::DELETE_, "memory_index_3", "memory_data_3", 3);
-    EXPECT_NO_THROW(protocol->clearInMemoryData());
+TEST_F(AgentSyncProtocolIntegrityProgressTest, ClearIntegrityProgressRemovesOnlyThatIndex)
+{
+    queue->setIntegrityProgress(INDEX, {.mismatches = 4, .lastMismatchMs = nowMs() - 60000});
+    queue->setIntegrityProgress("other_index", {.mismatches = 2, .lastMismatchMs = nowMs() - 60000});
 
-    // Clear on already empty data
-    EXPECT_NO_THROW(protocol->clearInMemoryData());
+    protocol->clearIntegrityProgress(INDEX);
+
+    EXPECT_FALSE(queue->getIntegrityProgress(INDEX).has_value());
+    EXPECT_TRUE(queue->getIntegrityProgress("other_index").has_value());
+}
+
+TEST_F(AgentSyncProtocolIntegrityProgressTest, DiscardsAnOutOfRangeMismatchCount)
+{
+    queue->setIntegrityProgress(INDEX, {.mismatches = 5, .lastMismatchMs = nowMs() - 60000});
+
+    const auto [result, sessions] = checkAnsweringEverySession(409);
+
+    EXPECT_EQ(result.status, IntegrityCheckStatus::MISMATCH);
+    EXPECT_EQ(sessions, 5);
+}
+
+TEST_F(AgentSyncProtocolIntegrityProgressTest, ClearsMismatchProgressWhenTheChecksumMatches)
+{
+    queue->setIntegrityProgress(INDEX, {.mismatches = 3, .lastMismatchMs = nowMs() - 60000});
+
+    const auto [result, sessions] = checkAnsweringEverySession(200);
+
+    EXPECT_EQ(result.status, IntegrityCheckStatus::VALID);
+    EXPECT_EQ(sessions, 1);
+    EXPECT_FALSE(queue->getIntegrityProgress(INDEX).has_value());
+}
+
+TEST_F(AgentSyncProtocolIntegrityProgressTest, KeepsMismatchProgressWhenTheCheckCannotRun)
+{
+    // A 503 says nothing about the checksum, so the mismatches already reported still count.
+    queue->setIntegrityProgress(INDEX, {.mismatches = 2, .lastMismatchMs = nowMs() - 60000});
+
+    const auto [result, sessions] = checkAnsweringEverySession(503);
+
+    EXPECT_EQ(result.status, IntegrityCheckStatus::NOT_CHECKED);
+    EXPECT_TRUE(result.mismatchUnconfirmed);
+    EXPECT_EQ(sessions, 1);
+    const auto stored = queue->getIntegrityProgress(INDEX);
+    ASSERT_TRUE(stored.has_value());
+    EXPECT_EQ(stored->mismatches, 2u);
+}
+
+TEST_F(AgentSyncProtocolIntegrityProgressTest, StartsOverWhenTheMismatchProgressExpired)
+{
+    queue->setIntegrityProgress(INDEX, {.mismatches = 4, .lastMismatchMs = nowMs() - 2 * 3600 * 1000});
+
+    const auto [result, sessions] = checkAnsweringEverySession(409);
+
+    EXPECT_EQ(result.status, IntegrityCheckStatus::MISMATCH);
+    EXPECT_EQ(sessions, 5);
+}
+
+TEST_F(AgentSyncProtocolIntegrityProgressTest, StartsOverWhenTheMismatchProgressIsInTheFuture)
+{
+    queue->setIntegrityProgress(INDEX, {.mismatches = 4, .lastMismatchMs = nowMs() + 3600 * 1000});
+
+    const auto [result, sessions] = checkAnsweringEverySession(409);
+
+    EXPECT_EQ(result.status, IntegrityCheckStatus::MISMATCH);
+    EXPECT_EQ(sessions, 5);
 }
 
 // Tests for synchronizeMetadataOrGroups
 TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithMetadataDeltaMode)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Expect NO calls to fetchAndMarkForSync since metadata/groups mode doesn't send data items
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .Times(0);
 
     // Start synchronizeMetadataOrGroups in a separate thread
@@ -3324,10 +2826,10 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithMetadataDeltaMode)
     {
         std::vector<std::string> testIndices = {"test-index-1", "test-index-2"};
         SyncModuleResult result = protocol->synchronizeMetadataOrGroups(
-                          Mode::METADATA_DELTA,
-                          testIndices,
-                          12345 // globalVersion
-                      );
+                                      Mode::METADATA_DELTA,
+                                      testIndices,
+                                      12345 // globalVersion
+                                  );
         EXPECT_TRUE(result.success);
     });
 
@@ -3335,39 +2837,12 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithMetadataDeltaMode)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for end message
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 }
@@ -3375,19 +2850,11 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithMetadataDeltaMode)
 TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithMetadataCheckMode)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Expect NO calls to fetchAndMarkForSync since metadata/groups mode doesn't send data items
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .Times(0);
 
     // Start synchronizeMetadataOrGroups in a separate thread
@@ -3395,10 +2862,10 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithMetadataCheckMode)
     {
         std::vector<std::string> testIndices = {"test-index-1", "test-index-2"};
         SyncModuleResult result = protocol->synchronizeMetadataOrGroups(
-                          Mode::METADATA_CHECK,
-                          testIndices,
-                          12345 // globalVersion
-                      );
+                                      Mode::METADATA_CHECK,
+                                      testIndices,
+                                      12345 // globalVersion
+                                  );
         EXPECT_TRUE(result.success);
     });
 
@@ -3406,39 +2873,12 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithMetadataCheckMode)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for end message
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 }
@@ -3446,19 +2886,11 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithMetadataCheckMode)
 TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithGroupDeltaMode)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Expect NO calls to fetchAndMarkForSync since metadata/groups mode doesn't send data items
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .Times(0);
 
     // Start synchronizeMetadataOrGroups in a separate thread
@@ -3466,10 +2898,10 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithGroupDeltaMode)
     {
         std::vector<std::string> testIndices = {"test-index-1", "test-index-2"};
         SyncModuleResult result = protocol->synchronizeMetadataOrGroups(
-                          Mode::GROUP_DELTA,
-                          testIndices,
-                          12345 // globalVersion
-                      );
+                                      Mode::GROUP_DELTA,
+                                      testIndices,
+                                      12345 // globalVersion
+                                  );
         EXPECT_TRUE(result.success);
     });
 
@@ -3477,39 +2909,12 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithGroupDeltaMode)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for end message
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 }
@@ -3517,19 +2922,11 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithGroupDeltaMode)
 TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithGroupCheckMode)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Expect NO calls to fetchAndMarkForSync since metadata/groups mode doesn't send data items
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .Times(0);
 
     // Start synchronizeMetadataOrGroups in a separate thread
@@ -3537,10 +2934,10 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithGroupCheckMode)
     {
         std::vector<std::string> testIndices = {"test-index-1", "test-index-2"};
         SyncModuleResult result = protocol->synchronizeMetadataOrGroups(
-                          Mode::GROUP_CHECK,
-                          testIndices,
-                          12345 // globalVersion
-                      );
+                                      Mode::GROUP_CHECK,
+                                      testIndices,
+                                      12345 // globalVersion
+                                  );
         EXPECT_TRUE(result.success);
     });
 
@@ -3548,39 +2945,12 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithGroupCheckMode)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for end message
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 }
@@ -3588,179 +2958,84 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithGroupCheckMode)
 TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithInvalidMode)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Try with Mode::DELTA (not allowed for synchronizeMetadataOrGroups)
     std::vector<std::string> testIndices = {"test-index-1", "test-index-2"};
     SyncModuleResult result = protocol->synchronizeMetadataOrGroups(
-                      Mode::DELTA,
-                      testIndices,
-                      12345 // globalVersion
-                  );
+                                  Mode::DELTA,
+                                  testIndices,
+                                  12345 // globalVersion
+                              );
 
     EXPECT_FALSE(result.success);
 }
 
-TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithFailedQueueStart)
+TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsTransportUnavailable)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions failingStartMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return -1; }, // Fail to start queue
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingStartMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+    mockSyncTransport->setAvailable(false);
 
     std::vector<std::string> testIndices = {"test-index-1", "test-index-2"};
     SyncModuleResult result = protocol->synchronizeMetadataOrGroups(
-                      Mode::METADATA_DELTA,
-                      testIndices,
-                      12345 // globalVersion
-                  );
+                                  Mode::METADATA_DELTA,
+                                  testIndices,
+                                  12345 // globalVersion
+                              );
 
     EXPECT_FALSE(result.success);
-    EXPECT_EQ(result.failureReason, "Failed to open the local message queue.");
+    EXPECT_EQ(result.failureReason, "Failed to reach the sync intake socket.");
     // No stop was requested, so the failure must not be flagged as shutdown-induced.
     EXPECT_FALSE(result.stopped);
 }
 
-TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsStartAckTimeout)
+TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsSessionTimeout)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Don't send any response, causing timeout
     std::vector<std::string> testIndices = {"test-index-1", "test-index-2"};
     SyncModuleResult result = protocol->synchronizeMetadataOrGroups(
-                      Mode::METADATA_CHECK,
-                      testIndices,
-                      12345 // globalVersion
-                  );
+                                  Mode::METADATA_CHECK,
+                                  testIndices,
+                                  12345 // globalVersion
+                              );
 
     EXPECT_FALSE(result.success);
-    EXPECT_EQ(result.failureReason, "Timed out waiting for manager response to Start message.");
+    EXPECT_EQ(result.failureReason, "Timed out waiting for manager response.");
 }
 
 TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsEndAckTimeout)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Start synchronizeMetadataOrGroups in a separate thread
     std::thread syncThread([this]()
     {
         std::vector<std::string> testIndices = {"test-index-1", "test-index-2"};
         SyncModuleResult result = protocol->synchronizeMetadataOrGroups(
-                          Mode::GROUP_DELTA,
-                          testIndices,
-                          12345 // globalVersion
-                      );
+                                      Mode::GROUP_DELTA,
+                                      testIndices,
+                                      12345 // globalVersion
+                                  );
         EXPECT_FALSE(result.success);
-        EXPECT_EQ(result.failureReason, "Timed out waiting for manager response to End message.");
+        EXPECT_EQ(result.failureReason, "Timed out waiting for manager response.");
     });
 
     // Wait for start message
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // Send StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Don't send EndAck, causing timeout
-
-    syncThread.join();
-}
-
-TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithStartAckError)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    // Start synchronizeMetadataOrGroups in a separate thread
-    std::thread syncThread([this]()
-    {
-        std::vector<std::string> testIndices = {"test-index-1", "test-index-2"};
-        SyncModuleResult result = protocol->synchronizeMetadataOrGroups(
-                          Mode::METADATA_DELTA,
-                          testIndices,
-                          12345 // globalVersion
-                      );
-        EXPECT_FALSE(result.success);
-        EXPECT_EQ(result.failureReason, "Manager sent an unexpected or invalid response.");
-    });
-
-    // Wait for start message
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // StartAck with Error status
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Error);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     syncThread.join();
 }
@@ -3768,26 +3043,18 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithStartAckError)
 TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithEndAckError)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Start synchronizeMetadataOrGroups in a separate thread
     std::thread syncThread([this]()
     {
         std::vector<std::string> testIndices = {"test-index-1", "test-index-2"};
         SyncModuleResult result = protocol->synchronizeMetadataOrGroups(
-                          Mode::GROUP_CHECK,
-                          testIndices,
-                          12345 // globalVersion
-                      );
+                                      Mode::GROUP_CHECK,
+                                      testIndices,
+                                      12345 // globalVersion
+                                  );
         EXPECT_FALSE(result.success);
     });
 
@@ -3795,39 +3062,12 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithEndAckError)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for end message
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck with Error status
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Error);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(500);  // was Status::Error
 
     syncThread.join();
 }
@@ -3836,16 +3076,8 @@ TEST_F(AgentSyncProtocolTest, SynchronizeMetadataOrGroupsWithEndAckError)
 TEST_F(AgentSyncProtocolTest, DeleteDatabaseCallsQueueDeleteDatabase)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     EXPECT_CALL(*mockQueue, deleteDatabase())
     .Times(1);
@@ -3856,14 +3088,6 @@ TEST_F(AgentSyncProtocolTest, DeleteDatabaseCallsQueueDeleteDatabase)
 TEST_F(AgentSyncProtocolTest, DeleteDatabaseThrowsOnQueueError)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     bool errorLogged = false;
     std::string loggedMessage;
@@ -3876,7 +3100,7 @@ TEST_F(AgentSyncProtocolTest, DeleteDatabaseThrowsOnQueueError)
         }
     };
 
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     EXPECT_CALL(*mockQueue, deleteDatabase())
     .WillOnce(::testing::Throw(std::runtime_error("Database deletion failed")));
@@ -3890,16 +3114,8 @@ TEST_F(AgentSyncProtocolTest, DeleteDatabaseThrowsOnQueueError)
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanWithEmptyIndices)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> emptyIndices;
 
@@ -3907,25 +3123,16 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanWithEmptyIndices)
     EXPECT_CALL(*mockQueue, clearItemsByIndex(_))
     .Times(0);
 
-    bool result = protocol->notifyDataClean(emptyIndices);
+    SyncModuleResult result = protocol->notifyDataClean(emptyIndices);
 
-    EXPECT_FALSE(result); // Should fail with empty indices
+    EXPECT_FALSE(result.success); // Should fail with empty indices
 }
 
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanNoQueueAvailable)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions failingStartMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return -1; }, // Queue start fails
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingStartMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1", "test_index_2"};
 
@@ -3933,25 +3140,16 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanNoQueueAvailable)
     EXPECT_CALL(*mockQueue, clearItemsByIndex(_))
     .Times(0);
 
-    bool result = protocol->notifyDataClean(indices);
+    SyncModuleResult result = protocol->notifyDataClean(indices);
 
-    EXPECT_FALSE(result);
+    EXPECT_FALSE(result.success);
 }
 
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanSendStartFails)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions failingSendMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return -1; // Send fails
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingSendMqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1", "test_index_2"};
 
@@ -3959,24 +3157,16 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanSendStartFails)
     EXPECT_CALL(*mockQueue, clearItemsByIndex(_))
     .Times(0);
 
-    bool result = protocol->notifyDataClean(indices);
+    SyncModuleResult result = protocol->notifyDataClean(indices);
 
-    EXPECT_FALSE(result);
+    EXPECT_FALSE(result.success);
 }
 
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanStartAckTimeout)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1"};
 
@@ -3984,24 +3174,160 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanStartAckTimeout)
     EXPECT_CALL(*mockQueue, clearItemsByIndex(_))
     .Times(0);
 
-    bool result = protocol->notifyDataClean(indices);
+    SyncModuleResult result = protocol->notifyDataClean(indices);
 
-    EXPECT_FALSE(result); // Should fail due to timeout
+    EXPECT_FALSE(result.success); // Should fail due to timeout
+}
+
+// notifyDataClean() reports the same manager-not-ready detail synchronizeModule() does, so a
+// caller can tell a transient post-restart hiccup apart from a real failure instead of only getting
+// a bare bool. Passing trackConsecutiveFailures=true feeds the same streak synchronizeModule() uses
+// for its own tolerance window. (#38579)
+TEST_F(AgentSyncProtocolTest, NotifyDataCleanResultReportsManagerNotReadyOnStartAckTimeout)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<std::string> indices = {"test_index_1"};
+
+    // Should not call clearItemsByIndex when StartAck times out
+    EXPECT_CALL(*mockQueue, clearItemsByIndex(_))
+    .Times(0);
+
+    SyncModuleResult result = protocol->notifyDataClean(indices, Option::SYNC, true);
+
+    EXPECT_FALSE(result.success);
+    EXPECT_TRUE(result.managerNotReady);
+    EXPECT_EQ(result.consecutiveFailures, 1u);
+}
+
+// Without opting in, a notifyDataClean() failure must NOT touch the streak
+// synchronizeModule() relies on: an ad hoc DataClean call (e.g. policy-removal cleanup) is not
+// part of the periodic sync cycle and must not skew its tolerance window. (#38579)
+TEST_F(AgentSyncProtocolTest, NotifyDataCleanResultDoesNotTrackFailuresByDefault)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<std::string> indices = {"test_index_1"};
+
+    EXPECT_CALL(*mockQueue, clearItemsByIndex(_))
+    .Times(0);
+
+    SyncModuleResult untracked = protocol->notifyDataClean(indices);
+    EXPECT_FALSE(untracked.success);
+    EXPECT_TRUE(untracked.managerNotReady);
+    EXPECT_EQ(untracked.consecutiveFailures, 0u);
+
+    // A later opted-in call must start its own streak at 1, unaffected by the untracked call above.
+    SyncModuleResult tracked = protocol->notifyDataClean(indices, Option::SYNC, true);
+    EXPECT_FALSE(tracked.success);
+    EXPECT_TRUE(tracked.managerNotReady);
+    EXPECT_EQ(tracked.consecutiveFailures, 1u);
+}
+
+// Companion to SynchronizeModuleTransportFailureReportsLocalTransportUnavailable: notifyDataClean()
+// hits the same checkStatus() gate, so an unreachable local sync intake must be classified the same way
+// -- localTransportUnavailable, not managerNotReady. Unlike synchronizeModule()/
+// synchronizeMetadataOrGroups() (always a periodic-cycle call), notifyDataClean() also has ad hoc
+// callers, so growing this streak requires the same trackConsecutiveFailures opt-in the manager-facing
+// streak already needed -- an ad hoc caller's transport failures must not pump up the same shared
+// counter a periodic cycle relies on for its own tolerance decision. (#38579)
+TEST_F(AgentSyncProtocolTest, NotifyDataCleanResultTransportFailureReportsLocalTransportUnavailable)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+    mockSyncTransport->setAvailable(false);
+
+    std::vector<std::string> indices = {"test_index_1"};
+
+    SyncModuleResult first = protocol->notifyDataClean(indices, Option::SYNC, true);
+    EXPECT_FALSE(first.success);
+    EXPECT_FALSE(first.managerNotReady);
+    EXPECT_TRUE(first.localTransportUnavailable);
+    EXPECT_EQ(first.consecutiveFailures, 1u);
+
+    SyncModuleResult second = protocol->notifyDataClean(indices, Option::SYNC, true);
+    EXPECT_TRUE(second.localTransportUnavailable);
+    EXPECT_EQ(second.consecutiveFailures, 2u);
+}
+
+// Without opting in, a transport-failure streak must NOT grow either -- same requirement as
+// NotifyDataCleanResultDoesNotTrackFailuresByDefault, but for the local-transport streak instead of
+// the manager-facing one. (#38579, review follow-up: trackLocalTransportFailure() was still called
+// unconditionally here, so an untracked call could inflate the shared streak a periodic cycle relies
+// on for its own tolerance decision.)
+TEST_F(AgentSyncProtocolTest, NotifyDataCleanResultDoesNotTrackLocalTransportFailuresByDefault)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+    mockSyncTransport->setAvailable(false);
+
+    std::vector<std::string> indices = {"test_index_1"};
+
+    SyncModuleResult untracked = protocol->notifyDataClean(indices);
+    EXPECT_FALSE(untracked.success);
+    EXPECT_TRUE(untracked.localTransportUnavailable);
+    EXPECT_EQ(untracked.consecutiveFailures, 0u);
+
+    // A later opted-in call must start its own streak at 1, unaffected by the untracked call above.
+    SyncModuleResult tracked = protocol->notifyDataClean(indices, Option::SYNC, true);
+    EXPECT_TRUE(tracked.localTransportUnavailable);
+    EXPECT_EQ(tracked.consecutiveFailures, 1u);
+}
+
+// A notifyDataClean() call that reaches past checkStatus() must reset the local-transport
+// streak, same as synchronizeModule()/synchronizeMetadataOrGroups() do -- otherwise a later
+// transport failure would report an inflated streak carried over from before the local socket
+// recovered. Deliberately exercises the reset with an UNTRACKED (trackConsecutiveFailures=false,
+// the default) success call: unlike the increment, the reset is never gated by that flag, because
+// checkStatus() succeeding is an objective fact about the instance -- true regardless of which
+// caller happened to observe it -- not something that should depend on whether that particular
+// caller opted into the periodic-cycle streak. (#38579)
+TEST_F(AgentSyncProtocolTest, NotifyDataCleanResultResetsLocalTransportStreakOnceReachable)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::vector<std::string> indices = {"test_index_1"};
+
+    mockSyncTransport->setAvailable(false);
+    SyncModuleResult first = protocol->notifyDataClean(indices, Option::SYNC, true);
+    EXPECT_TRUE(first.localTransportUnavailable);
+    EXPECT_EQ(first.consecutiveFailures, 1u);
+
+    mockSyncTransport->setAvailable(true);
+    EXPECT_CALL(*mockQueue, clearItemsByIndex("test_index_1"))
+    .Times(1);
+
+    std::thread syncThread([this, &indices]()
+    {
+        // Untracked on purpose -- see the test-level comment above.
+        SyncModuleResult successResult = protocol->notifyDataClean(indices);
+        EXPECT_TRUE(successResult.success);
+    });
+
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    feedHttpResult(200);
+    syncThread.join();
+
+    mockSyncTransport->setAvailable(false);
+    SyncModuleResult afterReset = protocol->notifyDataClean(indices, Option::SYNC, true);
+    EXPECT_TRUE(afterReset.localTransportUnavailable);
+    EXPECT_EQ(afterReset.consecutiveFailures, 1u);
 }
 
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanStartAckError)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1"};
 
@@ -4012,28 +3338,13 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanStartAckError)
     // Start synchronization in background
     std::thread syncThread([this, &indices]()
     {
-        bool result = protocol->notifyDataClean(indices);
-        EXPECT_FALSE(result); // Should fail due to manager error
+        SyncModuleResult result = protocol->notifyDataClean(indices);
+        EXPECT_FALSE(result.success); // Should fail due to manager error
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // Send StartAck with ERROR status
-    flatbuffers::FlatBufferBuilder builder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Error);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto message = Wazuh::SyncSchema::CreateMessage(
-                       builder,
-                       Wazuh::SyncSchema::MessageType::StartAck,
-                       startAckOffset.Union());
-    builder.Finish(message);
-
-    const uint8_t* buffer = builder.GetBufferPointer();
-    protocol->parseResponseBuffer(buffer, builder.GetSize());
 
     syncThread.join();
 }
@@ -4041,16 +3352,8 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanStartAckError)
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanEndAckTimeout)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1"};
 
@@ -4061,28 +3364,13 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanEndAckTimeout)
     // Start synchronization in background
     std::thread syncThread([this, &indices]()
     {
-        bool result = protocol->notifyDataClean(indices);
-        EXPECT_FALSE(result); // Should fail due to timeout
+        SyncModuleResult result = protocol->notifyDataClean(indices);
+        EXPECT_FALSE(result.success); // Should fail due to timeout
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // Send StartAck with OK status
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for data messages
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
@@ -4094,16 +3382,8 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanEndAckTimeout)
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanEndAckError)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1"};
 
@@ -4114,47 +3394,19 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanEndAckError)
     // Start synchronization in background
     std::thread syncThread([this, &indices]()
     {
-        bool result = protocol->notifyDataClean(indices);
-        EXPECT_FALSE(result); // Should fail due to manager error
+        SyncModuleResult result = protocol->notifyDataClean(indices);
+        EXPECT_FALSE(result.success); // Should fail due to manager error
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // Send StartAck with OK status
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for data messages
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // Send EndAck with ERROR status
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Error);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(500);  // was Status::Error
 
     syncThread.join();
 }
@@ -4162,16 +3414,8 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanEndAckError)
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanClearItemsByIndexThrows)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1"};
 
@@ -4182,47 +3426,19 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanClearItemsByIndexThrows)
     // Start synchronization in background
     std::thread syncThread([this, &indices]()
     {
-        bool result = protocol->notifyDataClean(indices);
-        EXPECT_FALSE(result); // Should fail due to clearItemsByIndex exception
+        SyncModuleResult result = protocol->notifyDataClean(indices);
+        EXPECT_FALSE(result.success); // Should fail due to clearItemsByIndex exception
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // Send StartAck with OK status
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for data messages
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // Send EndAck with OK status
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 }
@@ -4230,16 +3446,8 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanClearItemsByIndexThrows)
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanSuccessWithSingleIndex)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1"};
 
@@ -4250,47 +3458,19 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanSuccessWithSingleIndex)
     // Start synchronization in background
     std::thread syncThread([this, &indices]()
     {
-        bool result = protocol->notifyDataClean(indices);
-        EXPECT_TRUE(result); // Should succeed
+        SyncModuleResult result = protocol->notifyDataClean(indices);
+        EXPECT_TRUE(result.success); // Should succeed
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // Send StartAck with OK status
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for data messages
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // Send EndAck with OK status
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 }
@@ -4298,16 +3478,8 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanSuccessWithSingleIndex)
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanSuccessWithMultipleIndices)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1", "test_index_2", "test_index_3"};
 
@@ -4322,239 +3494,46 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanSuccessWithMultipleIndices)
     // Start synchronization in background
     std::thread syncThread([this, &indices]()
     {
-        bool result = protocol->notifyDataClean(indices);
-        EXPECT_TRUE(result); // Should succeed
+        SyncModuleResult result = protocol->notifyDataClean(indices);
+        EXPECT_TRUE(result.success); // Should succeed
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     // Send StartAck with OK status
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for data messages
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // Send EndAck with OK status
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder,
-                          Wazuh::SyncSchema::MessageType::EndAck,
-                          endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 }
 
-TEST_F(AgentSyncProtocolTest, NotifyDataCleanSendDataCleanMessagesException)
+TEST_F(AgentSyncProtocolTest, NotifyDataCleanNoAnswerLeavesDatabaseUntouched)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    // Create a custom MQ_Functions that will cause an exception during data clean message sending
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void* data, size_t size, const char*, char)
-        {
-            (void)data; // Suppress unused parameter warning
-            (void)size; // Suppress unused parameter warning
-            // Allow StartAck to succeed, but fail on DataClean messages
-            static int callCount = 0;
-            callCount++;
-
-            if (callCount == 1)
-            {
-                // First call is Start message - let it succeed
-                return 1;
-            }
-            else
-            {
-                // Subsequent calls are DataClean messages - simulate an exception
-                // This will trigger the catch block in sendDataCleanMessages
-                throw std::bad_alloc(); // Simulate memory allocation failure
-            }
-        }
-    };
-
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1"};
 
-    // Should not call clearItemsByIndex when sendDataCleanMessages throws
+    // The manager never answers the session, so the local database must stay untouched.
     EXPECT_CALL(*mockQueue, clearItemsByIndex(_))
     .Times(0);
 
     // Start synchronization in background
     std::thread syncThread([this, &indices]()
     {
-        bool result = protocol->notifyDataClean(indices);
-        EXPECT_FALSE(result); // Should fail due to exception in sendDataCleanMessages
+        SyncModuleResult result = protocol->notifyDataClean(indices);
+        EXPECT_FALSE(result.success); // Fails: no answer ever arrives.
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // Send StartAck with OK status to get past the start phase
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
-
-    // Wait for the exception to occur during DataClean message sending
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay * 2));
+    EXPECT_TRUE(mockSyncTransport->waitForSession());
 
     syncThread.join();
-}
-
-TEST_F(AgentSyncProtocolTest, SendChecksumMessageException)
-{
-    // Test that exceptions in sendChecksumMessage are properly caught and logged
-    // Uses requiresFullSync which calls sendChecksumMessage internally
-
-    mockQueue = std::make_shared<MockPersistentQueue>();
-
-    // Create protocol with throwing message queue function
-    static int callCount = 0;
-    callCount = 0; // Reset counter for this test
-
-    MQ_Functions throwingMq
-    {
-        .start = [](const char*, short, short) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char) -> int
-        {
-            callCount++;
-            // Always throw an exception to trigger the catch block
-            throw std::runtime_error("Simulated ChecksumModule message exception");
-        }
-    };
-
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    auto testProtocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", throwingMq, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps,
-                                                            mockQueue);
-
-    std::string index = "test_index";
-    std::string checksum = "test_checksum";
-
-    // This should trigger the exception and catch block through requiresFullSync
-    bool result = testProtocol->requiresFullSync(index, checksum);
-
-    // The method should return false when an exception occurs
-    EXPECT_FALSE(result);
-
-    // Verify the message sending function was called (causing the exception)
-    EXPECT_GT(callCount, 0);
-}
-
-TEST_F(AgentSyncProtocolTest, SendEndMessageException)
-{
-    // Test that exceptions in sendEndAndWaitAck are properly caught and logged
-    // Uses synchronizeModule which calls sendEndAndWaitAck internally
-
-    mockQueue = std::make_shared<MockPersistentQueue>();
-
-    // Create protocol with throwing message queue function that fails on End message
-    static int callCount = 0;
-    callCount = 0; // Reset counter for this test
-
-    MQ_Functions throwingMq
-    {
-        .start = [](const char*, short, short) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char) -> int
-        {
-            callCount++;
-            // Let Start and Data messages succeed, but throw on End message (3rd call)
-            if (callCount <= 2)
-            {
-                return 0; // Success for Start and Data messages
-            }
-            else
-            {
-                // Always throw an exception to trigger the catch block in sendEndAndWaitAck
-                throw std::runtime_error("Simulated End message exception");
-            }
-        }
-    };
-
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    auto testProtocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", throwingMq, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps,
-                                                            mockQueue);
-
-    // Set up mock data for synchronization
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
-    .WillOnce(testing::Return(testData));
-
-    // Start synchronization in background to trigger sendEndAndWaitAck
-    std::thread syncThread([&testProtocol, this]()
-    {
-        SyncModuleResult result = testProtocol->synchronizeModule(
-                          Mode::DELTA
-                      );
-        EXPECT_FALSE(result.success); // Should fail due to exception in sendEndAndWaitAck
-    });
-
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-
-    // Send StartAck with OK status to get past the start phase
-    flatbuffers::FlatBufferBuilder startBuilder;
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder,
-                            Wazuh::SyncSchema::MessageType::StartAck,
-                            startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    testProtocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
-
-    // Wait for the exception to occur during End message sending
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay * 3));
-
-    syncThread.join();
-
-    // Verify the message sending function was called enough times (Start, Data, End)
-    EXPECT_GT(callCount, 2);
 }
 
 // ============================================================================
@@ -4563,35 +3542,17 @@ TEST_F(AgentSyncProtocolTest, SendEndMessageException)
 
 TEST_F(AgentSyncProtocolTest, ConstructionWithoutDbPathSuccess)
 {
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
 
     // Construct without dbPath
     EXPECT_NO_THROW(
     {
-        protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, mqFuncs, testLogger,
-                                                       std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout),
-                                                       retries, maxEps, nullptr);
+        protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, testLogger, nullptr, mockSyncTransport);
     });
 }
 
 TEST_F(AgentSyncProtocolTest, PersistDifferenceLogsErrorWithoutQueue)
 {
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     // Capture logger output
     std::string loggedMessage;
@@ -4603,9 +3564,7 @@ TEST_F(AgentSyncProtocolTest, PersistDifferenceLogsErrorWithoutQueue)
     };
 
     // Construct without dbPath and without queue
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, mqFuncs, testLogger,
-                                                   std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout),
-                                                   retries, maxEps, nullptr);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, testLogger, nullptr, mockSyncTransport);
 
     // persistDifference should log error when no queue is available
     protocol->persistDifference("id1", Operation::CREATE, "index1", "data1", 1);
@@ -4618,14 +3577,6 @@ TEST_F(AgentSyncProtocolTest, PersistDifferenceLogsErrorWithoutQueue)
 
 TEST_F(AgentSyncProtocolTest, DeltaModeSyncLogsErrorWithoutQueue)
 {
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     // Capture logger output
     std::string loggedMessage;
@@ -4637,29 +3588,19 @@ TEST_F(AgentSyncProtocolTest, DeltaModeSyncLogsErrorWithoutQueue)
     };
 
     // Construct without dbPath
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, mqFuncs, testLogger,
-                                                   std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout),
-                                                   retries, maxEps, nullptr);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, testLogger, nullptr, mockSyncTransport);
 
     // DELTA mode should return false and log error when no queue is available
     SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
 
     EXPECT_FALSE(result.success);
     EXPECT_EQ(loggedLevel, LOG_ERROR);
-    EXPECT_TRUE(loggedMessage.find("Failed to fetch items for sync") != std::string::npos);
+    EXPECT_TRUE(loggedMessage.find("Failed to initialize DELTA sync") != std::string::npos);
     EXPECT_TRUE(loggedMessage.find("requires a persistent queue") != std::string::npos);
 }
 
 TEST_F(AgentSyncProtocolTest, NotifyDataCleanLogsErrorWithoutQueue)
 {
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
 
     // Capture logger output
     std::vector<std::string> loggedMessages;
@@ -4671,51 +3612,25 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanLogsErrorWithoutQueue)
     };
 
     // Construct without dbPath
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, mqFuncs, testLogger, std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, nullptr);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, testLogger, nullptr, mockSyncTransport);
 
     std::vector<std::string> indices = {"test_index_1"};
 
     // Start synchronization in background
     std::thread syncThread([this, &indices]()
     {
-        bool result = protocol->notifyDataClean(indices);
-        EXPECT_FALSE(result); // Should fail due to clearItemsByIndex exception
+        SyncModuleResult result = protocol->notifyDataClean(indices);
+        EXPECT_FALSE(result.success); // Should fail due to clearItemsByIndex exception
     });
 
-    // Wait for start
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // Send StartAck with OK status
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder, Wazuh::SyncSchema::MessageType::StartAck, startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for DataClean to be sent
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // Send EndAck with OK status
-    flatbuffers::FlatBufferBuilder endBuilder;
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage = Wazuh::SyncSchema::CreateMessage(
-                          endBuilder, Wazuh::SyncSchema::MessageType::EndAck, endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    feedHttpResult(200);  // was Status::Ok
 
     syncThread.join();
 
@@ -4735,91 +3650,8 @@ TEST_F(AgentSyncProtocolTest, NotifyDataCleanLogsErrorWithoutQueue)
     EXPECT_TRUE(foundError);
 }
 
-TEST_F(AgentSyncProtocolTest, NotifyDataCleanWithReqRetSuccess)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 1; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 1;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module", ":memory:", mqFuncs, testLogger,
-                   std::chrono::seconds(0),
-                   std::chrono::seconds(min_timeout),
-                   retries, maxEps, mockQueue);
-
-    std::vector<std::string> indices = {"idx_a", "idx_b", "idx_c"};
-
-    EXPECT_CALL(*mockQueue, clearItemsByIndex("idx_a")).Times(1);
-    EXPECT_CALL(*mockQueue, clearItemsByIndex("idx_b")).Times(1);
-    EXPECT_CALL(*mockQueue, clearItemsByIndex("idx_c")).Times(1);
-
-    std::thread syncThread([this, &indices]()
-    {
-        bool result = protocol->notifyDataClean(indices);
-        EXPECT_TRUE(result);
-    });
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder b;
-        Wazuh::SyncSchema::StartAckBuilder sab(b);
-        sab.add_status(Wazuh::SyncSchema::Status::Ok);
-        sab.add_session(session);
-        auto off = sab.Finish();
-        auto msg = Wazuh::SyncSchema::CreateMessage(
-                       b, Wazuh::SyncSchema::MessageType::StartAck, off.Union());
-        b.Finish(msg);
-        protocol->parseResponseBuffer(b.GetBufferPointer(), b.GetSize());
-    }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder b;
-        std::vector<flatbuffers::Offset<Wazuh::SyncSchema::Pair>> ranges;
-        ranges.push_back(Wazuh::SyncSchema::CreatePair(b, 0, 2));
-        auto seqVec = b.CreateVector(ranges);
-        Wazuh::SyncSchema::ReqRetBuilder rb(b);
-        rb.add_session(session);
-        rb.add_seq(seqVec);
-        auto off = rb.Finish();
-        auto msg = Wazuh::SyncSchema::CreateMessage(
-                       b, Wazuh::SyncSchema::MessageType::ReqRet, off.Union());
-        b.Finish(msg);
-        protocol->parseResponseBuffer(b.GetBufferPointer(), b.GetSize());
-    }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder b;
-        Wazuh::SyncSchema::EndAckBuilder eab(b);
-        eab.add_status(Wazuh::SyncSchema::Status::Ok);
-        eab.add_session(session);
-        auto off = eab.Finish();
-        auto msg = Wazuh::SyncSchema::CreateMessage(
-                       b, Wazuh::SyncSchema::MessageType::EndAck, off.Union());
-        b.Finish(msg);
-        protocol->parseResponseBuffer(b.GetBufferPointer(), b.GetSize());
-    }
-
-    syncThread.join();
-}
-
 TEST_F(AgentSyncProtocolTest, DeleteDatabaseLogsErrorWithoutQueue)
 {
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     // Capture logger output
     std::string loggedMessage;
@@ -4831,9 +3663,7 @@ TEST_F(AgentSyncProtocolTest, DeleteDatabaseLogsErrorWithoutQueue)
     };
 
     // Construct without dbPath
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, mqFuncs, testLogger,
-                                                   std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout),
-                                                   retries, maxEps, nullptr);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, testLogger, nullptr, mockSyncTransport);
 
     // deleteDatabase should log error when no queue is available
     protocol->deleteDatabase();
@@ -4847,25 +3677,10 @@ TEST_F(AgentSyncProtocolTest, DeleteDatabaseLogsErrorWithoutQueue)
 TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckChecksumMismatch)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs = {.start = [](const char*, short int, short int) { return 0; },
-    .send_binary =
-        [](int, const void*, size_t, const char*, char)
-    {
-        return 0;
-    }
-                           };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&)
     {
     };
-    protocol = std::make_unique<AgentSyncProtocol>("test_module",
-                                                   ":memory:",
-                                                   mqFuncs,
-                                                   testLogger,
-                                                   std::chrono::seconds(syncEndDelay),
-                                                   std::chrono::seconds(max_timeout),
-                                                   retries,
-                                                   maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Enter in WaitingEndAck phase
     std::thread syncThread(
@@ -4876,7 +3691,7 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckChecksumMismatch)
             {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
         };
 
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync()).WillOnce(Return(testData));
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) ).WillOnce(Return(testData));
 
         SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA);
         EXPECT_FALSE(syncResult.success);
@@ -4886,37 +3701,293 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckChecksumMismatch)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder2;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder2(startBuilder2);
-    startAckBuilder2.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder2.add_session(session);
-    auto startAckOffset2 = startAckBuilder2.Finish();
-
-    auto startMessage2 = Wazuh::SyncSchema::CreateMessage(
-                             startBuilder2, Wazuh::SyncSchema::MessageType::StartAck, startAckOffset2.Union());
-    startBuilder2.Finish(startMessage2);
-
-    const uint8_t* startBuffer2 = startBuilder2.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer2, startBuilder2.GetSize());
 
     // Wait for WaitingEndAck phase
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck with ChecksumMismatch status
-    flatbuffers::FlatBufferBuilder endBuilder2;
+    bool response = feedHttpResult(409);  // was Status::ChecksumMismatch
 
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder2(endBuilder2);
-    endAckBuilder2.add_status(Wazuh::SyncSchema::Status::ChecksumMismatch); // Status ChecksumMismatch
-    endAckBuilder2.add_session(session);
-    auto endAckOffset2 = endAckBuilder2.Finish();
+    EXPECT_TRUE(response);
 
-    auto endMessage2 =
-        Wazuh::SyncSchema::CreateMessage(endBuilder2, Wazuh::SyncSchema::MessageType::EndAck, endAckOffset2.Union());
-    endBuilder2.Finish(endMessage2);
+    syncThread.join();
+}
 
-    const uint8_t* endBuffer2 = endBuilder2.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(endBuffer2, endBuilder2.GetSize());
+// 413: the manager rejected the session as larger than its total in-flight budget
+// (see the D2 HTTP contract). New behavior - never existed as an EndAck status.
+TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithPayloadTooLarge)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&)
+    {
+    };
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::thread syncThread(
+        [this]()
+    {
+        std::vector<PersistedData> testData =
+        {
+            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+        };
+
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) ).WillOnce(Return(testData));
+
+        SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA);
+        EXPECT_FALSE(syncResult.success);
+        EXPECT_FALSE(syncResult.managerNotReady) << "413 is not a manager-not-ready condition";
+        EXPECT_NE(syncResult.failureReason.find("too large"), std::string::npos);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+
+    bool response = feedHttpResult(413, R"({"error":"session exceeds max_inflight_bytes","code":413})");
+
+    EXPECT_TRUE(response);
+
+    syncThread.join();
+}
+
+// 409 on a plain DELTA session (not the dedicated Mode::CHECK integrity flow) used to leave
+// failureReason empty -- determineSyncFailureReasonBasedOnSyncResult() had no case for
+// SyncResult::CHECKSUM_ERROR, on the wrong assumption that only requiresFullSync() ever saw it.
+// A brand-new agent's first VD sync (feed_offset 0 racing the manager's already-loaded feed)
+// hits exactly this path (#39543). This body is executeChecksum()'s real shape
+// (sessionProcessor.cpp's CHECKSUM_MISMATCH_BODY), the actual case a FIM/SCA/agent-info instance
+// (isFeedBased=false) hits.
+TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithChecksumMismatchBodyHasGenericReason)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&)
+    {
+    };
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::thread syncThread(
+        [this]()
+    {
+        std::vector<PersistedData> testData =
+        {
+            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+        };
+
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) ).WillOnce(Return(testData));
+        EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
+
+        SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA);
+        EXPECT_FALSE(syncResult.success);
+        EXPECT_FALSE(syncResult.failureReason.empty());
+        EXPECT_NE(syncResult.failureReason.find("checksum mismatch"), std::string::npos);
+        // This instance was constructed with the default isFeedBased=false (FIM/SCA/agent-info
+        // metadata-groups shape): the wording must stay generic, not claim a VD "feed" that has
+        // nothing to do with this instance.
+        EXPECT_EQ(syncResult.failureReason.find("feed"), std::string::npos);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+
+    bool response = feedHttpResult(409, R"({"status":"checksum_mismatch"})");
+
+    EXPECT_TRUE(response);
+
+    syncThread.join();
+}
+
+// Companion to the test above: syscollector's dedicated VD AgentSyncProtocol instance is
+// constructed with isFeedBased=true and gets a version_mismatch-shaped body (vdScanLane.cpp's
+// versionMismatchBody()) -- the message must read the body, not just isFeedBased, and report both
+// sides of the mismatch: the agent's own vd_feed_offset and the manager's current_version (991021,
+// from the body). This is what closes the original report: a canned "feed version mismatch" label
+// that gave no way to tell a real offset gap from the shared-memory offset bug that used to get
+// stuck at 0.
+//
+// Uses metadata_provider_update_vd_feed_offset() directly rather than SetUp()'s
+// metadata.vd_feed_offset field: update() (called by SetUp()) deliberately never copies that
+// field, on any call, since the metadata_provider.cpp round that made updateVdFeedOffset() the
+// field's only writer -- SetUp()'s own vd_feed_offset assignment is a no-op today.
+TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithVersionMismatchBodyReportsBothOffsets)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&)
+    {
+    };
+    protocol = std::make_unique<AgentSyncProtocol>("test_module_vd", ":memory:", testLogger, mockQueue,
+                                                   mockSyncTransport, /*isFeedBased=*/true);
+    ASSERT_EQ(metadata_provider_update_vd_feed_offset(12345), 0);
+
+    std::thread syncThread(
+        [this]()
+    {
+        std::vector<PersistedData> testData =
+        {
+            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+        };
+
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) ).WillOnce(Return(testData));
+        EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
+
+        SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA);
+        EXPECT_FALSE(syncResult.success);
+        EXPECT_NE(syncResult.failureReason.find("feed version mismatch"), std::string::npos);
+        EXPECT_NE(syncResult.failureReason.find("12345"), std::string::npos) << syncResult.failureReason;
+        EXPECT_NE(syncResult.failureReason.find("991021"), std::string::npos) << syncResult.failureReason;
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+
+    bool response = feedHttpResult(409, R"({"current_version":991021,"error":"version_mismatch"})");
+
+    EXPECT_TRUE(response);
+
+    syncThread.join();
+}
+
+// A 409 whose body this code does not recognize (stripped by a proxy, an older manager, or a
+// future shape) must not crash the JSON parser and must fall back to the old isFeedBased-only
+// wording -- no regression for a body shape this code has never seen.
+TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithUnrecognizedBodyFallsBackToIsFeedBased)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&)
+    {
+    };
+    protocol = std::make_unique<AgentSyncProtocol>("test_module_vd", ":memory:", testLogger, mockQueue,
+                                                   mockSyncTransport, /*isFeedBased=*/true);
+
+    std::thread syncThread(
+        [this]()
+    {
+        std::vector<PersistedData> testData =
+        {
+            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+        };
+
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) ).WillOnce(Return(testData));
+        EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
+
+        SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA);
+        EXPECT_FALSE(syncResult.success);
+        EXPECT_NE(syncResult.failureReason.find("feed version mismatch"), std::string::npos);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+
+    // Not valid JSON at all -- must not throw past the parser.
+    bool response = feedHttpResult(409, "not json");
+
+    EXPECT_TRUE(response);
+
+    syncThread.join();
+}
+
+// The manager answers a vulnerability-detection session with this 503 while its feed is still
+// loading, more than half an hour on a new manager (#40683). It is an expected state, not a
+// communication failure: it gets its own reason and flag, on top of the managerNotReady every 503
+// sets.
+TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithFeedNotReadyReportsItsOwnReason)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&)
+    {
+    };
+    protocol = std::make_unique<AgentSyncProtocol>("test_module_vd", ":memory:", testLogger, mockQueue,
+                                                   mockSyncTransport, /*isFeedBased=*/true);
+
+    std::thread syncThread(
+        [this]()
+    {
+        std::vector<PersistedData> testData =
+        {
+            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+        };
+
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) ).WillOnce(Return(testData));
+        EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
+
+        SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA);
+        EXPECT_FALSE(syncResult.success);
+        EXPECT_TRUE(syncResult.feedNotReady);
+        EXPECT_TRUE(syncResult.managerNotReady);
+        EXPECT_EQ(syncResult.failureReason,
+                  "The manager's vulnerability feed is not ready yet; this synchronization will complete on a "
+                  "later cycle, once it is.");
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+
+    bool response = feedHttpResult(503, R"({"error":"vulnerability feed not ready","code":503})");
+
+    EXPECT_TRUE(response);
+
+    syncThread.join();
+}
+
+// Every other 503 (indexer unreachable, no capacity, shutting down) carries the manager's generic
+// body and keeps being reported as the manager not being ready.
+TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithServiceUnavailableKeepsManagerNotReady)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&)
+    {
+    };
+    protocol = std::make_unique<AgentSyncProtocol>("test_module_vd", ":memory:", testLogger, mockQueue,
+                                                   mockSyncTransport, /*isFeedBased=*/true);
+
+    std::thread syncThread(
+        [this]()
+    {
+        std::vector<PersistedData> testData =
+        {
+            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+        };
+
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) ).WillOnce(Return(testData));
+        EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
+
+        SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA);
+        EXPECT_FALSE(syncResult.success);
+        EXPECT_FALSE(syncResult.feedNotReady);
+        EXPECT_TRUE(syncResult.managerNotReady);
+        EXPECT_EQ(syncResult.failureReason, "Failed to communicate with the manager.");
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+
+    bool response = feedHttpResult(503, R"({"error":"Service unavailable","code":503})");
+
+    EXPECT_TRUE(response);
+
+    syncThread.join();
+}
+
+// httpCode 0: no HTTP response at all (timeout/connect/TLS failure/abort) - treated
+// like a 503, since the transport layer already exhausted its own retries.
+TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithNoHttpResponse)
+{
+    mockQueue = std::make_shared<MockPersistentQueue>();
+    LoggerFunc testLogger = [](modules_log_level_t, const std::string&)
+    {
+    };
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
+
+    std::thread syncThread(
+        [this]()
+    {
+        std::vector<PersistedData> testData =
+        {
+            {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
+        };
+
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) ).WillOnce(Return(testData));
+
+        SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA);
+        EXPECT_FALSE(syncResult.success);
+        EXPECT_TRUE(syncResult.managerNotReady);
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+
+    bool response = feedHttpResult(0, "");
 
     EXPECT_TRUE(response);
 
@@ -4926,25 +3997,10 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckChecksumMismatch)
 TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckGenericError)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs = {.start = [](const char*, short int, short int) { return 0; },
-    .send_binary =
-        [](int, const void*, size_t, const char*, char)
-    {
-        return 0;
-    }
-                           };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&)
     {
     };
-    protocol = std::make_unique<AgentSyncProtocol>("test_module",
-                                                   ":memory:",
-                                                   mqFuncs,
-                                                   testLogger,
-                                                   std::chrono::seconds(syncEndDelay),
-                                                   std::chrono::seconds(max_timeout),
-                                                   retries,
-                                                   maxEps,
-                                                   mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Enter in WaitingEndAck phase
     std::thread syncThread(
@@ -4955,7 +4011,7 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckGenericError)
             {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1}
         };
 
-        EXPECT_CALL(*mockQueue, fetchAndMarkForSync()).WillOnce(Return(testData));
+        EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) ).WillOnce(Return(testData));
 
         SyncModuleResult syncResult = protocol->synchronizeModule(Mode::DELTA);
         EXPECT_FALSE(syncResult.success);
@@ -4965,37 +4021,12 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckGenericError)
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // StartAck
-    flatbuffers::FlatBufferBuilder startBuilder;
-
-    Wazuh::SyncSchema::StartAckBuilder startAckBuilder(startBuilder);
-    startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-    startAckBuilder.add_session(session);
-    auto startAckOffset = startAckBuilder.Finish();
-
-    auto startMessage = Wazuh::SyncSchema::CreateMessage(
-                            startBuilder, Wazuh::SyncSchema::MessageType::StartAck, startAckOffset.Union());
-    startBuilder.Finish(startMessage);
-
-    const uint8_t* startBuffer = startBuilder.GetBufferPointer();
-    protocol->parseResponseBuffer(startBuffer, startBuilder.GetSize());
 
     // Wait for WaitingEndAck phase
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // EndAck with Error status (which should map to GENERIC_ERROR)
-    flatbuffers::FlatBufferBuilder endBuilder;
-
-    Wazuh::SyncSchema::EndAckBuilder endAckBuilder(endBuilder);
-    endAckBuilder.add_status(Wazuh::SyncSchema::Status::Error); // Status Error
-    endAckBuilder.add_session(session);
-    auto endAckOffset = endAckBuilder.Finish();
-
-    auto endMessage =
-        Wazuh::SyncSchema::CreateMessage(endBuilder, Wazuh::SyncSchema::MessageType::EndAck, endAckOffset.Union());
-    endBuilder.Finish(endMessage);
-
-    const uint8_t* endBuffer = endBuilder.GetBufferPointer();
-    bool response = protocol->parseResponseBuffer(endBuffer, endBuilder.GetSize());
+    bool response = feedHttpResult(500);  // was Status::Error
 
     EXPECT_TRUE(response);
 
@@ -5012,19 +4043,11 @@ TEST(InterfaceDestructorTest, IAgentSyncProtocolDeletingDestructor)
     auto mockQueue = std::make_shared<MockPersistentQueue>();
 
     // Create mock MQ functions
-    MQ_Functions mockMq
-    {
-        [](const char*, short, short) { return 1; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
 
     // Create AgentSyncProtocol through base interface pointer
-    protocol = new AgentSyncProtocol("test_module", std::nullopt, mockMq, testLogger, std::chrono::seconds(1), std::chrono::seconds(1000), 1, 100, mockQueue);
+    protocol = new AgentSyncProtocol("test_module", std::nullopt, testLogger, mockQueue, std::make_shared<MockSyncTransport>());
 
     // Delete through base pointer - this calls D0 destructor
     delete protocol;
@@ -5041,29 +4064,11 @@ TEST_F(AgentSyncProtocolTest, fetchPendingItems_WithNullPersistentQueue)
      * This happens when AgentSyncProtocol is initialized without a dbPath
      */
 
-    MQ_Functions mockMq
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
 
     // Create AgentSyncProtocol WITHOUT persistent queue (dbPath = std::nullopt)
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   std::nullopt,  // No dbPath - persistent queue will be null
-                   mockMq,
-                   testLogger,
-                   std::chrono::seconds(1),
-                   std::chrono::seconds(1),
-                   retries,
-                   maxEps,
-                   nullptr  // No persistent queue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, testLogger, nullptr, mockSyncTransport);
 
     // fetchPendingItems should catch exception and return empty vector
     auto result = protocol->fetchPendingItems(true);
@@ -5080,28 +4085,10 @@ TEST_F(AgentSyncProtocolTest, fetchPendingItems_OnlyDataValues_True)
 
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    MQ_Functions mockMq
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mockMq,
-                   testLogger,
-                   std::chrono::seconds(1),
-                   std::chrono::seconds(1),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Prepare test data - DataValue items only
     std::vector<PersistedData> expectedData;
@@ -5150,28 +4137,10 @@ TEST_F(AgentSyncProtocolTest, fetchPendingItems_OnlyDataValues_False)
 
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    MQ_Functions mockMq
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mockMq,
-                   testLogger,
-                   std::chrono::seconds(1),
-                   std::chrono::seconds(1),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Prepare test data - Mix of DataValue and DataContext
     std::vector<PersistedData> expectedData;
@@ -5216,28 +4185,10 @@ TEST_F(AgentSyncProtocolTest, fetchPendingItems_EmptyQueue)
 
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    MQ_Functions mockMq
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mockMq,
-                   testLogger,
-                   std::chrono::seconds(1),
-                   std::chrono::seconds(1),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Mock fetchPendingItems to return empty vector
     EXPECT_CALL(*mockQueue, fetchPendingItems(true))
@@ -5260,28 +4211,10 @@ TEST_F(AgentSyncProtocolTest, fetchPendingItems_MultipleIndices)
 
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    MQ_Functions mockMq
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mockMq,
-                   testLogger,
-                   std::chrono::seconds(1),
-                   std::chrono::seconds(1),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Prepare test data from multiple indices
     std::vector<PersistedData> expectedData;
@@ -5334,28 +4267,10 @@ TEST_F(AgentSyncProtocolTest, fetchPendingItems_DifferentOperations)
 
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    MQ_Functions mockMq
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mockMq,
-                   testLogger,
-                   std::chrono::seconds(1),
-                   std::chrono::seconds(1),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Prepare test data with different operations
     std::vector<PersistedData> expectedData;
@@ -5408,14 +4323,6 @@ TEST_F(AgentSyncProtocolTest, fetchPendingItems_ExceptionHandling)
 
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    MQ_Functions mockMq
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     bool loggerCalled = false;
     LoggerFunc testLogger = [&loggerCalled](modules_log_level_t level, const std::string & msg)
@@ -5426,17 +4333,7 @@ TEST_F(AgentSyncProtocolTest, fetchPendingItems_ExceptionHandling)
         }
     };
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mockMq,
-                   testLogger,
-                   std::chrono::seconds(1),
-                   std::chrono::seconds(1),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Mock fetchPendingItems to throw exception
     EXPECT_CALL(*mockQueue, fetchPendingItems(true))
@@ -5460,28 +4357,10 @@ TEST_F(AgentSyncProtocolTest, fetchPendingItems_LargeDataSet)
 
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    MQ_Functions mockMq
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mockMq,
-                   testLogger,
-                   std::chrono::seconds(1),
-                   std::chrono::seconds(1),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Prepare large dataset (1000 items)
     std::vector<PersistedData> expectedData;
@@ -5522,28 +4401,10 @@ TEST_F(AgentSyncProtocolTest, fetchPendingItems_SequenceNumberOrdering)
 
     mockQueue = std::make_shared<MockPersistentQueue>();
 
-    MQ_Functions mockMq
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mockMq,
-                   testLogger,
-                   std::chrono::seconds(1),
-                   std::chrono::seconds(1),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     // Prepare test data with specific sequence numbers
     std::vector<PersistedData> expectedData;
@@ -5598,28 +4459,10 @@ TEST_F(AgentSyncProtocolTest, clearAllDataContext_WithValidQueue)
      */
 
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     auto logger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   std::nullopt,
-                   mqFuncs,
-                   logger,
-                   std::chrono::seconds(syncEndDelay),
-                   std::chrono::seconds(max_timeout),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, logger, mockQueue, mockSyncTransport);
 
     // Expect clearAllDataContext to be called once
     EXPECT_CALL(*mockQueue, clearAllDataContext())
@@ -5635,28 +4478,10 @@ TEST_F(AgentSyncProtocolTest, clearAllDataContext_WithNullQueue)
      * Test: clearAllDataContext should handle null persistent queue gracefully
      */
 
-    MQ_Functions mqFuncs
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     auto logger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   std::nullopt,
-                   mqFuncs,
-                   logger,
-                   std::chrono::seconds(syncEndDelay),
-                   std::chrono::seconds(max_timeout),
-                   retries,
-                   maxEps,
-                   nullptr
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, logger, nullptr, mockSyncTransport);
 
     // Should not throw when queue is null
     EXPECT_NO_THROW(protocol->clearAllDataContext());
@@ -5669,28 +4494,10 @@ TEST_F(AgentSyncProtocolTest, clearAllDataContext_ExceptionHandling)
      */
 
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     auto logger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   std::nullopt,
-                   mqFuncs,
-                   logger,
-                   std::chrono::seconds(syncEndDelay),
-                   std::chrono::seconds(max_timeout),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, logger, mockQueue, mockSyncTransport);
 
     // Make clearAllDataContext throw an exception
     EXPECT_CALL(*mockQueue, clearAllDataContext())
@@ -5712,34 +4519,16 @@ TEST_F(AgentSyncProtocolTest, notifyDataClean_WithSyncOption_EmptyIndices)
      */
 
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     auto logger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mqFuncs,
-                   logger,
-                   std::chrono::seconds(syncEndDelay),
-                   std::chrono::seconds(max_timeout),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", logger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> emptyIndices;
 
     // Should return false for empty indices
-    bool result = protocol->notifyDataClean(emptyIndices, Option::SYNC);
-    EXPECT_FALSE(result);
+    SyncModuleResult result = protocol->notifyDataClean(emptyIndices, Option::SYNC);
+    EXPECT_FALSE(result.success);
 }
 
 TEST_F(AgentSyncProtocolTest, notifyDataClean_WithSyncOption_MultipleIndices)
@@ -5749,28 +4538,10 @@ TEST_F(AgentSyncProtocolTest, notifyDataClean_WithSyncOption_MultipleIndices)
      */
 
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     auto logger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mqFuncs,
-                   logger,
-                   std::chrono::seconds(syncEndDelay),
-                   std::chrono::seconds(max_timeout),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", logger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices =
     {
@@ -5790,28 +4561,10 @@ TEST_F(AgentSyncProtocolTest, notifyDataClean_DefaultOption)
      */
 
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     auto logger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   ":memory:",
-                   mqFuncs,
-                   logger,
-                   std::chrono::seconds(syncEndDelay),
-                   std::chrono::seconds(max_timeout),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", logger, mockQueue, mockSyncTransport);
 
     std::vector<std::string> indices = {"wazuh-states-inventory-hardware"};
 
@@ -5825,28 +4578,10 @@ TEST_F(AgentSyncProtocolTest, notifyDataClean_WithNullQueue)
      * Test: notifyDataClean should handle null persistent queue
      */
 
-    MQ_Functions mqFuncs
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     auto logger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "test_module",
-                   std::nullopt,
-                   mqFuncs,
-                   logger,
-                   std::chrono::seconds(syncEndDelay),
-                   std::chrono::seconds(max_timeout),
-                   retries,
-                   maxEps,
-                   nullptr
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", std::nullopt, logger, nullptr, mockSyncTransport);
 
     std::vector<std::string> indices = {"wazuh-states-inventory-hardware"};
 
@@ -5897,28 +4632,10 @@ TEST_F(AgentSyncProtocolTest, VDWorkflow_ClearDataContextBeforeSync)
      */
 
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     auto logger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "syscollector_vd",
-                   ":memory:",
-                   mqFuncs,
-                   logger,
-                   std::chrono::seconds(syncEndDelay),
-                   std::chrono::seconds(max_timeout),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("syscollector_vd", ":memory:", logger, mockQueue, mockSyncTransport);
 
     // Step 1: Clear all DataContext
     EXPECT_CALL(*mockQueue, clearAllDataContext())
@@ -5954,28 +4671,10 @@ TEST_F(AgentSyncProtocolTest, VDWorkflow_FetchOnlyDataValues)
      */
 
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs
-    {
-        [](const char*, short, short) { return 0; },
-        [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
 
     auto logger = [](modules_log_level_t, const std::string&) {};
 
-    protocol = std::make_unique<AgentSyncProtocol>(
-                   "syscollector_vd",
-                   ":memory:",
-                   mqFuncs,
-                   logger,
-                   std::chrono::seconds(syncEndDelay),
-                   std::chrono::seconds(max_timeout),
-                   retries,
-                   maxEps,
-                   mockQueue
-               );
+    protocol = std::make_unique<AgentSyncProtocol>("syscollector_vd", ":memory:", logger, mockQueue, mockSyncTransport);
 
     // Create mixed data (DataValue and DataContext)
     std::vector<PersistedData> allData;
@@ -6017,293 +4716,6 @@ TEST_F(AgentSyncProtocolTest, VDWorkflow_FetchOnlyDataValues)
 
 // Verifies that EndAck{Processing} is correctly parsed and the sync continues waiting.
 // After Processing, the protocol must accept a subsequent EndAck{Ok} and complete.
-TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithEndAckProcessing)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger,
-                                                   std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-    };
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync()).WillOnce(Return(testData));
-    EXPECT_CALL(*mockQueue, clearSyncedItems()).Times(1);
-
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
-        EXPECT_TRUE(result.success);
-    });
-
-    // StartAck
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-        startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        startAckBuilder.add_session(session);
-        auto offset = startAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::StartAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    // EndAck{Processing}: parseResponseBuffer must return true and sync must not terminate
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::EndAckBuilder endAckBuilder(builder);
-        endAckBuilder.add_status(Wazuh::SyncSchema::Status::Processing);
-        endAckBuilder.add_session(session);
-        auto offset = endAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::EndAck, offset.Union()));
-        bool response = protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-        EXPECT_TRUE(response);
-    }
-
-    // EndAck{Ok}: sync must complete successfully
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::EndAckBuilder endAckBuilder(builder);
-        endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        endAckBuilder.add_session(session);
-        auto offset = endAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::EndAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    syncThread.join();
-}
-
-// Verifies the main VD-scanner-slow scenario:
-// manager responds Processing to End (session enqueued, scanner running),
-// then sends EndAck{Ok} when processing completes. Sync must succeed.
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleProcessingAckThenEndAckSuccess)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger,
-                                                   std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-        {0, "test_id_2", "test_index_2", "test_data_2", Operation::MODIFY, 2},
-    };
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync()).WillOnce(Return(testData));
-    EXPECT_CALL(*mockQueue, clearSyncedItems()).Times(1);
-
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
-        EXPECT_TRUE(result.success);
-    });
-
-    // StartAck
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-        startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        startAckBuilder.add_session(session);
-        auto offset = startAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::StartAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    // EndAck{Processing}: manager received End and started processing
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::EndAckBuilder endAckBuilder(builder);
-        endAckBuilder.add_status(Wazuh::SyncSchema::Status::Processing);
-        endAckBuilder.add_session(session);
-        auto offset = endAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::EndAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    // EndAck{Ok}: manager finished processing
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::EndAckBuilder endAckBuilder(builder);
-        endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        endAckBuilder.add_session(session);
-        auto offset = endAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::EndAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    syncThread.join();
-}
-
-// Verifies that EndAck{Processing} does not consume a retry slot.
-//
-// With retries=0 (single End attempt allowed), the only way to succeed is if
-// the post-Processing timeout does NOT increment the attempt counter (sentEnd=false).
-// Without the sentEnd guard, attempt would reach 1 > 0 and the sync would fail
-// before EndAck{Ok} arrives.
-//
-// Flow: End → Processing → timeout (sentEnd=false → no attempt++) → End → EndAck{Ok} → success
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleProcessingAckDoesNotConsumeRetry)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    // retries=0: only one End attempt. A timeout after Processing must not consume it.
-    // syncEndDelay=0: skip pre-End delay to keep total test duration short.
-    const unsigned int retries_zero = 0;
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger,
-                                                   std::chrono::seconds(0), std::chrono::seconds(min_timeout), retries_zero, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-    };
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync()).WillOnce(Return(testData));
-    EXPECT_CALL(*mockQueue, clearSyncedItems()).Times(1);
-
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
-        EXPECT_TRUE(result.success);
-    });
-
-    // StartAck
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-        startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        startAckBuilder.add_session(session);
-        auto offset = startAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::StartAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    // EndAck{Processing}: manager received End (session enqueued, scanner running)
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::EndAckBuilder endAckBuilder(builder);
-        endAckBuilder.add_status(Wazuh::SyncSchema::Status::Processing);
-        endAckBuilder.add_session(session);
-        auto offset = endAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::EndAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    // Wait for the post-Processing timeout (min_timeout=1s) to expire plus a buffer,
-    // then inject EndAck{Ok} while the agent is waiting on the re-sent End.
-    // If the fix is absent, the loop would have exited (attempt > 0) before this point.
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::EndAckBuilder endAckBuilder(builder);
-        endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        endAckBuilder.add_session(session);
-        auto offset = endAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::EndAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    syncThread.join();
-}
-
-// Verifies that EndAck{Error} received after EndAck{Processing} fails the synchronization.
-TEST_F(AgentSyncProtocolTest, SynchronizeModuleProcessingAckThenEndAckError)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
-    LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger,
-                                                   std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-    };
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync()).WillOnce(Return(testData));
-    EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
-
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
-        EXPECT_FALSE(result.success);
-    });
-
-    // StartAck
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-        startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        startAckBuilder.add_session(session);
-        auto offset = startAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::StartAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    // EndAck{Processing}: manager is working
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::EndAckBuilder endAckBuilder(builder);
-        endAckBuilder.add_status(Wazuh::SyncSchema::Status::Processing);
-        endAckBuilder.add_session(session);
-        auto offset = endAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::EndAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    // EndAck{Error}: manager failed during processing
-    std::this_thread::sleep_for(std::chrono::milliseconds(delay));
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::EndAckBuilder endAckBuilder(builder);
-        endAckBuilder.add_status(Wazuh::SyncSchema::Status::Error);
-        endAckBuilder.add_session(session);
-        auto offset = endAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::EndAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    syncThread.join();
-}
-
 namespace
 {
     std::mutex END_RETRY_TEST_MTX;
@@ -6320,119 +4732,6 @@ namespace
         return 0;
     }
 } // namespace
-
-// Verifies that when End-message retries are exhausted while the module is stopping,
-// the event is logged at DEBUG (not ERROR/INFO), because retry exhaustion during shutdown
-// is expected and should not appear as an anomaly in the logs.
-TEST_F(AgentSyncProtocolTest, EndMessageRetryExhaustionDuringStopLogsDebug)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-
-    {
-        std::lock_guard<std::mutex> lock(END_RETRY_TEST_MTX);
-        END_RETRY_TEST_MSG_COUNT = 0;
-    }
-
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = endRetryTestSendBinary
-    };
-
-    std::vector<std::pair<modules_log_level_t, std::string>> capturedLogs;
-    LoggerFunc testLogger = [&capturedLogs](modules_log_level_t level, const std::string & msg)
-    {
-        capturedLogs.push_back({level, msg});
-    };
-
-    // syncEndDelay=0 so End is sent immediately after data, giving stop() time to be
-    // called before the retry loop finishes.
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger,
-                                                   std::chrono::seconds(0),
-                                                   std::chrono::seconds(min_timeout),
-                                                   retries, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync()).WillOnce(Return(testData));
-    EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
-
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
-        EXPECT_FALSE(result.success);
-    });
-
-    // Helper: always stop + join on early exit (prevents std::terminate on ASSERT failure).
-    auto stopAndJoin = [&]()
-    {
-        protocol->stop();
-
-        if (syncThread.joinable())
-        {
-            syncThread.join();
-        }
-    };
-
-    // Wait for the Start message to be sent (with timeout to prevent indefinite hang).
-    bool startSent;
-    {
-        std::unique_lock<std::mutex> lock(END_RETRY_TEST_MTX);
-        startSent = END_RETRY_TEST_CV.wait_for(lock, std::chrono::seconds(10),
-                                               [] { return END_RETRY_TEST_MSG_COUNT >= 1; });
-    }
-
-    if (!startSent)
-    {
-        stopAndJoin();
-        FAIL() << "Timed out waiting for Start message to be sent";
-    }
-
-    // Send StartAck so the protocol advances past the start phase.
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-        startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        startAckBuilder.add_session(session);
-        auto offset = startAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(
-                           builder, Wazuh::SyncSchema::MessageType::StartAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    // Wait for the protocol to enter the End-message retry loop (with timeout).
-    bool endSent;
-    {
-        std::unique_lock<std::mutex> lock(END_RETRY_TEST_MTX);
-        endSent = END_RETRY_TEST_CV.wait_for(lock, std::chrono::seconds(10),
-                                             [] { return END_RETRY_TEST_MSG_COUNT >= 3; });
-    }
-
-    if (!endSent)
-    {
-        stopAndJoin();
-        FAIL() << "Timed out waiting for End message to be sent";
-    }
-
-    // Stop while waiting for EndAck — wakes the internal cv so retries exhaust quickly.
-    protocol->stop();
-
-    syncThread.join();
-
-    // The "retries exhausted" message must be logged at DEBUG, not ERROR/INFO.
-    auto it = std::find_if(capturedLogs.begin(), capturedLogs.end(),
-                           [](const std::pair<modules_log_level_t, std::string>& entry)
-    {
-        return entry.second.find("retries exhausted") != std::string::npos;
-    });
-    ASSERT_NE(it, capturedLogs.end()) << "'retries exhausted' log entry not found";
-    EXPECT_EQ(it->first, LOG_DEBUG)
-            << "Expected LOG_DEBUG but got level " << it->first
-            << " for message: " << it->second;
-}
 
 namespace
 {
@@ -6459,189 +4758,6 @@ namespace
     }
 } // namespace
 
-// Verifies that when the End message cannot be sent while the module is stopping, the
-// per-attempt failure is logged at DEBUG (not WARNING), because a send failure during
-// shutdown is expected and must not look like an anomaly. Regression test for #36663.
-TEST_F(AgentSyncProtocolTest, FailedToSendEndMessageDuringStopLogsDebug)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-
-    {
-        std::lock_guard<std::mutex> lock(END_FAIL_TEST_MTX);
-        END_FAIL_TEST_MSG_COUNT = 0;
-    }
-    END_FAIL_TEST_FAIL_MODE.store(false);
-
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = endFailTestSendBinary
-    };
-
-    std::vector<std::pair<modules_log_level_t, std::string>> capturedLogs;
-    std::mutex logMtx;
-    LoggerFunc testLogger = [&capturedLogs, &logMtx](modules_log_level_t level, const std::string & msg)
-    {
-        std::lock_guard<std::mutex> lock(logMtx);
-        capturedLogs.push_back({level, msg});
-    };
-
-    // syncEndDelay=0 so End is sent immediately after data, then stop() interrupts it.
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger,
-                                                   std::chrono::seconds(0),
-                                                   std::chrono::seconds(min_timeout),
-                                                   retries, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync()).WillOnce(Return(testData));
-    EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
-
-    std::thread syncThread([this]()
-    {
-        SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
-        EXPECT_FALSE(result.success);
-    });
-
-    auto stopAndJoin = [&]()
-    {
-        END_FAIL_TEST_FAIL_MODE.store(true);
-        protocol->stop();
-
-        if (syncThread.joinable())
-        {
-            syncThread.join();
-        }
-    };
-
-    // Wait for the Start message to be sent.
-    bool startSent;
-    {
-        std::unique_lock<std::mutex> lock(END_FAIL_TEST_MTX);
-        startSent = END_FAIL_TEST_CV.wait_for(lock, std::chrono::seconds(10),
-                                              [] { return END_FAIL_TEST_MSG_COUNT >= 1; });
-    }
-
-    if (!startSent)
-    {
-        stopAndJoin();
-        FAIL() << "Timed out waiting for Start message to be sent";
-    }
-
-    // StartAck so the protocol advances to Data + End.
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-        startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        startAckBuilder.add_session(session);
-        auto offset = startAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(
-                           builder, Wazuh::SyncSchema::MessageType::StartAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
-    }
-
-    // Wait until the first End message has been sent (Start + Data + End = 3 sends).
-    bool endSent;
-    {
-        std::unique_lock<std::mutex> lock(END_FAIL_TEST_MTX);
-        endSent = END_FAIL_TEST_CV.wait_for(lock, std::chrono::seconds(10),
-                                            [] { return END_FAIL_TEST_MSG_COUNT >= 3; });
-    }
-
-    if (!endSent)
-    {
-        stopAndJoin();
-        FAIL() << "Timed out waiting for End message to be sent";
-    }
-
-    // Now make every further send fail (socket gone) and request stop: the End retry loop
-    // tries to resend End, fails, and must log "Failed to send End message" at DEBUG.
-    END_FAIL_TEST_FAIL_MODE.store(true);
-    protocol->stop();
-
-    syncThread.join();
-
-    std::lock_guard<std::mutex> lock(logMtx);
-    auto failIt = std::find_if(capturedLogs.begin(), capturedLogs.end(),
-                               [](const std::pair<modules_log_level_t, std::string>& entry)
-    {
-        return entry.second.find("Failed to send End message") != std::string::npos;
-    });
-    ASSERT_NE(failIt, capturedLogs.end()) << "'Failed to send End message' log entry not found";
-    EXPECT_EQ(failIt->first, LOG_DEBUG)
-            << "Expected LOG_DEBUG but got level " << failIt->first
-            << " for message: " << failIt->second;
-}
-
-// Verifies that when the Start message cannot be sent while the module is stopping, both the
-// per-attempt failure and the retry-exhaustion are logged at DEBUG (not WARNING/ERROR), since
-// send failures during shutdown are expected and must not look like anomalies. For #36663.
-TEST_F(AgentSyncProtocolTest, FailedToSendStartMessageDuringStopLogsDebug)
-{
-    mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions failingSendStartMqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return -1;    // Socket gone: every Start send fails (as during restart)
-        }
-    };
-
-    std::vector<std::pair<modules_log_level_t, std::string>> capturedLogs;
-    LoggerFunc testLogger = [&capturedLogs](modules_log_level_t level, const std::string & msg)
-    {
-        capturedLogs.push_back({level, msg});
-    };
-
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", failingSendStartMqFuncs, testLogger,
-                                                   std::chrono::seconds(syncEndDelay), std::chrono::seconds(min_timeout),
-                                                   retries, maxEps, mockQueue);
-
-    std::vector<PersistedData> testData =
-    {
-        {0, "test_id_1", "test_index_1", "test_data_1", Operation::CREATE, 1},
-    };
-
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync()).WillOnce(Return(testData));
-    EXPECT_CALL(*mockQueue, resetSyncingItems()).Times(1);
-
-    // Request stop *before* synchronizing so shouldStop() is true while Start is attempted.
-    protocol->stop();
-
-    SyncModuleResult result = protocol->synchronizeModule(Mode::DELTA);
-    EXPECT_FALSE(result.success);
-
-    auto findLog = [&capturedLogs](const std::string & needle)
-    {
-        return std::find_if(capturedLogs.begin(), capturedLogs.end(),
-                            [&needle](const std::pair<modules_log_level_t, std::string>& entry)
-        {
-            return entry.second.find(needle) != std::string::npos;
-        });
-    };
-
-    auto failIt = findLog("Failed to send Start message");
-    ASSERT_NE(failIt, capturedLogs.end()) << "'Failed to send Start message' log entry not found";
-    EXPECT_EQ(failIt->first, LOG_DEBUG) << "Expected LOG_DEBUG but got level " << failIt->first;
-
-    auto exhaustedIt = findLog("Sync Start message retries exhausted because module is stopping");
-    ASSERT_NE(exhaustedIt, capturedLogs.end()) << "Start retry-exhaustion (stopping) log entry not found";
-    EXPECT_EQ(exhaustedIt->first, LOG_DEBUG) << "Expected LOG_DEBUG but got level " << exhaustedIt->first;
-
-    // The misleading WARNING/ERROR variants must NOT appear while stopping.
-    for (const auto& entry : capturedLogs)
-    {
-        EXPECT_FALSE(entry.first == LOG_WARNING
-                     && entry.second.find("Failed to send Start message") != std::string::npos);
-        EXPECT_FALSE(entry.first == LOG_ERROR
-                     && entry.second.find("Exceeded maximum retries for Start message") != std::string::npos);
-    }
-}
-
 // Verifies that m_syncInProgress guards against concurrent synchronizeModule() calls.
 //
 // Two threads call synchronizeModule() on the same instance simultaneously. The first
@@ -6657,17 +4773,8 @@ TEST_F(AgentSyncProtocolTest, FailedToSendStartMessageDuringStopLogsDebug)
 TEST_F(AgentSyncProtocolTest, SynchronizeModuleConcurrentCallIsSkippedAndDoesNotCorruptSession)
 {
     mockQueue = std::make_shared<MockPersistentQueue>();
-    MQ_Functions mqFuncs =
-    {
-        .start = [](const char*, short int, short int) { return 0; },
-        .send_binary = [](int, const void*, size_t, const char*, char)
-        {
-            return 0;
-        }
-    };
     LoggerFunc testLogger = [](modules_log_level_t, const std::string&) {};
-    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", mqFuncs, testLogger,
-                                                   std::chrono::seconds(syncEndDelay), std::chrono::seconds(max_timeout), retries, maxEps, mockQueue);
+    protocol = std::make_unique<AgentSyncProtocol>("test_module", ":memory:", testLogger, mockQueue, mockSyncTransport);
 
     std::vector<PersistedData> testData =
     {
@@ -6676,7 +4783,7 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleConcurrentCallIsSkippedAndDoesNot
 
     // First call fetches data and runs a full sync; second concurrent call finds an
     // empty queue (or is blocked by the guard before reaching the queue).
-    EXPECT_CALL(*mockQueue, fetchAndMarkForSync())
+    EXPECT_CALL(*mockQueue, fetchAndMarkForSync(_) )
     .WillOnce(Return(testData))     // first (in-flight) call
     .WillRepeatedly(Return(std::vector<PersistedData> {})); // any subsequent call
     EXPECT_CALL(*mockQueue, clearSyncedItems()).Times(1);
@@ -6689,7 +4796,7 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleConcurrentCallIsSkippedAndDoesNot
         firstResult.set_value(protocol->synchronizeModule(Mode::DELTA));
     });
 
-    // Give Thread 1 time to enter synchronizeModule() and block inside sendStartAndWaitAck.
+    // Give Thread 1 time to enter synchronizeModule() and park waiting for the session answer.
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
 
     // Thread 2: concurrent call while Thread 1 is in-flight.
@@ -6706,23 +4813,10 @@ TEST_F(AgentSyncProtocolTest, SynchronizeModuleConcurrentCallIsSkippedAndDoesNot
 
     // Complete Thread 1's sync normally: StartAck then EndAck.
     {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::StartAckBuilder startAckBuilder(builder);
-        startAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        startAckBuilder.add_session(session);
-        auto offset = startAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::StartAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));
     {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::EndAckBuilder endAckBuilder(builder);
-        endAckBuilder.add_status(Wazuh::SyncSchema::Status::Ok);
-        endAckBuilder.add_session(session);
-        auto offset = endAckBuilder.Finish();
-        builder.Finish(Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::EndAck, offset.Union()));
-        protocol->parseResponseBuffer(builder.GetBufferPointer(), builder.GetSize());
+        feedHttpResult(200);  // was Status::Ok
     }
 
     syncThread.join();

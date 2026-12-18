@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -101,9 +101,13 @@ static int teardown_group_win(void **state) {
 void test_fim_initialize(void **state)
 {
     syscheck_config *syscheck_conf = *state;
-    syscheck.sync_end_delay = 1;
-    syscheck.sync_response_timeout = 30;
-    syscheck.sync_max_eps = 3;
+
+#ifdef TEST_WINAGENT
+    // fim_initialize() guards its synced_docs counters with synced_docs_mutex; only the
+    // winagent build wraps pthread_mutex_lock/unlock.
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+#endif
 
 #ifdef TEST_WINAGENT
     expect_wrapper_fim_db_init(FIM_DB_DISK,
@@ -121,11 +125,12 @@ void test_fim_initialize(void **state)
     will_return(__wrap_w_query_agentd, "{}");  // Empty JSON
     will_return(__wrap_w_query_agentd, true);
 
+    // Distinct values so a swapped or repeated argument fails
+    syscheck.sync_wal_autocheckpoint_pages = 1000;
+    syscheck.sync_cache_size_kib = 256;
     expect_string(__wrap_asp_create, module, "fim");
-    expect_value(__wrap_asp_create, sync_end_delay, syscheck.sync_end_delay);
-    expect_value(__wrap_asp_create, timeout, syscheck.sync_response_timeout);
-    expect_value(__wrap_asp_create, retries, FIM_SYNC_RETRIES);
-    expect_value(__wrap_asp_create, max_eps, syscheck.sync_max_eps);
+    expect_value(__wrap_asp_create, wal_autocheckpoint_pages, 1000);
+    expect_value(__wrap_asp_create, cache_size_kib, 256);
 
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
@@ -143,8 +148,12 @@ void test_read_internal(void **state)
     (void) state;
 
     will_return_always(__wrap_getDefine_Int, 1);
+    will_return_always(__wrap_getDefine_Int_default, 1);
 
     read_internal(0);
+
+    assert_int_equal(syscheck.sync_wal_autocheckpoint_pages, 1);
+    assert_int_equal(syscheck.sync_cache_size_kib, 1);
 }
 
 void test_read_internal_debug(void **state)
@@ -152,6 +161,7 @@ void test_read_internal_debug(void **state)
     (void) state;
 
     will_return_always(__wrap_getDefine_Int, 1);
+    will_return_always(__wrap_getDefine_Int_default, 1);
 
     read_internal(1);
 }
@@ -164,7 +174,7 @@ int __wrap_Read_Syscheck_Config(const char * file)
     return mock();
 }
 
-int __wrap_rootcheck_init(int value, char * home_path)
+int __wrap_rootcheck_init(int value, const char * cfg)
 {
     return mock();
 }
@@ -189,6 +199,7 @@ void test_Start_win32_Syscheck_no_config_file(void **state) {
 
     /* Conf file not found */
     will_return_always(__wrap_getDefine_Int, 1);
+    will_return_always(__wrap_getDefine_Int_default, 1);
     expect_string(__wrap_File_DateofChange, file, "ossec.conf");
     will_return(__wrap_File_DateofChange, -1);
     expect_string(__wrap__merror_exit, formatted_msg, "(1239): Configuration file not found: 'ossec.conf'.");
@@ -197,6 +208,10 @@ void test_Start_win32_Syscheck_no_config_file(void **state) {
 }
 
 void test_Start_win32_Syscheck_corrupted_config_file(void **state) {
+    // fim_initialize() guards its synced_docs counters with synced_docs_mutex.
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+
     directory_t EMPTY = { 0 };
     registry_t REGISTRY_EMPTY[] = { { NULL, 0, 0, 0, 0, NULL, NULL } };
 
@@ -204,6 +219,7 @@ void test_Start_win32_Syscheck_corrupted_config_file(void **state) {
     syscheck.disabled = 1;
 
     will_return_always(__wrap_getDefine_Int, 1);
+    will_return_always(__wrap_getDefine_Int_default, 1);
     expect_string(__wrap_File_DateofChange, file, "ossec.conf");
     will_return(__wrap_File_DateofChange, 0);
 
@@ -215,14 +231,9 @@ void test_Start_win32_Syscheck_corrupted_config_file(void **state) {
 
     expect_wrapper_fim_db_init(0, 100000, 100000);
 
-    syscheck.sync_end_delay = 1;
-    syscheck.sync_response_timeout = 30;
-    syscheck.sync_max_eps = 3;
     expect_string(__wrap_asp_create, module, "fim");
-    expect_value(__wrap_asp_create, sync_end_delay, syscheck.sync_end_delay);
-    expect_value(__wrap_asp_create, timeout, syscheck.sync_response_timeout);
-    expect_value(__wrap_asp_create, retries, FIM_SYNC_RETRIES);
-    expect_value(__wrap_asp_create, max_eps, syscheck.sync_max_eps);
+    expect_any(__wrap_asp_create, wal_autocheckpoint_pages);
+    expect_any(__wrap_asp_create, cache_size_kib);
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
     // Schema validator initialization
@@ -240,12 +251,17 @@ void test_Start_win32_Syscheck_corrupted_config_file(void **state) {
 }
 
 void test_Start_win32_Syscheck_syscheck_disabled_1(void **state) {
+    // fim_initialize() guards its synced_docs counters with synced_docs_mutex.
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+
     syscheck.directories = NULL;
     syscheck.registry = NULL;
     syscheck.disabled = 0;
     char info_msg[OS_MAXSTR];
 
     will_return_always(__wrap_getDefine_Int, 1);
+    will_return_always(__wrap_getDefine_Int_default, 1);
 
     expect_string(__wrap_File_DateofChange, file, "ossec.conf");
     will_return(__wrap_File_DateofChange, 0);
@@ -264,14 +280,9 @@ void test_Start_win32_Syscheck_syscheck_disabled_1(void **state) {
 
     expect_string(__wrap__minfo, formatted_msg, FIM_DISK_QUOTA_LIMIT_DISABLED);
 
-    syscheck.sync_end_delay = 1;
-    syscheck.sync_response_timeout = 30;
-    syscheck.sync_max_eps = 3;
     expect_string(__wrap_asp_create, module, "fim");
-    expect_value(__wrap_asp_create, sync_end_delay, syscheck.sync_end_delay);
-    expect_value(__wrap_asp_create, timeout, syscheck.sync_response_timeout);
-    expect_value(__wrap_asp_create, retries, FIM_SYNC_RETRIES);
-    expect_value(__wrap_asp_create, max_eps, syscheck.sync_max_eps);
+    expect_any(__wrap_asp_create, wal_autocheckpoint_pages);
+    expect_any(__wrap_asp_create, cache_size_kib);
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
     snprintf(info_msg, OS_MAXSTR, "Started (pid: %d).", getpid());
@@ -292,10 +303,15 @@ void test_Start_win32_Syscheck_syscheck_disabled_1(void **state) {
 }
 
 void test_Start_win32_Syscheck_syscheck_disabled_2(void **state) {
+    // fim_initialize() guards its synced_docs counters with synced_docs_mutex.
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+
     directory_t EMPTY = { 0 };
     char info_msg[OS_MAXSTR];
 
     will_return_always(__wrap_getDefine_Int, 1);
+    will_return_always(__wrap_getDefine_Int_default, 1);
 
     expect_string(__wrap_File_DateofChange, file, "ossec.conf");
     will_return(__wrap_File_DateofChange, 0);
@@ -314,14 +330,9 @@ void test_Start_win32_Syscheck_syscheck_disabled_2(void **state) {
 
     expect_string(__wrap__minfo, formatted_msg, FIM_DISK_QUOTA_LIMIT_DISABLED);
 
-    syscheck.sync_end_delay = 1;
-    syscheck.sync_response_timeout = 30;
-    syscheck.sync_max_eps = 3;
     expect_string(__wrap_asp_create, module, "fim");
-    expect_value(__wrap_asp_create, sync_end_delay, syscheck.sync_end_delay);
-    expect_value(__wrap_asp_create, timeout, syscheck.sync_response_timeout);
-    expect_value(__wrap_asp_create, retries, FIM_SYNC_RETRIES);
-    expect_value(__wrap_asp_create, max_eps, syscheck.sync_max_eps);
+    expect_any(__wrap_asp_create, wal_autocheckpoint_pages);
+    expect_any(__wrap_asp_create, cache_size_kib);
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
     snprintf(info_msg, OS_MAXSTR, "Started (pid: %d).", getpid());
@@ -375,6 +386,7 @@ void test_Start_win32_Syscheck_dirs_and_registry(void **state) {
     char info_msg[OS_MAXSTR];
 
     will_return_always(__wrap_getDefine_Int, 1);
+    will_return_always(__wrap_getDefine_Int_default, 1);
 
     expect_string(__wrap_File_DateofChange, file, "ossec.conf");
     will_return(__wrap_File_DateofChange, 0);
@@ -401,14 +413,9 @@ void test_Start_win32_Syscheck_dirs_and_registry(void **state) {
 
     expect_wrapper_fim_db_init(0, 100000, 100000);
 
-    syscheck.sync_end_delay = 1;
-    syscheck.sync_response_timeout = 30;
-    syscheck.sync_max_eps = 3;
     expect_string(__wrap_asp_create, module, "fim");
-    expect_value(__wrap_asp_create, sync_end_delay, syscheck.sync_end_delay);
-    expect_value(__wrap_asp_create, timeout, syscheck.sync_response_timeout);
-    expect_value(__wrap_asp_create, retries, FIM_SYNC_RETRIES);
-    expect_value(__wrap_asp_create, max_eps, syscheck.sync_max_eps);
+    expect_any(__wrap_asp_create, wal_autocheckpoint_pages);
+    expect_any(__wrap_asp_create, cache_size_kib);
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
     snprintf(info_msg, OS_MAXSTR, "Started (pid: %d).", getpid());
@@ -456,6 +463,7 @@ void test_Start_win32_Syscheck_whodata_active(void **state) {
     char info_msg[OS_MAXSTR];
 
     will_return_always(__wrap_getDefine_Int, 1);
+    will_return_always(__wrap_getDefine_Int_default, 1);
 
     expect_string(__wrap_File_DateofChange, file, "ossec.conf");
     will_return(__wrap_File_DateofChange, 0);
@@ -469,14 +477,9 @@ void test_Start_win32_Syscheck_whodata_active(void **state) {
 
     expect_wrapper_fim_db_init(0, 100000, 100000);
 
-    syscheck.sync_end_delay = 1;
-    syscheck.sync_response_timeout = 30;
-    syscheck.sync_max_eps = 3;
     expect_string(__wrap_asp_create, module, "fim");
-    expect_value(__wrap_asp_create, sync_end_delay, syscheck.sync_end_delay);
-    expect_value(__wrap_asp_create, timeout, syscheck.sync_response_timeout);
-    expect_value(__wrap_asp_create, retries, FIM_SYNC_RETRIES);
-    expect_value(__wrap_asp_create, max_eps, syscheck.sync_max_eps);
+    expect_any(__wrap_asp_create, wal_autocheckpoint_pages);
+    expect_any(__wrap_asp_create, cache_size_kib);
     will_return(__wrap_asp_create, (AgentSyncProtocolHandle*)0xABCD1234);
 
     expect_string(__wrap__minfo, formatted_msg, FIM_FILE_SIZE_LIMIT_DISABLED);
@@ -501,6 +504,25 @@ void test_Start_win32_Syscheck_whodata_active(void **state) {
 
     free_directory(directory0);
     OSList_DeleteThisNode(syscheck.directories, syscheck.directories->first_node);
+}
+
+void test_initialize_syscheck_configuration_registry(void **state) {
+    syscheck_config config;
+
+    // Test_Syscheck() uses a stack configuration, so nothing can be left from the caller
+    memset(&config, 0xA5, sizeof(config));
+
+    assert_int_equal(initialize_syscheck_configuration(&config), OS_SUCCESS);
+    assert_null(config.registry);
+    assert_null(config.registry_wildcards);
+
+    // OSList_Destroy() cleans the nodes of the list
+    expect_function_call(__wrap_pthread_rwlock_wrlock);
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+    expect_function_call(__wrap_pthread_rwlock_unlock);
+
+    OSList_Destroy(config.directories);
 }
 
 #endif
@@ -674,6 +696,7 @@ int main(void) {
         /* Windows specific tests */
 #ifdef TEST_WINAGENT
     const struct CMUnitTest tests_win[] = {
+            cmocka_unit_test(test_initialize_syscheck_configuration_registry),
             cmocka_unit_test(test_Start_win32_Syscheck_no_config_file),
             cmocka_unit_test_setup_teardown(test_Start_win32_Syscheck_corrupted_config_file, setup_syscheck_config, teardown_syscheck_config),
             cmocka_unit_test(test_Start_win32_Syscheck_dirs_and_registry),

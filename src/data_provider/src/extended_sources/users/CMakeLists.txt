@@ -38,6 +38,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
 else()
   list(APPEND SRC_FILES src/sudoers_unix.cpp)
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    list(APPEND SRC_FILES src/auth_failures_linux.cpp)
+    list(APPEND SRC_FILES src/last_login_linux.cpp)
     list(APPEND SRC_FILES src/logged_in_users_linux.cpp)
     list(APPEND SRC_FILES src/shadow_linux.cpp)
     list(APPEND SRC_FILES src/users_linux.cpp)
@@ -47,7 +49,8 @@ else()
     find_library(FOUNDATION Foundation)
 
     list(APPEND SRC_FILES src/users_darwin.cpp
-         ${CMAKE_CURRENT_SOURCE_DIR}/../wrappers/unix/darwin/od_wrapper.mm)
+         ${CMAKE_CURRENT_SOURCE_DIR}/../wrappers/unix/darwin/od_wrapper.mm
+         ${CMAKE_CURRENT_SOURCE_DIR}/../wrappers/unix/darwin/od_memberships.mm)
     set(PLATFORM_LIBS_USERS ${OPEN_DIRECTORY} ${FOUNDATION})
   endif()
 endif()

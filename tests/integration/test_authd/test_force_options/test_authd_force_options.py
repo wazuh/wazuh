@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -81,7 +81,7 @@ test_configuration_t1 = load_configuration_template(test_configuration_path_t1, 
 
 # Variables
 local_internal_options = {AUTHD_DEBUG_CONFIG: '2'}
-receiver_sockets_params = [(('localhost', DEFAULT_SSL_REMOTE_ENROLLMENT_PORT), 'AF_INET', 'SSL_TLSv1_2')]
+receiver_sockets_params = [(('localhost', DEFAULT_SSL_REMOTE_ENROLLMENT_PORT), 'AF_INET', 'ssl_tls')]
 monitored_sockets_params = [(WAZUH_DB_DAEMON, None, True), (AUTHD_DAEMON, None, True)]
 receiver_sockets, monitored_sockets = None, None  # Set in the fixtures
 

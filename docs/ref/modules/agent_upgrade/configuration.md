@@ -2,117 +2,14 @@
 
 Complete configuration reference for the Agent Upgrade module.
 
-The agent upgrade module handles remote agent upgrades using WPK (Wazuh Package) files. Configuration differs between manager and agent:
+This is the **agent-side** configuration: whether the agent accepts remote upgrades, and how it
+validates the WPK it is given.
 
-- **Manager:** Controls WPK distribution, transfer, and upgrade orchestration
-- **Agent:** Controls whether the agent accepts upgrades and notification behavior
+**Manager-side upgrade options live in
+[`<task-manager>`](../task_manager/configuration.md#agent-upgrades)** — the manager serves upgrades
+from the Task Manager, and this module is not part of a manager at all.
 
-For module overview and architecture, see [Agent Upgrade Module](index.html).
-
----
-
-## Manager Configuration
-
-**Configuration file:** `/var/wazuh-manager/etc/wazuh-manager.conf`
-
-**XML Section:** `<agent-upgrade>`
-
-**Internal Options:** None
-
-The manager-side configuration controls how the manager distributes WPK packages to agents.
-
-### enabled
-
-Enable or disable the agent upgrade module.
-
-- **Default value:** `yes`
-- **Allowed values:** `yes`, `no`
-- **Note:** Disabling prevents all agent upgrade operations
-
-### wpk_repository
-
-Base URL from which WPK upgrade packages are downloaded.
-
-- **Default value:** none (auto-derived as `packages.wazuh.com/<major>.x/wpk/` using manager version)
-- **Allowed values:** Any valid URL
-- **Note:** A trailing `/` is added automatically at runtime if absent
-
-### chunk_size
-
-Size in bytes of each chunk sent to the agent during WPK transfer.
-
-- **Default value:** `32768` (32 KB)
-- **Allowed values:** Integer from `64` to `60000`
-- **Note:** Smaller chunks reduce memory usage but increase transfer overhead
-
-### max_threads
-
-Maximum number of simultaneous upgrade operations.
-
-- **Default value:** `8`
-- **Allowed values:** `0` (use CPU count) or integer from `1` to `256`
-- **Note:** Set to `0` to automatically use the number of available CPU cores
-
----
-
-## Manager Configuration Examples
-
-### Default Configuration
-
-Standard upgrade settings for most deployments:
-
-```xml
-<agent-upgrade>
-  <enabled>yes</enabled>
-  <chunk_size>32768</chunk_size>
-  <max_threads>8</max_threads>
-</agent-upgrade>
-```
-
-### Custom WPK Repository
-
-Use an internal or custom WPK repository instead of the official Wazuh repository:
-
-```xml
-<agent-upgrade>
-  <enabled>yes</enabled>
-  <wpk_repository>https://packages.internal.company.com/wazuh/wpk/</wpk_repository>
-</agent-upgrade>
-```
-
-### Large Deployments
-
-High-performance configuration for upgrading many agents simultaneously:
-
-```xml
-<agent-upgrade>
-  <enabled>yes</enabled>
-  <chunk_size>60000</chunk_size>
-  <max_threads>0</max_threads>  <!-- Use all CPU cores -->
-</agent-upgrade>
-```
-
-### Low-Bandwidth Networks
-
-Optimize for bandwidth-constrained or unreliable networks:
-
-```xml
-<agent-upgrade>
-  <enabled>yes</enabled>
-  <chunk_size>8192</chunk_size>
-  <max_threads>2</max_threads>
-</agent-upgrade>
-```
-
-### Disable Remote Upgrades
-
-Prevent all remote agent upgrades on the manager:
-
-```xml
-<agent-upgrade>
-  <enabled>no</enabled>
-</agent-upgrade>
-```
+For module overview and architecture, see [Agent Upgrade Module](README.md).
 
 ---
 
@@ -122,9 +19,11 @@ Prevent all remote agent upgrades on the manager:
 
 **XML Section:** `<agent-upgrade>`
 
-**Internal Options:** None
+**Internal Options:** `execd.request_timeout` (seconds, `1`–`3600`, default `60` in
+`etc/internal_options.conf`) bounds how long the installer may run; override it in
+`etc/local_internal_options.conf`.
 
-The agent-side configuration controls whether the agent accepts remote upgrades from the manager.
+The agent-side configuration controls whether the agent accepts remote upgrades and how the incoming WPK is validated.
 
 ### enabled
 
@@ -132,57 +31,73 @@ Allow or prevent this agent from being upgraded remotely.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** When disabled, the agent rejects all upgrade commands from the manager
+- **Note:** When disabled, the agent-side upgrade listener replies with the error `Upgrade module is disabled or not ready yet` to every incoming command.
 
 ### ca_verification
 
-Verify WPK package digital signature before installation.
+Container element for WPK signature verification settings.
+
+**Sub-options:**
+
+#### enabled (inside `<ca_verification>`)
+
+Verify the WPK package digital signature before running the installer.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** Disabling verification is not recommended as it allows unsigned packages
-
-**Sub-option:**
+- **Note:** Disabling signature verification is strongly discouraged. When disabled, the CA store is cleared and the agent will execute any WPK it receives without cryptographic validation.
 
 #### ca_store
 
-Custom path(s) to CA certificate file(s) for WPK signature verification.
+Path to a CA certificate used to verify the WPK signature. The tag can be repeated to accept several
+CAs.
 
-- **Default value:** Built-in CA certificates
-- **Allowed values:** Valid file path (tag can be repeated for multiple certificates)
-- **Note:** Only effective when `ca_verification` is `yes`; allows using custom CA for WPK signing
+- **Default value:** `etc/wpk_root.pem` (`wpk_root.pem` on Windows): the packaged Wazuh CA, relative
+  to the installation directory.
+- **Allowed values:** a file path, absolute or relative to the installation directory.
+- **Note:** the `<ca_store>` entries of a `<ca_verification>` block **replace** the default: list
+  `etc/wpk_root.pem` as well to keep accepting Wazuh's own WPKs. With no `<ca_store>` in the block,
+  `etc/wpk_root.pem` is used. Only effective when `ca_verification` is enabled.
 
-**Format for multiple certificates:**
+Complete `ca_verification` block:
+
 ```xml
 <ca_verification>
-  <ca_store>/etc/ssl/certs/ca1.pem</ca_store>
-  <ca_store>/etc/ssl/certs/ca2.pem</ca_store>
+  <enabled>yes</enabled>
+  <ca_store>etc/wpk_root.pem</ca_store>
+  <ca_store>/etc/ssl/certs/internal_ca.pem</ca_store>
 </ca_verification>
 ```
 
-### notification_wait_start
+### CA settings under `<active-response>`
 
-Initial wait time (in seconds) before the agent notifies the manager of upgrade results.
+The agent installer writes the CA settings under `<active-response>`, not under `<agent-upgrade>`:
 
-- **Default value:** `60`
-- **Allowed values:** Positive integer
-- **Note:** Used for exponential backoff when manager is unreachable
+```xml
+<active-response>
+  <disabled>no</disabled>
+  <ca_store>etc/wpk_root.pem</ca_store>
+  <ca_verification>yes</ca_verification>
+</active-response>
+```
 
-### notification_wait_max
+They are still read: when the module starts, `<active-response><ca_store>` and
+`<active-response><ca_verification>` set the CA list and the verification flag, and an
+`<agent-upgrade><ca_verification>` block, when present, then replaces the CA list (and the flag, when
+it carries `<enabled>`).
 
-Maximum wait time (in seconds) between notification retry attempts.
+`<agent-upgrade>` is read only from the local `ossec.conf`; a block in a group's `agent.conf` is
+ignored.
 
-- **Default value:** `3600` (1 hour)
-- **Allowed values:** Positive integer
-- **Note:** Prevents infinite retry delays
+### Deprecated options
 
-### notification_wait_factor
+The following tags are still accepted for backwards compatibility with 4.x configuration files but are ignored by the current implementation. Each occurrence produces a deprecation warning at startup:
 
-Exponential backoff multiplier for notification retries.
+- `notification_wait_start`
+- `notification_wait_max`
+- `notification_wait_factor`
 
-- **Default value:** `2`
-- **Allowed values:** Positive integer
-- **Note:** Each retry waits `previous_wait * factor`, capped at `notification_wait_max`
+They can be safely removed from the configuration.
 
 ---
 
@@ -190,12 +105,12 @@ Exponential backoff multiplier for notification retries.
 
 ### Default Configuration
 
-Standard agent upgrade settings:
-
 ```xml
 <agent-upgrade>
   <enabled>yes</enabled>
-  <ca_verification>yes</ca_verification>
+  <ca_verification>
+    <enabled>yes</enabled>
+  </ca_verification>
 </agent-upgrade>
 ```
 
@@ -209,161 +124,65 @@ Prevent this specific agent from being upgraded remotely:
 </agent-upgrade>
 ```
 
-### Custom Notification Timing
+### Custom CA Store
 
-Adjust notification retry behavior for unreliable networks:
+Accept WPKs signed by your own CA as well as Wazuh's (drop the first `<ca_store>` to accept only
+yours):
 
 ```xml
 <agent-upgrade>
   <enabled>yes</enabled>
-  <ca_verification>yes</ca_verification>
-  <notification_wait_start>30</notification_wait_start>
-  <notification_wait_max>1800</notification_wait_max>
-  <notification_wait_factor>3</notification_wait_factor>
+  <ca_verification>
+    <enabled>yes</enabled>
+    <ca_store>etc/wpk_root.pem</ca_store>
+    <ca_store>/etc/ssl/certs/wazuh_internal_ca.pem</ca_store>
+  </ca_verification>
 </agent-upgrade>
-```
-
----
-
-## Upgrade Process
-
-### Manager-Side Flow
-
-1. **API request:** Upgrade initiated via Wazuh API or CLI
-2. **Task creation:** Task Manager creates upgrade task
-3. **WPK download:** Manager downloads WPK from repository (if not cached)
-4. **WPK transfer:** Manager transfers WPK to agent in chunks
-5. **Execution trigger:** Manager signals agent to execute upgrade
-6. **Status monitoring:** Manager monitors upgrade task status
-7. **Completion:** Task marked as complete or failed
-
-### WPK Cache
-
-Downloaded WPKs are cached in `/var/wazuh-manager/var/upgrade/`:
-
-```bash
-ls -lh /var/wazuh-manager/var/upgrade/
-```
-
----
-
-## Performance Considerations
-
-### Simultaneous Upgrades
-
-**Small deployments (<100 agents):**
-```xml
-<max_threads>4</max_threads>
-```
-
-**Medium deployments (100-1000 agents):**
-```xml
-<max_threads>8</max_threads>
-```
-
-**Large deployments (1000+ agents):**
-```xml
-<max_threads>0</max_threads>  <!-- Use all CPU cores -->
-```
-
-### Transfer Chunk Size
-
-**High bandwidth:**
-```xml
-<chunk_size>60000</chunk_size>
-```
-
-**Low bandwidth or unreliable networks:**
-```xml
-<chunk_size>8192</chunk_size>
-```
-
-**Balanced (default):**
-```xml
-<chunk_size>32768</chunk_size>
 ```
 
 ---
 
 ## Monitoring
 
-### Check Upgrade Status
-
-Via API:
-```bash
-curl -k -X GET "https://localhost:55000/agents/upgrade" \
-  -H "Authorization: Bearer $TOKEN"
-```
-
-Via CLI:
-```bash
-/var/wazuh-manager/bin/agent_upgrade -l
-```
-
-### View Upgrade Logs
+### View agent-side upgrade logs
 
 ```bash
-# Manager upgrade logs
-tail -f /var/wazuh-manager/logs/wazuh-manager.log | grep agent-upgrade
-
-# Task manager logs
-tail -f /var/wazuh-manager/logs/wazuh-manager.log | grep task-manager
+# Linux/Unix
+tail -f /var/ossec/logs/ossec.log | grep agent-upgrade
 ```
 
-### Check WPK Cache
-
-```bash
-# List cached WPK files
-ls -lh /var/wazuh-manager/var/upgrade/
-
-# Check disk usage
-du -sh /var/wazuh-manager/var/upgrade/
+```powershell
+# Windows
+Get-Content 'C:\Program Files (x86)\ossec-agent\ossec.log' -Wait | Select-String agent-upgrade
 ```
+
+After the upgrade the agent restarts and reports the outcome as a stateless event; the manager is
+never told directly.
 
 ---
 
 ## Troubleshooting
 
-### Upgrade Fails to Start
+### The agent refuses an upgrade command
 
-**Check module is enabled:**
-```bash
-grep -A5 "<agent-upgrade>" /var/wazuh-manager/etc/wazuh-manager.conf
-```
+The agent answers `Upgrade module is disabled or not ready yet` when `<enabled>` is `no`, or before
+the module has finished starting.
 
-**Verify WPK repository:**
-```bash
-# Test repository URL
-curl -I https://packages.wazuh.com/4.x/wpk/
-```
+### The agent rejects the WPK signature
 
-### WPK Download Failures
+`Could not verify signature` means the WPK was not signed by any CA in `<ca_store>`. Confirm the
+package came from a repository whose signing CA the agent trusts, and see
+[`ca_verification`](#ca_verification).
 
-**Check network connectivity:**
-```bash
-curl -v https://packages.wazuh.com/
-```
-
-**Verify firewall rules allow outbound HTTPS:**
-```bash
-iptables -L OUTPUT -n -v | grep 443
-```
-
-### Upgrade Timeouts
-
-Increase task timeout in Task Manager configuration:
-
-```xml
-<task-manager>
-  <task_timeout>30m</task_timeout>  <!-- Increase from 15m default -->
-</task-manager>
-```
+**Manager-side troubleshooting** — a rejected request, a failed WPK download, a request refused
+under load — is in the
+[Task Manager configuration reference](../task_manager/configuration.md#troubleshooting-agent-upgrades),
+since that is the module doing the work.
 
 ---
 
 ## See Also
 
-- [Agent Upgrade Module](index.html) - Module overview and architecture
-- [Task Manager Configuration](../task_manager/configuration.md) - Task lifecycle management
-- [Manager Configuration Reference](../../configuration/manager/README.md) - All manager configuration options
-- [Agent Configuration Reference](../../configuration/agent/README.md) - All agent configuration options
+- [Agent Upgrade Module](README.md) — Module overview and architecture
+- [Task Manager Configuration](../task_manager/configuration.md#agent-upgrades) — the manager side: options, monitoring and troubleshooting
+- [Agent Configuration Reference](../../configuration/agent/README.md)

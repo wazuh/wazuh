@@ -1,6 +1,5 @@
 /* Remote request structure
- * Copyright (C) 2015, Wazuh Inc.
- * May 31, 2017.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -22,6 +21,7 @@ typedef struct req_node_t {
     int sock;
     char *counter;
     char *target;
+    char *agent_id; ///< Who the request was sent to and may answer it; NULL until the requester sets it
     char *buffer;
     size_t length;
     pthread_mutex_t mutex;

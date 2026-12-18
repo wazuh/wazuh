@@ -1,13 +1,15 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef ICMSTORE_DATA_POLICY
 #define ICMSTORE_DATA_POLICY
 
-#include <regex>
+#include <algorithm>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <vector>
 
 #include <base/json.hpp>
+#include <base/utils/stringUtils.hpp>
 
 #include <cmstore/detail.hpp>
 
@@ -91,13 +93,28 @@ private:
     bool m_indexDiscardedEvents;    ///< Flag to control discarded event indexing
     bool m_cleanupDecoderVariables; ///< Flag to control cleanup of temporary decoder variables
 
+    /// A space name is also the name of a tester session and a namespace, which is a directory of the store.
+    static constexpr std::size_t MAX_ORIGIN_SPACE_LENGTH {255};
+
     void validateOriginSpace(std::string_view value) const
     {
-        if (!std::regex_match(value.begin(), value.end(), std::regex("^[a-zA-Z0-9_]+$")))
+        // Linear scan instead of std::regex_match: libstdc++'s regex recurses per character, so an
+        // unbounded value overflows the stack.
+        const auto isAllowed = [](unsigned char c)
+        {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        };
+        if (value.empty() || !std::all_of(value.begin(), value.end(), isAllowed))
         {
             throw std::runtime_error(fmt::format(
                 "'origin_space' contains invalid characters: '{}'. Only alphanumeric and underscores are allowed.",
-                value));
+                base::utils::string::truncateForMessage(value)));
+        }
+        if (value.size() > MAX_ORIGIN_SPACE_LENGTH)
+        {
+            throw std::runtime_error(fmt::format("'origin_space' is too long: {} characters. At most {} are allowed.",
+                                                 value.size(),
+                                                 MAX_ORIGIN_SPACE_LENGTH));
         }
     }
 
@@ -130,6 +147,12 @@ public:
         , m_indexDiscardedEvents(indexDiscardedEvents)
         , m_cleanupDecoderVariables(cleanupDecoderVariables)
     {
+        // An empty root decoder means "no root decoder"; a present one must be a valid identifier
+        if (!m_rootDecoder.empty() && !base::utils::generators::isValidResourceId(m_rootDecoder))
+        {
+            throw std::runtime_error(fmt::format("Policy root decoder is not a valid identifier: {}",
+                                                 base::utils::generators::RESOURCE_ID_RULES));
+        }
         cm::store::detail::findDuplicateOrInvalidUUID(m_integrations, "Integration");
         cm::store::detail::findDuplicateOrInvalidUUID(m_outputs, "Output");
         cm::store::detail::findDuplicateOrInvalidUUID(m_filters, "Filter");

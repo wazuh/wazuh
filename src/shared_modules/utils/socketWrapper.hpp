@@ -1,12 +1,13 @@
 /*
  * Wazuh Utils - Singleton template
- * Copyright (C) 2015, Wazuh Inc.
- * Apr 03, 2023.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 #ifndef _SOCKET_WRAPPER_HPP
 #define _SOCKET_WRAPPER_HPP
@@ -38,6 +39,17 @@ using HeaderFieldType = uint32_t;
 constexpr auto PACKET_FIELD_SIZE {sizeof(PacketFieldType)};
 constexpr auto HEADER_FIELD_SIZE {sizeof(HeaderFieldType)};
 constexpr auto BUFFER_MAX_SIZE {8192 * 8};
+// Largest packet size a peer may announce in the length prefix. The prefix is untrusted: without this cap a
+// local peer forces a multi-GiB allocation, and 0xFFFFFFFF wrapped the "+ 1" of the resize to an empty buffer.
+// Every current producer stays far below it (wazuh-db answers are capped at 64 KiB).
+constexpr uint32_t RECEIVE_PACKET_MAX_SIZE {16 * 1024 * 1024};
+#ifdef CLIENT
+constexpr auto RECEIVE_BUFFER_OPTION {SO_RCVBUFFORCE};
+constexpr auto SEND_BUFFER_OPTION {SO_SNDBUFFORCE};
+#else
+constexpr auto RECEIVE_BUFFER_OPTION {SO_RCVBUF};
+constexpr auto SEND_BUFFER_OPTION {SO_SNDBUF};
+#endif
 
 enum class SocketType
 {
@@ -392,6 +404,79 @@ private:
     std::queue<Packet> m_unsentPacketList {};
     std::mutex m_mutex;
 
+    void shrinkRecvBuffer()
+    {
+        m_recvDataBuffer.resize(BUFFER_MAX_SIZE);
+        m_recvDataBuffer.shrink_to_fit();
+    }
+
+    // Drop a malformed packet: the next read starts at a new length prefix, with the default buffer.
+    void resetReadState()
+    {
+        m_readPosition = 0;
+        m_readSize = PACKET_FIELD_SIZE;
+        m_totalReadSize = 0;
+        m_status = SocketStatus::HEADER;
+        if (m_recvDataBuffer.size() > BUFFER_MAX_SIZE)
+        {
+            shrinkRecvBuffer();
+        }
+    }
+
+    // Binds inside a private directory, sets the mode through a pinned descriptor and moves the socket into place.
+    void bindUnix(const sockaddr_un& addr)
+    {
+        const std::string path {addr.sun_path};
+        const auto slash {path.rfind('/')};
+        std::string tmpDir {(slash == std::string::npos ? std::string {} : path.substr(0, slash + 1)) + ".wXXXXXX"};
+
+        if (::mkdtemp(tmpDir.data()) == nullptr)
+        {
+            const auto savedErrno {errno};
+            closeSocket();
+            throw std::runtime_error {"Failed to create bind directory " + std::string(std::strerror(savedErrno))};
+        }
+
+        const auto dirFd {::open(tmpDir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+        struct stat dirStat {};
+        bool success {false};
+
+        if (dirFd >= 0 && ::fstat(dirFd, &dirStat) == 0)
+        {
+            if (!S_ISDIR(dirStat.st_mode) || dirStat.st_uid != ::geteuid() ||
+                (dirStat.st_mode & (S_IRWXG | S_IRWXO)) != 0)
+            {
+                errno = EPERM;
+            }
+            else
+            {
+                // There is no bindat(): bind through the descriptor so a renamed directory cannot redirect it.
+                sockaddr_un tmpAddr {};
+                tmpAddr.sun_family = AF_UNIX;
+                std::snprintf(tmpAddr.sun_path, sizeof(tmpAddr.sun_path), "/proc/self/fd/%d/s", dirFd);
+                success = T::bind(m_sock, reinterpret_cast<const sockaddr*>(&tmpAddr), sizeof(tmpAddr)) == 0 &&
+                          ::fchmodat(dirFd, "s", 0660, 0) == 0 && ::renameat(dirFd, "s", AT_FDCWD, path.c_str()) == 0;
+            }
+        }
+
+        const auto savedErrno {errno};
+        if (dirFd >= 0)
+        {
+            if (!success)
+            {
+                ::unlinkat(dirFd, "s", 0);
+            }
+            ::close(dirFd);
+        }
+        ::rmdir(tmpDir.c_str());
+
+        if (!success)
+        {
+            closeSocket();
+            throw std::runtime_error {"Failed to bind socket " + std::string(std::strerror(savedErrno))};
+        }
+    }
+
 public:
     explicit Socket(const int sock = INVALID_SOCKET)
         : m_sock {sock}
@@ -441,6 +526,9 @@ public:
             T::close(m_sock);
         }
 
+        // Drop any partially read frame from the previous connection.
+        resetReadState();
+
         // Create socket.
         m_sock = T::socket(connInfo.type == SocketType::UNIX ? AF_UNIX : AF_INET, type, 0);
         if (m_sock != INVALID_SOCKET)
@@ -455,12 +543,12 @@ public:
             }
 
             constexpr uint32_t UI_OPT {BUFFER_MAX_SIZE};
-            if (T::setsockopt(m_sock, SOL_SOCKET, SO_RCVBUFFORCE, (const char*)&UI_OPT, sizeof(UI_OPT)) < 0)
+            if (T::setsockopt(m_sock, SOL_SOCKET, RECEIVE_BUFFER_OPTION, (const char*)&UI_OPT, sizeof(UI_OPT)) < 0)
             {
                 // TODO: Handle error
             }
 
-            if (T::setsockopt(m_sock, SOL_SOCKET, SO_SNDBUFFORCE, (const char*)&UI_OPT, sizeof(UI_OPT)) < 0)
+            if (T::setsockopt(m_sock, SOL_SOCKET, SEND_BUFFER_OPTION, (const char*)&UI_OPT, sizeof(UI_OPT)) < 0)
             {
                 // TODO: Handle error
             }
@@ -476,6 +564,35 @@ public:
         uint32_t* uip;
         ssize_t ret;
         bool dataToRead = true;
+
+        const auto deliverPacket = [&]()
+        {
+            auto headerDataSize = TCommunicationProtocol::getHeaderSize(m_recvDataBuffer);
+            auto dataOffset = TCommunicationProtocol::getDataOffset(headerDataSize);
+            auto headerOffset = TCommunicationProtocol::getHeaderOffset();
+
+            // The inner header size is untrusted too: it must fit inside the packet just read.
+            if (static_cast<uint64_t>(dataOffset) > m_totalReadSize)
+            {
+                resetReadState();
+                throw std::runtime_error {"Invalid header size."};
+            }
+
+            m_readPosition = 0;
+            m_readSize = PACKET_FIELD_SIZE;
+            m_status = SocketStatus::HEADER;
+
+            callback(m_sock,
+                     m_recvDataBuffer.data() + dataOffset,
+                     m_totalReadSize - dataOffset,
+                     m_recvDataBuffer.data() + headerOffset,
+                     headerDataSize);
+
+            if (m_totalReadSize > BUFFER_MAX_SIZE)
+            {
+                shrinkRecvBuffer();
+            }
+        };
 
         if (m_sock != INVALID_SOCKET)
         {
@@ -518,15 +635,30 @@ public:
                             uip = (uint32_t*)m_recvDataBuffer.data();
                             m_totalReadSize = *uip;
 
-                            if (m_totalReadSize > BUFFER_MAX_SIZE)
+                            if (m_totalReadSize > RECEIVE_PACKET_MAX_SIZE)
                             {
-                                m_recvDataBuffer.resize(m_totalReadSize + 1);
+                                resetReadState();
+                                throw std::runtime_error {"Invalid packet size."};
                             }
 
-                            // We have read the entire header, now we need to read the body.
-                            m_readPosition = 0;
-                            m_readSize = m_totalReadSize;
-                            m_status = SocketStatus::BODY;
+                            if (m_totalReadSize > BUFFER_MAX_SIZE)
+                            {
+                                m_recvDataBuffer.resize(static_cast<size_t>(m_totalReadSize) + 1);
+                            }
+
+                            if (m_totalReadSize == 0)
+                            {
+                                // An empty packet has no body to wait for: recv() of zero bytes would never
+                                // complete it, leaving the peer without an answer. Deliver it now.
+                                deliverPacket();
+                            }
+                            else
+                            {
+                                // We have read the entire header, now we need to read the body.
+                                m_readPosition = 0;
+                                m_readSize = m_totalReadSize;
+                                m_status = SocketStatus::BODY;
+                            }
                         }
                     }
                 }
@@ -562,24 +694,7 @@ public:
                         }
                         else
                         {
-                            m_readPosition = 0;
-                            m_readSize = PACKET_FIELD_SIZE;
-                            m_status = SocketStatus::HEADER;
-
-                            auto headerDataSize = TCommunicationProtocol::getHeaderSize(m_recvDataBuffer);
-                            auto dataOffset = TCommunicationProtocol::getDataOffset(headerDataSize);
-                            auto headerOffset = TCommunicationProtocol::getHeaderOffset();
-
-                            callback(m_sock,
-                                     m_recvDataBuffer.data() + dataOffset,
-                                     m_totalReadSize - dataOffset,
-                                     m_recvDataBuffer.data() + headerOffset,
-                                     headerDataSize);
-
-                            if (m_totalReadSize > BUFFER_MAX_SIZE)
-                            {
-                                m_recvDataBuffer.resize(BUFFER_MAX_SIZE);
-                            }
+                            deliverPacket();
                         }
                     }
                 }
@@ -604,12 +719,12 @@ public:
 
         const uint32_t uiOpt {BUFFER_MAX_SIZE};
 
-        if (T::setsockopt(sock, SOL_SOCKET, SO_RCVBUFFORCE, (const char*)&uiOpt, sizeof(uiOpt)) < 0)
+        if (T::setsockopt(sock, SOL_SOCKET, RECEIVE_BUFFER_OPTION, (const char*)&uiOpt, sizeof(uiOpt)) < 0)
         {
             // TODO: Handle error
         }
 
-        if (T::setsockopt(sock, SOL_SOCKET, SO_SNDBUFFORCE, (const char*)&uiOpt, sizeof(uiOpt)) < 0)
+        if (T::setsockopt(sock, SOL_SOCKET, SEND_BUFFER_OPTION, (const char*)&uiOpt, sizeof(uiOpt)) < 0)
         {
             // TODO: Handle error
         }
@@ -733,27 +848,12 @@ public:
 
             if (connectInfo.type == SocketType::UNIX)
             {
-                if (T::fchmod(m_sock, 0660) != 0)
-                {
-                    closeSocket();
-                    throw std::runtime_error {"Failed to fchmod socket " + std::string(std::strerror(errno))};
-                }
+                bindUnix(*reinterpret_cast<const sockaddr_un*>(connectInfo.addr));
             }
-
-            if (T::bind(m_sock, connectInfo.addr, connectInfo.addrSize) != 0)
+            else if (T::bind(m_sock, connectInfo.addr, connectInfo.addrSize) != 0)
             {
                 closeSocket();
                 throw std::runtime_error {"Failed to bind socket " + std::string(std::strerror(errno))};
-            }
-
-            if (connectInfo.type == SocketType::UNIX)
-            {
-                auto sunAddr = reinterpret_cast<const sockaddr_un*>(connectInfo.addr);
-                if (T::chmod(sunAddr->sun_path, 0660) != 0)
-                {
-                    closeSocket();
-                    throw std::runtime_error {"Failed to chmod socket " + std::string(std::strerror(errno))};
-                }
             }
 
             if (T::listen(m_sock, SOMAXCONN) != 0)
@@ -763,12 +863,12 @@ public:
             }
 
             const uint32_t uiOpt {BUFFER_MAX_SIZE};
-            if (T::setsockopt(m_sock, SOL_SOCKET, SO_RCVBUFFORCE, (const char*)&uiOpt, sizeof(uiOpt)) < 0)
+            if (T::setsockopt(m_sock, SOL_SOCKET, RECEIVE_BUFFER_OPTION, (const char*)&uiOpt, sizeof(uiOpt)) < 0)
             {
                 // TODO: Handle error
             }
 
-            if (T::setsockopt(m_sock, SOL_SOCKET, SO_SNDBUFFORCE, (const char*)&uiOpt, sizeof(uiOpt)) < 0)
+            if (T::setsockopt(m_sock, SOL_SOCKET, SEND_BUFFER_OPTION, (const char*)&uiOpt, sizeof(uiOpt)) < 0)
             {
                 // TODO: Handle error
             }

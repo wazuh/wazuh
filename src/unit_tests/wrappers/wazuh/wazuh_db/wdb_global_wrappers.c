@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -19,6 +19,7 @@ int __wrap_wdb_global_insert_agent(__attribute__((unused)) wdb_t *wdb,
                                    char* ip,
                                    char* register_ip,
                                    char* internal_key,
+                                   char* reenroll_secret,
                                    char* group,
                                    int date_add) {
     check_expected(id);
@@ -26,17 +27,9 @@ int __wrap_wdb_global_insert_agent(__attribute__((unused)) wdb_t *wdb,
     check_expected(ip);
     check_expected(register_ip);
     check_expected(internal_key);
+    check_expected(reenroll_secret);
     check_expected(group);
     check_expected(date_add);
-
-    return mock();
-}
-
-int __wrap_wdb_global_update_agent_name(__attribute__((unused)) wdb_t *wdb,
-                                        int id,
-                                        char* name) {
-    check_expected(id);
-    check_expected(name);
 
     return mock();
 }
@@ -51,12 +44,9 @@ int __wrap_wdb_global_update_agent_version(__attribute__((unused)) wdb_t *wdb,
                                            const char *os_platform,
                                            const char *os_arch,
                                            const char *version,
-                                           const char *merged_sum,
-                                           const char *node_name,
                                            const char *agent_ip,
                                            const char *connection_status,
-                                           const char *sync_status,
-                                           const char *group_config_status) {
+                                           const char *sync_status) {
     check_expected(id);
     check_expected(os_name);
     check_expected(os_version);
@@ -66,12 +56,9 @@ int __wrap_wdb_global_update_agent_version(__attribute__((unused)) wdb_t *wdb,
     check_expected(os_platform);
     check_expected(os_arch);
     check_expected(version);
-    check_expected(merged_sum);
-    check_expected(node_name);
     check_expected(agent_ip);
     check_expected(connection_status);
     check_expected(sync_status);
-    check_expected(group_config_status);
 
     return mock();
 }
@@ -83,6 +70,20 @@ int __wrap_wdb_global_update_agent_keepalive(__attribute__((unused)) wdb_t *wdb,
     check_expected(id);
     check_expected(connection_status);
     check_expected(status);
+    return mock();
+}
+
+int __wrap_wdb_global_set_agent_credentials(__attribute__((unused)) wdb_t *wdb,
+                                            int id,
+                                            const char* name,
+                                            const char* register_ip,
+                                            const char* internal_key,
+                                            const char* reenroll_secret) {
+    check_expected(id);
+    check_expected(name);
+    check_expected(register_ip);
+    check_expected(internal_key);
+    check_expected(reenroll_secret);
     return mock();
 }
 
@@ -102,10 +103,12 @@ int __wrap_wdb_global_update_agent_status_code(__attribute__((unused)) wdb_t *wd
                                                    int id,
                                                    int status_code,
                                                    const char *version,
+                                                   const char *connection_status,
                                                    const char *sync_status) {
     check_expected(id);
     check_expected(status_code);
     check_expected(version);
+    check_expected_ptr(connection_status);
     check_expected(sync_status);
     return mock();
 }
@@ -125,12 +128,6 @@ char * __wrap_wdb_global_validate_sync_status(__attribute__((unused)) wdb_t *wdb
     char *str = NULL;
     os_strdup(mock_type(char*), str);
     return str;
-}
-
-cJSON* __wrap_wdb_global_select_agent_name(__attribute__((unused)) wdb_t *wdb,
-                                           int id) {
-    check_expected(id);
-    return mock_ptr_type(cJSON*);
 }
 
 cJSON* __wrap_wdb_global_select_agent_group(__attribute__((unused)) wdb_t *wdb,
@@ -154,14 +151,6 @@ int __wrap_wdb_global_delete_agent_belong(__attribute__((unused)) wdb_t *wdb,
                                           int id) {
     check_expected(id);
     return mock();
-}
-
-cJSON* __wrap_wdb_global_find_agent(__attribute__((unused)) wdb_t *wdb,
-                                    const char *name,
-                                    const char *ip) {
-    check_expected(name);
-    check_expected(ip);
-    return mock_ptr_type(cJSON*);
 }
 
 cJSON* __wrap_wdb_global_find_group(__attribute__((unused)) wdb_t *wdb,
@@ -246,24 +235,13 @@ cJSON* __wrap_wdb_global_get_agent_info(__attribute__((unused)) wdb_t *wdb,
     return mock_ptr_type(cJSON*);
 }
 
-int __wrap_wdb_global_reset_agents_connection(__attribute__((unused)) wdb_t *wdb, const char *sync_status) {
-    check_expected(sync_status);
-    return mock();
-}
-
 cJSON* __wrap_wdb_global_get_agents_by_connection_status (__attribute__((unused)) wdb_t *wdb,
                                                                int last_agent_id,
                                                                const char* connection_status,
-                                                               const char* node_name,
-                                                               int limit,
                                                                wdbc_result* status) {
     check_expected(last_agent_id);
     check_expected(connection_status);
     *status = mock();
-    if (node_name) {
-        check_expected(node_name);
-        check_expected(limit);
-    }
     return mock_ptr_type(cJSON*);
 }
 
@@ -281,13 +259,6 @@ wdbc_result __wrap_wdb_global_sync_agent_groups_get(__attribute__((unused)) wdb_
     check_expected(agent_registration_delta);
     *output = mock_ptr_type(cJSON*);
     return mock();
-}
-
-cJSON* __wrap_wdb_global_get_groups_integrity(__attribute__((unused)) wdb_t *wdb,
-                                              os_sha1 hash) {
-
-    check_expected(hash);
-    return mock_ptr_type(cJSON*);
 }
 
 cJSON* __wrap_wdb_global_get_agents_to_disconnect(__attribute__((unused)) wdb_t *wdb,
@@ -312,14 +283,6 @@ cJSON* __wrap_wdb_global_get_backups() {
     return mock_ptr_type(cJSON*);
 }
 
-time_t __wrap_wdb_global_get_most_recent_backup(char **most_recent_backup_name) {
-    char *name = NULL;
-    if (name = mock_ptr_type(char*), name) {
-        os_strdup(name, *most_recent_backup_name);
-    }
-    return mock();
-}
-
 int __wrap_wdb_global_create_backup(__attribute__((unused)) wdb_t* wdb,
                                     char* output,
                                     const char* tag) {
@@ -333,12 +296,6 @@ int __wrap_wdb_global_restore_backup(__attribute__((unused)) wdb_t** wdb,
                                      __attribute__((unused)) char* output) {
     if (snapshot) {check_expected(snapshot);}
     check_expected(save_pre_restore_state);
-    return mock();
-}
-
-int __wrap_wdb_remove_group_db(const char *name,
-                               __attribute__((unused)) int *sock) {
-    check_expected(name);
     return mock();
 }
 

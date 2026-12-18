@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc. External dependencies build orchestrator
+# Copyright (C) Wazuh Inc. External dependencies build orchestrator
 
 include(ExternalProject)
 
@@ -42,9 +42,27 @@ else()
 endif()
 
 # ==============================================================================
+# Flags inherited from the project
+# ==============================================================================
+
+include(WazuhExternalFlags)
+
+# These libraries add a "d" postfix to their file name in a Debug build; the
+# targets that link them expect the plain name, which the precompiled ones have.
+function(deps_debug_alias target dir lib)
+  if(DEPS_BUILD_TYPE STREQUAL "Debug")
+    ExternalProject_Add_Step(
+      ${target} debug_alias
+      COMMAND ${CMAKE_COMMAND} -E copy ${dir}/${lib}d.a ${dir}/${lib}.a
+      DEPENDEES build)
+  endif()
+endfunction()
+
+# ==============================================================================
 # Section 1: Autotools-based dependencies (ExternalProject_Add)
 # ==============================================================================
 
+# deps-entry openssl: begin
 # ------------------------------------------------------------------------------
 # OpenSSL
 # ------------------------------------------------------------------------------
@@ -52,9 +70,16 @@ endif()
 set(OPENSSL_FLAGS "enable-weak-ssl-ciphers;no-shared")
 
 if(IS_WINDOWS)
+  # mingw keeps the POSIX default prefix, so the openssl.cnf, provider and engine
+  # directories compiled into libcrypto land under C:\usr\local, which any user can
+  # create on most hosts (CVE-2019-1552). All three derive from --prefix, and only
+  # administrators can create folders in C:\Program Files, on 32- and 64-bit Windows
+  # alike, as long as C: is the system drive. Configure takes a non-POSIX prefix only
+  # when cross-compiling, hence the cross prefix instead of a prefixed CC.
   set(OPENSSL_CONFIGURE_CMD ${EXTERNAL_DIR}/openssl/Configure ${OPENSSL_FLAGS}
-                            mingw)
-  set(OPENSSL_ENV CC=${MINGW_CC} RC=${MINGW_PREFIX}windres)
+                            mingw --cross-compile-prefix=${MINGW_PREFIX}
+                            "--prefix=C:/Program Files/ossec-agent")
+  set(OPENSSL_ENV CC=gcc RC=windres)
 elseif(IS_DARWIN)
   if(IS_AARCH64)
     set(OPENSSL_CONFIGURE_CMD ${EXTERNAL_DIR}/openssl/Configure
@@ -121,7 +146,9 @@ set(OPENSSL_LIB
 set(OPENSSL_CRYPTO_LIB
     ${EXTERNAL_DIR}/openssl/libcrypto.a
     CACHE FILEPATH "OpenSSL Crypto library" FORCE)
+# deps-entry openssl: end
 
+# deps-entry zlib: begin
 # ------------------------------------------------------------------------------
 # zlib
 # ------------------------------------------------------------------------------
@@ -145,7 +172,7 @@ else()
     ExternalProject_Add(
       zlib_external
       SOURCE_DIR ${EXTERNAL_DIR}/zlib
-      CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env CFLAGS=-fPIC
+      CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env "CFLAGS=-fPIC${DEPS_CFLAGS_EXTRA}"
                         ${EXTERNAL_DIR}/zlib/configure
       BUILD_COMMAND ${CMAKE_MAKE_PROGRAM} libz.a
       BUILD_IN_SOURCE TRUE
@@ -181,7 +208,7 @@ if(NOT IS_WINDOWS)
       SOURCE_DIR ${EXTERNAL_DIR}/zlib/contrib/minizip
       CONFIGURE_COMMAND ""
       BUILD_COMMAND
-        ${CMAKE_C_COMPILER} -fPIC -c
+        ${CMAKE_C_COMPILER} -fPIC ${DEPS_CFLAGS_LIST} -c
         ${EXTERNAL_DIR}/zlib/contrib/minizip/unzip.c
         ${EXTERNAL_DIR}/zlib/contrib/minizip/ioapi.c -I${EXTERNAL_DIR}/zlib
       COMMAND ar rcs ${EXTERNAL_DIR}/zlib/contrib/minizip/libminizip.a unzip.o
@@ -200,7 +227,9 @@ if(NOT IS_WINDOWS)
   target_include_directories(ext_minizip INTERFACE ${EXTERNAL_DIR}/zlib/contrib)
   add_library(minizip ALIAS ext_minizip)
 endif()
+# deps-entry zlib: end
 
+# deps-entry libyaml: begin
 # ------------------------------------------------------------------------------
 # libyaml
 # ------------------------------------------------------------------------------
@@ -211,7 +240,7 @@ if(IS_WINDOWS)
       -E
       env
       CC=${MINGW_CC}
-      CFLAGS=-fPIC
+      "CFLAGS=-fPIC${DEPS_CFLAGS_EXTRA}"
       ${EXTERNAL_DIR}/libyaml/configure
       --host=${MINGW_HOST}
       --enable-static=yes)
@@ -220,7 +249,7 @@ else()
       ${CMAKE_COMMAND}
       -E
       env
-      CFLAGS=-fPIC
+      "CFLAGS=-fPIC${DEPS_CFLAGS_EXTRA}"
       ${EXTERNAL_DIR}/libyaml/configure
       --enable-static=yes
       --enable-shared=no)
@@ -230,11 +259,17 @@ if(EXISTS ${EXTERNAL_DIR}/libyaml/src/.libs/libyaml.a)
   message(STATUS "Using precompiled libyaml library")
   add_custom_target(libyaml_external)
 else()
+  # configure writes libyaml's private config.h into include/, the directory consumers add to their include
+  # path, where it would shadow config/include/config.h: once the library is built, rename it to
+  # config.h.generated, which no #include names.
   ExternalProject_Add(
     libyaml_external
     SOURCE_DIR ${EXTERNAL_DIR}/libyaml
     CONFIGURE_COMMAND ${LIBYAML_CONFIGURE_CMD}
     BUILD_COMMAND ${CMAKE_MAKE_PROGRAM}
+    COMMAND ${CMAKE_COMMAND} -E rename
+            ${EXTERNAL_DIR}/libyaml/include/config.h
+            ${EXTERNAL_DIR}/libyaml/include/config.h.generated
     BUILD_IN_SOURCE TRUE
     INSTALL_COMMAND ""
     BUILD_BYPRODUCTS ${EXTERNAL_DIR}/libyaml/src/.libs/libyaml.a)
@@ -245,35 +280,203 @@ set_target_properties(
   ext_libyaml PROPERTIES IMPORTED_LOCATION
                          ${EXTERNAL_DIR}/libyaml/src/.libs/libyaml.a)
 add_dependencies(ext_libyaml libyaml_external)
+# deps-entry libyaml: end
 
+# deps-entry brotli: begin
 # ------------------------------------------------------------------------------
-# curl (depends on OpenSSL)
+# brotli (Linux only: the decoder curl links for Accept-Encoding: br)
 # ------------------------------------------------------------------------------
+# Static, PIC, installed inside its own tree so the pool tarball carries the
+# include/ and lib/ layout curl's --with-brotli=DIR expects. CMAKE_INSTALL_LIBDIR
+# is pinned to lib and must stay so: curl 8.20's configure looks only in DIR/lib
+# (its $libsuff is never set) and stops with "BROTLI libs and/or directories were
+# not found", while GNUInstallDirs would pick lib64 on the x86_64 builders.
+# Other platforms keep a no-op target so curl's DEPENDS resolves everywhere.
 
+if(IS_LINUX)
+  set(BROTLI_INSTALL_DIR ${EXTERNAL_DIR}/brotli/install)
+  if(EXISTS ${BROTLI_INSTALL_DIR}/lib/libbrotlidec.a)
+    message(STATUS "Using precompiled brotli library")
+    add_custom_target(brotli_external)
+  else()
+    ExternalProject_Add(
+      brotli_external
+      SOURCE_DIR ${EXTERNAL_DIR}/brotli
+      BINARY_DIR ${EXTERNAL_DIR}/brotli/build
+      CMAKE_ARGS ${DEPS_CMAKE_ARGS}
+                 -DBUILD_SHARED_LIBS=OFF
+                 -DBROTLI_BUILD_TOOLS=OFF
+                 -DBROTLI_DISABLE_TESTS=ON
+                 -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+                 -DCMAKE_INSTALL_PREFIX=${BROTLI_INSTALL_DIR}
+                 -DCMAKE_INSTALL_LIBDIR=lib
+      INSTALL_COMMAND ${CMAKE_COMMAND} --install ${EXTERNAL_DIR}/brotli/build
+      BUILD_BYPRODUCTS ${BROTLI_INSTALL_DIR}/lib/libbrotlidec.a
+                       ${BROTLI_INSTALL_DIR}/lib/libbrotlicommon.a)
+  endif()
+
+  # The headers appear only after brotli installs; CMake refuses an INTERFACE include
+  # directory that does not exist at generate time, so create it up front.
+  file(MAKE_DIRECTORY ${BROTLI_INSTALL_DIR}/include)
+  add_library(ext_brotlidec STATIC IMPORTED GLOBAL)
+  set_target_properties(
+    ext_brotlidec PROPERTIES IMPORTED_LOCATION
+                             ${BROTLI_INSTALL_DIR}/lib/libbrotlidec.a)
+  add_dependencies(ext_brotlidec brotli_external)
+  target_include_directories(ext_brotlidec INTERFACE ${BROTLI_INSTALL_DIR}/include)
+
+  add_library(ext_brotlicommon STATIC IMPORTED GLOBAL)
+  set_target_properties(
+    ext_brotlicommon PROPERTIES IMPORTED_LOCATION
+                                ${BROTLI_INSTALL_DIR}/lib/libbrotlicommon.a)
+  add_dependencies(ext_brotlicommon brotli_external)
+else()
+  add_custom_target(brotli_external)
+endif()
+# deps-entry brotli: end
+# deps-entry zstd: begin
+# ------------------------------------------------------------------------------
+# zstd (manager + agent, all platforms incl. winagent)
+# ------------------------------------------------------------------------------
+#
+# Upstream ships its CMake project under build/cmake (not at the repo root),
+# so SOURCE_DIR points there. BINARY_DIR is kept out of that tree (as
+# build/cmake-build, or build/cmake-build-win when cross-compiling for
+# Windows) to avoid colliding with the vendored build/{cmake,meson,VS2010,
+# single_file_libs} directories. The Windows BINARY_DIR is intentionally
+# distinct from the non-Windows one -- a Linux/macOS libzstd.a already built
+# on disk must never satisfy the Windows precompiled-artifact fast path
+# below (or vice versa); each platform gets its own EXISTS check. The static
+# archive lands under <BINARY_DIR>/lib/libzstd.a because upstream's
+# lib/CMakeLists.txt is pulled in via add_subdirectory(lib).
+#
+# Windows (winagent) cross-compiles via a nested ExternalProject_Add whose
+# own CMAKE_ARGS re-declare CMAKE_SYSTEM_NAME=Windows and forward the
+# already-cross-compiling top-level CMAKE_C_COMPILER/CMAKE_CXX_COMPILER/
+# CMAKE_AR/CMAKE_RANLIB (mirrors the GoogleTest Windows block below) instead
+# of re-deriving a MinGW prefix independently -- this file's own
+# MINGW_PREFIX is a second, non-synchronized source of truth vs.
+# src/Makefile's MING_BASE, so forwarding what the top-level configure
+# already resolved avoids adding to that split.
+#
+# CMAKE_CXX_COMPILER is required even though zstd's own library is C-only:
+# CMake's project() call, with no explicit LANGUAGES restriction, enables
+# CXX by default, so the nested configure's own compiler sanity-check tries
+# to find a C++ compiler regardless. Without forwarding it, that check falls
+# back to the HOST's /usr/bin/c++ (not the MinGW cross compiler), which
+# fails immediately on a MinGW-only linker flag -- confirmed empirically,
+# not just theorized.
 if(IS_WINDOWS)
+  set(ZSTD_BINARY_DIR ${EXTERNAL_DIR}/zstd/build/cmake-build-win)
+  find_program(FULL_RANLIB ${CMAKE_RANLIB} REQUIRED)
+  set(ZSTD_CMAKE_ARGS
+      -DCMAKE_SYSTEM_NAME=Windows
+      -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+      -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+      -DCMAKE_AR=${CMAKE_AR}
+      -DCMAKE_RANLIB=${FULL_RANLIB}
+      -DZSTD_MULTITHREAD_SUPPORT=OFF)
+else()
+  set(ZSTD_BINARY_DIR ${EXTERNAL_DIR}/zstd/build/cmake-build)
+  set(ZSTD_CMAKE_ARGS "")
+endif()
+
+if(EXISTS ${ZSTD_BINARY_DIR}/lib/libzstd.a)
+  message(STATUS "Using precompiled zstd library")
+  add_custom_target(zstd_external)
+else()
+  ExternalProject_Add(
+    zstd_external
+    SOURCE_DIR ${EXTERNAL_DIR}/zstd/build/cmake
+    BINARY_DIR ${ZSTD_BINARY_DIR}
+    CMAKE_ARGS ${DEPS_CMAKE_ARGS}
+               -DBUILD_SHARED_LIBS=OFF
+               -DZSTD_BUILD_STATIC=ON
+               -DZSTD_BUILD_SHARED=OFF
+               -DZSTD_BUILD_PROGRAMS=OFF
+               -DZSTD_BUILD_TESTS=OFF
+               -DZSTD_LEGACY_SUPPORT=OFF
+               -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+               ${ZSTD_CMAKE_ARGS}
+    INSTALL_COMMAND ""
+    BUILD_BYPRODUCTS ${ZSTD_BINARY_DIR}/lib/libzstd.a)
+
+  if(IS_WINDOWS)
+    ExternalProject_Add_Step(
+      zstd_external ranlib_libs
+      COMMAND ${FULL_RANLIB} ${ZSTD_BINARY_DIR}/lib/libzstd.a
+      DEPENDEES build
+      COMMENT "Running ranlib on zstd library")
+  endif()
+endif()
+
+add_library(ext_zstd STATIC IMPORTED GLOBAL)
+set_target_properties(
+  ext_zstd PROPERTIES IMPORTED_LOCATION ${ZSTD_BINARY_DIR}/lib/libzstd.a)
+add_dependencies(ext_zstd zstd_external)
+target_include_directories(ext_zstd INTERFACE ${EXTERNAL_DIR}/zstd/lib)
+# deps-entry zstd: end
+
+# deps-entry curl: begin
+# ------------------------------------------------------------------------------
+# curl (depends on OpenSSL, zlib and zstd)
+# ------------------------------------------------------------------------------
+
+# zstd: the agent asks for zstd-encoded /download config replies and curl
+# decodes them (#38514). --with-zstd=PATH expects PATH/include and PATH/lib,
+# which the in-tree zstd build doesn't have, so every arm passes --with-zstd
+# plus the vendored -I/-L instead, and configure aborts when zstd.h is missing.
+#
+# PKG_CONFIG=false: curl's configure asks pkg-config about every library it
+# probes (CURL_CHECK_PKGCONFIG) and appends what it finds, so a host zstd or
+# zlib (Homebrew, a distro -dev package) ended up on the command line after the
+# vendored one. With no pkg-config, only the vendored trees can be found.
+if(IS_WINDOWS)
+  # OpenSSL, not Schannel. Schannel cannot negotiate TLS 1.3 before Windows 11
+  # / Server 2022, and it does not advertise SSLSUPP_TLS13_CIPHERSUITES, so
+  # CURLOPT_TLS13_CIPHERS comes back CURLE_NOT_BUILT_IN. The manager's HTTPS
+  # listener pins a hardcoded TLS 1.3 floor, so a Schannel agent cannot reach
+  # it at all on those Windows versions. The rest of the agent (ssl_op.c,
+  # enrollment, authd) already links the mingw OpenSSL built above, so pointing
+  # curl at the same tree costs no extra dependency. Callers must set
+  # CURLSSLOPT_NATIVE_CA to keep validating against the Windows certificate
+  # store, which Schannel used to give us for free.
+  #
   # _WIN32_WINNT=0x0600 (Vista) is the rest of the project's target — see
   # src/syscheckd/CMakeLists.txt, src/wazuh_modules/CMakeLists.txt, etc.
   # Curl ≥ 8.x's configure refuses to build for anything older. MinGW 12+
   # already defaults to 0x0A00 (Win10) and would pass the configure check
-  # implicitly, but the compile_windows_agent image (ubuntu:22.04) ships
-  # MinGW 10, which still defaults to 0x0501 (XP). Set it explicitly so the
-  # build is portable across MinGW versions.
+  # implicitly, like the one in the compile_windows_agent image
+  # (ubuntu:24.04), but MinGW 10 still defaults to an XP-era value. Set it
+  # explicitly so the build is portable across MinGW versions.
+  #
+  # --with-openssl=DIR searches DIR/lib, but our OpenSSL builds in-source, so
+  # the archives sit at DIR/ — hence the explicit -L, same as the Linux and
+  # Darwin arms. LIBS is what configure's own OpenSSL probe needs to link:
+  # libcrypto's Windows engine calls into the certificate store (crypt32) and
+  # its socket BIO into winsock (ws2_32), and without both, `HMAC_Update in
+  # -lcrypto` fails and configure aborts with "OpenSSL could not be detected".
   set(CURL_CONFIGURE_CMD
       ${CMAKE_COMMAND}
       -E
       env
       "CFLAGS=-fPIC -D_WIN32_WINNT=0x0600"
+      "PKG_CONFIG=false"
+      "CPPFLAGS=-I${EXTERNAL_DIR}/zstd/lib"
+      "LDFLAGS=-L${EXTERNAL_DIR}/openssl -L${ZSTD_BINARY_DIR}/lib"
+      "LIBS=-lcrypt32 -lws2_32"
       CC=${MINGW_CC}
       ${EXTERNAL_DIR}/curl/configure
       --host=${MINGW_HOST}
       PREFIX=${MINGW_PREFIX}
       --enable-static=yes
       --disable-shared
-      --with-schannel
+      --with-openssl=${EXTERNAL_DIR}/openssl
       --disable-ldap
       --without-libidn2
       --without-libpsl
-      --without-zstd)
+      --without-brotli
+      --with-zstd)
 elseif(IS_LINUX)
   if(IS_AARCH64)
     set(CURL_BUILD_FLAG "--build=${CMAKE_SYSTEM_PROCESSOR}-unknown-linux-gnu")
@@ -287,8 +490,10 @@ elseif(IS_LINUX)
       ${CMAKE_COMMAND}
       -E
       env
-      "CPPFLAGS=-fPIC -I${EXTERNAL_DIR}/openssl/include -I${EXTERNAL_DIR}/zlib"
-      "LDFLAGS=-L${EXTERNAL_DIR}/openssl -L${EXTERNAL_DIR}/zlib"
+      ${DEPS_CFLAGS_ENV}
+      "PKG_CONFIG=false"
+      "CPPFLAGS=-fPIC -I${EXTERNAL_DIR}/openssl/include -I${EXTERNAL_DIR}/zlib -I${EXTERNAL_DIR}/zstd/lib"
+      "LDFLAGS=-L${EXTERNAL_DIR}/openssl -L${EXTERNAL_DIR}/zlib -L${ZSTD_BINARY_DIR}/lib"
       "LIBS=-ldl -lpthread"
       ${EXTERNAL_DIR}/curl/configure
       --with-openssl=${EXTERNAL_DIR}/openssl
@@ -296,27 +501,34 @@ elseif(IS_LINUX)
       --disable-ldap
       --without-libidn2
       --without-libpsl
-      --without-brotli
+      --with-brotli=${BROTLI_INSTALL_DIR}
       --without-nghttp2
-      --without-zstd
+      --with-zstd
       ${CURL_BUILD_FLAG})
 else() # Darwin
   set(CURL_CONFIGURE_CMD
       ${CMAKE_COMMAND}
       -E
       env
-      "CPPFLAGS=-fPIC -I${EXTERNAL_DIR}/openssl/include"
-      "LDFLAGS=-L${EXTERNAL_DIR}/openssl"
+      ${DEPS_CFLAGS_ENV}
+      "PKG_CONFIG=false"
+      "CPPFLAGS=-fPIC -I${EXTERNAL_DIR}/openssl/include -I${EXTERNAL_DIR}/zstd/lib"
+      "LDFLAGS=-L${EXTERNAL_DIR}/openssl -L${ZSTD_BINARY_DIR}/lib"
       "LIBS=-lpthread"
       ${EXTERNAL_DIR}/curl/configure
       --with-openssl=${EXTERNAL_DIR}/openssl
+      --with-apple-sectrust
       --disable-ldap
       --without-libidn2
       --without-brotli
       --without-nghttp2
       --without-librtmp
-      --without-zstd
+      --with-zstd
       --without-libpsl)
+endif()
+# curl's configure sets its own -O level; CFLAGS alone do not change it.
+if(DEPS_BUILD_TYPE STREQUAL "Debug")
+  list(APPEND CURL_CONFIGURE_CMD --disable-optimize)
 endif()
 
 if(EXISTS ${EXTERNAL_DIR}/curl/lib/.libs/libcurl.a)
@@ -330,7 +542,7 @@ else()
     BUILD_COMMAND ${CMAKE_MAKE_PROGRAM} -C lib
     BUILD_IN_SOURCE TRUE
     INSTALL_COMMAND ""
-    DEPENDS openssl_external zlib_external
+    DEPENDS openssl_external zlib_external brotli_external zstd_external
     BUILD_BYPRODUCTS ${EXTERNAL_DIR}/curl/lib/.libs/libcurl.a)
 endif()
 
@@ -339,7 +551,9 @@ set_target_properties(
   ext_curl PROPERTIES IMPORTED_LOCATION
                       ${EXTERNAL_DIR}/curl/lib/.libs/libcurl.a)
 add_dependencies(ext_curl curl_external)
+# deps-entry curl: end
 
+# deps-entry libpcre2: begin
 # ------------------------------------------------------------------------------
 # PCRE2
 # ------------------------------------------------------------------------------
@@ -349,7 +563,7 @@ if(IS_WINDOWS)
       ${CMAKE_COMMAND}
       -E
       env
-      CFLAGS=-fPIC
+      "CFLAGS=-fPIC${DEPS_CFLAGS_EXTRA}"
       CC=${MINGW_CC}
       ${EXTERNAL_DIR}/libpcre2/configure
       --enable-jit=no
@@ -360,7 +574,7 @@ else()
       ${CMAKE_COMMAND}
       -E
       env
-      CFLAGS=-fPIC
+      "CFLAGS=-fPIC${DEPS_CFLAGS_EXTRA}"
       ${EXTERNAL_DIR}/libpcre2/configure
       --enable-jit=auto
       --disable-shared)
@@ -374,7 +588,8 @@ else()
     pcre2_external
     SOURCE_DIR ${EXTERNAL_DIR}/libpcre2
     CONFIGURE_COMMAND ${PCRE2_CONFIGURE_CMD}
-    BUILD_COMMAND ${CMAKE_MAKE_PROGRAM}
+    # Library and headers only: pcre2posix_test and the tools do not link with MinGW.
+    BUILD_COMMAND ${CMAKE_MAKE_PROGRAM} PROGRAMS=
     COMMAND ${CMAKE_COMMAND} -E make_directory ${EXTERNAL_DIR}/libpcre2/include
     COMMAND ${CMAKE_COMMAND} -E copy ${EXTERNAL_DIR}/libpcre2/src/pcre2.h
             ${EXTERNAL_DIR}/libpcre2/include/pcre2.h
@@ -389,7 +604,9 @@ set_target_properties(
                        ${EXTERNAL_DIR}/libpcre2/.libs/libpcre2-8.a)
 add_dependencies(ext_pcre2 pcre2_external)
 add_library(pcre2-8 ALIAS ext_pcre2)
+# deps-entry libpcre2: end
 
+# deps-entry audit-userspace: begin
 # ------------------------------------------------------------------------------
 # audit-userspace (Linux agent only)
 # ------------------------------------------------------------------------------
@@ -403,7 +620,7 @@ if(IS_LINUX AND IS_AGENT)
       audit_external
       SOURCE_DIR ${EXTERNAL_DIR}/audit-userspace
       CONFIGURE_COMMAND ${EXTERNAL_DIR}/audit-userspace/autogen.sh
-      COMMAND ${CMAKE_COMMAND} -E env CFLAGS=-fPIC
+      COMMAND ${CMAKE_COMMAND} -E env "CFLAGS=-fPIC${DEPS_CFLAGS_EXTRA}"
               ${EXTERNAL_DIR}/audit-userspace/configure --with-libcap-ng=no
       BUILD_COMMAND ${CMAKE_MAKE_PROGRAM} -C lib
       BUILD_IN_SOURCE TRUE
@@ -417,7 +634,9 @@ if(IS_LINUX AND IS_AGENT)
                          ${EXTERNAL_DIR}/audit-userspace/lib/.libs/libaudit.a)
   add_dependencies(ext_audit audit_external)
 endif()
+# deps-entry audit-userspace: end
 
+# deps-entry libffi: begin
 # ------------------------------------------------------------------------------
 # libffi (not for agent target)
 # ------------------------------------------------------------------------------
@@ -441,7 +660,7 @@ if(NOT IS_AGENT)
     ExternalProject_Add(
       libffi_external
       SOURCE_DIR ${EXTERNAL_DIR}/libffi
-      CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env CFLAGS=-fPIC
+      CONFIGURE_COMMAND ${CMAKE_COMMAND} -E env "CFLAGS=-fPIC${DEPS_CFLAGS_EXTRA}"
                         ${EXTERNAL_DIR}/libffi/configure --enable-builddir=build
       BUILD_COMMAND ${CMAKE_MAKE_PROGRAM}
       BUILD_IN_SOURCE TRUE
@@ -456,7 +675,9 @@ if(NOT IS_AGENT)
                                               ${LIBFFI_LIBRARY})
   add_dependencies(ext_libffi libffi_external)
 endif()
+# deps-entry libffi: end
 
+# deps-entry libplist: begin
 # ------------------------------------------------------------------------------
 # libplist (macOS only)
 # ------------------------------------------------------------------------------
@@ -470,7 +691,7 @@ if(IS_DARWIN)
       libplist_external
       SOURCE_DIR ${EXTERNAL_DIR}/libplist
       CONFIGURE_COMMAND ${EXTERNAL_DIR}/libplist/autogen.sh
-                        --prefix=${EXTERNAL_DIR}/libplist/bin
+                        --prefix=${EXTERNAL_DIR}/libplist/bin --without-cython
       BUILD_COMMAND ${CMAKE_MAKE_PROGRAM}
       INSTALL_COMMAND ${CMAKE_MAKE_PROGRAM} install
       BUILD_IN_SOURCE TRUE
@@ -484,7 +705,9 @@ if(IS_DARWIN)
   add_dependencies(ext_libplist libplist_external)
   add_library(plist ALIAS ext_libplist)
 endif()
+# deps-entry libplist: end
 
+# deps-entry bzip2: begin
 # ------------------------------------------------------------------------------
 # bzip2 (not winagent)
 # ------------------------------------------------------------------------------
@@ -499,7 +722,7 @@ if(NOT IS_WINDOWS)
       SOURCE_DIR ${EXTERNAL_DIR}/bzip2
       CONFIGURE_COMMAND ""
       BUILD_COMMAND ${CMAKE_MAKE_PROGRAM}
-                    "CFLAGS=-fpic -Wall -O2 -D_FILE_OFFSET_BITS=64" libbz2.a
+                    "CFLAGS=-fpic -Wall -O2 -D_FILE_OFFSET_BITS=64${DEPS_CFLAGS_EXTRA}" libbz2.a
       BUILD_IN_SOURCE TRUE
       INSTALL_COMMAND ""
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/bzip2/libbz2.a)
@@ -510,7 +733,9 @@ if(NOT IS_WINDOWS)
                                              ${EXTERNAL_DIR}/bzip2/libbz2.a)
   add_dependencies(ext_bzip2 bzip2_external)
 endif()
+# deps-entry bzip2: end
 
+# deps-entry libdb: begin
 # ------------------------------------------------------------------------------
 # Berkeley DB (Linux agent only)
 # ------------------------------------------------------------------------------
@@ -524,7 +749,7 @@ if(IS_LINUX AND IS_AGENT)
       libdb_external
       SOURCE_DIR ${EXTERNAL_DIR}/libdb/build_unix
       CONFIGURE_COMMAND
-        ${CMAKE_COMMAND} -E env CPPFLAGS=-fPIC
+        ${CMAKE_COMMAND} -E env ${DEPS_CFLAGS_ENV} CPPFLAGS=-fPIC
         ${EXTERNAL_DIR}/libdb/dist/configure --with-cryptography=no
         --disable-queue --disable-heap --disable-partition
         --disable-mutexsupport --disable-replication --disable-verify
@@ -541,7 +766,9 @@ if(IS_LINUX AND IS_AGENT)
                          ${EXTERNAL_DIR}/libdb/build_unix/.libs/libdb-18.1.a)
   add_dependencies(ext_libdb libdb_external)
 endif()
+# deps-entry libdb: end
 
+# deps-entry lua: begin
 # ------------------------------------------------------------------------------
 # Lua (Linux agent only)
 # ------------------------------------------------------------------------------
@@ -555,8 +782,11 @@ if(IS_LINUX AND IS_AGENT)
       lua_external
       SOURCE_DIR ${EXTERNAL_DIR}/lua
       CONFIGURE_COMMAND ""
-      BUILD_COMMAND ${CMAKE_MAKE_PROGRAM} all "MYCFLAGS=-fPIC -DLUA_USE_LINUX"
-                    "MYLIBS=-lm -ldl"
+      # Upstream CFLAGS without -march=native, so the library runs on any CPU of the target architecture.
+      BUILD_COMMAND
+        ${CMAKE_MAKE_PROGRAM} all
+        "CFLAGS=-Wall -O2 -fPIC -DLUA_USE_LINUX -fno-stack-protector -fno-common${DEPS_CFLAGS_EXTRA}"
+        "MYLIBS=-lm -ldl${DEPS_CFLAGS_EXTRA}"
       BUILD_IN_SOURCE TRUE
       INSTALL_COMMAND ""
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/lua/liblua.a)
@@ -567,7 +797,9 @@ if(IS_LINUX AND IS_AGENT)
                                            ${EXTERNAL_DIR}/lua/liblua.a)
   add_dependencies(ext_lua lua_external)
 endif()
+# deps-entry lua: end
 
+# deps-entry dbus: begin
 # ------------------------------------------------------------------------------
 # dbus (Linux agent only)
 # ------------------------------------------------------------------------------
@@ -593,7 +825,7 @@ if(IS_LINUX AND IS_AGENT)
       dbus_external
       SOURCE_DIR ${EXTERNAL_DIR}/dbus
       CONFIGURE_COMMAND
-        ${CMAKE_COMMAND} -E env CFLAGS=-fPIC CXXFLAGS=-fPIC LDFLAGS=-fPIC
+        ${CMAKE_COMMAND} -E env "CFLAGS=-fPIC${DEPS_CFLAGS_EXTRA}" "CXXFLAGS=-fPIC${DEPS_CFLAGS_EXTRA}" LDFLAGS=-fPIC
         ${EXTERNAL_DIR}/dbus/configure ${DBUS_CONFIG_OPTS}
       BUILD_COMMAND ${CMAKE_MAKE_PROGRAM}
       INSTALL_COMMAND ${CMAKE_MAKE_PROGRAM} install
@@ -606,7 +838,9 @@ if(IS_LINUX AND IS_AGENT)
     ext_dbus PROPERTIES IMPORTED_LOCATION ${EXTERNAL_DIR}/dbus/lib/libdbus-1.a)
   add_dependencies(ext_dbus dbus_external)
 endif()
+# deps-entry dbus: end
 
+# deps-entry jemalloc: begin
 # ------------------------------------------------------------------------------
 # jemalloc (server only)
 # ------------------------------------------------------------------------------
@@ -639,11 +873,13 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                             ${EXTERNAL_DIR}/jemalloc/lib/libjemalloc.so.2)
   add_dependencies(ext_jemalloc jemalloc_external)
 endif()
+# deps-entry jemalloc: end
 
 # ==============================================================================
 # Section 2: CMake-based dependencies (ExternalProject_Add)
 # ==============================================================================
 
+# deps-entry rocksdb: begin
 # ------------------------------------------------------------------------------
 # RocksDB (server only, shared lib)
 # ------------------------------------------------------------------------------
@@ -657,7 +893,7 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       rocksdb_external
       SOURCE_DIR ${EXTERNAL_DIR}/rocksdb
       BINARY_DIR ${EXTERNAL_DIR}/rocksdb/build
-      CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release
+      CMAKE_ARGS ${DEPS_CMAKE_ARGS}
                  -DWITH_GFLAGS=0
                  -DWITH_TESTS=0
                  -DWITH_BENCHMARK_TOOLS=0
@@ -686,7 +922,9 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                              INTERFACE ${EXTERNAL_DIR}/rocksdb/include)
   add_library(rocksdb ALIAS ext_rocksdb)
 endif()
+# deps-entry rocksdb: end
 
+# deps-entry simdjson: begin
 # ------------------------------------------------------------------------------
 # simdjson (server only)
 # ------------------------------------------------------------------------------
@@ -700,7 +938,7 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       simdjson_external
       SOURCE_DIR ${EXTERNAL_DIR}/simdjson
       BINARY_DIR ${EXTERNAL_DIR}/simdjson/build
-      CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DSIMDJSON_DEVELOPER_MODE=OFF
+      CMAKE_ARGS ${DEPS_CMAKE_ARGS} -DSIMDJSON_DEVELOPER_MODE=OFF
                  -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=1
       INSTALL_COMMAND ""
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/simdjson/build/libsimdjson.a)
@@ -714,7 +952,9 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
   target_include_directories(ext_simdjson
                              INTERFACE ${EXTERNAL_DIR}/simdjson/include)
 endif()
+# deps-entry simdjson: end
 
+# deps-entry abseil-cpp: begin
 # ------------------------------------------------------------------------------
 # abseil-cpp (server only)
 # ------------------------------------------------------------------------------
@@ -730,7 +970,7 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       SOURCE_DIR ${EXTERNAL_DIR}/abseil-cpp
       BINARY_DIR ${EXTERNAL_DIR}/abseil-cpp/build
       CMAKE_ARGS
-        -DCMAKE_BUILD_TYPE=Release
+        ${DEPS_CMAKE_ARGS}
         -DABSL_BUILD_TESTING=OFF
         -DABSL_USE_GOOGLETEST_HEAD=OFF
         -DCMAKE_CXX_STANDARD=17
@@ -743,7 +983,9 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
   # Note: abseil produces many libabsl_*.a files. Consumers should link against
   # the install prefix directory.
 endif()
+# deps-entry abseil-cpp: end
 
+# deps-entry re2: begin
 # ------------------------------------------------------------------------------
 # RE2 (server only, depends on abseil-cpp)
 # ------------------------------------------------------------------------------
@@ -758,7 +1000,7 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       SOURCE_DIR ${EXTERNAL_DIR}/re2
       BINARY_DIR ${EXTERNAL_DIR}/re2/build
       CMAKE_ARGS
-        -DCMAKE_BUILD_TYPE=Release
+        ${DEPS_CMAKE_ARGS}
         -DRE2_BUILD_TESTING=OFF
         -DCMAKE_CXX_STANDARD=17
         -DBUILD_SHARED_LIBS=OFF
@@ -775,7 +1017,9 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                                            ${EXTERNAL_DIR}/re2/build/libre2.a)
   add_dependencies(ext_re2 re2_external)
 endif()
+# deps-entry re2: end
 
+# deps-entry flatbuffers: begin
 # ------------------------------------------------------------------------------
 # FlatBuffers (all targets need headers; server links the static lib)
 # ------------------------------------------------------------------------------
@@ -794,7 +1038,7 @@ else()
     flatbuffers_external
     SOURCE_DIR ${EXTERNAL_DIR}/flatbuffers
     BINARY_DIR ${EXTERNAL_DIR}/flatbuffers/build
-    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DFLATBUFFERS_BUILD_TESTS=0
+    CMAKE_ARGS ${DEPS_CMAKE_ARGS} -DFLATBUFFERS_BUILD_TESTS=0
                -DFLATBUFFERS_INSTALL=0 -DCMAKE_POSITION_INDEPENDENT_CODE=1
                "-DCMAKE_EXE_LINKER_FLAGS=${FLATBUFFERS_EXE_LINKER_FLAGS}"
     INSTALL_COMMAND ""
@@ -807,7 +1051,9 @@ set_target_properties(
   ext_flatbuffers PROPERTIES IMPORTED_LOCATION
                              ${EXTERNAL_DIR}/flatbuffers/build/libflatbuffers.a)
 add_dependencies(ext_flatbuffers flatbuffers_external)
+# deps-entry flatbuffers: end
 
+# deps-entry spdlog: begin
 # ------------------------------------------------------------------------------
 # spdlog (server only)
 # ------------------------------------------------------------------------------
@@ -821,7 +1067,7 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       spdlog_external
       SOURCE_DIR ${EXTERNAL_DIR}/spdlog
       BINARY_DIR ${EXTERNAL_DIR}/spdlog/build
-      CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release
+      CMAKE_ARGS ${DEPS_CMAKE_ARGS}
                  -DSPDLOG_BUILD_EXAMPLE=OFF
                  -DSPDLOG_BUILD_TESTS=OFF
                  -DSPDLOG_BUILD_BENCH=OFF
@@ -830,6 +1076,7 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                  -DCMAKE_POSITION_INDEPENDENT_CODE=ON
       INSTALL_COMMAND ""
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/spdlog/build/libspdlog.a)
+    deps_debug_alias(spdlog_external ${EXTERNAL_DIR}/spdlog/build libspdlog)
   endif()
 
   add_library(ext_spdlog STATIC IMPORTED GLOBAL)
@@ -838,7 +1085,9 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                           ${EXTERNAL_DIR}/spdlog/build/libspdlog.a)
   add_dependencies(ext_spdlog spdlog_external)
 endif()
+# deps-entry spdlog: end
 
+# deps-entry yaml-cpp: begin
 # ------------------------------------------------------------------------------
 # yaml-cpp (server only)
 # ------------------------------------------------------------------------------
@@ -852,10 +1101,11 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       yamlcpp_external
       SOURCE_DIR ${EXTERNAL_DIR}/yaml-cpp
       BINARY_DIR ${EXTERNAL_DIR}/yaml-cpp/build
-      CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DYAML_CPP_BUILD_TOOLS=OFF
+      CMAKE_ARGS ${DEPS_CMAKE_ARGS} -DYAML_CPP_BUILD_TOOLS=OFF
                  -DYAML_CPP_BUILD_TESTS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=1
       INSTALL_COMMAND ""
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/yaml-cpp/build/libyaml-cpp.a)
+    deps_debug_alias(yamlcpp_external ${EXTERNAL_DIR}/yaml-cpp/build libyaml-cpp)
   endif()
 
   add_library(ext_yamlcpp STATIC IMPORTED GLOBAL)
@@ -864,7 +1114,9 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                            ${EXTERNAL_DIR}/yaml-cpp/build/libyaml-cpp.a)
   add_dependencies(ext_yamlcpp yamlcpp_external)
 endif()
+# deps-entry yaml-cpp: end
 
+# deps-entry pugixml: begin
 # ------------------------------------------------------------------------------
 # pugixml (server only)
 # ------------------------------------------------------------------------------
@@ -878,7 +1130,7 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       pugixml_external
       SOURCE_DIR ${EXTERNAL_DIR}/pugixml
       BINARY_DIR ${EXTERNAL_DIR}/pugixml/build
-      CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DPUGIXML_BUILD_TESTS=OFF
+      CMAKE_ARGS ${DEPS_CMAKE_ARGS} -DPUGIXML_BUILD_TESTS=OFF
                  -DCMAKE_POSITION_INDEPENDENT_CODE=1
       INSTALL_COMMAND ""
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/pugixml/build/libpugixml.a)
@@ -890,7 +1142,9 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                            ${EXTERNAL_DIR}/pugixml/build/libpugixml.a)
   add_dependencies(ext_pugixml pugixml_external)
 endif()
+# deps-entry pugixml: end
 
+# deps-entry libmaxminddb: begin
 # ------------------------------------------------------------------------------
 # libmaxminddb (server only)
 # ------------------------------------------------------------------------------
@@ -906,7 +1160,7 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       maxminddb_external
       SOURCE_DIR ${EXTERNAL_DIR}/libmaxminddb
       BINARY_DIR ${EXTERNAL_DIR}/libmaxminddb/build
-      CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
+      CMAKE_ARGS ${DEPS_CMAKE_ARGS} -DBUILD_TESTING=OFF
                  -DCMAKE_POSITION_INDEPENDENT_CODE=1
       INSTALL_COMMAND ""
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/libmaxminddb/build/libmaxminddb.a)
@@ -918,7 +1172,9 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                              ${EXTERNAL_DIR}/libmaxminddb/build/libmaxminddb.a)
   add_dependencies(ext_maxminddb maxminddb_external)
 endif()
+# deps-entry libmaxminddb: end
 
+# deps-entry protobuf: begin
 # ------------------------------------------------------------------------------
 # protobuf (server only)
 # ------------------------------------------------------------------------------
@@ -932,10 +1188,11 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       protobuf_external
       SOURCE_DIR ${EXTERNAL_DIR}/protobuf
       BINARY_DIR ${EXTERNAL_DIR}/protobuf/build
-      CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -Dprotobuf_BUILD_TESTS=OFF
+      CMAKE_ARGS ${DEPS_CMAKE_ARGS} -Dprotobuf_BUILD_TESTS=OFF
                  -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
       INSTALL_COMMAND ""
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/protobuf/build/libprotobuf.a)
+    deps_debug_alias(protobuf_external ${EXTERNAL_DIR}/protobuf/build libprotobuf)
   endif()
 
   add_library(ext_protobuf STATIC IMPORTED GLOBAL)
@@ -944,7 +1201,9 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                             ${EXTERNAL_DIR}/protobuf/build/libprotobuf.a)
   add_dependencies(ext_protobuf protobuf_external)
 endif()
+# deps-entry protobuf: end
 
+# deps-entry date: begin
 # ------------------------------------------------------------------------------
 # date (Howard Hinnant, server only)
 # ------------------------------------------------------------------------------
@@ -958,7 +1217,7 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       date_external
       SOURCE_DIR ${EXTERNAL_DIR}/date
       BINARY_DIR ${EXTERNAL_DIR}/date/build
-      CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release
+      CMAKE_ARGS ${DEPS_CMAKE_ARGS}
                  -DENABLE_DATE_TESTING=OFF
                  -DUSE_SYSTEM_TZ_DB=OFF
                  -DBUILD_TZ_LIB=ON
@@ -977,7 +1236,9 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                         ${EXTERNAL_DIR}/date/build/libdate-tz.a)
   add_dependencies(ext_date date_external)
 endif()
+# deps-entry date: end
 
+# deps-entry fmt: begin
 # ------------------------------------------------------------------------------
 # fmt (server only)
 # ------------------------------------------------------------------------------
@@ -991,18 +1252,73 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
       fmt_external
       SOURCE_DIR ${EXTERNAL_DIR}/fmt
       BINARY_DIR ${EXTERNAL_DIR}/fmt/build
-      CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -DFMT_TEST=OFF -DFMT_DOC=OFF
+      CMAKE_ARGS ${DEPS_CMAKE_ARGS} -DFMT_TEST=OFF -DFMT_DOC=OFF
                  -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
       INSTALL_COMMAND ""
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/fmt/build/libfmt.a)
+    deps_debug_alias(fmt_external ${EXTERNAL_DIR}/fmt/build libfmt)
   endif()
 
   add_library(ext_fmt STATIC IMPORTED GLOBAL)
   set_target_properties(ext_fmt PROPERTIES IMPORTED_LOCATION
                                            ${EXTERNAL_DIR}/fmt/build/libfmt.a)
   add_dependencies(ext_fmt fmt_external)
+  target_include_directories(ext_fmt INTERFACE ${EXTERNAL_DIR}/fmt/include)
 endif()
+# deps-entry fmt: end
 
+# deps-entry llhttp: begin
+# ------------------------------------------------------------------------------
+# llhttp (Linux server only)
+# ------------------------------------------------------------------------------
+
+if(IS_LINUX AND NOT IS_AGENT)
+  if(EXISTS ${EXTERNAL_DIR}/llhttp/build/libllhttp.a)
+    message(STATUS "Using precompiled llhttp library")
+    add_library(ext_llhttp STATIC IMPORTED GLOBAL)
+    set_target_properties(
+      ext_llhttp PROPERTIES IMPORTED_LOCATION
+                            ${EXTERNAL_DIR}/llhttp/build/libllhttp.a)
+    target_include_directories(ext_llhttp INTERFACE
+                               ${EXTERNAL_DIR}/llhttp/include)
+  else()
+    add_library(
+      ext_llhttp STATIC
+      ${EXTERNAL_DIR}/llhttp/src/llhttp.c ${EXTERNAL_DIR}/llhttp/src/http.c
+      ${EXTERNAL_DIR}/llhttp/src/api.c)
+    set_target_properties(
+      ext_llhttp PROPERTIES POSITION_INDEPENDENT_CODE ON
+                            C_STANDARD 99
+                            OUTPUT_NAME llhttp
+                            ARCHIVE_OUTPUT_DIRECTORY
+                            ${EXTERNAL_DIR}/llhttp/build)
+    target_include_directories(ext_llhttp PUBLIC ${EXTERNAL_DIR}/llhttp/include)
+  endif()
+endif()
+# deps-entry llhttp: end
+
+# deps-entry restinio: begin
+# ------------------------------------------------------------------------------
+# RESTinio (Linux server only)
+# ------------------------------------------------------------------------------
+
+if(IS_LINUX AND NOT IS_AGENT)
+  add_library(ext_asio INTERFACE)
+  target_include_directories(ext_asio SYSTEM INTERFACE ${EXTERNAL_DIR}/asio/include)
+
+  add_library(ext_expected_lite INTERFACE)
+  target_include_directories(ext_expected_lite SYSTEM
+                             INTERFACE ${EXTERNAL_DIR}/expected-lite/include)
+
+  add_library(ext_restinio INTERFACE)
+  target_include_directories(ext_restinio SYSTEM
+                             INTERFACE ${EXTERNAL_DIR}/restinio/dev)
+  target_link_libraries(ext_restinio INTERFACE ext_asio ext_llhttp ext_fmt
+                                              ext_expected_lite pthread ssl crypto)
+endif()
+# deps-entry restinio: end
+
+# deps-entry popt: begin
 # ------------------------------------------------------------------------------
 # popt (Linux agent only)
 # ------------------------------------------------------------------------------
@@ -1027,26 +1343,9 @@ if(IS_LINUX AND IS_AGENT)
                         ${EXTERNAL_DIR}/popt/build/output/src/.libs/libpopt.a)
   add_dependencies(ext_popt popt_external)
 endif()
+# deps-entry popt: end
 
-# ------------------------------------------------------------------------------
-# libbpf-bootstrap (Linux only, not server, not winagent)
-# ------------------------------------------------------------------------------
-
-if(IS_LINUX AND IS_AGENT)
-  if(EXISTS ${EXTERNAL_DIR}/libbpf-bootstrap/build/modern.bpf.o)
-    message(STATUS "Using precompiled libbpf-bootstrap")
-    add_custom_target(libbpf_external)
-  else()
-    ExternalProject_Add(
-      libbpf_external
-      SOURCE_DIR ${EXTERNAL_DIR}/libbpf-bootstrap
-      BINARY_DIR ${EXTERNAL_DIR}/libbpf-bootstrap/build
-      CMAKE_ARGS ""
-      INSTALL_COMMAND ""
-      BUILD_BYPRODUCTS ${EXTERNAL_DIR}/libbpf-bootstrap/build/modern.bpf.o)
-  endif()
-endif()
-
+# deps-entry googletest: begin
 # ------------------------------------------------------------------------------
 # GoogleTest (test builds only)
 # ------------------------------------------------------------------------------
@@ -1123,7 +1422,9 @@ if(UNIT_TEST OR WAZUH_ENGINE_TEST)
   add_dependencies(gmock_main googletest_external)
   add_library(gmock_maind ALIAS gmock_main)
 endif()
+# deps-entry googletest: end
 
+# deps-entry benchmark: begin
 # ------------------------------------------------------------------------------
 # Google Benchmark (test builds only; server/manager targets)
 # ------------------------------------------------------------------------------
@@ -1141,12 +1442,25 @@ if((UNIT_TEST OR WAZUH_ENGINE_TEST) AND NOT IS_AGENT)
       INSTALL_COMMAND ""
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/benchmark/build/src/libbenchmark.a)
   endif()
+
+  add_library(benchmark STATIC IMPORTED GLOBAL)
+  set_target_properties(
+    benchmark PROPERTIES IMPORTED_LOCATION
+                         ${EXTERNAL_DIR}/benchmark/build/src/libbenchmark.a)
+  add_dependencies(benchmark benchmark_external)
+  target_include_directories(benchmark
+                             INTERFACE ${EXTERNAL_DIR}/benchmark/include)
+
+  # Create the benchmark::benchmark alias that benchmark tests expect
+  add_library(benchmark::benchmark ALIAS benchmark)
 endif()
+# deps-entry benchmark: end
 
 # ==============================================================================
 # Section 3: Manually compiled dependencies (add_library STATIC)
 # ==============================================================================
 
+# deps-entry cJSON: begin
 # ------------------------------------------------------------------------------
 # cJSON
 # ------------------------------------------------------------------------------
@@ -1164,7 +1478,9 @@ else()
                                              C_STANDARD 99)
 endif()
 add_library(cjson ALIAS ext_cjson)
+# deps-entry cJSON: end
 
+# deps-entry sqlite: begin
 # ------------------------------------------------------------------------------
 # SQLite
 # ------------------------------------------------------------------------------
@@ -1185,7 +1501,9 @@ else()
 endif()
 add_library(sqlite3 ALIAS ext_sqlite)
 add_library(sqlite ALIAS ext_sqlite)
+# deps-entry sqlite: end
 
+# deps-entry procps: begin
 # ------------------------------------------------------------------------------
 # procps (Linux agent only)
 # ------------------------------------------------------------------------------
@@ -1207,7 +1525,9 @@ if(IS_LINUX AND IS_AGENT)
   endif()
   add_library(proc ALIAS ext_procps)
 endif()
+# deps-entry procps: end
 
+# deps-entry rpm: begin
 # ------------------------------------------------------------------------------
 # RPM (Linux agent only, CMake-based but with special env)
 # ------------------------------------------------------------------------------
@@ -1221,7 +1541,7 @@ if(IS_LINUX AND IS_AGENT)
       "-L${EXTERNAL_DIR}/openssl" "-L${EXTERNAL_DIR}/zlib"
       "-L${EXTERNAL_DIR}/popt/build/output/src/.libs"
       "-L${EXTERNAL_DIR}/sqlite" "-L${EXTERNAL_DIR}/lua")
-  string(JOIN " " RPM_CFLAGS_STR "-fPIC" ${RPM_INC_PATHS} ${RPM_LIB_PATHS})
+  string(JOIN " " RPM_CFLAGS_STR "-fPIC" ${DEPS_CFLAGS_LIST} ${RPM_INC_PATHS} ${RPM_LIB_PATHS})
 
   if(EXISTS ${EXTERNAL_DIR}/rpm/builddir/librpm.a)
     message(STATUS "Using precompiled RPM library")
@@ -1246,59 +1566,99 @@ if(IS_LINUX AND IS_AGENT)
     ext_rpm PROPERTIES IMPORTED_LOCATION ${EXTERNAL_DIR}/rpm/builddir/librpm.a)
   add_dependencies(ext_rpm rpm_external)
 endif()
+# deps-entry rpm: end
 
 # ==============================================================================
 # Section 4: Header-only libraries
 # ==============================================================================
 
+# deps-entry nlohmann: begin
 # nlohmann JSON
 add_library(ext_nlohmann INTERFACE)
 target_include_directories(ext_nlohmann SYSTEM
                            INTERFACE ${EXTERNAL_DIR}/nlohmann)
+# deps-entry nlohmann: end
 
+# deps-entry cpp-httplib: begin
 # cpp-httplib
 add_library(ext_httplib INTERFACE)
 target_include_directories(ext_httplib SYSTEM
                            INTERFACE ${EXTERNAL_DIR}/cpp-httplib)
+# deps-entry cpp-httplib: end
+
+# deps-entry jwt-cpp: begin
+# jwt-cpp (header-only; in the base EXTERNAL_RES list so agent, winagent and manager all get it).
+# ${EXTERNAL_DIR} is on the include path because traits/nlohmann-json/traits.h does
+# #include "nlohmann/json.hpp" and this tree vendors json.hpp directly under external/nlohmann/.
+# picojson is not vendored, so its default traits are disabled. HS256 needs libcrypto (EVP HMAC).
+if(EXISTS ${EXTERNAL_DIR}/jwt-cpp)
+  add_library(ext_jwt_cpp INTERFACE)
+  target_include_directories(ext_jwt_cpp SYSTEM
+                             INTERFACE ${EXTERNAL_DIR}/jwt-cpp/include
+                                       ${EXTERNAL_DIR})
+  target_compile_definitions(ext_jwt_cpp INTERFACE JWT_DISABLE_PICOJSON)
+  target_link_libraries(ext_jwt_cpp INTERFACE crypto)
+  if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+    # `crypto` is the static libcrypto.a: on MinGW its winstore/bio_sock objects import
+    # crypt32 (Cert*) and ws2_32 (WSA*, sockets), so any consumer that resolves OpenSSL
+    # from this archive rather than from the wazuhext DLL (e.g. https_client_unit_test.exe)
+    # needs both -- same pairing as every other winagent target that links `crypto`.
+    target_link_libraries(ext_jwt_cpp INTERFACE crypt32 ws2_32)
+  endif()
+endif()
+# deps-entry jwt-cpp: end
+
+# deps-entry rapidjson: begin
+# rapidjson (header-only; in the base EXTERNAL_RES list since #38582: the shared wazuh-agent+jwt
+# verifier in shared_modules/utils/jwt/ parses tokens with its SAX reader, and the agent's
+# component tests run that verifier as their fake manager).
+if(EXISTS ${EXTERNAL_DIR}/rapidjson)
+  add_library(ext_rapidjson INTERFACE)
+  target_include_directories(ext_rapidjson SYSTEM
+                             INTERFACE ${EXTERNAL_DIR}/rapidjson/include)
+endif()
+# deps-entry rapidjson: end
 
 # Header-only libs that are only downloaded for server builds
 if(NOT IS_AGENT)
-  # rapidjson
-  if(EXISTS ${EXTERNAL_DIR}/rapidjson)
-    add_library(ext_rapidjson INTERFACE)
-    target_include_directories(ext_rapidjson SYSTEM
-                               INTERFACE ${EXTERNAL_DIR}/rapidjson/include)
-  endif()
-
+# deps-entry RxCpp: begin
   # RxCpp
   if(EXISTS ${EXTERNAL_DIR}/RxCpp)
     add_library(ext_rxcpp INTERFACE)
     target_include_directories(ext_rxcpp SYSTEM
                                INTERFACE ${EXTERNAL_DIR}/RxCpp/Rx/v2/src)
   endif()
+# deps-entry RxCpp: end
 
+# deps-entry taskflow: begin
   # taskflow
   if(EXISTS ${EXTERNAL_DIR}/taskflow)
     add_library(ext_taskflow INTERFACE)
     target_include_directories(ext_taskflow SYSTEM
                                INTERFACE ${EXTERNAL_DIR}/taskflow)
   endif()
+# deps-entry taskflow: end
 
+# deps-entry concurrentqueue: begin
   # concurrentqueue
   if(EXISTS ${EXTERNAL_DIR}/concurrentqueue)
     add_library(ext_concurrentqueue INTERFACE)
     target_include_directories(ext_concurrentqueue SYSTEM
                                INTERFACE ${EXTERNAL_DIR}/concurrentqueue)
   endif()
+# deps-entry concurrentqueue: end
 
+# deps-entry fast_float: begin
   # fast_float
   if(EXISTS ${EXTERNAL_DIR}/fast_float)
     add_library(ext_fast_float INTERFACE)
     target_include_directories(ext_fast_float SYSTEM
                                INTERFACE ${EXTERNAL_DIR}/fast_float/include)
   endif()
+# deps-entry fast_float: end
 endif()
 
+# deps-entry libwazuhext: begin
 # ==============================================================================
 # Section 5: libwazuhext — shared library bundling all core external deps
 # ==============================================================================
@@ -1320,11 +1680,29 @@ set(WAZUHEXT_WHOLE_LIBS
     ext_libyaml
     ext_pcre2)
 
-# Add curl on supported platforms
+# Add curl on supported platforms. zstd is curl's decoder for zstd replies
+# (#38514). On Linux and Windows it goes after the whole-archive group, so only
+# the objects curl needs are pulled in, and it stays out of the export table
+# (--exclude-libs below): https_client and remoted link their own zstd, and a
+# ZSTD_* exported from here clashes with it on MinGW
+# (https_client/CMakeLists.txt). On macOS -all_load (global) loads all of zstd
+# and nothing hides it, so it is all exported, and https_client binds to this
+# copy instead of its own; both come from the same libzstd.a.
+set(WAZUHEXT_CURL_DEPS)
 if(IS_LINUX
    OR IS_DARWIN
    OR IS_WINDOWS)
   list(APPEND WAZUHEXT_WHOLE_LIBS ext_curl)
+  list(APPEND WAZUHEXT_CURL_DEPS ext_zstd)
+endif()
+
+# curl's Brotli decoder (Linux only); dec before common for the static link order.
+# Unlike zstd it is linked whole and exported: no other module carries its own
+# brotli (the engine and wazuh-manager-certs link this same pool archive), so an
+# exported BrotliDecoder* cannot bind to a different copy, and the MinGW clash
+# that keeps zstd hidden does not apply to a Linux-only dependency.
+if(IS_LINUX)
+  list(APPEND WAZUHEXT_WHOLE_LIBS ext_brotlidec ext_brotlicommon)
 endif()
 
 # Non-Windows additions
@@ -1371,10 +1749,15 @@ if(IS_DARWIN)
                BUILD_WITH_INSTALL_RPATH TRUE
                INSTALL_NAME_DIR "@rpath"
                MACOSX_RPATH TRUE)
+  # -framework CoreServices: required by curl's --with-apple-sectrust (enabled
+  # above) alongside CoreFoundation/Security -- see m4/curl-apple-sectrust.m4's
+  # APPLE_SECTRUST_LDFLAGS. A static libcurl.a doesn't drag its own configure-time
+  # LDFLAGS into whatever finally links it, so this has to be declared here too.
   target_link_libraries(
     wazuhext
-    PRIVATE "-Wl,-all_load" ${WAZUHEXT_WHOLE_LIBS} "-framework Security"
-            "-framework CoreFoundation" "-framework SystemConfiguration")
+    PRIVATE "-Wl,-all_load" ${WAZUHEXT_WHOLE_LIBS} ${WAZUHEXT_CURL_DEPS} "-framework Security"
+            "-framework CoreFoundation" "-framework CoreServices"
+            "-framework SystemConfiguration")
 
 elseif(IS_WINDOWS)
   # Windows (MinGW cross-compile): DLL + delay-import lib
@@ -1384,12 +1767,14 @@ elseif(IS_WINDOWS)
     wazuhext
     PRIVATE -static-libgcc
             "-Wl,--export-all-symbols"
+            "-Wl,--exclude-libs,libzstd.a"
             "-Wl,--add-stdcall-alias"
             "-Wl,-L,${SRC_FOLDER}/build/lib"
             "-Wl,-Bstatic,--whole-archive"
             -lwinpthreadpatched
             ${WAZUHEXT_WHOLE_LIBS}
             "-Wl,--no-whole-archive"
+            ${WAZUHEXT_CURL_DEPS}
             "-Wl,-Bdynamic"
             -ldelayimp
             wsock32
@@ -1422,6 +1807,8 @@ else()
     PRIVATE "-Wl,--whole-archive"
             ${WAZUHEXT_WHOLE_LIBS}
             "-Wl,--no-whole-archive"
+            ${WAZUHEXT_CURL_DEPS}
+            "-Wl,--exclude-libs,libzstd.a"
             rt
             dl
             m
@@ -1441,3 +1828,4 @@ set_target_properties(
 target_include_directories(
   wazuhext PUBLIC ${EXTERNAL_DIR}/cJSON ${EXTERNAL_DIR}/openssl/include
                   ${EXTERNAL_DIR}/zlib ${EXTERNAL_DIR}/zlib/contrib)
+# deps-entry libwazuhext: end

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 import os
 from typing import Optional, Tuple, List
 
@@ -10,7 +11,7 @@ from api_communication.proto import engine_pb2 as api_engine
 
 # Engine API socket path
 ENV_DIR = os.environ.get("ENV_DIR", "")
-SOCKET_PATH = ENV_DIR + "/queue/sockets/engine-api.socket"
+SOCKET_PATH = ENV_DIR + "/queue/sockets/engine-api-http.sock"
 
 api_client = APIClient(SOCKET_PATH)
 

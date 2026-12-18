@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
            Created by Wazuh, Inc. <info@wazuh.com>.
            This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -85,7 +85,9 @@ timeout = 15
 
 # The "Created Global database backup" event requires wazuh_db debug level 1, set in the
 # manager internal options file.
-internal_options_path = Path(WAZUH_PATH, 'etc', 'wazuh-manager-internal-options.conf')
+# The manager configuration directory: fixed, independent of the installation home.
+MANAGER_CONF_DIR = '/etc/wazuh-manager'
+internal_options_path = Path(MANAGER_CONF_DIR, 'wazuh-manager-internal-options.conf')
 wazuh_db_debug_option = 'wazuh_db.debug'
 
 
@@ -173,16 +175,18 @@ def test_wdb_backup_configs(test_configuration, test_metadata, configure_wazuh_d
     try:
         control_service('restart')
     except (subprocess.CalledProcessError, ValueError) as err:
+        # wazuh-manager-control fails fast: the CLI verdict (JSON pointer in the subject) lands in the log; the old
+        # per-option warn-and-default messages are gone.
         if not validate_interval_format(test_interval):
-            wazuh_log_monitor.start(callback=callbacks.generate_callback(patterns.WRONG_INTERVAL_CALLBACK), timeout=timeout)
-            assert wazuh_log_monitor.callback_result, 'Did not receive expected ' \
-                                                    '"Invalid value element for interval..." event'
+            wazuh_log_monitor.start(callback=callbacks.generate_callback(
+                r".*\(1244\): Invalid configuration at '/wdb/backup/global/interval'"), timeout=timeout)
+            assert wazuh_log_monitor.callback_result, 'Did not receive the expected 1244 interval rejection'
 
             return
         elif not isinstance(test_max_files, numbers.Number) or test_max_files==0:
-            wazuh_log_monitor.start(callback=callbacks.generate_callback(patterns.WRONG_MAX_FILES_CALLBACK), timeout=timeout)
-            assert wazuh_log_monitor.callback_result, 'Did not receive expected ' \
-                                                        '"Invalid value element for max_files..." event'
+            wazuh_log_monitor.start(callback=callbacks.generate_callback(
+                r".*\(1244\): Invalid configuration at '/wdb/backup/global/max_files'"), timeout=timeout)
+            assert wazuh_log_monitor.callback_result, 'Did not receive the expected 1244 max_files rejection'
             return
         else:
             pytest.fail(f"Got unexpected Error: {err}")

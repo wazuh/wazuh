@@ -1,7 +1,6 @@
 /*
  * Wazuh SQLite integration
- * Copyright (C) 2015, Wazuh Inc.
- * July 5, 2016.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -134,7 +133,7 @@ void test_wdb_insert_agent_error_json(void **state)
 
     expect_string(__wrap__mdebug1, formatted_msg, "Error creating data JSON for Wazuh DB.");
 
-    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, group, keep_date, NULL);
+    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, NULL, group, keep_date, NULL);
 
     assert_int_equal(OS_INVALID, ret);
 }
@@ -189,11 +188,11 @@ void test_wdb_insert_agent_error_socket(void **state)
 
     // Handling result
     expect_string(__wrap__mdebug1, formatted_msg, "Global DB Error in the response from socket");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global insert-agent {\"id\":1,\
-\"name\":\"agent1\",\"ip\":\"192.168.0.101\",\"register_ip\":\"any\",\
-\"internal_key\":\"e6ecef1698e21e8fb160e81c722a0523d72554dc1fc3e4374e247f4baac52301\",\"group\":\"default\",\"date_add\":1}");
+    // The credential-bearing payload must NOT reach the log: the expectation is an exact match, so a
+    // message carrying the key would fail the case (issue #39078, H05).
+    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global insert-agent for agent '001'");
 
-    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, group, keep_date, NULL);
+    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, NULL, group, keep_date, NULL);
 
     assert_int_equal(OS_INVALID, ret);
 }
@@ -248,11 +247,11 @@ void test_wdb_insert_agent_error_sql_execution(void **state)
 
     // Handling result
     expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot execute SQL query; err database queue/db/global.db");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global insert-agent {\"id\":1,\
-\"name\":\"agent1\",\"ip\":\"192.168.0.101\",\"register_ip\":\"any\",\
-\"internal_key\":\"e6ecef1698e21e8fb160e81c722a0523d72554dc1fc3e4374e247f4baac52301\",\"group\":\"default\",\"date_add\":1}");
+    // The credential-bearing payload must NOT reach the log: the expectation is an exact match, so a
+    // message carrying the key would fail the case (issue #39078, H05).
+    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global insert-agent for agent '001'");
 
-    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, group, keep_date, NULL);
+    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, NULL, group, keep_date, NULL);
 
     assert_int_equal(OS_INVALID, ret);
 }
@@ -310,7 +309,7 @@ void test_wdb_insert_agent_error_result(void **state)
     will_return(__wrap_wdbc_parse_result, WDBC_ERROR);
     expect_string(__wrap__mdebug1, formatted_msg, "Global DB Error reported in the result of the query");
 
-    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, group, keep_date, NULL);
+    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, NULL, group, keep_date, NULL);
 
     assert_int_equal(OS_INVALID, ret);
 }
@@ -367,7 +366,70 @@ void test_wdb_insert_agent_success(void **state)
     expect_any(__wrap_wdbc_parse_result, result);
     will_return(__wrap_wdbc_parse_result, WDBC_OK);
 
-    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, group, keep_date, NULL);
+    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, NULL, group, keep_date, NULL);
+
+    assert_int_equal(OS_SUCCESS, ret);
+}
+
+void test_wdb_insert_agent_success_with_reenroll_secret(void **state)
+{
+    int ret = 0;
+    int id = 1;
+    const char *name = "agent1";
+    const char *ip = "192.168.0.101";
+    const char *register_ip = "any";
+    const char *internal_key = "e6ecef1698e21e8fb160e81c722a0523d72554dc1fc3e4374e247f4baac52301";
+    // What authd's writer sends for an agent enrolled through the local socket (#38993).
+    const char *reenroll_secret = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const char *group = "default";
+    int keep_date = 0;
+
+    const char *json_str = strdup("{\"id\":1,\"name\":\"agent1\",\"ip\":\"192.168.0.101\",\"register_ip\":\"any\",\
+\"internal_key\":\"e6ecef1698e21e8fb160e81c722a0523d72554dc1fc3e4374e247f4baac52301\",\
+\"reenroll_secret\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"group\":\"default\",\"date_add\":1}");
+    const char *query_str = "global insert-agent {\"id\":1,\"name\":\"agent1\",\"ip\":\"192.168.0.101\",\"register_ip\":\"any\",\
+\"internal_key\":\"e6ecef1698e21e8fb160e81c722a0523d72554dc1fc3e4374e247f4baac52301\",\
+\"reenroll_secret\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"group\":\"default\",\"date_add\":1}";
+    const char *response = "ok";
+
+    will_return(__wrap_cJSON_CreateObject, 1);
+    will_return_always(__wrap_cJSON_AddNumberToObject, 1);
+    will_return_always(__wrap_cJSON_AddStringToObject, 1);
+
+    // Adding data to JSON: the secret rides right after the key, before the group
+    expect_string(__wrap_cJSON_AddNumberToObject, name, "id");
+    expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
+    expect_string(__wrap_cJSON_AddStringToObject, name, "name");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "agent1");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "ip");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "192.168.0.101");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "register_ip");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "any");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "internal_key");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "e6ecef1698e21e8fb160e81c722a0523d72554dc1fc3e4374e247f4baac52301");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "reenroll_secret");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "group");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "default");
+    expect_string(__wrap_cJSON_AddNumberToObject, name, "date_add");
+    expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
+
+    // Printing JSON
+    will_return(__wrap_cJSON_PrintUnformatted, json_str);
+    expect_function_call(__wrap_cJSON_Delete);
+
+    // Calling Wazuh DB
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, query_str);
+    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
+    will_return(__wrap_wdbc_query_ex, response);
+    will_return(__wrap_wdbc_query_ex, OS_SUCCESS);
+
+    // Parsing Wazuh DB result
+    expect_any(__wrap_wdbc_parse_result, result);
+    will_return(__wrap_wdbc_parse_result, WDBC_OK);
+
+    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, reenroll_secret, group, keep_date, NULL);
 
     assert_int_equal(OS_SUCCESS, ret);
 }
@@ -449,185 +511,7 @@ void test_wdb_insert_agent_success_keep_date(void **state)
     expect_any(__wrap_wdbc_parse_result, result);
     will_return(__wrap_wdbc_parse_result, WDBC_OK);
 
-    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, group, keep_date, NULL);
-
-    assert_int_equal(OS_SUCCESS, ret);
-}
-
-/* Tests wdb_update_agent_name */
-
-void test_wdb_update_agent_name_error_json(void **state)
-{
-    int ret = 0;
-    int id = 1;
-    const char *name = "agent1";
-
-    will_return(__wrap_cJSON_CreateObject, NULL);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Error creating data JSON for Wazuh DB.");
-
-    ret = wdb_update_agent_name(id, name, NULL);
-
-    assert_int_equal(OS_INVALID, ret);
-}
-
-void test_wdb_update_agent_name_error_socket(void **state)
-{
-    int ret = 0;
-    int id = 1;
-    const char *name = "agent1";
-
-    const char *json_str = strdup("{\"id\":1,\"name\":\"agent1\"}");
-    const char *query_str = "global update-agent-name {\"id\":1,\"name\":\"agent1\"}";
-    const char *response = "err";
-
-    will_return(__wrap_cJSON_CreateObject, 1);
-    will_return_always(__wrap_cJSON_AddNumberToObject, 1);
-    will_return_always(__wrap_cJSON_AddStringToObject, 1);
-
-    // Adding data to JSON
-    expect_string(__wrap_cJSON_AddNumberToObject, name, "id");
-    expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
-    expect_string(__wrap_cJSON_AddStringToObject, name, "name");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "agent1");
-
-    // Printing JSON
-    will_return(__wrap_cJSON_PrintUnformatted, json_str);
-    expect_function_call(__wrap_cJSON_Delete);
-
-    // Calling Wazuh DB
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, response);
-    will_return(__wrap_wdbc_query_ex, OS_INVALID);
-
-    // Handling result
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Error in the response from socket");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global update-agent-name {\"id\":1,\"name\":\"agent1\"}");
-
-    ret = wdb_update_agent_name(id, name, NULL);
-
-    assert_int_equal(OS_INVALID, ret);
-}
-
-void test_wdb_update_agent_name_error_sql_execution(void **state)
-{
-    int ret = 0;
-    int id = 1;
-    const char *name = "agent1";
-
-    const char *json_str = strdup("{\"id\":1,\"name\":\"agent1\"}");
-    const char *query_str = "global update-agent-name {\"id\":1,\"name\":\"agent1\"}";
-    const char *response = "err";
-
-    will_return(__wrap_cJSON_CreateObject, 1);
-    will_return_always(__wrap_cJSON_AddNumberToObject, 1);
-    will_return_always(__wrap_cJSON_AddStringToObject, 1);
-
-    // Adding data to JSON
-    expect_string(__wrap_cJSON_AddNumberToObject, name, "id");
-    expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
-    expect_string(__wrap_cJSON_AddStringToObject, name, "name");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "agent1");
-
-    // Printing JSON
-    will_return(__wrap_cJSON_PrintUnformatted, json_str);
-    expect_function_call(__wrap_cJSON_Delete);
-
-    // Calling Wazuh DB
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, response);
-    will_return(__wrap_wdbc_query_ex, -100); // Returning any error
-
-    // Handling result
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot execute SQL query; err database queue/db/global.db");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global update-agent-name {\"id\":1,\"name\":\"agent1\"}");
-
-    ret = wdb_update_agent_name(id, name, NULL);
-
-    assert_int_equal(OS_INVALID, ret);
-}
-
-void test_wdb_update_agent_name_error_result(void **state)
-{
-    int ret = 0;
-    int id = 1;
-    const char *name = "agent1";
-
-    const char *json_str = strdup("{\"id\":1,\"name\":\"agent1\"}");
-    const char *query_str = "global update-agent-name {\"id\":1,\"name\":\"agent1\"}";
-    const char *response = "err";
-
-    will_return(__wrap_cJSON_CreateObject, 1);
-    will_return_always(__wrap_cJSON_AddNumberToObject, 1);
-    will_return_always(__wrap_cJSON_AddStringToObject, 1);
-
-    // Adding data to JSON
-    expect_string(__wrap_cJSON_AddNumberToObject, name, "id");
-    expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
-    expect_string(__wrap_cJSON_AddStringToObject, name, "name");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "agent1");
-
-    // Printing JSON
-    will_return(__wrap_cJSON_PrintUnformatted, json_str);
-    expect_function_call(__wrap_cJSON_Delete);
-
-    // Calling Wazuh DB
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, response);
-    will_return(__wrap_wdbc_query_ex, OS_SUCCESS);
-
-    // Parsing Wazuh DB result
-    expect_any(__wrap_wdbc_parse_result, result);
-    will_return(__wrap_wdbc_parse_result, WDBC_ERROR);
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Error reported in the result of the query");
-
-    ret = wdb_update_agent_name(id, name, NULL);
-
-    assert_int_equal(OS_INVALID, ret);
-}
-
-void test_wdb_update_agent_name_success(void **state)
-{
-    int ret = 0;
-    int id = 1;
-    const char *name = "agent1";
-
-    const char *json_str = strdup("{\"id\":1,\"name\":\"agent1\"}");
-    const char *query_str = "global update-agent-name {\"id\":1,\"name\":\"agent1\"}";
-    const char *response = "ok";
-
-    will_return(__wrap_cJSON_CreateObject, 1);
-    will_return_always(__wrap_cJSON_AddNumberToObject, 1);
-    will_return_always(__wrap_cJSON_AddStringToObject, 1);
-
-    // Adding data to JSON
-    expect_string(__wrap_cJSON_AddNumberToObject, name, "id");
-    expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
-    expect_string(__wrap_cJSON_AddStringToObject, name, "name");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "agent1");
-
-    // Printing JSON
-    will_return(__wrap_cJSON_PrintUnformatted, json_str);
-    expect_function_call(__wrap_cJSON_Delete);
-
-    // Calling Wazuh DB
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, response);
-    will_return(__wrap_wdbc_query_ex, OS_SUCCESS);
-
-    // Parsing Wazuh DB result
-    expect_any(__wrap_wdbc_parse_result, result);
-    will_return(__wrap_wdbc_parse_result, WDBC_OK);
-
-    ret = wdb_update_agent_name(id, name, NULL);
+    ret = wdb_insert_agent(id, name, ip, register_ip, internal_key, NULL, group, keep_date, NULL);
 
     assert_int_equal(OS_SUCCESS, ret);
 }
@@ -662,8 +546,6 @@ void test_wdb_update_agent_data_error_json(void **state)
     os_strdup("osplatform", agent_data->osd->os_platform);
     os_strdup("osarch", agent_data->osd->os_arch);
     os_strdup("version", agent_data->version);
-    os_strdup("msum", agent_data->merged_sum);
-    os_strdup("nodename", agent_data->node_name);
     os_strdup("agentip", agent_data->agent_ip);
     os_strdup("active", agent_data->connection_status);
     os_strdup("syncreq", agent_data->sync_status);
@@ -695,23 +577,16 @@ void test_wdb_update_agent_data_error_socket(void **state)
     os_strdup("osplatform", agent_data->osd->os_platform);
     os_strdup("osarch", agent_data->osd->os_arch);
     os_strdup("version", agent_data->version);
-    os_strdup("msum", agent_data->merged_sum);
-    os_strdup("nodename", agent_data->node_name);
     os_strdup("agentip", agent_data->agent_ip);
     os_strdup("active", agent_data->connection_status);
     os_strdup("syncreq", agent_data->sync_status);
-    os_strdup("synced", agent_data->group_config_status);
 
     const char *json_str = strdup("{\"id\": 1,\"os_name\":\"osname\",\"os_version\":\"osversion\",\
 \"os_major\":\"osmajor\",\"os_minor\":\"osminor\",\"os_platform\":\"osplatform\",\
-\"os_arch\":\"osarch\",\"version\":\"version\",\"merged_sum\":\"msum\",\
-\"node_name\":\"nodename\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\
-\"group_config_status\":\"synced\"}");
+\"os_arch\":\"osarch\",\"version\":\"version\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}");
     const char *query_str = "global update-agent-data {\"id\": 1,\"os_name\":\"osname\",\"os_version\":\"osversion\",\
 \"os_major\":\"osmajor\",\"os_minor\":\"osminor\",\"os_platform\":\"osplatform\",\
-\"os_arch\":\"osarch\",\"version\":\"version\",\"merged_sum\":\"msum\",\
-\"node_name\":\"nodename\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\
-\"group_config_status\":\"synced\"}";
+\"os_arch\":\"osarch\",\"version\":\"version\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}";
 
     const char *response = "err";
 
@@ -724,18 +599,12 @@ void test_wdb_update_agent_data_error_socket(void **state)
     expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
     expect_string(__wrap_cJSON_AddStringToObject, name, "version");
     expect_string(__wrap_cJSON_AddStringToObject, string, "version");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "merged_sum");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "msum");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "node_name");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "nodename");
     expect_string(__wrap_cJSON_AddStringToObject, name, "agent_ip");
     expect_string(__wrap_cJSON_AddStringToObject, string, "agentip");
     expect_string(__wrap_cJSON_AddStringToObject, name, "connection_status");
     expect_string(__wrap_cJSON_AddStringToObject, string, "active");
     expect_string(__wrap_cJSON_AddStringToObject, name, "sync_status");
     expect_string(__wrap_cJSON_AddStringToObject, string, "syncreq");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "group_config_status");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "synced");
     expect_string(__wrap_cJSON_AddStringToObject, name, "os_name");
     expect_string(__wrap_cJSON_AddStringToObject, string, "osname");
     expect_string(__wrap_cJSON_AddStringToObject, name, "os_version");
@@ -765,9 +634,7 @@ void test_wdb_update_agent_data_error_socket(void **state)
     expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global update-agent-data \
 {\"id\": 1,\"os_name\":\"osname\",\"os_version\":\"osversion\",\
 \"os_major\":\"osmajor\",\"os_minor\":\"osminor\",\"os_platform\":\"osplatform\",\
-\"os_arch\":\"osarch\",\"version\":\"version\",\"merged_sum\":\"msum\",\
-\"node_name\":\"nodename\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\
-\"group_config_status\":\"synced\"}");
+\"os_arch\":\"osarch\",\"version\":\"version\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}");
 
     ret = wdb_update_agent_data(agent_data, NULL);
 
@@ -792,23 +659,16 @@ void test_wdb_update_agent_data_error_sql_execution(void **state)
     os_strdup("osplatform", agent_data->osd->os_platform);
     os_strdup("osarch", agent_data->osd->os_arch);
     os_strdup("version", agent_data->version);
-    os_strdup("msum", agent_data->merged_sum);
-    os_strdup("nodename", agent_data->node_name);
     os_strdup("agentip", agent_data->agent_ip);
     os_strdup("active", agent_data->connection_status);
     os_strdup("syncreq", agent_data->sync_status);
-    os_strdup("synced", agent_data->group_config_status);
 
     const char *json_str = strdup("{\"id\": 1,\"os_name\":\"osname\",\"os_version\":\"osversion\",\
 \"os_major\":\"osmajor\",\"os_minor\":\"osminor\",\"os_platform\":\"osplatform\",\
-\"os_arch\":\"osarch\",\"version\":\"version\",\"merged_sum\":\"msum\",\
-\"node_name\":\"nodename\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\
-\"group_config_status\":\"synced\"}");
+\"os_arch\":\"osarch\",\"version\":\"version\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}");
     const char *query_str = "global update-agent-data {\"id\": 1,\"os_name\":\"osname\",\"os_version\":\"osversion\",\
 \"os_major\":\"osmajor\",\"os_minor\":\"osminor\",\"os_platform\":\"osplatform\",\
-\"os_arch\":\"osarch\",\"version\":\"version\",\"merged_sum\":\"msum\",\
-\"node_name\":\"nodename\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\
-\"group_config_status\":\"synced\"}";
+\"os_arch\":\"osarch\",\"version\":\"version\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}";
 
     const char *response = "err";
 
@@ -821,18 +681,12 @@ void test_wdb_update_agent_data_error_sql_execution(void **state)
     expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
     expect_string(__wrap_cJSON_AddStringToObject, name, "version");
     expect_string(__wrap_cJSON_AddStringToObject, string, "version");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "merged_sum");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "msum");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "node_name");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "nodename");
     expect_string(__wrap_cJSON_AddStringToObject, name, "agent_ip");
     expect_string(__wrap_cJSON_AddStringToObject, string, "agentip");
     expect_string(__wrap_cJSON_AddStringToObject, name, "connection_status");
     expect_string(__wrap_cJSON_AddStringToObject, string, "active");
     expect_string(__wrap_cJSON_AddStringToObject, name, "sync_status");
     expect_string(__wrap_cJSON_AddStringToObject, string, "syncreq");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "group_config_status");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "synced");
     expect_string(__wrap_cJSON_AddStringToObject, name, "os_name");
     expect_string(__wrap_cJSON_AddStringToObject, string, "osname");
     expect_string(__wrap_cJSON_AddStringToObject, name, "os_version");
@@ -862,9 +716,7 @@ void test_wdb_update_agent_data_error_sql_execution(void **state)
     expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global update-agent-data \
 {\"id\": 1,\"os_name\":\"osname\",\"os_version\":\"osversion\",\
 \"os_major\":\"osmajor\",\"os_minor\":\"osminor\",\"os_platform\":\"osplatform\",\
-\"os_arch\":\"osarch\",\"version\":\"version\",\"merged_sum\":\"msum\",\
-\"node_name\":\"nodename\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\
-\"group_config_status\":\"synced\"}");
+\"os_arch\":\"osarch\",\"version\":\"version\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}");
 
     ret = wdb_update_agent_data(agent_data, NULL);
 
@@ -889,23 +741,16 @@ void test_wdb_update_agent_data_error_result(void **state)
     os_strdup("osplatform", agent_data->osd->os_platform);
     os_strdup("osarch", agent_data->osd->os_arch);
     os_strdup("version", agent_data->version);
-    os_strdup("msum", agent_data->merged_sum);
-    os_strdup("nodename", agent_data->node_name);
     os_strdup("agentip", agent_data->agent_ip);
     os_strdup("active", agent_data->connection_status);
     os_strdup("syncreq", agent_data->sync_status);
-    os_strdup("synced", agent_data->group_config_status);
 
     const char *json_str = strdup("{\"id\": 1,\"os_name\":\"osname\",\"os_version\":\"osversion\",\
 \"os_major\":\"osmajor\",\"os_minor\":\"osminor\",\"os_platform\":\"osplatform\",\
-\"os_arch\":\"osarch\",\"version\":\"version\",\"merged_sum\":\"msum\",\
-\"node_name\":\"nodename\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\
-\"group_config_status\":\"synced\"}");
+\"os_arch\":\"osarch\",\"version\":\"version\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}");
     const char *query_str = "global update-agent-data {\"id\": 1,\"os_name\":\"osname\",\"os_version\":\"osversion\",\
 \"os_major\":\"osmajor\",\"os_minor\":\"osminor\",\"os_platform\":\"osplatform\",\
-\"os_arch\":\"osarch\",\"version\":\"version\",\"merged_sum\":\"msum\",\
-\"node_name\":\"nodename\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\
-\"group_config_status\":\"synced\"}";
+\"os_arch\":\"osarch\",\"version\":\"version\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}";
 
     const char *response = "err";
 
@@ -918,18 +763,12 @@ void test_wdb_update_agent_data_error_result(void **state)
     expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
     expect_string(__wrap_cJSON_AddStringToObject, name, "version");
     expect_string(__wrap_cJSON_AddStringToObject, string, "version");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "merged_sum");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "msum");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "node_name");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "nodename");
     expect_string(__wrap_cJSON_AddStringToObject, name, "agent_ip");
     expect_string(__wrap_cJSON_AddStringToObject, string, "agentip");
     expect_string(__wrap_cJSON_AddStringToObject, name, "connection_status");
     expect_string(__wrap_cJSON_AddStringToObject, string, "active");
     expect_string(__wrap_cJSON_AddStringToObject, name, "sync_status");
     expect_string(__wrap_cJSON_AddStringToObject, string, "syncreq");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "group_config_status");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "synced");
     expect_string(__wrap_cJSON_AddStringToObject, name, "os_name");
     expect_string(__wrap_cJSON_AddStringToObject, string, "osname");
     expect_string(__wrap_cJSON_AddStringToObject, name, "os_version");
@@ -982,23 +821,16 @@ void test_wdb_update_agent_data_success(void **state)
     os_strdup("osplatform", agent_data->osd->os_platform);
     os_strdup("osarch", agent_data->osd->os_arch);
     os_strdup("version", agent_data->version);
-    os_strdup("msum", agent_data->merged_sum);
-    os_strdup("nodename", agent_data->node_name);
     os_strdup("agentip", agent_data->agent_ip);
     os_strdup("active", agent_data->connection_status);
     os_strdup("syncreq", agent_data->sync_status);
-    os_strdup("synced", agent_data->group_config_status);
 
     const char *json_str = strdup("{\"id\": 1,\"os_name\":\"osname\",\"os_version\":\"osversion\",\
 \"os_major\":\"osmajor\",\"os_minor\":\"osminor\",\"os_platform\":\"osplatform\",\
-\"os_arch\":\"osarch\",\"version\":\"version\",\"merged_sum\":\"msum\",\
-\"node_name\":\"nodename\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\
-\"group_config_status\":\"synced\"}");
+\"os_arch\":\"osarch\",\"version\":\"version\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}");
     const char *query_str = "global update-agent-data {\"id\": 1,\"os_name\":\"osname\",\"os_version\":\"osversion\",\
 \"os_major\":\"osmajor\",\"os_minor\":\"osminor\",\"os_platform\":\"osplatform\",\
-\"os_arch\":\"osarch\",\"version\":\"version\",\"merged_sum\":\"msum\",\
-\"node_name\":\"nodename\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\
-\"group_config_status\":\"synced\"}";
+\"os_arch\":\"osarch\",\"version\":\"version\",\"agent_ip\":\"agentip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}";
     const char *response = "ok";
 
     will_return(__wrap_cJSON_CreateObject, 1);
@@ -1010,18 +842,12 @@ void test_wdb_update_agent_data_success(void **state)
     expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
     expect_string(__wrap_cJSON_AddStringToObject, name, "version");
     expect_string(__wrap_cJSON_AddStringToObject, string, "version");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "merged_sum");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "msum");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "node_name");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "nodename");
     expect_string(__wrap_cJSON_AddStringToObject, name, "agent_ip");
     expect_string(__wrap_cJSON_AddStringToObject, string, "agentip");
     expect_string(__wrap_cJSON_AddStringToObject, name, "connection_status");
     expect_string(__wrap_cJSON_AddStringToObject, string, "active");
     expect_string(__wrap_cJSON_AddStringToObject, name, "sync_status");
     expect_string(__wrap_cJSON_AddStringToObject, string, "syncreq");
-    expect_string(__wrap_cJSON_AddStringToObject, name, "group_config_status");
-    expect_string(__wrap_cJSON_AddStringToObject, string, "synced");
     expect_string(__wrap_cJSON_AddStringToObject, name, "os_name");
     expect_string(__wrap_cJSON_AddStringToObject, string, "osname");
     expect_string(__wrap_cJSON_AddStringToObject, name, "os_version");
@@ -1274,6 +1100,108 @@ void test_wdb_update_agent_keepalive_success(void **state)
     will_return(__wrap_wdbc_parse_result, WDBC_OK);
 
     ret = wdb_update_agent_keepalive(id, connection_status, sync_status, NULL);
+
+    assert_int_equal(OS_SUCCESS, ret);
+}
+
+/* Tests wdb_set_agent_credentials (re-enrollment, #38993) */
+
+#define SAC_JSON "{\"id\":1,\"name\":\"agent1\",\"register_ip\":\"any\",\"internal_key\":\"675aaf366e6827ee7a77b2f7b4d89e603a21333c09afbb02c40191f199d7c915\",\"reenroll_secret\":\"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\"}"
+
+static void expect_set_agent_credentials_json(void)
+{
+    will_return(__wrap_cJSON_CreateObject, 1);
+    will_return_always(__wrap_cJSON_AddNumberToObject, 1);
+    will_return_always(__wrap_cJSON_AddStringToObject, 1);
+
+    expect_string(__wrap_cJSON_AddNumberToObject, name, "id");
+    expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
+    expect_string(__wrap_cJSON_AddStringToObject, name, "name");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "agent1");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "register_ip");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "any");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "internal_key");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "675aaf366e6827ee7a77b2f7b4d89e603a21333c09afbb02c40191f199d7c915");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "reenroll_secret");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+
+    will_return(__wrap_cJSON_PrintUnformatted, strdup(SAC_JSON));
+    expect_function_call(__wrap_cJSON_Delete);
+}
+
+void test_wdb_set_agent_credentials_error_socket(void **state)
+{
+    int ret = 0;
+    const char *query_str = "global set-agent-credentials " SAC_JSON;
+    const char *response = "err";
+
+    expect_set_agent_credentials_json();
+
+    // Calling Wazuh DB
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, query_str);
+    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
+    will_return(__wrap_wdbc_query_ex, response);
+    will_return(__wrap_wdbc_query_ex, OS_INVALID);
+
+    // Handling result
+    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Error in the response from socket");
+    // Neither the key nor the re-enrollment secret of SAC_JSON may appear (issue #39078, H05).
+    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global set-agent-credentials for agent '001'");
+
+    ret = wdb_set_agent_credentials(1, "agent1", "any", "675aaf366e6827ee7a77b2f7b4d89e603a21333c09afbb02c40191f199d7c915",
+                                    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", NULL);
+
+    assert_int_equal(OS_INVALID, ret);
+}
+
+void test_wdb_set_agent_credentials_error_sql_execution(void **state)
+{
+    int ret = 0;
+    const char *query_str = "global set-agent-credentials " SAC_JSON;
+    const char *response = "err";
+
+    expect_set_agent_credentials_json();
+
+    // Calling Wazuh DB
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, query_str);
+    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
+    will_return(__wrap_wdbc_query_ex, response);
+    will_return(__wrap_wdbc_query_ex, -100); // Returning any error
+
+    // The other branch that used to print the whole credential set (issue #39078, H05): a database
+    // that cannot run the query is the likeliest way to reach this log on a live manager.
+    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot execute SQL query; err database queue/db/global.db");
+    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global set-agent-credentials for agent '001'");
+
+    ret = wdb_set_agent_credentials(1, "agent1", "any", "675aaf366e6827ee7a77b2f7b4d89e603a21333c09afbb02c40191f199d7c915",
+                                    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", NULL);
+
+    assert_int_equal(OS_INVALID, ret);
+}
+
+void test_wdb_set_agent_credentials_success(void **state)
+{
+    int ret = 0;
+    const char *query_str = "global set-agent-credentials " SAC_JSON;
+    const char *response = "ok";
+
+    expect_set_agent_credentials_json();
+
+    // Calling Wazuh DB
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, query_str);
+    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
+    will_return(__wrap_wdbc_query_ex, response);
+    will_return(__wrap_wdbc_query_ex, OS_SUCCESS);
+
+    // Parsing Wazuh DB result
+    expect_any(__wrap_wdbc_parse_result, result);
+    will_return(__wrap_wdbc_parse_result, WDBC_OK);
+
+    ret = wdb_set_agent_credentials(1, "agent1", "any", "675aaf366e6827ee7a77b2f7b4d89e603a21333c09afbb02c40191f199d7c915",
+                                    "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f", NULL);
 
     assert_int_equal(OS_SUCCESS, ret);
 }
@@ -1676,80 +1604,6 @@ void test_wdb_update_agent_status_code_success(void **state)
     assert_int_equal(OS_SUCCESS, ret);
 }
 
-/* Tests wdb_get_agent_name */
-
-void test_wdb_get_agent_name_error_no_json_response(void **state) {
-    int id = 1;
-    char *name = NULL;
-
-    // Calling Wazuh DB
-    will_return(__wrap_wdbc_query_parse_json, 0);
-    will_return(__wrap_wdbc_query_parse_json, NULL);
-
-    expect_string(__wrap__merror, formatted_msg, "Error querying Wazuh DB to get the agent's 1 name.");
-
-    name = wdb_get_agent_name(id, NULL);
-
-    assert_null(name);
-}
-
-void test_wdb_get_agent_name_success(void **state) {
-    cJSON *root = NULL;
-    cJSON *row = NULL;
-    cJSON *str = NULL;
-    int id = 1;
-    char *name = NULL;
-
-    root = __real_cJSON_CreateArray();
-    row = __real_cJSON_CreateObject();
-    str = __real_cJSON_CreateString("agent1");
-    __real_cJSON_AddItemToObject(row, "name", str);
-    __real_cJSON_AddItemToArray(root, row);
-
-    // Calling Wazuh DB
-    will_return(__wrap_wdbc_query_parse_json, 0);
-    will_return(__wrap_wdbc_query_parse_json, root);
-
-    // Getting JSON data
-    will_return(__wrap_cJSON_GetObjectItem, str);
-
-    expect_function_call(__wrap_cJSON_Delete);
-
-    name = wdb_get_agent_name(id, NULL);
-
-    assert_string_equal("agent1", name);
-
-    __real_cJSON_Delete(root);
-    os_free(name);
-}
-
-void test_wdb_get_agent_name_not_found(void **state) {
-    cJSON *root = NULL;
-    cJSON *row = NULL;
-    cJSON *str = NULL;
-    int id = 1;
-    char *name = NULL;
-
-    root = __real_cJSON_CreateArray();
-    __real_cJSON_AddItemToArray(root, row);
-
-    // Calling Wazuh DB
-    will_return(__wrap_wdbc_query_parse_json, 0);
-    will_return(__wrap_wdbc_query_parse_json, root);
-
-    // Getting JSON data
-    will_return(__wrap_cJSON_GetObjectItem, str);
-
-    expect_function_call(__wrap_cJSON_Delete);
-
-    name = wdb_get_agent_name(id, NULL);
-
-    assert_string_equal("", name);
-
-    __real_cJSON_Delete(root);
-    os_free(name);
-}
-
 /* Tests wdb_remove_agent */
 
 void test_wdb_remove_agent_remove_db_error(void **state)
@@ -1876,6 +1730,62 @@ void test_wdb_remove_agent_success(void **state)
     assert_int_equal(OS_SUCCESS, ret);
 }
 
+/* Tests wdb_commit_global */
+
+void test_wdb_commit_global_success(void **state)
+{
+    // What authd waits for before it forgets a journaled identity transition (issue #39078, H03).
+    char *query_str = "global commit";
+    const char *response = "ok";
+
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, query_str);
+    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
+    will_return(__wrap_wdbc_query_ex, response);
+    will_return(__wrap_wdbc_query_ex, OS_SUCCESS);
+
+    expect_any(__wrap_wdbc_parse_result, result);
+    will_return(__wrap_wdbc_parse_result, WDBC_OK);
+
+    assert_int_equal(OS_SUCCESS, wdb_commit_global(NULL));
+}
+
+void test_wdb_commit_global_error_result(void **state)
+{
+    // `err` here means the transaction is NOT committed, so the caller must keep its journal.
+    char *query_str = "global commit";
+    const char *response = "err Cannot end transaction";
+
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, query_str);
+    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
+    will_return(__wrap_wdbc_query_ex, response);
+    will_return(__wrap_wdbc_query_ex, OS_SUCCESS);
+
+    expect_any(__wrap_wdbc_parse_result, result);
+    will_return(__wrap_wdbc_parse_result, WDBC_ERROR);
+    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Error reported in the result of the query");
+
+    assert_int_equal(OS_INVALID, wdb_commit_global(NULL));
+}
+
+void test_wdb_commit_global_error_socket(void **state)
+{
+    char *query_str = "global commit";
+    const char *response = "err";
+
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, query_str);
+    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
+    will_return(__wrap_wdbc_query_ex, response);
+    will_return(__wrap_wdbc_query_ex, OS_INVALID);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Error in the response from socket");
+    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global commit");
+
+    assert_int_equal(OS_INVALID, wdb_commit_global(NULL));
+}
+
 /* Tests wdb_get_agent_group */
 
 void test_wdb_get_agent_group_error_no_json_response(void **state) {
@@ -1921,113 +1831,6 @@ void test_wdb_get_agent_group_success(void **state) {
 
     __real_cJSON_Delete(root);
     os_free(name);
-}
-
-/* Tests wdb_find_agent */
-
-void test_wdb_find_agent_error_invalid_parameters(void **state)
-{
-    int ret = 0;
-    char *name = NULL;
-    char *ip = NULL;
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Empty agent name or ip when trying to get agent ID.");
-
-    ret = wdb_find_agent(name, ip, NULL);
-
-    assert_int_equal(OS_INVALID, ret);
-}
-
-void test_wdb_find_agent_error_json_input(void **state)
-{
-    int ret = 0;
-    char *name = "agent1";
-    char *ip = "any";
-
-    will_return(__wrap_cJSON_CreateObject, NULL);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Error creating data JSON for Wazuh DB.");
-
-    ret = wdb_find_agent(name, ip, NULL);
-
-    assert_int_equal(OS_INVALID, ret);
-}
-
-void test_wdb_find_agent_error_json_output(void **state)
-{
-    int ret = 0;
-    const char *name_str = "agent1";
-    const char *ip_str = "any";
-
-    const char *json_str = strdup("{\"name\":\"agent1\",\"ip\":\"any\"}");
-
-    will_return(__wrap_cJSON_CreateObject, 1);
-    will_return_always(__wrap_cJSON_AddStringToObject, 1);
-
-    // Adding data to JSON
-    expect_string(__wrap_cJSON_AddStringToObject, name, "name");
-    expect_string(__wrap_cJSON_AddStringToObject, string, name_str);
-    expect_string(__wrap_cJSON_AddStringToObject, name, "ip");
-    expect_string(__wrap_cJSON_AddStringToObject, string, ip_str);
-
-    // Printing JSON
-    will_return(__wrap_cJSON_PrintUnformatted, json_str);
-    expect_function_call(__wrap_cJSON_Delete);
-
-    // Calling Wazuh DB
-    will_return(__wrap_wdbc_query_parse_json, 0);
-    will_return(__wrap_wdbc_query_parse_json, NULL);
-
-    // Handling result
-    expect_string(__wrap__merror, formatted_msg, "Error querying Wazuh DB for agent ID.");
-
-    ret = wdb_find_agent(name_str, ip_str, NULL);
-
-    assert_int_equal(OS_INVALID, ret);
-}
-
-void test_wdb_find_agent_success(void **state)
-{
-    int ret = 0;
-    const char *name_str = "agent1";
-    const char *ip_str = "any";
-    cJSON *root = NULL;
-    cJSON *row = NULL;
-
-    const char *json_str = strdup("{\"name\":\"agent1\",\"ip\":\"any\"}");
-
-    root = __real_cJSON_CreateArray();
-    row = __real_cJSON_CreateObject();
-    __real_cJSON_AddNumberToObject(row, "id", 1);
-    __real_cJSON_AddItemToArray(root, row);
-
-    will_return(__wrap_cJSON_CreateObject, 1);
-    will_return_always(__wrap_cJSON_AddStringToObject, 1);
-
-    // Adding data to JSON
-    expect_string(__wrap_cJSON_AddStringToObject, name, "name");
-    expect_string(__wrap_cJSON_AddStringToObject, string, name_str);
-    expect_string(__wrap_cJSON_AddStringToObject, name, "ip");
-    expect_string(__wrap_cJSON_AddStringToObject, string, ip_str);
-
-    // Printing JSON
-    will_return(__wrap_cJSON_PrintUnformatted, json_str);
-    expect_function_call(__wrap_cJSON_Delete);
-
-    // Calling Wazuh DB
-    will_return(__wrap_wdbc_query_parse_json, 0);
-    will_return(__wrap_wdbc_query_parse_json, root);
-
-    // Getting JSON data
-    will_return(__wrap_cJSON_GetObjectItem, __real_cJSON_GetObjectItem(root->child, "id"));
-
-    expect_function_call(__wrap_cJSON_Delete);
-
-    ret = wdb_find_agent(name_str, ip_str, NULL);
-
-    assert_int_equal(1, ret);
-
-    __real_cJSON_Delete(root);
 }
 
 /* Tests wdb_get_all_agents_rbtree */
@@ -2157,6 +1960,86 @@ void test_wdb_find_group_success(void **state) {
 }
 
 /* Tests wdb_insert_group */
+
+/* A command that does not fit in its buffer is not sent */
+
+static char *too_long_name(void)
+{
+    char *name = NULL;
+
+    os_calloc(WDBQUERY_SIZE + 1, sizeof(char), name);
+    memset(name, 'g', WDBQUERY_SIZE);
+
+    return name;
+}
+
+void test_wdb_insert_group_too_long(void **state)
+{
+    char *name = too_long_name();
+
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'insert-agent-group' is too long to be sent.");
+
+    assert_int_equal(OS_INVALID, wdb_insert_group(name, NULL));
+
+    os_free(name);
+}
+
+void test_wdb_find_group_too_long(void **state)
+{
+    char *name = too_long_name();
+
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'find-group' is too long to be sent.");
+
+    assert_int_equal(OS_INVALID, wdb_find_group(name, NULL));
+
+    os_free(name);
+}
+
+void test_wdb_remove_group_db_too_long(void **state)
+{
+    char *name = too_long_name();
+
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'delete-group' is too long to be sent.");
+
+    assert_int_equal(OS_INVALID, wdb_remove_group_db(name, NULL));
+
+    os_free(name);
+}
+
+void test_wdb_update_agent_data_too_long(void **state)
+{
+    agent_info_data *agent_data = NULL;
+
+    os_calloc(1, sizeof(agent_info_data), agent_data);
+    agent_data->id = 1;
+    os_strdup("version", agent_data->version);
+    os_strdup("agentip", agent_data->agent_ip);
+    os_strdup("active", agent_data->connection_status);
+    os_strdup("syncreq", agent_data->sync_status);
+
+    will_return(__wrap_cJSON_CreateObject, 1);
+    will_return_always(__wrap_cJSON_AddNumberToObject, 1);
+    will_return_always(__wrap_cJSON_AddStringToObject, 1);
+    expect_string(__wrap_cJSON_AddNumberToObject, name, "id");
+    expect_value(__wrap_cJSON_AddNumberToObject, number, 1);
+    expect_string(__wrap_cJSON_AddStringToObject, name, "version");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "version");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "agent_ip");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "agentip");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "connection_status");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "active");
+    expect_string(__wrap_cJSON_AddStringToObject, name, "sync_status");
+    expect_string(__wrap_cJSON_AddStringToObject, string, "syncreq");
+
+    // The data printed is longer than a command can be
+    will_return(__wrap_cJSON_PrintUnformatted, too_long_name());
+    expect_string(__wrap__mwarn, formatted_msg, "Global DB query 'update-agent-data' is too long to be sent.");
+    expect_function_call(__wrap_cJSON_Delete);
+
+    assert_int_equal(OS_INVALID, wdb_update_agent_data(agent_data, NULL));
+
+    wdb_free_agent_info_data(agent_data);
+}
 
 void test_wdb_insert_group_error_socket(void **state)
 {
@@ -2401,7 +2284,7 @@ void test_wdb_update_groups_error_max_path(void **state) {
     will_return(__wrap_opendir, 0);
     will_return(__wrap_closedir, 0);
     will_return(__wrap_strerror, "error");
-    expect_string(__wrap__merror, formatted_msg, "Couldn't open directory 'etc/shared': error.");
+    expect_string(__wrap__merror, formatted_msg, "Couldn't open directory '" SHAREDCFG_DIR "': error.");
 
     wdb_update_groups(SHAREDCFG_DIR, NULL);
 
@@ -2486,7 +2369,7 @@ void test_wdb_update_groups_error_adding_new_groups(void **state) {
     // Adding new groups
     will_return(__wrap_opendir, 0);
     will_return(__wrap_strerror, "error");
-    expect_string(__wrap__merror, formatted_msg, "Couldn't open directory 'etc/shared': error.");
+    expect_string(__wrap__merror, formatted_msg, "Couldn't open directory '" SHAREDCFG_DIR "': error.");
 
     ret = wdb_update_groups(SHAREDCFG_DIR, NULL);
 
@@ -2528,7 +2411,7 @@ void test_wdb_update_groups_success(void **state) {
     will_return(__wrap_opendir, 1);
     will_return(__wrap_closedir, 0);
     will_return(__wrap_readdir, dir_ent);
-    expect_string(__wrap_IsDir, file, "etc/shared/test_group");
+    expect_string(__wrap_IsDir, file, SHAREDCFG_DIR "/test_group");
     will_return(__wrap_IsDir, 0);
 
     //// Call to wdb_find_group
@@ -2678,102 +2561,7 @@ void test_get_agent_date_added_success(void **state) {
     assert_int_equal(date_returned, date_add);
 }
 
-/* Tests wdb_reset_agents_connection */
-
-void test_wdb_reset_agents_connection_error_socket(void **state)
-{
-    int ret = 0;
-    const char *sync_status = "synced";
-    const char *query_str = "global reset-agents-connection synced";
-    const char *response = "err";
-
-    // Calling Wazuh DB
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, response);
-    will_return(__wrap_wdbc_query_ex, OS_INVALID);
-
-    // Handling result
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Error in the response from socket");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global reset-agents-connection synced");
-
-    ret = wdb_reset_agents_connection(sync_status, NULL);
-
-    assert_int_equal(OS_INVALID, ret);
-}
-
-void test_wdb_reset_agents_connection_error_sql_execution(void **state)
-{
-    int ret = 0;
-    const char *sync_status = "synced";
-    const char *query_str = "global reset-agents-connection synced";
-    const char *response = "err";
-
-    // Calling Wazuh DB
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, response);
-    will_return(__wrap_wdbc_query_ex, -100); // Returning any error
-
-    // Handling result
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot execute SQL query; err database queue/db/global.db");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: global reset-agents-connection synced");
-
-    ret = wdb_reset_agents_connection(sync_status, NULL);
-
-    assert_int_equal(OS_INVALID, ret);
-}
-
-void test_wdb_reset_agents_connection_error_result(void **state)
-{
-    int ret = 0;
-    const char *sync_status = "synced";
-    const char *query_str = "global reset-agents-connection synced";
-    const char *response = "err";
-
-    // Calling Wazuh DB
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, response);
-    will_return(__wrap_wdbc_query_ex, OS_SUCCESS);
-
-    // Parsing Wazuh DB result
-    expect_any(__wrap_wdbc_parse_result, result);
-    will_return(__wrap_wdbc_parse_result, WDBC_ERROR);
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Error reported in the result of the query");
-
-    ret = wdb_reset_agents_connection(sync_status, NULL);
-
-    assert_int_equal(OS_INVALID, ret);
-}
-
-void test_wdb_reset_agents_connection_success(void **state)
-{
-    int ret = 0;
-    const char *sync_status = "synced";
-    const char *query_str = "global reset-agents-connection synced";
-    const char *response = "ok";
-
-    // Calling Wazuh DB
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, response);
-    will_return(__wrap_wdbc_query_ex, OS_SUCCESS);
-
-    // Parsing Wazuh DB result
-    expect_any(__wrap_wdbc_parse_result, result);
-    will_return(__wrap_wdbc_parse_result, WDBC_OK);
-
-    ret = wdb_reset_agents_connection(sync_status, NULL);
-
-    assert_int_equal(OS_SUCCESS, ret);
-}
-
-/* Tests wdb_get_agents_by_connection_status */
+/* Tests wdb_get_agents_by_connection_status_from */
 
 void test_wdb_get_agents_by_connection_status_query_error(void **state)
 {
@@ -2787,27 +2575,7 @@ void test_wdb_get_agents_by_connection_status_query_error(void **state)
     will_return(__wrap_wdbc_query_ex, response);
     will_return(__wrap_wdbc_query_ex, OS_INVALID);
 
-    int *array = wdb_get_agents_by_connection_status("active", NULL);
-
-    assert_null(array);
-}
-
-void test_wdb_get_agents_ids_of_current_node_query_error(void **state)
-{
-    const char *query_str = "global get-agents-by-connection-status 0 active node01 -1";
-    const char *response = "err";
-    char *cluster_node_name = NULL;
-    cluster_node_name = strdup("node01");
-
-    // Calling Wazuh DB
-    will_return(__wrap_get_node_name, cluster_node_name);
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, response);
-    will_return(__wrap_wdbc_query_ex, OS_INVALID);
-
-    int *array = wdb_get_agents_ids_of_current_node("active", NULL, 0, -1);
+    int *array = wdb_get_agents_by_connection_status_from(0, "active", NULL);
 
     assert_null(array);
 }
@@ -2828,31 +2596,7 @@ void test_wdb_get_agents_by_connection_status_parse_error(void **state)
     expect_any(__wrap_wdbc_parse_result, result);
     will_return(__wrap_wdbc_parse_result, WDBC_ERROR);
 
-    int *array = wdb_get_agents_by_connection_status("active", NULL);
-
-    assert_null(array);
-}
-
-void test_wdb_get_agents_ids_of_current_node_parse_error(void **state)
-{
-    const char *query_str = "global get-agents-by-connection-status 0 active node01 -1";
-    const char *response = "err";
-    char *cluster_node_name = NULL;
-    cluster_node_name = strdup("node01");
-
-    // Calling Wazuh DB
-    will_return(__wrap_get_node_name, cluster_node_name);
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, response);
-    will_return(__wrap_wdbc_query_ex, OS_SUCCESS);
-
-    // Parsing Wazuh DB result
-    expect_any(__wrap_wdbc_parse_result, result);
-    will_return(__wrap_wdbc_parse_result, WDBC_ERROR);
-
-    int *array = wdb_get_agents_ids_of_current_node("active", NULL, 0, -1);
+    int *array = wdb_get_agents_by_connection_status_from(0, "active", NULL);
 
     assert_null(array);
 }
@@ -2885,57 +2629,7 @@ void test_wdb_get_agents_by_connection_status_success(void **state)
     will_return(__wrap_cJSON_GetObjectItem, id3);
     expect_function_call(__wrap_cJSON_Delete);
 
-    int *array = wdb_get_agents_by_connection_status("active", NULL);
-
-    assert_non_null(array);
-    assert_int_equal(1, array[0]);
-    assert_int_equal(2, array[1]);
-    assert_int_equal(3, array[2]);
-    assert_int_equal(-1, array[3]);
-
-    os_free(array);
-    __real_cJSON_Delete(test_json);
-    __real_cJSON_Delete(id1);
-    __real_cJSON_Delete(id2);
-    __real_cJSON_Delete(id3);
-
-    // Cleaning payload
-    set_payload = 0;
-    memset(test_payload, '\0', OS_MAXSTR);
-}
-
-void test_wdb_get_agents_ids_of_current_node_success(void **state)
-{
-    const char *query_str = "global get-agents-by-connection-status 0 active node01 -1";
-    char *cluster_node_name = NULL;
-    cluster_node_name = strdup("node01");
-
-    // Setting the payload
-    set_payload = 1;
-    strcpy(test_payload, "ok [{\"id\":1},{\"id\":2},{\"id\":3}]");
-    cJSON* test_json = __real_cJSON_Parse(test_payload+3);
-    cJSON* id1 = cJSON_CreateNumber(1);
-    cJSON* id2 = cJSON_CreateNumber(2);
-    cJSON* id3 = cJSON_CreateNumber(3);
-
-    // Calling Wazuh DB
-    will_return(__wrap_get_node_name, cluster_node_name);
-    expect_any(__wrap_wdbc_query_ex, *sock);
-    expect_string(__wrap_wdbc_query_ex, query, query_str);
-    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
-    will_return(__wrap_wdbc_query_ex, test_payload);
-    will_return(__wrap_wdbc_query_ex, OS_SUCCESS);
-
-    // Parsing Wazuh DB result
-    expect_any(__wrap_wdbc_parse_result, result);
-    will_return(__wrap_wdbc_parse_result, WDBC_OK);
-    will_return(__wrap_cJSON_Parse, test_json);
-    will_return(__wrap_cJSON_GetObjectItem, id1);
-    will_return(__wrap_cJSON_GetObjectItem, id2);
-    will_return(__wrap_cJSON_GetObjectItem, id3);
-    expect_function_call(__wrap_cJSON_Delete);
-
-    int *array = wdb_get_agents_ids_of_current_node("active", NULL, 0, -1);
+    int *array = wdb_get_agents_by_connection_status_from(0, "active", NULL);
 
     assert_non_null(array);
     assert_int_equal(1, array[0]);
@@ -3559,6 +3253,37 @@ void test_wdb_get_distinct_agent_groups_error_no_json_response(void **state) {
     assert_null(root);
 }
 
+static int teardown_wdb_global_helpers_clear_shutdown(void **state) {
+    w_shutdown_requested_set(false);
+    return teardown_wdb_global_helpers(state);
+}
+
+void test_wdb_get_distinct_agent_groups_error_while_shutting_down(void **state) {
+    cJSON *root = NULL;
+    const char *query_str = "global get-distinct-groups ";
+    const char *response = "err";
+
+    will_return(__wrap_cJSON_CreateArray, NULL);
+
+    // The query fails after the daemon took its termination signal: remoted's group refresh lands
+    // on a wazuh-db stopped in the same pass. The helper's own line follows the client's down to
+    // debug, otherwise the ERROR the client no longer writes would just reappear one layer up.
+    expect_any(__wrap_wdbc_query_ex, *sock);
+    expect_string(__wrap_wdbc_query_ex, query, query_str);
+    expect_value(__wrap_wdbc_query_ex, len, WDBOUTPUT_SIZE);
+    will_return(__wrap_wdbc_query_ex, response);
+    will_return(__wrap_wdbc_query_ex, OS_INVALID);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Error querying Wazuh DB to get agent's groups.");
+
+    expect_function_call(__wrap_cJSON_Delete);
+
+    w_shutdown_requested_set(true);
+    root = wdb_get_distinct_agent_groups(NULL);
+
+    assert_null(root);
+}
+
 void test_wdb_get_distinct_agent_groups_error_parse_chunk(void **state) {
     cJSON *root = NULL;
     const char *query_str = "global get-distinct-groups ";
@@ -3899,13 +3624,8 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_insert_agent_error_sql_execution, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_insert_agent_error_result, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_insert_agent_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_insert_agent_success_with_reenroll_secret, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_insert_agent_success_keep_date, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        /* Tests wdb_update_agent_name */
-        cmocka_unit_test_setup_teardown(test_wdb_update_agent_name_error_json, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_update_agent_name_error_socket, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_update_agent_name_error_sql_execution, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_update_agent_name_error_result, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_update_agent_name_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         /* Tests wdb_update_agent_data */
         cmocka_unit_test_setup_teardown(test_wdb_update_agent_data_invalid_data, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_update_agent_data_error_json, setup_wdb_global_helpers, teardown_wdb_global_helpers),
@@ -3922,6 +3642,10 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_update_agent_keepalive_error_sql_execution, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_update_agent_keepalive_error_result, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_update_agent_keepalive_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        /* Tests wdb_set_agent_credentials */
+        cmocka_unit_test_setup_teardown(test_wdb_set_agent_credentials_error_socket, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_set_agent_credentials_error_sql_execution, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_set_agent_credentials_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         /* Tests wdb_update_agent_connection_status */
         cmocka_unit_test_setup_teardown(test_wdb_update_agent_connection_status_error_json, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_update_agent_connection_status_error_socket, setup_wdb_global_helpers, teardown_wdb_global_helpers),
@@ -3934,24 +3658,19 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_update_agent_status_code_error_sql_execution, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_update_agent_status_code_error_result, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_update_agent_status_code_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        /* Tests wdb_get_agent_name */
-        cmocka_unit_test_setup_teardown(test_wdb_get_agent_name_error_no_json_response, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_get_agent_name_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_get_agent_name_not_found, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         /* Tests wdb_remove_agent */
         cmocka_unit_test_setup_teardown(test_wdb_remove_agent_remove_db_error, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_remove_agent_error_socket, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_remove_agent_error_sql_execution, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_remove_agent_error_result, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_remove_agent_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        /* Tests wdb_commit_global */
+        cmocka_unit_test_setup_teardown(test_wdb_commit_global_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_commit_global_error_result, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_commit_global_error_socket, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         /* Tests wdb_get_agent_group */
         cmocka_unit_test_setup_teardown(test_wdb_get_agent_group_error_no_json_response, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_get_agent_group_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        /* Tests wdb_find_agent */
-        cmocka_unit_test_setup_teardown(test_wdb_find_agent_error_invalid_parameters, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_find_agent_error_json_input, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_find_agent_error_json_output, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_find_agent_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         /* Tests wdb_get_all_agents_rbtree */
         cmocka_unit_test_setup_teardown(test_wdb_get_all_agents_rbtree_wdbc_query_error, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_get_all_agents_rbtree_wdbc_parse_error, setup_wdb_global_helpers, teardown_wdb_global_helpers),
@@ -3960,6 +3679,11 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_find_group_error_no_json_response, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_find_group_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         /* Tests wdb_insert_group */
+        /* A command that does not fit */
+        cmocka_unit_test_setup_teardown(test_wdb_insert_group_too_long, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_find_group_too_long, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_remove_group_db_too_long, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_update_agent_data_too_long, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_insert_group_error_socket, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_insert_group_error_sql_execution, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_insert_group_error_result, setup_wdb_global_helpers, teardown_wdb_global_helpers),
@@ -3983,19 +3707,10 @@ int main()
         cmocka_unit_test_setup_teardown(test_get_agent_date_added_error_no_date, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_get_agent_date_added_error_invalid_date, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_get_agent_date_added_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        /* Tests wdb_reset_agents_connection */
-        cmocka_unit_test_setup_teardown(test_wdb_reset_agents_connection_error_socket, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_reset_agents_connection_error_sql_execution, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_reset_agents_connection_error_result, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_reset_agents_connection_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        /* Tests wdb_get_agents_by_connection_status */
+        /* Tests wdb_get_agents_by_connection_status_from */
         cmocka_unit_test_setup_teardown(test_wdb_get_agents_by_connection_status_query_error, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_get_agents_by_connection_status_parse_error, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_get_agents_by_connection_status_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        /* Tests wdb_get_agents_ids_of_current_node */
-        cmocka_unit_test_setup_teardown(test_wdb_get_agents_ids_of_current_node_query_error, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_get_agents_ids_of_current_node_parse_error, setup_wdb_global_helpers, teardown_wdb_global_helpers),
-        cmocka_unit_test_setup_teardown(test_wdb_get_agents_ids_of_current_node_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         /* Tests wdb_disconnect_agents */
         cmocka_unit_test_setup_teardown(test_wdb_disconnect_agents_wdbc_query_error, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_disconnect_agents_wdbc_parse_error, setup_wdb_global_helpers, teardown_wdb_global_helpers),
@@ -4018,6 +3733,7 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_set_agent_groups_socket_error, setup_wdb_global_helpers_add_agent, teardown_wdb_global_helpers_add_agent),
         /* Tests wdb_get_distinct_agent_groups */
         cmocka_unit_test_setup_teardown(test_wdb_get_distinct_agent_groups_error_no_json_response, setup_wdb_global_helpers, teardown_wdb_global_helpers),
+        cmocka_unit_test_setup_teardown(test_wdb_get_distinct_agent_groups_error_while_shutting_down, setup_wdb_global_helpers, teardown_wdb_global_helpers_clear_shutdown),
         cmocka_unit_test_setup_teardown(test_wdb_get_distinct_agent_groups_error_parse_chunk, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_get_distinct_agent_groups_success, setup_wdb_global_helpers, teardown_wdb_global_helpers),
         cmocka_unit_test_setup_teardown(test_wdb_get_distinct_agent_groups_success_due_ok, setup_wdb_global_helpers, teardown_wdb_global_helpers),

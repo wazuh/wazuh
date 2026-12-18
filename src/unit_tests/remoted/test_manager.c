@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -35,7 +35,7 @@
 #include "manager.c"
 
 int lookfor_agent_group(const char *agent_id, char *msg, char **r_group, int* wdb_sock);
-extern OSHash *agent_data_hash;
+void rem_reject_log_reset(void);
 
 /* Wrapper for get_cluster_name */
 char* __wrap_get_cluster_name(void) {
@@ -47,9 +47,68 @@ char* __wrap_get_node_name(void) {
     return mock_ptr_type(char *);
 }
 
+/* legacy_ar_conf_load() is reached by every c_files() test: it stays quiet (no ar.conf, so no 4.x
+ * sums are computed) unless a test sets mock_legacy_ar_conf_load. */
+static bool mock_legacy_ar_conf_load = false;
+
+int __wrap_legacy_ar_conf_load(const char *path, char **content, size_t *length, os_md5 sum, char *reason,
+                               size_t reason_size) {
+    if (!mock_legacy_ar_conf_load) {
+        *content = NULL;
+        *length = 0;
+        reason[0] = '\0';
+        return LEGACY_AR_CONF_ABSENT;
+    }
+
+    check_expected(path);
+
+    const char *mocked = mock_ptr_type(const char *);
+    *content = mocked ? strdup(mocked) : NULL;
+    *length = mocked ? strlen(mocked) : 0;
+    snprintf(sum, sizeof(os_md5), "%s", mock_ptr_type(const char *));
+    snprintf(reason, reason_size, "%s", mock_ptr_type(const char *));
+
+    return mock_type(int);
+}
+
+/* One mocked legacy_ar_conf_load() answer */
+static void will_load_ar_conf(const char *content, const char *sum, const char *reason, int state) {
+    expect_string(__wrap_legacy_ar_conf_load, path, LEGACY_AR_CONF_FILE);
+    will_return(__wrap_legacy_ar_conf_load, content);
+    will_return(__wrap_legacy_ar_conf_load, sum);
+    will_return(__wrap_legacy_ar_conf_load, reason);
+    will_return(__wrap_legacy_ar_conf_load, state);
+}
+
+int __wrap_legacy_merged_sum(const char *merged_path, __attribute__((unused)) const char *ar_conf,
+                             __attribute__((unused)) size_t ar_conf_length, os_md5 current, os_md5 legacy) {
+    check_expected(merged_path);
+
+    snprintf(current, sizeof(os_md5), "%s", mock_ptr_type(const char *));
+    snprintf(legacy, sizeof(os_md5), "%s", mock_ptr_type(const char *));
+
+    return mock_type(int);
+}
+
+static void reset_legacy_ar_conf(void) {
+    os_free(legacy_ar_conf);
+    legacy_ar_conf_len = 0;
+    memset(legacy_ar_conf_sum, 0, sizeof(os_md5));
+    legacy_ar_conf_state = LEGACY_AR_CONF_NOT_LOADED;
+    legacy_ar_conf_reason[0] = '\0';
+    mock_legacy_ar_conf_load = false;
+}
+
+static void set_legacy_ar_conf(const char *content, const char *sum) {
+    os_free(legacy_ar_conf);
+    legacy_ar_conf = strdup(content);
+    legacy_ar_conf_len = strlen(content);
+    snprintf(legacy_ar_conf_sum, sizeof(os_md5), "%s", sum);
+}
+
 /* tests */
 
-#define LONG_PATH "190-characters-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define LONG_PATH "214-characters-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 void keyentry_init(keyentry *key, char *name, char *id, char *ip, char *raw_key) {
     os_calloc(1, sizeof(os_ip), key->ip);
@@ -87,21 +146,18 @@ static void free_group_c_group(void *data) {
 }
 
 static int setup_globals(void ** state) {
-    agent_data_hash = __real_OSHash_Create();
     test_mode = 1;
 
     return 0;
 }
 
 static int setup_globals_no_test_mode(void ** state) {
-    agent_data_hash = __real_OSHash_Create();
     test_mode = 0;
 
     return 0;
 }
 
 static int teardown_globals(void ** state) {
-    __real_OSHash_Clean(agent_data_hash, agent_data_hash_cleaner);
     test_mode = 0;
 
     return 0;
@@ -119,33 +175,9 @@ static int teardown_test_mode(void ** state) {
     return 0;
 }
 
-static int setup_cluster_globals(void ** state) {
-    cluster_name = strdup("test_cluster");
-    node_name = strdup("test_node");
-    test_mode = 1;
-
-    return 0;
-}
-
-static int teardown_cluster_globals(void ** state) {
-    os_free(cluster_name);
-    os_free(node_name);
-    test_mode = 0;
-
-    return 0;
-}
-
-
 int __wrap_send_msg(const char *agent_id, const char *msg, ssize_t msg_length) {
     check_expected(agent_id);
     check_expected(msg);
-    return 0;
-}
-
-int __wrap_send_msg_with_key_control(const char *agent_id, const char *msg, ssize_t msg_length, bool skip_key_lock) {
-    check_expected(agent_id);
-    check_expected(msg);
-    check_expected(skip_key_lock);
     return 0;
 }
 
@@ -814,10 +846,10 @@ void test_c_group_no_changes(void **state)
     will_return(__wrap_fprintf, 0);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
     // End validate_shared_files function
 
     expect_value(__wrap_fclose, _File, (FILE *)1);
@@ -828,17 +860,17 @@ void test_c_group_no_changes(void **state)
     will_return(__wrap_OS_MD5_Str, "md5_test");
     will_return(__wrap_OS_MD5_Str, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/merged.mg");
     will_return(__wrap_stat, 0);
     will_return(__wrap_stat, 0);
 
@@ -867,7 +899,7 @@ void test_c_group_no_changes_disk(void **state)
     expect_function_call(__wrap_OSHash_Create);
     will_return(__wrap_OSHash_Create, (OSHash *)10);
 
-    expect_string(__wrap_wfopen, path, "etc/shared/test_default/merged.mg.tmp");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_string(__wrap_wfopen, mode, "w");
     will_return(__wrap_wfopen, (FILE *)1);
 
@@ -876,34 +908,34 @@ void test_c_group_no_changes_disk(void **state)
     will_return(__wrap_fprintf, 0);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
     // End validate_shared_files function
 
     expect_value(__wrap_fclose, _File, (FILE *)1);
     will_return(__wrap_fclose, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg.tmp");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_unlink, file, "etc/shared/test_default/merged.mg.tmp");
+    expect_string(__wrap_unlink, file, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     will_return(__wrap_unlink, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/merged.mg");
     will_return(__wrap_stat, 0);
     will_return(__wrap_stat, 0);
 
@@ -941,10 +973,10 @@ void test_c_group_changes(void **state)
     will_return(__wrap_fprintf, 0);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
     // End validate_shared_files function
 
     expect_value(__wrap_fclose, _File, (FILE *)1);
@@ -955,12 +987,12 @@ void test_c_group_changes(void **state)
     will_return(__wrap_OS_MD5_Str, "md5_test");
     will_return(__wrap_OS_MD5_Str, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test2");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_wfopen, path, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_string(__wrap_wfopen, mode, "w");
     will_return(__wrap_wfopen, (FILE *)2);
 
@@ -969,16 +1001,16 @@ void test_c_group_changes(void **state)
     expect_value(__wrap_fclose, _File, (FILE *)2);
     will_return(__wrap_fclose, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test2");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/merged.mg");
     will_return(__wrap_stat, 0);
     will_return(__wrap_stat, -1);
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to get entry attributes 'etc/shared/test_default/merged.mg'");
+    expect_string(__wrap__merror, formatted_msg, "Unable to get entry attributes '" SHAREDCFG_DIR "/test_default/merged.mg'");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
 
@@ -998,7 +1030,7 @@ void test_c_group_changes_disk(void **state)
     expect_function_call(__wrap_OSHash_Create);
     will_return(__wrap_OSHash_Create, (OSHash *)10);
 
-    expect_string(__wrap_wfopen, path, "etc/shared/test_default/merged.mg.tmp");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_string(__wrap_wfopen, mode, "w");
     will_return(__wrap_wfopen, (FILE *)1);
 
@@ -1007,39 +1039,39 @@ void test_c_group_changes_disk(void **state)
     will_return(__wrap_fprintf, 0);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
     // End validate_shared_files function
 
     expect_value(__wrap_fclose, _File, (FILE *)1);
     will_return(__wrap_fclose, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg.tmp");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test2");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_OS_MoveFile, src, "etc/shared/test_default/merged.mg.tmp");
-    expect_string(__wrap_OS_MoveFile, dst, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MoveFile, src, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
+    expect_string(__wrap_OS_MoveFile, dst, SHAREDCFG_DIR "/test_default/merged.mg");
     will_return(__wrap_OS_MoveFile, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test2");
     will_return(__wrap_OS_MD5_File, 0);
 
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/merged.mg");
     will_return(__wrap_stat, 0);
     will_return(__wrap_stat, -1);
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to get entry attributes 'etc/shared/test_default/merged.mg'");
+    expect_string(__wrap__merror, formatted_msg, "Unable to get entry attributes '" SHAREDCFG_DIR "/test_default/merged.mg'");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
 
@@ -1068,10 +1100,10 @@ void test_c_group_fail(void **state)
     will_return(__wrap_fprintf, 0);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
     // End validate_shared_files function
 
     expect_value(__wrap_fclose, _File, (FILE *)1);
@@ -1082,12 +1114,12 @@ void test_c_group_fail(void **state)
     will_return(__wrap_OS_MD5_Str, "md5_test");
     will_return(__wrap_OS_MD5_Str, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, -1);
 
-    expect_string(__wrap_wfopen, path, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_string(__wrap_wfopen, mode, "w");
     will_return(__wrap_wfopen, (FILE *)2);
 
@@ -1096,12 +1128,12 @@ void test_c_group_fail(void **state)
     expect_value(__wrap_fclose, _File, (FILE *)2);
     will_return(__wrap_fclose, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, -1);
 
-    expect_string(__wrap__merror, formatted_msg, "Accessing file 'etc/shared/test_default/merged.mg'");
+    expect_string(__wrap__merror, formatted_msg, "Accessing file '" SHAREDCFG_DIR "/test_default/merged.mg'");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
 
@@ -1121,7 +1153,7 @@ void test_c_group_fail_disk(void **state)
     expect_function_call(__wrap_OSHash_Create);
     will_return(__wrap_OSHash_Create, (OSHash *)10);
 
-    expect_string(__wrap_wfopen, path, "etc/shared/test_default/merged.mg.tmp");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_string(__wrap_wfopen, mode, "w");
     will_return(__wrap_wfopen, (FILE *)1);
 
@@ -1130,21 +1162,21 @@ void test_c_group_fail_disk(void **state)
     will_return(__wrap_fprintf, 0);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
     // End validate_shared_files function
 
     expect_value(__wrap_fclose, _File, (FILE *)1);
     will_return(__wrap_fclose, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg.tmp");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, -1);
 
-    expect_string(__wrap__merror, formatted_msg, "Accessing file 'etc/shared/test_default/merged.mg.tmp'");
+    expect_string(__wrap__merror, formatted_msg, "Accessing file '" SHAREDCFG_DIR "/test_default/merged.mg.tmp'");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
 
@@ -1173,10 +1205,10 @@ void test_c_group_invalid_share_file(void **state)
     will_return(__wrap_fprintf, 0);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
     // End validate_shared_files function
 
     expect_value(__wrap_fclose, _File, (FILE *)1);
@@ -1187,19 +1219,19 @@ void test_c_group_invalid_share_file(void **state)
     will_return(__wrap_OS_MD5_Str, "md5_test");
     will_return(__wrap_OS_MD5_Str, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, -1);
 
-    expect_string(__wrap_wfopen, path, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_string(__wrap_wfopen, mode, "w");
     errno = 0;
     will_return(__wrap_wfopen, NULL);
 
     will_return(__wrap_strerror, "No such file or directory");
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to open file: 'etc/shared/test_default/merged.mg' due to [(0)-(No such file or directory)].");
+    expect_string(__wrap__merror, formatted_msg, "Unable to open file: '" SHAREDCFG_DIR "/test_default/merged.mg' due to [(0)-(No such file or directory)].");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
 }
@@ -1229,11 +1261,11 @@ void test_c_group_append_file_error(void **state)
     files[0] = strdup("test-file");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf2 = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf2);
     will_return(__wrap_stat, 0);
 
@@ -1242,14 +1274,14 @@ void test_c_group_append_file_error(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     expect_value(__wrap_MergeAppendFile, finalfp, (FILE *)1);
-    expect_value(__wrap_MergeAppendFile, path_offset, 0x18);
+    expect_value(__wrap_MergeAppendFile, path_offset, sizeof(SHAREDCFG_DIR "/test_default/") - 1);
     will_return(__wrap_MergeAppendFile, 0);
     // End validate_shared_files function
 
@@ -1292,13 +1324,13 @@ void test_c_group_truncate_error_disk(void **state)
     expect_function_call(__wrap_OSHash_Create);
     will_return(__wrap_OSHash_Create, (OSHash *)10);
 
-    expect_string(__wrap_wfopen, path, "etc/shared/test_default/merged.mg.tmp");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg.tmp");
     expect_string(__wrap_wfopen, mode, "w");
     will_return(__wrap_wfopen, NULL);
 
     will_return(__wrap_strerror, "No such file or directory");
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to create merged file: 'etc/shared/test_default/merged.mg.tmp' due to [(0)-(No such file or directory)].");
+    expect_string(__wrap__merror, formatted_msg, "Unable to create merged file: '" SHAREDCFG_DIR "/test_default/merged.mg.tmp' due to [(0)-(No such file or directory)].");
 
     c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
 }
@@ -1330,12 +1362,85 @@ void test_c_multi_group_open_directory_fail(void **state)
 
     will_return(__wrap_strerror, "No such file or directory");
 
-    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: 'etc/shared': No such file or directory");
+    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: '" SHAREDCFG_DIR "': No such file or directory");
 
     c_multi_group(multi_group, &_f_time, &sum, hash_multigroup, true);
 
     os_free(hash_multigroup);
     os_free(multi_group);
+}
+
+/* A group of a multigroup that cannot be a directory name is left out; the others are copied. */
+void test_c_multi_group_invalid_group_is_skipped(void **state)
+{
+    char *multi_group = NULL;
+    OSHash *_f_time = (OSHash *)10;
+    os_md5 sum;
+    char *hash_multigroup = NULL;
+
+    os_strdup("..,multi_group_test", multi_group);
+    os_strdup("multi_group_hash", hash_multigroup);
+
+    expect_string(__wrap_cldir_ex_ignore, name, "var/multigroups/multi_group_hash");
+    will_return(__wrap_cldir_ex_ignore, 0);
+
+    rem_reject_log_reset();
+    expect_string(__wrap__mwarn, formatted_msg, "Invalid group name in a multigroup. Skipping it.");
+
+    will_return(__wrap_opendir, 1);
+
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/multi_group_test");
+    will_return(__wrap_wreaddir, NULL);
+    will_return(__wrap_closedir, 0);
+
+    expect_string(__wrap__mwarn, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/multi_group_test'. Group folder was deleted.");
+
+    /* Open the multi-group files and generate merged */
+    will_return(__wrap_opendir, 0);
+    will_return(__wrap_strerror, "No such file or directory");
+    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: 'var/multigroups': No such file or directory");
+
+    c_multi_group(multi_group, &_f_time, &sum, hash_multigroup, true);
+
+    os_free(hash_multigroup);
+    os_free(multi_group);
+}
+
+void test_rem_valid_group_names(void **state)
+{
+    char long_group[MAX_GROUP_NAME + 2];
+    memset(long_group, 'g', MAX_GROUP_NAME + 1);
+    long_group[MAX_GROUP_NAME + 1] = '\0';
+
+    assert_true(rem_valid_group_token("default", 7));
+    assert_true(rem_valid_group_token("Group_1.test-2", 14));
+    assert_true(rem_valid_group_token("...", 3));
+    assert_true(rem_valid_group_token(long_group, MAX_GROUP_NAME));
+    assert_false(rem_valid_group_token(long_group, MAX_GROUP_NAME + 1));
+    assert_false(rem_valid_group_token(NULL, 0));
+    assert_false(rem_valid_group_token("", 0));
+    assert_false(rem_valid_group_token(".", 1));
+    assert_false(rem_valid_group_token("..", 2));
+    assert_false(rem_valid_group_token("a/b", 3));
+    assert_false(rem_valid_group_token("a b", 3));
+    assert_false(rem_valid_group_token("a\nb", 3));
+
+    assert_true(rem_valid_group_list("group1,group2"));
+    assert_true(rem_valid_group_list("group1"));
+    assert_false(rem_valid_group_list(NULL));
+    assert_false(rem_valid_group_list("group1,"));
+    assert_false(rem_valid_group_list(",group1"));
+    assert_false(rem_valid_group_list("group1,,group2"));
+    assert_false(rem_valid_group_list("group1,../../etc"));
+    assert_false(rem_valid_group_list("group1,.."));
+
+    assert_true(rem_valid_group_hash("ef48b4cd"));
+    assert_true(rem_valid_group_hash("0123456789abcdefABCDEF0123456789"));
+    assert_false(rem_valid_group_hash("0123456789abcdefABCDEF01234567890"));
+    assert_false(rem_valid_group_hash(NULL));
+    assert_false(rem_valid_group_hash(""));
+    assert_false(rem_valid_group_hash("../ef48"));
+    assert_false(rem_valid_group_hash("ef48b4cg"));
 }
 
 void test_c_multi_group_call_copy_directory(void **state)
@@ -1353,11 +1458,11 @@ void test_c_multi_group_call_copy_directory(void **state)
 
     will_return(__wrap_opendir, 1);
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/multi_group_test");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/multi_group_test");
     will_return(__wrap_wreaddir, NULL);
     will_return(__wrap_closedir, 0);
 
-    expect_string(__wrap__mwarn, formatted_msg, "Could not open directory 'etc/shared/multi_group_test'. Group folder was deleted.");
+    expect_string(__wrap__mwarn, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/multi_group_test'. Group folder was deleted.");
 
     /* Open the multi-group files and generate merged */
     will_return(__wrap_opendir, 0);
@@ -1385,7 +1490,7 @@ void test_c_multi_group_read_dir_fail_no_entry(void **state)
 
     will_return(__wrap_opendir, 1);
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/multi_group_test");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/multi_group_test");
     will_return(__wrap_wreaddir, NULL);
 
     // Open the multi-group files and generate merged //
@@ -1427,16 +1532,16 @@ void test_c_multi_group_Ignore_hidden_files(void **state)
     os_strdup("ignore_file", files[3]);
     files[4] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/multi_group_test");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/multi_group_test");
     will_return(__wrap_wreaddir, files);
 
     will_return(__wrap_opendir, 0);
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/multi_group_test/file_2");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/multi_group_test/file_2");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_w_copy_file, src, "etc/shared/multi_group_test/file_2");
+    expect_string(__wrap_w_copy_file, src, SHAREDCFG_DIR "/multi_group_test/file_2");
     expect_string(__wrap_w_copy_file, dst, "var/multigroups/multi_group_hash/file_2");
     expect_value(__wrap_w_copy_file, mode, 0x63);
     expect_value(__wrap_w_copy_file, silent, 1);
@@ -1445,10 +1550,10 @@ void test_c_multi_group_Ignore_hidden_files(void **state)
     will_return(__wrap_opendir, 0);
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/multi_group_test/agent.conf");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/multi_group_test/agent.conf");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_w_copy_file, src, "etc/shared/multi_group_test/agent.conf");
+    expect_string(__wrap_w_copy_file, src, SHAREDCFG_DIR "/multi_group_test/agent.conf");
     expect_string(__wrap_w_copy_file, dst, "var/multigroups/multi_group_hash/agent.conf");
     expect_value(__wrap_w_copy_file, mode, 0x61);
     expect_value(__wrap_w_copy_file, silent, 1);
@@ -1461,7 +1566,7 @@ void test_c_multi_group_Ignore_hidden_files(void **state)
     will_return(__wrap_opendir, 0);
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/multi_group_test/ignore_file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/multi_group_test/ignore_file");
     will_return(__wrap_OSHash_Get, last_modify);
 
     // Open the multi-group files and generate merged //
@@ -1494,11 +1599,11 @@ void test_c_multi_group_subdir_fail(void **state)
     will_return(__wrap_opendir, 1);
 
     // Start copy_directory function
-    expect_string(__wrap_wreaddir, name, "etc/shared/multi_group_test");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/multi_group_test");
     will_return(__wrap_wreaddir, NULL);
 
     errno = 1;
-    expect_string(__wrap__mwarn, formatted_msg, "Could not open directory 'etc/shared/multi_group_test'. Group folder was deleted.");
+    expect_string(__wrap__mwarn, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/multi_group_test'. Group folder was deleted.");
 
     // End copy_directory function
 
@@ -1534,11 +1639,11 @@ void test_c_multi_group_call_c_group(void **state)
     will_return(__wrap_closedir, 0);
 
     // Start copy_directory function
-    expect_string(__wrap_wreaddir, name, "etc/shared/multi_group_test");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/multi_group_test");
     will_return(__wrap_wreaddir, NULL);
 
     errno = 1;
-    expect_string(__wrap__mwarn, formatted_msg, "Could not open directory 'etc/shared/multi_group_test'. Group folder was deleted.");
+    expect_string(__wrap__mwarn, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/multi_group_test'. Group folder was deleted.");
 
     // End copy_directory function
 
@@ -1911,7 +2016,7 @@ void test_process_deleted_multi_groups_delete(void **state)
     expect_any(__wrap_OS_SHA256_String, str);
     will_return(__wrap_OS_SHA256_String, "6e3a107738e7d0fc85241f04ed9686d37738e7d08086fb46e3a100fc85241f04");
 
-    expect_string(__wrap_rmdir_ex, name, "var/multigroups/6e3a1077");
+    expect_string(__wrap_rmdir_ex, name, "var/multigroups/6e3a107738e7d0fc85241f04ed9686d3");
     will_return(__wrap_rmdir_ex, 0);
 
     process_deleted_multi_groups(false);
@@ -2043,7 +2148,7 @@ void test_process_groups_open_directory_fail(void **state)
     will_return(__wrap_opendir, 0);
 
     will_return(__wrap_strerror, "No such file or directory");
-    expect_string(__wrap__mdebug1, formatted_msg, "Opening directory: 'etc/shared': No such file or directory");
+    expect_string(__wrap__mdebug1, formatted_msg, "Opening directory: '" SHAREDCFG_DIR "': No such file or directory");
 
     process_groups();
 }
@@ -2067,10 +2172,10 @@ void test_process_groups_subdir_null(void **state)
 
     will_return(__wrap_readdir, entry);
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test'");
 
     will_return(__wrap_readdir, NULL);
     will_return(__wrap_closedir, 0);
@@ -2131,7 +2236,7 @@ void test_process_groups_find_group_null(void **state)
 
     will_return(__wrap_readdir, entry);
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test");
     will_return(__wrap_wreaddir, subdir);
 
     expect_value(__wrap_OSHash_Get_ex, self, groups);
@@ -2156,10 +2261,10 @@ void test_process_groups_find_group_null(void **state)
     will_return(__wrap_fprintf, 0);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test'");
     // End validate_shared_files function
 
     expect_value(__wrap_fclose, _File, (FILE *)1);
@@ -2170,19 +2275,19 @@ void test_process_groups_find_group_null(void **state)
     will_return(__wrap_OS_MD5_Str, "md5_test");
     will_return(__wrap_OS_MD5_Str, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, -1);
 
-    expect_string(__wrap_wfopen, path, "etc/shared/test/merged.mg");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test/merged.mg");
     expect_string(__wrap_wfopen, mode, "w");
     errno = 0;
     will_return(__wrap_wfopen, NULL);
 
     will_return(__wrap_strerror, "No such file or directory");
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to open file: 'etc/shared/test/merged.mg' due to [(0)-(No such file or directory)].");
+    expect_string(__wrap__merror, formatted_msg, "Unable to open file: '" SHAREDCFG_DIR "/test/merged.mg' due to [(0)-(No such file or directory)].");
     // End c_group function
 
     will_return(__wrap_readdir, NULL);
@@ -2212,7 +2317,7 @@ void test_process_groups_find_group_changed(void **state)
 
     will_return(__wrap_readdir, entry);
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, subdir);
 
     expect_value(__wrap_OSHash_Get_ex, self, groups);
@@ -2224,13 +2329,13 @@ void test_process_groups_find_group_changed(void **state)
     will_return(__wrap_OSHash_Create, (OSHash *)10);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
     // End validate_shared_files function
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "1212121212121");
     will_return(__wrap_OS_MD5_File, -1);
@@ -2259,10 +2364,10 @@ void test_process_groups_find_group_changed(void **state)
     will_return(__wrap_fprintf, 0);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
     // End validate_shared_files function
 
     expect_value(__wrap_fclose, _File, (FILE *)1);
@@ -2273,19 +2378,19 @@ void test_process_groups_find_group_changed(void **state)
     will_return(__wrap_OS_MD5_Str, "md5_test");
     will_return(__wrap_OS_MD5_Str, 0);
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "md5_test");
     will_return(__wrap_OS_MD5_File, -1);
 
-    expect_string(__wrap_wfopen, path, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_wfopen, path, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_string(__wrap_wfopen, mode, "w");
     errno = 0;
     will_return(__wrap_wfopen, NULL);
 
     will_return(__wrap_strerror, "No such file or directory");
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to open file: 'etc/shared/test_default/merged.mg' due to [(0)-(No such file or directory)].");
+    expect_string(__wrap__merror, formatted_msg, "Unable to open file: '" SHAREDCFG_DIR "/test_default/merged.mg' due to [(0)-(No such file or directory)].");
     // End c_group function
 
     expect_string(__wrap__mdebug2, formatted_msg, "Group 'test_default' has changed.");
@@ -2323,7 +2428,7 @@ void test_process_groups_find_group_not_changed(void **state)
 
     will_return(__wrap_readdir, entry);
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, subdir);
 
     expect_value(__wrap_OSHash_Get_ex, self, groups);
@@ -2335,13 +2440,13 @@ void test_process_groups_find_group_not_changed(void **state)
     will_return(__wrap_OSHash_Create, (OSHash *)10);
 
     // Start validate_shared_files function
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
     // End validate_shared_files function
 
-    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_string(__wrap_OS_MD5_File, fname, SHAREDCFG_DIR "/test_default/merged.mg");
     expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
     will_return(__wrap_OS_MD5_File, "1212121212121");
     will_return(__wrap_OS_MD5_File, -1);
@@ -2391,6 +2496,25 @@ void test_process_multi_groups_single_group(void **state)
     cJSON* j_agent_info = cJSON_Parse("[{\"group\":\"group1\",\"group_hash\":\"ec282560\"}]");
 
     will_return(__wrap_wdb_get_distinct_agent_groups, j_agent_info);
+
+    expect_value(__wrap_OSHash_Begin, self, m_hash);
+    will_return(__wrap_OSHash_Begin, NULL);
+
+    process_multi_groups();
+}
+
+/* A multigroup whose hash or whose groups cannot be directory names is not taken: nothing is added
+ * to m_hash (no OSHash_Add_ex is expected), so no directory is made for it. */
+void test_process_multi_groups_invalid_values_are_skipped(void **state)
+{
+    cJSON* j_agent_info = cJSON_Parse("[[{\"group\":\"group1,group2\",\"group_hash\":\"../../tmp\"},"
+                                      "{\"group\":\"group1,../../etc\",\"group_hash\":\"ef48b4cd\"}]]");
+
+    will_return(__wrap_wdb_get_distinct_agent_groups, j_agent_info);
+
+    rem_reject_log_reset();
+    expect_string(__wrap__mwarn, formatted_msg, "Invalid multigroup or multigroup hash. Skipping it.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Invalid multigroup or multigroup hash. Skipping it.");
 
     expect_value(__wrap_OSHash_Begin, self, m_hash);
     will_return(__wrap_OSHash_Begin, NULL);
@@ -2566,7 +2690,7 @@ void test_process_multi_groups_find_multi_group_null(void **state)
 
     will_return(__wrap_opendir, 0);
     will_return(__wrap_strerror, "No such file or directory");
-    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: 'etc/shared': No such file or directory");
+    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: '" SHAREDCFG_DIR "': No such file or directory");
 
     expect_value(__wrap_OSHash_Next, self, m_hash);
     will_return(__wrap_OSHash_Next, NULL);
@@ -2630,7 +2754,7 @@ void test_process_multi_groups_group_changed(void **state)
 
     will_return(__wrap_opendir, 0);
     will_return(__wrap_strerror, "No such file or directory");
-    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: 'etc/shared': No such file or directory");
+    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: '" SHAREDCFG_DIR "': No such file or directory");
 
     expect_string(__wrap__mdebug2, formatted_msg, "Multigroup 'group1,group2' has changed.");
 
@@ -2709,7 +2833,7 @@ void test_process_multi_groups_changed_outside(void **state)
 
     will_return(__wrap_opendir, 0);
     will_return(__wrap_strerror, "No such file or directory");
-    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: 'etc/shared': No such file or directory");
+    expect_string(__wrap__mdebug2, formatted_msg, "Opening directory: '" SHAREDCFG_DIR "': No such file or directory");
 
     expect_string(__wrap__mdebug2, formatted_msg, "Multigroup 'group1,group2' was modified from outside, so it was regenerated.");
 
@@ -2805,7 +2929,7 @@ void test_c_files(void **state)
 
     will_return(__wrap_opendir, 0);
     will_return(__wrap_strerror, "No such file or directory");
-    expect_string(__wrap__mdebug1, formatted_msg, "Opening directory: 'etc/shared': No such file or directory");
+    expect_string(__wrap__mdebug1, formatted_msg, "Opening directory: '" SHAREDCFG_DIR "': No such file or directory");
 
     will_return(__wrap_wdb_get_distinct_agent_groups, NULL);
 
@@ -2836,12 +2960,12 @@ void test_validate_shared_files_files_null(void **state)
     FILE * finalfp = (FILE *)5;
     OSHash *_f_time = (OSHash *)10;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default'");
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_hidden_file(void **state)
@@ -2855,10 +2979,10 @@ void test_validate_shared_files_hidden_file(void **state)
     files[0] = strdup(".hidden_file");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_merged_file(void **state)
@@ -2872,10 +2996,10 @@ void test_validate_shared_files_merged_file(void **state)
     files[0] = strdup("merged.mg");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_max_path_size_warning(void **state)
@@ -2981,11 +3105,11 @@ void test_validate_shared_files_still_invalid(void **state)
     files[0] = strdup("test-file");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -2998,20 +3122,20 @@ void test_validate_shared_files_still_invalid(void **state)
     *last_modify = 10000;
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Get, last_modify);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 1);
 
     expect_any(__wrap_OSHash_Set, self);
-    expect_string(__wrap_OSHash_Set, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Set, key, SHAREDCFG_DIR "/test_default/test-file");
     expect_any(__wrap_OSHash_Set, data);
     will_return(__wrap_OSHash_Set, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "File 'etc/shared/test_default/test-file' modified but still invalid.");
+    expect_string(__wrap__mdebug1, formatted_msg, "File '" SHAREDCFG_DIR "/test_default/test-file' modified but still invalid.");
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 
     os_free(last_modify);
 }
@@ -3027,11 +3151,11 @@ void test_validate_shared_files_valid_now(void **state)
     files[0] = strdup("test-file");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -3044,26 +3168,26 @@ void test_validate_shared_files_valid_now(void **state)
     *last_modify = 10000;
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Get, last_modify);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     expect_any(__wrap_OSHash_Delete, self);
-    expect_string(__wrap_OSHash_Delete, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Delete, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Delete, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "File 'etc/shared/test_default/test-file' is valid after last modification.");
+    expect_string(__wrap__mdebug1, formatted_msg, "File '" SHAREDCFG_DIR "/test_default/test-file' is valid after last modification.");
 
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
-    expect_string(__wrap_OSHash_Add_ex, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Add_ex, 1);
 
     expect_any(__wrap__merror, formatted_msg);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_valid_file(void **state)
@@ -3077,11 +3201,11 @@ void test_validate_shared_files_valid_file(void **state)
     files[0] = strdup("test-file");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -3090,20 +3214,20 @@ void test_validate_shared_files_valid_file(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
-    expect_string(__wrap_OSHash_Add_ex, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Add_ex, 1);
 
     expect_any(__wrap__merror, formatted_msg);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_stat_error(void **state)
@@ -3118,18 +3242,18 @@ void test_validate_shared_files_stat_error(void **state)
     files[1] = strdup("test-file");
     files[2] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf_err = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/stat-error-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/stat-error-file");
     will_return(__wrap_stat, &stat_buf_err);
     will_return(__wrap_stat, -1);
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to get entry attributes 'etc/shared/test_default/stat-error-file'");
+    expect_string(__wrap__merror, formatted_msg, "Unable to get entry attributes '" SHAREDCFG_DIR "/test_default/stat-error-file'");
 
     struct stat stat_buf = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -3138,20 +3262,20 @@ void test_validate_shared_files_stat_error(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
-    expect_string(__wrap_OSHash_Add_ex, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Add_ex, 1);
 
     expect_any(__wrap__merror, formatted_msg);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_merge_file(void **state)
@@ -3165,11 +3289,11 @@ void test_validate_shared_files_merge_file(void **state)
     files[0] = strdup("test-file");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -3178,24 +3302,24 @@ void test_validate_shared_files_merge_file(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     expect_value(__wrap_MergeAppendFile, finalfp, finalfp);
-    expect_value(__wrap_MergeAppendFile, path_offset, 0x18);
+    expect_value(__wrap_MergeAppendFile, path_offset, sizeof(SHAREDCFG_DIR "/test_default/") - 1);
     will_return(__wrap_MergeAppendFile, 1);
 
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
-    expect_string(__wrap_OSHash_Add_ex, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Add_ex, 1);
 
     expect_any(__wrap__merror, formatted_msg);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, true, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, true, false, -1);
 }
 
 void test_validate_shared_files_merge_file_append_fail(void **state)
@@ -3209,11 +3333,11 @@ void test_validate_shared_files_merge_file_append_fail(void **state)
     files[0] = strdup("test-file");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -3222,17 +3346,17 @@ void test_validate_shared_files_merge_file_append_fail(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     expect_value(__wrap_MergeAppendFile, finalfp, finalfp);
-    expect_value(__wrap_MergeAppendFile, path_offset, 0x18);
+    expect_value(__wrap_MergeAppendFile, path_offset, sizeof(SHAREDCFG_DIR "/test_default/") - 1);
     will_return(__wrap_MergeAppendFile, 0);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, true, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, true, false, -1);
 }
 
 void test_validate_shared_files_fail_add(void **state)
@@ -3246,11 +3370,11 @@ void test_validate_shared_files_fail_add(void **state)
     files[0] = strdup("test-file");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -3259,18 +3383,18 @@ void test_validate_shared_files_fail_add(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 1);
 
-    expect_string(__wrap_OSHash_Add, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Add, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Add, 0);
 
-    expect_string(__wrap__merror, formatted_msg, "Unable to add file 'etc/shared/test_default/test-file' to hash table of invalid files.");
+    expect_string(__wrap__merror, formatted_msg, "Unable to add file '" SHAREDCFG_DIR "/test_default/test-file' to hash table of invalid files.");
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_subfolder_empty(void **state)
@@ -3284,20 +3408,20 @@ void test_validate_shared_files_subfolder_empty(void **state)
     files[0] = strdup("test-subfolder");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = 0040000 };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default/test-subfolder'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default/test-subfolder'");
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_subfolder_append_fail(void **state)
@@ -3315,19 +3439,19 @@ void test_validate_shared_files_subfolder_append_fail(void **state)
     files2[0] = strdup("test-file");
     files2[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = 0040000 };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_wreaddir, files2);
 
     struct stat stat_buf2 = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_stat, &stat_buf2);
     will_return(__wrap_stat, 0);
 
@@ -3336,17 +3460,17 @@ void test_validate_shared_files_subfolder_append_fail(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     expect_value(__wrap_MergeAppendFile, finalfp, finalfp);
-    expect_value(__wrap_MergeAppendFile, path_offset, 0x18);
+    expect_value(__wrap_MergeAppendFile, path_offset, sizeof(SHAREDCFG_DIR "/test_default/") - 1);
     will_return(__wrap_MergeAppendFile, 0);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, true, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, true, false, -1);
 }
 
 void test_validate_shared_files_valid_file_subfolder_empty(void **state)
@@ -3361,11 +3485,11 @@ void test_validate_shared_files_valid_file_subfolder_empty(void **state)
     files[1] = strdup("test-subfolder");
     files[2] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -3374,30 +3498,30 @@ void test_validate_shared_files_valid_file_subfolder_empty(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
-    expect_string(__wrap_OSHash_Add_ex, key, "etc/shared/test_default/test-file");
+    expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-file");
     will_return(__wrap_OSHash_Add_ex, 1);
 
     expect_any(__wrap__merror, formatted_msg);
 
     struct stat stat_buf_2 = { .st_mode = S_IFDIR };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_stat, &stat_buf_2);
     will_return(__wrap_stat, 0);
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_wreaddir, NULL);
 
-    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory 'etc/shared/test_default/test-subfolder'");
+    expect_string(__wrap__mdebug1, formatted_msg, "Could not open directory '" SHAREDCFG_DIR "/test_default/test-subfolder'");
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_subfolder_valid_file(void **state)
@@ -3411,11 +3535,11 @@ void test_validate_shared_files_subfolder_valid_file(void **state)
     files[0] = strdup("test-subfolder");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = S_IFDIR };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -3425,11 +3549,11 @@ void test_validate_shared_files_subfolder_valid_file(void **state)
     files2[0] = strdup("test-file");
     files2[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_wreaddir, files2);
 
     struct stat stat_buf_2 = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_stat, &stat_buf_2);
     will_return(__wrap_stat, 0);
 
@@ -3438,20 +3562,20 @@ void test_validate_shared_files_subfolder_valid_file(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
-    expect_string(__wrap_OSHash_Add_ex, key, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_OSHash_Add_ex, 1);
 
     expect_any(__wrap__merror, formatted_msg);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_valid_file_subfolder_valid_file(void **state)
@@ -3466,11 +3590,11 @@ void test_validate_shared_files_valid_file_subfolder_valid_file(void **state)
     files[1] = strdup("test-file-main-folder");
     files[2] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = S_IFDIR };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -3480,11 +3604,11 @@ void test_validate_shared_files_valid_file_subfolder_valid_file(void **state)
     files2[0] = strdup("test-file");
     files2[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_wreaddir, files2);
 
     struct stat stat_buf_2 = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_stat, &stat_buf_2);
     will_return(__wrap_stat, 0);
 
@@ -3493,21 +3617,21 @@ void test_validate_shared_files_valid_file_subfolder_valid_file(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
-    expect_string(__wrap_OSHash_Add_ex, key, "etc/shared/test_default/test-subfolder/test-file");
+    expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-subfolder/test-file");
     will_return(__wrap_OSHash_Add_ex, 1);
 
     expect_any(__wrap__merror, formatted_msg);
 
     struct stat stat_buf_3 = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-file-main-folder");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-file-main-folder");
     will_return(__wrap_stat, &stat_buf_3);
     will_return(__wrap_stat, 0);
 
@@ -3516,20 +3640,20 @@ void test_validate_shared_files_valid_file_subfolder_valid_file(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-file-main-folder");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-file-main-folder");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-file-main-folder");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-file-main-folder");
     will_return(__wrap_checkBinaryFile, 0);
 
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
-    expect_string(__wrap_OSHash_Add_ex, key, "etc/shared/test_default/test-file-main-folder");
+    expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-file-main-folder");
     will_return(__wrap_OSHash_Add_ex, 1);
 
     expect_any(__wrap__merror, formatted_msg);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_validate_shared_files_sub_subfolder_valid_file(void **state)
@@ -3543,11 +3667,11 @@ void test_validate_shared_files_sub_subfolder_valid_file(void **state)
     files[0] = strdup("test-subfolder");
     files[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default");
     will_return(__wrap_wreaddir, files);
 
     struct stat stat_buf = { .st_mode = S_IFDIR };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_stat, &stat_buf);
     will_return(__wrap_stat, 0);
 
@@ -3557,11 +3681,11 @@ void test_validate_shared_files_sub_subfolder_valid_file(void **state)
     files2[0] = strdup("test-subfolder2");
     files2[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default/test-subfolder");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default/test-subfolder");
     will_return(__wrap_wreaddir, files2);
 
     struct stat stat_buf_2 = { .st_mode = S_IFDIR };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder/test-subfolder2");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder/test-subfolder2");
     will_return(__wrap_stat, &stat_buf_2);
     will_return(__wrap_stat, 0);
 
@@ -3571,11 +3695,11 @@ void test_validate_shared_files_sub_subfolder_valid_file(void **state)
     files3[0] = strdup("test-file");
     files3[1] = NULL;
 
-    expect_string(__wrap_wreaddir, name, "etc/shared/test_default/test-subfolder/test-subfolder2");
+    expect_string(__wrap_wreaddir, name, SHAREDCFG_DIR "/test_default/test-subfolder/test-subfolder2");
     will_return(__wrap_wreaddir, files3);
 
     struct stat stat_buf_3 = { .st_mode = S_IFREG };
-    expect_string(__wrap_stat, __file, "etc/shared/test_default/test-subfolder/test-subfolder2/test-file");
+    expect_string(__wrap_stat, __file, SHAREDCFG_DIR "/test_default/test-subfolder/test-subfolder2/test-file");
     will_return(__wrap_stat, &stat_buf_3);
     will_return(__wrap_stat, 0);
 
@@ -3584,20 +3708,20 @@ void test_validate_shared_files_sub_subfolder_valid_file(void **state)
     invalid_files = OSHash_Create();
 
     expect_any(__wrap_OSHash_Get, self);
-    expect_string(__wrap_OSHash_Get, key, "etc/shared/test_default/test-subfolder/test-subfolder2/test-file");
+    expect_string(__wrap_OSHash_Get, key, SHAREDCFG_DIR "/test_default/test-subfolder/test-subfolder2/test-file");
     will_return(__wrap_OSHash_Get, NULL);
 
-    expect_string(__wrap_checkBinaryFile, f_name, "etc/shared/test_default/test-subfolder/test-subfolder2/test-file");
+    expect_string(__wrap_checkBinaryFile, f_name, SHAREDCFG_DIR "/test_default/test-subfolder/test-subfolder2/test-file");
     will_return(__wrap_checkBinaryFile, 0);
 
     OSHash_Add_ex_check_data = 0;
     expect_value(__wrap_OSHash_Add_ex, self, (OSHash *)10);
-    expect_string(__wrap_OSHash_Add_ex, key, "etc/shared/test_default/test-subfolder/test-subfolder2/test-file");
+    expect_string(__wrap_OSHash_Add_ex, key, SHAREDCFG_DIR "/test_default/test-subfolder/test-subfolder2/test-file");
     will_return(__wrap_OSHash_Add_ex, 1);
 
     expect_any(__wrap__merror, formatted_msg);
 
-    validate_shared_files("etc/shared/test_default", finalfp, &_f_time, false, false, -1);
+    validate_shared_files(SHAREDCFG_DIR "/test_default", finalfp, &_f_time, false, false, -1);
 }
 
 void test_copy_directory_files_null(void **state)
@@ -4029,19 +4153,22 @@ void test_validate_control_msg_hc_request_success(void** state)
     size_t msg_length = strlen(r_msg);
     char* cleaned_msg = NULL;
     int is_startup = 99, is_shutdown = 99;
+    bool send_ack = true;
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
+    expect_string(__wrap_req_save, agent_id, "001");
     expect_string(__wrap_req_save, counter, "5");
     expect_string(__wrap_req_save, buffer, "test_payload");
     expect_value(__wrap_req_save, length, 12);
     will_return(__wrap_req_save, 0);
 
-    expect_string(__wrap_rem_inc_recv_ctrl_request, agent_id, "001");
+    expect_function_call(__wrap_rem_inc_recv_ctrl_request);
 
-    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
+    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
 
     assert_int_equal(result, 0); // Should not be queued
+    assert_false(send_ack);
     assert_int_equal(is_startup, 0);
     assert_int_equal(is_shutdown, 0);
     assert_null(cleaned_msg);
@@ -4057,15 +4184,18 @@ void test_validate_control_msg_hc_request_error(void** state)
     size_t msg_length = strlen(r_msg);
     char* cleaned_msg = NULL;
     int is_startup = 0, is_shutdown = 0;
+    bool send_ack = true;
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
-    expect_string(__wrap__merror, formatted_msg, "Request control format error.");
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
+    expect_string(__wrap__mwarn, formatted_msg, "Request control format error from agent ID '001'.");
     expect_string(__wrap__mdebug2, formatted_msg, "r_msg = \"req \"");
 
-    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
+    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
 
     assert_int_equal(result, -1); // Error
+    assert_false(send_ack);
     assert_int_equal(is_startup, 0);
     assert_int_equal(is_shutdown, 0);
     assert_null(cleaned_msg);
@@ -4081,6 +4211,7 @@ void test_validate_control_msg_shutdown_success(void** state)
     size_t msg_length = strlen(r_msg);
     char* cleaned_msg = NULL;
     int is_startup = 99, is_shutdown = 99;
+    bool send_ack = true;
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
     key.peer_info.ss_family = AF_INET;
@@ -4091,19 +4222,15 @@ void test_validate_control_msg_shutdown_success(void** state)
     will_return(__wrap_get_ipv4_string, "192.168.1.1");
 
     expect_string(__wrap__mdebug1, formatted_msg, "Agent agent1 sent HC_SHUTDOWN from '192.168.1.1'");
-    expect_string(__wrap_rem_inc_recv_ctrl_shutdown, agent_id, "001");
+    expect_function_call(__wrap_rem_inc_recv_ctrl_shutdown);
 
-    // Mock OSHash for agent_data_hash deletion
-    will_return(__wrap_OSHash_Delete_ex, NULL);
-    expect_string(__wrap_OSHash_Delete_ex, key, "001");
-    expect_value(__wrap_OSHash_Delete_ex, self, agent_data_hash);
+    // Expect mdebug1 to be called with OS_AG_STOPPED format
+    expect_string(__wrap__mdebug1, formatted_msg, "wazuh: Agent stopped: [001] (agent1).");
 
-    // Expect minfo to be called with OS_AG_STOPPED format
-    expect_string(__wrap__minfo, formatted_msg, "wazuh: Agent stopped: [001] (agent1).");
-
-    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
+    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
 
     assert_int_equal(result, 1); // Should be queued
+    assert_false(send_ack);
     assert_int_equal(is_startup, 0);
     assert_int_equal(is_shutdown, 1);
     assert_non_null(cleaned_msg);
@@ -4120,6 +4247,7 @@ void test_validate_control_msg_startup_success(void** state)
     size_t msg_length = strlen(r_msg);
     char* cleaned_msg = NULL;
     int is_startup = 99, is_shutdown = 99;
+    bool send_ack = true;
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
     key.peer_info.ss_family = AF_INET;
@@ -4136,11 +4264,12 @@ void test_validate_control_msg_startup_success(void** state)
     expect_value(__wrap_compare_wazuh_versions, compare_patch, false);
     will_return(__wrap_compare_wazuh_versions, -1);
 
-    expect_string(__wrap_rem_inc_recv_ctrl_startup, agent_id, "001");
+    expect_function_call(__wrap_rem_inc_recv_ctrl_startup);
 
-    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
+    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
 
     assert_int_equal(result, 1);
+    assert_false(send_ack);
     assert_int_equal(is_startup, 1);
     assert_int_equal(is_shutdown, 0);
     assert_non_null(cleaned_msg);
@@ -4157,19 +4286,17 @@ void test_validate_control_msg_keepalive_success(void** state)
     size_t msg_length = strlen(r_msg);
     char* cleaned_msg = NULL;
     int is_startup = 0, is_shutdown = 0;
+    bool send_ack = false;
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
-    expect_string(__wrap_rem_inc_recv_ctrl_keepalive, agent_id, "001");
-    expect_string(__wrap_send_msg_with_key_control, agent_id, "001");
-    expect_string(__wrap_send_msg_with_key_control, msg, "#!-agent ack ");
-    expect_value(__wrap_send_msg_with_key_control, skip_key_lock, true);
+    expect_function_call(__wrap_rem_inc_recv_ctrl_keepalive);
 
-    expect_string(__wrap_rem_inc_send_ack, agent_id, "001");
-
-    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
+    // The ACK is only requested here: the caller sends it once it releases the key lock
+    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
 
     assert_int_equal(result, 1); // Should be queued
+    assert_true(send_ack);
     assert_int_equal(is_startup, 0);
     assert_int_equal(is_shutdown, 0);
     assert_non_null(cleaned_msg);
@@ -4186,14 +4313,17 @@ void test_validate_control_msg_invalid_msg(void** state)
     size_t msg_length = strlen(r_msg);
     char* cleaned_msg = NULL;
     int is_startup = 0, is_shutdown = 0;
+    bool send_ack = true;
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     expect_string(__wrap__mwarn, formatted_msg, "Invalid message from agent: 'agent1' (001)");
 
-    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
+    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
 
     assert_int_equal(result, -1); // Error
+    assert_false(send_ack);
     assert_int_equal(is_startup, 0);
     assert_int_equal(is_shutdown, 0);
     assert_non_null(cleaned_msg);
@@ -4209,14 +4339,17 @@ void test_validate_control_msg_invalid_msg_2(void** state)
     size_t msg_length = strlen(r_msg);
     char* cleaned_msg = NULL;
     int is_startup = 0, is_shutdown = 0;
+    bool send_ack = true;
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
+    rem_reject_log_reset(); // the warning is throttled per reason: start from a quiet log
     expect_string(__wrap__mwarn, formatted_msg, "Invalid message from agent: 'agent1' (001)");
 
-    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
+    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
 
     assert_int_equal(result, -1); // Error
+    assert_false(send_ack);
     assert_int_equal(is_startup, 0);
     assert_int_equal(is_shutdown, 0);
     assert_non_null(cleaned_msg);
@@ -4232,6 +4365,7 @@ void test_validate_control_msg_invalid_agent_version(void** state)
     size_t msg_length = strlen(r_msg);
     char* cleaned_msg = NULL;
     int is_startup = 99, is_shutdown = 99;
+    bool send_ack = true;
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
@@ -4242,11 +4376,12 @@ void test_validate_control_msg_invalid_agent_version(void** state)
     expect_value(__wrap_compare_wazuh_versions, compare_patch, false);
     will_return(__wrap_compare_wazuh_versions, -1);
 
-    expect_string(__wrap_rem_inc_recv_ctrl_startup, agent_id, "001");
+    expect_function_call(__wrap_rem_inc_recv_ctrl_startup);
 
-    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
+    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
 
     assert_int_equal(result, 1); // We need to queue this message, for saving later
+    assert_false(send_ack);
     assert_int_equal(is_startup, 1);
     assert_non_null(cleaned_msg);
 
@@ -4264,17 +4399,19 @@ void test_validate_control_msg_get_agent_version_fail(void** state)
     size_t msg_length = strlen(r_msg);
     char* cleaned_msg = NULL;
     int is_startup = 99, is_shutdown = 99;
+    bool send_ack = true;
 
     keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
 
     expect_string(__wrap__mdebug1, formatted_msg, "Agent agent1 sent HC_STARTUP from ''");
-    expect_string(__wrap_rem_inc_recv_ctrl_startup, agent_id, "001");
+    expect_function_call(__wrap_rem_inc_recv_ctrl_startup);
 
-    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
+    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown, &send_ack);
 
     // We store the message for later processing, if the version cannot be retrieved
     // but we need to queue it for wazuh-manager-db processing
     assert_int_equal(result, 1);
+    assert_false(send_ack);
     assert_int_equal(is_startup, 1);
     assert_int_equal(is_shutdown, 0);
     assert_non_null(cleaned_msg);
@@ -4327,7 +4464,7 @@ void test_save_controlmsg_agent_invalid_version(void** state)
     expect_string(__wrap_send_msg, agent_id, "001");
     expect_string(__wrap_send_msg, msg, s_msg);
 
-    expect_string(__wrap_rem_inc_send_ack, agent_id, "001");
+    expect_function_call(__wrap_rem_inc_send_ack);
 
     save_controlmsg(&key, r_msg, &wdb_sock, &post_startup, is_startup, is_shutdown);
 
@@ -4363,7 +4500,7 @@ void test_save_controlmsg_get_agent_version_fail(void** state)
     will_return(__wrap_wdb_update_agent_status_code, OS_INVALID);
 
     expect_string(__wrap__mwarn, formatted_msg, "Unable to set status code for agent: '001'");
-    expect_string(__wrap_rem_inc_send_ack, agent_id, "001");
+    expect_function_call(__wrap_rem_inc_send_ack);
 
     save_controlmsg(&key, r_msg, &wdb_sock, &post_startup, is_startup, is_shutdown);
 
@@ -4494,6 +4631,10 @@ void test_save_controlmsg_update_msg_error_parsing(void** state)
 
     expect_string(__wrap__mdebug2, formatted_msg, "Agent '001' group is 'test_group'");
 
+    expect_string(__wrap_agent_meta_set_groups, agent_id_str, "001");
+    expect_string(__wrap_agent_meta_set_groups, groups_csv, "test_group");
+    will_return(__wrap_agent_meta_set_groups, 0);
+
     expect_value(__wrap_OSHash_Get_ex, self, groups);
     expect_string(__wrap_OSHash_Get_ex, key, "test_group");
     will_return(__wrap_OSHash_Get_ex, NULL);
@@ -4575,6 +4716,10 @@ void test_save_controlmsg_update_msg_unable_to_update_information(void** state)
 
     expect_string(__wrap__mdebug2, formatted_msg, "Agent '001' group is 'test_group'");
 
+    expect_string(__wrap_agent_meta_set_groups, agent_id_str, "001");
+    expect_string(__wrap_agent_meta_set_groups, groups_csv, "test_group");
+    will_return(__wrap_agent_meta_set_groups, 0);
+
     expect_value(__wrap_OSHash_Get_ex, self, groups);
     expect_string(__wrap_OSHash_Get_ex, key, "test_group");
     will_return(__wrap_OSHash_Get_ex, group);
@@ -4588,8 +4733,6 @@ void test_save_controlmsg_update_msg_unable_to_update_information(void** state)
     os_strdup("10.2.2.2", agent_data->agent_ip);
     os_strdup("version 4.3", agent_data->version);
     os_strdup("112358", agent_data->merged_sum);
-
-    os_strdup("NodeName", node_name);
 
     expect_string(__wrap_parse_agent_update_msg, msg, "valid message \n");
     will_return(__wrap_parse_agent_update_msg, agent_data);
@@ -4614,8 +4757,6 @@ void test_save_controlmsg_update_msg_unable_to_update_information(void** state)
     os_free(group);
 
     os_free(agent_data);
-
-    os_free(node_name);
 
     free_keyentry(&key);
     os_free(data->message);
@@ -4821,524 +4962,377 @@ void test_save_controlmsg_shutdown_wdb_fail(void **state)
 
     expect_string(__wrap__mwarn, formatted_msg, "Unable to set connection status as disconnected for agent: 001");
 
-    // will_return(__wrap_OSHash_Delete_ex, NULL);
-    // expect_string(__wrap_OSHash_Delete_ex, key, "001");
-    // expect_value(__wrap_OSHash_Delete_ex, self, agent_data_hash);
-
     save_controlmsg(&key, r_msg, &wdb_sock, &post_startup, is_startup, is_shutdown);
 
     free_keyentry(&key);
     os_free(message);
 }
 
-void test_save_controlmsg_json_keepalive_incomplete(void **state)
+/* refresh_legacy_ar_conf */
+
+void test_refresh_legacy_ar_conf_default(void **state)
+{
+    mock_legacy_ar_conf_load = true;
+
+    will_load_ar_conf("default ar.conf\n", "aaaa", "", LEGACY_AR_CONF_ABSENT);
+    expect_string(__wrap__mdebug1, formatted_msg, "4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "default ar.conf\n");
+    assert_int_equal(legacy_ar_conf_len, strlen("default ar.conf\n"));
+    assert_string_equal(legacy_ar_conf_sum, "aaaa");
+    assert_int_equal(legacy_ar_conf_state, LEGACY_AR_CONF_ABSENT);
+
+    /* Same content on the next scan: nothing is logged */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "", LEGACY_AR_CONF_ABSENT);
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf_sum, "aaaa");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_ar_conf_staged(void **state)
+{
+    mock_legacy_ar_conf_load = true;
+    set_legacy_ar_conf("default ar.conf\n", "aaaa");
+    legacy_ar_conf_state = LEGACY_AR_CONF_ABSENT;
+
+    will_load_ar_conf("staged ar.conf\n", "bbbb", "", LEGACY_AR_CONF_STAGED);
+    expect_string(__wrap__minfo, formatted_msg, "4.x agents' shared configuration is compared using '" LEGACY_AR_CONF_FILE "'.");
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "staged ar.conf\n");
+    assert_string_equal(legacy_ar_conf_sum, "bbbb");
+    assert_int_equal(legacy_ar_conf_state, LEGACY_AR_CONF_STAGED);
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_ar_conf_unusable_warns_once(void **state)
+{
+    mock_legacy_ar_conf_load = true;
+    set_legacy_ar_conf("staged ar.conf\n", "bbbb");
+    legacy_ar_conf_state = LEGACY_AR_CONF_STAGED;
+
+    /* The staged file becomes unreadable: one warning naming the reason */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "cannot open it: Permission denied (13)", LEGACY_AR_CONF_UNUSABLE);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Cannot use '" LEGACY_AR_CONF_FILE "': cannot open it: Permission denied (13). "
+                  "4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "default ar.conf\n");
+    assert_int_equal(legacy_ar_conf_state, LEGACY_AR_CONF_UNUSABLE);
+
+    /* Same reason on the next scan: nothing is logged */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "cannot open it: Permission denied (13)", LEGACY_AR_CONF_UNUSABLE);
+
+    refresh_legacy_ar_conf();
+
+    /* Another reason: warned again */
+    will_load_ar_conf("default ar.conf\n", "aaaa", "it is not a regular file", LEGACY_AR_CONF_UNUSABLE);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "Cannot use '" LEGACY_AR_CONF_FILE "': it is not a regular file. "
+                  "4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+
+    refresh_legacy_ar_conf();
+
+    /* Fixed: back to the staged file, with the info line */
+    will_load_ar_conf("staged ar.conf\n", "bbbb", "", LEGACY_AR_CONF_STAGED);
+    expect_string(__wrap__minfo, formatted_msg, "4.x agents' shared configuration is compared using '" LEGACY_AR_CONF_FILE "'.");
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "staged ar.conf\n");
+    assert_string_equal(legacy_ar_conf_reason, "");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_ar_conf_no_content_keeps_previous(void **state)
+{
+    mock_legacy_ar_conf_load = true;
+    set_legacy_ar_conf("default ar.conf\n", "aaaa");
+
+    will_load_ar_conf(NULL, "", "", LEGACY_AR_CONF_ABSENT);
+
+    refresh_legacy_ar_conf();
+
+    assert_string_equal(legacy_ar_conf, "default ar.conf\n");
+    assert_string_equal(legacy_ar_conf_sum, "aaaa");
+
+    reset_legacy_ar_conf();
+}
+
+/* refresh_legacy_merged_sum */
+
+void test_refresh_legacy_merged_sum_no_ar_conf(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    snprintf(group.legacy_merged_sum, sizeof(os_md5), "2222");
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "");
+    assert_string_equal(group.legacy_basis_sum, "");
+}
+
+void test_refresh_legacy_merged_sum_no_merged_sum(void **state)
+{
+    group_t group = {0};
+    snprintf(group.legacy_merged_sum, sizeof(os_md5), "2222");
+    set_legacy_ar_conf("ar\n", "aaaa");
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_merged_sum_computes(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    set_legacy_ar_conf("ar\n", "aaaa");
+
+    expect_string(__wrap_legacy_merged_sum, merged_path, SHAREDCFG_DIR "/default/merged.mg");
+    will_return(__wrap_legacy_merged_sum, "1111");
+    will_return(__wrap_legacy_merged_sum, "2222");
+    will_return(__wrap_legacy_merged_sum, 0);
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "2222");
+    assert_string_equal(group.legacy_basis_sum, "1111");
+    assert_string_equal(group.legacy_basis_ar_sum, "aaaa");
+
+    /* Neither merged.mg nor ar.conf changed: the file is not read again */
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "2222");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_merged_sum_multigroup(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    set_legacy_ar_conf("ar\n", "aaaa");
+
+    expect_string(__wrap_legacy_merged_sum, merged_path, MULTIGROUPS_DIR "/abcd1234/merged.mg");
+    will_return(__wrap_legacy_merged_sum, "1111");
+    will_return(__wrap_legacy_merged_sum, "3333");
+    will_return(__wrap_legacy_merged_sum, 0);
+
+    refresh_legacy_merged_sum(&group, MULTIGROUPS_DIR, "abcd1234");
+
+    assert_string_equal(group.legacy_merged_sum, "3333");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_merged_sum_ar_conf_changed(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    snprintf(group.legacy_merged_sum, sizeof(os_md5), "2222");
+    snprintf(group.legacy_basis_sum, sizeof(os_md5), "1111");
+    snprintf(group.legacy_basis_ar_sum, sizeof(os_md5), "aaaa");
+    set_legacy_ar_conf("staged\n", "bbbb");
+
+    expect_string(__wrap_legacy_merged_sum, merged_path, SHAREDCFG_DIR "/default/merged.mg");
+    will_return(__wrap_legacy_merged_sum, "1111");
+    will_return(__wrap_legacy_merged_sum, "4444");
+    will_return(__wrap_legacy_merged_sum, 0);
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "4444");
+    assert_string_equal(group.legacy_basis_ar_sum, "bbbb");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_merged_sum_file_replaced(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    snprintf(group.legacy_merged_sum, sizeof(os_md5), "2222");
+    set_legacy_ar_conf("ar\n", "aaaa");
+
+    expect_string(__wrap_legacy_merged_sum, merged_path, SHAREDCFG_DIR "/default/merged.mg");
+    will_return(__wrap_legacy_merged_sum, "9999");
+    will_return(__wrap_legacy_merged_sum, "8888");
+    will_return(__wrap_legacy_merged_sum, 0);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Could not compute the 4.x layout sum of '" SHAREDCFG_DIR "/default/merged.mg'.");
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "");
+    assert_string_equal(group.legacy_basis_sum, "");
+
+    reset_legacy_ar_conf();
+}
+
+void test_refresh_legacy_merged_sum_error(void **state)
+{
+    group_t group = {0};
+    snprintf(group.merged_sum, sizeof(os_md5), "1111");
+    set_legacy_ar_conf("ar\n", "aaaa");
+
+    expect_string(__wrap_legacy_merged_sum, merged_path, SHAREDCFG_DIR "/default/merged.mg");
+    will_return(__wrap_legacy_merged_sum, "");
+    will_return(__wrap_legacy_merged_sum, "");
+    will_return(__wrap_legacy_merged_sum, -1);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Could not compute the 4.x layout sum of '" SHAREDCFG_DIR "/default/merged.mg'.");
+
+    refresh_legacy_merged_sum(&group, SHAREDCFG_DIR, "default");
+
+    assert_string_equal(group.legacy_merged_sum, "");
+
+    reset_legacy_ar_conf();
+}
+
+/* save_controlmsg: a 4.x keepalive against a group's current and 4.x-layout sums */
+
+static void run_keepalive_against_group(const char *agent_sum, const char *group_legacy_sum, bool expect_push)
 {
     int wdb_sock = -1;
-    // Minimal/incomplete JSON keepalive without host metadata
-    char r_msg[OS_SIZE_512] = {0};
-    strcpy(r_msg, "{\"version\":\"1.0\",\"agent\":{\"merged_sum\":\"112359\"}}");
-
-    bool is_startup = false;
-    bool is_shutdown = false;
-    bool post_startup = true; // Simulating post_startup
+    char r_msg[OS_SIZE_128] = {0};
+    strcpy(r_msg, "valid message \n with enter");
+    bool post_startup = false;
 
     keyentry key;
-    keyentry_init(&key, "TEST_AGENT", "003", "172.18.0.5", "test_key");
+    keyentry_init(&key, "NEW_AGENT", "001", "192.168.1.1", "test_key");
 
     expect_function_call(__wrap_OSHash_Create);
     will_return(__wrap_OSHash_Create, 1);
     pending_data = OSHash_Create();
 
-    pending_data_t* data;
+    pending_data_t *data;
     os_calloc(1, sizeof(struct pending_data_t), data);
-    char* message = strdup("different message");
-    data->changed = false;
-    data->message = message;
-    memset(&data->merged_sum, 0, sizeof(os_md5));
-    snprintf(data->merged_sum, 7, "112359");
-
-    groups = (OSHash*)10;
-    multi_groups = (OSHash*)10;
+    data->message = strdup("different message");
 
     expect_function_call(__wrap_pthread_mutex_lock);
+
     expect_value(__wrap_OSHash_Get, self, pending_data);
-    expect_string(__wrap_OSHash_Get, key, "003");
+    expect_string(__wrap_OSHash_Get, key, "001");
     will_return(__wrap_OSHash_Get, data);
 
-    expect_string(__wrap__mdebug2, formatted_msg, "Processing JSON keepalive from agent '003'");
-    expect_string(__wrap__mdebug2, formatted_msg, "save_controlmsg(): inserting '{\"version\":\"1.0\",\"agent\":{\"merged_sum\":\"112359\"}}'");
+    expect_string(__wrap__mdebug2, formatted_msg, "save_controlmsg(): inserting 'valid message \n'");
 
-    char* group_name = NULL;
-    w_strdup("default", group_name);
-    expect_value(__wrap_wdb_get_agent_group, id, 3);
+    groups = (OSHash *)10;
+    multi_groups = (OSHash *)10;
+
+    group_t *group = NULL;
+    os_calloc(1, sizeof(group_t), group);
+    group->name = strdup("test_group");
+    snprintf(group->merged_sum, sizeof(os_md5), "%s", "5555");
+    if (group_legacy_sum) {
+        snprintf(group->legacy_merged_sum, sizeof(os_md5), "%s", group_legacy_sum);
+    }
+
+    expect_function_call(__wrap_pthread_mutex_lock);
+
+    char *group_name = NULL;
+    w_strdup("test_group", group_name);
+    expect_value(__wrap_wdb_get_agent_group, id, 1);
     will_return(__wrap_wdb_get_agent_group, group_name);
 
-    expect_string(__wrap__mdebug2, formatted_msg, "Agent '003' group is 'default'");
+    expect_string(__wrap__mdebug2, formatted_msg, "Agent '001' group is 'test_group'");
 
-    group_t* group = NULL;
-    os_calloc(1, sizeof(group_t), group);
-    group->name = strdup("default");
-    snprintf(group->merged_sum, 7, "112359");
+    expect_string(__wrap_agent_meta_set_groups, agent_id_str, "001");
+    expect_string(__wrap_agent_meta_set_groups, groups_csv, "test_group");
+    will_return(__wrap_agent_meta_set_groups, 0);
 
-    expect_function_call(__wrap_pthread_mutex_lock);
     expect_value(__wrap_OSHash_Get_ex, self, groups);
-    expect_string(__wrap_OSHash_Get_ex, key, "default");
+    expect_string(__wrap_OSHash_Get_ex, key, "test_group");
     will_return(__wrap_OSHash_Get_ex, group);
+
     expect_function_call(__wrap_pthread_mutex_unlock);
     expect_function_call(__wrap_pthread_mutex_unlock);
 
-    agent_info_data* agent_data;
+    agent_info_data *agent_data;
     os_calloc(1, sizeof(agent_info_data), agent_data);
-    agent_data->id = 3;
-    os_strdup("112359", agent_data->merged_sum);  // Match the group merged_sum
+    agent_data->id = 1;
+    os_strdup("v4.14.9", agent_data->version);
+    os_strdup(agent_sum, agent_data->merged_sum);
 
-    expect_string(__wrap_parse_json_keepalive, json_str, "{\"version\":\"1.0\",\"agent\":{\"merged_sum\":\"112359\"}}");
-    will_return(__wrap_parse_json_keepalive, agent_data);
-    will_return(__wrap_parse_json_keepalive, OS_SUCCESS);
-
-    // Expect incomplete keepalive debug message
-    expect_string(__wrap__mdebug1, formatted_msg, "Agent '003' sent incomplete keepalive, deferring cluster sync (syncreq) until complete metadata is received");
+    expect_string(__wrap_parse_agent_update_msg, msg, "valid message \n");
+    will_return(__wrap_parse_agent_update_msg, agent_data);
+    will_return(__wrap_parse_agent_update_msg, OS_SUCCESS);
 
     expect_function_call(__wrap_pthread_mutex_lock);
     expect_function_call(__wrap_pthread_mutex_unlock);
+
+    /* A queue of its own: the global one may still hold an earlier test's queue */
+    w_linked_queue_t *saved_queue = pending_queue;
+    os_calloc(1, sizeof(w_linked_queue_t), pending_queue);
+
+    if (expect_push) {
+        expect_any(__wrap_linked_queue_push_ex, queue);
+        expect_any(__wrap_linked_queue_push_ex, data);
+    }
 
     expect_any(__wrap_wdb_update_agent_data, agent_data);
     will_return(__wrap_wdb_update_agent_data, OS_SUCCESS);
 
-    os_strdup("worker1", node_name);
-    logr.worker_node = true;
+    save_controlmsg(&key, r_msg, &wdb_sock, &post_startup, false, false);
 
-    save_controlmsg(&key, r_msg, &wdb_sock, &post_startup, is_startup, is_shutdown);
+    assert_string_equal(data->merged_sum, "5555");
+    assert_string_equal(data->legacy_merged_sum, group_legacy_sum ? group_legacy_sum : "");
+    assert_int_equal(data->changed, expect_push ? 1 : 0);
 
-    // post_startup should still be true because keepalive was incomplete
-    assert_true(post_startup);
-
-    logr.worker_node = false;
-    os_free(node_name);
     os_free(group->name);
     os_free(group);
     os_free(agent_data);
+
+    /* Free what save_controlmsg() queued: each node and the agent id it carries */
+    w_linked_queue_node_t *node = pending_queue->first;
+    while (node) {
+        w_linked_queue_node_t *next = node->next;
+        os_free(node->data);
+        os_free(node);
+        node = next;
+    }
+    os_free(pending_queue);
+    pending_queue = saved_queue;
+
     free_keyentry(&key);
     os_free(data->message);
     os_free(data->group);
     os_free(data);
 }
 
-void test_save_controlmsg_json_keepalive_complete(void **state)
+void test_save_controlmsg_legacy_sum_matches_no_push(void **state)
 {
-    int wdb_sock = -1;
-    // Complete JSON keepalive with host metadata
-    char r_msg[OS_SIZE_1024] = {0};
-    strcpy(r_msg, "{\"version\":\"1.0\",\"agent\":{\"version\":\"v5.0.0\",\"merged_sum\":\"abc123\"},"
-                  "\"host\":{\"hostname\":\"wazuh-agent3\",\"os\":{\"name\":\"Ubuntu\"}}}");
-
-    bool is_startup = false;
-    bool is_shutdown = false;
-    bool post_startup = true; // Simulating post_startup after HC_STARTUP
-
-    keyentry key;
-    keyentry_init(&key, "TEST_AGENT", "003", "172.18.0.5", "test_key");
-
-    expect_function_call(__wrap_OSHash_Create);
-    will_return(__wrap_OSHash_Create, 1);
-    pending_data = OSHash_Create();
-
-    pending_data_t* data;
-    os_calloc(1, sizeof(struct pending_data_t), data);
-    char* message = strdup("different message");
-    data->changed = false;
-    data->message = message;
-    memset(&data->merged_sum, 0, sizeof(os_md5));
-    snprintf(data->merged_sum, 7, "abc123");
-
-    groups = (OSHash*)10;
-    multi_groups = (OSHash*)10;
-
-    expect_function_call(__wrap_pthread_mutex_lock);
-    expect_value(__wrap_OSHash_Get, self, pending_data);
-    expect_string(__wrap_OSHash_Get, key, "003");
-    will_return(__wrap_OSHash_Get, data);
-
-    expect_string(__wrap__mdebug2, formatted_msg, "Processing JSON keepalive from agent '003'");
-    expect_string(__wrap__mdebug2, formatted_msg, "save_controlmsg(): inserting '{\"version\":\"1.0\",\"agent\":{\"version\":\"v5.0.0\",\"merged_sum\":\"abc123\"},\"host\":{\"hostname\":\"wazuh-agent3\",\"os\":{\"name\":\"Ubuntu\"}}}'");
-
-    char* group_name = NULL;
-    w_strdup("default", group_name);
-    expect_value(__wrap_wdb_get_agent_group, id, 3);
-    will_return(__wrap_wdb_get_agent_group, group_name);
-
-    expect_string(__wrap__mdebug2, formatted_msg, "Agent '003' group is 'default'");
-
-    group_t* group = NULL;
-    os_calloc(1, sizeof(group_t), group);
-    group->name = strdup("default");
-    snprintf(group->merged_sum, 7, "abc123");
-
-    expect_function_call(__wrap_pthread_mutex_lock);
-    expect_value(__wrap_OSHash_Get_ex, self, groups);
-    expect_string(__wrap_OSHash_Get_ex, key, "default");
-    will_return(__wrap_OSHash_Get_ex, group);
-    expect_function_call(__wrap_pthread_mutex_unlock);
-    expect_function_call(__wrap_pthread_mutex_unlock);
-
-    agent_info_data* agent_data;
-    os_calloc(1, sizeof(agent_info_data), agent_data);
-    agent_data->id = 3;
-    os_strdup("v5.0.0", agent_data->version);
-    os_strdup("abc123", agent_data->merged_sum);
-
-    expect_string(__wrap_parse_json_keepalive, json_str, "{\"version\":\"1.0\",\"agent\":{\"version\":\"v5.0.0\",\"merged_sum\":\"abc123\"},\"host\":{\"hostname\":\"wazuh-agent3\",\"os\":{\"name\":\"Ubuntu\"}}}");
-    will_return(__wrap_parse_json_keepalive, agent_data);
-    will_return(__wrap_parse_json_keepalive, OS_SUCCESS);
-
-    expect_function_call(__wrap_pthread_mutex_lock);
-    expect_function_call(__wrap_pthread_mutex_unlock);
-
-    expect_any(__wrap_wdb_update_agent_data, agent_data);
-    will_return(__wrap_wdb_update_agent_data, OS_SUCCESS);
-
-    os_strdup("worker1", node_name);
-    logr.worker_node = true;
-
-    save_controlmsg(&key, r_msg, &wdb_sock, &post_startup, is_startup, is_shutdown);
-
-    // post_startup should be false because complete keepalive was processed
-    assert_false(post_startup);
-
-    logr.worker_node = false;
-    os_free(node_name);
-    os_free(group->name);
-    os_free(group);
-    os_free(agent_data);
-    free_keyentry(&key);
-    os_free(data->message);
-    os_free(data->group);
-    os_free(data);
+    run_keepalive_against_group("6666", "6666", false);
 }
 
-/* build_handshake_json tests */
-
-static void test_build_handshake_json_default_values(void **state) {
-    (void)state;
-    module_limits_t limits;
-    char *json_str = NULL;
-    cJSON *root = NULL;
-    cJSON *limits_obj = NULL;
-    cJSON *fim = NULL;
-    cJSON *syscollector = NULL;
-    cJSON *sca = NULL;
-    cJSON *cluster = NULL;
-
-    module_limits_init(&limits);
-
-    /* Pass NULL for agent_id to skip groups lookup */
-    json_str = build_handshake_json(&limits, NULL);
-
-    assert_non_null(json_str);
-
-    /* Parse and verify structure */
-    root = cJSON_Parse(json_str);
-    assert_non_null(root);
-
-    limits_obj = cJSON_GetObjectItem(root, "limits");
-    assert_non_null(limits_obj);
-
-    /* Verify FIM limits */
-    fim = cJSON_GetObjectItem(limits_obj, "fim");
-    assert_non_null(fim);
-    assert_int_equal(cJSON_GetObjectItem(fim, "file")->valueint, DEFAULT_FIM_FILE_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(fim, "registry_key")->valueint, DEFAULT_FIM_REGISTRY_KEY_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(fim, "registry_value")->valueint, DEFAULT_FIM_REGISTRY_VALUE_LIMIT);
-
-    /* Verify Syscollector limits */
-    syscollector = cJSON_GetObjectItem(limits_obj, "syscollector");
-    assert_non_null(syscollector);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "hotfixes")->valueint, DEFAULT_SYSCOLLECTOR_HOTFIXES_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "packages")->valueint, DEFAULT_SYSCOLLECTOR_PACKAGES_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "processes")->valueint, DEFAULT_SYSCOLLECTOR_PROCESSES_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "ports")->valueint, DEFAULT_SYSCOLLECTOR_PORTS_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "network_iface")->valueint, DEFAULT_SYSCOLLECTOR_NETWORK_IFACE_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "network_protocol")->valueint, DEFAULT_SYSCOLLECTOR_NETWORK_PROTO_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "network_address")->valueint, DEFAULT_SYSCOLLECTOR_NETWORK_ADDR_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "hardware")->valueint, DEFAULT_SYSCOLLECTOR_HARDWARE_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "os_info")->valueint, DEFAULT_SYSCOLLECTOR_OS_INFO_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "users")->valueint, DEFAULT_SYSCOLLECTOR_USERS_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "groups")->valueint, DEFAULT_SYSCOLLECTOR_GROUPS_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "services")->valueint, DEFAULT_SYSCOLLECTOR_SERVICES_LIMIT);
-    assert_int_equal(cJSON_GetObjectItem(syscollector, "browser_extensions")->valueint, DEFAULT_SYSCOLLECTOR_BROWSER_EXTENSIONS_LIMIT);
-
-    /* Verify SCA limits */
-    sca = cJSON_GetObjectItem(limits_obj, "sca");
-    assert_non_null(sca);
-    assert_int_equal(cJSON_GetObjectItem(sca, "checks")->valueint, DEFAULT_SCA_CHECKS_LIMIT);
-
-    /* Verify cluster_name uses default when get_cluster_name returns NULL */
-    cluster = cJSON_GetObjectItem(root, "cluster_name");
-    assert_non_null(cluster);
-    assert_string_equal(cluster->valuestring, DEFAULT_CLUSTER_NAME);
-
-    /* Verify cluster_node uses default when get_node_name returns NULL */
-    cJSON *cluster_node = cJSON_GetObjectItem(root, "cluster_node");
-    assert_non_null(cluster_node);
-    assert_string_equal(cluster_node->valuestring, DEFAULT_NODE_NAME);
-
-    cJSON_Delete(root);
-    os_free(json_str);
+void test_save_controlmsg_current_sum_matches_no_push(void **state)
+{
+    run_keepalive_against_group("5555", "6666", false);
 }
 
-static void test_build_handshake_json_custom_values(void **state) {
-    (void)state;
-    module_limits_t limits;
-    char *json_str = NULL;
-    cJSON *root = NULL;
-    cJSON *limits_obj = NULL;
-    cJSON *fim = NULL;
-    cJSON *sca = NULL;
-
-    module_limits_init(&limits);
-
-    /* Set custom values */
-    limits.fim.file = 200000;
-    limits.fim.registry_key = 150000;
-    limits.fim.registry_value = 100000;
-    limits.sca.checks = 20000;
-
-    /* Pass NULL for agent_id to skip groups lookup */
-    json_str = build_handshake_json(&limits, NULL);
-
-    assert_non_null(json_str);
-
-    /* Parse and verify structure */
-    root = cJSON_Parse(json_str);
-    assert_non_null(root);
-
-    limits_obj = cJSON_GetObjectItem(root, "limits");
-    assert_non_null(limits_obj);
-
-    /* Verify custom FIM limits */
-    fim = cJSON_GetObjectItem(limits_obj, "fim");
-    assert_non_null(fim);
-    assert_int_equal(cJSON_GetObjectItem(fim, "file")->valueint, 200000);
-    assert_int_equal(cJSON_GetObjectItem(fim, "registry_key")->valueint, 150000);
-    assert_int_equal(cJSON_GetObjectItem(fim, "registry_value")->valueint, 100000);
-
-    /* Verify custom SCA limits */
-    sca = cJSON_GetObjectItem(limits_obj, "sca");
-    assert_non_null(sca);
-    assert_int_equal(cJSON_GetObjectItem(sca, "checks")->valueint, 20000);
-
-    /* Verify custom cluster_name */
-    cJSON *cluster = cJSON_GetObjectItem(root, "cluster_name");
-    assert_non_null(cluster);
-    assert_string_equal(cluster->valuestring, "test_cluster");
-
-    /* Verify custom cluster_node */
-    cJSON *cluster_node = cJSON_GetObjectItem(root, "cluster_node");
-    assert_non_null(cluster_node);
-    assert_string_equal(cluster_node->valuestring, "test_node");
-
-    cJSON_Delete(root);
-    os_free(json_str);
+void test_save_controlmsg_no_sum_matches_push(void **state)
+{
+    run_keepalive_against_group("7777", "6666", true);
 }
 
-static void test_build_handshake_json_null_limits(void **state) {
-    (void)state;
-    char *json_str = NULL;
-
-    json_str = build_handshake_json(NULL, NULL);
-
-    assert_null(json_str);
+void test_save_controlmsg_no_legacy_sum_push(void **state)
+{
+    run_keepalive_against_group("6666", NULL, true);
 }
-
-static void test_build_handshake_json_verifies_structure(void **state) {
-    (void)state;
-    module_limits_t limits;
-    char *json_str = NULL;
-    cJSON *root = NULL;
-    cJSON *limits_obj = NULL;
-
-    module_limits_init(&limits);
-
-    /* Pass NULL for agent_id to skip groups lookup */
-    json_str = build_handshake_json(&limits, NULL);
-
-    assert_non_null(json_str);
-
-    /* Parse and verify complete structure */
-    root = cJSON_Parse(json_str);
-    assert_non_null(root);
-
-    /* Check top-level structure */
-    limits_obj = cJSON_GetObjectItem(root, "limits");
-    assert_non_null(limits_obj);
-    assert_true(cJSON_IsObject(limits_obj));
-
-    cJSON *cluster_name = cJSON_GetObjectItem(root, "cluster_name");
-    assert_non_null(cluster_name);
-    assert_true(cJSON_IsString(cluster_name));
-    assert_string_equal(cluster_name->valuestring, "test_cluster");
-
-    /* Verify cluster_node exists and is a string */
-    cJSON *cluster_node = cJSON_GetObjectItem(root, "cluster_node");
-    assert_non_null(cluster_node);
-    assert_true(cJSON_IsString(cluster_node));
-    assert_string_equal(cluster_node->valuestring, "test_node");
-
-    /* Check limits sub-objects exist and are objects */
-    cJSON *fim = cJSON_GetObjectItem(limits_obj, "fim");
-    assert_non_null(fim);
-    assert_true(cJSON_IsObject(fim));
-
-    cJSON *syscollector = cJSON_GetObjectItem(limits_obj, "syscollector");
-    assert_non_null(syscollector);
-    assert_true(cJSON_IsObject(syscollector));
-
-    cJSON *sca = cJSON_GetObjectItem(limits_obj, "sca");
-    assert_non_null(sca);
-    assert_true(cJSON_IsObject(sca));
-
-    cJSON_Delete(root);
-    os_free(json_str);
-}
-
-static void test_build_handshake_json_with_agent_groups(void **state) {
-    (void)state;
-    module_limits_t limits;
-    char *json_str = NULL;
-    cJSON *root = NULL;
-    cJSON *groups_array = NULL;
-
-    module_limits_init(&limits);
-
-    /* Mock wdb_get_agent_group to return multiple groups */
-    expect_value(__wrap_wdb_get_agent_group, id, 1);
-    will_return(__wrap_wdb_get_agent_group, strdup("group1,group2,group3"));
-
-    /* Pass agent_id to trigger groups lookup */
-    json_str = build_handshake_json(&limits, "001");
-
-    assert_non_null(json_str);
-
-    /* Parse and verify structure */
-    root = cJSON_Parse(json_str);
-    assert_non_null(root);
-
-    /* Verify agent_groups is an array with 3 elements */
-    groups_array = cJSON_GetObjectItem(root, "agent_groups");
-    assert_non_null(groups_array);
-    assert_true(cJSON_IsArray(groups_array));
-    assert_int_equal(cJSON_GetArraySize(groups_array), 3);
-
-    /* Verify each group */
-    assert_string_equal(cJSON_GetArrayItem(groups_array, 0)->valuestring, "group1");
-    assert_string_equal(cJSON_GetArrayItem(groups_array, 1)->valuestring, "group2");
-    assert_string_equal(cJSON_GetArrayItem(groups_array, 2)->valuestring, "group3");
-
-    cJSON_Delete(root);
-    os_free(json_str);
-}
-
-static void test_build_handshake_json_with_single_agent_group(void **state) {
-    (void)state;
-    module_limits_t limits;
-    char *json_str = NULL;
-    cJSON *root = NULL;
-    cJSON *groups_array = NULL;
-
-    module_limits_init(&limits);
-
-    /* Mock wdb_get_agent_group to return a single group (no comma) */
-    expect_value(__wrap_wdb_get_agent_group, id, 1);
-    will_return(__wrap_wdb_get_agent_group, strdup("default"));
-
-    /* Pass agent_id to trigger groups lookup */
-    json_str = build_handshake_json(&limits, "001");
-
-    assert_non_null(json_str);
-
-    /* Parse and verify structure */
-    root = cJSON_Parse(json_str);
-    assert_non_null(root);
-
-    /* Verify agent_groups is an array with 1 element */
-    groups_array = cJSON_GetObjectItem(root, "agent_groups");
-    assert_non_null(groups_array);
-    assert_true(cJSON_IsArray(groups_array));
-    assert_int_equal(cJSON_GetArraySize(groups_array), 1);
-
-    /* Verify the single group */
-    assert_string_equal(cJSON_GetArrayItem(groups_array, 0)->valuestring, "default");
-
-    cJSON_Delete(root);
-    os_free(json_str);
-}
-
-static void test_build_handshake_json_with_no_agent_groups(void **state) {
-    (void)state;
-    module_limits_t limits;
-    char *json_str = NULL;
-    cJSON *root = NULL;
-    cJSON *groups_array = NULL;
-
-    module_limits_init(&limits);
-
-    /* Mock wdb_get_agent_group to return NULL (no groups) */
-    expect_value(__wrap_wdb_get_agent_group, id, 1);
-    will_return(__wrap_wdb_get_agent_group, NULL);
-
-    /* Pass agent_id to trigger groups lookup */
-    json_str = build_handshake_json(&limits, "001");
-
-    assert_non_null(json_str);
-
-    /* Parse and verify structure */
-    root = cJSON_Parse(json_str);
-    assert_non_null(root);
-
-    /* Verify agent_groups field falls back to default */
-    groups_array = cJSON_GetObjectItem(root, "agent_groups");
-    assert_non_null(groups_array);
-    assert_true(cJSON_IsArray(groups_array));
-    assert_int_equal(cJSON_GetArraySize(groups_array), 1);
-    assert_string_equal(cJSON_GetArrayItem(groups_array, 0)->valuestring, "default");
-
-    cJSON_Delete(root);
-    os_free(json_str);
-}
-
-static void test_build_handshake_json_with_empty_agent_groups(void **state) {
-    (void)state;
-    module_limits_t limits;
-    char *json_str = NULL;
-    cJSON *root = NULL;
-    cJSON *groups_array = NULL;
-
-    module_limits_init(&limits);
-
-    /* Mock wdb_get_agent_group to return empty string */
-    expect_value(__wrap_wdb_get_agent_group, id, 1);
-    will_return(__wrap_wdb_get_agent_group, strdup(""));
-
-    /* Pass agent_id to trigger groups lookup */
-    json_str = build_handshake_json(&limits, "001");
-
-    assert_non_null(json_str);
-
-    /* Parse and verify structure */
-    root = cJSON_Parse(json_str);
-    assert_non_null(root);
-
-    /* Verify agent_groups field falls back to default */
-    groups_array = cJSON_GetObjectItem(root, "agent_groups");
-    assert_non_null(groups_array);
-    assert_true(cJSON_IsArray(groups_array));
-    assert_int_equal(cJSON_GetArraySize(groups_array), 1);
-    assert_string_equal(cJSON_GetArrayItem(groups_array, 0)->valuestring, "default");
-
-    cJSON_Delete(root);
-    os_free(json_str);
-}
-
 
 int main(void)
 {
@@ -5366,6 +5360,8 @@ int main(void)
         cmocka_unit_test(test_c_multi_group_hash_multigroup_null),
         cmocka_unit_test(test_c_multi_group_open_directory_fail),
         cmocka_unit_test(test_c_multi_group_call_copy_directory),
+        cmocka_unit_test(test_c_multi_group_invalid_group_is_skipped),
+        cmocka_unit_test(test_rem_valid_group_names),
         cmocka_unit_test(test_c_multi_group_read_dir_fail_no_entry),
         cmocka_unit_test(test_c_multi_group_Ignore_hidden_files),
         cmocka_unit_test(test_c_multi_group_subdir_fail),
@@ -5401,6 +5397,7 @@ int main(void)
         // Test process_multi_groups
         cmocka_unit_test(test_process_multi_groups_no_groups),
         cmocka_unit_test(test_process_multi_groups_single_group),
+        cmocka_unit_test(test_process_multi_groups_invalid_values_are_skipped),
         cmocka_unit_test(test_process_multi_groups_OSHash_Add_fail),
         cmocka_unit_test(test_process_multi_groups_OSHash_Add_fail_multi_chunk_empty_first),
         cmocka_unit_test(test_process_multi_groups_OSHash_Add_fail_multi_chunk_empty_second),
@@ -5468,17 +5465,23 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_save_controlmsg_startup, setup_globals, teardown_globals),
         cmocka_unit_test_setup_teardown(test_save_controlmsg_shutdown, setup_globals, teardown_globals),
         cmocka_unit_test_setup_teardown(test_save_controlmsg_shutdown_wdb_fail, setup_globals, teardown_globals),
-        cmocka_unit_test_setup_teardown(test_save_controlmsg_json_keepalive_incomplete, setup_globals, teardown_globals),
-        cmocka_unit_test_setup_teardown(test_save_controlmsg_json_keepalive_complete, setup_globals, teardown_globals),
-        // Tests build_handshake_json
-        cmocka_unit_test(test_build_handshake_json_default_values),
-        cmocka_unit_test_setup_teardown(test_build_handshake_json_custom_values, setup_cluster_globals, teardown_cluster_globals),
-        cmocka_unit_test_setup_teardown(test_build_handshake_json_null_limits, setup_cluster_globals, teardown_cluster_globals),
-        cmocka_unit_test_setup_teardown(test_build_handshake_json_verifies_structure, setup_cluster_globals, teardown_cluster_globals),
-        cmocka_unit_test_setup_teardown(test_build_handshake_json_with_agent_groups, setup_cluster_globals, teardown_cluster_globals),
-        cmocka_unit_test_setup_teardown(test_build_handshake_json_with_single_agent_group, setup_cluster_globals, teardown_cluster_globals),
-        cmocka_unit_test_setup_teardown(test_build_handshake_json_with_no_agent_groups, setup_cluster_globals, teardown_cluster_globals),
-        cmocka_unit_test_setup_teardown(test_build_handshake_json_with_empty_agent_groups, setup_cluster_globals, teardown_cluster_globals),
+        cmocka_unit_test_setup_teardown(test_save_controlmsg_legacy_sum_matches_no_push, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_save_controlmsg_current_sum_matches_no_push, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_save_controlmsg_no_sum_matches_push, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_save_controlmsg_no_legacy_sum_push, setup_test_mode, teardown_test_mode),
+        // Tests refresh_legacy_ar_conf
+        cmocka_unit_test(test_refresh_legacy_ar_conf_default),
+        cmocka_unit_test(test_refresh_legacy_ar_conf_staged),
+        cmocka_unit_test(test_refresh_legacy_ar_conf_unusable_warns_once),
+        cmocka_unit_test(test_refresh_legacy_ar_conf_no_content_keeps_previous),
+        // Tests refresh_legacy_merged_sum
+        cmocka_unit_test(test_refresh_legacy_merged_sum_no_ar_conf),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_no_merged_sum),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_computes),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_multigroup),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_ar_conf_changed),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_file_replaced),
+        cmocka_unit_test(test_refresh_legacy_merged_sum_error),
     };
     return cmocka_run_group_tests(tests, test_setup_group, test_teardown_group);
 }

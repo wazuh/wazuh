@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
 cmake_minimum_required(VERSION 3.12.4)
 
 project(utils_benchmark_test)
@@ -37,4 +38,5 @@ endif()
 
 add_test(NAME utils_benchmark_test COMMAND utils_benchmark_test)
 
-set_tests_properties(utils_benchmark_test PROPERTIES LABELS "utils")
+# A manual tool no lane runs: its own label keeps `ctest -L utils` from picking it up.
+set_tests_properties(utils_benchmark_test PROPERTIES LABELS "benchmark")

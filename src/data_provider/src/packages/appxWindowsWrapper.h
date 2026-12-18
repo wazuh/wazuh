@@ -1,6 +1,5 @@
 /* * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * January 23, 2022.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -8,6 +7,8 @@
  * Foundation.
  */
 #include <ctime>
+#include <map>
+#include <optional>
 #include <algorithm>
 #include <stdexcept>
 #include <string>
@@ -19,13 +20,20 @@
 #include "packagesWindowsParserHelper.h"
 #include "stringHelper.h"
 #include "sharedDefs.h"
+#include "filesystem_wrapper.hpp"
+#include "packagesWindows.h"
 
-constexpr auto APPLICATION_STORE_REGISTRY        {"SOFTWARE\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages"};
-constexpr auto APPLICATION_INSTALL_TIME_REGISTRY {"SOFTWARE\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Families"};
-constexpr auto APPLICATION_VENDOR_REGISTRY       {"SOFTWARE\\Classes"};
+/*
+ * The AppX keys live in the user classes hive (UsrClass.dat). When the user profile is loaded it
+ * is reachable as <sid>\SOFTWARE\Classes, otherwise the hive is mounted on its own, so the paths
+ * below are relative to the classes root.
+ */
+constexpr auto USER_CLASSES_REGISTRY             {"SOFTWARE\\Classes"};
+constexpr auto APPLICATION_STORE_REGISTRY        {"Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages"};
+constexpr auto APPLICATION_INSTALL_TIME_REGISTRY {"Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Families"};
 constexpr auto FILE_ASSOCIATIONS_REGISTRY        { "\\Capabilities\\FileAssociations" };
 constexpr auto URL_ASSOCIATIONS_REGISTRY         { "\\Capabilities\\URLAssociations" };
-constexpr auto CACHE_NAME_REGISTRY               { "SOFTWARE\\Classes\\Local Settings\\MrtCache" };
+constexpr auto CACHE_NAME_REGISTRY               { "Local Settings\\MrtCache" };
 constexpr auto STORE_APPLICATION_DATABASE        { "C:\\Program Files\\WindowsApps" };
 constexpr auto PYTHON_STORE_PACKAGE_PREFIX       { "PythonSoftwareFoundation.Python" };
 constexpr auto PYTHON_EXECUTABLE                 { "\\python.exe" };
@@ -48,17 +56,37 @@ struct AppxExeVersionReader
     }
 };
 
-template <typename TRegistry = Utils::Registry, typename TExeVersionReader = AppxExeVersionReader>
+/*
+ * @brief Measures the installed size of a Store package from its root folder.
+ */
+struct AppxDirectorySize
+{
+    static std::optional<std::uintmax_t> measure(const std::string& path)
+    {
+        return file_system::FileSystemWrapper().directory_size(path, PACKAGE_SIZE_MAX_ENTRIES, PACKAGE_SIZE_DEADLINE);
+    }
+};
+
+template <typename TRegistry = Utils::Registry, typename TExeVersionReader = AppxExeVersionReader, typename TDirectorySize = AppxDirectorySize>
 class TAppxWindowsWrapper final : public IPackageWrapper
 {
     public:
 
-        explicit TAppxWindowsWrapper(const HKEY key, const std::string& userId, const std::string& appName, const std::set<std::string>& cacheRegistry)
+        /*
+         * @param[in] key           Root key the classes root is relative to.
+         * @param[in] classesRoot   Path of the user classes root under key, empty if key is the classes root itself.
+         * @param[in] appName       Package full name.
+         * @param[in] cacheRegistry MrtCache subkeys of the user classes root.
+         * @param[in] sizeCache     Sizes already measured during this scan, by package root folder; nullptr to always measure.
+         */
+        explicit TAppxWindowsWrapper(const HKEY key, const std::string& classesRoot, const std::string& appName, const std::set<std::string>& cacheRegistry,
+                                     AppxSizeCache* sizeCache = nullptr)
             : m_key{ key },
-              m_userId{ userId },
+              m_classesPrefix{ classesRoot.empty() ? classesRoot : classesRoot + "\\" },
               m_appName{ appName },
               m_format{ "win" },
-              m_cacheReg{ cacheRegistry }
+              m_cacheReg{ cacheRegistry },
+              m_sizeCache{ sizeCache }
         {
             getInformationPackages();
         }
@@ -115,9 +143,9 @@ class TAppxWindowsWrapper final : public IPackageWrapper
             return UNKNOWN_VALUE;
         }
 
-        int64_t size() const override
+        std::optional<int64_t> size() const override
         {
-            return 0;
+            return m_size;
         }
 
         std::string vendor() const override
@@ -137,7 +165,7 @@ class TAppxWindowsWrapper final : public IPackageWrapper
 
     private:
         HKEY m_key;
-        std::string m_userId;
+        std::string m_classesPrefix;
         std::string m_appName;
         std::string m_format;
         std::string m_name;
@@ -147,10 +175,44 @@ class TAppxWindowsWrapper final : public IPackageWrapper
         std::string m_location;
         std::string m_installTime;
         std::set<std::string> m_cacheReg;
+        AppxSizeCache* m_sizeCache;
+        std::optional<int64_t> m_size;
+
+        /*
+         * @brief Measures the package root folder. Store packages publish no installed size, so
+         * the folder is walked; a walk that cannot establish a size leaves it unknown, never zero.
+         */
+        std::optional<int64_t> measureSize() const
+        {
+            if (m_sizeCache)
+            {
+                const auto cached { m_sizeCache->find(m_location) };
+
+                if (cached != m_sizeCache->end())
+                {
+                    return cached->second;
+                }
+            }
+
+            const auto measured { TDirectorySize::measure(m_location) };
+            std::optional<int64_t> size;
+
+            if (measured.has_value() && *measured > 0)
+            {
+                size = static_cast<int64_t>(*measured);
+            }
+
+            if (m_sizeCache)
+            {
+                m_sizeCache->emplace(m_location, size);
+            }
+
+            return size;
+        }
 
         bool isRegistryValid()
         {
-            TRegistry registry(m_key, m_userId + "\\" + APPLICATION_STORE_REGISTRY + "\\" + m_appName, KEY_READ | KEY_ENUMERATE_SUB_KEYS);
+            TRegistry registry(m_key, m_classesPrefix + APPLICATION_STORE_REGISTRY + "\\" + m_appName, KEY_READ | KEY_ENUMERATE_SUB_KEYS);
 
             return registry.enumerate().size() != 0;
         }
@@ -172,7 +234,7 @@ class TAppxWindowsWrapper final : public IPackageWrapper
 
                 if (fields.size() >= INDEX_COUNT)
                 {
-                    const TRegistry packageReg(m_key, m_userId + "\\" + APPLICATION_STORE_REGISTRY + "\\" + m_appName);
+                    const TRegistry packageReg(m_key, m_classesPrefix + APPLICATION_STORE_REGISTRY + "\\" + m_appName);
 
                     m_version = fields.at(INDEX_VERSION);
                     m_architecture = getArchitecture(fields.at(INDEX_ARCHITECTURE));
@@ -195,7 +257,8 @@ class TAppxWindowsWrapper final : public IPackageWrapper
                     m_version.clear();
                     m_location.clear();
                 }
-                else if (Utils::startsWith(fields.at(INDEX_NAME), PYTHON_STORE_PACKAGE_PREFIX))
+                else if (Utils::startsWith(fields.at(INDEX_NAME), PYTHON_STORE_PACKAGE_PREFIX) &&
+                         Utils::isLocalFixedPath(m_location))
                 {
                     /*
                      * The version taken from the package full name is the MSIX package revision,
@@ -212,6 +275,12 @@ class TAppxWindowsWrapper final : public IPackageWrapper
                     {
                         m_version = productVersion;
                     }
+                }
+
+                // Only a package that will be reported is worth walking, and only on a local fixed drive
+                if (!m_name.empty() && !m_location.empty() && Utils::isLocalFixedPath(m_location))
+                {
+                    m_size = measureSize();
                 }
             }
         }
@@ -268,11 +337,17 @@ class TAppxWindowsWrapper final : public IPackageWrapper
 
             try
             {
-                const TRegistry installTimeRegistry {TRegistry(m_key, m_userId + "\\" + APPLICATION_INSTALL_TIME_REGISTRY + "\\" + mainRegistry + "\\" + m_appName)};
+                const TRegistry installTimeRegistry {TRegistry(m_key, m_classesPrefix + APPLICATION_INSTALL_TIME_REGISTRY + "\\" + mainRegistry + "\\" + m_appName)};
 
                 if (installTimeRegistry.qword("InstallTime", value))
                 {
-                    installTime = Utils::buildTimestamp(value);
+                    // FILETIME is UTC.
+                    const auto installTimeISO8601 { Utils::timestampToISO8601(Utils::buildTimestamp(value), true) };
+
+                    if (!installTimeISO8601.empty())
+                    {
+                        installTime = installTimeISO8601;
+                    }
                 }
             }
             catch (...)
@@ -362,7 +437,7 @@ class TAppxWindowsWrapper final : public IPackageWrapper
                     for (const auto& folder : registry.enumerate())
                     {
                         std::string value;
-                        const TRegistry nameReg(m_key, m_userId  + "\\" + APPLICATION_STORE_REGISTRY + "\\" + m_appName + "\\" + folder + "\\Capabilities");
+                        const TRegistry nameReg(m_key, m_classesPrefix + APPLICATION_STORE_REGISTRY + "\\" + m_appName + "\\" + folder + "\\Capabilities");
 
                         if (nameReg.string("ApplicationName", value))
                         {
@@ -404,12 +479,12 @@ class TAppxWindowsWrapper final : public IPackageWrapper
             {
                 for (const auto& folder : registry.enumerate())
                 {
-                    const TRegistry fileReg(m_key, m_userId + "\\" + APPLICATION_STORE_REGISTRY + "\\" + m_appName + "\\" + folder + FILE_ASSOCIATIONS_REGISTRY, KEY_READ | KEY_QUERY_VALUE);
+                    const TRegistry fileReg(m_key, m_classesPrefix + APPLICATION_STORE_REGISTRY + "\\" + m_appName + "\\" + folder + FILE_ASSOCIATIONS_REGISTRY, KEY_READ | KEY_QUERY_VALUE);
                     vendor = searchPublisher(fileReg);
 
                     if (vendor.empty())
                     {
-                        const TRegistry urlReg(m_key, m_userId + "\\"  + APPLICATION_STORE_REGISTRY + "\\" + m_appName + "\\" + folder + URL_ASSOCIATIONS_REGISTRY, KEY_READ | KEY_QUERY_VALUE);
+                        const TRegistry urlReg(m_key, m_classesPrefix + APPLICATION_STORE_REGISTRY + "\\" + m_appName + "\\" + folder + URL_ASSOCIATIONS_REGISTRY, KEY_READ | KEY_QUERY_VALUE);
                         vendor = searchPublisher(urlReg);
                     }
 
@@ -457,7 +532,7 @@ class TAppxWindowsWrapper final : public IPackageWrapper
 
             if (!registry.empty())
             {
-                name = searchKeyOnSubRegistries(m_userId + "\\" + CACHE_NAME_REGISTRY + "\\" + registry, nameKey);
+                name = searchKeyOnSubRegistries(m_classesPrefix + CACHE_NAME_REGISTRY + "\\" + registry, nameKey);
             }
 
             return Utils::startsWith(name, PREFIX_LOCALIZATION) ? "" : name;
@@ -510,7 +585,7 @@ class TAppxWindowsWrapper final : public IPackageWrapper
                 std::string vendorRegistry;
 
                 registry.string(value, vendorRegistry);
-                const TRegistry pubRegistry(m_key, m_userId  + "\\" + APPLICATION_VENDOR_REGISTRY + "\\" + vendorRegistry + "\\Application");
+                const TRegistry pubRegistry(m_key, m_classesPrefix + vendorRegistry + "\\Application");
 
                 if (pubRegistry.string("ApplicationCompany", data))
                 {

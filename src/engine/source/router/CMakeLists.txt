@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Defs
 set(IFACE_DIR ${CMAKE_CURRENT_LIST_DIR}/interface)
 set(SRC_DIR ${CMAKE_CURRENT_LIST_DIR}/src)
@@ -85,6 +86,7 @@ if(ENGINE_BUILD_TEST)
         ${UNIT_SRC_DIR}/table_test.cpp
         ${UNIT_SRC_DIR}/orchestrator_test.cpp
         ${UNIT_SRC_DIR}/worker_test.cpp
+        ${UNIT_SRC_DIR}/logThrottle_test.cpp
     )
     target_include_directories(router_utest PRIVATE ${SRC_DIR})
     target_link_libraries(router_utest
@@ -99,5 +101,6 @@ if(ENGINE_BUILD_TEST)
         fastmetrics::mocks
         rawevtindexer::mocks
     )
-    gtest_discover_tests(router_utest router_ctest)
+    gtest_discover_tests(router_utest)
+    gtest_discover_tests(router_ctest)
 endif(ENGINE_BUILD_TEST)

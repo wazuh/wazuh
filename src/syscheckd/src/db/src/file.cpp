@@ -1,7 +1,6 @@
 /*
  * Wazuh Syscheck
- * Copyright (C) 2015, Wazuh Inc.
- * September 9, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -123,8 +122,25 @@ void DB::searchFile(const SearchData& data, std::function<void(const std::string
         std::string encodedPath = std::get<SEARCH_FIELD_PATH>(data);
         FIMDBCreator<OS_TYPE>::encodeString(encodedPath);
 
-        queryBuilder.rowFilter("WHERE path LIKE ?")
-        .rowFilterBindText(encodedPath);
+        // Callers pass "<path><separator>%": select every path that starts with "<path><separator>".
+        // The separator check keeps the range inside one directory and the incremented byte below 0xFF.
+        const auto size {encodedPath.size()};
+
+        if (size < 3 || '%' != encodedPath[size - 1] || ('/' != encodedPath[size - 2] && '\\' != encodedPath[size - 2]))
+        {
+            FIMDB::instance().logFunction(LOG_DEBUG, "Path search ignored, the value does not end in a separator and '%': " + std::get<SEARCH_FIELD_PATH>(data));
+            return;
+        }
+
+        encodedPath.pop_back();
+
+        // Range scan: the upper bound is the prefix with its last byte (the separator) incremented.
+        auto upperBound { encodedPath };
+        ++upperBound.back();
+
+        queryBuilder.rowFilter("WHERE path >= ? AND path < ?")
+        .rowFilterBindText(encodedPath)
+        .rowFilterBindText(upperBound);
     }
     else
     {
@@ -217,7 +233,7 @@ int fim_db_get_count_file_inode()
 
     try
     {
-        count = DB::instance().countEntries(FIMDB_FILE_TABLE_NAME, COUNT_SELECT_TYPE::COUNT_INODE);
+        count = DB::countEntries(FIMDB_FILE_TABLE_NAME, COUNT_SELECT_TYPE::COUNT_INODE);
     }
     // LCOV_EXCL_START
     catch (const std::exception& err)
@@ -236,7 +252,7 @@ int fim_db_get_count_file_entry()
 
     try
     {
-        count = DB::instance().countEntries(FIMDB_FILE_TABLE_NAME, COUNT_SELECT_TYPE::COUNT_ALL);
+        count = DB::countEntries(FIMDB_FILE_TABLE_NAME, COUNT_SELECT_TYPE::COUNT_ALL);
     }
     // LCOV_EXCL_START
     catch (const std::exception& err)
@@ -421,7 +437,7 @@ int fim_db_get_max_version_file()
 
     try
     {
-        maxVersion = DB::instance().maxVersion(FIMDB_FILE_TABLE_NAME);
+        maxVersion = DB::maxVersion(FIMDB_FILE_TABLE_NAME);
     }
     // LCOV_EXCL_START
     catch (const std::exception& err)
@@ -440,7 +456,7 @@ int fim_db_set_version_file(int version)
 
     try
     {
-        retval = DB::instance().updateVersion(FIMDB_FILE_TABLE_NAME, version);
+        retval = DB::updateVersion(FIMDB_FILE_TABLE_NAME, version);
     }
     // LCOV_EXCL_START
     catch (const std::exception& err)
@@ -576,8 +592,8 @@ int fim_db_set_sync_flag(char* table_name, pending_sync_item_t* item, int sync_v
         // Execute update
         bool updateSucceeded = false;
         ReturnTypeCallback receivedType = ReturnTypeCallback::SELECTED; // Default value
-        FIMDB::instance().updateItem(updateData,
-                                     [&updateSucceeded, &receivedType](ReturnTypeCallback type, const nlohmann::json&)
+        const bool executed = FIMDB::instance().updateItem(updateData,
+                                                           [&updateSucceeded, &receivedType](ReturnTypeCallback type, const nlohmann::json&)
         {
             receivedType = type;
 
@@ -591,6 +607,13 @@ int fim_db_set_sync_flag(char* table_name, pending_sync_item_t* item, int sync_v
         {
             FIMDB::instance().logFunction(LOG_DEBUG_VERBOSE,
                                           std::string("Successfully updated sync flag to ") + std::to_string(sync_value) + " for path: " + path);
+        }
+        else if (!executed)
+        {
+            // Realtime/whodata events flush their sync flags without fim_scan_mutex, so a shutdown can land here.
+            FIMDB::instance().logFunction(LOG_DEBUG,
+                                          std::string("Sync flag not updated for path: ") + path +
+                                          ": FIMDB is not initialized or is shutting down");
         }
         else
         {

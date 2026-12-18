@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -13,6 +13,17 @@
 #include <errno.h>
 
 #define RC_ENOENT_SUSPECT (-2)
+#define RC_SYS_MAX_DEPTH 256
+#define RC_SYS_MAX_READ_SIZE (1024 * 1024 * 1024)
+
+#ifdef O_NOFOLLOW
+#define RC_SYS_O_NOFOLLOW O_NOFOLLOW
+#else
+#define RC_SYS_O_NOFOLLOW 0
+#endif
+#ifndef O_NONBLOCK
+#define O_NONBLOCK 0
+#endif
 
 /* Prototypes */
 static int read_sys_file(const char *file_name, int do_read);
@@ -30,6 +41,7 @@ static void rc_verify_suspects(const char *dir_name, char **suspects,
 /* Global variables */
 static int   _sys_errors;
 static int   _sys_total;
+static int   _sys_depth;
 static dev_t did;
 static FILE *_wx;
 static FILE *_ww;
@@ -75,26 +87,44 @@ static int read_sys_file(const char *file_name, int do_read)
             return (0);
         }
 
-        return (read_sys_dir(file_name, do_read));
+        if (_sys_depth >= RC_SYS_MAX_DEPTH) {
+            mtdebug1(ARGV0, "Maximum depth reached, skipping directory '%s'.", file_name);
+            return (0);
+        }
+
+        _sys_depth++;
+        int ret = read_sys_dir(file_name, do_read);
+        _sys_depth--;
+        return (ret);
     }
 
     /* Check if the size from stats is the same as when we read the file */
     if (S_ISREG(statbuf.st_mode) && do_read) {
         char buf[OS_SIZE_1024];
-        int fd;
+        int fd = -1;
         ssize_t nr;
         long int total = 0;
 
-        fd = open(file_name, O_RDONLY, 0);
+        if (statbuf.st_size > RC_SYS_MAX_READ_SIZE) {
+            mtdebug1(ARGV0, "Skipping size check of '%s': file too large.", file_name);
+        } else {
+            fd = open(file_name, O_RDONLY | O_NONBLOCK | RC_SYS_O_NOFOLLOW, 0);
+        }
 
         /* It may not necessarily open */
         if (fd >= 0) {
-            while ((nr = read(fd, buf, sizeof(buf))) > 0) {
+            struct stat fd_stat;
+            const int same_file = fstat(fd, &fd_stat) == 0 && S_ISREG(fd_stat.st_mode) &&
+                                  fd_stat.st_dev == statbuf.st_dev && fd_stat.st_ino == statbuf.st_ino;
+
+            while (same_file && total <= statbuf.st_size && (nr = read(fd, buf, sizeof(buf))) > 0) {
                 total += nr;
             }
             close(fd);
 
-            if (strcmp(file_name, "/dev/bus/usb/.usbfs/devices") == 0) {
+            if (!same_file) {
+                mtdebug2(ARGV0, "Skipping size check of '%s': file changed.", file_name);
+            } else if (strcmp(file_name, "/dev/bus/usb/.usbfs/devices") == 0) {
                 /* Ignore .usbfs/devices */
             } else if (total != statbuf.st_size) {
                 struct stat statbuf2;
@@ -395,6 +425,11 @@ static int read_sys_dir(const char *dir_name, int do_read)
         }
         i++;
     }
+
+    /* Content written by other users is not checked */
+    if (statbuf.st_mode & S_IWOTH) {
+        do_read = 0;
+    }
 #endif
 
     /* Open the directory */
@@ -550,6 +585,7 @@ void check_rc_sys(const char *basedir)
 
     _sys_errors = 0;
     _sys_total = 0;
+    _sys_depth = 0;
     did = 0; /* device id */
 
     snprintf(file_path, OS_SIZE_1024, "%s", basedir);

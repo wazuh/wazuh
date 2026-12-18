@@ -1,6 +1,6 @@
 # coding: utf-8
 
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -50,7 +50,7 @@ class AgentInsertedModel(Body):
         self._ip = ip
         self._agent_id = agent_id
         self._key = key
-        self._force = AgentForce(**force or {}).to_dict()
+        self._force = AgentForce(**force).to_dict() if force else None
 
     @property
     def id(self) -> str:

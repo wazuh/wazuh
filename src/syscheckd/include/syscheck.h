@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -25,7 +25,9 @@
 
 /* Audit defs */
 #define WDATA_DEFAULT_INTERVAL_SCAN 300
-#define AUDIT_SOCKET                "queue/sockets/audit"
+// Root-owned directory; only root creates this socket and connects to it.
+#define AUDIT_SOCKET                "var/audit/socket"
+#define MAX_CONN_RETRIES            5          // Max retries to reconnect to Audit socket
 #define AUDIT_CONF_FILE             "tmp/af_wazuh.conf"
 #define AUDIT_HEALTHCHECK_DIR       "tmp"
 #define AUDIT_HEALTHCHECK_KEY       "wazuh_hc"
@@ -33,6 +35,21 @@
 
 #define FIM_SYNC_PROTOCOL_DB_PATH   "queue/fim/db/fim_sync.db"
 #define FIM_SYNC_RETRIES 3
+
+/* How long fim_shutdown_waiter() waits for the inventory synchronization thread to exit before
+ * giving up on the database teardown. */
+#define FIM_SYNC_EXIT_TIMEOUT_MS 20000
+
+#ifdef WIN32
+/* Windows cannot afford the POSIX bound. The teardown runs inside the service control handler,
+ * which has to return well within the 30 seconds the SCM allows for it, and wm_kill_children()
+ * plus stop_wmodules() already ran by then. The whole teardown is therefore budgeted, and the
+ * SCM wait hint is derived from that budget rather than guessed. */
+#define FIM_SYNC_EXIT_TIMEOUT_WIN_MS 7000
+#define FIM_SCAN_MUTEX_WAIT_MS       3000
+#define FIM_SCAN_MUTEX_POLL_MS       100
+#define FIM_TEARDOWN_BUDGET_MS       (FIM_SYNC_EXIT_TIMEOUT_WIN_MS + (2 * FIM_SCAN_MUTEX_WAIT_MS))
+#endif
 
 #define FIM_FILES_SYNC_INDEX         "wazuh-states-fim-files"
 #ifdef WIN32
@@ -74,6 +91,8 @@ extern int ebpf_kernel_queue_full_reported;
 extern int synced_docs_files;
 extern int synced_docs_registry_keys;
 extern int synced_docs_registry_values;
+extern pthread_mutex_t synced_docs_mutex;
+extern volatile bool is_fim_shutdown;
 
 typedef enum fim_event_type
 {
@@ -122,12 +141,14 @@ typedef struct diff_data
 {
     int file_size;
     int size_limit;
+    unsigned int lock_slot;
 
     char* compress_folder;
     char* compress_file;
 
     char* tmp_folder;
     char* file_origin;
+    char* new_file;
     char* uncompress_file;
     char* compress_tmp_file;
     char* diff_file;
@@ -415,9 +436,18 @@ void free_pending_sync_item(void* data);
 /**
  * @brief Process pending sync flag updates after transaction commit.
  *
+ * Does not log a summary itself: a single realtime/whodata event can call this with a
+ * one-item list, and logging per call there would flood debug=1 on a mass create/modify
+ * (e.g. copying many files into a monitored directory). Callers that run once per scan or
+ * per startup check (fim_file_scan(), fim_registry_scan(), and the document-limit
+ * promote/demote paths in fim_initialize()) log their own summary from the returned count;
+ * the realtime/whodata call site in fim_file() does not log at all.
+ *
+ * @param table_name Name of the table the pending items belong to.
  * @param pending_items OSList of pending_sync_item_t to update sync flags.
+ * @return Number of items successfully updated (fim_db_set_sync_flag() failures aren't counted).
  */
-void process_pending_sync_updates(char* table_name, OSList* pending_items);
+int process_pending_sync_updates(char* table_name, OSList* pending_items);
 
 /**
  * @brief Send a log message
@@ -514,11 +544,48 @@ void audit_create_rules_file();
 void audit_rules_to_realtime();
 
 /**
- * @brief Set Auditd socket configuration
+ * @brief Build the list of audisp plugin configurations to try, ordered by preference
  *
- * @return 0 on success, -1 on error
+ * @param plugin_dir [out] Directory holding the audisp plugin configuration files
+ * @param templates [out] Array to fill with the configuration templates, most preferred first
+ * @param max Size of the templates array
+ * @return Number of candidates written to templates, 0 if no known plugins directory was found
  */
-int set_auditd_config(void);
+int audisp_get_candidates(const char **plugin_dir, const char **templates, int max);
+
+/**
+ * @brief Whether the audisp plugin configuration on disk is one of the known templates
+ *
+ * @param plugin_dir Directory holding the audisp plugin configuration files
+ * @param templates Known configuration templates
+ * @param count Number of templates
+ * @return 1 when the file on disk matches one of them, 0 otherwise
+ */
+int audisp_configuration_is_known(const char *plugin_dir, const char **templates, int count);
+
+/**
+ * @brief Configure the audisp plugin and connect to the who-data socket, probing the known
+ *        configurations until one of them yields a socket that can be connected to
+ *
+ * @return File descriptor of the connected socket, -1 on error
+ */
+int configure_and_connect_audit_socket(void);
+
+/**
+ * @brief Write the given audisp plugin configuration and restart Auditd if it changed
+ *
+ * @param plugin_dir Directory holding the audisp plugin configuration files
+ * @param audisp_config Configuration template to render
+ * @return 0 when the configuration is in place, 1 when it was written but Auditd was not
+ *         restarted because restart_audit is disabled, -1 on error (a failed Auditd restart
+ *         included)
+ */
+int set_auditd_config_template(const char *plugin_dir, const char *audisp_config);
+
+/**
+ * @brief Removes the Audit plugin configuration file, if present.
+ */
+void audit_remove_plugin_config(void);
 
 /**
  * @brief Initialize Audit evsents socket
@@ -526,6 +593,14 @@ int set_auditd_config(void);
  * @return File descriptor of the socket, -1 on error
  */
 int init_auditd_socket(void);
+
+/**
+ * @brief Reconnect to the Auditd socket, retrying up to MAX_CONN_RETRIES times
+ *
+ * @param audit_sock Output: file descriptor of the reconnected socket, -1 on failure
+ * @return File descriptor of the socket, -1 on error
+ */
+int audit_reconnect_with_retries(int *audit_sock);
 
 /**
  * @brief Reloads audit rules every RELOAD_RULES_INTERVAL seconds
@@ -578,10 +653,10 @@ void audit_parse(char* buffer);
 /**
  * @brief Generate the audit event that the healthcheck thread should read
  *
- * @param audit_socket The audit socket to read the events from
+ * @param audit_socket The audit socket to read the events from. Updated if the healthcheck reconnects
  * @return 0 on success, -1 on error
  */
-int audit_health_check(int audit_socket);
+int audit_health_check(int *audit_socket);
 
 /**
  * @brief Deletes all the existing audit rules added by FIM
@@ -662,7 +737,37 @@ char* fim_registry_value_diff(const char* key_name,
                               const char* value_data,
                               DWORD data_type,
                               const registry_t* configuration);
+#endif
 
+/**
+ * @brief Initializes the locks used by report_changes
+ */
+void fim_diff_init(void);
+
+/**
+ * @brief Result of running the diff/fc command
+ */
+typedef enum fim_diff_exec_rc {
+    FIM_DIFF_EXEC_SAME,     ///< The files are the same
+    FIM_DIFF_EXEC_DIFF,     ///< The output file holds the differences, possibly cut at the output limit
+    FIM_DIFF_EXEC_TIMEOUT,  ///< The command exceeded its time limit and was killed
+    FIM_DIFF_EXEC_MEMORY,   ///< The command exceeded its memory limit
+    FIM_DIFF_EXEC_FAILED,   ///< The command ran and failed
+    FIM_DIFF_EXEC_ERROR     ///< The command could not be run
+} fim_diff_exec_rc;
+
+/**
+ * @brief Compares two files with diff (fc on Windows) with bounded time, memory and output, without a shell
+ *
+ * @param old_file Previous content
+ * @param new_file Current content
+ * @param out_file File to create with the differences; it must not exist
+ *
+ * @return Result of the comparison
+ */
+fim_diff_exec_rc fim_diff_exec(const char *old_file, const char *new_file, const char *out_file);
+
+#ifdef WIN32
 /**
  * @brief Deletes the value diff folder and modifies diff_folder_size if disk_quota enabled
  *
@@ -715,6 +820,14 @@ size_t syscom_dispatch(char* command, size_t command_len, char** output);
  */
 size_t syscom_getconfig(const char* section, char** output);
 
+/**
+ * @brief Build this daemon's entry for the agent's /config document.
+ *
+ * @param output Receives the allocated "ok <json>" reply.
+ * @return Length of *output.
+ */
+size_t syscom_getallconfig(char** output);
+
 // Flush on-demand synchronization variables (thread-safe with atomic operations)
 extern atomic_int_t fim_flush_in_progress;  // 0 = idle, 1 = flush active
 extern atomic_int_t fim_flush_result;       // 0 = success, -1 = error (valid only when in_progress=0)
@@ -725,6 +838,18 @@ extern atomic_int_t fim_flush_result;       // 0 = success, -1 = error (valid on
  * @return 0 on success, -1 on error
  */
 int fim_execute_pause(void);
+
+/**
+ * @brief Checks if FIM pause is completed
+ *
+ * @return 1 if pause in progress, 0 if completed, -1 on error
+ */
+int fim_execute_is_pause_completed(void);
+
+/**
+ * @brief Cleans up and releases scan mutexes held by pause
+ */
+void fim_syscom_cleanup_pause(void);
 
 /**
  * @brief Flushes FIM synchronization pending data (async)
@@ -764,12 +889,13 @@ int fim_execute_resume(void);
 
 #ifdef WIN_WHODATA
 /**
- * @brief Updates the SACL of an specific file
+ * @brief Updates the SACL of an specific file, unless it already has the whodata audit ACE
  *
  * @param obj_path The path of the file to update the SACL of
+ * @param is_file 1 if the object is a file, 0 if it is a directory
  * @return 0 on success, -1 on error
  */
-int w_update_sacl(const char* obj_path);
+int w_update_sacl(const char *obj_path, int is_file);
 #endif
 
 #ifdef WIN32
@@ -800,12 +926,28 @@ void fim_diff_folder_size();
  */
 bool fim_shutdown_process_on();
 
+#ifdef WIN32
+/**
+ * @brief Registers the FIM database teardown hook that closes the inventory synchronization
+ *        database on the service stop path (issue #38212).
+ *
+ * Call it as soon as the synchronization handle exists, so a stop arriving before the
+ * synchronization thread is launched still closes fim_sync.db.
+ */
+void fim_sync_register_teardown_hook(void);
+#endif
+
 #ifdef __linux__
 #ifdef ENABLE_AUDIT
 /**
  * @brief Initializes eBPF and does the healthcheck to check availability.
  */
 void check_ebpf_availability();
+
+/**
+ * @brief Sends the whodata directories to the eBPF programs so they drop events for other paths.
+ */
+void fim_ebpf_update_dirs();
 #endif /* ENABLE_AUDIT */
 #endif
 #endif /* SYSCHECK_H */

@@ -1,12 +1,171 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
-#include <wiconnector/mockIndexerConnectorAsync.hpp>
-#include <wiconnector/windexerconnector.hpp>
+#include <algorithm>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <mockIndexerClient.hpp>
 
 #include <base/logging.hpp>
-#include <chrono>
-#include <thread>
+#include <base/utils/generator.hpp>
+#include <spdlog/sinks/ostream_sink.h>
+#include <wiconnector/engineIndexerRuntime.hpp>
+#include <wiconnector/windexerconnector.hpp>
+
+using ::testing::_;
+using ::testing::Invoke;
+using ::testing::NiceMock;
+using ::testing::Return;
+
+/// The remote configuration timeout handed to the connector in the RemoteConf* cases.
+constexpr std::chrono::milliseconds REMOTE_CONF_REQUEST_TIMEOUT {45000};
+/// min(Σ quotas, global quota) handed to the connector: two 64 MiB buckets under the default 256 MiB cap.
+constexpr std::uint64_t QUEUE_CAPACITY {std::uint64_t {128} << 20};
+/// Each bucket's quota in bucketMetrics().
+constexpr std::uint64_t BUCKET_QUOTA {std::uint64_t {64} << 20};
+
+/// A two-node health view, every node in @p state with @p reason.
+static indexer_client::HealthView healthOf(indexer_client::HealthView::NodeState state, std::string reason)
+{
+    indexer_client::HealthView view;
+    view.nodes.push_back({"http://node-1:9200", state, reason});
+    view.nodes.push_back({"http://node-2:9200", state, std::move(reason)});
+    return view;
+}
+
+namespace
+{
+/// A writer written by hand: it keeps every op it is posted (body included, to check it was moved, not copied) and
+/// answers @ref answer.
+class FakeWriter final : public indexer_client::IWriter
+{
+public:
+    indexer_client::Submit submit(indexer_client::Op, indexer_client::Callback) override { return {}; }
+    indexer_client::Posted post(indexer_client::Op op) override
+    {
+        bodyData.push_back(op.body.data());
+        ops.push_back(std::move(op));
+        return answer;
+    }
+    indexer_client::Group group() override { return {}; }
+    indexer_client::CancelTicket cancel(std::string_view) override { return {}; }
+
+    indexer_client::Posted answer {true, indexer_client::Cause::None, {}};
+    std::vector<indexer_client::Op> ops;
+    std::vector<const char*> bodyData; ///< op.body.data() as post() received it.
+};
+
+/// One bucket's metrics with each counter set.
+indexer_client::BucketMetrics bucketMetrics(const std::string& name,
+                                            std::uint64_t retained,
+                                            std::uint64_t charge,
+                                            std::uint64_t droppedQueueFull,
+                                            std::uint64_t failedAmbiguous,
+                                            std::uint64_t rejectedPayload)
+{
+    indexer_client::BucketMetrics bucket;
+    bucket.consumer = wiconnector::ENGINE_INDEXER_CONSUMER;
+    bucket.bucket = name;
+    bucket.retainedBytes = retained;
+    bucket.charge = charge;
+    bucket.quotaBytes = BUCKET_QUOTA;
+    bucket.dropped[static_cast<std::size_t>(indexer_client::DropCause::QueueFull)] = droppedQueueFull;
+    bucket.failed[static_cast<std::size_t>(indexer_client::FailCause::Ambiguous)] = failedAmbiguous;
+    bucket.rejected[static_cast<std::size_t>(indexer_client::RejectCause::PayloadTooLarge)] = rejectedPayload;
+    bucket.ok = 1000; // Never counted as dropped.
+    bucket.accepted = 2000;
+    return bucket;
+}
+
+/// Every line the engine logs while it lives (the standalone logger of the unit tests is synchronous).
+class EngineLogCapture final
+{
+public:
+    EngineLogCapture()
+        : m_sink(std::make_shared<spdlog::sinks::ostream_sink_mt>(m_lines))
+        , m_level(logging::getLevel())
+    {
+        m_sink->set_pattern("%l %v");
+        logging::setLevel(logging::Level::Info);
+        spdlog::default_logger()->sinks().push_back(m_sink);
+    }
+    ~EngineLogCapture()
+    {
+        auto& sinks = spdlog::default_logger()->sinks();
+        sinks.erase(std::remove(sinks.begin(), sinks.end(), m_sink), sinks.end());
+        logging::setLevel(m_level);
+    }
+    EngineLogCapture(const EngineLogCapture&) = delete;
+    EngineLogCapture& operator=(const EngineLogCapture&) = delete;
+
+    /// Lines at @p level (spdlog's short name, e.g. "warning", "info") that contain @p text.
+    std::size_t count(std::string_view level, std::string_view text) const
+    {
+        std::istringstream in(m_lines.str());
+        std::size_t matches = 0;
+        for (std::string line; std::getline(in, line);)
+        {
+            if (line.rfind(level, 0) == 0 && line.find(text) != std::string::npos)
+            {
+                ++matches;
+            }
+        }
+        return matches;
+    }
+
+private:
+    std::ostringstream m_lines;
+    std::shared_ptr<spdlog::sinks::ostream_sink_mt> m_sink;
+    logging::Level m_level;
+};
+
+/// A document id as generateDocId() returns it: DOC_ID_LENGTH characters of [A-Za-z0-9_-].
+bool isValidDocId(const std::string& id)
+{
+    if (id.size() != base::utils::generators::DOC_ID_LENGTH)
+    {
+        return false;
+    }
+    return std::all_of(
+        id.begin(), id.end(), [](unsigned char c) { return std::isalnum(c) != 0 || c == '_' || c == '-'; });
+}
+
+/// A random source that always fails (RAND_bytes' failure value).
+int failingRand(unsigned char*, int)
+{
+    return 0;
+}
+
+/// Installs a random source and restores the previous one when it goes out of scope.
+class DocIdRandSourceGuard
+{
+public:
+    explicit DocIdRandSourceGuard(base::utils::generators::detail::RandBytesFn fn)
+        : m_previous(base::utils::generators::detail::exchangeRandBytesForTesting(fn))
+    {
+    }
+
+    ~DocIdRandSourceGuard() { base::utils::generators::detail::exchangeRandBytesForTesting(m_previous); }
+
+    DocIdRandSourceGuard(const DocIdRandSourceGuard&) = delete;
+    DocIdRandSourceGuard& operator=(const DocIdRandSourceGuard&) = delete;
+
+private:
+    base::utils::generators::detail::RandBytesFn m_previous;
+};
+} // namespace
 
 class WIndexerConnectorTest : public ::testing::Test
 {
@@ -14,1324 +173,838 @@ protected:
     void SetUp() override
     {
         logging::testInit(logging::Level::Debug);
-        logFunction = logging::createStandaloneLogFunction();
+        client = std::make_shared<NiceMock<indexer_client::MockClient>>();
+        query = std::make_shared<NiceMock<indexer_client::MockQuery>>();
+        events = std::make_shared<FakeWriter>();
+        raw = std::make_shared<FakeWriter>();
+        ON_CALL(*client, query()).WillByDefault(Return(query));
+        ON_CALL(*client, health())
+            .WillByDefault(Return(healthOf(indexer_client::HealthView::NodeState::Available, "")));
+        ON_CALL(*client, writer(_))
+            .WillByDefault(Invoke(
+                [this](std::string_view bucket) -> std::shared_ptr<indexer_client::IWriter>
+                {
+                    if (bucket == wiconnector::ENGINE_EVENTS_BUCKET)
+                    {
+                        return events;
+                    }
+                    if (bucket == wiconnector::ENGINE_RAW_BUCKET)
+                    {
+                        return raw;
+                    }
+                    return nullptr;
+                }));
     }
 
-    void TearDown() override
+    std::unique_ptr<wiconnector::WIndexerConnector> makeConnector()
     {
-        // Clean up any resources if needed
+        return std::make_unique<wiconnector::WIndexerConnector>(client, REMOTE_CONF_REQUEST_TIMEOUT, QUEUE_CAPACITY);
     }
 
-    wiconnector::LogFunctionType logFunction;
-    const std::size_t maxHitsPerRequest {1000};
+    /// A connector on the mock Client (RemoteConf* cases).
+    std::unique_ptr<wiconnector::WIndexerConnector> makeReaderConnector() { return makeConnector(); }
+
+    void searchAnswers(indexer_client::Outcome<nlohmann::json> outcome)
+    {
+        EXPECT_CALL(*query, search(_, _, _, _)).WillOnce(Return(std::move(outcome)));
+    }
+
+    std::shared_ptr<NiceMock<indexer_client::MockClient>> client;
+    std::shared_ptr<NiceMock<indexer_client::MockQuery>> query;
+    std::shared_ptr<FakeWriter> events;
+    std::shared_ptr<FakeWriter> raw;
 };
 
-// Test Config class functionality
-class ConfigTest : public ::testing::Test
-{
-};
+/****************************************************************************************
+ * Config: the standalone `<indexer>` section
+ ****************************************************************************************/
 
-TEST_F(ConfigTest, BasicConfigToJson)
+TEST(ConfigTest, ToJsonIsTheIndexerSection)
 {
     wiconnector::Config config;
     config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
 
-    std::string jsonStr = config.toJson();
-
-    // Verify the JSON contains expected fields
-    EXPECT_TRUE(jsonStr.find("\"hosts\"") != std::string::npos);
-    EXPECT_TRUE(jsonStr.find("\"username\"") != std::string::npos);
-    EXPECT_TRUE(jsonStr.find("\"password\"") != std::string::npos);
-    EXPECT_TRUE(jsonStr.find("\"max_retry_delay_seconds\"") != std::string::npos);
-    EXPECT_TRUE(jsonStr.find("localhost:9200") != std::string::npos);
+    const auto json = nlohmann::json::parse(config.toJson());
+    EXPECT_EQ(json, (nlohmann::json {{"hosts", {"http://localhost:9200"}}, {"ssl", {{"verify_certificates", true}}}}));
 }
 
-TEST_F(ConfigTest, ConfigWithSSLToJson)
+TEST(ConfigTest, ToJsonWithSsl)
 {
     wiconnector::Config config;
     config.hosts = {"https://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
     config.ssl.cacert = {"/path/to/ca.crt"};
     config.ssl.cert = "/path/to/client.crt";
     config.ssl.key = "/path/to/client.key";
 
-    std::string jsonStr = config.toJson();
-
-    // Verify SSL fields are present
-    EXPECT_TRUE(jsonStr.find("\"ssl\"") != std::string::npos);
-    EXPECT_TRUE(jsonStr.find("\"certificate_authorities\"") != std::string::npos);
-    EXPECT_TRUE(jsonStr.find("\"certificate\"") != std::string::npos);
-    EXPECT_TRUE(jsonStr.find("\"key\"") != std::string::npos);
+    const auto json = nlohmann::json::parse(config.toJson());
+    EXPECT_EQ(json["ssl"],
+              (nlohmann::json {{"certificate_authorities", {"/path/to/ca.crt"}},
+                               {"certificate", "/path/to/client.crt"},
+                               {"key", "/path/to/client.key"},
+                               {"verify_certificates", true}}));
+    // Credentials come from the keystore, never from Config.
+    EXPECT_FALSE(json.contains("username"));
+    EXPECT_FALSE(json.contains("password"));
 }
 
-TEST_F(ConfigTest, ConfigWithoutCredentialsToJson)
+TEST(ConfigTest, ToJsonEmitsVerifyCertificatesFalse)
 {
     wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
+    config.hosts = {"https://localhost:9200"};
+    config.ssl.verifyCertificates = false;
 
-    std::string jsonStr = config.toJson();
-
-    // Should not contain username/password when empty
-    EXPECT_TRUE(jsonStr.find("\"username\"") == std::string::npos);
-    EXPECT_TRUE(jsonStr.find("\"password\"") == std::string::npos);
+    const auto json = nlohmann::json::parse(config.toJson());
+    EXPECT_EQ(json["ssl"], (nlohmann::json {{"verify_certificates", false}}));
 }
 
-TEST_F(ConfigTest, ConfigDefaultMaxRetryDelayToJson)
+/****************************************************************************************
+ * Construction
+ ****************************************************************************************/
+
+TEST_F(WIndexerConnectorTest, ClientWithoutABucketIsRejected)
 {
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-
-    const auto jsonConfig = nlohmann::json::parse(config.toJson());
-
-    ASSERT_TRUE(jsonConfig.contains("max_retry_delay_seconds"));
-    EXPECT_EQ(jsonConfig["max_retry_delay_seconds"].get<std::size_t>(), 15U);
+    ON_CALL(*client, writer(std::string_view {wiconnector::ENGINE_RAW_BUCKET}))
+        .WillByDefault(Return(std::shared_ptr<indexer_client::IWriter> {}));
+    EXPECT_THROW(makeConnector(), std::runtime_error);
 }
 
-TEST_F(ConfigTest, ConfigMaxRetryDelayMaximumValueToJson)
+/****************************************************************************************
+ * index(): the buckets, the moved body, refusals
+ ****************************************************************************************/
+
+TEST_F(WIndexerConnectorTest, IndexPostsToEvents)
 {
-    constexpr std::size_t MAX_RETRY_DELAY_SECONDS {3600};
+    auto connector = makeConnector();
+    connector->index("wazuh-alerts-5.x-0001", R"({"a":1})");
 
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.maxRetryDelaySeconds = MAX_RETRY_DELAY_SECONDS;
-
-    const auto jsonConfig = nlohmann::json::parse(config.toJson());
-
-    ASSERT_TRUE(jsonConfig.contains("max_retry_delay_seconds"));
-    EXPECT_EQ(jsonConfig["max_retry_delay_seconds"].get<std::size_t>(), MAX_RETRY_DELAY_SECONDS);
+    ASSERT_EQ(events->ops.size(), 1U);
+    EXPECT_TRUE(raw->ops.empty());
+    const auto& op = events->ops.front();
+    EXPECT_EQ(op.kind, indexer_client::Op::Kind::IndexDataStream);
+    EXPECT_EQ(op.index, "wazuh-alerts-5.x-0001");
+    EXPECT_EQ(op.body, R"({"a":1})");
+    EXPECT_TRUE(isValidDocId(op.id)) << op.id; // Every op carries a generated _id.
 }
 
-// Test WIndexerConnector construction
-TEST_F(WIndexerConnectorTest, ConstructorWithValidConfig)
+TEST_F(WIndexerConnectorTest, RawIndexPostsToRaw)
 {
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
+    auto connector = makeConnector();
+    connector->index(std::string {wiconnector::RAW_EVENTS_INDEX}, R"({"event":{"original":"x"}})");
 
-    EXPECT_NO_THROW({ wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest); });
+    ASSERT_EQ(raw->ops.size(), 1U);
+    EXPECT_TRUE(events->ops.empty());
+    EXPECT_EQ(raw->ops.front().kind, indexer_client::Op::Kind::IndexDataStream);
+    EXPECT_EQ(raw->ops.front().index, wiconnector::RAW_EVENTS_INDEX);
+    EXPECT_TRUE(isValidDocId(raw->ops.front().id)) << raw->ops.front().id;
 }
 
-TEST_F(WIndexerConnectorTest, ConstructorWithValidJsonConfig)
+TEST_F(WIndexerConnectorTest, SameBodyGetsDistinctIds)
 {
-    std::string validJson = R"({
-        "hosts": ["http://localhost:9200"],
-        "username": "admin",
-        "password": "admin"
-    })";
+    // The id is generated per call, not derived from the content: two identical events are two documents.
+    auto connector = makeConnector();
+    connector->index("wazuh-alerts-5.x-0001", R"({"a":1})");
+    connector->index("wazuh-alerts-5.x-0001", R"({"a":1})");
 
-    EXPECT_NO_THROW({ wiconnector::WIndexerConnector connector(validJson, maxHitsPerRequest); });
+    ASSERT_EQ(events->ops.size(), 2U);
+    EXPECT_TRUE(isValidDocId(events->ops[0].id)) << events->ops[0].id;
+    EXPECT_TRUE(isValidDocId(events->ops[1].id)) << events->ops[1].id;
+    EXPECT_NE(events->ops[0].id, events->ops[1].id);
 }
 
-TEST_F(WIndexerConnectorTest, ConstructorWithEmptyJsonConfig)
+TEST_F(WIndexerConnectorTest, BodyIsMoved)
 {
-    std::string emptyJson = "";
+    auto connector = makeConnector();
+    std::string body = R"({"message":")" + std::string(64 * 1024, 'x') + R"("})";
+    const auto* data = body.data();
+    const auto size = body.size();
 
-    EXPECT_THROW({ wiconnector::WIndexerConnector connector(emptyJson, maxHitsPerRequest); }, std::runtime_error);
+    connector->index("wazuh-alerts-5.x-0001", std::move(body));
+
+    ASSERT_EQ(events->bodyData.size(), 1U);
+    EXPECT_EQ(events->bodyData.front(), data); // The caller's buffer reached Op::body: no copy on the way.
+    EXPECT_EQ(events->ops.front().body.size(), size);
 }
 
-TEST_F(WIndexerConnectorTest, ConstructorWithInvalidJsonConfig)
+TEST_F(WIndexerConnectorTest, RefusedPostIsNotCountedTwice)
 {
-    std::string invalidJson = "{ invalid json }";
+    events->answer = {false, indexer_client::Cause::PayloadTooLarge, "body: larger than bulk.maxBytes"};
+    // The library counts the refusal in its own metrics; the connector adds nothing.
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, 0, 0, 0, 1), bucketMetrics("raw", 0, 0, 0, 0, 0)};
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
 
-    EXPECT_THROW({ wiconnector::WIndexerConnector connector(invalidJson, maxHitsPerRequest); }, std::runtime_error);
+    auto connector = makeConnector();
+    const EngineLogCapture log;
+    EXPECT_NO_THROW(connector->index("wazuh-alerts-5.x-0001", R"({"a":1})"));
+    EXPECT_NO_THROW(connector->index("wazuh-alerts-5.x-0001", R"({"a":2})")); // Logged once (edge), not thrown.
+    EXPECT_EQ(events->ops.size(), 2U);
+    EXPECT_EQ(connector->getDroppedEvents(), 1U);
+
+    // The edge: one WARN for the run of refusals, one INFO when the client accepts again, nothing while it accepts.
+    EXPECT_EQ(log.count("warning", "The indexer client refused an event"), 1U);
+    EXPECT_EQ(log.count("info", "The indexer client accepts events again"), 0U);
+    events->answer = {true, indexer_client::Cause::None, {}};
+    connector->index("wazuh-alerts-5.x-0001", R"({"a":3})");
+    connector->index("wazuh-alerts-5.x-0001", R"({"a":4})");
+    EXPECT_EQ(log.count("warning", "The indexer client refused an event"), 1U);
+    EXPECT_EQ(log.count("info", "The indexer client accepts events again"), 1U);
 }
 
-// Test that constructor throws when maxHitsPerRequest is zero
-TEST_F(WIndexerConnectorTest, ConstructorMaxHitsToZero)
+TEST_F(WIndexerConnectorTest, IdFailureIsDroppedAndWarnedOnce)
 {
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
+    const EngineLogCapture log;
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, 0, 0, 0, 0), bucketMetrics("raw", 0, 0, 0, 0, 0)};
+    ON_CALL(*client, metrics()).WillByDefault(Return(metrics));
+    auto connector = makeConnector();
 
-    // Should not throw maxHitsPerRequest set to 0 will fallback to 1.
-    EXPECT_NO_THROW({ wiconnector::WIndexerConnector connector(config, logFunction, 0); });
+    std::size_t opsAfterFailures = 0;
+    std::size_t opsAfterRecovery = 0;
+    // A fresh thread: a thread that already drew its per-thread prefix never calls the random source again.
+    std::thread worker(
+        [&]()
+        {
+            {
+                const DocIdRandSourceGuard guard(&failingRand);
+                connector->index("wazuh-alerts-5.x-0001", R"({"a":1})");
+                connector->index("wazuh-alerts-5.x-0001", R"({"a":2})");
+                opsAfterFailures = events->ops.size();
+            }
+            // The thread still has no prefix: the restored source draws it now.
+            connector->index("wazuh-alerts-5.x-0001", R"({"a":3})");
+            opsAfterRecovery = events->ops.size();
+        });
+    worker.join();
+
+    EXPECT_EQ(opsAfterFailures, 0U);
+    EXPECT_EQ(opsAfterRecovery, 1U);
+    ASSERT_EQ(events->ops.size(), 1U);
+    EXPECT_TRUE(isValidDocId(events->ops.front().id)) << events->ops.front().id;
+    EXPECT_EQ(connector->getDroppedEvents(), 2U);
+    EXPECT_EQ(log.count("warning", "could not generate a document id"), 1U);
+    EXPECT_EQ(log.count("info", "The indexer client accepts events again"), 1U);
 }
 
-// Test indexing functionality
-TEST_F(WIndexerConnectorTest, IndexValidData)
+/****************************************************************************************
+ * Metrics
+ ****************************************************************************************/
+
+TEST_F(WIndexerConnectorTest, MetricsSumBothBuckets)
 {
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"}; // This will likely fail to connect, but that's OK for unit test
-    config.username = "admin";
-    config.password = "admin";
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 1000, 5096, 3, 5, 7), bucketMetrics("raw", 500, 2548, 11, 13, 17)};
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector = makeConnector();
 
-    wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest);
-
-    // This should not throw, even if connection fails (it logs warnings internally)
-    EXPECT_NO_THROW({ connector.index("test-index", R"({"field": "value"})"); });
+    EXPECT_EQ(connector->getQueueSize(), 1500U);                         // Σ retainedBytes.
+    EXPECT_EQ(connector->getDroppedEvents(), 3U + 5 + 7 + 11 + 13 + 17); // Σ dropped + failed + rejected.
+    // The fullest bucket: events, 5096 over its 64 MiB quota.
+    EXPECT_DOUBLE_EQ(connector->getQueueUsagePercent(), 5096.0 * 100.0 / static_cast<double>(BUCKET_QUOTA));
 }
 
-TEST_F(WIndexerConnectorTest, IndexEmptyIndex)
+TEST_F(WIndexerConnectorTest, MetricsPercentOnlyEventsFullIs100)
 {
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
+    // the live run's case, the raw bucket idle and events at its quota: 100, not half of the capacity.
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, BUCKET_QUOTA, 0, 0, 0), bucketMetrics("raw", 0, 0, 0, 0, 0)};
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector = makeConnector();
 
-    wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest);
-
-    // Should handle empty index name gracefully
-    EXPECT_NO_THROW({ connector.index("", R"({"field": "value"})"); });
+    EXPECT_DOUBLE_EQ(connector->getQueueUsagePercent(), 100.0);
 }
 
-TEST_F(WIndexerConnectorTest, IndexEmptyData)
+TEST_F(WIndexerConnectorTest, MetricsPercentIsTheFullestBucket)
 {
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
+    // both half-full or less, the larger one. A sum would report 30 + 40 = 70.
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, BUCKET_QUOTA / 10 * 3, 0, 0, 0),
+                       bucketMetrics("raw", 0, BUCKET_QUOTA / 10 * 4, 0, 0, 0)};
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector = makeConnector();
 
-    wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest);
-
-    // Should handle empty data gracefully
-    EXPECT_NO_THROW({ connector.index("test-index", ""); });
+    EXPECT_DOUBLE_EQ(connector->getQueueUsagePercent(),
+                     static_cast<double>(BUCKET_QUOTA / 10 * 4) * 100.0 / static_cast<double>(BUCKET_QUOTA));
 }
 
-// Test shutdown functionality
-TEST_F(WIndexerConnectorTest, ShutdownConnector)
+TEST_F(WIndexerConnectorTest, MetricsPercentIs100WhenTheGlobalBudgetIsFull)
 {
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
+    // quota = global (indexer_queue_max_bytes = 0), so capacity = min(2 x global, global) = global. Both buckets
+    // at half their quota fill the global budget and the library drops (`GlobalFull`): 100, not 50.
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, BUCKET_QUOTA / 2, 0, 0, 0),
+                       bucketMetrics("raw", 0, BUCKET_QUOTA / 2, 0, 0, 0)};
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector =
+        std::make_unique<wiconnector::WIndexerConnector>(client, REMOTE_CONF_REQUEST_TIMEOUT, BUCKET_QUOTA);
 
-    wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest);
-
-    // Shutdown should work without throwing
-    EXPECT_NO_THROW({ connector.shutdown(); });
-
-    // After shutdown, indexing should still not throw (but will log debug message)
-    EXPECT_NO_THROW({ connector.index("test-index", R"({"field": "value"})"); });
+    EXPECT_DOUBLE_EQ(connector->getQueueUsagePercent(), 100.0);
 }
 
-// Test thread safety
+TEST_F(WIndexerConnectorTest, MetricsPercentCountsTheGlobalBudgetWhenItBinds)
+{
+    // quota = global, 30 % + 40 % of it: the shared budget (70) is fuller than the fullest bucket (40).
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, BUCKET_QUOTA / 10 * 3, 0, 0, 0),
+                       bucketMetrics("raw", 0, BUCKET_QUOTA / 10 * 4, 0, 0, 0)};
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector =
+        std::make_unique<wiconnector::WIndexerConnector>(client, REMOTE_CONF_REQUEST_TIMEOUT, BUCKET_QUOTA);
+
+    EXPECT_DOUBLE_EQ(connector->getQueueUsagePercent(),
+                     static_cast<double>(BUCKET_QUOTA / 10 * 7) * 100.0 / static_cast<double>(BUCKET_QUOTA));
+}
+
+TEST_F(WIndexerConnectorTest, MetricsPercentIgnoresABucketWithoutQuota)
+{
+    // a quota of 0 is skipped, not divided by; the other bucket still counts.
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, 4096, 0, 0, 0), bucketMetrics("raw", 0, BUCKET_QUOTA / 4, 0, 0, 0)};
+    metrics.buckets[0].quotaBytes = 0;
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector = makeConnector();
+
+    const auto percent = connector->getQueueUsagePercent();
+    EXPECT_TRUE(std::isfinite(percent));
+    EXPECT_DOUBLE_EQ(percent, 25.0);
+}
+
+TEST_F(WIndexerConnectorTest, MetricsPercentWithoutAnyQuotaIsTheGlobalTerm)
+{
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, 4096, 0, 0, 0), bucketMetrics("raw", 0, 4096, 0, 0, 0)};
+    metrics.buckets[0].quotaBytes = 0;
+    metrics.buckets[1].quotaBytes = 0;
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector = makeConnector();
+
+    // No bucket term; only the shared budget counts.
+    EXPECT_DOUBLE_EQ(connector->getQueueUsagePercent(), 8192.0 * 100.0 / static_cast<double>(QUEUE_CAPACITY));
+}
+
+TEST_F(WIndexerConnectorTest, MetricsCountEveryCause)
+{
+    indexer_client::BucketMetrics bucket;
+    bucket.bucket = "events";
+    bucket.dropped.fill(1);
+    bucket.failed.fill(1);
+    bucket.rejected.fill(1);
+    bucket.retries.fill(100); // Retries are not losses.
+    bucket.lateResults = 100;
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucket};
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector = makeConnector();
+
+    EXPECT_EQ(connector->getDroppedEvents(),
+              static_cast<std::uint64_t>(indexer_client::DropCause::Count)
+                  + static_cast<std::uint64_t>(indexer_client::FailCause::Count)
+                  + static_cast<std::uint64_t>(indexer_client::RejectCause::Count));
+}
+
+TEST_F(WIndexerConnectorTest, MetricsOneSnapshotPerScrape)
+{
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 10, 2058, 1, 0, 0), bucketMetrics("raw", 0, 0, 0, 0, 0)};
+    EXPECT_CALL(*client, metrics()).Times(1).WillOnce(Return(metrics));
+    auto connector = makeConnector();
+
+    // Two scrapes of the three getters in less than a second: one snapshot.
+    for (int scrape = 0; scrape < 2; ++scrape)
+    {
+        EXPECT_EQ(connector->getQueueSize(), 10U);
+        EXPECT_GT(connector->getQueueUsagePercent(), 0.0);
+        EXPECT_EQ(connector->getDroppedEvents(), 1U);
+        EXPECT_EQ(connector->getRequeuedEvents(), 0U);
+        EXPECT_EQ(connector->getDeduplicatedEvents(), 0U);
+    }
+}
+
+TEST_F(WIndexerConnectorTest, MetricsDeduplicatedSumsBothBuckets)
+{
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, 0, 1, 2, 3), bucketMetrics("raw", 0, 0, 4, 5, 6)};
+    metrics.buckets[0].deduplicated = 3;
+    metrics.buckets[1].deduplicated = 4;
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector = makeConnector();
+
+    EXPECT_EQ(connector->getDeduplicatedEvents(), 3U + 4);
+    // Deduplicated ops are successes: they never add to the losses.
+    EXPECT_EQ(connector->getDroppedEvents(), 1U + 2 + 3 + 4 + 5 + 6);
+}
+
+TEST_F(WIndexerConnectorTest, MetricsRequeuedSumsThePerItemRetriesOfBothBuckets)
+{
+    const auto cause = [](indexer_client::RetryCause c)
+    {
+        return static_cast<std::size_t>(c);
+    };
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, 0, 1, 2, 3), bucketMetrics("raw", 0, 0, 4, 5, 6)};
+    metrics.buckets[0].retries[cause(indexer_client::RetryCause::ItemRetryable)] = 7;
+    metrics.buckets[1].retries[cause(indexer_client::RetryCause::ItemRetryable)] = 2;
+    // Retries of a whole bulk (a 503, a dropped connection) are not items the indexer rejected one by one.
+    metrics.buckets[0].retries[cause(indexer_client::RetryCause::Server5xx)] = 100;
+    metrics.buckets[0].retries[cause(indexer_client::RetryCause::Transport)] = 100;
+    metrics.buckets[1].retries[cause(indexer_client::RetryCause::VersionConflict)] = 100;
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector = makeConnector();
+
+    EXPECT_EQ(connector->getRequeuedEvents(), 7U + 2);
+    // A requeued item is still on its way: it is not a loss, and not a duplicate either.
+    EXPECT_EQ(connector->getDroppedEvents(), 1U + 2 + 3 + 4 + 5 + 6);
+    EXPECT_EQ(connector->getDeduplicatedEvents(), 0U);
+}
+
+// shutdown() takes one last snapshot, inside the TTL of the previous read too: what is read afterwards is the value at
+// the close, not the one of the last read. Mutant: shutdown() takes none (the counters stay at 4 and 0).
+TEST_F(WIndexerConnectorTest, CountersAfterShutdownAreTheOnesAtTheClose)
+{
+    indexer_client::ClientMetrics read;
+    read.buckets = {bucketMetrics("events", 0, 0, 0, 0, 0), bucketMetrics("raw", 0, 0, 0, 0, 0)};
+    read.buckets[1].retries[static_cast<std::size_t>(indexer_client::RetryCause::ItemRetryable)] = 4;
+    auto atClose = read;
+    atClose.buckets[0] = bucketMetrics("events", 0, 0, 5, 0, 0);
+    atClose.buckets[1].retries[static_cast<std::size_t>(indexer_client::RetryCause::ItemRetryable)] = 9;
+    EXPECT_CALL(*client, metrics()).Times(2).WillOnce(Return(read)).WillOnce(Return(atClose));
+    auto connector = makeConnector();
+
+    EXPECT_EQ(connector->getRequeuedEvents(), 4U);
+    connector->shutdown();
+    EXPECT_EQ(connector->getRequeuedEvents(), 9U);
+    EXPECT_EQ(connector->getDroppedEvents(), 5U);
+    std::this_thread::sleep_for(wiconnector::WIndexerConnector::METRICS_TTL + std::chrono::milliseconds {50});
+    EXPECT_EQ(connector->getRequeuedEvents(), 9U);
+}
+
+// The same when nothing ever read the metrics before the close.
+TEST_F(WIndexerConnectorTest, CountersAfterShutdownWithoutAPreviousRead)
+{
+    indexer_client::ClientMetrics atClose;
+    atClose.buckets = {bucketMetrics("events", 0, 0, 1, 2, 3), bucketMetrics("raw", 0, 0, 0, 0, 0)};
+    EXPECT_CALL(*client, metrics()).Times(1).WillOnce(Return(atClose));
+    auto connector = makeConnector();
+
+    connector->shutdown();
+    EXPECT_EQ(connector->getDroppedEvents(), 1U + 2 + 3);
+}
+
+TEST_F(WIndexerConnectorTest, MetricsRefreshAfterTheTtl)
+{
+    indexer_client::ClientMetrics first;
+    first.buckets = {bucketMetrics("events", 10, 0, 0, 0, 0)};
+    indexer_client::ClientMetrics second;
+    second.buckets = {bucketMetrics("events", 20, 0, 0, 0, 0)};
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(first)).WillOnce(Return(second));
+    auto connector = makeConnector();
+
+    EXPECT_EQ(connector->getQueueSize(), 10U);
+    std::this_thread::sleep_for(wiconnector::WIndexerConnector::METRICS_TTL + std::chrono::milliseconds {50});
+    EXPECT_EQ(connector->getQueueSize(), 20U);
+}
+
+TEST_F(WIndexerConnectorTest, MetricsPercentIsCappedAt100)
+{
+    // Defensive cap: a bucket whose charge is above its quota (a snapshot is not atomic) reports 100.
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, BUCKET_QUOTA + 4096, 0, 0, 0),
+                       bucketMetrics("raw", 0, 4096, 0, 0, 0)};
+    EXPECT_CALL(*client, metrics()).WillOnce(Return(metrics));
+    auto connector = makeConnector();
+
+    EXPECT_DOUBLE_EQ(connector->getQueueUsagePercent(), 100.0);
+}
+
+TEST_F(WIndexerConnectorTest, MetricsPercentWithoutCapacityIsZero)
+{
+    auto connector = std::make_unique<wiconnector::WIndexerConnector>(client, REMOTE_CONF_REQUEST_TIMEOUT, 0);
+    EXPECT_DOUBLE_EQ(connector->getQueueUsagePercent(), 0.0);
+}
+
+/****************************************************************************************
+ * shutdown()
+ ****************************************************************************************/
+
+TEST_F(WIndexerConnectorTest, WritersExpireAfterShutdown)
+{
+    std::weak_ptr<indexer_client::IWriter> eventsWriter = events;
+    std::weak_ptr<indexer_client::IWriter> rawWriter = raw;
+    auto connector = makeConnector();
+    // Only the connector holds them now (the mock's writer() hands out the fixture's pointers without keeping them).
+    events.reset();
+    raw.reset();
+    ASSERT_FALSE(eventsWriter.expired());
+    ASSERT_FALSE(rawWriter.expired());
+
+    connector->shutdown();
+    EXPECT_TRUE(eventsWriter.expired());
+    EXPECT_TRUE(rawWriter.expired());
+    EXPECT_EQ(client.use_count(), 1); // The Client too.
+}
+
+TEST_F(WIndexerConnectorTest, IndexAfterShutdownDiscards)
+{
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 10, 2058, 2, 0, 0), bucketMetrics("raw", 0, 0, 0, 0, 0)};
+    ON_CALL(*client, metrics()).WillByDefault(Return(metrics));
+    auto connector = makeConnector();
+    EXPECT_EQ(connector->getDroppedEvents(), 2U);
+
+    connector->shutdown();
+    connector->index("wazuh-alerts-5.x-0001", R"({"a":1})");
+    connector->index(std::string {wiconnector::RAW_EVENTS_INDEX}, R"({"a":2})");
+
+    EXPECT_TRUE(events->ops.empty());
+    EXPECT_TRUE(raw->ops.empty());
+    // The last snapshot's losses plus the two discarded; the queue reads empty once shut down.
+    EXPECT_EQ(connector->getDroppedEvents(), 4U);
+    EXPECT_EQ(connector->getQueueSize(), 0U);
+    EXPECT_DOUBLE_EQ(connector->getQueueUsagePercent(), 0.0);
+}
+
+TEST_F(WIndexerConnectorTest, DeduplicatedAfterShutdownIsTheLastSnapshot)
+{
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, 0, 0, 0, 0), bucketMetrics("raw", 0, 0, 0, 0, 0)};
+    metrics.buckets[0].deduplicated = 5;
+    // The read below and shutdown()'s own snapshot.
+    EXPECT_CALL(*client, metrics()).Times(2).WillRepeatedly(Return(metrics));
+    auto connector = makeConnector();
+
+    EXPECT_EQ(connector->getDeduplicatedEvents(), 5U);
+    connector->shutdown();
+    // Past the TTL: the value comes from the last snapshot kept for a released Client, not from the cache window.
+    std::this_thread::sleep_for(wiconnector::WIndexerConnector::METRICS_TTL + std::chrono::milliseconds {50});
+    EXPECT_EQ(connector->getDeduplicatedEvents(), 5U);
+}
+
+TEST_F(WIndexerConnectorTest, IdFailureAfterShutdownCountsOnce)
+{
+    // After shutdown() the event is discarded before any id is generated: it counts once, and no id WARN is logged.
+    const EngineLogCapture log;
+    indexer_client::ClientMetrics metrics;
+    metrics.buckets = {bucketMetrics("events", 0, 0, 0, 0, 0), bucketMetrics("raw", 0, 0, 0, 0, 0)};
+    ON_CALL(*client, metrics()).WillByDefault(Return(metrics));
+    auto connector = makeConnector();
+    EXPECT_EQ(connector->getDroppedEvents(), 0U);
+    connector->shutdown();
+
+    // A fresh thread has no per-thread prefix: with the failing source, generating an id would throw.
+    std::thread worker(
+        [&]()
+        {
+            const DocIdRandSourceGuard guard(&failingRand);
+            connector->index("wazuh-alerts-5.x-0001", R"({"a":1})");
+        });
+    worker.join();
+
+    EXPECT_TRUE(events->ops.empty());
+    EXPECT_EQ(connector->getDroppedEvents(), 1U);
+    EXPECT_EQ(log.count("warning", "could not generate a document id"), 0U);
+}
+
+TEST_F(WIndexerConnectorTest, PostThatThrowsIsCountedAndDoesNotReachTheCaller)
+{
+    // post() allocates before it admits: the caller is a router worker, which would skip the rest of the event.
+    auto throwing = std::make_shared<NiceMock<indexer_client::MockWriter>>();
+    bool fail = true;
+    ON_CALL(*throwing, post(_))
+        .WillByDefault(Invoke(
+            [&fail](indexer_client::Op) -> indexer_client::Posted
+            {
+                if (fail)
+                {
+                    throw std::bad_alloc();
+                }
+                return indexer_client::Posted {true, indexer_client::Cause::None, {}};
+            }));
+    events.reset();
+    ON_CALL(*client, writer(std::string_view {wiconnector::ENGINE_EVENTS_BUCKET})).WillByDefault(Return(throwing));
+    auto connector = makeConnector();
+    const EngineLogCapture log;
+
+    EXPECT_NO_THROW(connector->index("wazuh-alerts-5.x-0001", R"({"a":1})"));
+    EXPECT_NO_THROW(connector->index("wazuh-alerts-5.x-0001", R"({"a":2})"));
+    EXPECT_EQ(connector->getDroppedEvents(), 2U);
+    EXPECT_EQ(log.count("warning", "Dropped an event while posting it"), 1U);
+
+    fail = false;
+    connector->index("wazuh-alerts-5.x-0001", R"({"a":3})");
+    EXPECT_EQ(connector->getDroppedEvents(), 2U);
+    EXPECT_EQ(log.count("info", "The indexer client accepts events again"), 1U);
+}
+
 TEST_F(WIndexerConnectorTest, ConcurrentIndexing)
 {
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
+    // FakeWriter is not thread-safe: the events bucket is a mock that counts and records the ids under a mutex.
+    auto counting = std::make_shared<NiceMock<indexer_client::MockWriter>>();
+    std::atomic<int> posted {0};
+    std::mutex idsMutex;
+    std::vector<std::string> ids;
+    ON_CALL(*counting, post(_))
+        .WillByDefault(Invoke(
+            [&posted, &idsMutex, &ids](indexer_client::Op op)
+            {
+                ++posted;
+                {
+                    const std::lock_guard<std::mutex> lock(idsMutex);
+                    ids.push_back(std::move(op.id));
+                }
+                return indexer_client::Posted {true, indexer_client::Cause::None, {}};
+            }));
+    events.reset();
+    ON_CALL(*client, writer(std::string_view {wiconnector::ENGINE_EVENTS_BUCKET})).WillByDefault(Return(counting));
+    auto connector = makeConnector();
 
-    wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest);
-
+    constexpr int THREADS = 8;
+    constexpr int PER_THREAD = 500;
     std::vector<std::thread> threads;
-    const int numThreads = 5;
-    const int numOperationsPerThread = 10;
-
-    // Launch multiple threads that index data concurrently
-    for (int i = 0; i < numThreads; ++i)
+    for (int t = 0; t < THREADS; ++t)
     {
         threads.emplace_back(
-            [&connector, numOperationsPerThread, i]()
+            [&connector]()
             {
-                for (int j = 0; j < numOperationsPerThread; ++j)
+                for (int i = 0; i < PER_THREAD; ++i)
                 {
-                    std::string data =
-                        R"({"thread": )" + std::to_string(i) + R"(, "operation": )" + std::to_string(j) + "}";
-                    connector.index("test-index-" + std::to_string(i), data);
+                    connector->index("wazuh-alerts-5.x-0001", R"({"a":1})");
                 }
             });
     }
-
-    // Wait for all threads to complete
     for (auto& thread : threads)
     {
         thread.join();
     }
-
-    // If we reach here without crashing, thread safety test passed
-    SUCCEED();
-}
-
-TEST_F(WIndexerConnectorTest, ConcurrentIndexingAndShutdown)
-{
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
-
-    wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest);
-
-    std::atomic<bool> shouldStop {false};
-    std::vector<std::thread> threads;
-
-    // Launch indexing threads
-    for (int i = 0; i < 3; ++i)
-    {
-        threads.emplace_back(
-            [&connector, &shouldStop, i]()
-            {
-                int counter = 0;
-                while (!shouldStop.load())
-                {
-                    std::string data =
-                        R"({"thread": )" + std::to_string(i) + R"(, "counter": )" + std::to_string(counter++) + "}";
-                    connector.index("test-index", data);
-                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-                }
-            });
-    }
-
-    // Let threads run for a bit
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-
-    // Shutdown the connector while threads are running
-    EXPECT_NO_THROW({ connector.shutdown(); });
-
-    // Stop the threads
-    shouldStop = true;
-    for (auto& thread : threads)
-    {
-        thread.join();
-    }
-
-    SUCCEED();
-}
-
-// Test requestShutdown is callable and is non-destructive
-TEST_F(WIndexerConnectorTest, RequestShutdownIsNonDestructive)
-{
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
-
-    wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest);
-
-    // requestShutdown only sets a flag; should not throw and should not destroy the connector
-    EXPECT_NO_THROW({ connector.requestShutdown(); });
-
-    // Indexing should still be possible after requestShutdown (only the destructive shutdown
-    // resets the underlying async connector).
-    EXPECT_NO_THROW({ connector.index("test-index", R"({"field": "value"})"); });
-}
-
-// Test that requestShutdown followed by shutdown works cleanly
-TEST_F(WIndexerConnectorTest, RequestShutdownThenShutdown)
-{
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
-
-    wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest);
-
-    EXPECT_NO_THROW({ connector.requestShutdown(); });
-    EXPECT_NO_THROW({ connector.shutdown(); });
-}
-
-// Test that requestShutdown is idempotent (safe to call multiple times)
-TEST_F(WIndexerConnectorTest, RequestShutdownIdempotent)
-{
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
-
-    wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest);
-
-    EXPECT_NO_THROW({ connector.requestShutdown(); });
-    EXPECT_NO_THROW({ connector.requestShutdown(); });
-    EXPECT_NO_THROW({ connector.requestShutdown(); });
-}
-
-// Integration-style test (will be skipped if no real indexer available)
-TEST_F(WIndexerConnectorTest, DISABLED_IntegrationTest)
-{
-    // This test is disabled by default as it requires a real Elasticsearch/OpenSearch instance
-    wiconnector::Config config;
-    config.hosts = {"http://localhost:9200"};
-    config.username = "admin";
-    config.password = "admin";
-
-    wiconnector::WIndexerConnector connector(config, logFunction, maxHitsPerRequest);
-
-    // Try to index some data
-    connector.index("test-integration-index", R"({
-        "timestamp": "2025-09-18T10:00:00Z",
-        "level": "INFO",
-        "message": "Test message from WIndexerConnector integration test",
-        "source": "wic_test"
-    })");
-
-    // Give some time for async operation
-    std::this_thread::sleep_for(std::chrono::seconds(2));
-
-    SUCCEED() << "Integration test completed. Check your indexer for the document.";
+    EXPECT_EQ(posted.load(), THREADS * PER_THREAD);
+    // Every id distinct across threads.
+    const std::set<std::string> distinct(ids.begin(), ids.end());
+    EXPECT_EQ(distinct.size(), static_cast<std::size_t>(THREADS * PER_THREAD));
+    EXPECT_TRUE(std::all_of(ids.begin(), ids.end(), isValidDocId));
 }
 
 /****************************************************************************************
- * Mock-backed tests for the indexer-async-facing methods.
- *
+ * getEngineRemoteConfig through the engine's indexer_client Client
  ****************************************************************************************/
 
-using ::testing::_;
-using ::testing::An;
-using ::testing::DoAll;
-using ::testing::HasSubstr;
-using ::testing::Invoke;
-using ::testing::NiceMock;
-using ::testing::Return;
-using ::testing::Throw;
-
-class WIndexerConnectorMockTest : public ::testing::Test
-{
-protected:
-    void SetUp() override
-    {
-        logging::testInit(logging::Level::Debug);
-        mockOwned = std::make_unique<NiceMock<wiconnector::mocks::MockIndexerConnectorAsync>>();
-        mock = mockOwned.get();
-    }
-
-    /// Build the connector.
-    std::unique_ptr<wiconnector::WIndexerConnector> makeConnector(std::size_t maxHits = 1000)
-    {
-        return std::make_unique<wiconnector::WIndexerConnector>(std::move(mockOwned), maxHits);
-    }
-
-    static PointInTime makePit(const std::string& id = "pit-id-1") { return PointInTime(id, 1234567890ULL, "5m"); }
-
-    std::unique_ptr<NiceMock<wiconnector::mocks::MockIndexerConnectorAsync>> mockOwned;
-    NiceMock<wiconnector::mocks::MockIndexerConnectorAsync>* mock {nullptr};
-};
-
-/**************************
- * getQueueSize / getDroppedEvents
- **************************/
-TEST_F(WIndexerConnectorMockTest, GetQueueSizeForwardsToBackend)
-{
-    EXPECT_CALL(*mock, getQueueSize()).WillOnce(Return(uint64_t {42}));
-    auto connector = makeConnector();
-    EXPECT_EQ(connector->getQueueSize(), 42U);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetQueueSizeReturnsZeroAfterShutdown)
-{
-    auto connector = makeConnector();
-    connector->shutdown();
-    EXPECT_EQ(connector->getQueueSize(), 0U);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetDroppedEventsForwardsToBackend)
-{
-    EXPECT_CALL(*mock, getDroppedEvents()).WillOnce(Return(uint64_t {7}));
-    auto connector = makeConnector();
-    EXPECT_EQ(connector->getDroppedEvents(), 7U);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetDroppedEventsReturnsZeroAfterShutdown)
-{
-    auto connector = makeConnector();
-    connector->shutdown();
-    EXPECT_EQ(connector->getDroppedEvents(), 0U);
-}
-
-/**************************
- * index()
- **************************/
-TEST_F(WIndexerConnectorMockTest, IndexSwallowsIndexerConnectorException)
-{
-    EXPECT_CALL(*mock, indexDataStream(_, _)).WillOnce(Throw(IndexerConnectorException("boom")));
-    auto connector = makeConnector();
-    EXPECT_NO_THROW(connector->index("idx", R"({"a":1})"));
-}
-
-TEST_F(WIndexerConnectorMockTest, IndexSwallowsStdException)
-{
-    EXPECT_CALL(*mock, indexDataStream(_, _)).WillOnce(Throw(std::runtime_error("oops")));
-    auto connector = makeConnector();
-    EXPECT_NO_THROW(connector->index("idx", R"({"a":1})"));
-}
-
-/**************************
- * existsPolicy
- **************************/
-TEST_F(WIndexerConnectorMockTest, ExistsPolicyTrueWhenHits)
-{
-    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", nlohmann::json::array()}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), _, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_TRUE(connector->existsPolicy("default"));
-}
-
-TEST_F(WIndexerConnectorMockTest, ExistsPolicyFalseWhenZeroHits)
-{
-    nlohmann::json hits = {{"total", {{"value", 0}}}, {"hits", nlohmann::json::array()}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), _, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_FALSE(connector->existsPolicy("default"));
-}
-
-TEST_F(WIndexerConnectorMockTest, ExistsPolicyEmptySpaceThrows)
-{
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->existsPolicy(""), std::runtime_error);
-}
-
-TEST_F(WIndexerConnectorMockTest, ExistsPolicyAfterShutdownThrows)
-{
-    auto connector = makeConnector();
-    connector->shutdown();
-    EXPECT_THROW(connector->existsPolicy("default"), std::runtime_error);
-}
-
-/**************************
- * existsIocDataIndex
- **************************/
-TEST_F(WIndexerConnectorMockTest, ExistsIocDataIndexTrue)
-{
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 0U, _, _)).WillOnce(Return(nlohmann::json::object()));
-    auto connector = makeConnector();
-    EXPECT_TRUE(connector->existsIocDataIndex());
-}
-
-TEST_F(WIndexerConnectorMockTest, ExistsIocDataIndexFalseOnException)
-{
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 0U, _, _))
-        .WillOnce(Throw(IndexerConnectorException("index_not_found_exception")));
-    auto connector = makeConnector();
-    EXPECT_FALSE(connector->existsIocDataIndex());
-}
-
-TEST_F(WIndexerConnectorMockTest, ExistsIocDataIndexAfterShutdownThrows)
-{
-    auto connector = makeConnector();
-    connector->shutdown();
-    EXPECT_THROW(connector->existsIocDataIndex(), std::runtime_error);
-}
-
-/**************************
- * getPolicyHashAndEnabled
- **************************/
 namespace
 {
-nlohmann::json policyHit(const std::string& hash, bool enabled, const std::vector<std::string>& integrations = {"int1"})
+nlohmann::json responseWith(nlohmann::json hits)
 {
-    nlohmann::json hit = {{"_source",
-                           {{"space", {{"hash", {{"sha256", hash}}}}},
-                            {"document", {{"enabled", enabled}, {"integrations", integrations}}}}}};
-    return hit;
+    return {{"took", 1}, {"timed_out", false}, {"hits", std::move(hits)}};
 }
 } // namespace
 
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledHappyPath)
+TEST_F(WIndexerConnectorTest, RemoteConfReadsThroughTheClient)
 {
-    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {policyHit("abc123", true)}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    auto result = connector->getPolicyHashAndEnabled("default");
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->first, "abc123");
-    EXPECT_TRUE(result->second);
+    std::string index;
+    nlohmann::json body;
+    indexer_client::QueryOptions options;
+    indexer_client::Deadline deadline;
+    const auto before = std::chrono::steady_clock::now();
+    EXPECT_CALL(*query, search(_, _, _, _))
+        .WillOnce(Invoke(
+            [&](std::string_view i,
+                const nlohmann::json& b,
+                const indexer_client::QueryOptions& o,
+                indexer_client::Deadline d)
+            {
+                index = i;
+                body = b;
+                options = o;
+                deadline = d;
+                return indexer_client::Outcome<nlohmann::json>::success(
+                    responseWith({{"total", {{"value", 1}, {"relation", "eq"}}},
+                                  {"hits", {{{"_source", {{"engine", {{"index_raw_events", true}}}}}}}}}));
+            }));
+
+    auto connector = makeReaderConnector();
+    const auto cfg = connector->getEngineRemoteConfig();
+    EXPECT_EQ(cfg.getBool("/index_raw_events"), true);
+
+    // The v1 body, unchanged.
+    EXPECT_EQ(index, ".wazuh-settings");
+    const nlohmann::json expected = {{"size", 1},
+                                     {"track_total_hits", true},
+                                     {"stored_fields", nlohmann::json::array()},
+                                     {"query", {{"match_all", nlohmann::json::object()}}},
+                                     {"_source", {{"includes", {"engine"}}, {"excludes", nlohmann::json::array()}}}};
+    EXPECT_EQ(body, expected);
+
+    // One attempt; the page bounded by the request timeout; the call a margin above it.
+    ASSERT_TRUE(options.retry.maxAttempts.has_value());
+    EXPECT_EQ(*options.retry.maxAttempts, 1U);
+    EXPECT_EQ(options.pageDeadline, REMOTE_CONF_REQUEST_TIMEOUT);
+    EXPECT_GT(deadline, before + REMOTE_CONF_REQUEST_TIMEOUT);
+    EXPECT_LE(deadline, std::chrono::steady_clock::now() + REMOTE_CONF_REQUEST_TIMEOUT + std::chrono::seconds(10));
 }
 
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledDisabledWhenNoIntegrations)
+TEST_F(WIndexerConnectorTest, RemoteConfZeroHitsThrows)
 {
-    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {policyHit("zz", true, {})}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    auto result = connector->getPolicyHashAndEnabled("default");
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->first, "zz");
-    EXPECT_FALSE(result->second);
+    searchAnswers(indexer_client::Outcome<nlohmann::json>::success(
+        responseWith({{"total", {{"value", 0}}}, {"hits", nlohmann::json::array()}})));
+    auto connector = makeReaderConnector();
+    EXPECT_THROW(connector->getEngineRemoteConfig(), wiconnector::RemoteConfigError);
 }
 
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledDisabledWhenEnabledFalse)
+TEST_F(WIndexerConnectorTest, RemoteConfErrorIsARuntimeError)
 {
-    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {policyHit("zz", false, {"a"})}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    auto pair = connector->getPolicyHashAndEnabled("default");
-    ASSERT_TRUE(pair.has_value());
-    EXPECT_FALSE(pair->second);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledZeroHitsThrows)
-{
-    nlohmann::json hits = {{"total", {{"value", 0}}}, {"hits", nlohmann::json::array()}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicyHashAndEnabled("default"), IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledMultipleHitsThrows)
-{
-    nlohmann::json hits = {{"total", {{"value", 2}}}, {"hits", {policyHit("a", true), policyHit("b", true)}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicyHashAndEnabled("default"), IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledMissingFieldsThrows)
-{
-    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {{{"_source", {{"space", {{"hash", {}}}}}}}}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicyHashAndEnabled("default"), IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledMissingEnabledThrows)
-{
-    nlohmann::json hits = {
-        {"total", {{"value", 1}}},
-        {"hits",
-         {{{"_source", {{"space", {{"hash", {{"sha256", "abc"}}}}}, {"document", {{"integrations", {"a"}}}}}}}}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicyHashAndEnabled("default"), IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledMissingIntegrationsThrows)
-{
-    nlohmann::json hits = {
-        {"total", {{"value", 1}}},
-        {"hits", {{{"_source", {{"space", {{"hash", {{"sha256", "abc"}}}}}, {"document", {{"enabled", true}}}}}}}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicyHashAndEnabled("default"), IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledEmptySpaceThrows)
-{
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicyHashAndEnabled(""), std::runtime_error);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledAfterShutdownThrows)
-{
-    auto connector = makeConnector();
-    connector->shutdown();
-    EXPECT_THROW(connector->getPolicyHashAndEnabled("default"), std::runtime_error);
-}
-
-/**************************
- * getPolicy
- **************************/
-namespace
-{
-nlohmann::json makePolicyHit(const std::string& indexName,
-                             const std::string& docName,
-                             const nlohmann::json& sortVal,
-                             std::optional<std::string> spaceHash = std::nullopt)
-{
-    nlohmann::json src = {{"document", {{"name", docName}}}};
-    if (spaceHash.has_value())
+    // The engine's own exception keeps the std::runtime_error contract the README states; callers catch std::exception.
+    searchAnswers(indexer_client::Outcome<nlohmann::json>::success(
+        responseWith({{"total", {{"value", 0}}}, {"hits", nlohmann::json::array()}})));
+    auto connector = makeReaderConnector();
+    try
     {
-        src["space"] = {{"hash", {{"sha256", *spaceHash}}}};
+        connector->getEngineRemoteConfig();
+        FAIL() << "expected an exception";
     }
-    return {{"_index", indexName}, {"_source", src}, {"sort", sortVal}};
-}
-} // namespace
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHappyPath)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, true)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json hits = {
-        {"total", {{"value", 5}}},
-        {"hits",
-         {makePolicyHit("wazuh-threatintel-kvdbs", "kv1", nlohmann::json::array({1, "a"})),
-          makePolicyHit("wazuh-threatintel-decoders", "d1", nlohmann::json::array({2, "b"})),
-          makePolicyHit("wazuh-threatintel-filters", "f1", nlohmann::json::array({3, "c"})),
-          makePolicyHit("wazuh-threatintel-integrations", "i1", nlohmann::json::array({4, "d"})),
-          makePolicyHit(
-              "wazuh-threatintel-policies", "policy1", nlohmann::json::array({5, "e"}), std::string("HASHX"))}}};
-
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
-
-    auto connector = makeConnector(/*maxHits=*/10);
-    auto resources = connector->getPolicy("default");
-
-    ASSERT_TRUE(resources.has_value());
-    EXPECT_EQ(resources->kvdbs.size(), 1U);
-    EXPECT_EQ(resources->decoders.size(), 1U);
-    EXPECT_EQ(resources->filters.size(), 1U);
-    EXPECT_EQ(resources->integration.size(), 1U);
-    EXPECT_TRUE(resources->policy.isObject());
-    std::string hash;
-    EXPECT_EQ(resources->policy.getString(hash, "/hash"), json::RetGet::Success);
-    EXPECT_EQ(hash, "HASHX");
-    std::string originSpace;
-    EXPECT_EQ(resources->policy.getString(originSpace, "/origin_space"), json::RetGet::Success);
-    EXPECT_EQ(originSpace, "default");
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_STREQ(e.what(), "Remote settings document not found");
+    }
 }
 
-TEST_F(WIndexerConnectorMockTest, GetPolicyEmptyResultEndsPagination)
+TEST_F(WIndexerConnectorTest, RemoteConfMultipleHitsThrows)
 {
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json hits = {{"total", {{"value", 0}}}, {"hits", nlohmann::json::array()}};
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
-
-    auto connector = makeConnector();
-    auto resources = connector->getPolicy("default");
-    ASSERT_TRUE(resources.has_value());
-    EXPECT_TRUE(resources->kvdbs.empty());
-    EXPECT_TRUE(resources->decoders.empty());
-    EXPECT_TRUE(resources->filters.empty());
-    EXPECT_TRUE(resources->integration.empty());
+    searchAnswers(indexer_client::Outcome<nlohmann::json>::success(
+        responseWith({{"total", {{"value", 2}}},
+                      {"hits", {{{"_source", {{"engine", {{"a", 1}}}}}}, {{"_source", {{"engine", {{"b", 2}}}}}}}}})));
+    auto connector = makeReaderConnector();
+    EXPECT_THROW(connector->getEngineRemoteConfig(), wiconnector::RemoteConfigError);
 }
 
-TEST_F(WIndexerConnectorMockTest, GetPolicyEmptySpaceThrows)
+TEST_F(WIndexerConnectorTest, RemoteConfMissingEngineThrows)
 {
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicy(""), std::runtime_error);
+    searchAnswers(indexer_client::Outcome<nlohmann::json>::success(
+        responseWith({{"total", {{"value", 1}}}, {"hits", {{{"_source", {{"other", "value"}}}}}}})));
+    auto connector = makeReaderConnector();
+    EXPECT_THROW(connector->getEngineRemoteConfig(), wiconnector::RemoteConfigError);
 }
 
-TEST_F(WIndexerConnectorMockTest, GetPolicyShutdownDuringPaginationThrows)
+TEST_F(WIndexerConnectorTest, RemoteConfResponseWithoutHitsThrows)
 {
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    auto connector = makeConnector();
-    connector->requestShutdown();
-    EXPECT_THROW(connector->getPolicy("default"), IndexerConnectorException);
+    searchAnswers(indexer_client::Outcome<nlohmann::json>::success(nlohmann::json {{"took", 1}}));
+    auto connector = makeReaderConnector();
+    EXPECT_THROW(connector->getEngineRemoteConfig(), wiconnector::RemoteConfigError);
 }
 
-TEST_F(WIndexerConnectorMockTest, GetPolicyAfterShutdownThrows)
+TEST_F(WIndexerConnectorTest, RemoteConfFailureThrowsWithTheCause)
 {
-    auto connector = makeConnector();
+    searchAnswers(indexer_client::Outcome<nlohmann::json>::failure(
+        indexer_client::Cause::NotFound, "index_not_found_exception", 404));
+    auto connector = makeReaderConnector();
+    try
+    {
+        connector->getEngineRemoteConfig();
+        FAIL() << "expected an exception";
+    }
+    catch (const wiconnector::RemoteConfigError& e)
+    {
+        EXPECT_NE(std::string {e.what()}.find("not_found"), std::string::npos) << e.what();
+    }
+}
+
+TEST_F(WIndexerConnectorTest, RemoteConfClientClosedThrows)
+{
+    // A search cut by requestClose() is a failure, never "no remote configuration".
+    searchAnswers(indexer_client::Outcome<nlohmann::json>::failure(indexer_client::Cause::ClientClosed, "closed"));
+    auto connector = makeReaderConnector();
+    EXPECT_THROW(connector->getEngineRemoteConfig(), wiconnector::RemoteConfigError);
+}
+
+TEST_F(WIndexerConnectorTest, RemoteConfClosedClientThrowsWithoutSearching)
+{
+    EXPECT_CALL(*client, query()).WillOnce(Return(nullptr));
+    EXPECT_CALL(*query, search(_, _, _, _)).Times(0);
+    auto connector = makeReaderConnector();
+    try
+    {
+        connector->getEngineRemoteConfig();
+        FAIL() << "expected an exception";
+    }
+    catch (const wiconnector::RemoteConfigError& e)
+    {
+        EXPECT_NE(std::string {e.what()}.find("client_closed"), std::string::npos) << e.what();
+    }
+}
+
+TEST_F(WIndexerConnectorTest, RemoteConfNoUsableNodeFailsAtOnce)
+{
+    ON_CALL(*client, health())
+        .WillByDefault(Return(healthOf(indexer_client::HealthView::NodeState::Down, "connect: refused")));
+    EXPECT_CALL(*query, search(_, _, _, _)).Times(0);
+    auto connector = makeReaderConnector();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    EXPECT_THROW(connector->getEngineRemoteConfig(), wiconnector::RemoteConfigError);
+    EXPECT_LT(std::chrono::steady_clock::now() - t0, std::chrono::milliseconds(100));
+}
+
+TEST_F(WIndexerConnectorTest, RemoteConfNoUsableNodeMessage)
+{
+    // The whole text the operator reads when every node was probed and none is usable: each node's url and reason, in
+    // order, separated by "; " (the library must keep it as it is).
+    indexer_client::HealthView view;
+    view.nodes.push_back({"http://node-1:9200", indexer_client::HealthView::NodeState::Down, "connect: refused"});
+    view.nodes.push_back({"http://node-2:9200", indexer_client::HealthView::NodeState::Down, "status 503"});
+    ON_CALL(*client, health()).WillByDefault(Return(view));
+    EXPECT_CALL(*query, search(_, _, _, _)).Times(0);
+    auto connector = makeReaderConnector();
+    try
+    {
+        connector->getEngineRemoteConfig();
+        FAIL() << "expected an exception";
+    }
+    catch (const std::exception& e)
+    {
+        EXPECT_STREQ(e.what(),
+                     "Search request failed: no usable indexer node (http://node-1:9200: connect: refused; "
+                     "http://node-2:9200: status 503)");
+    }
+}
+
+TEST_F(WIndexerConnectorTest, RemoteConfWaitsForTheFirstProbe)
+{
+    // Before the first probe round every node is Down without a reason: the call goes to the library, which waits.
+    ON_CALL(*client, health()).WillByDefault(Return(healthOf(indexer_client::HealthView::NodeState::Down, "")));
+    searchAnswers(indexer_client::Outcome<nlohmann::json>::success(
+        responseWith({{"total", {{"value", 1}}}, {"hits", {{{"_source", {{"engine", nlohmann::json::object()}}}}}}})));
+    auto connector = makeReaderConnector();
+    EXPECT_NO_THROW(connector->getEngineRemoteConfig());
+}
+
+TEST_F(WIndexerConnectorTest, RemoteConfWaitBeforeTheFirstProbeIsCapped)
+{
+    // Before the first probe round the wait for a node is capped like the content adapter's probeDeadline,
+    // so one read does not hold a scheduler thread for a whole request timeout (45 s here).
+    ON_CALL(*client, health()).WillByDefault(Return(healthOf(indexer_client::HealthView::NodeState::Down, "")));
+    indexer_client::Deadline deadline;
+    const auto before = std::chrono::steady_clock::now();
+    EXPECT_CALL(*query, search(_, _, _, _))
+        .WillOnce(Invoke(
+            [&](std::string_view,
+                const nlohmann::json&,
+                const indexer_client::QueryOptions&,
+                indexer_client::Deadline d)
+            {
+                deadline = d;
+                return indexer_client::Outcome<nlohmann::json>::success(responseWith(
+                    {{"total", {{"value", 1}}}, {"hits", {{{"_source", {{"engine", nlohmann::json::object()}}}}}}}));
+            }));
+    auto connector = makeReaderConnector();
+    EXPECT_NO_THROW(connector->getEngineRemoteConfig());
+    EXPECT_LE(deadline - before, std::chrono::milliseconds {10000} + std::chrono::milliseconds {500});
+}
+
+TEST_F(WIndexerConnectorTest, RemoteConfAfterShutdownThrows)
+{
+    auto connector = makeReaderConnector();
     connector->shutdown();
-    EXPECT_THROW(connector->getPolicy("default"), std::runtime_error);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyUnknownIndexNameThrows)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json hits = {{"total", {{"value", 1}}},
-                           {"hits", {makePolicyHit("not-a-known-index", "x", nlohmann::json::array({1, "a"}))}}};
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
-
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicy("default"), IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyMissingPolicyHashThrows)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    // Provide a hit whose _source.space.hash.sha256 is the wrong type (number instead of string)
-    // so the get<string>() conversion throws, exercising the catch in getPolicy.
-    nlohmann::json badHit = {{"_index", "wazuh-threatintel-policies"},
-                             {"_source", {{"document", {{"name", "p"}}}, {"space", {{"hash", {{"sha256", 12345}}}}}}},
-                             {"sort", nlohmann::json::array({1, "a"})}};
-    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {badHit}}};
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
-
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicy("default"), IndexerConnectorException);
-}
-
-/**************************
- * getEngineRemoteConfig
- **************************/
-TEST_F(WIndexerConnectorMockTest, GetEngineRemoteConfigHappyPath)
-{
-    nlohmann::json hits = {{"total", {{"value", 1}}},
-                           {"hits", {{{"_source", {{"engine", {{"index_raw_events", false}}}}}}}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-
-    auto connector = makeConnector();
-    auto cfg = connector->getEngineRemoteConfig();
-    EXPECT_TRUE(cfg.isObject());
-}
-
-TEST_F(WIndexerConnectorMockTest, GetEngineRemoteConfigZeroHitsThrows)
-{
-    nlohmann::json hits = {{"total", {{"value", 0}}}, {"hits", nlohmann::json::array()}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getEngineRemoteConfig(), IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetEngineRemoteConfigMultipleHitsThrows)
-{
-    nlohmann::json hits = {
-        {"total", {{"value", 2}}},
-        {"hits", {{{"_source", {{"engine", {{"a", 1}}}}}}, {{"_source", {{"engine", {{"b", 2}}}}}}}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getEngineRemoteConfig(), IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetEngineRemoteConfigMissingEngineThrows)
-{
-    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {{{"_source", {{"other", "value"}}}}}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getEngineRemoteConfig(), IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetEngineRemoteConfigEngineNotObjectThrows)
-{
-    nlohmann::json hits = {{"total", {{"value", 1}}}, {"hits", {{{"_source", {{"engine", "not-an-object"}}}}}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(hits));
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getEngineRemoteConfig(), IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetEngineRemoteConfigAfterShutdownThrows)
-{
-    auto connector = makeConnector();
-    connector->shutdown();
+    EXPECT_CALL(*query, search(_, _, _, _)).Times(0);
     EXPECT_THROW(connector->getEngineRemoteConfig(), std::runtime_error);
+    EXPECT_EQ(client.use_count(), 1); // shutdown() released the Client.
 }
 
-/**************************
- * getIocTypeHashes
- **************************/
-TEST_F(WIndexerConnectorMockTest, GetIocTypeHashesHappyPath)
+TEST_F(WIndexerConnectorTest, RemoteConfNullReaderIsRejected)
 {
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json firstPage = {
-        {"hits",
-         {{{"_id", "__ioc_type_hashes__"},
-           {"_source",
-            {{"type_hashes",
-              {{"ip", {{"hash", {{"sha256", "h-ip"}}}}}, {"domain", {{"hash", {{"sha256", "h-dom"}}}}}}}}},
-           {"sort", nlohmann::json::array({1, "a"})}}}}};
-    nlohmann::json emptyPage = {{"hits", nlohmann::json::array()}};
-
-    // batchSize is 1: queryByBatches keeps paginating while size == batchSize, so we need
-    // a second empty response to terminate the loop.
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(firstPage)).WillOnce(Return(emptyPage));
-
-    auto connector = makeConnector();
-    auto result = connector->getIocTypeHashes();
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->size(), 2U);
-    EXPECT_EQ((*result)["ip"], "h-ip");
-    EXPECT_EQ((*result)["domain"], "h-dom");
-}
-
-TEST_F(WIndexerConnectorMockTest, GetIocTypeHashesNoDocumentThrows)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json hits = {{"hits", nlohmann::json::array()}};
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
-
-    auto connector = makeConnector();
-    EXPECT_EQ(connector->getIocTypeHashes(), std::nullopt);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetIocTypeHashesFlatFormat)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json firstPage = {{"hits",
-                                 {{{"_id", "__ioc_type_hashes__"},
-                                   {"_source", {{"ip", {{"hash", {{"sha256", "h-ip"}}}}}}},
-                                   {"sort", nlohmann::json::array({1, "a"})}}}}};
-    nlohmann::json emptyPage = {{"hits", nlohmann::json::array()}};
-
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(firstPage)).WillOnce(Return(emptyPage));
-
-    auto connector = makeConnector();
-    auto result = connector->getIocTypeHashes();
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ((*result)["ip"], "h-ip");
-}
-
-/**************************
- * streamIocsByType
- **************************/
-TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeHappyPath)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    auto makeIocHit = [](const std::string& name, const nlohmann::json& sortVal)
-    {
-        return nlohmann::json {
-            {"_id", name}, {"_source", {{"document", {{"name", name}, {"type", "ip"}}}}}, {"sort", sortVal}};
-    };
-
-    // Two hits: first call returns 2, which equals batchSize → loop terminates.
-    nlohmann::json firstPage = {
-        {"hits",
-         {makeIocHit("ioc1", nlohmann::json::array({1, "a"})), makeIocHit("ioc2", nlohmann::json::array({2, "b"}))}}};
-
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(firstPage));
-
-    std::vector<std::pair<std::string, std::string>> received;
-    auto connector = makeConnector();
-    auto count = connector->streamIocsByType("ip",
-                                             /*batchSize=*/10,
-                                             [&received](const std::string& k, const std::string& v)
-                                             { received.emplace_back(k, v); });
-    EXPECT_EQ(count, 2U);
-    EXPECT_EQ(received.size(), 2U);
-    EXPECT_EQ(received[0].first, "ioc1");
-    EXPECT_EQ(received[1].first, "ioc2");
-}
-
-TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeEmptyTypeThrows)
-{
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->streamIocsByType("", 10, [](const std::string&, const std::string&) {}),
+    EXPECT_THROW(wiconnector::WIndexerConnector(nullptr, REMOTE_CONF_REQUEST_TIMEOUT, QUEUE_CAPACITY),
                  std::runtime_error);
-}
-
-TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeNullCallbackThrows)
-{
-    auto connector = makeConnector();
-    wiconnector::IWIndexerConnector::IocRecordCallback nullCb;
-    EXPECT_THROW(connector->streamIocsByType("ip", 10, nullCb), std::runtime_error);
-}
-
-TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeSkipsHitWithoutDocumentName)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json hits = {{"hits",
-                            {{{"_id", "missing-name"},
-                              {"_source", {{"document", {{"type", "ip"}}}}},
-                              {"sort", nlohmann::json::array({1, "a"})}}}}};
-
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
-
-    auto connector = makeConnector();
-    auto count = connector->streamIocsByType("ip", 10, [](const std::string&, const std::string&) {});
-    EXPECT_EQ(count, 0U);
-}
-
-TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeSkipsHitWithoutSource)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json hits = {{"hits", {{{"_id", "no-source"}, {"sort", nlohmann::json::array({1, "a"})}}}}};
-
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _)).WillOnce(Return(hits));
-
-    auto connector = makeConnector();
-    auto count = connector->streamIocsByType("ip", 10, [](const std::string&, const std::string&) {});
-    EXPECT_EQ(count, 0U);
-}
-
-TEST_F(WIndexerConnectorMockTest, StreamIocsByTypePaginatesAndStopsOnShutdown)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    auto fullPage = [&](const std::string& prefix)
-    {
-        nlohmann::json arr = nlohmann::json::array();
-        for (int i = 0; i < 2; ++i)
-        {
-            arr.push_back({{"_id", prefix + std::to_string(i)},
-                           {"_source", {{"document", {{"name", prefix + std::to_string(i)}, {"type", "ip"}}}}},
-                           {"sort", nlohmann::json::array({i, "x"})}});
-        }
-        return nlohmann::json {{"hits", arr}};
-    };
-
-    auto connector = makeConnector();
-
-    // First call returns a full page, then we trigger shutdown so the
-    // second iteration short-circuits with an exception.
-    EXPECT_CALL(*mock, search(_, _, _, _, _, _))
-        .WillOnce(DoAll(Invoke([connector_ptr = connector.get()](const PointInTime&,
-                                                                 std::size_t,
-                                                                 const nlohmann::json&,
-                                                                 const nlohmann::json&,
-                                                                 const std::optional<nlohmann::json>&,
-                                                                 const std::optional<nlohmann::json>&)
-                               { connector_ptr->requestShutdown(); }),
-                        Return(fullPage("a"))));
-
-    EXPECT_THROW(connector->streamIocsByType("ip", 2, [](const std::string&, const std::string&) {}),
-                 IndexerConnectorException);
-}
-
-/****************************************************************************************
- * Consumer validation (consumerIdToValidate) & PIT tests
- ****************************************************************************************/
-
-namespace
-{
-/// Helper: consumer hit with given status
-nlohmann::json consumerHit(const std::string& status)
-{
-    return {{"_source", {{"status", status}}}, {"sort", nlohmann::json::array({1, "a"})}};
-}
-
-/// Helper: consumer hit with status and local_offset
-nlohmann::json consumerHitWithOffset(const std::string& status, int64_t offset)
-{
-    return {{"_source", {{"status", status}, {"local_offset", offset}}}, {"sort", nlohmann::json::array({1, "a"})}};
-}
-
-/// Helper: consumer search response
-nlohmann::json consumerResponse(const std::string& status)
-{
-    return {{"total", {{"value", 1}}}, {"hits", {consumerHit(status)}}};
-}
-
-/// Helper: empty consumer response (not found)
-nlohmann::json emptyConsumerResponse()
-{
-    return {{"total", {{"value", 0}}}, {"hits", nlohmann::json::array()}};
-}
-
-/// Helper: consumer response with status and local_offset (for isConsumerReadyForSync)
-nlohmann::json consumerReadyResponse(const std::string& status, int64_t offset)
-{
-    return {{"total", {{"value", 1}}}, {"hits", {consumerHitWithOffset(status, offset)}}};
-}
-} // namespace
-
-/**************************
- * isConsumerReadyForSync
- **************************/
-TEST_F(WIndexerConnectorMockTest, IsConsumerReadyForSyncWhenReadyWithOffset)
-{
-    nlohmann::json resp = consumerReadyResponse("ready", 42);
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(resp));
-    auto connector = makeConnector();
-    EXPECT_TRUE(connector->isConsumerReadyForSync("my-consumer"));
-}
-
-TEST_F(WIndexerConnectorMockTest, IsConsumerReadyForSyncWhenNotReady)
-{
-    nlohmann::json resp = consumerReadyResponse("running", 42);
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(resp));
-    auto connector = makeConnector();
-    EXPECT_FALSE(connector->isConsumerReadyForSync("my-consumer"));
-}
-
-TEST_F(WIndexerConnectorMockTest, IsConsumerReadyForSyncWhenReadyWithZeroOffset)
-{
-    nlohmann::json resp = consumerReadyResponse("ready", 0);
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(resp));
-    auto connector = makeConnector();
-    EXPECT_FALSE(connector->isConsumerReadyForSync("my-consumer"));
-}
-
-TEST_F(WIndexerConnectorMockTest, IsConsumerReadyForSyncNotFound)
-{
-    nlohmann::json resp = emptyConsumerResponse();
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(resp));
-    auto connector = makeConnector();
-    EXPECT_FALSE(connector->isConsumerReadyForSync("my-consumer"));
-}
-
-TEST_F(WIndexerConnectorMockTest, IsConsumerReadyForSyncMissingStatusField)
-{
-    nlohmann::json resp = {
-        {"total", {{"value", 1}}},
-        {"hits", {{{"_source", {{"local_offset", 10}}}, {"sort", nlohmann::json::array({1, "a"})}}}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(resp));
-    auto connector = makeConnector();
-    EXPECT_FALSE(connector->isConsumerReadyForSync("my-consumer"));
-}
-
-TEST_F(WIndexerConnectorMockTest, IsConsumerReadyForSyncMissingLocalOffsetField)
-{
-    nlohmann::json resp = {{"total", {{"value", 1}}},
-                           {"hits", {{{"_source", {{"status", "ready"}}}, {"sort", nlohmann::json::array({1, "a"})}}}}};
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Return(resp));
-    auto connector = makeConnector();
-    EXPECT_FALSE(connector->isConsumerReadyForSync("my-consumer"));
-}
-
-TEST_F(WIndexerConnectorMockTest, IsConsumerReadyForSyncReturnsFalseAfterShutdown)
-{
-    auto connector = makeConnector();
-    connector->shutdown();
-    EXPECT_FALSE(connector->isConsumerReadyForSync("my-consumer"));
-}
-
-TEST_F(WIndexerConnectorMockTest, IsConsumerReadyForSyncReturnsFalseOnException)
-{
-    EXPECT_CALL(*mock, search(An<std::string_view>(), 1U, _, _)).WillOnce(Throw(std::runtime_error("network error")));
-    auto connector = makeConnector();
-    EXPECT_FALSE(connector->isConsumerReadyForSync("my-consumer"));
-}
-
-/**************************
- * getPolicyHashAndEnabled with consumerIdToValidate
- **************************/
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledWithConsumerReady)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    // First PIT search: consumer validation → ready
-    // Second PIT search: policy hash query
-    nlohmann::json consumerResp = consumerResponse("ready");
-    nlohmann::json policyResp = {{"total", {{"value", 1}}}, {"hits", {policyHit("hash-abc", true)}}};
-
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
-        .WillOnce(Return(consumerResp))
-        .WillOnce(Return(policyResp));
-
-    auto connector = makeConnector();
-    auto result = connector->getPolicyHashAndEnabled("default", std::optional<std::string_view>("my-consumer"));
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->first, "hash-abc");
-    EXPECT_TRUE(result->second);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledWithConsumerNotReady)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json consumerResp = consumerResponse("running");
-
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _)).WillOnce(Return(consumerResp));
-
-    auto connector = makeConnector();
-    auto result = connector->getPolicyHashAndEnabled("default", std::optional<std::string_view>("my-consumer"));
-    EXPECT_FALSE(result.has_value());
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledWithConsumerNotFound)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json consumerResp = emptyConsumerResponse();
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _)).WillOnce(Return(consumerResp));
-
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicyHashAndEnabled("default", std::optional<std::string_view>("no-such-consumer")),
-                 IndexerConnectorException);
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyHashAndEnabledWithConsumerMissingStatus)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json consumerResp = {
-        {"total", {{"value", 1}}},
-        {"hits", {{{"_source", {{"other", "field"}}}, {"sort", nlohmann::json::array({1, "a"})}}}}};
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _)).WillOnce(Return(consumerResp));
-
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicyHashAndEnabled("default", std::optional<std::string_view>("my-consumer")),
-                 IndexerConnectorException);
-}
-
-/**************************
- * getPolicy with consumerIdToValidate
- **************************/
-TEST_F(WIndexerConnectorMockTest, GetPolicyWithConsumerReady)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    // First PIT search: consumer validation → ready
-    nlohmann::json consumerResp = consumerResponse("ready");
-    // Second PIT search: policy resources (includes a consumer index hit that should be skipped)
-    nlohmann::json policyPage = {
-        {"total", {{"value", 3}}},
-        {"hits",
-         {// Consumer hit from PIT — should be skipped
-          {{"_index", ".wazuh-cti-consumers"},
-           {"_source", {{"status", "ready"}}},
-           {"sort", nlohmann::json::array({0, "z"})}},
-          makePolicyHit("wazuh-threatintel-decoders", "d1", nlohmann::json::array({1, "a"})),
-          makePolicyHit(
-              "wazuh-threatintel-policies", "policy1", nlohmann::json::array({2, "b"}), std::string("HASH1"))}}};
-
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
-        .WillOnce(Return(consumerResp))
-        .WillOnce(Return(policyPage));
-
-    auto connector = makeConnector(/*maxHits=*/10);
-    auto resources = connector->getPolicy("standard", std::optional<std::string_view>("my-consumer"));
-    ASSERT_TRUE(resources.has_value());
-    EXPECT_EQ(resources->decoders.size(), 1U);
-    EXPECT_TRUE(resources->policy.isObject());
-    // Consumer index hit was filtered out
-    EXPECT_TRUE(resources->kvdbs.empty());
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyWithConsumerNotReady)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json consumerResp = consumerResponse("running");
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _)).WillOnce(Return(consumerResp));
-
-    auto connector = makeConnector();
-    auto resources = connector->getPolicy("standard", std::optional<std::string_view>("my-consumer"));
-    EXPECT_FALSE(resources.has_value());
-}
-
-TEST_F(WIndexerConnectorMockTest, GetPolicyWithConsumerNotFound)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json consumerResp = emptyConsumerResponse();
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _)).WillOnce(Return(consumerResp));
-
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getPolicy("standard", std::optional<std::string_view>("no-consumer")),
-                 IndexerConnectorException);
-}
-
-/**************************
- * getIocTypeHashes with consumerIdToValidate
- **************************/
-TEST_F(WIndexerConnectorMockTest, GetIocTypeHashesWithConsumerReady)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    // First PIT search: consumer validation → ready
-    nlohmann::json consumerResp = consumerResponse("ready");
-    // Second PIT search: hash document
-    nlohmann::json hashPage = {{"hits",
-                                {{{"_id", "__ioc_type_hashes__"},
-                                  {"_source", {{"type_hashes", {{"ip", {{"hash", {{"sha256", "h-ip"}}}}}}}}},
-                                  {"sort", nlohmann::json::array({1, "a"})}}}}};
-    nlohmann::json emptyPage = {{"hits", nlohmann::json::array()}};
-
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
-        .WillOnce(Return(consumerResp))
-        .WillOnce(Return(hashPage))
-        .WillOnce(Return(emptyPage));
-
-    auto connector = makeConnector();
-    auto result = connector->getIocTypeHashes(std::optional<std::string_view>("my-consumer"));
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->size(), 1U);
-    EXPECT_EQ((*result)["ip"], "h-ip");
-}
-
-TEST_F(WIndexerConnectorMockTest, GetIocTypeHashesWithConsumerNotReady)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json consumerResp = consumerResponse("running");
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _)).WillOnce(Return(consumerResp));
-
-    auto connector = makeConnector();
-    auto result = connector->getIocTypeHashes(std::optional<std::string_view>("my-consumer"));
-    EXPECT_FALSE(result.has_value());
-}
-
-TEST_F(WIndexerConnectorMockTest, GetIocTypeHashesWithConsumerNotFound)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json consumerResp = emptyConsumerResponse();
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _)).WillOnce(Return(consumerResp));
-
-    auto connector = makeConnector();
-    EXPECT_THROW(connector->getIocTypeHashes(std::optional<std::string_view>("no-consumer")),
-                 IndexerConnectorException);
-}
-
-/**************************
- * streamIocsByType with consumerIdToValidate
- **************************/
-TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeWithConsumerReady)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json consumerResp = consumerResponse("ready");
-    nlohmann::json iocPage = {{"hits",
-                               {{{"_id", "ioc1"},
-                                 {"_source", {{"document", {{"name", "ioc1"}, {"type", "ip"}}}}},
-                                 {"sort", nlohmann::json::array({1, "a"})}}}}};
-
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
-        .WillOnce(Return(consumerResp))
-        .WillOnce(Return(iocPage));
-
-    std::vector<std::string> received;
-    auto connector = makeConnector();
-    auto count = connector->streamIocsByType(
-        "ip",
-        10,
-        [&received](const std::string& k, const std::string&) { received.push_back(k); },
-        std::optional<std::string_view>("my-consumer"));
-    ASSERT_TRUE(count.has_value());
-    EXPECT_EQ(*count, 1U);
-    EXPECT_EQ(received.size(), 1U);
-    EXPECT_EQ(received[0], "ioc1");
-}
-
-TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeWithConsumerNotReady)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json consumerResp = consumerResponse("running");
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _)).WillOnce(Return(consumerResp));
-
-    auto connector = makeConnector();
-    auto count = connector->streamIocsByType(
-        "ip", 10, [](const std::string&, const std::string&) {}, std::optional<std::string_view>("my-consumer"));
-    EXPECT_FALSE(count.has_value());
-}
-
-TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeWithConsumerNotFound)
-{
-    auto pit = makePit();
-    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
-    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
-
-    nlohmann::json consumerResp = emptyConsumerResponse();
-    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _)).WillOnce(Return(consumerResp));
-
-    auto connector = makeConnector();
-    EXPECT_THROW(
-        connector->streamIocsByType(
-            "ip", 10, [](const std::string&, const std::string&) {}, std::optional<std::string_view>("no-consumer")),
-        IndexerConnectorException);
 }

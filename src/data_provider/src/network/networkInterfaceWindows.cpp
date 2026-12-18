@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * November 4, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -116,6 +115,7 @@ void WindowsNetworkImpl<Utils::NetworkWindowsHelper::COMMON_DATA>::buildNetworkD
     networkCommon["host_network_egress_drops"]     = stats.txDropped;
     networkCommon["host_network_ingress_drops"]    = stats.rxDropped;
 
-    networkCommon["interface_mtu"]   = m_interfaceAddress->mtu();
-    networkCommon["network_gateway"] = m_interfaceAddress->gateway();
+    networkCommon["interface_mtu"]    = m_interfaceAddress->mtu();
+    networkCommon["network_gateway"]  = m_interfaceAddress->gateway();
+    networkCommon["network_gateway6"] = m_interfaceAddress->gatewayV6();
 }

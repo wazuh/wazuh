@@ -1,17 +1,18 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 7, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
  * License (version 2) as published by the FSF - Free Software
  * Foundation.
  */
+#include <algorithm>
 #include <fstream>
 #include <iostream>
 #include <regex>
 #include <sys/utsname.h>
+#include <unordered_set>
 #include "packages/modernPackageDataRetriever.hpp"
 #include "sharedDefs.h"
 #include "stringHelper.h"
@@ -19,11 +20,14 @@
 #include <filesystem_wrapper.hpp>
 #include "cmdHelper.h"
 #include "osinfo/sysOsParsers.h"
+#include "hardware/cpuInfoLinux.h"
 #include "sysInfo.hpp"
 #include "procpsWrapperLinux.hpp"
+#include "processes/processArgs.h"
 #include "networkUnixHelper.h"
 #include "networkHelper.h"
 #include "network/networkLinuxWrapper.h"
+#include "network/networkLinuxAddressResolver.h"
 #include "network/networkFamilyDataAFactory.h"
 #include "ports/portLinuxWrapper.h"
 #include "ports/portImpl.h"
@@ -33,6 +37,9 @@
 #include "timeHelper.h"
 #include "groups_linux.hpp"
 #include "user_groups_linux.hpp"
+#include "auth_failures_linux.hpp"
+#include "last_login_linux.hpp"
+#include "last_login_resolution.hpp"
 #include "logged_in_users_linux.hpp"
 #include "shadow_linux.hpp"
 #include "sudoers_unix.hpp"
@@ -75,45 +82,39 @@ static bool getSystemInfo(const std::string& fileName, const std::string& separa
     return ret;
 }
 
+// process->cmd (/proc/<pid>/comm) is capped at TASK_COMM_LEN (15 chars); use the
+// untruncated argv[0] basename instead, falling back to comm for kernel threads,
+// which have no cmdline.
+static std::string getProcessName(const proc_t* process, const std::string& commandLine)
+{
+    const std::string baseName {commandLine.empty() ? std::string {} : std::filesystem::path(commandLine).filename().string()};
+    return baseName.empty() ? process->cmd : baseName;
+}
+
+static std::string getProcessCommandLine(const proc_t* process)
+{
+    return process->cmdline && process->cmdline[0] ? process->cmdline[0] : std::string {};
+}
+
 static nlohmann::json getProcessInfo(const proc_t* process)
 {
     nlohmann::json jsProcessInfo{};
     // Current process information
     jsProcessInfo["pid"]        = std::to_string(process->tid);
-    jsProcessInfo["name"]       = process->cmd;
     jsProcessInfo["state"]      = &process->state;
     jsProcessInfo["parent_pid"] = process->ppid;
     jsProcessInfo["utime"]      = process->utime;
     jsProcessInfo["stime"]      = process->stime;
-    std::string commandLine;
-    std::string commandLineArgs;
-    unsigned int commandLineCount = 0;
+    // getProcessCommandLine() stays argv[0]: the process name and the SCA process rules are
+    // matched against the executable alone. The inventory gets the full command line.
+    const std::string executable {getProcessCommandLine(process)};
+    const auto args {ProcessArgs::fromArgv(process->cmdline)};
 
-    if (process->cmdline && process->cmdline[0])
-    {
-        commandLine = process->cmdline[0];
-
-        for (int idx = 1; process->cmdline[idx]; ++idx)
-        {
-            const auto cmdlineArgSize { sizeof(process->cmdline[idx]) };
-
-            if (strnlen(process->cmdline[idx], cmdlineArgSize) != 0)
-            {
-                commandLineArgs += process->cmdline[idx];
-
-                if (process->cmdline[idx + 1])
-                {
-                    commandLineArgs += " ";
-                }
-
-                commandLineCount++;
-            }
-        }
-    }
-
-    jsProcessInfo["command_line"] = commandLine;
-    jsProcessInfo["args"]         = commandLineArgs;
-    jsProcessInfo["args_count"]   = commandLineCount;
+    // cmdline and comm are arbitrary bytes; the inventory JSON must be valid UTF-8.
+    jsProcessInfo["name"]         = Utils::sanitizeUtf8(getProcessName(process, executable));
+    jsProcessInfo["command_line"] = Utils::sanitizeUtf8(ProcessArgs::commandLine(executable, args));
+    jsProcessInfo["args"]         = ProcessArgs::encode(args);
+    jsProcessInfo["args_count"]   = args.size();
     jsProcessInfo["start"]        = Utils::rawTimestampToISO8601(static_cast<uint32_t>(Utils::timeTick2unixTime(process->start_time)));
     return jsProcessInfo;
 }
@@ -137,17 +138,9 @@ static std::string getSerialNumber()
 
 static std::string getCpuName()
 {
-    std::string retVal { UNKNOWN_VALUE };
     std::map<std::string, std::string> systemInfo;
     getSystemInfo(WM_SYS_CPU_DIR, ":", systemInfo);
-    const auto& it { systemInfo.find("model name") };
-
-    if (it != systemInfo.end())
-    {
-        retVal = it->second;
-    }
-
-    return retVal;
+    return CpuInfoLinux::cpuName(systemInfo);
 }
 
 static int getCpuCores()
@@ -380,13 +373,29 @@ nlohmann::json SysInfo::getNetworks() const
     std::map<std::string, std::vector<ifaddrs*>> networkInterfaces;
     Utils::NetworkUnixHelper::getNetworks(interfacesAddress, networkInterfaces);
 
-    for (const auto& interface : networkInterfaces)
+    IPv4AddressLinks addressLinks;
+    const auto addressFlags { std::make_shared<IPv4AddressFlags>() };
+
+    try
+    {
+        addressLinks = NetworkLinuxAddressResolver::resolveLinks(NetworkLinuxAddressResolver::dumpIPv4Addresses(), interfacesAddress.get(), addressFlags.get());
+    }
+    catch (...)
+    {
+        // Without the dump, IPv4 entries keep being grouped by their label.
+    }
+
+    // One read of the IPv4 route table, shared by every entry.
+    const auto gatewaysV4 { std::make_shared<const IPv4Gateways>(NetworkLinuxInterface::loadGatewaysV4()) };
+    const auto gatewaysV6 { std::make_shared<const IPv6Gateways>(NetworkLinuxInterface::loadGatewaysV6(NetworkLinuxAddressResolver::dumpIPv6DefaultGateways)) };
+
+    for (const auto& interface : NetworkLinuxAddressResolver::groupByLink(interfacesAddress.get(), networkInterfaces, addressLinks))
     {
         nlohmann::json ifaddr {};
 
         for (auto addr : interface.second)
         {
-            const auto networkInterfacePtr { FactoryNetworkFamilyCreator<OSPlatformType::LINUX>::create(std::make_shared<NetworkLinuxInterface>(addr)) };
+            const auto networkInterfacePtr { FactoryNetworkFamilyCreator<OSPlatformType::LINUX>::create(std::make_shared<NetworkLinuxInterface>(addr, interface.first, addressFlags, gatewaysV4, gatewaysV6)) };
 
             if (networkInterfacePtr)
             {
@@ -394,14 +403,18 @@ nlohmann::json SysInfo::getNetworks() const
             }
         }
 
-        networks["iface"].push_back(ifaddr);
+        // Only the link entry carries the interface data; a group without it cannot be reported.
+        if (ifaddr.contains("interface_name"))
+        {
+            networks["iface"].push_back(ifaddr);
+        }
     }
 
     return networks;
 }
 
 
-ProcessInfo portProcessInfo(const std::string& procPath, const std::deque<int64_t>& inodes)
+ProcessInfo portProcessInfo(const std::string& procPath, const std::unordered_set<int64_t>& inodes)
 {
     ProcessInfo ret;
     auto getProcessName = [](const std::string & filePath) -> std::string
@@ -505,10 +518,7 @@ ProcessInfo portProcessInfo(const std::string& procPath, const std::deque<int64_
                                 {
                                     int64_t inode {findInode(fdFilePath)};
 
-                                    if (std::any_of(inodes.cbegin(), inodes.cend(), [&](const auto it)
-                                {
-                                    return it == inode;
-                                }))
+                                    if (inodes.count(inode) != 0)
                                     {
                                         std::string statPath = (procFile / "stat").string();
                                         std::string processName = getProcessName(statPath);
@@ -547,7 +557,7 @@ ProcessInfo portProcessInfo(const std::string& procPath, const std::deque<int64_
 nlohmann::json SysInfo::getPorts() const
 {
     nlohmann::json ports;
-    std::deque<int64_t> inodes;
+    std::unordered_set<int64_t> inodes;
 
     for (const auto& portType : PORTS_TYPE)
     {
@@ -567,8 +577,9 @@ nlohmann::json SysInfo::getPorts() const
                     row = Utils::trim(row);
                     Utils::replaceAll(row, "\t", " ");
                     row = Utils::trimRepeated(row, ' ');
-                    std::make_unique<PortImpl>(std::make_shared<LinuxPortWrapper>(portType.first, row))->buildPortData(port);
-                    inodes.push_back(port.at("file_inode"));
+                    const LinuxPortWrapper wrapper(portType.first, row);
+                    PortImpl(wrapper).buildPortData(port);
+                    inodes.insert(port.at("file_inode").get<int64_t>());
                     ports.push_back(std::move(port));
                 }
 
@@ -621,6 +632,17 @@ void SysInfo::getProcessesInfo(std::function<void(nlohmann::json&)> callback) co
     });
 }
 
+void SysInfo::processNames(std::function<void(const ProcessNames&)> callback)
+{
+    // Only stat (for comm) and cmdline are needed, so skip the environment, memory
+    // and user/group lookups that the full inventory scan pays for.
+    ProcpsWrapper::scanProcesses(PROC_FILLSTAT | PROC_FILLARG, [&callback](const proc_t* process)
+    {
+        const auto commandLine {getProcessCommandLine(process)};
+        callback({getProcessName(process, commandLine), commandLine, process->cmd});
+    });
+}
+
 void SysInfo::getPackages(std::function<void(nlohmann::json&)> callback) const
 {
     FactoryPackagesCreator::getPackages(callback);
@@ -651,6 +673,15 @@ nlohmann::json SysInfo::getGroups() const
 
     auto collectedGroups = groupsProvider.collect({});
 
+    // Resolve the members of every group in one pass over the group and passwd databases.
+    // Asking per group cost a group lookup and a whole passwd enumeration for each group, and
+    // on a host whose accounts come from a network directory each of those went to it.
+    // An empty set means "every group" and always yields an object keyed by gid.
+    const auto usersByGid = collectedGroups.empty()
+                            ? nlohmann::json::object()
+                            : userGroupsProvider.getUserNamesByGid({});
+    const auto noMembers = nlohmann::json::array();
+
     for (auto& group : collectedGroups)
     {
         nlohmann::json groupItem {};
@@ -662,8 +693,9 @@ nlohmann::json SysInfo::getGroups() const
         groupItem["group_uuid"] = UNKNOWN_VALUE;
         groupItem["group_is_hidden"] = 0;
 
-        std::set<gid_t> gids {static_cast<gid_t>(group["gid"].get<int>())};
-        auto collectedUsersGroups = userGroupsProvider.getUserNamesByGid(gids);
+        // Keyed exactly as getUserNamesByGid() built it, from gid_t.
+        const auto entry = usersByGid.find(std::to_string(static_cast<gid_t>(group["gid"].get<int>())));
+        const auto& collectedUsersGroups = entry != usersByGid.end() ? *entry : noMembers;
 
         if (collectedUsersGroups.empty())
         {
@@ -671,19 +703,7 @@ nlohmann::json SysInfo::getGroups() const
         }
         else
         {
-            std::string usersConcatenated;
-
-            for (const auto& user : collectedUsersGroups)
-            {
-                if (!usersConcatenated.empty())
-                {
-                    usersConcatenated += secondaryArraySeparator;
-                }
-
-                usersConcatenated += user.get<std::string>();
-            }
-
-            groupItem["group_users"] = usersConcatenated;
+            groupItem["group_users"] = Utils::join(collectedUsersGroups.get<std::vector<std::string>>(), arraySeparator);
         }
 
         result.push_back(std::move(groupItem));
@@ -706,7 +726,43 @@ nlohmann::json SysInfo::getUsers() const
     ShadowProvider shadowProvide;
     auto collectedShadow = shadowProvide.collect();
 
+    // The rules do not depend on the user, and re-reading /etc/sudoers and its includes per
+    // account is expensive.
+    SudoersProvider sudoersProvider;
+    auto collectedSudoers = sudoersProvider.collect();
+
+    // The User_Alias map does not depend on the user either, so build it once for the whole scan
+    // instead of re-parsing it inside isUserSudoer() for every account.
+    auto sudoersUserAliases = SudoersProvider::collectUserAliases(collectedSudoers);
+
     UserGroupsProvider userGroupsProvider;
+
+    // Resolve group membership for every user in a single call. Asking per user repeated
+    // the underlying passwd and group lookups once per user and left no opportunity to
+    // share work between them, which on a host whose accounts come from a network
+    // directory meant one round trip per (user, group) pair.
+    std::set<uid_t> allUids;
+
+    for (const auto& user : collectedUsers)
+    {
+        allUids.insert(static_cast<uid_t>(user["uid"].get<int>()));
+    }
+
+    // An empty set means "every uid" to getGroupNamesByUid(), so only ask when there is
+    // actually something to ask about.
+    const auto groupsByUid = allUids.empty()
+                             ? nlohmann::json::object()
+                             : userGroupsProvider.getGroupNamesByUid(allUids);
+
+    // The last login is the newest of lastlog, lastlog2 and the sessions open now. It is known for
+    // every account before the loop because the failed attempts are counted since that login. The
+    // rules, and the order they have to be applied in, live in resolveLastLogins().
+    LastLoginProvider lastLoginProvider;
+    const auto lastLogins = resolveLastLogins(collectedUsers, collectedLoggedInUser, lastLoginProvider);
+    auto lastLoginByName = lastLogins.byName;
+
+    AuthFailuresProvider authFailuresProvider;
+    authFailuresProvider.load(lastLoginByName, lastLogins.known);
 
     for (auto& user : collectedUsers)
     {
@@ -717,15 +773,37 @@ nlohmann::json SysInfo::getUsers() const
         userItem["user_id"] = user["uid"];
         userItem["user_full_name"] = user["description"];
         userItem["user_home"] = user["directory"];
-        userItem["user_is_remote"] = user["include_remote"];
+        userItem["user_is_remote"] = user["is_remote"];
         userItem["user_name"] = username;
         userItem["user_shell"] = user["shell"];
         userItem["user_uid_signed"] = user["uid_signed"];
         userItem["user_group_id_signed"] = user["gid_signed"];
         userItem["user_group_id"] = user["gid"];
 
-        std::set<uid_t> uid {static_cast<uid_t>(user["uid"].get<int>())};
-        auto collectedUsersGroups = userGroupsProvider.getGroupNamesByUid(uid);
+        // getGroupNamesByUid() returns a bare array when asked about a single uid and an
+        // object keyed by uid otherwise, so both shapes have to be handled: a host with
+        // exactly one user yields the array form.
+        nlohmann::json collectedUsersGroups = nlohmann::json::array();
+
+        if (groupsByUid.is_object())
+        {
+            // Keyed exactly as getGroupNamesByUid() built it, from uid_t. Formatting the
+            // narrowed int instead would look up "-2" for uid 4294967294 and find nothing.
+            const auto uid = static_cast<uid_t>(user["uid"].get<int>());
+            const auto entry = groupsByUid.find(std::to_string(uid));
+
+            if (entry != groupsByUid.end())
+            {
+                collectedUsersGroups = *entry;
+            }
+        }
+        else if (groupsByUid.is_array())
+        {
+            collectedUsersGroups = groupsByUid;
+        }
+
+        // The sudoers lookup needs the group names one by one, not concatenated.
+        std::set<std::string> userGroupNames;
 
         if (collectedUsersGroups.empty())
         {
@@ -733,19 +811,9 @@ nlohmann::json SysInfo::getUsers() const
         }
         else
         {
-            std::string accumGroups;
-
-            for (const auto& group : collectedUsersGroups)
-            {
-                if (!accumGroups.empty())
-                {
-                    accumGroups += secondaryArraySeparator;
-                }
-
-                accumGroups += group.get<std::string>();
-            }
-
-            userItem["user_groups"] = accumGroups;
+            const auto groupNames = collectedUsersGroups.get<std::vector<std::string>>();
+            userItem["user_groups"] = Utils::join(groupNames, arraySeparator);
+            userGroupNames.insert(groupNames.begin(), groupNames.end());
         }
 
         // Only in windows
@@ -757,8 +825,20 @@ nlohmann::json SysInfo::getUsers() const
         // Macos
         userItem["user_is_hidden"] = 0;
         userItem["user_created"] = UNKNOWN_VALUE;
-        userItem["user_auth_failed_count"] = 0;
-        userItem["user_auth_failed_timestamp"] = UNKNOWN_VALUE;
+
+        // Without a source the count is not collected and the timestamp is unknown.
+        const auto authFailures = authFailuresProvider.get(username);
+        userItem["user_auth_failed_count"] =
+            authFailures.known ? nlohmann::json(static_cast<int64_t>(authFailures.count)) : nlohmann::json(NOT_COLLECTED_VALUE);
+        userItem["user_auth_failed_timestamp"] =
+            authFailures.known && authFailures.latest > 0
+            ? Utils::rawTimestampToISO8601(static_cast<uint32_t>(authFailures.latest))
+            : UNKNOWN_VALUE;
+
+        const auto lastLoginEntry = lastLoginByName.find(username);
+        userItem["user_last_login"] = lastLoginEntry != lastLoginByName.end() && lastLoginEntry->second > 0
+                                      ? Utils::rawTimestampToISO8601(lastLoginEntry->second)
+                                      : UNKNOWN_VALUE;
 
         auto matched = false;
         auto lastLogin = 0;
@@ -768,9 +848,6 @@ nlohmann::json SysInfo::getUsers() const
         //TODO: Avoid this iteration, move logic to LoggedInUsersProvider
         for (auto& item : collectedLoggedInUser)
         {
-            // By default, user is not logged in.
-            userItem["login_status"] = 0;
-
             // tty,host,time and pid can take more than one value due to different logins.
             if (item["user"] == username)
             {
@@ -782,7 +859,6 @@ nlohmann::json SysInfo::getUsers() const
                 if (newDate > lastLogin)
                 {
                     lastLogin = newDate;
-                    userItem["user_last_login"] = Utils::rawTimestampToISO8601(static_cast<uint32_t>(newDate));
                     userItem["login_tty"] = item["tty"].get<std::string>();
                     userItem["login_type"] = item["type"].get<std::string>();
                     userItem["process_pid"] = item["pid"].get<int32_t>();
@@ -794,7 +870,7 @@ nlohmann::json SysInfo::getUsers() const
                 {
                     userItem["host_ip"] = userItem["host_ip"].get<std::string>() == UNKNOWN_VALUE
                                           ? hostStr
-                                          : (userItem["host_ip"].get<std::string>() + primaryArraySeparator + hostStr);
+                                          : (userItem["host_ip"].get<std::string>() + arraySeparator + hostStr);
                 }
             }
         }
@@ -805,7 +881,6 @@ nlohmann::json SysInfo::getUsers() const
             userItem["login_tty"] = UNKNOWN_VALUE;
             userItem["login_type"] = UNKNOWN_VALUE;
             userItem["process_pid"] = 0;
-            userItem["user_last_login"] = UNKNOWN_VALUE;
         }
 
         matched = false;
@@ -842,23 +917,12 @@ nlohmann::json SysInfo::getUsers() const
         }
 
 
-        SudoersProvider sudoersProvider;
-        auto collectedSudoers = sudoersProvider.collect();
-
-        // By default, user is not sudoer.
         userItem["user_roles"] = UNKNOWN_VALUE;
 
-        for (auto& singleSudoer : collectedSudoers)
+        if (SudoersProvider::isUserSudoer(collectedSudoers, username, userGroupNames, sudoersUserAliases))
         {
-            // Searching in content of header
-            auto header = singleSudoer["header"].get<std::string>();
-
-            if (header.find(username) != std::string::npos)
-            {
-                //TODO: user_roles_sudo_sudo_rule_details has more detailed information.
-                userItem["user_roles"] = "sudo";
-
-            }
+            //TODO: user_roles_sudo_sudo_rule_details has more detailed information.
+            userItem["user_roles"] = "sudo";
         }
 
         result.push_back(std::move(userItem));
@@ -976,7 +1040,14 @@ nlohmann::json SysInfo::getBrowserExtensions() const
 
             result.push_back(std::move(extensionItem));
         }
+    }
+    catch (const std::exception&)
+    {
+        // Keep collecting the remaining browsers
+    }
 
+    try
+    {
         // Collect Firefox extensions
         FirefoxAddonsProvider firefoxProvider;
         auto collectedFirefoxExtensions = firefoxProvider.collect();

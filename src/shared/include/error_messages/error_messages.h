@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -36,7 +36,7 @@
 #define FSEEK_ERROR   "(1116): Could not set position in file '%s' due to [(%d)-(%s)]."
 #define FILE_ERROR    "(1117): Error handling file '%s'."
 #define FSTAT_ERROR   "(1118): Could not retrieve information of file '%s' due to [(%d)-(%s)]."
-#define FGETS_ERROR   "(1119): Invalid line on file '%s': %s."
+#define FGETS_ERROR   "(1119): Invalid line %u on file '%s'."
 #define GLOB_ERROR    "(1121): Glob error. Invalid pattern: '%s'."
 #define GLOB_NFOUND   "(1122): No file found by pattern: '%s'."
 #define UNLINK_ERROR  "(1123): Unable to delete file: '%s' due to [(%d)-(%s)]."
@@ -75,7 +75,7 @@
 #define PID_ERROR       "(1212): Unable to create PID file."
 #define DENYIP_WARN     "(1213): Message from '%s' not allowed. Cannot find the ID of the agent."
 #define MSG_ERROR       "(1214): Problem receiving message from '%s'."
-#define CLIENT_ERROR    "(1215): No client configured. Exiting."
+#define CLIENT_ERROR    "(1215): Invalid agent configuration (see the error above). Exiting."
 #define CONNS_ERROR     "(1216): Unable to connect to '[%s]:%d/%s': '%s'."
 #define SEC_ERROR       "(1217): Error creating encrypted message."
 #define SEND_ERROR      "(1218): Unable to send message to '%s': %s"
@@ -83,19 +83,17 @@
 #define RULES_ERROR     "(1220): Error loading the rules: '%s'."
 #define LISTS_ERROR     "(1221): Error loading the list: '%s'."
 #define IMSG_ERROR      "(1222): Invalid msg: %s"
+#define XML_OBSOLETE    "(1223): '%s' is no longer supported and will be ignored. %s"
 #define QUEUE_SEND      "(1224): Error sending message to queue."
 #define SIGNAL_RECV     "(1225): SIGNAL [(%d)-(%s)] Received. Exit Cleaning..."
 #define XML_ERROR       "(1226): Error reading XML file '%s': %s (line %d)."
-#define XML_ERROR_VAR   "(1227): Error applying XML variables '%s': %s."
 #define XML_NO_ELEM     "(1228): Element '%s' without any option."
-#define XML_INVALID     "(1229): Invalid element '%s' on the '%s' config."
 #define XML_INVELEM     "(1230): Invalid element in the configuration: '%s'."
 #define XML_ELEMNULL    "(1231): Invalid NULL element in the configuration."
-#define XML_READ_ERROR  "(1232): Error reading XML. Unknown cause."
 #define XML_INVATTR     "(1233): Invalid attribute '%s' in the configuration: '%s'."
 #define XML_VALUENULL   "(1234): Invalid NULL content for element: %s."
 #define XML_VALUEERR    "(1235): Invalid value for element '%s': %s."
-#define XML_MAXREACHED  "(1236): Maximum number of elements reached for: %s."
+#define XML_DEPRECATED  "The <%s> option is deprecated and no longer has any effect."
 #define INVALID_IP      "(1237): Invalid ip address: '%s'."
 #define INVALID_ELEMENT "(1238): Invalid value for element '%s': %s"
 #define NO_CONFIG       "(1239): Configuration file not found: '%s'."
@@ -103,6 +101,7 @@
 #define INVALID_DAY     "(1241): Invalid day format: '%s'."
 #define ACCEPT_ERROR    "(1242): Couldn't accept TCP connections: %s (%d)"
 #define RECV_ERROR      "(1243): Couldn't receive message from peer: %s (%d)"
+#define CONFIG_INVALID  "(1244): Invalid configuration at '%s': %s."
 #define SEND_DISCON     "(1245): Sending message to disconnected agent '%s'."
 #define SHARED_ERROR    "(1246): Unable to send file '%s' to agent ID '%s'."
 #define TCP_NOT_SUPPORT "(1247): TCP not supported for this operating system."
@@ -295,6 +294,25 @@
 #define AG_TOKEN_FAIL   "(4115): Error trying to get API token with login: %s"
 #define AG_API_ERROR_CODE  "(4116): Unexpected status code in Wazuh agent package uninstallation request: %ld\n"
 #define AG_REQUEST_FAIL    "(4117): Failed validation request to uninstall Wazuh agent package."
+#define AG_INV_SSL_CA      "(4118): <ssl><verification_mode> is not 'none' but <certificate_authorities> is missing or unreadable: '%s'."
+#define AG_SSL_CA_FORBIDDEN_SYSTEM "(4120): <ssl><verification_mode> is 'system' but <certificate_authorities> is set: '%s'. Remove it, or choose a different verification_mode; the OS trust store is used instead."
+#define AG_SSL_SYSTEM_NO_BUNDLE    "(4121): <ssl><verification_mode> is 'system' but no OS CA bundle was found on this host, and no local trust anchor is present to fall back to either."
+#define AG_SSL_CA_UNPARSEABLE      "(4123): <certificate_authorities> '%s' is readable but holds no certificate this agent can parse. Nothing would verify against it, so the start is refused here rather than at the first handshake."
+#define AG_SSL_ANCHOR_UNPARSEABLE  "(4124): <ssl><verification_mode> is 'system' and the local trust anchor '%s' is readable but holds no certificate this agent can parse. The https_client module's fallback (#39123) would never verify against it, so the start is refused here rather than at the first handshake that reaches it."
+#define AG_SSL_ANCHOR_VANISHED     "(4125): the trust anchor '%s' is gone but this agent has held " \
+                                   "one ('%s' is still there). Verification would silently fall back " \
+                                   "to 'none', so the start is refused. Restore the anchor, reinstall " \
+                                   "it with 'wazuh-agent-auth --certs-only', or set " \
+                                   "<ssl><verification_mode> explicitly to say what was intended."
+#ifndef WIN32
+#define AG_NOT_ENROLLED            "(4128): This agent is not enrolled yet. Enroll it as root before " \
+                                   "starting it: echo '<TOKEN>' | %s/bin/wazuh-agent-auth"
+#else
+#define AG_NOT_ENROLLED            "(4128): This agent is not enrolled yet. Enroll it with Manage > " \
+                                   "Enroll in the agent GUI, or as an administrator with " \
+                                   "'wazuh-agent-auth.exe --token-file <path>' from the agent's " \
+                                   "installation folder, then start the agent."
+#endif
 
 /* Rules reading errors */
 #define RL_INV_ROOT     "(5101): Invalid root element: '%s'."
@@ -436,6 +454,8 @@
 #endif
 #define FIM_ERROR_TRANSACTION                       "(6719): Could not start DBSync transaction (%s)"
 #define FIM_ERROR_PATH_TOO_LONG                     "(6720): The path '%s%s' is too long. The maximum length is %d characters."
+#define FIM_DIFF_CMD_NOT_FOUND                      "(6721): Could not find the command to compute report_changes diffs."
+#define FIM_DIFF_CMD_START_ERROR                    "(6722): Could not start the command to compute report_changes diffs. Error code: %d (%s)"
 
 #define FIM_AUDITPOL_ATTEMPT_FAIL                   "(6955): Auditpol command failed, attempt number: %d"
 #define FIM_AUDITPOL_FINAL_FAIL                     "(6956): After %d attempts the Auditpol command could not be executed successfully."
@@ -453,7 +473,6 @@
 #define FIM_ERROR_EBPF_RINGBUFF_CONSUME             "(6977): Consuming ring buffer failed."
 #define FIM_ERROR_EBPF_HEALTHCHECK_TIMEOUT          "(6978): eBPF healthcheck timeout."
 #define FIM_ERROR_EBPF_HEALTHCHECK_FILE_DEL         "(6979): Healthcheck file can't be removed. Path: %s"
-#define FIM_ERROR_EBPF_INVALID_KERNEL               "(6980): Invalid Kernel version detected. Must be +5.8."
 #define FIM_ERROR_EBPF_HEALTHCHECK_ACTION_FAILED    "(6981): eBPF healthcheck action failed: %s. %s"
 #define FIM_ERROR_EBPF_HEALTHCHECK_ACTION_SKIPPED   "(6982): eBPF healthcheck action skipped: %s. %s"
 #define FIM_ERROR_EBPF_OBJ_ATTACH_DETAIL            "(6983): Attaching BPF program '%s' failed (errno=%d: %s)."
@@ -467,41 +486,19 @@
 #define FIM_EBPF_HEALTHCHECK_SKIP_DETAIL            "Skipped because the healthcheck file is not available."
 
 /* Modules messages */
-#define WM_UPGRADE_JSON_PARSE_ERROR                 "(8101): Cannot parse JSON: '%s'"
-#define WM_UPGRADE_UNDEFINED_ACTION_ERRROR          "(8102): No action defined for command: '%s'"
-#define WM_UPGRADE_COMMAND_PARSE_ERROR              "(8103): Error parsing command: '%s'"
-#define WM_UPGRADE_UNREACHEABLE_TASK_MANAGER        "(8104): Cannot connect to '%s'. Could not reach task manager module."
-#define WM_UPGRADE_INVALID_TASK_MAN_JSON            "(8105): Response from task manager does not have a valid JSON format."
-#define WM_UPGRADE_TASK_EMPTY_MESSAGE               "(8106): Empty message from task manager module."
-#define WM_UPGRADE_REQUIRED_PARAMETERS              "(8107): Required parameters in message are missing."
 #define WM_UPGRADE_BIND_SOCK_ERROR                  "(8108): Unable to bind to socket '%s': '%s'"
 #define WM_UPGRADE_SELECT_ERROR                     "(8109): Error in select(): '%s'. Exiting..."
 #define WM_UPGRADE_ACCEPT_ERROR                     "(8110): Error in accept(): '%s'"
 #define WM_UPGRADE_RECV_ERROR                       "(8111): Error in recv(): '%s'"
 #define WM_UPGRADE_SOCKTERR_ERROR                   "(8112): Response size is bigger than expected."
 #define WM_UPGRADE_QUEUE_FD                         "(8113): Could not open default queue to send upgrade notification."
-#define WM_UPGRADE_UNREACHEABLE_REQUEST             "(8114): Cannot connect to '%s'. Could not reach agent."
-#define WM_UPGRADE_EMPTY_AGENT_RESPONSE             "(8115): Response from agent is empty."
-#define WM_UPGRADE_AGENT_RESPONSE_MESSAGE_ERROR     "(8116): Error response from agent: '%s'"
-#define WM_UPGRADE_AGENT_RESPONSE_UNKNOWN_ERROR     "(8117): Unknown error from agent."
-#define WM_UPGRADE_AGENT_RESPONSE_SHA1_ERROR        "(8118): The SHA1 of the file doesn't match in the agent."
-#define WM_UPGRADE_TASK_UPDATE_ERROR                "(8119): There has been an error updating task state. Error code: '%d', message: '%s'"
-#define WM_UPGRADE_RESULT_FILE_ERROR                "(8120): Agent was unable to erase upgrade_result file. Reason: '%s'"
-#define WM_UPGRADE_AGENT_RESPONSE_SCRIPT_ERROR      "(8121): Script execution failed in the agent."
-#define WM_UPGRADE_UPGRADE_QUEUE_FULL               "(8122): Upgrade queue is full. Agent '%d' won't be upgraded."
-#define WM_UPGRADE_TASK_MANANAGER_ERROR             "(8123): There has been an error executing the request in the tasks manager."
-#define WM_UPGRADE_FILE_OPENED                      "(8124): At %s: File '%s' was opened. Closing."
-#define WM_UPGRADE_UNSUPPORTED_MODE                 "(8125): At %s: Unsupported mode."
 #define WM_UPGRADE_INVALID_FILE_NAME                "(8126): At %s: Invalid file name."
-#define WM_UPGRADE_FILE_NOT_OPENED_AUTO             "(8127): At %s: File not opened. Agent might have been auto-restarted during upgrade."
-#define WM_UPGRADE_DIFFERENT_FILE                   "(8128): At %s: The target file doesn't match the opened file '%s'"
 #define WM_UPGRADE_CANNOT_WRITE                     "(8129): At %s: Cannot write on '%s'"
-#define WM_UPGRADE_FILE_NOT_OPENED                  "(8130): At %s: No file is opened."
 #define WM_UPGRADE_GERENIC_ERROR                    "(8131): At %s: '%s'"
-#define WM_UPGRADE_GENERATING_SHA1_ERROR            "(8132): At %s: Error generating SHA1."
 #define WM_UPGRADE_UNMERGING_FILE_ERROR             "(8133): At %s: Error unmerging file: '%s'"
 #define WM_UPGRADE_CHMOD_ERROR                      "(8134): At %s: Could not chmod '%s'"
 #define WM_UPGRADE_COMMAND_ERROR                    "(8135): At %s: Error executing command [%s]"
+#define WM_UPGRADE_COMMAND_TIMEOUT                  "(8142): At %s: Command [%s] did not finish within %d seconds"
 #define WM_UPGRADE_ERASE_FILE_ERROR                 "(8136): At %s: Could not erase file '%s'"
 #define WM_UPGRADE_TOO_LONG_TEMP_FILE               "(8137): At %s: Too long temp file."
 #define WM_UPGRADE_COMPRESSED_FILE_ERROR            "(8138): At %s: Could not create temporary compressed file."
@@ -527,7 +524,6 @@
 
 /* Verbose messages */
 #define STARTUP_MSG "Started (pid: %d)."
-#define PRIVSEP_MSG "Chrooted to directory: %s, using user: %s"
 #define MSG_SOCKET_SIZE "(unix_domain) Maximum send buffer set to: '%d'."
 
 #define CONN_TO     "Connected to '%s' (%s queue)"
@@ -541,8 +537,12 @@
 /* Wait operations */
 #define WAITING_MSG     "Process locked due to agent is offline. Waiting for connection..."
 #define WAITING_FREE    "Agent is now online. Process unlocked, continuing..."
-#define SERVER_UNAV     "Server unavailable. Setting lock."
-#define SERVER_UP       "Server responded. Releasing lock."
+#define SERVER_UNAV     "Manager unreachable. Pausing module event production."
+#define SERVER_CRED_REJECTED    "Manager rejects this agent's credential. Pausing module event production."
+#define SERVER_VERSION_REJECTED "Manager rejects this agent's version. Pausing module event production."
+#define SERVER_FORBIDDEN        "Manager refuses this agent's connections (HTTP 403). Pausing module event production."
+#define SERVER_UP       "Manager reachable again. Resuming module event production."
+#define SERVER_ACCEPTED "Manager accepts this agent again. Resuming module event production."
 #define LOCK_RES        "Agent auto-restart locked for %ld seconds."
 
 /* Buffer alerts */
@@ -554,7 +554,6 @@
 #define TOLERANCE_TIME  "Tolerance time set to Zero, defined flooding condition when buffer is full."
 
 /* Wazuh alert messages */
-#define OS_MG_STARTED   "wazuh: Manager started."
 #define OS_AG_STOPPED   "wazuh: Agent stopped: [%03d] (%s)."
 #define OS_AG_DISCON    "wazuh: Agent disconnected: [%03d] (%s)."
 #define OS_AG_REMOVED   "wazuh: Agent removed: [%03d] (%s)."

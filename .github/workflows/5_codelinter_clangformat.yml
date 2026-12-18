@@ -4,14 +4,29 @@ on:
   workflow_dispatch:
   pull_request:
     types: [synchronize, opened, reopened, ready_for_review]
+    # The action checks only `find <path> -name '*.cpp' -o -name '*.hpp'` in each of the sixteen
+    # trees below (.github/actions/clang_format/action.yml), against the nearest .clang-format:
+    # headers (.h), CMake files and docs in those trees cannot change its result.
+    # upload_s3_artifact is not listed: it only uploads the error file of a failed check.
     paths:
       - .clang-format
-      - src/shared_modules/router/**
-      - src/shared_modules/indexer_connector/**
-      - src/shared_modules/content_manager/**
-      - src/shared_modules/utils/**
-      - src/wazuh_modules/inventory_sync/**
-      - src/wazuh_modules/vulnerability_scanner/**
+      - src/engine/.clang-format
+      - src/shared_modules/indexer_client/**/*.[ch]pp
+      - src/shared_modules/content_manager/**/*.[ch]pp
+      - src/shared_modules/utils/**/*.[ch]pp
+      - src/shared_modules/metrics/**/*.[ch]pp
+      - src/shared_modules/manager_config/**/*.[ch]pp
+      - src/shared_modules/ca_bundle/**/*.[ch]pp
+      - src/shared_modules/manager_certs/**/*.[ch]pp
+      - src/wazuh_modules/indexer_runtime/**/*.[ch]pp
+      - src/wazuh_modules/inventory_sync_server/**/*.[ch]pp
+      - src/wazuh_modules/task_manager/**/*.[ch]pp
+      - src/wazuh_modules/keystore_server/**/*.[ch]pp
+      - src/shared_modules/keystore/**/*.[ch]pp
+      - src/shared_modules/uds_http_server/**/*.[ch]pp
+      - src/wazuh_modules/vulnerability_scanner/**/*.[ch]pp
+      - src/remoted/remoted_module/**/*.[ch]pp
+      - src/engine/**/*.[ch]pp
       - .github/workflows/5_codelinter_clangformat.yml
       - .github/actions/clang_format/**
 
@@ -30,7 +45,7 @@ jobs:
 
     steps:
       - name: Cancel previous runs
-        uses: fkirc/skip-duplicate-actions@master
+        uses: fkirc/skip-duplicate-actions@v5.3.2
         with:
           cancel_others: 'true'
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -41,27 +56,27 @@ jobs:
         with:
           submodules: recursive
 
-      # Router
-      - name: Router - Coding style
-        id: router_style
+      # Indexer Client
+      - name: Indexer client - Coding style
+        id: indexer_client_style
         continue-on-error: true
         uses: ./.github/actions/clang_format
         with:
           bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
           aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
-          path: src/shared_modules/router
-          id: router
+          path: src/shared_modules/indexer_client
+          id: indexer_client
 
-      # Indexer Connector
-      - name: Indexer connector - Coding style
-        id: indexer_connector_style
+      # Indexer Runtime
+      - name: Indexer runtime - Coding style
+        id: indexer_runtime_style
         continue-on-error: true
         uses: ./.github/actions/clang_format
         with:
           bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
           aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
-          path: src/shared_modules/indexer_connector
-          id: indexer_connector
+          path: src/wazuh_modules/indexer_runtime
+          id: indexer_runtime
 
       # Content Manager
       - name: Content manager - Coding style
@@ -74,16 +89,27 @@ jobs:
           path: src/shared_modules/content_manager
           id: content_manager
 
-      # Inventory Sync
-      - name: Inventory sync - Coding style
-        id: inventory_sync_style
+      # Inventory Sync Server
+      - name: Inventory sync server - Coding style
+        id: inventory_sync_server_style
         continue-on-error: true
         uses: ./.github/actions/clang_format
         with:
           bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
           aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
-          path: src/wazuh_modules/inventory_sync
-          id: inventory_sync
+          path: src/wazuh_modules/inventory_sync_server
+          id: inventory_sync_server
+
+      # Task Manager
+      - name: Task manager - Coding style
+        id: task_manager_style
+        continue-on-error: true
+        uses: ./.github/actions/clang_format
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/wazuh_modules/task_manager
+          id: task_manager
 
       # Vulnerability Scanner
       - name: Vulnerability scanner - Coding style
@@ -107,25 +133,128 @@ jobs:
           path: src/shared_modules/utils
           id: utils
 
+      # Metrics
+      - name: Metrics - Coding style
+        id: metrics_style
+        continue-on-error: true
+        uses: ./.github/actions/clang_format
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/shared_modules/metrics
+          id: metrics
+
+      # Remoted module
+      - name: Remoted module - Coding style
+        id: remoted_module_style
+        continue-on-error: true
+        uses: ./.github/actions/clang_format
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/remoted/remoted_module
+          id: remoted_module
+
+      # Manager configuration (/etc/wazuh-manager/wazuh-manager.conf reader and CLI)
+      - name: Manager config - Coding style
+        id: manager_config_style
+        continue-on-error: true
+        uses: ./.github/actions/clang_format
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/shared_modules/manager_config
+          id: manager_config
+
+      # CA bundle
+      - name: CA bundle - Coding style
+        id: ca_bundle_style
+        continue-on-error: true
+        uses: ./.github/actions/clang_format
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/shared_modules/ca_bundle
+          id: ca_bundle
+
+      # Manager certs CLI
+      - name: Manager certs - Coding style
+        id: manager_certs_style
+        continue-on-error: true
+        uses: ./.github/actions/clang_format
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/shared_modules/manager_certs
+          id: manager_certs
+
+      # Keystore server
+      - name: Keystore server - Coding style
+        id: keystore_server_style
+        continue-on-error: true
+        uses: ./.github/actions/clang_format
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/wazuh_modules/keystore_server
+          id: keystore_server
+
+      # Keystore
+      - name: Keystore - Coding style
+        id: keystore_style
+        continue-on-error: true
+        uses: ./.github/actions/clang_format
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/shared_modules/keystore
+          id: keystore
+
+      # UDS HTTP server
+      - name: UDS HTTP server - Coding style
+        id: uds_http_server_style
+        continue-on-error: true
+        uses: ./.github/actions/clang_format
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/shared_modules/uds_http_server
+          id: uds_http_server
+
+      # Engine (uses its own src/engine/.clang-format, the closest one to each file)
+      - name: Engine - Coding style
+        id: engine_style
+        continue-on-error: true
+        uses: ./.github/actions/clang_format
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/engine
+          id: engine
+
       - name: Check all coding style results
         if: always()
         run: |
           FAILED_STEPS=""
 
-          if [ "${{ steps.router_style.outcome }}" != "success" ]; then
-            FAILED_STEPS="$FAILED_STEPS Router"
+          if [ "${{ steps.indexer_client_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS IndexerClient"
           fi
 
-          if [ "${{ steps.indexer_connector_style.outcome }}" != "success" ]; then
-            FAILED_STEPS="$FAILED_STEPS IndexerConnector"
+          if [ "${{ steps.indexer_runtime_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS IndexerRuntime"
           fi
 
           if [ "${{ steps.content_manager_style.outcome }}" != "success" ]; then
             FAILED_STEPS="$FAILED_STEPS ContentManager"
           fi
 
-          if [ "${{ steps.inventory_sync_style.outcome }}" != "success" ]; then
-            FAILED_STEPS="$FAILED_STEPS InventorySync"
+          if [ "${{ steps.inventory_sync_server_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS InventorySyncServer"
+          fi
+
+          if [ "${{ steps.task_manager_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS TaskManager"
           fi
 
           if [ "${{ steps.vulnerability_scanner_style.outcome }}" != "success" ]; then
@@ -134,6 +263,42 @@ jobs:
 
           if [ "${{ steps.utils_style.outcome }}" != "success" ]; then
             FAILED_STEPS="$FAILED_STEPS Utils"
+          fi
+
+          if [ "${{ steps.metrics_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS Metrics"
+          fi
+
+          if [ "${{ steps.remoted_module_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS RemotedModule"
+          fi
+
+          if [ "${{ steps.manager_config_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS ManagerConfig"
+          fi
+
+          if [ "${{ steps.ca_bundle_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS CABundle"
+          fi
+
+          if [ "${{ steps.manager_certs_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS ManagerCerts"
+          fi
+
+          if [ "${{ steps.keystore_server_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS KeystoreServer"
+          fi
+
+          if [ "${{ steps.keystore_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS Keystore"
+          fi
+
+          if [ "${{ steps.uds_http_server_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS UdsHttpServer"
+          fi
+
+          if [ "${{ steps.engine_style.outcome }}" != "success" ]; then
+            FAILED_STEPS="$FAILED_STEPS Engine"
           fi
 
           if [ -n "$FAILED_STEPS" ]; then

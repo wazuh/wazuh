@@ -1,7 +1,6 @@
 /*
  * Wazuh Syscheck
- * Copyright (C) 2015, Wazuh Inc.
- * January 24, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -72,9 +71,9 @@ EXPORTED FIMDBErrorCode fim_db_init(
 EXPORTED FIMDBErrorCode fim_db_get_path(const char* file_path, callback_context_t data, bool to_delete);
 
 /**
- * @brief Find entries based on pattern search.
+ * @brief Find entries whose path starts with a literal prefix.
  *
- * @param pattern Pattern to be searched.
+ * @param pattern Literal path prefix ending in '/' or '\\', followed by '%'. Matched byte for byte; any other value matches nothing.
  * @param data Pointer to the data structure where the callback context will be stored.
  *
  * @retval FIMDB_OK on success.
@@ -190,11 +189,37 @@ EXPORTED FIMDBErrorCode fim_db_transaction_deleted_rows(TXN_HANDLE txn_handler,
                                                         void* txn_ctx);
 
 /**
+ * @brief Function to close a transaction without running the deleted rows operation.
+ *
+ * For a scan cut short by the shutdown, or one of the two registry transactions when the other
+ * could not be opened: the rows it never reached are not missing, so they must not be reported as
+ * deleted nor removed from the database, but the transaction still has to be closed to release
+ * its context.
+ *
+ * @param txn_handler Handler to an active transaction.
+ *
+ * @retval FIMDB_OK on success.
+ * @retval FIMDB_ERR on failure.
+ */
+EXPORTED FIMDBErrorCode fim_db_transaction_close(TXN_HANDLE txn_handler);
+
+/**
  * @brief Turns off the services provided.
  *
  * It will be responsible to close sync and release resources
  */
 EXPORTED void fim_db_teardown();
+
+/**
+ * @brief Sets a hook to run at the start of fim_db_teardown().
+ *
+ * Used by the Windows agent to close the inventory synchronization database on the service stop
+ * path, which POSIX does from fim_shutdown_waiter().
+ *
+ * @param hook Function to run, or NULL to clear it. Its return value gates the teardown of the
+ *             inventory database: false leaves it open, for when a scan transaction is in flight.
+ */
+EXPORTED void fim_db_set_teardown_hook(bool (*hook)(void));
 
 /**
  * @brief Closes the database connection and deletes the database file.
@@ -206,13 +231,6 @@ EXPORTED void fim_db_close_and_delete_database();
  * @return 0 on success, -1 on error.
  */
 EXPORTED int fim_db_increase_each_entry_version(const char* table_name);
-
-/**
- * @brief Update the last integrity check timestamp for a table.
- *
- * @param table_name Name of the table (e.g., "file_entry", "registry_key", "registry_data").
- */
-EXPORTED void fim_db_update_last_sync_time(const char* table_name);
 
 /**
  * @brief Get all elements from a table with optional filter.
@@ -240,12 +258,34 @@ EXPORTED char* fim_db_calculate_table_checksum(const char* table_name);
 EXPORTED int64_t fim_db_get_last_sync_time(const char* table_name);
 
 /**
+ * @brief Reads a table_metadata value, reporting a failed read separately from an absent row.
+ *
+ * fim_db_get_last_sync_time() answers 0 for both, which is fine for a timestamp -- an absent
+ * marker and an unreadable database both mean "no usable time" -- but not for a caller that
+ * treats absence as permission to record something. Use this one there.
+ *
+ * @param table_name Pseudo-key to read.
+ * @param out_value Receives the stored value, or 0 when the row is absent.
+ * @return false when the read itself failed; true when it answered, absent row included.
+ */
+EXPORTED bool fim_db_try_get_last_sync_time(const char* table_name, int64_t* out_value);
+
+/**
  * @brief Update the last sync time for a table.
  *
  * @param table_name Name of the table.
  * @param timestamp Timestamp in seconds since epoch.
  */
 EXPORTED void fim_db_update_last_sync_time_value(const char* table_name, int64_t timestamp);
+
+/**
+ * @brief Same as fim_db_update_last_sync_time_value(), but reports whether the write succeeded.
+ *
+ * @param table_name Pseudo-key to write.
+ * @param value Value to store.
+ * @return false when the write failed.
+ */
+EXPORTED bool fim_db_try_update_last_sync_time_value(const char* table_name, int64_t value);
 
 /**
  * @brief Set the sync flag for a file document.

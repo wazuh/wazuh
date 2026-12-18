@@ -1,7 +1,6 @@
 /*
  * Wazuh Syscheck
- * Copyright (C) 2015-2022, Wazuh Inc.
- * January 11, 2022.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -242,23 +241,6 @@ TEST_F(DBTestFixture, TestFimDBUpdateLastSyncTimeValueNullParameter)
     {
         // Should not crash, just log error
         fim_db_update_last_sync_time_value(nullptr, 1234567890);
-    });
-}
-
-TEST_F(DBTestFixture, TestFimDBUpdateLastSyncTime)
-{
-    EXPECT_NO_THROW(
-    {
-        // Get initial sync time (should be 0)
-        auto initialSyncTime = fim_db_get_last_sync_time(FIMDB_FILE_TABLE_NAME);
-        ASSERT_EQ(initialSyncTime, 0);
-
-        // Update to current time using fim_db_update_last_sync_time
-        fim_db_update_last_sync_time(FIMDB_FILE_TABLE_NAME);
-
-        // Verify it was updated (should be greater than 0)
-        auto updatedSyncTime = fim_db_get_last_sync_time(FIMDB_FILE_TABLE_NAME);
-        ASSERT_GT(updatedSyncTime, 0);
     });
 }
 
@@ -790,4 +772,87 @@ TEST_F(DBTestFixture, TestFimDBGetDocumentsToDemoteAllUnsynced)
         ASSERT_EQ(cJSON_GetArraySize(docs), 0);
         cJSON_Delete(docs);
     });
+}
+
+static bool g_teardownHookCalled = false;
+
+static bool teardownHookRefusing()
+{
+    g_teardownHookCalled = true;
+    return false;
+}
+
+TEST_F(DBTestFixture, TestTeardownHookRefusalKeepsTheDatabaseUp)
+{
+    g_teardownHookCalled = false;
+    fim_db_set_teardown_hook(teardownHookRefusing);
+
+    const auto fileFIMTest {std::make_unique<FileItem>(insertFileStatement)};
+    ASSERT_EQ(fim_db_file_update(fileFIMTest->toFimEntry(), callback_data_added), FIMDB_OK);
+    ASSERT_EQ(fim_db_get_count_file_entry(), 1);
+
+    fim_db_teardown();
+
+    // Restored before asserting: a failed assertion returns, and a hook left in place would gate
+    // every teardown that follows, including the fixture's.
+    fim_db_set_teardown_hook(nullptr);
+
+    // The hook ran and refused, so the database is still there for the fixture to tear down.
+    ASSERT_TRUE(g_teardownHookCalled);
+    ASSERT_EQ(fim_db_get_count_file_entry(), 1);
+}
+
+TEST_F(DBTestFixture, TestFimDBSetSyncFlagUpdatesExistingRow)
+{
+    const auto fileFIMTest {std::make_unique<FileItem>(insertFileStatement)};
+    ASSERT_EQ(fim_db_file_update(fileFIMTest->toFimEntry(), callback_data_added), FIMDB_OK);
+
+    EXPECT_CALL(*mockLog, loggingFunction(testing::_, testing::_)).Times(testing::AnyNumber());
+    EXPECT_CALL(*mockLog, loggingFunction(LOG_WARNING, testing::_)).Times(0);
+
+    pending_sync_item_t item;
+    item.json = cJSON_Parse(insertFileStatement.dump().c_str());
+    item.sync_value = 1;
+    const auto result {fim_db_set_sync_flag(const_cast<char*>(FIMDB_FILE_TABLE_NAME), &item, 1)};
+    cJSON_Delete(item.json);
+
+    ASSERT_EQ(result, 0);
+}
+
+TEST_F(DBTestFixture, TestFimDBSetSyncFlagMissingRowWarns)
+{
+    EXPECT_CALL(*mockLog, loggingFunction(testing::_, testing::_)).Times(testing::AnyNumber());
+    EXPECT_CALL(*mockLog,
+                loggingFunction(LOG_WARNING, "Failed to update sync flag for path: /etc/wgetrc, received callback type: 5"));
+
+    pending_sync_item_t item;
+    item.json = cJSON_Parse(insertFileStatement.dump().c_str());
+    item.sync_value = 1;
+    const auto result {fim_db_set_sync_flag(const_cast<char*>(FIMDB_FILE_TABLE_NAME), &item, 1)};
+    cJSON_Delete(item.json);
+
+    ASSERT_EQ(result, -1);
+}
+
+TEST_F(DBTestFixture, TestFimDBSetSyncFlagAfterTeardownDoesNotWarn)
+{
+    const auto fileFIMTest {std::make_unique<FileItem>(insertFileStatement)};
+    ASSERT_EQ(fim_db_file_update(fileFIMTest->toFimEntry(), callback_data_added), FIMDB_OK);
+
+    // What a realtime event's deferred sync flag update meets when the shutdown tears FIMDB down first
+    fim_db_teardown();
+
+    EXPECT_CALL(*mockLog, loggingFunction(testing::_, testing::_)).Times(testing::AnyNumber());
+    EXPECT_CALL(*mockLog, loggingFunction(LOG_WARNING, testing::_)).Times(0);
+    EXPECT_CALL(*mockLog,
+                loggingFunction(LOG_DEBUG,
+                                "Sync flag not updated for path: /etc/wgetrc: FIMDB is not initialized or is shutting down"));
+
+    pending_sync_item_t item;
+    item.json = cJSON_Parse(insertFileStatement.dump().c_str());
+    item.sync_value = 1;
+    const auto result {fim_db_set_sync_flag(const_cast<char*>(FIMDB_FILE_TABLE_NAME), &item, 1)};
+    cJSON_Delete(item.json);
+
+    ASSERT_EQ(result, -1);
 }

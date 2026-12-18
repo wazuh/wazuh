@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All rights reserved.
  *
@@ -15,6 +15,7 @@
 #include "shared.h"
 #include "os_net.h"
 #include "remoted.h"
+#include "remoted_module.h"
 
 /* Global variables */
 keystore keys;
@@ -25,18 +26,30 @@ char* cluster_name;
 /* Handle remote connections */
 void HandleRemote(int uid)
 {
-    // Set resource limit for file descriptors
+    // Raise the soft file descriptor limit; the hard limit belongs to whoever started the manager
 
+    // nofile keeps the configured value, which is what getconfig reports as remoted.rlimit_nofile
     {
-        struct rlimit rlimit = { nofile, nofile };
+        const long effective = w_raise_nofile_limit((long)nofile, "remoted.rlimit_nofile");
 
-        if (setrlimit(RLIMIT_NOFILE, &rlimit) < 0) {
-            merror("Could not set resource limit for file descriptors to %d: %s (%d)", (int)nofile, strerror(errno), errno);
+        if (effective >= 0) {
+            nofile_effective = (rlim_t)effective;
+        }
+
+        // Only the legacy listener has connections and counter files to keep out of the reserve
+        if (logr.proto != 0) {
+            rem_set_descriptor_reserve(effective);
         }
     }
 
+    /* The classic TCP/UDP listener only serves 4.x agents. proto is 0 when remote.legacy
+     * is absent or disabled. */
+
     /* If TCP is enabled then bind the TCP socket */
     if (logr.proto & REMOTED_NET_PROTOCOL_TCP) {
+
+        // Against the effective limit, now that it is known
+        rem_check_unauthenticated_cap();
 
         logr.tcp_sock = OS_Bindporttcp(logr.port, logr.lip, logr.ipv6);
 
@@ -67,10 +80,21 @@ void HandleRemote(int uid)
     }
 
 
+    /* Load the OpenSSL configuration of the HTTPS listener (OPENSSL_CONF) while still root: OpenSSL reads it
+     * once, at its first use, and the listener's first TLS context comes after the drop below, where a file
+     * the service account cannot read would be skipped without a word. */
+    if (remoted_module_init_tls_library() != 0) {
+        merror("Could not initialise the TLS library of the HTTPS listener.");
+    }
+
     /* Revoke privileges */
     if (Privsep_SetUser(uid) < 0) {
         merror_exit(SETUID_ERROR, USER, errno, strerror(errno));
     }
+
+    /* Probe the HTTPS listener's TLS files as the service user before the PID file exists: a remoted
+     * that is going to exit must never look running to `wazuh-manager-control status`. */
+    w_remoted_preflight_tls_files();
 
     /* Create PID */
     if (CreatePID(ARGV0, getpid()) < 0) {

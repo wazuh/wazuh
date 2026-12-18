@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -26,6 +26,14 @@ int __wrap_OS_IsAllowedDynamicID(__attribute__((unused)) keystore *keys, const c
 
 int __wrap_OS_DeleteSocket(__attribute__((unused)) keystore * keys, int sock) {
     check_expected(sock);
+
+    return mock();
+}
+
+int __wrap_OS_DeleteSocketOwnedBy(__attribute__((unused)) keystore * keys, int sock, const char * id,
+                                  __attribute__((unused)) void (*owned)(int sock)) {
+    check_expected(sock);
+    check_expected(id);
 
     return mock();
 }

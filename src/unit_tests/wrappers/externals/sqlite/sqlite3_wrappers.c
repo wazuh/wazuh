@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -107,7 +107,7 @@ int __wrap_sqlite3_column_int(__attribute__((unused)) sqlite3_stmt *pStmt,
     return mock();
 }
 
-sqlite3_int64 __wrap_sqlite3_column_int64(__attribute__((unused)) sqlite3_stmt* stmt,
+sqlite3_int64 __wrap_sqlite3_column_int64(__attribute__((unused)) sqlite3_stmt *pStmt,
                                           int iCol) {
     check_expected(iCol);
     return mock();
@@ -118,10 +118,6 @@ const unsigned char *__wrap_sqlite3_column_text(__attribute__((unused)) sqlite3_
     check_expected(iCol);
     return mock_type(const unsigned char*);
 
-}
-
-int __wrap_sqlite3_extended_errcode(__attribute__((unused)) sqlite3* db) {
-    return mock();
 }
 
 const char *__wrap_sqlite3_errmsg(__attribute__((unused)) sqlite3* db) {
@@ -216,7 +212,13 @@ int __wrap_sqlite3_changes(__attribute__((unused)) sqlite3 * db){
     return mock();
 }
 
-int __wrap_sqlite3_get_autocommit(__attribute__((unused)) sqlite3 * db) {
+int __wrap_sqlite3_errcode(__attribute__((unused)) sqlite3 * db){
+    return mock();
+}
+
+int __wrap_sqlite3_limit(__attribute__((unused)) sqlite3 * db, int id, int newVal){
+    check_expected(id);
+    check_expected(newVal);
     return mock();
 }
 

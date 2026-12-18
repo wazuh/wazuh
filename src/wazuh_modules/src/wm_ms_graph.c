@@ -13,6 +13,7 @@
 
 #include "wmodules.h"
 #include "wm_ms_graph.h"
+#include "module_report.h"
 
 #ifdef WIN32
 #ifdef WAZUH_UNIT_TESTING
@@ -27,10 +28,17 @@ static bool wm_ms_graph_setup(wm_ms_graph* ms_graph);
 static bool wm_ms_graph_check();
 static void wm_ms_graph_get_access_token(wm_ms_graph_auth* auth_config, const ssize_t curl_max_size);
 static void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* auth_config, const bool initial_scan);
+static bool wm_ms_graph_is_inventory(const char* resource, const char* relationship);
+static void wm_ms_graph_state_name(char* state_name, size_t size, const wm_ms_graph_auth* auth_config, const char* resource, const char* relationship);
+static void wm_ms_graph_save_first_bookmark(const wm_ms_graph* ms_graph, const wm_ms_graph_auth* auth_config, const char* resource, const char* relationship, const char* state_name, time_t scan_time);
+static void wm_ms_graph_save_first_bookmarks(const wm_ms_graph* ms_graph, const wm_ms_graph_auth* auth_config);
 static cJSON* wm_ms_graph_scan_apps_devices(const wm_ms_graph* ms_graph, const cJSON* app_id, const char* query_fqdn, char** headers, wm_ms_graph_auth* auth_config);
 static void wm_ms_graph_destroy(wm_ms_graph* ms_graph);
 static void wm_ms_graph_cleanup();
 cJSON* wm_ms_graph_dump(const wm_ms_graph* ms_graph);
+static const char* wm_ms_graph_api_type_name(const char* query_fqdn);
+static cJSON* wm_ms_graph_dump_tenant(const wm_ms_graph_auth* auth);
+static cJSON* wm_ms_graph_dump_resource(const wm_ms_graph_resource* resource);
 static bool wm_ms_graph_ensure_valid_token(wm_ms_graph_auth *auth_config, ssize_t curl_max_size, bool* token_changed);
 static curl_response* wm_ms_graph_http_get_with_retry(char** headers, const char* url, size_t curl_max_size, const char* relationship_name);
 
@@ -73,7 +81,6 @@ void* wm_ms_graph_main(wm_ms_graph* ms_graph) {
     } else {
         mtinfo(WM_MS_GRAPH_LOGTAG, "Started module.");
 
-        bool initial = true;
         int i;
         wm_ms_graph_auth *it;
 
@@ -93,7 +100,7 @@ void* wm_ms_graph_main(wm_ms_graph* ms_graph) {
                 if (wm_shutdown_requested) break;
             }
 
-            for (i = 0; ms_graph->auth_config[i]; i++) {
+            for (i = 0; ms_graph->auth_config[i] && !wm_shutdown_requested; i++) {
                 it = ms_graph->auth_config[i];
 
                 if (!it->access_token || time(NULL) >= it->token_expiration_time) {
@@ -103,8 +110,14 @@ void* wm_ms_graph_main(wm_ms_graph* ms_graph) {
 
                 if (it->access_token && time(NULL) < it->token_expiration_time) {
                     mtinfo(WM_MS_GRAPH_LOGTAG, "Scanning tenant '%s'", it->tenant_id);
-                    wm_ms_graph_scan_relationships(ms_graph, it, initial);
-                    initial = false;
+                    // Per tenant: each one takes only_future_events on its own first scan
+                    wm_ms_graph_scan_relationships(ms_graph, it, !it->initial_scan_done);
+                    it->initial_scan_done = true;
+                } else if (!it->initial_scan_done && ms_graph->only_future_events) {
+                    // only_future_events collects from the module start, not from the first access token
+                    mtdebug1(WM_MS_GRAPH_LOGTAG, "No access token for tenant '%s'. Saving the bookmarks of its first scan.", it->tenant_id);
+                    wm_ms_graph_save_first_bookmarks(ms_graph, it);
+                    it->initial_scan_done = true;
                 }
             }
         }
@@ -224,6 +237,7 @@ static curl_response* wm_ms_graph_http_get_with_retry(char** headers, const char
             if (retry_after > WM_MS_GRAPH_MAX_RETRY_AFTER_WARN) {
                 mtwarn(WM_MS_GRAPH_LOGTAG, "Retry-After value (%ds) for relationship '%s' exceeds (%ds).",
                     retry_after, relationship_name, WM_MS_GRAPH_MAX_RETRY_AFTER_WARN);
+                retry_after = WM_MS_GRAPH_MAX_RETRY_AFTER_WARN;
             }
             mtdebug1(WM_MS_GRAPH_LOGTAG, "Received HTTP 429 for relationship '%s'. Retrying after %ds (attempt %d/%d).",
                 relationship_name, retry_after, attempt + 1, WM_MS_GRAPH_MAX_RETRIES);
@@ -236,6 +250,58 @@ static curl_response* wm_ms_graph_http_get_with_retry(char** headers, const char
         break;
     }
     return response;
+}
+
+bool wm_ms_graph_is_inventory(const char* resource, const char* relationship) {
+    // Every deviceManagement relationship but auditEvents is inventory, which has no bookmark
+    return !strcmp(resource, WM_MS_GRAPH_RESOURCE_DEVICE_MANAGEMENT) && strcmp(relationship, WM_MS_GRAPH_RELATIONSHIP_AUDIT_EVENTS);
+}
+
+void wm_ms_graph_state_name(char* state_name, size_t size, const wm_ms_graph_auth* auth_config, const char* resource, const char* relationship) {
+    snprintf(state_name, size - 1, "%s-%s-%s-%s", WM_MS_GRAPH_CONTEXT.name, auth_config->tenant_id, resource, relationship);
+    // Replace '/' with '-' so relationship names like "cases/eDiscoveryCases"
+    // don't create invalid subdirectory paths in the state file location.
+    for (char *p = state_name; *p; p++) {
+        if (*p == '/') {
+            *p = '-';
+        }
+    }
+}
+
+void wm_ms_graph_save_first_bookmark(const wm_ms_graph* ms_graph, const wm_ms_graph_auth* auth_config, const char* resource, const char* relationship, const char* state_name, time_t scan_time) {
+    wm_ms_graph_state_t state = { .next_time = scan_time };
+    char time_str[WM_MS_GRAPH_TIMESTAMP_SIZE_80] = { '\0' };
+    struct tm tm_aux = { .tm_sec = 0 };
+
+    if (wm_state_io(state_name, WM_IO_WRITE, &state, sizeof(state)) < 0) {
+        mterror(WM_MS_GRAPH_LOGTAG, "Couldn't save running state for resource '%s' and relationship '%s'. State file: '" WM_STATE_DIR "/%s'.",
+            resource, relationship, state_name);
+    } else if (isDebug()) {
+        gmtime_r(&scan_time, &tm_aux);
+        strftime(time_str, sizeof(time_str), "%Y-%m-%dT%H:%M:%SZ", &tm_aux);
+        mtdebug1(WM_MS_GRAPH_LOGTAG, "Bookmark updated to '%s' for tenant '%s' resource '%s' and relationship '%s', waiting '%d' seconds to run first scan.",
+            time_str, auth_config->tenant_id, resource, relationship, ms_graph->scan_config.interval);
+    }
+}
+
+void wm_ms_graph_save_first_bookmarks(const wm_ms_graph* ms_graph, const wm_ms_graph_auth* auth_config) {
+    char state_name[OS_SIZE_1024] = { '\0' };
+
+    // The first scan of the relationships with a bookmark makes no request, so it needs no access token
+    for (unsigned int resource_num = 0; resource_num < ms_graph->num_resources; resource_num++) {
+        const char* resource = ms_graph->resources[resource_num].name;
+
+        for (unsigned int relationship_num = 0; relationship_num < ms_graph->resources[resource_num].num_relationships; relationship_num++) {
+            const char* relationship = ms_graph->resources[resource_num].relationships[relationship_num];
+
+            if (wm_ms_graph_is_inventory(resource, relationship)) {
+                continue;
+            }
+
+            wm_ms_graph_state_name(state_name, sizeof(state_name), auth_config, resource, relationship);
+            wm_ms_graph_save_first_bookmark(ms_graph, auth_config, resource, relationship, state_name, time(0) - ms_graph->time_delay);
+        }
+    }
 }
 
 void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* auth_config, const bool initial_scan) {
@@ -269,19 +335,16 @@ void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* aut
     }
 #endif
 
-    for (unsigned int resource_num = 0; resource_num < ms_graph->num_resources; resource_num++) {
+    // A stopping modulesd sends nothing more: start no other window, whose bookmark would stay anyway.
+    for (unsigned int resource_num = 0; resource_num < ms_graph->num_resources && !wm_shutdown_requested; resource_num++) {
 
-        for (unsigned int relationship_num = 0; relationship_num < ms_graph->resources[resource_num].num_relationships; relationship_num++) {
+        for (unsigned int relationship_num = 0; relationship_num < ms_graph->resources[resource_num].num_relationships && !wm_shutdown_requested; relationship_num++) {
 
-            inventory = false;
+            inventory = wm_ms_graph_is_inventory(ms_graph->resources[resource_num].name, ms_graph->resources[resource_num].relationships[relationship_num]);
             activityFilter = false;
             if (!strcmp(ms_graph->resources[resource_num].name, WM_MS_GRAPH_RESOURCE_DEVICE_MANAGEMENT)) {
-                // If not auditEvents, treat as inventory
-                if (strcmp(ms_graph->resources[resource_num].relationships[relationship_num], WM_MS_GRAPH_RELATIONSHIP_AUDIT_EVENTS)) {
-                    inventory = true;
-                } else {
-                    activityFilter = true;
-                }
+                // auditEvents, the only one that is not inventory, filters by activity date
+                activityFilter = !inventory;
             } else if (!strcmp(ms_graph->resources[resource_num].name, WM_MS_GRAPH_RESOURCE_IDENTITY_PROTECTION)) {
                 if (!strcmp(ms_graph->resources[resource_num].relationships[relationship_num], WM_MS_GRAPH_RELATIONSHIP_RISK_DETECTIONS) ||
                     !strcmp(ms_graph->resources[resource_num].relationships[relationship_num], WM_MS_GRAPH_RELATIONSHIP_SERVICE_PRINCIPAL_RISK_DETECTIONS)) {
@@ -290,15 +353,8 @@ void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* aut
             }
 
             if (!inventory) {
-                snprintf(relationship_state_name, OS_SIZE_1024 -1, "%s-%s-%s-%s", WM_MS_GRAPH_CONTEXT.name,
-                    auth_config->tenant_id, ms_graph->resources[resource_num].name, ms_graph->resources[resource_num].relationships[relationship_num]);
-                // Replace '/' with '-' so relationship names like "cases/eDiscoveryCases"
-                // don't create invalid subdirectory paths in the state file location.
-                for (char *p = relationship_state_name; *p; p++) {
-                    if (*p == '/') {
-                        *p = '-';
-                    }
-                }
+                wm_ms_graph_state_name(relationship_state_name, sizeof(relationship_state_name), auth_config,
+                    ms_graph->resources[resource_num].name, ms_graph->resources[resource_num].relationships[relationship_num]);
 
                 memset(&relationship_state_struc, 0, sizeof(relationship_state_struc));
 
@@ -311,17 +367,8 @@ void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* aut
 
                 if ((initial_scan && (!relationship_state_struc.next_time || ms_graph->only_future_events)) ||
                     (!initial_scan && !relationship_state_struc.next_time)) {
-                    relationship_state_struc.next_time = scan_time;
-                    if (wm_state_io(relationship_state_name, WM_IO_WRITE, &relationship_state_struc, sizeof(relationship_state_struc)) < 0) {
-                        mterror(WM_MS_GRAPH_LOGTAG, "Couldn't save running state for resource '%s' and relationship '%s'. State file: '" WM_STATE_DIR "/%s'.",
-                            ms_graph->resources[resource_num].name, ms_graph->resources[resource_num].relationships[relationship_num],
-                            relationship_state_name);
-                    } else if (isDebug()) {
-                        gmtime_r(&scan_time, &tm_aux);
-                        strftime(start_time_str, sizeof(start_time_str), "%Y-%m-%dT%H:%M:%SZ", &tm_aux);
-                        mtdebug1(WM_MS_GRAPH_LOGTAG, "Bookmark updated to '%s' for tenant '%s' resource '%s' and relationship '%s', waiting '%d' seconds to run first scan.",
-                            start_time_str, auth_config->tenant_id, ms_graph->resources[resource_num].name, ms_graph->resources[resource_num].relationships[relationship_num], ms_graph->scan_config.interval);
-                    }
+                    wm_ms_graph_save_first_bookmark(ms_graph, auth_config, ms_graph->resources[resource_num].name,
+                        ms_graph->resources[resource_num].relationships[relationship_num], relationship_state_name, scan_time);
                     continue;
                 }
 
@@ -396,8 +443,9 @@ void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* aut
                         if (body_parse = cJSON_Parse(response->body), body_parse) {
                             cJSON* logs = cJSON_GetObjectItem(body_parse, "value");
                             int num_logs = cJSON_GetArraySize(logs);
+                            bool unsent = false;
                             if (num_logs > 0) {
-                                for (int log_index = 0; log_index < num_logs; log_index++) {
+                                for (int log_index = 0; log_index < num_logs && !unsent; log_index++) {
                                     cJSON* log = NULL;
                                     if (log = cJSON_GetArrayItem(logs, log_index), log) {
                                         cJSON* full_log = cJSON_CreateObject();
@@ -419,8 +467,16 @@ void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* aut
 
                                         payload = cJSON_PrintUnformatted(full_log);
                                         mtdebug2(WM_MS_GRAPH_LOGTAG, "Sending log: '%s'", payload);
-                                        if (wm_sendmsg(1000000 / wm_max_eps, queue_fd, payload, WM_MS_GRAPH_CONTEXT.name, LOCALFILE_MQ) < 0) {
-                                            mterror(WM_MS_GRAPH_LOGTAG, QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
+                                        if (wm_sendmsg_with_reconnect(1000000 / wm_max_eps, &queue_fd, payload, WM_MS_GRAPH_CONTEXT.name, LOCALFILE_MQ, WM_MS_GRAPH_LOGTAG) < 0) {
+                                            // modulesd stopping while the agent can't reach the manager is
+                                            // not an error: the helper says so at debug.
+                                            if (!wm_shutdown_requested) {
+                                                mterror(WM_MS_GRAPH_LOGTAG, QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
+                                            }
+                                            // Keep the bookmark, so a later scan fetches these events once
+                                            // more; not after a restart with only_future_events, which starts
+                                            // from the current time.
+                                            unsent = true;
                                         }
 
                                         os_free(payload);
@@ -429,17 +485,24 @@ void wm_ms_graph_scan_relationships(wm_ms_graph* ms_graph, wm_ms_graph_auth* aut
                                         mtwarn(WM_MS_GRAPH_LOGTAG, "Failed to parse log array into singular log.");
                                     }
                                 }
-                                fail = false;
+                                fail = unsent;
                             } else {
                                 mtdebug2(WM_MS_GRAPH_LOGTAG, "No new logs received.");
                                 fail = false;
                             }
 
                             cJSON* next_url = cJSON_GetObjectItem(body_parse, "@odata.nextLink");
-                            if (cJSON_IsString(next_url)) {
-                                memset(url, '\0', OS_SIZE_8192);
-                                snprintf(url, OS_SIZE_8192 -1, "%s", next_url->valuestring);
-                                next_page = true;
+                            if (!unsent && cJSON_IsString(next_url)) {
+                                if (wm_url_is_allowed(next_url->valuestring, auth_config->query_fqdn)) {
+                                    memset(url, '\0', OS_SIZE_8192);
+                                    snprintf(url, OS_SIZE_8192 -1, "%s", next_url->valuestring);
+                                    next_page = true;
+                                } else {
+                                    // Not a failure: a later scan would get the same URL and only send these events again
+                                    mtwarn(WM_MS_GRAPH_LOGTAG, "Ignoring next page URL out of '%s'. Skipping the remaining pages for tenant '%s' resource '%s' and relationship '%s'.",
+                                        auth_config->query_fqdn, auth_config->tenant_id, ms_graph->resources[resource_num].name,
+                                        ms_graph->resources[resource_num].relationships[relationship_num]);
+                                }
                             }
 
                             cJSON_Delete(body_parse);
@@ -533,9 +596,14 @@ cJSON* wm_ms_graph_scan_apps_devices(const wm_ms_graph* ms_graph, const cJSON* a
 
                         cJSON* next_url = cJSON_GetObjectItem(body_parse, "@odata.nextLink");
                         if (cJSON_IsString(next_url)) {
-                            memset(url, '\0', OS_SIZE_8192);
-                            snprintf(url, OS_SIZE_8192 -1, "%s", next_url->valuestring);
-                            next_page = true;
+                            if (wm_url_is_allowed(next_url->valuestring, query_fqdn)) {
+                                memset(url, '\0', OS_SIZE_8192);
+                                snprintf(url, OS_SIZE_8192 -1, "%s", next_url->valuestring);
+                                next_page = true;
+                            } else {
+                                mtwarn(WM_MS_GRAPH_LOGTAG, "Ignoring next page URL out of '%s'. Skipping the remaining managed devices of tenant '%s' and app '%s'.",
+                                    query_fqdn, auth_config->tenant_id, app_id->valuestring);
+                            }
                         }
 
                         cJSON_Delete(body_parse);
@@ -587,10 +655,62 @@ void wm_ms_graph_cleanup() {
     mtinfo(WM_MS_GRAPH_LOGTAG, "Module shutdown.");
 }
 
+static const char* wm_ms_graph_api_type_name(const char* query_fqdn) {
+    // The FQDN used for querying the API is unique across types, so we can ignore the login FQDN
+    static const char* const api_types[][2] = {
+        { WM_MS_GRAPH_GLOBAL_API_QUERY_FQDN, "global" },
+        { WM_MS_GRAPH_GCC_HIGH_API_QUERY_FQDN, "gcc-high" },
+        { WM_MS_GRAPH_DOD_API_QUERY_FQDN, "dod" },
+    };
+
+    for (size_t i = 0; query_fqdn && i < sizeof(api_types) / sizeof(api_types[0]); i++) {
+        if (!strcmp(query_fqdn, api_types[i][0])) {
+            return api_types[i][1];
+        }
+    }
+    return NULL;
+}
+
+static cJSON* wm_ms_graph_dump_tenant(const wm_ms_graph_auth* auth) {
+    cJSON* tenant = cJSON_CreateObject();
+    const char* api_type = wm_ms_graph_api_type_name(auth->query_fqdn);
+
+    if (auth->client_id) {
+        cJSON_AddStringToObject(tenant, "client_id", auth->client_id);
+    }
+    if (auth->tenant_id) {
+        cJSON_AddStringToObject(tenant, "tenant_id", auth->tenant_id);
+    }
+    module_report_add_secret(tenant, "secret_value", auth->secret_value, wm_unmask_credentials);
+    if (api_type) {
+        cJSON_AddStringToObject(tenant, "api_type", api_type);
+    }
+    return tenant;
+}
+
+static cJSON* wm_ms_graph_dump_resource(const wm_ms_graph_resource* resource) {
+    cJSON* dumped = cJSON_CreateObject();
+    cJSON* relationships = cJSON_CreateArray();
+
+    cJSON_AddStringToObject(dumped, "name", resource->name);
+    for (unsigned int i = 0; resource->relationships && i < resource->num_relationships; i++) {
+        if (resource->relationships[i]) {
+            cJSON_AddItemToArray(relationships, cJSON_CreateString(resource->relationships[i]));
+        }
+    }
+    // All of them under one key, the one the index maps: repeating the key kept only the last one
+    if (cJSON_GetArraySize(relationships) > 0) {
+        cJSON_AddItemToObject(dumped, "relationship", relationships);
+    } else {
+        cJSON_Delete(relationships);
+    }
+    return dumped;
+}
+
 cJSON* wm_ms_graph_dump(const wm_ms_graph* ms_graph) {
     cJSON* root = cJSON_CreateObject();
     cJSON* ms_graph_info = cJSON_CreateObject();
-    cJSON* ms_graph_auth = cJSON_CreateObject();
+    cJSON* api_auth = cJSON_CreateArray();
 
     if (ms_graph->enabled) {
         cJSON_AddStringToObject(ms_graph_info, "enabled", "yes");
@@ -621,55 +741,27 @@ cJSON* wm_ms_graph_dump(const wm_ms_graph* ms_graph) {
     }
     sched_scan_dump(&ms_graph->scan_config, ms_graph_info);
 
-    int e;
-    wm_ms_graph_auth *it;
-
-    for (e = 0; ms_graph->auth_config[e]; e++) {
-        it = ms_graph->auth_config[e];
-
-        if (it->client_id) {
-            cJSON_AddStringToObject(ms_graph_auth, "client_id", it->client_id);
-        }
-        if (it->tenant_id) {
-            cJSON_AddStringToObject(ms_graph_auth, "tenant_id", it->tenant_id);
-        }
-        if (it->secret_value) {
-            cJSON_AddStringToObject(ms_graph_auth, "secret_value", it->secret_value);
-        }
-        // The FQDN used for querying the API is unique across types, so we can ignore the login FQDN
-        if (!strcmp(it->query_fqdn, WM_MS_GRAPH_GLOBAL_API_QUERY_FQDN)) {
-            cJSON_AddStringToObject(ms_graph_auth, "api_type", "global");
-        } else if (!strcmp(it->query_fqdn, WM_MS_GRAPH_GCC_HIGH_API_QUERY_FQDN)) {
-            cJSON_AddStringToObject(ms_graph_auth, "api_type", "gcc-high");
-        } else if (!strcmp(it->query_fqdn, WM_MS_GRAPH_DOD_API_QUERY_FQDN)) {
-            cJSON_AddStringToObject(ms_graph_auth, "api_type", "dod");
-        }
+    // One entry per tenant: a single object repeated every key, and a JSON parser keeps only the last one
+    for (int e = 0; ms_graph->auth_config && ms_graph->auth_config[e]; e++) {
+        cJSON_AddItemToArray(api_auth, wm_ms_graph_dump_tenant(ms_graph->auth_config[e]));
     }
-    cJSON_AddItemToObject(ms_graph_info, "api_auth", ms_graph_auth);
+    if (cJSON_GetArraySize(api_auth) > 0) {
+        cJSON_AddItemToObject(ms_graph_info, "api_auth", api_auth);
+    } else {
+        cJSON_Delete(api_auth);
+    }
 
     if (ms_graph->resources) {
         cJSON* resource_array = cJSON_CreateArray();
         for (unsigned int resource_num = 0; resource_num < ms_graph->num_resources; resource_num++) {
-            cJSON* resource = cJSON_CreateObject();
             if (ms_graph->resources[resource_num].name) {
-                cJSON_AddStringToObject(ms_graph_auth, "name", ms_graph->resources[resource_num].name);
-            } else {
-                cJSON_free(resource);
-                continue;
+                cJSON_AddItemToArray(resource_array, wm_ms_graph_dump_resource(&ms_graph->resources[resource_num]));
             }
-            if (ms_graph->resources[resource_num].relationships) {
-                for (unsigned int relationship_num = 0; relationship_num < ms_graph->resources[resource_num].num_relationships; relationship_num++) {
-                    if (ms_graph->resources[resource_num].relationships[relationship_num]) {
-                        cJSON_AddStringToObject(resource, "relationship", ms_graph->resources[resource_num].relationships[relationship_num]);
-                    }
-                }
-            }
-            cJSON_AddItemToArray(resource_array, resource);
         }
         if (cJSON_GetArraySize(resource_array) > 0) {
             cJSON_AddItemToObject(ms_graph_info, "resources", resource_array);
         } else {
-            cJSON_free(resource_array);
+            cJSON_Delete(resource_array);
         }
     }
     cJSON_AddItemToObject(root, "ms_graph", ms_graph_info);

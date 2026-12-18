@@ -1,7 +1,6 @@
 /*
  * Wazuh Module for GitHub logs
- * Copyright (C) 2015, Wazuh Inc.
- * May 3, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -21,6 +20,7 @@
 #endif
 
 #include "wmodules.h"
+#include "module_report.h"
 
 #ifdef WIN32
 #ifdef WAZUH_UNIT_TESTING
@@ -67,9 +67,9 @@ STATIC wm_github_fail* wm_github_get_fail_by_org_and_type(wm_github_fail *fails,
  * @param org_name Organization name to search
  * @param subscription_name Event type to search
  * @param error_msg Error message to send
- * @param queue_fd Socket ID
+ * @param queue_fd Socket ID, replaced if the queue has to be reopened
  */
-STATIC void wm_github_scan_failure_action(wm_github_fail **current_fails, char *org_name, char* event_type, char *error_msg, int queue_fd);
+STATIC void wm_github_scan_failure_action(wm_github_fail **current_fails, char *org_name, char* event_type, char *error_msg, int *queue_fd);
 
 /* Context definition */
 const wm_context WM_GITHUB_CONTEXT = {
@@ -196,9 +196,7 @@ cJSON *wm_github_dump(const wm_github* github_config) {
             if (iter->org_name) {
                 cJSON_AddStringToObject(api_auth, "org_name", iter->org_name);
             }
-            if (iter->api_token) {
-                cJSON_AddStringToObject(api_auth, "api_token", iter->api_token);
-            }
+            module_report_add_secret(api_auth, "api_token", iter->api_token, wm_unmask_credentials);
             cJSON_AddItemToArray(arr_auth, api_auth);
         }
         if (cJSON_GetArraySize(arr_auth) > 0) {
@@ -237,7 +235,8 @@ STATIC void wm_github_execute_scan(wm_github *github_config, int initial_scan) {
     char last_scan_time_str[80];
     struct tm tm_scan = { .tm_sec = 0 };
 
-    while (current != NULL)
+    // A stopping modulesd sends nothing more: start no other window, whose bookmark would stay anyway.
+    while (current != NULL && !wm_shutdown_requested)
     {
         next = current->next;
 
@@ -245,11 +244,12 @@ STATIC void wm_github_execute_scan(wm_github *github_config, int initial_scan) {
 
         event_types_len = array_size(event_types);
 
-        for (event_types_it = 0; event_types_it < event_types_len; ++event_types_it) {
+        for (event_types_it = 0; event_types_it < event_types_len && !wm_shutdown_requested; ++event_types_it) {
 
             if (!strcmp(github_config->event_type, EVENT_TYPE_ALL) || !strcmp(event_types[event_types_it], github_config->event_type)) {
                 scan_finished = 0;
                 fail = 0;
+                bool unsent = false;
 
                 memset(org_state_name, '\0', OS_SIZE_1024);
                 snprintf(org_state_name, OS_SIZE_1024 -1, "%s-%s-%s", WM_GITHUB_CONTEXT.name, current->org_name, event_types[event_types_it]);
@@ -303,9 +303,28 @@ STATIC void wm_github_execute_scan(wm_github *github_config, int initial_scan) {
                     response = wurl_http_request(WURL_GET_METHOD, headers, url, NULL, github_config->curl_max_size, WM_GITHUB_DEFAULT_CURL_REQUEST_TIMEOUT, NULL, true);
 
                     if (response) {
-                        if (response->max_size_reached) {
+                        if (response->max_size_reached && response->status_code == 200) {
                             mtdebug1(WM_GITHUB_LOGTAG, "Libcurl error, reached maximum response size.");
-                            scan_finished = 1;
+                            // Skip only this page: the rest of the window is still collected, and
+                            // retrying would fail the same way on every scan. An error answer of any
+                            // size is a failure instead, retried on the next scan. The next page link
+                            // is read from the headers, which count against the same limit: if they
+                            // alone exceed it, the link is lost and the window ends with this page.
+                            mtwarn(WM_GITHUB_LOGTAG, "Skipped a page of audit events of organization '%s' and event type '%s' between '%s' and '%s': "
+                                "it is larger than curl_max_size (%ld bytes).", current->org_name, event_types[event_types_it],
+                                last_scan_time_str, new_scan_time_str, (long)github_config->curl_max_size);
+
+                            next_page = wm_read_http_header_element(response->header, GITHUB_NEXT_PAGE_REGEX);
+                            if ((next_page == NULL) || (strlen(next_page) >= OS_SIZE_8192)) {
+                                scan_finished = 1;
+                            } else if (!wm_url_is_allowed(next_page, GITHUB_API_HOST)) {
+                                mtwarn(WM_GITHUB_LOGTAG, "Ignoring next page URL out of '%s'.", GITHUB_API_HOST);
+                                scan_finished = 1;
+                                fail = 1;
+                            } else {
+                                snprintf(url, sizeof(url), "%s", next_page);
+                            }
+                            os_free(next_page);
                         } else if (response->status_code == 200) {
                             // Load body to json and sent as localfile
                             cJSON *array_logs_json = NULL;
@@ -317,7 +336,7 @@ STATIC void wm_github_execute_scan(wm_github *github_config, int initial_scan) {
                             } else {
                                 int response_lenght = cJSON_GetArraySize(array_logs_json);
 
-                                for (int i = 0 ; i < response_lenght ; i++) {
+                                for (int i = 0 ; i < response_lenght && !unsent ; i++) {
                                     cJSON * subitem = cJSON_GetArrayItem(array_logs_json, i);
 
                                     if (subitem) {
@@ -330,8 +349,16 @@ STATIC void wm_github_execute_scan(wm_github *github_config, int initial_scan) {
 
                                         mtdebug2(WM_GITHUB_LOGTAG, "Sending GitHub log: '%s'", payload);
 
-                                        if (wm_sendmsg(WM_GITHUB_MSG_DELAY, github_config->queue_fd, payload, WM_GITHUB_CONTEXT.name, LOCALFILE_MQ) < 0) {
-                                            mterror(WM_GITHUB_LOGTAG, QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
+                                        if (wm_sendmsg_with_reconnect(WM_GITHUB_MSG_DELAY, &github_config->queue_fd, payload, WM_GITHUB_CONTEXT.name, LOCALFILE_MQ, WM_GITHUB_LOGTAG) < 0) {
+                                            // modulesd stopping while the agent can't reach the manager is
+                                            // not an error: the helper says so at debug.
+                                            if (!wm_shutdown_requested) {
+                                                mterror(WM_GITHUB_LOGTAG, QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
+                                            }
+                                            // End the window and keep its bookmark, so a later scan fetches
+                                            // it again; not after a restart with only_future_events, which
+                                            // starts from the current time.
+                                            unsent = true;
                                         }
 
                                         os_free(payload);
@@ -339,10 +366,17 @@ STATIC void wm_github_execute_scan(wm_github *github_config, int initial_scan) {
                                     }
                                 }
 
-                                if (response_lenght == ITEM_PER_PAGE) {
+                                if (unsent) {
+                                    scan_finished = 1;
+                                } else if (response_lenght == ITEM_PER_PAGE) {
                                     next_page = wm_read_http_header_element(response->header, GITHUB_NEXT_PAGE_REGEX);
                                     if ((next_page == NULL) || (strlen(next_page) >= OS_SIZE_8192)) {
                                         scan_finished = 1;
+                                    } else if (!wm_url_is_allowed(next_page, GITHUB_API_HOST)) {
+                                        mtwarn(WM_GITHUB_LOGTAG, "Ignoring next page URL out of '%s'.", GITHUB_API_HOST);
+                                        os_free(next_page);
+                                        scan_finished = 1;
+                                        fail = 1;
                                     } else {
                                         snprintf(url, sizeof(url), "%s", next_page);
                                         os_free(next_page);
@@ -368,8 +402,11 @@ STATIC void wm_github_execute_scan(wm_github *github_config, int initial_scan) {
                     }
                 }
 
-                if (fail) {
-                    wm_github_scan_failure_action(&github_config->fails, current->org_name, event_types[event_types_it], error_msg, github_config->queue_fd);
+                if (unsent) {
+                    mtdebug1(WM_GITHUB_LOGTAG, "Bookmark kept for organization '%s' and event type '%s': not all its events were sent.",
+                        current->org_name, event_types[event_types_it]);
+                } else if (fail) {
+                    wm_github_scan_failure_action(&github_config->fails, current->org_name, event_types[event_types_it], error_msg, &github_config->queue_fd);
                 } else {
                     org_state_struc.last_log_time = new_scan_time;
                     if (wm_state_io(org_state_name, WM_IO_WRITE, &org_state_struc, sizeof(org_state_struc)) < 0) {
@@ -420,7 +457,7 @@ STATIC wm_github_fail* wm_github_get_fail_by_org_and_type(wm_github_fail *fails,
     return current;
 }
 
-STATIC void wm_github_scan_failure_action(wm_github_fail **current_fails, char *org_name, char* event_type, char *error_msg, int queue_fd) {
+STATIC void wm_github_scan_failure_action(wm_github_fail **current_fails, char *org_name, char* event_type, char *error_msg, int *queue_fd) {
     char *payload;
     wm_github_fail *org_fail;
 
@@ -477,7 +514,9 @@ STATIC void wm_github_scan_failure_action(wm_github_fail **current_fails, char *
 
             mtwarn(WM_GITHUB_LOGTAG, "Sending GitHub internal message: '%s'", payload);
 
-            if (wm_sendmsg(WM_GITHUB_MSG_DELAY, queue_fd, payload, WM_GITHUB_CONTEXT.name, LOCALFILE_MQ) < 0) {
+            // modulesd stopping while the agent can't reach the manager is not an error.
+            if (wm_sendmsg_with_reconnect(WM_GITHUB_MSG_DELAY, queue_fd, payload, WM_GITHUB_CONTEXT.name, LOCALFILE_MQ, WM_GITHUB_LOGTAG) < 0
+                && !wm_shutdown_requested) {
                 mterror(WM_GITHUB_LOGTAG, QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
             }
 

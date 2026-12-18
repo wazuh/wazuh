@@ -1,53 +1,110 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import logging
 import operator
-from os import chmod, path, listdir
+import re
+import time
+from os import chmod, path, listdir, rename
+from shutil import rmtree
 from typing import Union
+from uuid import uuid4
 
 from wazuh import Wazuh
 from wazuh.core import common, configuration
 from wazuh.core.InputValidator import InputValidator
 from wazuh.core.agent import WazuhDBQueryAgents, WazuhDBQueryGroupByAgents, Agent, \
-    WazuhDBQueryGroup, create_upgrade_tasks, get_agents_info, get_groups, get_rbac_filters, send_restart_command, \
-    send_reload_command, \
-    GROUP_FIELDS, GROUP_REQUIRED_FIELDS, GROUP_FILES_FIELDS, GROUP_FILES_REQUIRED_FIELDS
+    WazuhDBQueryGroup, create_upgrade_tasks, get_agents_info, get_groups, get_rbac_filters, \
+    GROUP_FIELDS, GROUP_REQUIRED_FIELDS, GROUP_FILES_FIELDS, GROUP_FILES_REQUIRED_FIELDS, \
+    batches_registry_invalidations
+from wazuh.core.agent_tasks import create_restart_tasks, create_reload_tasks, TASK_CHUNK_SIZE
+from wazuh.core import enrollment_token
 from wazuh.core.wdb_http import get_wdb_http_client
-from wazuh.core.cluster.cluster import get_node
-from wazuh.core.exception import WazuhError, WazuhInternalError, WazuhException, WazuhResourceNotFound
+from wazuh.core.exception import WazuhError, WazuhInternalError, WazuhException, WazuhPermissionError, \
+    WazuhResourceNotFound
 from wazuh.core.results import WazuhResult, AffectedItemsWazuhResult
 from wazuh.core.utils import WazuhVersion, chmod_r, chown_r, get_hash, mkdir_with_mode, process_array, clear_temporary_caches, \
-    full_copy
-from wazuh.core.wazuh_queue import WazuhQueue
-from wazuh.rbac.decorators import expose_resources, async_list_handler
+    full_copy, validate_query
+from wazuh.rbac.decorators import MASK_DEFAULT, SENSITIVE_FIELD_NAMES, audit_agent_keys_read, expose_resources, \
+    async_list_handler, mask_sensitive_config, permitted_agent_ids
 
-node_id = get_node().get('node')
+logger = logging.getLogger('wazuh')
 
 UPGRADE_CHUNK_SIZE = 500
-UPGRADE_RESULT_CHUNK_SIZE = 97
 
-# Error codes generated from upgrade socket error codes that should be excluded in upgrade functions
-# 1819 -> The WPK for this platform is not available
-# 1820 -> Upgrade procedure could not start. Agent already upgrading
-# 1821 -> Remote upgrade is not available for this agent version
-# 1822 -> Direct upgrade to v5.0.0 is not supported. Please upgrade to v4.14.x first
-# 1823 -> Current agent version is greater or equal
-
-ERROR_CODES_UPGRADE_SOCKET = [1819, 1820, 1821, 1822, 1823]
+# Error codes generated from upgrade socket error codes that are reported per agent, as failed items.
+# Each code is 1810 + the Task Manager's socket error (task_manager/src/upgrade/errorCodes.hpp). These are
+# every verdict the Task Manager reaches for one agent or for one package group of agents, so a failure of
+# one agent or group never discards the tasks created for the others in the same response:
+# 1817 -> The WPK for this platform is not available
+# 1818 -> Remote upgrade is not available for this agent version
+# 1819 -> Direct upgrade to v5.0.0 is not supported. Please upgrade to v4.14.x first
+# 1820 -> Current agent version is greater or equal
+# 1821 -> Upgrading an agent to a version higher than the manager requires the force flag
+# 1822 -> The repository is not reachable
+# 1823 -> The version of the WPK does not exist in the repository
+# 1824 -> The WPK file does not exist
+# 1825 -> The WPK sha1 of the file is not valid
+# 1826 -> The manager's HTTPS verification_mode is not 'none'
+# 1828 -> Agent below v5.0.0 with remote.legacy.enabled false on the manager: the
+# upgrade task could never be delivered. Per-agent (depends on that agent's own reported
+# version), unlike 1824/1826 below -- a mixed batch (5.x + 4.x agents, legacy off) must
+# still report the 5.x agents' already-created tasks instead of raising and discarding them.
+# 1829 -> The request's WPK repository, or the scheme `use_http` asks for, is not the one the node is configured to
+# use. Node-local like 1826
+# (`task-manager.wpk_repository` is per node), so the nodes whose repository matches keep their tasks.
+# 1830 -> The WPK file exceeds the maximum size. Decided per package group, like 1824.
+# Not listed, so raised for the whole request: 1811-1813 (the request itself could not be admitted, or it
+# named more agents than `upgrade_max_agents`), 1814 (task manager communication error, retried by
+# create_upgrade_tasks with a smaller chunk until the chunk is a single agent), 1815 (never emitted) and
+# 1827 (upgrades disabled on the node, or an unexpected error while admitting the request). 1816 is
+# handled on its own, below.
+ERROR_CODES_UPGRADE_SOCKET = [1817, 1818, 1819, 1820, 1821, 1822, 1823, 1824, 1825, 1826, 1828, 1829, 1830]
 
 # Error codes generated from upgrade socket error codes that should be raised as bad request (400)
-# The rest of codes generated by the socket will be raised as Wazuh internal errors (500)
-# 1824 -> Upgrading an agent to a version higher than the manager requires the force flag
-ERROR_CODES_UPGRADE_SOCKET_BAD_REQUEST = [1824]
+# The rest of codes generated by the socket will be raised as Wazuh internal errors (500).
+#
+# 1824 is the Task Manager's WpkFileDoesNotExist (socket error 14) and 1826 its
+# HttpsVerificationModeUnsafe (16) -- see task_manager/src/upgrade/errorCodes.hpp, whose numbering
+# is append-only because these values are user-visible.
+#
+# They used to be raised once for the whole request, on the reasoning that they depend only on
+# request-wide parameters and so every agent would get the identical verdict. That was wrong, and
+# the comment stating it named the wrong code: the message it quoted ("a version higher than the
+# manager requires the force flag") is 1821, which was already handled per agent below.
+#
+# 1824 in particular is decided per agent: `/agents/upgrade` resolves a WPK per package group, so
+# a Linux agent's task is created while a Windows one answers 1824 in the SAME response, and with
+# chunking an earlier chunk can succeed before a later one fails. 1826 does apply to every agent
+# on a node, but it is still node-local -- verification_mode is per node -- so attributing it per
+# agent is what keeps the nodes that could serve.
+#
+# They are therefore handled like every other per-agent upgrade outcome, below: the agent the
+# socket named is recorded as a failed item and the loop keeps going, so an agent whose task WAS
+# created stays in affected_items. That is also what lets a cluster merge keep the nodes that
+# succeeded, since two AffectedItemsWazuhResult objects merge normally.
 
-# Error codes generated from upgrade socket error codes that should be excluded in get upgrade results
-# 1813 -> No task in DB
-ERROR_CODES_UPGRADE_SOCKET_GET_UPGRADE_RESULT = [1813]
+# 1816 -> the Task Manager's GlobalDbFailure (socket error 6), "Agent information not found in
+# database". It is reported per agent, never skipped, and is the upgrade twin of
+# common.AGENT_NOT_IN_LOCAL_DB_ERROR_CODE below: a placeholder the cluster merge drops
+# (DistributedAPI, drop_uninformative_failures) once another node reports the same agent as
+# affected or with a real error.
+#
+# It used to be skipped silently, on the reasoning that it only meant "this node does not know the
+# agent" and that the node which did would report the real outcome. The Task Manager answers it in
+# more cases than that: an agent whose platform, architecture or OS major version is empty
+# (resolvePackageType()), an agent version it cannot read, a wazuh-db query that does not
+# complete. Those are answered identically by EVERY node, so every node skipped the agent and the
+# request came back as error 0, "No upgrade task was created", with nothing in failed_items.
+ERROR_CODE_UPGRADE_AGENT_NOT_IN_LOCAL_DB = common.UPGRADE_AGENT_NOT_IN_LOCAL_DB_ERROR_CODE
+
+# common.AGENT_NOT_IN_LOCAL_DB_ERROR_CODE (1774) is the restart/reload twin of 1816 above: a
+# silent skip would leave an agent out of the response altogether, with the request answered as a
+# success, so both are reported and left for the merge to reconcile.
 
 STATUS = 'status'
 COUNT = 'count'
-GROUP_CONFIG_STATUS = 'group_config_status'
 
 
 @expose_resources(actions=["agent:read"], resources=["agent:id:{agent_list}"], post_proc_func=None)
@@ -112,8 +169,12 @@ async def get_agents_summary(agent_list: list[str] = None) -> WazuhResult:
     WazuhResult
         Result object.
     """
+    # As in every other agent sink, only ids of agents in the system reach wazuh-db: the summary counts
+    # exactly the ids it is sent, so it must never see one in a spelling the RBAC check did not match.
+    agent_ids = sorted(set(agent_list or []) & get_agents_info())
+
     async with get_wdb_http_client() as wdb_client:
-        agents_summary = await wdb_client.get_agents_summary(agent_list)
+        agents_summary = await wdb_client.get_agents_summary(agent_ids)
 
     return WazuhResult({'data': agents_summary.to_dict()})
 
@@ -133,7 +194,6 @@ def get_agents_summary_status(agent_list: list[str] = None) -> WazuhResult:
         WazuhResult object.
     """
     connection = {'active': 0, 'disconnected': 0, 'never_connected': 0, 'pending': 0, 'total': 0}
-    sync_configuration = {'synced': 0, 'not_synced': 0, 'total': 0}
     if agent_list:
         rbac_filters = get_rbac_filters(system_resources=get_agents_info(), permitted_resources=agent_list)
         total = 0
@@ -148,23 +208,9 @@ def get_agents_summary_status(agent_list: list[str] = None) -> WazuhResult:
                 connection[item[STATUS]] = item[COUNT]
                 total += item[COUNT]
 
-        with WazuhDBQueryGroupByAgents(
-            filter_fields=[GROUP_CONFIG_STATUS], select=[GROUP_CONFIG_STATUS], query='', min_select_fields=set(),
-            count=True, get_data=True, offset=0, limit=2, sort=None, search=None, **rbac_filters
-        ) as db_query:
-            sync_data = db_query.run()
+        connection['total'] = total
 
-            for item in sync_data['items']:
-                # Use 'not_synced' instead of 'not synced'
-                if item[GROUP_CONFIG_STATUS] == 'not synced':
-                    sync_configuration['not_synced'] = item[COUNT]
-                    continue
-
-                sync_configuration[item[GROUP_CONFIG_STATUS]] = item[COUNT]
-
-        connection['total'] = sync_configuration['total'] = total
-
-    return WazuhResult({'data': {'connection': connection, 'configuration': sync_configuration}})
+    return WazuhResult({'data': {'connection': connection}})
 
 
 @expose_resources(actions=["agent:read"], resources=["agent:id:{agent_list}"], post_proc_func=None)
@@ -184,8 +230,11 @@ def get_agents_summary_os(agent_list: list[str] = None) -> AffectedItemsWazuhRes
     result = AffectedItemsWazuhResult(none_msg='Could not get the operative system of the agents',
                                       all_msg='Showing the operative system of all specified agents',
                                       some_msg='Could not get the operative system of some agents')
-    if agent_list:
-        rbac_filters = get_rbac_filters(system_resources=get_agents_info(), permitted_resources=agent_list)
+    system_agents = get_agents_info()
+    if not system_agents:
+        result.none_msg = 'No agents are registered'
+    elif agent_list:
+        rbac_filters = get_rbac_filters(system_resources=system_agents, permitted_resources=agent_list)
 
         with WazuhDBQueryAgents(
             select=['os.platform'], default_sort_field='os_platform', min_select_fields=set(), distinct=True,
@@ -197,56 +246,31 @@ def get_agents_summary_os(agent_list: list[str] = None) -> AffectedItemsWazuhRes
         result.affected_items = query_data['items']
         result.total_affected_items = len(result.affected_items)
 
-    return result
-
-
-@expose_resources(actions=["agent:reconnect"], resources=["agent:id:{agent_list}"],
-                  post_proc_kwargs={'exclude_codes': [1701, 1703, 1707]})
-def reconnect_agents(agent_list: Union[list, str] = None) -> AffectedItemsWazuhResult:
-    """Force reconnect a list of agents.
-
-    Parameters
-    ----------
-    list or str
-        List of agent IDs. Default `*`
-
-    Returns
-    -------
-    AffectedItemsWazuhResult
-        Affected items.
-    """
-    result = AffectedItemsWazuhResult(all_msg='Force reconnect command was sent to all agents',
-                                      some_msg='Force reconnect command was not sent to some agents',
-                                      none_msg='Force reconnect command was not sent to any agent'
-                                      )
-
-    system_agents = get_agents_info()
-    with WazuhQueue(common.AR_SOCKET) as wq:
-        for agent_id in agent_list:
-            try:
-                if agent_id not in system_agents:
-                    raise WazuhResourceNotFound(1701)
-                Agent(agent_id).reconnect(wq)
-                result.affected_items.append(agent_id)
-            except WazuhException as e:
-                result.add_failed_item(id_=agent_id, error=e)
-
-    result.total_affected_items = len(result.affected_items)
-    result.affected_items.sort(key=int)
+        # The distinct query discards the agents without OS, so an empty result means none of them reported it
+        if not result.affected_items:
+            for agent_id in set(agent_list) & system_agents:
+                result.add_failed_item(id_=agent_id, error=WazuhError(1776))
 
     return result
 
 
 @expose_resources(actions=["agent:restart"], resources=["agent:id:{agent_list}"],
-                  post_proc_kwargs={'exclude_codes': [1701, 1703, 1707]},
+                  post_proc_kwargs={'exclude_codes': [1701, 1703]},
                   post_proc_func=async_list_handler)
-async def restart_agents(agent_list: list = None) -> AffectedItemsWazuhResult:
+async def restart_agents(agent_list: list = None, request_time: int = None) -> AffectedItemsWazuhResult:
     """Restart a list of agents.
+
+    An agent this node's database holds no version for is reported with error 1774, never as an
+    affected item, and its task is created all the same: the node cannot judge an agent it has
+    never seen, and a merge would let that claim override the verdict of the node that can.
 
     Parameters
     ----------
     agent_list : list
         List of agents IDs.
+    request_time : int
+        Unix timestamp from the API controller, stamped once per request so the deterministic task
+        id comes out the same on every cluster node. Defaults to now for callers of their own.
 
     Returns
     -------
@@ -263,35 +287,97 @@ async def restart_agents(agent_list: list = None) -> AffectedItemsWazuhResult:
         system_agents = get_agents_info()
         rbac_filters = get_rbac_filters(system_resources=system_agents, permitted_resources=list(agent_list))
 
-        async with get_wdb_http_client() as wdb_client:
-            active_agents = await wdb_client.get_agents_restart_info(
-                rbac_filters['filters']['rbac_ids'],
-                rbac_filters['rbac_negate']
-            )
+        # Get agent info (version) without filtering by connection status
+        with WazuhDBQueryAgents(limit=None, select=["id", "version"], **rbac_filters) as db_query:
+            data = db_query.run()
 
         # Convert list of dictionaries to dictionary
-        active_agents = {agent['id']: agent['version'] for agent in active_agents}
+        all_agents = {agent['id']: agent.get('version') for agent in data['items']}
 
+        eligible_agents = []
+        # Agents this node holds no version for: their task is created with the rest, but the
+        # result of that creation is not what gets reported. See the check below.
+        agents_unknown_here = set()
         for agent_id in agent_list:
-            # Add non existent and inactive agents to failed_items
+            # Add non existent agents to failed_items
             if agent_id not in system_agents:
                 result.add_failed_item(id_=agent_id, error=WazuhResourceNotFound(1701))
                 continue
 
-            if agent_id not in active_agents:
-                result.add_failed_item(id_=agent_id, error=WazuhError(1707))
+            # Skip agents not in query results (RBAC filtered or other query filters)
+            if agent_id not in all_agents:
                 continue
 
-            version = active_agents[agent_id]
-            if not version or WazuhVersion(version) < WazuhVersion('v5.0.0'):
+            version = all_agents[agent_id]
+            if not version:
+                # No version for this agent in THIS node's database, which means the agent has
+                # never connected here: wazuh-db omits NULL columns, so a missing version is an
+                # unset row value, not an unparseable one (that is the 'N/A' sentinel below).
+                #
+                # Agents have no fixed owning node in 5.x -- they connect over stateless,
+                # load-balanced HTTPS -- so this request was broadcast to nodes that know nothing
+                # about the agent, and the agent's next poll may land on any of them. The task is
+                # created here anyway, so that poll finds it: task ids are deterministic across
+                # nodes and the agent's task-id store is durable, so the same restart fetched from
+                # two nodes runs once, and the copies nobody fetches age out at
+                # task-manager.task_ttl.
+                #
+                # It is reported as FAILED with 1774 once the task manager confirms the row was
+                # written (a creation failure answers 1775 instead, below), and never as affected.
+                # Affected is a claim this node is in no position to make -- it cannot tell a v5.x agent from a pre-5.0 one
+                # -- and since a merge lets a success override a failure (see
+                # AffectedItemsWazuhResult.__or__), claiming it would erase the 1761 that the node
+                # which DOES know the agent reports for a pre-5.0 one. As a failure it behaves the
+                # other way round: the merge drops it as soon as any node reports that agent as
+                # affected, so in a cluster it survives only in this node's own `nodes` entry --
+                # and it is the whole answer when no node has ever seen the agent. What it must
+                # not do is answer 1761, which blames the agent's version for what is this node's
+                # own gap, and which the per-node breakdown added in #39428 made visible.
+                logger.debug("restart_agents: no version for agent %s in this node's database; queuing its "
+                             "task, to be answered once the task manager has replied", agent_id)
+                agents_unknown_here.add(agent_id)
+                eligible_agents.append(agent_id)
+                continue
+
+            if version == 'N/A' or WazuhVersion(version) < WazuhVersion('v5.0.0'):
                 result.add_failed_item(id_=agent_id, error=WazuhError(1761))
                 continue
 
-            try:
-                send_restart_command(agent_id)
-                result.affected_items.append(agent_id)
-            except WazuhException as e:
-                result.add_failed_item(id_=agent_id, error=e)
+            eligible_agents.append(agent_id)
+
+        # Create restart tasks for all eligible agents
+        if eligible_agents:
+            # The task id is derived from this timestamp, so it has to be the one the API stamped
+            # on the request and forwarded to every node. A node stamping its own would give the
+            # same logical restart a different id per node, and since the agent skips only a task id
+            # it has already run, an agent polling two nodes would restart twice. Falls back to now
+            # for callers that are a request of their own.
+            if request_time is None:
+                request_time = int(time.time())
+
+            responses = create_restart_tasks(eligible_agents, TASK_CHUNK_SIZE, request_time)
+
+            for response in responses:
+                for agent_info in response['data']:
+                    agent_id = agent_info.get('agent')
+                    error_code = agent_info.get('error')
+
+                    if error_code != 0:
+                        # Map task creation errors to Wazuh errors. Checked before 1774 and for
+                        # every agent alike: when nothing was written, 1774 would tell the operator
+                        # the command is queued on this node -- which is what its remediation
+                        # promises -- about a row that does not exist. The task manager's own
+                        # failure is what this node knows, and a merge still lets another node's
+                        # success win at the top level.
+                        error_msg = agent_info.get('message', f'Task creation failed with error {error_code}')
+                        result.add_failed_item(id_=agent_id, error=WazuhInternalError(1775, extra_message=error_msg))
+                    elif agent_id in agents_unknown_here:
+                        # The task is written; what this node cannot do is judge the agent behind
+                        # it (see the version check above), so it answers that and nothing else.
+                        result.add_failed_item(id_=agent_id,
+                                               error=WazuhError(common.AGENT_NOT_IN_LOCAL_DB_ERROR_CODE))
+                    else:
+                        result.affected_items.append(agent_id)
 
         result.total_affected_items = len(result.affected_items)
         result.affected_items.sort(key=int)
@@ -299,54 +385,44 @@ async def restart_agents(agent_list: list = None) -> AffectedItemsWazuhResult:
     return result
 
 
-@expose_resources(actions=['cluster:read'], resources=[f'node:id:{node_id}'],
-                  post_proc_kwargs={'exclude_codes': [1701, 1703, 1707], 'force': True},
-                  post_proc_func=async_list_handler)
-async def restart_agents_by_node(agent_list: list = None) -> AffectedItemsWazuhResult:
-    """Restart all agents belonging to a node.
-
-    Parameters
-    ----------
-    agent_list : list, optional
-        List of agents. Default `None`
-
-    Returns
-    -------
-    AffectedItemsWazuhResult
-        Affected items.
-    """
-    return await restart_agents(agent_list=agent_list)
-
-
 @expose_resources(actions=["agent:read"], resources=["agent:id:{agent_list}"],
-                  post_proc_kwargs={'exclude_codes': [1701, 1703, 1707], 'force': True},
+                  post_proc_kwargs={'exclude_codes': [1701, 1703], 'force': True},
                   post_proc_func=async_list_handler)
-async def restart_agents_by_group(agent_list: list = None) -> AffectedItemsWazuhResult:
+async def restart_agents_by_group(agent_list: list = None, request_time: int = None) -> AffectedItemsWazuhResult:
     """Restart all agents belonging to a group.
 
     Parameters
     ----------
     agent_list : list, optional
         List of agents. Default `None`
+    request_time : int, optional
+        Unix timestamp from the API controller. Default `None`
 
     Returns
     -------
     AffectedItemsWazuhResult
         Affected items.
     """
-    return await restart_agents(agent_list=agent_list)
+    return await restart_agents(agent_list=agent_list, request_time=request_time)
 
 
 @expose_resources(actions=["agent:reload"], resources=["agent:id:{agent_list}"],
-                  post_proc_kwargs={'exclude_codes': [1701, 1703, 1707]},
+                  post_proc_kwargs={'exclude_codes': [1701, 1703]},
                   post_proc_func=async_list_handler)
-async def reload_agents(agent_list: list = None) -> AffectedItemsWazuhResult:
+async def reload_agents(agent_list: list = None, request_time: int = None) -> AffectedItemsWazuhResult:
     """Reload a list of agents.
+
+    An agent this node's database holds no version for is reported with error 1774, never as an
+    affected item, and its task is created all the same: the node cannot judge an agent it has
+    never seen, and a merge would let that claim override the verdict of the node that can.
 
     Parameters
     ----------
     agent_list : list
         List of agents IDs.
+    request_time : int
+        Unix timestamp from the API controller, stamped once per request so the deterministic task
+        id comes out the same on every cluster node. Defaults to now for callers of their own.
 
     Returns
     -------
@@ -363,34 +439,97 @@ async def reload_agents(agent_list: list = None) -> AffectedItemsWazuhResult:
         system_agents = get_agents_info()
         rbac_filters = get_rbac_filters(system_resources=system_agents, permitted_resources=list(agent_list))
 
-        async with get_wdb_http_client() as wdb_client:
-            active_agents = await wdb_client.get_agents_restart_info(
-                rbac_filters['filters']['rbac_ids'],
-                rbac_filters['rbac_negate']
-            )
+        # Get agent info (version) without filtering by connection status
+        with WazuhDBQueryAgents(limit=None, select=["id", "version"], **rbac_filters) as db_query:
+            data = db_query.run()
 
         # Convert list of dictionaries to dictionary
-        active_agents = {agent['id']: agent['version'] for agent in active_agents}
+        all_agents = {agent['id']: agent.get('version') for agent in data['items']}
 
+        eligible_agents = []
+        # Agents this node holds no version for: their task is created with the rest, but the
+        # result of that creation is not what gets reported. See the check below.
+        agents_unknown_here = set()
         for agent_id in agent_list:
+            # Add non existent agents to failed_items
             if agent_id not in system_agents:
                 result.add_failed_item(id_=agent_id, error=WazuhResourceNotFound(1701))
                 continue
 
-            if agent_id not in active_agents:
-                result.add_failed_item(id_=agent_id, error=WazuhError(1707))
+            # Skip agents not in query results (RBAC filtered or other query filters)
+            if agent_id not in all_agents:
                 continue
 
-            version = active_agents[agent_id]
-            if not version or WazuhVersion(version) < WazuhVersion('v5.0.0'):
+            version = all_agents[agent_id]
+            if not version:
+                # No version for this agent in THIS node's database, which means the agent has
+                # never connected here: wazuh-db omits NULL columns, so a missing version is an
+                # unset row value, not an unparseable one (that is the 'N/A' sentinel below).
+                #
+                # Agents have no fixed owning node in 5.x -- they connect over stateless,
+                # load-balanced HTTPS -- so this request was broadcast to nodes that know nothing
+                # about the agent, and the agent's next poll may land on any of them. The task is
+                # created here anyway, so that poll finds it: task ids are deterministic across
+                # nodes and the agent's task-id store is durable, so the same reload fetched from
+                # two nodes runs once, and the copies nobody fetches age out at
+                # task-manager.task_ttl.
+                #
+                # It is reported as FAILED with 1774 once the task manager confirms the row was
+                # written (a creation failure answers 1775 instead, below), and never as affected.
+                # Affected is a claim this node is in no position to make -- it cannot tell a v5.x agent from a pre-5.0 one
+                # -- and since a merge lets a success override a failure (see
+                # AffectedItemsWazuhResult.__or__), claiming it would erase the 1761 that the node
+                # which DOES know the agent reports for a pre-5.0 one. As a failure it behaves the
+                # other way round: the merge drops it as soon as any node reports that agent as
+                # affected, so in a cluster it survives only in this node's own `nodes` entry --
+                # and it is the whole answer when no node has ever seen the agent. What it must
+                # not do is answer 1761, which blames the agent's version for what is this node's
+                # own gap, and which the per-node breakdown added in #39428 made visible.
+                logger.debug("reload_agents: no version for agent %s in this node's database; queuing its "
+                             "task, to be answered once the task manager has replied", agent_id)
+                agents_unknown_here.add(agent_id)
+                eligible_agents.append(agent_id)
+                continue
+
+            if version == 'N/A' or WazuhVersion(version) < WazuhVersion('v5.0.0'):
                 result.add_failed_item(id_=agent_id, error=WazuhError(1761))
                 continue
 
-            try:
-                send_reload_command(agent_id)
-                result.affected_items.append(agent_id)
-            except WazuhException as e:
-                result.add_failed_item(id_=agent_id, error=e)
+            eligible_agents.append(agent_id)
+
+        # Create reload tasks for all eligible agents
+        if eligible_agents:
+            # The task id is derived from this timestamp, so it has to be the one the API stamped
+            # on the request and forwarded to every node. A node stamping its own would give the
+            # same logical reload a different id per node, and since the agent skips only a task id
+            # it has already run, an agent polling two nodes would reload twice. Falls back to now
+            # for callers that are a request of their own.
+            if request_time is None:
+                request_time = int(time.time())
+
+            responses = create_reload_tasks(eligible_agents, TASK_CHUNK_SIZE, request_time)
+
+            for response in responses:
+                for agent_info in response['data']:
+                    agent_id = agent_info.get('agent')
+                    error_code = agent_info.get('error')
+
+                    if error_code != 0:
+                        # Map task creation errors to Wazuh errors. Checked before 1774 and for
+                        # every agent alike: when nothing was written, 1774 would tell the operator
+                        # the command is queued on this node -- which is what its remediation
+                        # promises -- about a row that does not exist. The task manager's own
+                        # failure is what this node knows, and a merge still lets another node's
+                        # success win at the top level.
+                        error_msg = agent_info.get('message', f'Task creation failed with error {error_code}')
+                        result.add_failed_item(id_=agent_id, error=WazuhInternalError(1775, extra_message=error_msg))
+                    elif agent_id in agents_unknown_here:
+                        # The task is written; what this node cannot do is judge the agent behind
+                        # it (see the version check above), so it answers that and nothing else.
+                        result.add_failed_item(id_=agent_id,
+                                               error=WazuhError(common.AGENT_NOT_IN_LOCAL_DB_ERROR_CODE))
+                    else:
+                        result.affected_items.append(agent_id)
 
         result.total_affected_items = len(result.affected_items)
         result.affected_items.sort(key=int)
@@ -398,42 +537,25 @@ async def reload_agents(agent_list: list = None) -> AffectedItemsWazuhResult:
     return result
 
 
-@expose_resources(actions=['cluster:read', 'agent:reload'], resources=[f'node:id:{node_id}', 'agent:id:{agent_list}'],
-                  post_proc_kwargs={'exclude_codes': [1701, 1703, 1707], 'force': True},
-                  post_proc_func=async_list_handler)
-async def reload_agents_by_node(agent_list: list = None) -> AffectedItemsWazuhResult:
-    """Reload all agents belonging to a node.
-
-    Parameters
-    ----------
-    agent_list : list, optional
-        List of agents. Default `None`
-
-    Returns
-    -------
-    AffectedItemsWazuhResult
-        Affected items.
-    """
-    return await reload_agents(agent_list=agent_list)
-
-
 @expose_resources(actions=["agent:reload"], resources=["agent:id:{agent_list}"],
-                  post_proc_kwargs={'exclude_codes': [1701, 1703, 1707], 'force': True},
+                  post_proc_kwargs={'exclude_codes': [1701, 1703], 'force': True},
                   post_proc_func=async_list_handler)
-async def reload_agents_by_group(agent_list: list = None) -> AffectedItemsWazuhResult:
+async def reload_agents_by_group(agent_list: list = None, request_time: int = None) -> AffectedItemsWazuhResult:
     """Reload all agents belonging to a group.
 
     Parameters
     ----------
     agent_list : list, optional
         List of agents. Default `None`
+    request_time : int, optional
+        Unix timestamp from the API controller. Default `None`
 
     Returns
     -------
     AffectedItemsWazuhResult
         Affected items.
     """
-    return await reload_agents(agent_list=agent_list)
+    return await reload_agents(agent_list=agent_list, request_time=request_time)
 
 
 @expose_resources(actions=["agent:read"], resources=["agent:id:{agent_list}"],
@@ -541,13 +663,16 @@ def get_agents_in_group(group_list: list, offset: int = 0, limit: int = common.D
         raise WazuhResourceNotFound(1710)
 
     q_group = f'group={group_list[0]}'
+    if q:
+        # A ')' in q closing a group it never opened would close the wrapper and escape the group condition
+        validate_query(q)
     q = f'{q_group};({q})' if q else q_group
 
     return get_agents(offset=offset, limit=limit, sort=sort, search=search, select=select, filters=filters, q=q,
      distinct=distinct)
 
 
-@expose_resources(actions=["agent:read"], resources=["agent:id:{agent_list}"],
+@expose_resources(actions=["agent:read_secrets"], resources=["agent:id:{agent_list}"],
                   post_proc_kwargs={'exclude_codes': [1701]})
 def get_agents_keys(agent_list: list = None) -> AffectedItemsWazuhResult:
     """Get the key of existing agents.
@@ -576,6 +701,7 @@ def get_agents_keys(agent_list: list = None) -> AffectedItemsWazuhResult:
             result.add_failed_item(id_=agent_id, error=e)
     result.total_affected_items = len(result.affected_items)
     result.affected_items.sort(key=lambda i: i['id'])
+    audit_agent_keys_read([item['id'] for item in result.affected_items])
 
     return result
 
@@ -656,10 +782,51 @@ def delete_agents(agent_list: list = None, purge: bool = False, filters: dict = 
     return result
 
 
+def force_replacement_disabled() -> dict:
+    """The `force` authd is sent for a request that carries none when its caller may not replace agents.
+
+    The same fields as the API's force object, with replacement disabled. A new dictionary on every call,
+    because the agent creation adds a field to the one it is given.
+
+    Returns
+    -------
+    dict
+        Force options that replace no agent.
+    """
+    return {'enabled': False, 'disconnected_time': {'enabled': True, 'value': '1h'}, 'after_registration_time': '1h'}
+
+
+def can_delete_every_agent() -> bool:
+    """Whether the caller holds 'agent:delete' over every agent, the ones registered later included.
+
+    The agents a forced creation replaces are chosen by authd, against its own registry and at the moment it
+    admits the request, so the requester cannot name them in advance: an agent registered a moment before is
+    one of them. Holding 'agent:delete' over each agent present in client.keys is therefore not enough. In
+    white mode it also takes an explicit allow on `agent:id:*`, and in both modes no deny on it.
+
+    Resolved with the same matcher `expose_resources` uses, so `agent:group` grants and denies are respected.
+
+    Returns
+    -------
+    bool
+        True when the caller may delete any agent.
+    """
+    permissions = common.rbac.get()
+    wildcard = permissions.get('agent:delete', dict()).get('agent:id:*')
+    if wildcard == 'deny' or (permissions['rbac_mode'] == 'white' and wildcard != 'allow'):
+        return False
+
+    return get_agents_info() <= permitted_agent_ids('agent:delete')
+
+
 @expose_resources(actions=["agent:create"], resources=["*:*:*"], post_proc_func=None)
 def add_agent(name: str = None, agent_id: str = None, key: str = None, ip: str = 'any',
               force: dict = None) -> WazuhResult:
     """Add a new Wazuh agent.
+
+    A `force` with replacement enabled removes the agents holding the requested name or IP, so it also takes
+    'agent:delete' over every agent (see `can_delete_every_agent`). Without `force`, authd applies the node's
+    `auth.force` policy only for a caller that holds it; for any other caller no agent is replaced.
 
     Parameters
     ----------
@@ -678,6 +845,8 @@ def add_agent(name: str = None, agent_id: str = None, key: str = None, ip: str =
     ------
     WazuhError(1738)
         Name length is greater than 128 characters.
+    WazuhPermissionError(4000)
+        `force` enables replacement and the caller lacks 'agent:delete' over every agent.
 
     Returns
     -------
@@ -688,9 +857,165 @@ def add_agent(name: str = None, agent_id: str = None, key: str = None, ip: str =
     if len(name) > common.AGENT_NAME_LEN_LIMIT:
         raise WazuhError(1738)
 
+    if force is None:
+        if not can_delete_every_agent():
+            force = force_replacement_disabled()
+    elif force.get('enabled', True) and not can_delete_every_agent():
+        raise WazuhPermissionError(4000, extra_message="Resource type: agent:id, resource: agent:id:*. Replacing "
+                                                       "agents with 'force' requires 'agent:delete' over every "
+                                                       "agent", title="Permission Denied")
+
     new_agent = Agent(name=name, ip=ip, id=agent_id, key=key, force=force)
 
     return WazuhResult({'data': {'id': new_agent.id, 'key': new_agent.key}})
+
+
+@expose_resources(actions=["enrollment_token:create"], resources=["*:*:*"], post_proc_func=None)
+def create_enrollment_token(address: str = None, port: int = None, prefix: str = None, ttl: str = None,
+                            max_uses: int = None, description: str = None, embed_ca: bool = False,
+                            no_credential: bool = False) -> WazuhResult:
+    """Mint an enrollment token (issue #38993).
+
+    The token text is returned here, once: GET /agents/enrollment-tokens never shows it again.
+
+    Parameters
+    ----------
+    address : str
+        Name (or IP) the agents connect to; must be one of the listener certificate's names.
+    port : int
+        Listener port to write into the token when it differs from the configured one.
+    prefix : str
+        URL prefix to write into the token when it differs from the configured one.
+    ttl : str
+        Lifetime (timeframe: `30d`, `12h`, `45m`, `90s`). authd's default (30 days) when omitted.
+    max_uses : int
+        Enrollments the token allows; 0 means unlimited.
+    description : str
+        Free text shown when listing.
+    embed_ca : bool
+        Carry the CA certificate instead of its pin.
+    no_credential : bool
+        Public token: address and pin only, it cannot authenticate an enrollment.
+
+    Raises
+    ------
+    WazuhError(1768)
+        authd refused the mint (address outside the certificate, loopback-only certificate, CA...).
+    WazuhError(1769)
+        This node is a worker.
+
+    Returns
+    -------
+    WazuhResult
+        `token`, `id`, `address`, `expires` and `pin_hex`.
+    """
+    return WazuhResult({'data': enrollment_token.create_token(address=address, port=port, prefix=prefix, ttl=ttl,
+                                                              max_uses=max_uses, description=description,
+                                                              embed_ca=embed_ca, no_credential=no_credential)})
+
+
+@expose_resources(actions=["enrollment_token:read"], resources=["*:*:*"], post_proc_func=None)
+def get_enrollment_tokens(offset: int = 0, limit: int = common.DATABASE_LIMIT, sort_by: list = None,
+                          sort_ascending: bool = True, search_text: str = None, complementary_search: bool = False,
+                          select: list = None, q: str = None) -> AffectedItemsWazuhResult:
+    """List the enrollment tokens: id, address, dates, uses, revocation -- never the token or its credential.
+
+    Parameters
+    ----------
+    offset : int
+        First element to return.
+    limit : int
+        Maximum number of elements to return.
+    sort_by : list
+        Fields to sort by.
+    sort_ascending : bool
+        Sort in ascending (true) or descending (false) order.
+    search_text : str
+        Text to search.
+    complementary_search : bool
+        Find items without the text to search.
+    select : list
+        Fields to return.
+    q : str
+        Query to filter results by.
+
+    Returns
+    -------
+    AffectedItemsWazuhResult
+        The tokens.
+    """
+    result = AffectedItemsWazuhResult(all_msg='All enrollment tokens were returned',
+                                      some_msg='Some enrollment tokens were not returned',
+                                      none_msg='No enrollment tokens were returned')
+    data = process_array(enrollment_token.list_tokens(), search_text=search_text,
+                         complementary_search=complementary_search, sort_by=sort_by or ['created'],
+                         sort_ascending=sort_ascending, offset=offset, limit=limit, q=q, select=select,
+                         required_fields=['id'])
+    result.affected_items = data['items']
+    result.total_affected_items = data['totalItems']
+
+    return result
+
+
+@expose_resources(actions=["enrollment_token:delete"], resources=["*:*:*"], post_proc_func=None)
+def delete_enrollment_token(token_id: str = None) -> AffectedItemsWazuhResult:
+    """Revoke an enrollment token. A revoked token stays listed (revoked: true) and enrolls nobody.
+
+    Parameters
+    ----------
+    token_id : str
+        The token's id.
+
+    Raises
+    ------
+    WazuhResourceNotFound(1767)
+        No token has that id.
+    WazuhInternalError(1771)
+        The token is revoked on this manager but the store file could not be written.
+
+    Returns
+    -------
+    AffectedItemsWazuhResult
+        The revoked token id.
+    """
+    result = AffectedItemsWazuhResult(all_msg='Enrollment token was revoked',
+                                      none_msg='Enrollment token was not revoked')
+    enrollment_token.revoke_token(token_id)
+    result.affected_items.append(token_id)
+    result.total_affected_items = 1
+
+    return result
+
+
+@expose_resources(actions=["enrollment_token:delete"], resources=["*:*:*"], post_proc_func=None)
+def delete_enrollment_tokens(scope: str = 'dead') -> AffectedItemsWazuhResult:
+    """Purge enrollment tokens: remove them from the store instead of marking them revoked.
+
+    Parameters
+    ----------
+    scope : str
+        `dead` (default) removes the tokens that can no longer authorise an enrollment: revoked,
+        expired or out of uses. `all` empties the store, the tokens still in use included.
+
+    Raises
+    ------
+    WazuhError(1770)
+        The scope is neither `dead` nor `all`.
+    WazuhError(1769)
+        This node is a cluster worker.
+
+    Returns
+    -------
+    AffectedItemsWazuhResult
+        The ids removed from the store.
+    """
+    result = AffectedItemsWazuhResult(all_msg='Enrollment tokens were purged',
+                                      none_msg='No enrollment token was purged')
+    removed = enrollment_token.purge_tokens(scope)
+    result.affected_items.extend(removed)
+    result.total_affected_items = len(removed)
+
+    return result
 
 
 @expose_resources(actions=["group:read"], resources=["group:id:{group_list}"],
@@ -748,6 +1073,8 @@ def get_agent_groups(group_list: list = None, offset: int = 0, limit: int = None
         with WazuhDBQueryGroup(**rbac_filters, limit=None) as group_query:
             query_data = group_query.run()
 
+            _count_readable_agents(query_data['items'])
+
             for group in query_data['items']:
                 if group_list and group['name'] not in group_list:
                     continue
@@ -773,6 +1100,39 @@ def get_agent_groups(group_list: list = None, offset: int = 0, limit: int = None
         result.total_affected_items = data['totalItems']
 
     return result
+
+
+def _count_readable_agents(groups: list):
+    """Make each group's `count` the number of its agents the caller may read (`agent:read`).
+
+    The group query counts every agent assigned to a group; a caller limited to some agents must not learn how many
+    others there are. Nothing is queried when the caller may read every agent.
+
+    Parameters
+    ----------
+    groups : list
+        Groups as returned by `WazuhDBQueryGroup`, each with `name` and `count`.
+    """
+    if not any('count' in group for group in groups):
+        return
+
+    system_agents = get_agents_info()
+    readable_agents = permitted_agent_ids() & system_agents
+    if readable_agents == system_agents:
+        return
+
+    counts = dict.fromkeys((group['name'] for group in groups), 0)
+    if readable_agents:
+        rbac_filters = get_rbac_filters(system_resources=system_agents, permitted_resources=list(readable_agents))
+        with WazuhDBQueryAgents(limit=None, select=['group'], **rbac_filters) as agent_query:
+            for agent in agent_query.run()['items']:
+                for name in agent.get('group') or []:
+                    if name in counts:
+                        counts[name] += 1
+
+    for group in groups:
+        if 'count' in group:
+            group['count'] = counts[group['name']]
 
 
 @expose_resources(actions=["group:read"], resources=["group:id:{group_list}"], post_proc_func=None)
@@ -812,6 +1172,10 @@ def get_group_files(group_list: list = None, offset: int = 0, limit: int = None,
 
     Raises
     ------
+    WazuhResourceNotFound(1710)
+        If the group does not exist.
+    WazuhResourceNotFound(1006)
+        If the group has no directory.
     WazuhInternalError(1727)
         If there was an error listing group files.
     WazuhError
@@ -832,13 +1196,12 @@ def get_group_files(group_list: list = None, offset: int = 0, limit: int = None,
                                       )
     if group_id:
         if not Agent.group_exists(group_id):
-            result.add_failed_item(id_=group_id, error=WazuhResourceNotFound(1710))
-            return result
+            raise WazuhResourceNotFound(1710, group_id)
         group_path = path.join(common.SHARED_PATH, group_id)
 
     if not path.exists(group_path):
-        result.add_failed_item(id_=group_path, error=WazuhError(1006))
-        return result
+        # The group exists but has no directory: name the group, never the absolute path.
+        raise WazuhResourceNotFound(1006, group_id)
 
     try:
         data = []
@@ -901,17 +1264,26 @@ def create_group(group_id: str) -> WazuhResult:
         else:
             raise WazuhError(1713, extra_message=group_id)
 
-    # Create group in /etc/shared
+    # Build the group in a hidden temporary directory outside SHARED_PATH (but on the same
+    # filesystem, so the final rename stays atomic), then reveal it with a single atomic
+    # rename. modulesd's inotify-driven group sync only watches SHARED_PATH itself, so a temp
+    # path inside it would still emit a spurious IN_MOVED_FROM event on rename; building the
+    # temp dir as a sibling of SHARED_PATH avoids that. The temp name does not embed the group
+    # ID, so its length is fixed and every name the validator accepts fits the filesystem's limit.
     agent_conf_template = path.join(common.SHARED_PATH, 'agent-template.conf')
+    tmp_path = path.join(path.dirname(common.SHARED_PATH), f'.group.tmp-{uuid4().hex}')
     try:
-        mkdir_with_mode(group_path)
-        full_copy(agent_conf_template, path.join(group_path, 'agent.conf'))
+        mkdir_with_mode(tmp_path)
+        full_copy(agent_conf_template, path.join(tmp_path, 'agent.conf'))
 
-        chown_r(group_path, common.wazuh_uid(), common.wazuh_gid())
-        chmod_r(group_path, 0o660)
-        chmod(group_path, 0o700)
+        chown_r(tmp_path, common.wazuh_uid(), common.wazuh_gid())
+        chmod_r(tmp_path, 0o660)  # nosec B103 -- group-readable files; the enclosing dir is tightened to 0700 below
+        chmod(tmp_path, 0o700)
+
+        rename(tmp_path, group_path)
         msg = f"Group '{group_id}' created."
     except Exception as e:
+        rmtree(tmp_path, ignore_errors=True)
         raise WazuhInternalError(1005, extra_message=str(e))
 
     return WazuhResult({'message': msg})
@@ -919,6 +1291,7 @@ def create_group(group_id: str) -> WazuhResult:
 
 @expose_resources(actions=["group:delete"], resources=["group:id:{group_list}"],
                   post_proc_kwargs={'exclude_codes': [1710, 1712]})
+@batches_registry_invalidations
 def delete_groups(group_list: list = None) -> AffectedItemsWazuhResult:
     """Delete a list of groups and remove it from every agent assignations.
 
@@ -961,6 +1334,7 @@ def delete_groups(group_list: list = None) -> AffectedItemsWazuhResult:
                   post_proc_func=async_list_handler)
 @expose_resources(actions=["agent:modify_group"], resources=["agent:id:{agent_list}"],
                   post_proc_kwargs={'exclude_codes': [1701, 1703, 1751, 1752]}, post_proc_func=async_list_handler)
+@batches_registry_invalidations
 async def assign_agents_to_group(group_list: list = None, agent_list: list = None, replace: bool = False,
                            replace_list: list = None) -> AffectedItemsWazuhResult:
     """Assign a list of agents to a group.
@@ -1026,6 +1400,7 @@ async def assign_agents_to_group(group_list: list = None, agent_list: list = Non
                   post_proc_func=async_list_handler)
 @expose_resources(actions=["agent:modify_group"], resources=['agent:id:{agent_list}'],
                   post_proc_func=async_list_handler)
+@batches_registry_invalidations
 async def remove_agent_from_group(group_list: list = None, agent_list: list = None) -> WazuhResult:
     """Removes an agent assignation with a specified group.
 
@@ -1065,6 +1440,7 @@ async def remove_agent_from_group(group_list: list = None, agent_list: list = No
                   post_proc_func=async_list_handler)
 @expose_resources(actions=["group:modify_assignments"], resources=["group:id:{group_list}"],
                   post_proc_kwargs={'exclude_codes': [1710, 1734, 1745]}, post_proc_func=async_list_handler)
+@batches_registry_invalidations
 async def remove_agent_from_groups(agent_list: list = None, group_list: list = None) -> AffectedItemsWazuhResult:
     """Removes an agent assignation with a list of groups.
 
@@ -1121,6 +1497,7 @@ async def remove_agent_from_groups(agent_list: list = None, group_list: list = N
                   post_proc_func=async_list_handler)
 @expose_resources(actions=["agent:modify_group"], resources=["agent:id:{agent_list}"],
                   post_proc_kwargs={'exclude_codes': [1701, 1703, 1734]}, post_proc_func=async_list_handler)
+@batches_registry_invalidations
 async def remove_agents_from_group(agent_list: list = None, group_list: list = None) -> AffectedItemsWazuhResult:
     """Remove the assignations of a list of agents with a specified group.
 
@@ -1206,8 +1583,25 @@ def get_outdated_agents(agent_list: list = None, offset: int = 0, limit: int = c
 
         rbac_filters = get_rbac_filters(system_resources=get_agents_info(), permitted_resources=agent_list)
 
+        if q:
+            # A ')' in q closing a group it never opened would close the wrapper and escape the version condition
+            validate_query(q)
+
+        # Agents store their version as they report it ('v5.0.0', '5.0.0', 'Wazuh v4.14.0'), so a text comparison
+        # with the manager's would list an up-to-date agent and a newer one. Compare each stored version
+        # semantically and query the agents whose stored version is older than the manager's.
+        with WazuhDBQueryAgents(select=['version'], distinct=True, limit=None, query=q or '',
+                                normalize_versions=False, **rbac_filters) as db_query:
+            stored_versions = {item.get('version') for item in db_query.run()['items']}
+
+        outdated_versions = sorted(version for version in stored_versions
+                                   if _is_older_version(version, manager_version))
+        if not outdated_versions:
+            return result
+
+        version_query = ','.join(f'version={version}' for version in outdated_versions)
         with WazuhDBQueryAgents(offset=offset, limit=limit, sort=sort, search=search, select=select,
-                                query=f"version!={manager_version}" + (f";({q})" if q else ''),
+                                query=f"({version_query})" + (f";({q})" if q else ''),
                                 **rbac_filters) as db_query:
             data = db_query.run()
 
@@ -1217,11 +1611,42 @@ def get_outdated_agents(agent_list: list = None, offset: int = 0, limit: int = c
     return result
 
 
+def _is_older_version(version: str, reference: str) -> bool:
+    """Whether a stored agent version is older than the reference one.
+
+    Only major, minor and patch count, as in the upgrade's own check (the task manager's `compareVersions`): an agent
+    on a pre-release of the manager's version ('v5.0.0-rc1' against 'v5.0.0') is not older, because an upgrade
+    request for it is refused as already up to date (1820). A missing or unparseable version is not considered older,
+    and neither is one the query language could not express as a value.
+
+    Parameters
+    ----------
+    version : str
+        Agent version as stored ('v5.0.0', '5.0.0', 'Wazuh v4.14.0').
+    reference : str
+        Version to compare with.
+
+    Returns
+    -------
+    bool
+        True if `version` is older than `reference`.
+    """
+    if not isinstance(version, str) or not re.fullmatch(r'[\w .\-]+', version):
+        return False
+
+    release = re.compile(r'(?:Wazuh )?v?(\d+)\.(\d+)\.(\d+)')
+    agent_match, reference_match = release.match(version), release.match(reference or '')
+    if not agent_match or not reference_match:
+        return False
+
+    return tuple(map(int, agent_match.groups())) < tuple(map(int, reference_match.groups()))
+
+
 @expose_resources(actions=["agent:upgrade"], resources=["agent:id:{agent_list}"],
-                  post_proc_kwargs={'exclude_codes': [1701, 1703, 1707, 1731] + ERROR_CODES_UPGRADE_SOCKET})
+                  post_proc_kwargs={'exclude_codes': [1701, 1703, 1731]})
 def upgrade_agents(agent_list: list = None, wpk_repo: str = None, version: str = None, force: bool = False,
                    use_http: bool = False, package_type: str = None, file_path: str = None, installer: str = None,
-                   filters: dict = None, q: str = None) -> AffectedItemsWazuhResult:
+                   filters: dict = None, q: str = None, request_time: int = None) -> AffectedItemsWazuhResult:
     """Start the agent upgrade process.
 
     Parameters
@@ -1246,6 +1671,8 @@ def upgrade_agents(agent_list: list = None, wpk_repo: str = None, version: str =
         Define required field filters. Format: {"field1":"value1", "field2":["value2","value3"]}
     q : str
         Define query to filter in DB.
+    request_time : int
+        Unix timestamp from API controller for deterministic task ID generation across cluster nodes.
 
     Raises
     ------
@@ -1261,41 +1688,55 @@ def upgrade_agents(agent_list: list = None, wpk_repo: str = None, version: str =
     """
     result = AffectedItemsWazuhResult(all_msg='All upgrade tasks were created',
                                       some_msg='Some upgrade tasks were not created',
-                                      none_msg='No upgrade task was created',
-                                      sort_fields=['agent'], sort_ascending='True')
+                                      none_msg='No upgrade task was created')
 
     if agent_list:
         system_agents = get_agents_info()
+        logger.debug('upgrade_agents: requested %s out of %d agent(s) known in client.keys',
+                    sorted(agent_list), len(system_agents))
+
         rbac_filters = get_rbac_filters(system_resources=system_agents, permitted_resources=agent_list,
                                         filters=filters)
+        logger.debug('upgrade_agents: rbac filter resolved to rbac_ids=%s rbac_negate=%s',
+                    rbac_filters['filters'].get('rbac_ids'), rbac_filters.get('rbac_negate'))
 
-        with WazuhDBQueryAgents(limit=None, select=["id", "status"], query=q, **rbac_filters) as db_query:
+        with WazuhDBQueryAgents(limit=None, select=["id"], query=q, **rbac_filters) as db_query:
             data = db_query.run()
 
         filtered_agents = set([agent['id'] for agent in data['items']])
         agent_list = set(agent_list)
-
+        logger.debug('upgrade_agents: agent DB query (query=%s) matched %d agent(s): %s',
+                    q, len(filtered_agents), sorted(filtered_agents))
 
         # Add non existent agents to failed_items
         not_found_agents = agent_list - system_agents
+        if not_found_agents:
+            logger.warning('upgrade_agents: agent(s) not present in client.keys, excluded: %s',
+                           sorted(not_found_agents))
         [result.add_failed_item(id_=agent, error=WazuhResourceNotFound(1701)) for agent in not_found_agents]
 
-        # Add non active agents to failed_items
-        non_active_agents = [agent['id'] for agent in data['items'] if agent['status'] != 'active']
-        [result.add_failed_item(id_=agent, error=WazuhError(1707)) for agent in non_active_agents]
-        non_active_agents = set(non_active_agents)
+        # Add non eligible agents to failed_items (only if filters were specified, otherwise RBAC filtered)
+        non_eligible_agents = agent_list - not_found_agents - filtered_agents
+        if non_eligible_agents:
+            if filters or q:
+                logger.warning('upgrade_agents: agent(s) excluded by filters=%s q=%s: %s',
+                               filters, q, sorted(non_eligible_agents))
+                [result.add_failed_item(id_=ag, error=WazuhError(
+                    1731,
+                    extra_message="some of the requirements are not met -> {}".format(
+                        ', '.join(f"{key}: {value}" for key, value in filters.items() if key != 'rbac_ids') +
+                        (f', q: {q}' if q else '')
+                    )
+                )) for ag in non_eligible_agents]
+            else:
+                logger.warning('upgrade_agents: agent(s) exist in client.keys but were not returned by the '
+                               'agent DB query, with no explicit filter/q to explain why -- excluded from '
+                               'this response with no failed_item reported for them: %s',
+                               sorted(non_eligible_agents))
 
-        # Add non eligible agents to failed_items
-        non_eligible_agents = agent_list - not_found_agents - non_active_agents - filtered_agents
-        [result.add_failed_item(id_=ag, error=WazuhError(
-            1731,
-            extra_message="some of the requirements are not met -> {}".format(
-                ', '.join(f"{key}: {value}" for key, value in filters.items() if key != 'rbac_ids') +
-                (f', q: {q}' if q else '')
-            )
-        )) for ag in non_eligible_agents]
-
-        eligible_agents = agent_list - not_found_agents - non_active_agents - non_eligible_agents
+        eligible_agents = agent_list - not_found_agents - non_eligible_agents
+        logger.debug('upgrade_agents: %d agent(s) eligible for task creation: %s',
+                    len(eligible_agents), sorted(eligible_agents))
 
         # Transform the format of the agent ids to the general format
         eligible_agents = [int(agent) for agent in eligible_agents]
@@ -1303,164 +1744,35 @@ def upgrade_agents(agent_list: list = None, wpk_repo: str = None, version: str =
         tasks_results = create_upgrade_tasks(eligible_agents=eligible_agents, chunk_size=UPGRADE_CHUNK_SIZE,
                                              command='upgrade' if not (installer or file_path) else 'upgrade_custom',
                                              wpk_repo=wpk_repo, version=version, force=force, use_http=use_http,
-                                             package_type=package_type, file_path=file_path, installer=installer)
+                                             package_type=package_type, file_path=file_path, installer=installer,
+                                             request_time=request_time)
 
         for agent_result_chunk in tasks_results:
             for agent_result in agent_result_chunk['data']:
                 socket_error = agent_result['error']
-                # Success, return agent and task IDs
+                # Success, return agent ID
                 if socket_error == 0:
-                    task_agent = {
-                        'agent': str(agent_result['agent']).zfill(3),
-                        'task_id': agent_result['task_id']
-                    }
-                    result.affected_items.append(task_agent)
+                    agent_id = str(agent_result['agent']).zfill(3)
+                    result.affected_items.append(agent_id)
                     result.total_affected_items += 1
 
-                # Upgrade error for specific agents
-                elif (error_code := 1810 + socket_error) in ERROR_CODES_UPGRADE_SOCKET:
+                # Upgrade error for specific agents. 1816 included: a cluster merge drops it for an
+                # agent another node reported on, and keeps it when no node could (see its constant)
+                elif (error_code := 1810 + socket_error) in ERROR_CODES_UPGRADE_SOCKET or \
+                        error_code == ERROR_CODE_UPGRADE_AGENT_NOT_IN_LOCAL_DB:
                     error = WazuhError(error_code, cmd_error=True, extra_message=agent_result['message'])
                     result.add_failed_item(id_=str(agent_result['agent']).zfill(3), error=error)
-
-                # Upgrade error for all agents, bad request
-                elif error_code in ERROR_CODES_UPGRADE_SOCKET_BAD_REQUEST:
-                    raise WazuhError(error_code, cmd_error=True, extra_message=agent_result['message'])
 
                 # Upgrade error for all agents, internal server error
                 else:
                     raise WazuhInternalError(error_code, cmd_error=True, extra_message=agent_result['message'])
 
-    result.affected_items.sort(key=operator.itemgetter('agent'))
+    result.affected_items.sort(key=int)
 
     return result
 
 
-@expose_resources(actions=["agent:upgrade"], resources=["agent:id:{agent_list}"],
-                  post_proc_kwargs=
-                  {'exclude_codes': [1701, 1703, 1707, 1731] + ERROR_CODES_UPGRADE_SOCKET_GET_UPGRADE_RESULT})
-def get_upgrade_result(agent_list: list = None, filters: dict = None, q: str = None) -> AffectedItemsWazuhResult:
-    """Read upgrade result output from agent.
-
-    Parameters
-    ----------
-    agent_list : list
-        List of agent ID's.
-    filters : dict
-        Define required field filters. Format: {"field1":"value1", "field2":["value2","value3"]}
-    q : str
-        Define query to filter in DB.
-
-    Raises
-    ------
-    WazuhInternalError
-        Generic internal server error.
-
-    Returns
-    -------
-    AffectedItemsWazuhResult
-        Upgrade results.
-    """
-    result = AffectedItemsWazuhResult(all_msg='All upgrade tasks were returned',
-                                      some_msg='Some upgrade tasks were not returned',
-                                      none_msg='No upgrade task was returned')
-
-    if agent_list:
-        system_agents = get_agents_info()
-        rbac_filters = get_rbac_filters(system_resources=system_agents, permitted_resources=agent_list,
-                                        filters=filters)
-
-        with WazuhDBQueryAgents(limit=None, select=["id", "status"], query=q, **rbac_filters) as db_query:
-            data = db_query.run()
-
-        filtered_agents = set([agent['id'] for agent in data['items']])
-        agent_list = set(agent_list)
-
-        # Add non existent agents to failed_items
-        not_found_agents = agent_list - system_agents
-        [result.add_failed_item(id_=agent, error=WazuhResourceNotFound(1701)) for agent in not_found_agents]
-
-        # Add non active agents to failed_items
-        non_active_agents = [agent['id'] for agent in data['items'] if agent['status'] != 'active']
-        [result.add_failed_item(id_=agent, error=WazuhError(1707)) for agent in non_active_agents]
-        non_active_agents = set(non_active_agents)
-
-        # Add non eligible agents to failed_items
-        non_eligible_agents = agent_list - not_found_agents - non_active_agents - filtered_agents
-        [result.add_failed_item(id_=ag, error=WazuhError(
-            1731,
-            extra_message="some of the requirements are not met -> {}".format(
-                ', '.join(f"{key}: {value}" for key, value in filters.items() if key != 'rbac_ids') +
-                (f', q: {q}' if q else '')
-            )
-        )) for ag in non_eligible_agents]
-
-        eligible_agents = agent_list - not_found_agents - non_active_agents - non_eligible_agents
-
-        # Transform the format of the agent ids to the general format
-        eligible_agents = [int(agent) for agent in eligible_agents]
-
-        task_results = create_upgrade_tasks(eligible_agents=eligible_agents, chunk_size=UPGRADE_RESULT_CHUNK_SIZE,
-                                            command='upgrade_result', get_result=True)
-
-        for task_result_chunk in task_results:
-            for task_result in task_result_chunk['data']:
-                task_error = task_result.pop('error')
-                # Success, return agent and task IDs
-                if task_error == 0:
-                    task_result['agent'] = str(task_result['agent']).zfill(3)
-                    result.affected_items.append(task_result)
-                    result.total_affected_items += 1
-
-                # Upgrade error for specific agents (no task in DB)
-                elif (error_code := 1810 + task_error) in ERROR_CODES_UPGRADE_SOCKET_GET_UPGRADE_RESULT:
-                    error = WazuhError(error_code, cmd_error=True, extra_message=task_result['message'])
-                    result.add_failed_item(id_=str(task_result['agent']).zfill(3), error=error)
-
-                # Upgrade error for all agents, internal server error
-                else:
-                    raise WazuhInternalError(error_code, cmd_error=True, extra_message=task_result['message'])
-
-    result.affected_items.sort(key=operator.itemgetter('agent'))
-
-    return result
-
-
-@expose_resources(actions=["agent:read"], resources=["agent:id:{agent_list}"], post_proc_func=None)
-def get_agent_config(agent_list: list = None, component: str = None, config: str = None) -> WazuhResult:
-    """Read selected configuration from agent.
-
-    Parameters
-    ----------
-    agent_list : list
-        List of agents ID's.
-    component : str
-        Selected component.
-    config : str
-        Configuration to get, written on disk.
-
-    Raises
-    ------
-    WazuhError(1740)
-        If the agent is not active.
-
-    Returns
-    -------
-    WazuhResult
-        Loaded configuration in JSON.
-    """
-    # We access unique agent_id from list, this may change if and when we decide a final way to handle get responses
-    # with failed ids and a list of agents
-    agent_id = agent_list[0]
-    my_agent = Agent(agent_id)
-    my_agent.load_info_from_db()
-
-    if my_agent.status != "active":
-        raise WazuhError(1740)
-
-    return WazuhResult(
-        {'data': my_agent.get_config(component=component, config=config, agent_version=my_agent.version)})
-
-
+@mask_sensitive_config()
 @expose_resources(actions=["group:read"], resources=["group:id:{group_list}"], post_proc_func=None)
 def get_file_conf(group_list: list = None, type_conf: str = None, raw: bool = False,
                   filename: str = None) -> WazuhResult:
@@ -1490,6 +1802,7 @@ def get_file_conf(group_list: list = None, type_conf: str = None, raw: bool = Fa
                                                             raw=raw)})
 
 
+@mask_sensitive_config()
 @expose_resources(actions=["group:read"], resources=["group:id:{group_list}"], post_proc_func=None)
 def get_agent_conf(group_list: list = None, filename: str = 'agent.conf', offset: int = 0,
                    limit: int = common.DATABASE_LIMIT) -> WazuhResult:
@@ -1523,6 +1836,10 @@ def get_agent_conf(group_list: list = None, filename: str = 'agent.conf', offset
 def upload_group_file(group_list: list = None, file_data: str = None, file_name: str = 'agent.conf') -> WazuhResult:
     """Update a group file.
 
+    A credential option sent back masked, as `get_file_conf` serves it to a caller without `cluster:read_secrets`,
+    keeps the value the group's current file holds at the same place; with no unambiguous one the update is refused
+    (1133). This applies to every caller, so the mask itself is never stored as a credential.
+
     Parameters
     ----------
     group_list : list
@@ -1541,7 +1858,9 @@ def upload_group_file(group_list: list = None, file_data: str = None, file_name:
     # a list of groups
     group_id = group_list[0]
 
-    return WazuhResult({'message': configuration.upload_group_file(group_id, file_data, file_name=file_name)})
+    return WazuhResult({'message': configuration.upload_group_file(group_id, file_data, file_name=file_name,
+                                                                   sensitive_names=SENSITIVE_FIELD_NAMES,
+                                                                   mask_text=MASK_DEFAULT)})
 
 
 def get_full_overview() -> WazuhResult:
@@ -1554,7 +1873,6 @@ def get_full_overview() -> WazuhResult:
     """
     q = ''
     # Get information from different methods of Agent class
-    stats_distinct_node = get_distinct_agents(fields=['node_name'], q=q).affected_items
     groups = get_agent_groups().affected_items
     stats_distinct_os = get_distinct_agents(fields=['os.name',
                                                     'os.platform', 'os.type', 'os.version'], q=q).affected_items
@@ -1568,7 +1886,7 @@ def get_full_overview() -> WazuhResult:
     except IndexError:  # an IndexError could happen if there are not registered agents
         last_registered_agent = []
     # combine results in an unique dictionary
-    result = {'nodes': stats_distinct_node, 'groups': groups, 'agent_os': stats_distinct_os, 'agent_status': summary,
+    result = {'groups': groups, 'agent_os': stats_distinct_os, 'agent_status': summary,
               'agent_version': stats_version, 'last_registered_agent': last_registered_agent}
 
     return WazuhResult({'data': result})

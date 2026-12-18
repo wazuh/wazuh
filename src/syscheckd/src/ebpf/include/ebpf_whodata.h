@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -19,7 +19,7 @@ extern "C" {
 /**
  * @brief Initializes the fimebpf instance with pointers to the C functions.
  *
- * @param fim_conf Pointer to fim_configuration_directory.
+ * @param fim_conf Pointer to the whodata-enabled lookup for a path.
  * @param getUser Pointer to get_user.
  * @param getGroup Pointer to get_group.
  * @param fimWhodataEvent Pointer to fim_whodata_event.
@@ -27,7 +27,7 @@ extern "C" {
  * @param loggingFn Pointer to loggingFunction.
  * @param abspathFn Pointer to abspath.
  */
-void fimebpf_initialize(directory_t *(*fim_conf)(const char *, bool),
+void fimebpf_initialize(bool (*fim_conf)(const char *),
                         char *(*getUser)(int),
                         char *(*getGroup)(int),
                         void (*fimWhodataEvent)(whodata_evt *),
@@ -36,6 +36,13 @@ void fimebpf_initialize(directory_t *(*fim_conf)(const char *, bool),
                         char *(*abspathFn)(const char *, char *, size_t),
                         bool (*fimShutdownProcessOn)(),
                         unsigned int syscheckQueueSize);
+
+/**
+ * @brief Sets the directories the BPF programs report events for. Has no effect before the healthcheck loads them.
+ *
+ * @param paths NULL-terminated array of directory paths (may be NULL).
+ */
+void fimebpf_set_monitored_dirs(char **paths);
 
 /**
  * @brief eBPF whodata healthcheck

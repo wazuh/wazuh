@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -172,7 +172,10 @@ int main(int argc, char **argv)
         merror_exit(QUEUE_ERROR, EXECQUEUE, strerror(errno));
     }
 
-    startup_gate_wait_for_ready(ARGV0);
+    if (startup_gate_wait_for_ready(ARGV0) != STARTUP_GATE_READY) {
+        mdebug1("'%s' shutdown requested while waiting for the startup gate; exiting without starting.", ARGV0);
+        exit(0);
+    }
 
     // STARTUP_MSG is emitted after the startup hash gate releases. The
     // previous order logged "wazuh-execd: INFO: Started" before the gate
@@ -180,6 +183,8 @@ int main(int argc, char **argv)
     // module was in fact still blocked waiting for the manager's
     // merged.mg hash to validate (issue 36239).
     minfo(STARTUP_MSG, (int)getpid());
+
+    ar_resolve_manager_hosts();
 
     /* The real daemon Now */
     ExecdStart(m_queue);

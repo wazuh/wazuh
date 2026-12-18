@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -59,14 +59,14 @@ test_configuration, test_metadata, test_cases_ids = get_test_cases_data(test_cas
 test_configuration = load_configuration_template(test_configuration_path, test_configuration, test_metadata)
 
 # Variables
-DEFAULT_TEST_PASSWORD = 'TopSecret'
+DEFAULT_TEST_PASSWORD = 'TopSecretEnrollPass'
 AGENT_INPUT = "OSSEC A:'{}'"
 AGENT_INPUT_WITH_PASS = "OSSEC PASS: {} OSSEC A:'{}'"
 INVALID_REQUEST_MESSAGE = 'ERROR: Invalid request for new agent'
 INVALID_PASSWORD_MESSAGE = 'ERROR: Invalid password'
 SUCCESS_MESSAGE = "OSSEC K:'001 {} any "
 
-receiver_sockets_params = [(("localhost", DEFAULT_SSL_REMOTE_ENROLLMENT_PORT), 'AF_INET', 'SSL_TLSv1_2')]
+receiver_sockets_params = [(("localhost", DEFAULT_SSL_REMOTE_ENROLLMENT_PORT), 'AF_INET', 'ssl_tls')]
 monitored_sockets_params = [(WAZUH_DB_DAEMON, None, True), (MODULES_DAEMON, None, True), (AUTHD_DAEMON, None, True)]
 receiver_sockets, monitored_sockets = None, None
 

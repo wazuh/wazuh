@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -27,6 +27,8 @@ int __wrap_StartMQPredicated(const char *path, short int type, short int n_attem
  * @brief This function loads the expect and will_return calls for the function StartMQPredicated
  */
 void expect_StartMQPredicated_call(const char *qpath, int type, bool (*fn_ptr)(), int ret);
+
+int __wrap_MQReconnectPredicated(const char *path, bool (*fn_ptr)());
 
 /**
  * @brief This function loads the expect and will_return calls for the function SendMSG

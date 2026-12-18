@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All right reserved.
  *
  * This program is free software; you can redistribute it
@@ -18,7 +18,6 @@ static const char* XML_INTERVAL = "interval";
 static const char *XML_MAX_EPS = "max_eps";
 static const char *XML_POLICIES = "policies";
 static const char *XML_POLICY = "policy";
-static const char *XML_SKIP_NFS = "skip_nfs";
 static const char *XML_SYNC = "synchronization";
 
 #ifdef WAZUH_UNIT_TESTING
@@ -29,17 +28,18 @@ static const char *XML_SYNC = "synchronization";
 static unsigned int policies_count = 0;
 
 
+/* wm_config_logtag(): verify-agent-conf runs this reader too, and logs it under its own name. */
 #undef minfo
 #undef mwarn
 #undef merror
 #undef mdebug1
 #undef mdebug2
 
-#define minfo(msg, ...) _mtinfo(WM_SCA_LOGTAG, __FILE__, __LINE__, __func__, msg, ##__VA_ARGS__)
-#define mwarn(msg, ...) _mtwarn(WM_SCA_LOGTAG, __FILE__, __LINE__, __func__, msg, ##__VA_ARGS__)
-#define merror(msg, ...) _mterror(WM_SCA_LOGTAG, __FILE__, __LINE__, __func__, msg, ##__VA_ARGS__)
-#define mdebug1(msg, ...) _mtdebug1(WM_SCA_LOGTAG, __FILE__, __LINE__, __func__, msg, ##__VA_ARGS__)
-#define mdebug2(msg, ...) _mtdebug2(WM_SCA_LOGTAG, __FILE__, __LINE__, __func__, msg, ##__VA_ARGS__)
+#define minfo(msg, ...) _mtinfo(wm_config_logtag(WM_SCA_LOGTAG), __FILE__, __LINE__, __func__, msg, ##__VA_ARGS__)
+#define mwarn(msg, ...) _mtwarn(wm_config_logtag(WM_SCA_LOGTAG), __FILE__, __LINE__, __func__, msg, ##__VA_ARGS__)
+#define merror(msg, ...) _mterror(wm_config_logtag(WM_SCA_LOGTAG), __FILE__, __LINE__, __func__, msg, ##__VA_ARGS__)
+#define mdebug1(msg, ...) _mtdebug1(wm_config_logtag(WM_SCA_LOGTAG), __FILE__, __LINE__, __func__, msg, ##__VA_ARGS__)
+#define mdebug2(msg, ...) _mtdebug2(wm_config_logtag(WM_SCA_LOGTAG), __FILE__, __LINE__, __func__, msg, ##__VA_ARGS__)
 
 static char * const old_policies_filenames[] = {
     "acsc_office2016_rcl.yml",
@@ -81,9 +81,6 @@ static void parse_synchronization_section(wm_sca_t * sca, XML_NODE node)
 {
     const char *XML_DB_SYNC_ENABLED = "enabled";
     const char *XML_DB_SYNC_INTERVAL = "interval";
-    const char *XML_DB_SYNC_END_DELAY = "sync_end_delay";
-    const char *XML_DB_SYNC_RESPONSE_TIMEOUT = "response_timeout";
-    const char *XML_DB_SYNC_MAX_EPS = "max_eps";
     const char *XML_DB_SYNC_INTEGRITY_INTERVAL = "integrity_interval";
 
     for (int i = 0; node[i]; ++i) {
@@ -102,31 +99,6 @@ static void parse_synchronization_section(wm_sca_t * sca, XML_NODE node)
                 mwarn(XML_VALUEERR, node[i]->element, node[i]->content);
             } else {
                 sca->sync.sync_interval = (uint32_t) t;
-            }
-        } else if (strcmp(node[i]->element, XML_DB_SYNC_END_DELAY) == 0) {
-            long sync_end_delay = w_parse_time(node[i]->content);
-
-            if (sync_end_delay < 0 || (unsigned long)sync_end_delay > UINT32_MAX) {
-                mwarn(XML_VALUEERR, node[i]->element, node[i]->content);
-            } else {
-                sca->sync.sync_end_delay = (uint32_t) sync_end_delay;
-            }
-        } else if (strcmp(node[i]->element, XML_DB_SYNC_RESPONSE_TIMEOUT) == 0) {
-            long response_timeout = w_parse_time(node[i]->content);
-
-            if (response_timeout < 0 || (unsigned long)response_timeout > UINT32_MAX) {
-                mwarn(XML_VALUEERR, node[i]->element, node[i]->content);
-            } else {
-                sca->sync.sync_response_timeout = (uint32_t) response_timeout;
-            }
-        } else if (strcmp(node[i]->element, XML_DB_SYNC_MAX_EPS) == 0) {
-            char * end;
-            const long value = strtol(node[i]->content, &end, 10);
-
-            if (value < 0 || value > 1000000 || *end) {
-                mwarn(XML_VALUEERR, node[i]->element, node[i]->content);
-            } else {
-                sca->sync.sync_max_eps = value;
             }
         } else if (strcmp(node[i]->element, XML_DB_SYNC_INTEGRITY_INTERVAL) == 0) {
             long integrity_interval = w_parse_time(node[i]->content);
@@ -147,6 +119,12 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
 {
     unsigned int i;
     wm_sca_t *sca;
+    /* 4.x options: an upgrade keeps ossec.conf, so they are recognized but ignored.
+     * The 4.x default ossec.conf sets the first list, so every upgraded agent carries them: they
+     * are reported at INFO, as other harmless 4.x leftovers are. Only a user sets the rest, and
+     * they changed the scan schedule, so dropping them deserves a warning. */
+    char *const xml_deprecated_defaults[] = {"skip_nfs", NULL};
+    char *const xml_deprecated[] = {"day", "wday", "time", NULL};
 
     /* On the manager, agent.conf parsing must not activate the local ruleset. */
     #ifdef CLIENT
@@ -160,7 +138,7 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
         sca->enabled = 1;
         sca->scan_on_start = 1;
         sca->max_eps = 50;
-        sched_scan_init(&(sca->scan_config));
+        sca->interval = WM_DEF_INTERVAL;
         sca->policies = NULL;
         module->context = &WM_SCA_CONTEXT;
         module->tag = strdup(module->context->name);
@@ -170,9 +148,6 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
         // Database synchronization config values
         sca->sync.enable_synchronization = 1;
         sca->sync.sync_interval = 300;
-        sca->sync.sync_end_delay = 1;
-        sca->sync.sync_response_timeout = 60;
-        sca->sync.sync_max_eps = 75;
         sca->sync.integrity_interval = 86400;
     }
 
@@ -324,9 +299,9 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
                 return OS_INVALID;
             }
             char* endptr;
-            unsigned int interval = strtoul(nodes[i]->content, &endptr, 0);
+            unsigned long long interval = strtoull(nodes[i]->content, &endptr, 0);
 
-            if (interval == 0 || interval == UINT_MAX)
+            if (interval == 0 || interval >= UINT_MAX)
             {
                 merror("Invalid interval at module '%s'", WM_SCA_CONTEXT.name);
                 return OS_INVALID;
@@ -341,7 +316,13 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
                 case '\0': break;
                 default: merror("Invalid interval at module '%s'", WM_SCA_CONTEXT.name); return OS_INVALID;
             }
-            sca->scan_config.interval = interval;
+
+            if (interval >= UINT_MAX)
+            {
+                merror("Invalid interval at module '%s'", WM_SCA_CONTEXT.name);
+                return OS_INVALID;
+            }
+            sca->interval = (unsigned int)interval;
         }
         else if (!strcmp(nodes[i]->element, XML_POLICIES))
         {
@@ -380,6 +361,16 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
                         /* Silently skip configured but oldly-named policy files */
                         continue;
                     }
+
+#ifndef CLIENT
+                    /* The manager reads <sca> only to validate an agent's configuration (verify-agent-conf, run
+                     * when a group's agent.conf is saved). A policy path is resolved on the agent, against its own
+                     * installation: a policy distributed with the group lands in the agent's etc/shared/, which
+                     * does not exist on the manager. Resolving it here can only fail, or find an unrelated file. */
+                    (void)enabled;
+                    (void)policy_found;
+                    continue;
+#endif
 
                     /* full path resolution */
                     char relative_path[PATH_MAX] = {0};
@@ -453,10 +444,6 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
             }
             OS_ClearNode(children);
         }
-        else if (!strcmp(nodes[i]->element, XML_SKIP_NFS))
-        {
-            minfo("Detected a deprecated configuration for SCA: 'skip_nfs' is no longer available.");
-        }
         else if (!strcmp(nodes[i]->element, XML_SYNC)) {
             // Synchronization section - Let's get the children node and iterate the values
             xml_node **children = OS_GetElementsbyNode(xml, nodes[i]);
@@ -465,14 +452,16 @@ int wm_sca_read(const OS_XML *xml,xml_node **nodes, wmodule *module, int agent_c
                 OS_ClearNode(children);
             }
         }
-        else if (is_sched_tag(nodes[i]->element)) {
-            // Do nothing
+        else if (w_is_str_in_array(xml_deprecated_defaults, nodes[i]->element)) {
+            minfo(XML_DEPRECATED, nodes[i]->element);
+        }
+        else if (w_is_str_in_array(xml_deprecated, nodes[i]->element)) {
+            mwarn(XML_DEPRECATED, nodes[i]->element);
         } else {
             merror("No such tag '%s' at module '%s'.", nodes[i]->element, WM_SCA_CONTEXT.name);
             return OS_INVALID;
         }
     }
 
-    const int sched_read = sched_scan_read(&(sca->scan_config), nodes, module->context->name);
-    return sched_read;
+    return 0;
 }

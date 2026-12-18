@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -12,10 +12,6 @@
 #include <stdarg.h>
 #include <setjmp.h>
 #include <cmocka.h>
-
-int __wrap_w_is_worker(void) {
-    return mock();
-}
 
 int __wrap_w_is_single_node(int* is_worker) {
     if(is_worker) {

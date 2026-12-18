@@ -1,0 +1,234 @@
+name: 5.X - VD Scanner tools Delivery
+on:
+  push:
+    branches:
+      - 5.0.0
+    paths:
+      - ".github/workflows/5_builderprecompiled_vdscanner-testtools.yml"
+      # The bundle is inventory_sync_server_testtool (testtool/CMakeLists.txt) plus the
+      # libraries it links -- inventory_sync_server, vulnerability_scanner, indexer_client,
+      # content_manager, schema_validator, wazuhext -- the VD flatbuffer schemas and
+      # vulnerability_scanner/testtool/scanner/vd_reduced_feed.json ("Prepare vdscanner tools").
+      # Every CMakeLists.txt of both modules is on the configure path. Not the unit tests, the other
+      # testtool sources, qa/ (not shipped) or the docs.
+      - "src/wazuh_modules/inventory_sync_server/**/CMakeLists.txt"
+      - "src/wazuh_modules/inventory_sync_server/include/**"
+      - "src/wazuh_modules/inventory_sync_server/src/**"
+      - "src/wazuh_modules/inventory_sync_server/testtool/**"
+      - "src/wazuh_modules/vulnerability_scanner/**/CMakeLists.txt"
+      - "src/wazuh_modules/vulnerability_scanner/include/**"
+      - "src/wazuh_modules/vulnerability_scanner/src/**"
+      - "src/wazuh_modules/vulnerability_scanner/schemas/**"
+      - "src/wazuh_modules/vulnerability_scanner/testtool/scanner/vd_reduced_feed.json"
+      # vulnerability_scanner links content_manager, indexer_client, urlrequest, schema_validator,
+      # wazuh_uds_http_server, wazuh_metrics (target_link_libraries in vulnerability_scanner/CMakeLists.txt).
+      # schema_validator embeds the indexer templates `make deps` downloads (SCHEMA_FILES in its CMakeLists.txt),
+      # covered by src/Makefile and tools/get_git_refs.sh below.
+      - "src/shared_modules/content_manager/**/CMakeLists.txt"
+      - "src/shared_modules/content_manager/include/**"
+      - "src/shared_modules/content_manager/src/**"
+      - "src/shared_modules/indexer_client/**/CMakeLists.txt"
+      - "src/shared_modules/indexer_client/include/**"
+      - "src/shared_modules/indexer_client/src/**"
+      - "src/shared_modules/schema_validator/**/CMakeLists.txt"
+      - "src/shared_modules/schema_validator/include/**"
+      - "src/shared_modules/schema_validator/src/**"
+      - "src/shared_modules/uds_http_server/**/CMakeLists.txt"
+      - "src/shared_modules/uds_http_server/include/**"
+      - "src/shared_modules/uds_http_server/src/**"
+      - "src/shared_modules/metrics/**/CMakeLists.txt"
+      - "src/shared_modules/metrics/include/**"
+      - "src/shared_modules/metrics/src/**"
+      # keystore: the in-tree keystore targets built by build_target_cpp (no standalone build in
+      # build_external_deps any more) -- not its qa/ suite.
+      - "src/shared_modules/keystore/**"
+      - "!src/shared_modules/keystore/qa/**"
+      # ...nor its component tests, compiled only into keystore_ctests (keystore/tests/component/
+      # CMakeLists.txt), which this workflow does not build; their CMakeLists.txt stay on the
+      # configure path (keystore/CMakeLists.txt, if(UNIT_TEST)).
+      - "!src/shared_modules/keystore/tests/**"
+      - "src/shared_modules/keystore/tests/**/CMakeLists.txt"
+      # shared/include headers the scanner pulls in (include/vulnerabilityScanner.hpp,
+      # src/scanOrchestrator/factory/eventSendReport.hpp).
+      - "src/shared/include/defs.h"
+      - "src/shared/include/logging_helper.h"
+      # Headers from shared_modules/utils and common/commonDefs.h (included by
+      # utils/loggerHelper.h). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
+      # utils' own tests and benchmark are another component's tree; only their CMakeLists.txt are on
+      # the configure path (utils/CMakeLists.txt).
+      - "src/shared_modules/utils/**"
+      - "!src/shared_modules/utils/tests/**"
+      - "!src/shared_modules/utils/benchmark/**"
+      - "src/shared_modules/utils/tests/CMakeLists.txt"
+      - "src/shared_modules/utils/benchmark/CMakeLists.txt"
+      - "src/shared_modules/common/**"
+      # Licence texts, not build inputs.
+      - "!src/shared_modules/*/COPYING"
+      # Configure path: build_target_cpp configures all of src/ as one tree
+      # (the `cmake ..` configure in build_target_cpp/action.yml) -- src/CMakeLists.txt (src/cmake/*.cmake,
+      # VERSION.json) and src/external/CMakeLists.txt (ext_* targets, wazuhext).
+      - "src/CMakeLists.txt"
+      - "src/cmake/**"
+      - "src/external/CMakeLists.txt"
+      - "VERSION.json"
+      # This module's parent on the configure path (src/CMakeLists.txt, add_subdirectory(wazuh_modules)).
+      - "src/wazuh_modules/CMakeLists.txt"
+      # build_external_deps runs make deps/build-external (src/Makefile `deps`, ref list from
+      # tools/get_git_refs.sh, GIT_REFS_LIST) and builds the http-request submodule
+      # (step "Build http-request"). A submodule bump changes only the gitlink path, which no '/**'
+      # pattern matches.
+      - "src/Makefile"
+      - "src/deps.lock.mk"
+      - "tools/get_git_refs.sh"
+      - "src/shared_modules/http-request"
+      # Actions and scripts that build the bundle (reinstall_cmake runs
+      # tools/devContainer/reinstall-cmake.sh).
+      - ".github/actions/build_external_deps/**"
+      - ".github/actions/build_target_cpp/**"
+      - ".github/actions/reinstall_cmake/**"
+      - "tools/devContainer/reinstall-cmake.sh"
+      # Delivery: on push the bundle is uploaded with upload_s3_artifact ("Upload vdscanner tools").
+      - ".github/actions/upload_s3_artifact/**"
+  pull_request:
+    types: [synchronize, opened, reopened, ready_for_review]
+    paths:
+      - ".github/workflows/5_builderprecompiled_vdscanner-testtools.yml"
+      # On a pull request nothing is delivered ("Upload vdscanner tools" is push/dispatch only): the
+      # run only proves that the bundle can still be built and staged. The build itself --
+      # inventory_sync_server_testtool with the same actions and inputs -- is what
+      # 5_testintegration_vulnerability-scanner.yml already does on every file of the push list
+      # above (its paths are a superset; keep them so), so a source change is not repeated here.
+      # What only this workflow checks is the staging ("Prepare vdscanner tools"): the names, types
+      # and output directories of the binary and the six libraries it copies, librocksdb.so.8, the
+      # reduced feed and the schemas directory.
+      #
+      # Target names, library types and output directories: the CMakeLists.txt of the staged
+      # targets and of the tree that configures them.
+      - "src/wazuh_modules/inventory_sync_server/**/CMakeLists.txt"
+      - "src/wazuh_modules/vulnerability_scanner/**/CMakeLists.txt"
+      - "src/shared_modules/content_manager/**/CMakeLists.txt"
+      - "src/shared_modules/indexer_client/**/CMakeLists.txt"
+      - "src/shared_modules/schema_validator/**/CMakeLists.txt"
+      - "src/wazuh_modules/CMakeLists.txt"
+      - "src/CMakeLists.txt"
+      - "src/cmake/**"
+      # libwazuhext.so (src/external/CMakeLists.txt) and the rocksdb soname, pinned by the version
+      # `make deps` downloads (src/deps.lock.mk through src/Makefile).
+      - "src/external/CMakeLists.txt"
+      - "src/Makefile"
+      - "src/deps.lock.mk"
+      # Files copied into the bundle as they are.
+      - "src/wazuh_modules/vulnerability_scanner/testtool/scanner/vd_reduced_feed.json"
+      - "src/wazuh_modules/vulnerability_scanner/schemas/**"
+      # Actions and scripts that build the bundle (reinstall_cmake runs
+      # tools/devContainer/reinstall-cmake.sh).
+      - ".github/actions/build_external_deps/**"
+      - ".github/actions/build_target_cpp/**"
+      - ".github/actions/reinstall_cmake/**"
+      - "tools/devContainer/reinstall-cmake.sh"
+      # upload_s3_artifact does not run on pull requests, so it is not listed here.
+  workflow_dispatch:
+
+# Ensures only one instance of this workflow is running per PR
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  BUILD_DIR: ${{ github.workspace }}/src/build
+  TOOLS_FILE_NAME: vdscanner_testtools
+
+jobs:
+  build:
+    name: VD Scanner Tools Delivery
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Cancel previous runs
+        uses: fkirc/skip-duplicate-actions@v5.3.2
+        with:
+          cancel_others: 'true'
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          skip_after_successful_duplicate: 'false'
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install compatible CMake
+        uses: ./.github/actions/reinstall_cmake
+
+      - name: Build external dependencies
+        uses: ./.github/actions/build_external_deps
+
+      - name: Build inventory_sync_server testtool
+        uses: ./.github/actions/build_target_cpp
+        with:
+          target: "inventory_sync_server_testtool"
+          test: "false"
+          asan: "false"
+
+      - name: Prepare vdscanner tools
+        run: |
+          TOOLS_STAGING=${{ env.BUILD_DIR }}/staging
+          mkdir -p ${TOOLS_STAGING}/scanner
+
+          # Copy binaries
+          cp ${{ env.BUILD_DIR }}/bin/inventory_sync_server_testtool ${TOOLS_STAGING}/scanner/
+
+          # Copy shared libraries from build/lib
+          for lib in \
+            libinventory_sync_server.so \
+            libvulnerability_scanner.so \
+            libindexer_client.so \
+            libwazuhext.so \
+            libcontent_manager.so \
+            libschema_validator.so; do
+            cp ${{ env.BUILD_DIR }}/lib/${lib} ${TOOLS_STAGING}/
+          done
+
+          # Copy rocksdb (lives outside build/lib)
+          cp ${{ github.workspace }}/src/external/rocksdb/build/librocksdb.so.8 \
+             ${TOOLS_STAGING}/
+
+          # Copy reduced feed file used by the QA test to seed OpenSearch
+          cp ${{ github.workspace }}/src/wazuh_modules/vulnerability_scanner/testtool/scanner/vd_reduced_feed.json \
+             ${TOOLS_STAGING}/scanner/
+
+          # Copy flatbuffer schemas
+          cp -r ${{ github.workspace }}/src/wazuh_modules/vulnerability_scanner/schemas/ ${TOOLS_STAGING}/
+
+
+      - name: Compress vdscanner tools
+        run: |
+          TOOLS_STAGING=${{ env.BUILD_DIR }}/staging
+          cd ${TOOLS_STAGING}
+          XZ_OPT=-9 tar cfJ ${{ env.TOOLS_FILE_NAME }}.tar.xz *
+
+          if [ $? -eq 0 ]; then
+            size=$(du -sh ${{ env.TOOLS_FILE_NAME }}.tar.xz)
+            echo "vdscanner tools successfully compressed: ${size}"
+            tar -tf ${{ env.TOOLS_FILE_NAME }}.tar.xz
+            mv ${{ env.TOOLS_FILE_NAME }}.tar.xz ${{ github.workspace }}
+            exit 0
+          else
+            echo "Error compressing vdscanner tools."
+            exit 1
+          fi
+
+      # Upload vdscanner tools
+      - name: Upload vdscanner tools
+        if: ${{ success() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          name: ${{ env.TOOLS_FILE_NAME }}
+          path: ${{ env.TOOLS_FILE_NAME }}.tar.xz
+

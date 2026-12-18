@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All rights reserved.
  *
@@ -21,7 +21,29 @@
 static log_builder_t * mq_log_builder;
 int sock_fail_time;
 
+/**
+ * @brief Get the size of a log that fits in the message that SendMSGAction() sends
+ *
+ * SendMSGAction() puts "<queue>:<location>:" before the log, with ':' and '|' escaped in the location and the
+ * location cut at OS_SIZE_8192 bytes, and cuts the message at OS_MAXSTR - 1 bytes. On an agent, wazuh-agentd drops
+ * a message longer than OS_MAXSTR - OS_HEADER_SIZE bytes.
+ *
+ * @param locmsg Log location.
+ * @return Size of the log, with its terminator.
+ */
+STATIC size_t mq_agent_log_size(const char * locmsg);
+
 #ifndef WIN32
+
+/**
+ * @brief Get the size of a log that fits in the message that SendMSGtoSCK() sends to a socket
+ *
+ * SendMSGtoSCK() puts the socket prefix before the log and cuts the message at OS_MAXSTR - 1 bytes.
+ *
+ * @param prefix Socket prefix. It may be NULL.
+ * @return Size of the log, with its terminator. It is 1 if the prefix leaves no room for the log.
+ */
+STATIC size_t mq_socket_log_size(const char * prefix);
 
 /* Start the Message Queue with specific owner and permissions(Only for READ type). type: WRITE||READ */
 int StartMQWithSpecificOwnerAndPerms(const char *path, short int type, short int n_attempts, uid_t uid, gid_t gid, mode_t mode)
@@ -212,10 +234,19 @@ STATIC int SendMSGAction(int queue, const char *message, const char *locmsg, cha
     char tmpstr[OS_MAXSTR + 1] = {0};
     char loc_buff[OS_SIZE_8192 + 1] = {0};
     static int reported = 0;
+    char *sanitized = NULL;
+    size_t header_length;
+    size_t message_length;
+    bool secure = false;
 
     tmpstr[OS_MAXSTR] = '\0';
 
     if (OS_INVALID == wstr_escape(loc_buff, sizeof(loc_buff), (char *) locmsg, '|', ':')) {
+        merror(FORMAT_ERROR);
+        return (0);
+    }
+
+    if (message == NULL) {
         merror(FORMAT_ERROR);
         return (0);
     }
@@ -234,10 +265,47 @@ STATIC int SendMSGAction(int queue, const char *message, const char *locmsg, cha
             return (0);
         }
 
-        snprintf(tmpstr, OS_MAXSTR, "%c:%s->%s", loc, loc_buff, message);
-    } else {
-        snprintf(tmpstr, OS_MAXSTR, "%c:%s:%s", loc, loc_buff, message);
+        secure = true;
     }
+
+    /* The engine puts this message in a JSON document, and Json::str() aborts
+     * the whole document on any invalid byte, so the event and the alert it
+     * would have raised are both lost. Filtering here covers every producer
+     * that sends an event, on every platform, instead of one reader at a time.
+     * The framing bytes above are already past, so only the payload is touched. */
+    if (!w_utf8_valid(message)) {
+        static int utf8_reported = 0;
+
+        sanitized = w_utf8_filter(message, true);
+        message = sanitized;
+
+        if (!utf8_reported) {
+            mwarn("Invalid UTF-8 byte in a message from '%s'. Replacing it with U+FFFD.", locmsg);
+            utf8_reported = 1;
+        } else {
+            mdebug2("Invalid UTF-8 byte in a message from '%s'. Replacing it with U+FFFD.", locmsg);
+        }
+    }
+
+    /* The snprintf below cuts at a byte offset, which can split a multi-byte
+     * character, including an EF BF BD just written above. The header is the
+     * only thing standing between the payload and OS_MAXSTR, and its real
+     * length is the escaped location, up to OS_SIZE_8192, not OS_LOG_HEADER.
+     * Measure it and hand snprintf a length that keeps every character whole. */
+    header_length = strlen(loc_buff) + (secure ? 4 : 3); /* "%c:" + loc_buff + "->" or ":" */
+    message_length = w_utf8_truncate_len(message, OS_MAXSTR - 1 - header_length);
+
+    if (message[message_length] != '\0') {
+        mdebug2("Message from '%s' cut to %zu bytes to fit the queue.", locmsg, message_length);
+    }
+
+    if (secure) {
+        snprintf(tmpstr, OS_MAXSTR, "%c:%s->%.*s", loc, loc_buff, (int)message_length, message);
+    } else {
+        snprintf(tmpstr, OS_MAXSTR, "%c:%s:%.*s", loc, loc_buff, (int)message_length, message);
+    }
+
+    os_free(sanitized);
 
     /* Queue not available */
     if (queue < 0) {
@@ -300,8 +368,15 @@ int SendMSGtoSCK(int queue, const char *message, const char *locmsg, __attribute
     time_t mtime;
     char * _message = NULL;
     int retval = 0;
+    size_t size;
 
-    _message = log_builder_build(mq_log_builder, target->format, message, locmsg);
+    if (strcmp(target->log_socket->name, "agent") == 0) {
+        size = mq_agent_log_size(locmsg);
+    } else {
+        size = mq_socket_log_size(target->log_socket->prefix);
+    }
+
+    _message = log_builder_build(mq_log_builder, target->format, message, locmsg, size);
 
     tmpstr[OS_MAXSTR] = '\0';
 
@@ -366,7 +441,7 @@ int SendMSGtoSCK(int queue, const char *message, const char *locmsg, __attribute
                     } else {
                         mdebug1("Connected to socket '%s' (%s)", target->log_socket->name, target->log_socket->location);
 
-                        if (OS_SendUnix(target->log_socket->socket, tmpstr, strlen(tmpstr)), __mq_rcode < 0) {
+                        if (__mq_rcode = OS_SendUnix(target->log_socket->socket, tmpstr, strlen(tmpstr)), __mq_rcode < 0) {
                             merror("Cannot send message to socket '%s'. (Retry)", target->log_socket->name);
                             SendMSG(queue, "Cannot send message to socket.", "logcollector", LOCALFILE_MQ);
                             target->log_socket->last_attempt = mtime;
@@ -379,11 +454,22 @@ int SendMSGtoSCK(int queue, const char *message, const char *locmsg, __attribute
                 merror("Cannot send message to socket '%s'. (Retry)", target->log_socket->name);
                 SendMSG(queue, "Cannot send message to socket.", "logcollector", LOCALFILE_MQ);
             }
-            retval = 1;
+
+            // Dropped, unless the retry delivered it
+            if (__mq_rcode < 0) {
+                retval = 1;
+            }
         }
     }
     free(_message);
     return (retval);
+}
+
+// Get the size of a log that fits in the message that SendMSGtoSCK() sends to a socket
+size_t mq_socket_log_size(const char * prefix) {
+    size_t prefix_len = prefix != NULL ? strlen(prefix) : 0;
+
+    return prefix_len < OS_MAXSTR - 1 ? OS_MAXSTR - prefix_len : 1;
 }
 
 #else
@@ -397,7 +483,7 @@ int SendMSGtoSCK(int queue, const char *message, const char *locmsg, char loc, l
         return -1;
     }
 
-    _message = log_builder_build(mq_log_builder, targets[0].format, message, locmsg);
+    _message = log_builder_build(mq_log_builder, targets[0].format, message, locmsg, mq_agent_log_size(locmsg));
     retval = SendMSG(queue, _message, locmsg, loc);
     free(_message);
     return retval;
@@ -405,9 +491,41 @@ int SendMSGtoSCK(int queue, const char *message, const char *locmsg, char loc, l
 
 #endif /* !WIN32 */
 
-void mq_log_builder_init() {
+// Get the size of a log that fits in the message that SendMSGAction() sends
+size_t mq_agent_log_size(const char * locmsg) {
+    size_t header = 0;
+    size_t max_message;
+    const char * c;
+
+    if (locmsg != NULL) {
+        header = strlen(locmsg);
+
+        // wstr_escape() turns each ':' and '|' into two bytes.
+        for (c = strpbrk(locmsg, ":|"); c != NULL; c = strpbrk(c + 1, ":|")) {
+            header++;
+        }
+
+        if (header > OS_SIZE_8192) {
+            header = OS_SIZE_8192;
+        }
+    }
+
+    // "<queue>:" and ":"
+    header += 3;
+
+#ifdef CLIENT
+    // CreateSecMSG() refuses a longer message.
+    max_message = OS_MAXSTR - OS_HEADER_SIZE;
+#else
+    max_message = OS_MAXSTR - 1;
+#endif
+
+    return max_message - header + 1;
+}
+
+void mq_log_builder_init(bool host_ip_used) {
     assert(mq_log_builder == NULL);
-    mq_log_builder = log_builder_init(true);
+    mq_log_builder = log_builder_init(true, host_ip_used);
 }
 
 int mq_log_builder_update() {

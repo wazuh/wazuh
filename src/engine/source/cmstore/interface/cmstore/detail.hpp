@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _CMSTORE_ICMSTORE_DETAIL
 #define _CMSTORE_ICMSTORE_DETAIL
 
@@ -13,7 +14,6 @@
 #include <base/json.hpp>
 #include <base/name.hpp>
 #include <base/utils/generator.hpp>
-
 
 namespace
 {
@@ -31,7 +31,7 @@ inline void checkAssetName(const std::string& name, std::string_view prefix)
     {
         try
         {
-            return base::Name{name};
+            return base::Name {name};
         }
         catch (const std::runtime_error& e)
         {
@@ -41,7 +41,8 @@ inline void checkAssetName(const std::string& name, std::string_view prefix)
 
     if (assetName.parts().size() != 3)
     {
-        throw std::runtime_error(fmt::format("Asset name '{}' must have exactly 3 parts '{}/<name>/<version>'", name, prefix));
+        throw std::runtime_error(
+            fmt::format("Asset name '{}' must have exactly 3 parts '{}/<name>/<version>'", name, prefix));
     }
 
     if (assetName.parts()[0] != prefix)
@@ -55,31 +56,33 @@ inline void checkAssetName(const std::string& name, std::string_view prefix)
 namespace cm::store::detail
 {
 
-inline void
-findDuplicateOrInvalidUUID(const std::vector<std::string>& uuids, const std::string& type, bool caseInsensitive = true)
+/**
+ * @brief Checks a list of resource identifiers.
+ *
+ * Every identifier must satisfy base::utils::generators::isValidResourceId() and the list must
+ * not contain duplicates. Identifiers are opaque and compared byte by byte: no case folding or
+ * any other normalization is applied, so two identifiers that only differ in case are distinct.
+ *
+ * @param uuids Identifiers to check
+ * @param type Resource type used in the error messages (e.g. "Decoder")
+ * @throw std::runtime_error if an identifier is not valid or appears more than once
+ */
+inline void findDuplicateOrInvalidUUID(const std::vector<std::string>& uuids, const std::string& type)
 {
     std::unordered_set<std::string> seen;
     seen.reserve(uuids.size());
 
-    for (const auto& original : uuids)
+    for (const auto& uuid : uuids)
     {
-        if (!base::utils::generators::isValidUUIDv4(original))
+        if (!base::utils::generators::isValidResourceId(uuid))
         {
-            throw std::runtime_error(type + " UUID is not a valid UUIDv4: " + original);
+            throw std::runtime_error(
+                fmt::format("{} UUID is not a valid identifier: {}", type, base::utils::generators::RESOURCE_ID_RULES));
         }
 
-        std::string key = original;
-        if (caseInsensitive)
+        if (!seen.insert(uuid).second)
         {
-            std::transform(key.begin(),
-                           key.end(),
-                           key.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        }
-
-        if (!seen.insert(key).second)
-        {
-            throw std::runtime_error("Duplicate " + type + " UUID: " + original);
+            throw std::runtime_error("Duplicate " + type + " UUID: " + uuid);
         }
     }
 }
@@ -193,13 +196,27 @@ inline json::Json adaptDecoder(const json::Json& document)
                     {
                         throw std::runtime_error("Decoder normalize array contains invalid element, not an object");
                     }
+                    // Only one parse|XXX is allowed per block. A second one is refused, as it is at the
+                    // top level of the decoder: keeping the first and dropping the rest would store a
+                    // decoder that silently does less than the one that was written.
+                    size_t blockParseKeyCount = 0;
                     for (const auto& [key, value] : *fullElemOpt)
                     {
                         if (key.find("parse|") == 0)
                         {
-                            orderedObj.set(fmt::format("/{}", key), value);
-                            break; // Only one parse|XXX expected
+                            ++blockParseKeyCount;
+                            if (blockParseKeyCount == 1)
+                            {
+                                orderedObj.set(fmt::format("/{}", key), value);
+                            }
                         }
+                    }
+
+                    if (blockParseKeyCount > 1)
+                    {
+                        throw std::runtime_error(fmt::format(
+                            "Decoder normalize block contains multiple parse| keys ({}). Only one is allowed",
+                            blockParseKeyCount));
                     }
                 }
 

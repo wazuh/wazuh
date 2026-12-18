@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -12,7 +12,14 @@
 
 #include "shared.h"
 #include "agentd.h"
+#include "token_bootstrap.h"
+#include "enrollment_token.h"
+#include "openssl_init.h"
 #include <getopt.h>
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 #ifndef ARGV0
 #define ARGV0 "wazuh-agentd"
@@ -37,6 +44,10 @@ static void help_agentd(char *home_path)
     print_out("    -u <user>   User to run as (default: %s)", USER);
     print_out("    -g <group>  Group to run as (default: %s)", GROUPGLOBAL);
     print_out("    -c <config> Configuration file to use (default: %s)", WAZUHCONF);
+    print_out("    --show-token  Decode the enrollment token on stdin and print what it");
+    print_out("                  carries, without its credential.");
+    print_out("    --shred-enrollment-password");
+    print_out("                  Overwrite %s in place and delete it.", AUTHD_PASS);
     print_out(" ");
     os_free(home_path);
     exit(1);
@@ -44,6 +55,18 @@ static void help_agentd(char *home_path)
 
 int main(int argc, char **argv)
 {
+    /* Decoding a token is a pure function of stdin, so it is answered before the home
+     * directory is resolved and before getDefine_Int() reads any configuration. Both of those
+     * abort on an installation that is incomplete or momentarily inconsistent, which is
+     * exactly the state the package installer calls this from -- it is still rewriting
+     * ossec.conf at that point -- and an operator inspecting a token by hand should not need
+     * a working install either. */
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--show-token") == 0) {
+            exit(w_agent_show_enrollment_token());
+        }
+    }
+
     int c = 0;
     int test_config = 0;
     int debug_level = 0;
@@ -56,14 +79,54 @@ int main(int argc, char **argv)
     const char *uninstall_auth_token = NULL;
     const char *uninstall_auth_host = NULL;
     bool ssl_verify = true;
+    bool shred_enrollment_password = false;
+    bool uninstall_check = false;
 
     uid_t uid;
     gid_t gid;
 
     run_foreground = 0;
 
+#if defined(__GLIBC__)
+    /* Cap the number of malloc arenas.
+     *
+     * The HTTPS transport runs several allocating threads, and glibc answers
+     * that by giving each one its own 64 MiB arena. Those arenas are reserved
+     * rather than committed, so most of the cost is address space, and it is
+     * what takes this process past 690 MB of virtual size. But each arena also
+     * carries its own top chunk and bins, which is real resident memory that is
+     * never handed back. Capping the count trades a little allocator contention
+     * for that overhead.
+     *
+     * Set here, before any thread is created: extra arenas are only spawned when
+     * a thread finds every existing one locked, so the limit has to be in place
+     * before the transport's threads start. Allocations already made on this
+     * thread came from the main arena and are unaffected.
+     *
+     * Skipped when an operator has already chosen a limit. glibc applies
+     * MALLOC_ARENA_MAX and the glibc.malloc.arena_max tunable at process start,
+     * and mallopt() overrides either of them silently: with MALLOC_ARENA_MAX=1
+     * in the environment, an unconditional mallopt(2) leaves the process running
+     * two arenas. Honouring the environment keeps the knob usable for tuning and
+     * for diagnosing allocator behaviour in the field.
+     *
+     * The return value is checked rather than discarded, since an unchecked
+     * mallopt() is the pattern Coverity reports. Failing startup over an
+     * allocator hint would be wrong, so a debug line is the right level. */
+    const char *tunables = getenv("GLIBC_TUNABLES");
+
+    if (getenv("MALLOC_ARENA_MAX") == NULL &&
+        (tunables == NULL || strstr(tunables, "glibc.malloc.arena_max") == NULL)) {
+        if (mallopt(M_ARENA_MAX, 2) != 1) {
+            mdebug1("Could not cap the malloc arena count; using the allocator default.");
+        }
+    }
+#endif
+
     /* Set the name */
     OS_SetName(ARGV0);
+
+    w_openssl_init();
 
 	/* Change working directory */
     if (chdir(home_path) == -1) {
@@ -79,6 +142,8 @@ int main(int argc, char **argv)
         {"uninstall-auth-token", required_argument, NULL, 2},
         {"uninstall-auth-host", required_argument, NULL, 3},
         {"uninstall-ssl-verify", optional_argument, NULL, 4},
+        {"shred-enrollment-password", no_argument, NULL, 5},
+        {"uninstall-check", no_argument, NULL, 6},
         {NULL, no_argument, NULL, 0}
     };
 
@@ -145,15 +210,43 @@ int main(int argc, char **argv)
                     merror_exit("--uninstall-ssl-verify accepts 'true'/'false' or '1'/'0' as arguments");
                 }
                 break;
+            case 5:
+                shred_enrollment_password = true;
+                break;
+            case 6:
+                uninstall_check = true;
+                break;
             default:
                 help_agentd(home_path);
                 break;
         }
     }
 
+    /* Answered here rather than in the --show-token pre-scan above: AUTHD_PASS is relative to
+     * the installation directory (see defs.h), so it needs the chdir() that has now run. The
+     * POSIX packages shred the password from their own postinst with `dd conv=notrunc` and never
+     * call this; it is wired on both entry points so the code the MSI runs is the code this
+     * tree's unit tests exercise, and so the two agents answer the same command line -- the same
+     * reason --show-token is shared. */
+    if (shred_enrollment_password) {
+        const int shred_rc = w_agent_shred_enrollment_password();
+        os_free(home_path);
+        exit(shred_rc);
+    }
+
     /* Anti tampering functionality */
     if ((uninstall_auth_token || uninstall_auth_login) && uninstall_auth_host) {
         exit(package_uninstall_validation(uninstall_auth_token, uninstall_auth_login, uninstall_auth_host, ssl_verify));
+    }
+
+    /* Print whether uninstall validation is required, or nothing if the configuration could not be read */
+    if (uninstall_check) {
+        os_calloc(1, sizeof(anti_tampering), atc);
+        if (AntiTamperingConf(cfg) == 0 || atc->package_uninstallation) {
+            puts(atc->package_uninstallation ? "yes" : "no");
+        }
+        os_free(home_path);
+        exit(0);
     }
 
     agt = (agent *)calloc(1, sizeof(agent));
@@ -179,7 +272,6 @@ int main(int argc, char **argv)
     }
 
     mdebug1(WAZUH_HOMEDIR, home_path);
-    os_free(home_path);
     mdebug1(STARTUP_MSG, (int)getpid());
 
     /* Read config */
@@ -187,18 +279,23 @@ int main(int argc, char **argv)
         mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
     }
 
-    if (!(agt->server && agt->server[0].rip)) {
-        merror(AG_INV_IP);
+    if (!w_agent_validate_manager_address(agt, home_path)) {
         mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
     }
+    os_free(home_path);
 
-    if (!Validate_Address(agt->server)){
-        merror(AG_INV_MNGIP, agt->server[0].rip);
-        mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
-    }
-
-    if (!Validate_IPv6_Link_Local_Interface(agt->server)){
+    /* Resolve the server address only when the process won't fork: on macOS 26, getaddrinfo() crashed
+     * in the forked agent when this process had already called it. wazuh-control runs -t before starting */
+    if ((test_config || run_foreground) && !Validate_IPv6_Link_Local_Interface(agt->server)){
         merror(AG_INV_INT);
+        mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
+    }
+
+    /* Checked here, before daemonizing, so wazuh-client.sh's sequential daemon-start check
+     * (which polls for this process's PID file before starting syscheckd/logcollector/modulesd)
+     * halts the whole start instead of launching the other daemons around a transport that will
+     * never come up. */
+    if (!w_agent_validate_ssl_ca(agt)) {
         mlerror_exit(LOGLEVEL_ERROR, CLIENT_ERROR);
     }
 
@@ -226,7 +323,7 @@ int main(int argc, char **argv)
     }
 
     /* Start the signal manipulation */
-    StartSIG(ARGV0);
+    StartSIG2(ARGV0, agentd_shutdown);
 
     /* Agentd Start */
     AgentdStart(uid, gid, user, group);

@@ -5,33 +5,108 @@ on:
   pull_request:
     types: [synchronize, opened, reopened, ready_for_review]
     paths:
+      # `make TARGET=winagent` compiles every agent module, so the blanket src/** is the real
+      # closure once the other product, the other platforms, the test trees and the trees this
+      # build never reads are taken out below.
       - "src/**"
       - ".github/workflows/5_testcomponent_windows-dll-hijack.yml"
+      # python-version-file of the Windows job
+      - ".github/workflows/.python-version"
       - ".github/actions/reinstall_cmake/**"
+      # Run by reinstall_cmake (the run step of reinstall_cmake/action.yml)
+      - "tools/devContainer/reinstall-cmake.sh"
+      # Wraps every compiler of the winagent build (setup-sccache, PATH masquerade)
+      - ".github/actions/setup-sccache/**"
+      # The build job hands its binaries to the test job through S3: upload_s3_artifact and
+      # download_s3_artifact are both on the result path.
+      - ".github/actions/upload_s3_artifact/**"
+      - ".github/actions/download_s3_artifact/**"
+      # Read by every configure (src/CMakeLists.txt reads it into the VERSION define) and by `make deps`:
+      # `GIT_REFS_LIST` in src/Makefile runs get_git_refs.sh (which reads VERSION.json too) to choose the ref the
+      # agent's indexer templates are downloaded from (the `INDEXER_TEMPLATE_FILES` rules in src/Makefile)
+      - "VERSION.json"
+      - "tools/get_git_refs.sh"
+      # Converted by `make TARGET=winagent` (the `winagent` rule in src/Makefile); internal_options.conf is also
+      # copied into the configuration the suite runs the agent with ("Copy configuration files")
+      - "etc/internal_options.conf"
+      - "etc/local_internal_options-win.conf"
+      # Manager-only trees: `if(NOT IS_AGENT)` in src/CMakeLists.txt and the server branch of
+      # src/wazuh_modules/CMakeLists.txt add them only when TARGET is not an agent. Their include/ directories
+      # stay: agent code compiles against them (shared/src/agent_op.c -> os_auth/include/auth.h,
+      # shared/src/agent_validate_op.c -> wazuh_db/include/wdb.h, and
+      # wazuh_modules/src/wm_{content_manager,inventory_sync_server,keystore_server,task_manager,
+      # vulnerability_scanner}.c, globbed for every target by WAZUH_MODULES_SRC in wazuh_modules/CMakeLists.txt,
+      # -> each module's include/).
       - "!src/engine/**"
       - "!src/remoted/**"
       - "!src/util/**"
-      - "!src/shared_modules/indexer_connector/**"
+      - "!src/shared_modules/ca_bundle/**"
       - "!src/shared_modules/keystore/**"
-      # Only src/ for these server trees: agent modules compile against their include/
-      - "!src/monitord/src/**"
-      - "!src/os_auth/src/**"
-      - "!src/wazuh_db/src/**"
-      - "!src/wazuh_db/schemas/**"
-      - "!src/shared_modules/content_manager/src/**"
-      - "!src/shared_modules/router/src/**"
-      - "!src/wazuh_modules/vulnerability_scanner/src/**"
-      - "!src/wazuh_modules/inventory_sync/src/**"
+      - "!src/shared_modules/manager_certs/**"
+      - "!src/shared_modules/manager_config/**"
+      - "!src/shared_modules/metrics/**"
+      - "!src/shared_modules/uds_http_server/**"
+      - "!src/os_auth/**"
+      - "src/os_auth/include/**"
+      - "!src/wazuh_db/**"
+      - "src/wazuh_db/include/**"
+      - "!src/shared_modules/content_manager/**"
+      - "src/shared_modules/content_manager/include/**"
+      - "!src/wazuh_modules/inventory_sync_server/**"
+      - "src/wazuh_modules/inventory_sync_server/include/**"
+      - "!src/wazuh_modules/keystore_server/**"
+      - "src/wazuh_modules/keystore_server/include/**"
+      - "!src/wazuh_modules/task_manager/**"
+      - "src/wazuh_modules/task_manager/include/**"
+      - "!src/wazuh_modules/vulnerability_scanner/**"
+      - "src/wazuh_modules/vulnerability_scanner/include/**"
+      # Parsers src/config/CMakeLists.txt removes from the agent's libconfig (`REMOVE_ITEM CONFIG_CORE_SRC`)
+      - "!src/config/src/authd-config.c"
+      - "!src/config/src/global-config.c"
+      - "!src/config/src/indexer-config.c"
+      - "!src/config/src/mconf-config.c"
+      - "!src/config/src/remote-config.c"
+      - "!src/config/src/wazuh_db-config.c"
+      - "!src/config/src/wmodules-task-manager.c"
+      - "!src/config/src/wmodules-vulnerability-detection.c"
+      # Installer scripts of the Unix products (the manager's credential ladder included): neither
+      # `make TARGET=winagent` nor the MSI (src/win32/wazuh-installer.wxs) reads src/init
+      - "!src/init/**"
+      # Linux-only: the SELinux policy hangs off the `agent` make target (`agent: selinux` in src/Makefile)
+      # and eBPF off the Linux add_subdirectory("src/ebpf") in src/syscheckd/CMakeLists.txt; the eBPF
+      # include/ is on every platform's include path (its include_directories) and syscheckd sources
+      # include ebpf_whodata.h
+      - "!src/selinux/**"
+      - "!src/syscheckd/src/ebpf/**"
+      - "src/syscheckd/src/ebpf/include/**"
+      # Inputs of the agent build tooling (src/build.py), never run here
+      - "!src/build.py"
+      - "!src/ci/**"
       # Test trees: UNIT_TEST-gated, never built by this workflow
       - "!src/unit_tests/**"
       - "!src/**/tests/**"
       - "!src/**/integrationTests/**"
-      # qa/ suites run in other workflows; win32/qa stays (executed here)
+      # Test-tool inputs and a docker demo no CMake file references
+      - "!src/**/smokeTests/**"
+      - "!src/client-agent/https_client/demo/**"
+      # MSI-only inputs (the files src/win32/wazuh-installer.wxs packages, and the upgrade scripts): no
+      # CMake or make rule reads them; 5_testcomponent_windows-installer-upgrade.yml builds the MSI
+      - "!src/win32/wazuh-installer*"
+      - "!src/win32/do_upgrade.ps1"
+      - "!src/win32/upgrade.bat"
+      - "!src/win32/license.rtf"
+      - "!src/win32/vista_sec.txt"
+      - "!src/win32/ui/*.jpg"
+      # qa/ suites run in other workflows; of src/win32/qa only this workflow's own test stays
       - "!src/data_provider/qa/**"
-      - "!src/shared_modules/indexer_connector/qa/**"
-      - "!src/shared_modules/keystore/qa/**"
-      - "!src/wazuh_modules/inventory_sync/qa/**"
-      - "!src/wazuh_modules/vulnerability_scanner/qa/**"
+      - "!src/win32/qa/test_bin_details.py"
+      - "!src/win32/qa/test_win_upgrade.py"
+      # Prose and pictures: nothing compiles or packages them (last, so they win over the
+      # re-included include/)
+      - "!src/**/*.md"
+      - "!src/**/COPYING"
+      - "!src/shared_modules/dbsync/images/**"
+      - "!src/Doxyfile"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -55,7 +130,21 @@ jobs:
           sudo apt-get install gcc-mingw-w64 g++-mingw-w64-i686 g++-mingw-w64-x86-64 make -y || exit 1
 
       - uses: ./.github/actions/reinstall_cmake
-
+      # Compilation cache. Skipped on fork PRs (no credentials).
+      - name: "Configure AWS credentials for the compilation cache"
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws-region: ${{ secrets.CI_AWS_REGION }}
+          role-duration-seconds: 7200
+      - name: "Set up sccache"
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/setup-sccache
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          region: ${{ secrets.CI_AWS_REGION }}
+          key-prefix: sccache/5.0.0
       - name: make deps
         run: make -C src deps TARGET=winagent -j2 || exit 1
 
@@ -68,6 +157,8 @@ jobs:
           cp src/build/bin/*.exe src/exe_files/ || exit 1
           rm -f src/exe_files/*_test_tool.exe || exit 1
           rm -f src/exe_files/*_example.exe || exit 1
+          # We remove the executables that aren't distributed in the signed installer
+          rm -f src/exe_files/setup-*.exe || exit 1
           cp src/build/bin/*.dll src/exe_files/ 2>/dev/null || true
           cp src/build/lib/*.dll src/exe_files/ 2>/dev/null || true
 
@@ -94,6 +185,9 @@ jobs:
           aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
           name: configuration
           path: src/configuration_files
+      - name: "Compilation cache statistics"
+        if: always()
+        run: sccache --show-stats 2>/dev/null | grep -viE "cache location|bucket" || true
 
   check_dll_on_windows:
     # NOTE: stays on the GitHub-hosted Windows runner. This test drives Process Monitor, which
@@ -143,8 +237,17 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          Invoke-WebRequest -Uri "https://download.sysinternals.com/files/ProcessMonitor.zip" -OutFile "C:\ProcessMonitor.zip"
-          Expand-Archive -Path "C:\ProcessMonitor.zip" -DestinationPath "C:\ProcessMonitor" -Force
+          # Sysinternals only serves the latest build; 4.13 is pinned from an archived copy.
+          $zip = 'C:\ProcessMonitor.zip'
+          $sha256 = '97330813853e0e514a11ee16a47d4c6fe90148fae834649839afb30487cc8b0b'
+          try {
+            Invoke-WebRequest -Uri 'https://web.archive.org/web/20261201050407id_/https://download.sysinternals.com/files/ProcessMonitor.zip' -OutFile $zip -MaximumRetryCount 3 -RetryIntervalSec 10
+            if ((Get-FileHash -Path $zip -Algorithm SHA256).Hash -ne $sha256) { throw 'sha256 mismatch' }
+          } catch {
+            Write-Output "::warning::Pinned Process Monitor 4.13 not available ($($_.Exception.Message)), using the latest Sysinternals release"
+            Invoke-WebRequest -Uri 'https://download.sysinternals.com/files/ProcessMonitor.zip' -OutFile $zip
+          }
+          Expand-Archive -Path $zip -DestinationPath 'C:\ProcessMonitor' -Force
 
       - name: Run tests
         shell: pwsh
@@ -152,7 +255,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           Set-Location -Path src/win32/qa
           Copy-Item *.pmc C:\executables\ -Force
-          python -m pytest -vv ./test_dll_hijack.py
+          # The test is parametrized over the downloaded executables: without the option, an
+          # empty C:\executables is one skipped case and exit 0.
+          python -m pytest -vv -o empty_parameter_set_mark=fail_at_collect ./test_dll_hijack.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - if: always()

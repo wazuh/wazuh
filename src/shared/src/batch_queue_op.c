@@ -281,6 +281,16 @@ void batch_queue_set_bytes_limit(w_rr_queue_t *sched, size_t max_bytes) {
 }
 
 /**
+ * @brief Set the per-agent byte limit (0 = unlimited).
+ */
+void batch_queue_set_agent_bytes_limit(w_rr_queue_t *sched, size_t max_bytes_per_agent) {
+    if (!sched) return;
+    w_mutex_lock(&sched->ring_mu);
+    sched->max_bytes_per_agent = max_bytes_per_agent;
+    w_mutex_unlock(&sched->ring_mu);
+}
+
+/**
  * @brief Set the callback used to measure the byte size of an item.
  */
 void batch_queue_set_get_item_bytes(w_rr_queue_t *sched, size_t (*get_bytes)(const void *)) {
@@ -356,6 +366,7 @@ int batch_queue_enqueue_ex(w_rr_queue_t *sched, const char *agent_key, void *dat
     w_mutex_lock(&slot->q->mutex);
     const size_t max_per_agent = sched->max_items_per_agent;
     const size_t max_bytes = sched->max_bytes_global;
+    const size_t max_agent_bytes = sched->max_bytes_per_agent;
     size_t (*const get_bytes)(const void *) = sched->get_item_bytes;
 
     // 3) Release ring_mu to reduce global contention
@@ -392,6 +403,10 @@ int batch_queue_enqueue_ex(w_rr_queue_t *sched, const char *agent_key, void *dat
 
     if (max_per_agent && slot->q->elements >= max_per_agent) {
         reject = 1;
+    } else if (get_bytes && max_agent_bytes &&
+               (slot->bytes >= max_agent_bytes || item_bytes > max_agent_bytes - slot->bytes)) {
+        // This agent already holds its share of the bytes.
+        reject = 1;
     } else {
         w_linked_queue_node_t *n;
         os_malloc(sizeof(*n), n);
@@ -415,6 +430,7 @@ int batch_queue_enqueue_ex(w_rr_queue_t *sched, const char *agent_key, void *dat
             slot->q->first = slot->q->last = n;
         }
         slot->q->elements++;
+        slot->bytes += item_bytes;
     }
 
     w_mutex_unlock(&slot->q->mutex);
@@ -495,6 +511,7 @@ size_t batch_queue_drain_next_ex(w_rr_queue_t *sched,
     slot->q->first = NULL;
     slot->q->last  = NULL;
     slot->q->elements = 0;
+    slot->bytes = 0;
     w_mutex_unlock(&slot->q->mutex);
 
     // Process detached chain without any locks

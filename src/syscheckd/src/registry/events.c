@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -10,6 +10,7 @@
 #ifdef WIN32
 
 #include "syscheck.h"
+#include "file.h"
 
 static const char *VALUE_TYPE[] = {
     [REG_NONE] = "REG_NONE",
@@ -101,8 +102,11 @@ void fim_calculate_dbsync_difference_key(const registry_t *configuration,
 
     if (configuration->opts & CHECK_MTIME) {
          if (aux = cJSON_GetObjectItem(old_data, "mtime"), aux != NULL) {
-            cJSON_AddNumberToObject(old_attributes, "mtime", aux->valueint);
-            cJSON_AddItemToArray(changed_attributes, cJSON_CreateString("registry.mtime"));
+            if (cJSON_IsString(aux) || cJSON_IsNumber(aux)) {
+                // Still a change when the previous value cannot be written, or the event would be dropped.
+                fim_add_mtime_json_item(old_attributes, aux);
+                cJSON_AddItemToArray(changed_attributes, cJSON_CreateString("registry.mtime"));
+            }
         }
     }
 }
@@ -191,6 +195,13 @@ cJSON *fim_registry_value_attributes_json(const cJSON* dbsync_event, const fim_r
                                           const registry_t *configuration) {
 
     cJSON *attributes = cJSON_CreateObject();
+
+    // Every branch below reads configuration->opts to know which checks are enabled, so a NULL
+    // configuration leaves nothing to translate. Callers are expected to reject it beforehand
+    // (see build_stateful_event_registry_value); this keeps the public helper from faulting.
+    if (configuration == NULL) {
+        return attributes;
+    }
 
     if (data) {
         if (configuration->opts & CHECK_SIZE) {
@@ -312,6 +323,12 @@ cJSON *fim_registry_value_attributes_json(const cJSON* dbsync_event, const fim_r
 cJSON *fim_registry_key_attributes_json(const cJSON* dbsync_event, const fim_registry_key *data, const registry_t *configuration) {
     cJSON *attributes = cJSON_CreateObject();
 
+    // See fim_registry_value_attributes_json: configuration->opts drives every branch below, and the
+    // optimizer hoists that read above the `if (data)` test, so a NULL configuration faults either way.
+    if (configuration == NULL) {
+        return attributes;
+    }
+
     if (data) {
         if (configuration->opts & CHECK_PERM) {
             cJSON *parsed = cJSON_Parse(data->permissions);
@@ -359,7 +376,7 @@ cJSON *fim_registry_key_attributes_json(const cJSON* dbsync_event, const fim_reg
         }
 
         if (configuration->opts & CHECK_MTIME) {
-            cJSON_AddNumberToObject(attributes, "mtime", data->mtime);
+            fim_add_mtime_json(attributes, data->mtime);
         }
 
     } else {
@@ -425,7 +442,7 @@ cJSON *fim_registry_key_attributes_json(const cJSON* dbsync_event, const fim_reg
 
         if (configuration->opts & CHECK_MTIME) {
             if (mtime = cJSON_GetObjectItem(dbsync_event, "mtime"), mtime != NULL) {
-                cJSON_AddNumberToObject(attributes, "mtime", mtime->valueint);
+                fim_add_mtime_json_item(attributes, mtime);
             }
         }
     }

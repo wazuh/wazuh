@@ -1,12 +1,13 @@
 /*
  * Wazuh DB Query Builder
- * Copyright (C) 2015, Wazuh Inc.
- * October 31, 2023.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef _WAZUH_DB_QUERY_BUILDER_HPP
@@ -27,17 +28,6 @@ public:
     WazuhDBQueryBuilder& global()
     {
         m_query += "global sql ";
-        return *this;
-    }
-
-    WazuhDBQueryBuilder& agent(const std::string& id)
-    {
-        if (!Utils::isNumber(id))
-        {
-            throw std::runtime_error("Invalid agent id");
-        }
-
-        m_query += "agent " + id + " sql ";
         return *this;
     }
 
@@ -136,36 +126,6 @@ public:
             throw std::runtime_error("Invalid command");
         }
         m_query += "global select-" + command + " ";
-        return *this;
-    }
-
-    WazuhDBQueryBuilder& agentGetOsInfoCommand(const std::string& id)
-    {
-        if (!Utils::isNumber(id))
-        {
-            throw std::runtime_error("Invalid agent id");
-        }
-        m_query += "agent " + id + " osinfo get ";
-        return *this;
-    }
-
-    WazuhDBQueryBuilder& agentGetHotfixesCommand(const std::string& id)
-    {
-        if (!Utils::isNumber(id))
-        {
-            throw std::runtime_error("Invalid agent id");
-        }
-        m_query += "agent " + id + " hotfix get ";
-        return *this;
-    }
-
-    WazuhDBQueryBuilder& agentGetPackagesCommand(const std::string& id)
-    {
-        if (!Utils::isNumber(id))
-        {
-            throw std::runtime_error("Invalid agent id");
-        }
-        m_query += "agent " + id + " package get ";
         return *this;
     }
 

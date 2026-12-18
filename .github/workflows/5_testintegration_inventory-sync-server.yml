@@ -1,0 +1,158 @@
+name: "5.X - Inventory Sync Server - Integration tests"
+on:
+  pull_request:
+    types: [synchronize, opened, reopened, ready_for_review]
+    paths:
+      - ".github/workflows/5_testintegration_inventory-sync-server.yml"
+      # inventory_sync_server_testtool (testtool/CMakeLists.txt) links the inventory_sync_server
+      # library built from src/ and include/ (`add_library(inventory_sync_server)`), vulnerability_scanner
+      # and indexer_client; the qa/ suite drives it. Every CMakeLists.txt of the module is on the
+      # configure path (add_subdirectory calls in CMakeLists.txt). Not the unit tests (test/), tools/ or the READMEs.
+      - "src/wazuh_modules/inventory_sync_server/**/CMakeLists.txt"
+      - "src/wazuh_modules/inventory_sync_server/include/**"
+      - "src/wazuh_modules/inventory_sync_server/src/**"
+      - "src/wazuh_modules/inventory_sync_server/testtool/**"
+      - "src/wazuh_modules/inventory_sync_server/qa/**"
+      - "!src/wazuh_modules/inventory_sync_server/qa/README.md"
+      - "!src/wazuh_modules/inventory_sync_server/qa/.gitignore"
+      # Linked: vulnerability_scanner (target_link_libraries in inventory_sync_server/CMakeLists.txt), built
+      # from src/ and include/ plus the flatbuffers headers it generates from schemas/ (the SchemasVD flatc loop
+      # and add_library in vulnerability_scanner/CMakeLists.txt). Not its tests, testtool sources, qa/ or doc/.
+      - "src/wazuh_modules/vulnerability_scanner/**/CMakeLists.txt"
+      - "src/wazuh_modules/vulnerability_scanner/include/**"
+      - "src/wazuh_modules/vulnerability_scanner/src/**"
+      - "src/wazuh_modules/vulnerability_scanner/schemas/**"
+      # ...which links content_manager, indexer_client, urlrequest, schema_validator,
+      # wazuh_uds_http_server and wazuh_metrics (target_link_libraries in vulnerability_scanner/CMakeLists.txt);
+      # the module itself links indexer_client (target_link_libraries in inventory_sync_server/CMakeLists.txt), covered whole below.
+      # schema_validator embeds the indexer templates `make deps` downloads (SCHEMA_FILES in its CMakeLists.txt),
+      # covered by src/Makefile and tools/get_git_refs.sh below.
+      - "src/shared_modules/content_manager/**/CMakeLists.txt"
+      - "src/shared_modules/content_manager/include/**"
+      - "src/shared_modules/content_manager/src/**"
+      # indexer_client: linked by the module and the testtool (testtool/CMakeLists.txt:37).
+      - "src/shared_modules/indexer_client/**"
+      - "src/shared_modules/schema_validator/**/CMakeLists.txt"
+      - "src/shared_modules/schema_validator/include/**"
+      - "src/shared_modules/schema_validator/src/**"
+      - "src/shared_modules/uds_http_server/**/CMakeLists.txt"
+      - "src/shared_modules/uds_http_server/include/**"
+      - "src/shared_modules/uds_http_server/src/**"
+      - "src/shared_modules/metrics/**/CMakeLists.txt"
+      - "src/shared_modules/metrics/include/**"
+      - "src/shared_modules/metrics/src/**"
+      # keystore: the in-tree keystore targets built by build_target_cpp (no standalone build in
+      # build_external_deps any more) -- not its qa/ suite.
+      - "src/shared_modules/keystore/**"
+      - "!src/shared_modules/keystore/qa/**"
+      # ...nor its component tests, compiled only into keystore_ctests (keystore/tests/component/
+      # CMakeLists.txt), which this workflow does not build; their CMakeLists.txt stay on the
+      # configure path (keystore/CMakeLists.txt, if(UNIT_TEST)).
+      - "!src/shared_modules/keystore/tests/**"
+      - "src/shared_modules/keystore/tests/**/CMakeLists.txt"
+      # shared/include headers the scanner's public headers pull in
+      # (vulnerability_scanner/include/vulnerabilityScanner.hpp, src/scanOrchestrator/factory/eventSendReport.hpp).
+      - "src/shared/include/defs.h"
+      - "src/shared/include/logging_helper.h"
+      # Headers from shared_modules/utils and common/commonDefs.h (included by
+      # utils/loggerHelper.h). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
+      # utils' own tests and benchmark are another component's tree; only their CMakeLists.txt are on
+      # the configure path (utils/CMakeLists.txt).
+      - "src/shared_modules/utils/**"
+      - "!src/shared_modules/utils/tests/**"
+      - "!src/shared_modules/utils/benchmark/**"
+      - "src/shared_modules/utils/tests/CMakeLists.txt"
+      - "src/shared_modules/utils/benchmark/CMakeLists.txt"
+      - "src/shared_modules/common/**"
+      # Licence texts, not build inputs.
+      - "!src/shared_modules/*/COPYING"
+      # Configure path: build_target_cpp configures all of src/ as one tree
+      # (the `cmake ..` configure in build_target_cpp/action.yml) -- src/CMakeLists.txt (src/cmake/*.cmake,
+      # VERSION.json) and src/external/CMakeLists.txt (ext_* targets, wazuhext).
+      - "src/CMakeLists.txt"
+      - "src/cmake/**"
+      - "src/external/CMakeLists.txt"
+      - "VERSION.json"
+      # This module's parent on the configure path (src/CMakeLists.txt, add_subdirectory(wazuh_modules)).
+      - "src/wazuh_modules/CMakeLists.txt"
+      # build_external_deps runs make deps/build-external (src/Makefile `deps`, ref list from
+      # tools/get_git_refs.sh, GIT_REFS_LIST) and builds the http-request submodule
+      # (step "Build http-request"). A submodule bump changes only the gitlink path, which no '/**'
+      # pattern matches.
+      - "src/Makefile"
+      - "src/deps.lock.mk"
+      - "tools/get_git_refs.sh"
+      - "src/shared_modules/http-request"
+      # Result-affecting actions and scripts (reinstall_cmake runs tools/devContainer/reinstall-cmake.sh).
+      - ".github/actions/build_external_deps/**"
+      - ".github/actions/build_target_cpp/**"
+      - ".github/actions/reinstall_cmake/**"
+      - "tools/devContainer/reinstall-cmake.sh"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  inventory-sync-server-integration:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Cancel previous runs
+        uses: fkirc/skip-duplicate-actions@v5.3.2
+        with:
+          cancel_others: 'true'
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          skip_after_successful_duplicate: 'false'
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install compatible CMake
+        uses: ./.github/actions/reinstall_cmake
+
+      - name: Build external dependencies
+        uses: ./.github/actions/build_external_deps
+
+      # The QA harness: --serve boots the real server (and would boot the real
+      # scanner, which --no-vd skips) and keeps the UDS socket open for pytest.
+      - name: Inventory Sync Server - Test tool
+        uses: ./.github/actions/build_target_cpp
+        with:
+          target: "inventory_sync_server_testtool"
+          test: "false"
+          asan: "false"
+
+      - name: Install dependencies
+        run: |
+          pip install -r src/wazuh_modules/inventory_sync_server/qa/requirements.txt
+
+      # conftest.py starts its own single-node OpenSearch container (security
+      # disabled) when none is reachable at INDEXER_URL -- same pattern as the
+      # sibling vulnerability-scanner suite.
+      #
+      # A fixture that starts skipping (the test tool, the indexer container, flatc) would leave the
+      # run green with nothing exercised, so every skip fails the job -- except the one case the
+      # suite carries as a permanent @pytest.mark.skip, the "KNOWN LIMITATION" of
+      # qa/test_delete_agent.py. Removing that marker needs no change here. pipefail keeps pytest's
+      # own exit code through the tee.
+      - name: Run integration QA
+        run: |
+          set -o pipefail
+          cd src/wazuh_modules/inventory_sync_server/qa
+          python -m pytest -vv --log-cli-level=INFO -rs 2>&1 | tee "${RUNNER_TEMP}/inventory_sync_server_qa.log"
+          known='^SKIPPED \[1\] test_delete_agent\.py:[0-9]+: KNOWN LIMITATION'
+          unexpected=$(grep -E '^SKIPPED \[' "${RUNNER_TEMP}/inventory_sync_server_qa.log" | grep -Ev "${known}" || true)
+          skipped=$(grep -E '^=+ .* in [0-9.]+s' "${RUNNER_TEMP}/inventory_sync_server_qa.log" | tail -n 1 | grep -oE '[0-9]+ skipped' | grep -oE '[0-9]+' || true)
+          if [ -n "${unexpected}" ] || [ "${skipped:-0}" -gt 1 ]; then
+            echo "::error::the inventory sync server QA suite skipped tests other than its known-limitation case (${skipped:-0} skipped)"
+            exit 1
+          fi

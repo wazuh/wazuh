@@ -8,8 +8,18 @@
     request_body: >
       <wazuh_config>
         <remote>
-          <port>1514</port>
+          <legacy>
+            <port>1514</port>
+          </legacy>
         </remote>
+        <cluster>
+          <key>0123456789abcdef0123456789abcdef</key>
+        </cluster>
+        <indexer>
+          <hosts>
+            <host>https://198.51.100.10:9200</host>
+          </hosts>
+        </indexer>
       </wazuh_config>
 
 - name: UPLOAD_TWO_BLOCKS_CONFIG_FIRST_BLOCK_NOT_ALLOWED
@@ -22,8 +32,18 @@
     request_body: >
       <wazuh_config>
         <remote>
-          <port>1514</port>
+          <legacy>
+            <port>1514</port>
+          </legacy>
         </remote>
+        <cluster>
+          <key>0123456789abcdef0123456789abcdef</key>
+        </cluster>
+        <indexer>
+          <hosts>
+            <host>https://198.51.100.10:9200</host>
+          </hosts>
+        </indexer>
       </wazuh_config>
 
 - name: UPLOAD_TWO_BLOCKS_CONFIG_SECOND_NOT_ALLOWED
@@ -36,6 +56,16 @@
     request_body: >
       <wazuh_config>
         <remote>
-          <port>1514</port>
+          <legacy>
+            <port>1514</port>
+          </legacy>
         </remote>
+        <cluster>
+          <key>0123456789abcdef0123456789abcdef</key>
+        </cluster>
+        <indexer>
+          <hosts>
+            <host>https://198.51.100.10:9200</host>
+          </hosts>
+        </indexer>
       </wazuh_config>

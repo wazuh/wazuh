@@ -33,13 +33,13 @@ Handles loading and parsing of YAML policy files.
 Individual evaluators for different rule types found in policy checks.
 
 **Available evaluators:**
-* **File Rule Evaluator**: Checks file existence, permissions, and content
+* **File Rule Evaluator**: Checks file existence and content
 * **Command Rule Evaluator**: Executes system commands and evaluates output
-* **Registry Rule Evaluator**: Checks Windows registry keys and values
-* **Directory Rule Evaluator**: Validates directory properties
+* **Registry Rule Evaluator**: Checks Windows registry keys and values (Windows only)
+* **Directory Rule Evaluator**: Checks directory existence and the names and content of the files it contains
 * **Process Rule Evaluator**: Checks for running processes
 
-Each evaluator processes specific rule syntax and returns pass/fail results.
+Each evaluator processes specific rule syntax and returns whether the rule was found, not found, could not be evaluated (invalid) or could not be run. The rule syntax is described in [Creating custom SCA policies](custom-policies.md).
 
 ### **Event Handler (`SCAEventHandler`)**
 
@@ -76,15 +76,15 @@ Integrates with Wazuh's Agent Sync Protocol for reliable manager communication.
 ## Data Flow
 
 ### **Initialization Flow**
-1. `wm_sca_main()` loads the SCA dynamic library and sets up callbacks
-2. `sca_start()` initializes the SCA implementation with configuration
-3. `SecurityConfigurationAssessment::Setup` callbacks and other configuration values.
-4. Agent Sync Protocol handle is created if synchronization is enabled
-5. `SecurityConfigurationAssessment::Run ` Starts the execution flow
+1. `wm_sca_main()` loads the SCA dynamic library, sets up callbacks and the synchronization parameters
+2. `sca_init()` creates the SCA implementation, opens `sca.db` and creates the Agent Sync Protocol handle (regardless of whether synchronization is enabled; the setting only controls the synchronization thread and the persistence of stateful events)
+3. `wm_sca_main()` waits until wazuh-agentd answers the `getdoclimits sca` query and sets the sync limit
+4. `sca_start()` calls `SecurityConfigurationAssessment::Setup` with the configuration values
+5. `SecurityConfigurationAssessment::Run` starts the execution flow
 
 ### **Scan Execution Flow**
 1. `SecurityConfigurationAssessment::Run()` executes the main loop
-2. `SCAPolicyLoader` loads enabled policies from YAML files
+2. `SCAPolicyLoader` loads the enabled policies from their YAML files, at the start of every scan, and stores policy and check changes in the database, resetting new and changed checks, and the checks of a changed policy, to `Not run`
 3. For each policy, checks are executed using appropriate rule evaluators
 4. `SCAEventHandler` compares results with stored state
 5. Changed results trigger event generation via configured push functions
@@ -99,14 +99,17 @@ Integrates with Wazuh's Agent Sync Protocol for reliable manager communication.
 The SCA module includes automatic recovery to detect and resolve synchronization inconsistencies:
 
 1. Each time `integrity_interval` elapses, an integrity check is performed
-2. Agent calculates checksum-of-checksums from the `sca_check` table
+2. Agent calculates checksum-of-checksums from the synced checks of the `sca_check` table
 3. Checksum is sent to manager via `requiresFullSync()` in Agent Sync Protocol
 4. Manager compares agent checksum with its indexed data
 5. On mismatch, full recovery is triggered:
-   - All checks are loaded from local database
-   - Stateful messages are rebuilt in the indexer-required format
-   - Full synchronization sends all data to manager
+   - The version of every check is increased, so the resent documents outrank those already indexed
+   - A DataClean notification clears the manager's index
+   - The synced checks are loaded from the local database and their stateful messages are rebuilt in the indexer-required format
+   - A DELTA synchronization sends them all to the manager
 6. `last_integrity_check` timestamp is stored in `sca_metadata` table
+
+The checksum covers only the checks with `sync = 1` whose result is not `Not run`, and the recovery resends only those rows. The integrity check runs from the synchronization thread right after a successful synchronization, and only if `integrity_interval` is greater than `0`.
 
 ```
 Sync Thread (wm_sca_sync_module)
@@ -128,10 +131,11 @@ Check if integrity_interval elapsed
                    │
                    └─► Mismatch → Perform full recovery
                                   │
-                                  ├─► Load all checks from DB
-                                  ├─► Clear in-memory sync data
+                                  ├─► Increase the version of every check
+                                  ├─► Send DataClean for the SCA index
+                                  ├─► Load the synced checks from DB
                                   ├─► Rebuild stateful messages
-                                  └─► Trigger FULL synchronization
+                                  └─► Trigger DELTA synchronization
 ```
 
 ---
@@ -141,7 +145,9 @@ Check if integrity_interval elapsed
 The SCA module operates with the following threads:
 
 * **Main Thread** (`wm_sca_main`): Runs the SCA implementation and handles policy execution
-* **Sync Thread** (`wm_sca_sync_module`): Handles periodic synchronization with the manager (when enabled)
+* **Flush Worker** (`Utils::AsyncFlushController`): Runs the flush requested by the `flush` command, so the command returns at once
+* **Query and Sync Response Threads**: Coordination queries (`pause`, `flush`, ...) and manager sync responses arrive on the wazuh-modulesd dispatcher thread, and agent-info calls the query handler in-process from its own thread. They are serialized against the resource teardown by a shared/exclusive mutex
+* **Sync Thread** (`wm_sca_sync_module`): Handles periodic synchronization with the manager (when enabled). The wait before each cycle restarts with every agent start, so the thread also asks whether the agent ID changed since the last full synchronization (for example after the agent was removed and re-enrolled): at startup, and every 30 seconds while it waits. On a change it runs its cycle at once, which resends the full snapshot under the new ID. While that resend keeps failing, the 30 seconds double on each failed attempt, up to the synchronization interval; a cycle that could not try (for example because a flush was sending) keeps the period
 
 ---
 
@@ -157,10 +163,10 @@ The function is called during module startup in `wm_sca_main()` when `data->enab
 
 ```c
 if (data->enabled) {
-    minfo("SCA module enabled.");
+    mdebug1("Module enabled.");
 } else {
     wm_handle_sca_disable_and_notify_data_clean();
-    minfo("SCA module disabled. Exiting.");
+    mdebug1("Module disabled. Exiting.");   // debug-level only
     pthread_exit(NULL);
 }
 ```
@@ -192,7 +198,7 @@ Configure SCA module minimally
       ├─► Set logging callback ─────────► sca_set_log_function(sca_log_callback)
       │
       ├─► Set sync parameters ──────────► sca_set_sync_parameters()
-      │   (module name, DB path, MQ funcs)
+      │   (module name, DB path, integrity interval)
       │
       └─► Initialize module ─────────────► sca_init()
       │
@@ -220,7 +226,7 @@ Send data clean notification ────────► sca_notify_data_clean()
 5. Initialize SCA module structures
 6. Send data clean notification to manager (with infinite retries)
 7. Manager removes SCA_SYNC_INDEX from agent's state
-8. Delete sync protocol database
+8. Delete the sync protocol and SCA databases
 9. Exit module startup
 ```
 
@@ -243,7 +249,7 @@ When all SCA policies are removed from configuration while the module remains en
 
 | Scenario | Action |
 |----------|--------|
-| **All policies removed** | DataClean sent to manager → DB tables cleared → module exits |
+| **All policies removed** | DataClean sent to manager → sync and SCA databases deleted → module exits |
 | **Partial removal** | DBSync generates delete events → module continues with remaining policies |
 
 ### Flow
@@ -262,16 +268,18 @@ No enabled policies found?
                 │
                 └─► Has data → Send DataClean notification
                               │
-                              ├─► Clear sca_policy table
-                              ├─► Clear sca_check table
+                              ├─► Delete the sync protocol database
+                              ├─► Delete the SCA database (sca.db)
                               └─► Exit module
 ```
+
+A failed DataClean is retried one scan interval later. Each attempt waits for a running synchronization or flush and holds a flush off only while it sends, so a flush requested while the module waits to retry is not delayed by that wait.
 
 ---
 
 ## Coordination Commands Architecture
 
-The coordination commands provide external control over SCA operations, allowing the agent-info to coordinate module behavior. SCA implements a **synchronous blocking model** using C++ threading primitives, similar to Syscollector.
+The coordination commands provide external control over SCA operations, allowing the agent-info to coordinate module behavior. `pause` is a **synchronous blocking** command implemented with C++ threading primitives. `flush` is **asynchronous**: it starts the work in a background worker and returns, and the caller polls `is_flush_completed` for the outcome.
 
 ### Command Types
 
@@ -330,17 +338,25 @@ SCA Resumes Normal Operations
 Flush Command Received
          │
          ▼
-Check if Sync Protocol Initialized
+AsyncFlushController::startFlush()
          │
-         ├─► Not Initialized → Return 0 (nothing to flush)
+         ├─► No controller → Return -1 (error 1 in the response)
          │
-         └─► Initialized
-             │
-             ▼
+         └─► Flush started, or one already running → Return 0 at once
+                      │
+                      ▼  (background worker: executeFlushSync())
+        Sync protocol not initialized → Done (success, nothing to flush)
+                      │
+                      ▼
+Wait for any SCA synchronization or recovery DataClean in progress, then hold both off until done
+                      │  (module stopping → Done with error)
+                      ▼
 Call synchronizeModule(Mode::DELTA)
-             │
-             ├─► Waits for manager acknowledgment
-             └─► Returns sync result
+                      │
+                      ├─► Waits for manager acknowledgment
+                      └─► Stores the result (success or error)
+
+is_flush_completed → in_progress while the worker runs, completed + result afterwards
 ```
 
 #### Version Management Commands
@@ -392,22 +408,27 @@ Return 0 (success) or -1 (error)
 - Persisted via Agent Sync Protocol for reliable delivery
 - Synchronized with manager during periodic sync sessions
 - Include check and policy data with operation types (CREATE, MODIFY, DELETE)
+- Never generated for a check whose result is `Not run`
+- Not published until the first synchronization has completed
 
 ### Stateless Events
 - Sent immediately through the message queue system
 - Used for real-time SCA alerts and notifications
 - No local persistence or retry mechanism
+- Not generated for deleted checks or for a check whose result is `Not run`
+- For a modified check, only generated when the result changed from a real result (not from `Not run`), so a policy change, which resets its checks to `Not run`, produces none
+- Policy changes found when the policies are loaded are not reported until the first synchronization has completed; check results from a scan are always reported
 
 ---
 
 ## Schema Validation Integration
 
-SCA integrates with the [Schema Validator](../utils/schema-validator/index.html) module to ensure all security check results conform to the expected Wazuh indexer schema before transmission.
+SCA integrates with the [Schema Validator](../utils/schema-validator/README.md) module to ensure all security check results conform to the expected Wazuh indexer schema before transmission.
 
 ### Purpose
 
 - **Prevent Indexing Errors**: Validate check results before they reach the indexer
-- **Prevent Integrity Sync Loops**: Invalid checks are removed from local databases to avoid repeated sync attempts
+- **Prevent Integrity Sync Loops**: Checks that fail validation are removed from the local database to avoid repeated sync attempts
 - **Improve Data Quality**: Ensure all indexed data conforms to expected types and structures
 - **Provide Detailed Error Reporting**: Specific field paths and validation failures for debugging
 
@@ -427,14 +448,14 @@ const bool validationPassed = ValidateAndHandleStatefulMessage(
     &failedChecks
 );
 
-if (validationPassed)
+if (validationPassed && shouldPushStateful)
 {
     PushStateful(processedStatefulEvent, operation, version);
 }
 ```
 
 **Key characteristics:**
-- Validation before stateful event transmission
+- Validation before stateful event transmission; `shouldPushStateful` is `false` for a check outside the synchronization limit
 - Failed checks are accumulated in `failedChecks` vector
 - Check data is marked for deferred deletion
 
@@ -450,13 +471,13 @@ const bool validationPassed = ValidateAndHandleStatefulMessage(
     &failedChecks
 );
 
-if (validationPassed)
+if (validationPassed && shouldPushStateful)
 {
     PushStateful(stateful, operation, version);
 }
 
 // Delete checks that failed schema validation (batch delete with transaction)
-DeleteFailedChecksFromDB(failedChecks);
+HandleFailedChecks(std::move(failedChecks));
 ```
 
 **Key characteristics:**
@@ -464,19 +485,19 @@ DeleteFailedChecksFromDB(failedChecks);
 - Failed checks accumulated
 - Batch deletion after all checks processed
 
-#### 3. During Recovery (performRecovery)
+#### 3. During Recovery and the First Synchronization (synchronizeDatabaseSnapshot)
 
-When performing integrity recovery, only valid items are synchronized:
+When resending the whole local state (integrity recovery, first synchronization, agent ID change), only valid items are synchronized. `<reason>` is the reason of the resend, such as `recovery` or `initial synchronization`:
 
 ```cpp
-auto validationResult = validator->validate(statefulMessage.dump());
+auto validationResult = validator->validate(payload);
 
 if (!validationResult.isValid)
 {
     // Log validation errors
-    std::string errorMsg = "Schema validation failed for SCA recovery message (policy: " +
-                           policyId + ", check: " + checkId + ", index: " +
-                           std::string(SCA_SYNC_INDEX) + "). Errors: ";
+    std::string errorMsg = "Schema validation failed for SCA " + syncReason +
+                           " message (policy: " + policyId + ", check: " + checkId +
+                           ", index: " + std::string(SCA_SYNC_INDEX) + "). Errors: ";
 
     for (const auto& error : validationResult.errors)
     {
@@ -484,9 +505,8 @@ if (!validationResult.isValid)
     }
 
     LoggingHelper::getInstance().log(LOG_ERROR, errorMsg);
-    LoggingHelper::getInstance().log(LOG_ERROR, "Raw recovery event that failed validation: " +
-                                     statefulMessage.dump());
-    LoggingHelper::getInstance().log(LOG_DEBUG, "Skipping persistence of invalid recovery event");
+    LoggingHelper::getInstance().log(LOG_ERROR, "Raw event that failed validation: " + payload);
+    LoggingHelper::getInstance().log(LOG_DEBUG, "Skipping invalid SCA snapshot event for check " + checkId);
     shouldPersist = false;
 }
 ```
@@ -512,8 +532,8 @@ bool ValidateAndHandleStatefulMessage(const nlohmann::json& statefulEvent,
 ```
 
 **Behavior:**
-- Returns `true` if validation passed or validator not initialized
-- Returns `false` if validation failed
+- Returns `true` if validation passed or the validator factory is not initialized
+- Returns `false` if validation failed, if the stateful event is empty (for example a `Not run` check), or if no validator exists for the index (a warning is logged and the message is discarded)
 - Logs detailed error messages with field paths and expected types
 - Logs raw event data for debugging
 - Accumulates failed checks in `failedChecks` vector for deferred deletion
@@ -639,12 +659,7 @@ LoggingHelper::getInstance().log(LOG_DEBUG,
     "Check " + checkId + " not found in DB (may have been deleted due to validation failure), skipping report");
 ```
 
-**Previous Behavior:** Logged as `LOG_WARNING` without explanation
-
-**New Behavior:**
-- Changed to `LOG_DEBUG` level (expected behavior, not an error)
-- More specific message indicating probable cause
-- Prevents log flooding when checks are deleted due to validation failures
+The message is logged at debug level because this is expected behavior, not an error, and it avoids log flooding when checks are deleted due to validation failures.
 
 **Occurs when:**
 - A check fails validation and is deleted from the database
@@ -655,13 +670,12 @@ LoggingHelper::getInstance().log(LOG_DEBUG,
 
 **Initialization:**
 ```
-[INFO] Schema validator initialized successfully from embedded resources
+[DEBUG] Schema validator initialized successfully from embedded resources
 ```
 
 **Validation Failure:**
 ```
-[ERROR] Schema validation failed for SCA message (checkId: cis_rhel7_1.1.1, index: wazuh-states-sca). Errors:
-  - Field 'check.result' expected type 'keyword', got 'integer'
+[ERROR] Schema validation failed for SCA message (checkId: cis_rhel7_1.1.1, index: wazuh-states-sca). Errors:   - check.result: Expected string, got number with value: 1
 [ERROR] Raw event that failed validation: {"check":{"id":"cis_rhel7_1.1.1","result":1}}
 [DEBUG] Marking SCA check for deferred deletion due to validation failure
 ```
@@ -681,12 +695,12 @@ LoggingHelper::getInstance().log(LOG_DEBUG,
 If the schema validator is not initialized:
 - Validation is skipped
 - Checks are processed normally
-- A warning is logged on startup
+- A warning is logged on startup: `Failed to initialize schema validator. Schema validation will be disabled.`
 
 ### Performance Considerations
 
 - **Deferred Deletion**: Batch transaction minimizes database overhead
-- **Validation Caching**: Validator is obtained once and reused
+- **Validator Factory**: The validators are initialized once from embedded resources and shared
 - **Early Exit**: Validation happens before queuing (saves sync protocol overhead)
 - **Graceful Degradation**: Validation can be disabled without affecting core functionality
 
@@ -698,21 +712,53 @@ If the schema validator is not initialized:
 - Check result reporting (`sca_event_handler.cpp`)
 - Recovery process (`sca_impl.cpp`)
 
-### Database Schema
+## Reading `reason`
 
-#### sca_check Table
+The `reason` column of `sca_check` (see [Database Schema](database-schema.md)), sent as `check.reason`, explains the check's `result`:
 
-Stores individual security checks:
-- `id`: Check ID (primary key)
-- `policy_id`: Foreign key to sca_policy
-- `name`: Check name
-- `description`: Check description
-- `result`: Check result (Passed, Failed, Not applicable, Not run)
-- `reason`: Reason for result (optional)
-- `version`: Document version for synchronization
+| `result` | `reason` |
+|----------|----------|
+| `Passed` | Empty. |
+| `Not applicable`, `Not run` | One line per rule that could not be evaluated, such as a missing file or a command that failed or timed out, or one of the fixed reasons below. |
+| `Failed` | A header, then the rules that made the check fail, once each, in policy order. Each rule reads as in the check's `rules`: as the policy writes it, with policy variables already replaced. |
 
-### References
+Fixed reasons:
 
-- [Schema Validator Overview](../utils/schema-validator/index.html)
+- `Policy requirements not met`: the policy does not apply to the host, or its requirements could not
+  be evaluated, so all its checks are `Not applicable`. The agent logs which one at INFO level:
+  `Policy "<id>" skipped: its requirements are not met.` or
+  `Policy "<id>" skipped: its requirements could not be evaluated: <reason>`.
+- `None of the check's rules could be evaluated on this system`: the check has no rule left to run,
+  because none of them could be parsed on this agent.
+- `Unknown reason`: a rule could not be evaluated and gave no reason.
+
+A rule is *satisfied* when it holds on the host as written, including a leading `not`. Which rules
+make a check fail depends on its `condition`:
+
+| `condition` | The check passes when | It fails because of | Header of the reason |
+|-------------|-----------------------|---------------------|----------------------|
+| `all` | every rule is satisfied | each rule that is not satisfied | `Rules not satisfied (condition 'all'):` |
+| `any` | at least one rule is satisfied | no rule being satisfied, so every rule is listed | `Rules not satisfied (condition 'any'):` |
+| `none` | no rule is satisfied | each rule that is satisfied | `Rules satisfied (condition 'none'):` |
+
+`Rules satisfied` is still a failure. Every rule of a `none` check describes something that must
+not be found, so the listed rules are the ones that were found. For example, check 28736 "Ensure
+pam_unix does not include nullok." looks for `nullok` in five PAM files and fails because one of
+them has it:
+
+```
+Rules satisfied (condition 'none'):
+f:/etc/pam.d/common-auth -> !r:^# && r:pam_unix\.so && r:nullok
+```
+
+Rules that are not listed either held or could not be evaluated: a `Failed` reason does not carry
+the lines that `Not applicable` uses for unevaluated rules.
+
+A reason longer than 1024 bytes is cut at the last whole line that fits and ends with a
+`[truncated]` line. When that would leave only the header, the first rule is cut instead.
+
+## References
+
+- [Schema Validator Overview](../utils/schema-validator/README.md)
 - [Schema Validator API Reference](../utils/schema-validator/api-reference.md)
 - [Schema Validator Integration Guide](../utils/schema-validator/integration-guide.md)

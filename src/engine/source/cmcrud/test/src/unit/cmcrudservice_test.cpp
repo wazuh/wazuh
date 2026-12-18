@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -319,6 +320,29 @@ TEST_F(CrudServiceNamespaceTest, DeleteNamespace_StoreFailureIsWrapped)
     {
         EXPECT_THAT(std::string {e.what()}, ::testing::HasSubstr("Failed to delete namespace 'dev'"));
         EXPECT_THAT(std::string {e.what()}, ::testing::HasSubstr("low-level error"));
+    }
+}
+
+TEST_F(CrudServiceNamespaceTest, DeleteNamespace_LongIdIsTruncatedInTheError)
+{
+    // The longest namespace id
+    const std::string longId(255, 'a');
+    const NamespaceId nsId {longId};
+
+    EXPECT_CALL(*store, deleteNamespace(_)).Times(1).WillOnce(Throw(std::runtime_error {"low-level error"}));
+
+    try
+    {
+        service->deleteNamespace(nsId);
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        const std::string what {e.what()};
+        EXPECT_EQ(what.find(longId), std::string::npos);
+        EXPECT_THAT(what,
+                    ::testing::HasSubstr("Failed to delete namespace '" + std::string(128, 'a') + "... (255 bytes)'"));
+        EXPECT_THAT(what, ::testing::HasSubstr("low-level error"));
     }
 }
 
@@ -699,6 +723,9 @@ TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_UpdateWhenUUIDExists)
     EXPECT_CALL(*validator, softIntegrationValidate(_, _)).Times(1).WillOnce(Return(base::noError()));
 
     EXPECT_CALL(*nsPtr, assetExistsByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8")).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*nsPtr, resolveNameFromUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8"))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("windows", ResourceType::INTEGRATION)));
 
     EXPECT_CALL(*nsPtr, updateResourceByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8", _)).Times(1);
     EXPECT_CALL(*nsPtr, createResource("windows", ResourceType::INTEGRATION, _)).Times(0);
@@ -736,6 +763,30 @@ TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_AcceptsJsonPayloadAnd
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
 }
 
+TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_UUIDOfAnotherTypeIsRejected)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*nsPtr, getNamespaceId()).WillByDefault(testing::ReturnRef(nsId));
+    EXPECT_CALL(*store, getNS(Truly([&nsId](const NamespaceId& id) { return id.toStr() == nsId.toStr(); })))
+        .Times(1)
+        .WillOnce(Return(nsPtr));
+
+    EXPECT_CALL(*validator, softIntegrationValidate(_, _)).Times(1).WillOnce(Return(base::noError()));
+
+    EXPECT_CALL(*nsPtr, assetExistsByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8")).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*nsPtr, resolveNameFromUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8"))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("some_kvdb", ResourceType::KVDB)));
+
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
+
+    EXPECT_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)),
+                 std::runtime_error);
+}
+
 // ---------------------------------------------------------------------
 // upsertResource - KVDB (create vs update)
 // ---------------------------------------------------------------------
@@ -767,11 +818,35 @@ TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_UpdateWhenUUIDExists)
         .WillOnce(Return(nsPtr));
 
     EXPECT_CALL(*nsPtr, assetExistsByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f")).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*nsPtr, resolveNameFromUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f"))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("windows_kerberos_status_code_to_code_name", ResourceType::KVDB)));
 
     EXPECT_CALL(*nsPtr, updateResourceByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f", _)).Times(1);
     EXPECT_CALL(*nsPtr, createResource("windows_kerberos_status_code_to_code_name", ResourceType::KVDB, _)).Times(0);
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
+}
+
+// A KVDB payload carrying a decoder's UUID must not overwrite the decoder
+TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_UUIDOfAnotherTypeIsRejected)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    EXPECT_CALL(*store, getNS(Truly([&nsId](const NamespaceId& id) { return id.toStr() == nsId.toStr(); })))
+        .Times(1)
+        .WillOnce(Return(nsPtr));
+
+    EXPECT_CALL(*nsPtr, assetExistsByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f")).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*nsPtr, resolveNameFromUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f"))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("decoder/syslog/0", ResourceType::DECODER)));
+
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
+
+    EXPECT_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)), std::runtime_error);
 }
 
 // ---------------------------------------------------------------------
@@ -1130,9 +1205,9 @@ TEST_F(CrudServiceValidateResourceTest, ValidateResource_KVDB_MissingEnabled_Thr
 // validateResource - Integration validation failures
 // ---------------------------------------------------------------------
 
-TEST_F(CrudServiceValidateResourceTest, ValidateResource_Integration_InvalidDecoderUUID_Throws)
+TEST_F(CrudServiceValidateResourceTest, ValidateResource_Integration_EmptyDecoderUUID_Throws)
 {
-    static constexpr const char* kIntegrationBadDecoderUUIDStr = R"(
+    static constexpr const char* kIntegrationEmptyDecoderUUIDStr = R"(
     {
       "id": "5c1df6b6-1458-4b2e-9001-96f67a8b12c8",
       "metadata": {
@@ -1141,11 +1216,11 @@ TEST_F(CrudServiceValidateResourceTest, ValidateResource_Integration_InvalidDeco
       "enabled": true,
       "category": "security",
       "default_parent": "3f086ce2-32a4-42b0-be7e-40dcfb9c6160",
-      "decoders": [ "NOT-A-UUID" ],
+      "decoders": [ "" ],
       "kvdbs": []
     })";
 
-    json::Json payload {kIntegrationBadDecoderUUIDStr};
+    json::Json payload {kIntegrationEmptyDecoderUUIDStr};
 
     try
     {
@@ -1159,9 +1234,9 @@ TEST_F(CrudServiceValidateResourceTest, ValidateResource_Integration_InvalidDeco
     }
 }
 
-TEST_F(CrudServiceValidateResourceTest, ValidateResource_Integration_InvalidKVDBUUID_Throws)
+TEST_F(CrudServiceValidateResourceTest, ValidateResource_Integration_EmptyKVDBUUID_Throws)
 {
-    static constexpr const char* kIntegrationBadKVDBUUIDStr = R"(
+    static constexpr const char* kIntegrationEmptyKVDBUUIDStr = R"(
     {
       "id": "5c1df6b6-1458-4b2e-9001-96f67a8b12c8",
       "metadata": {
@@ -1173,10 +1248,10 @@ TEST_F(CrudServiceValidateResourceTest, ValidateResource_Integration_InvalidKVDB
       "decoders": [
         "85853f26-5779-469b-86c4-c47ee7d400b4"
       ],
-      "kvdbs": [ "NOT-A-UUID" ]
+      "kvdbs": [ "" ]
     })";
 
-    json::Json payload {kIntegrationBadKVDBUUIDStr};
+    json::Json payload {kIntegrationEmptyKVDBUUIDStr};
 
     try
     {
@@ -1319,6 +1394,26 @@ TEST_F(CrudServiceImportNsFromVectorTest, AlreadyExists_Throws)
 TEST_F(CrudServiceImportNsFromVectorTest, ImportsKVDB)
 {
     std::vector<json::Json> kvdbs = {makeJsonPayload(kKVDBJson)};
+
+    EXPECT_CALL(*nsPtr, createResource("windows_kerberos_status_code_to_code_name", ResourceType::KVDB, _)).Times(1);
+    EXPECT_CALL(*nsPtr, upsertPolicy(_)).Times(1);
+
+    EXPECT_NO_THROW(
+        service->importNamespace(nsId, kvdbs, {}, {}, {}, makeJsonPayload(kPolicyJson), /*softValidation=*/true));
+}
+
+// Import a KVDB whose identifier is not a UUIDv4: identifiers are opaque to the engine
+
+TEST_F(CrudServiceImportNsFromVectorTest, ImportsKVDBWithNonV4UUID)
+{
+    constexpr const char* kKVDBV5Json = R"({
+  "id": "6093809a-6285-5cf8-9284-63bd68f796e9",
+  "metadata": {"title": "windows_kerberos_status_code_to_code_name"},
+  "content": {"0x0": "KDC_ERR_NONE"},
+  "enabled": true
+})";
+
+    std::vector<json::Json> kvdbs = {makeJsonPayload(kKVDBV5Json)};
 
     EXPECT_CALL(*nsPtr, createResource("windows_kerberos_status_code_to_code_name", ResourceType::KVDB, _)).Times(1);
     EXPECT_CALL(*nsPtr, upsertPolicy(_)).Times(1);
@@ -1486,6 +1581,73 @@ TEST_F(CrudServiceImportNsFromVectorTest, SoftValidationFalse_ValidatesPolicy)
 
     EXPECT_NO_THROW(
         service->importNamespace(nsId, {}, {}, {}, {}, makeJsonPayload(kPolicyJson), /*softValidation=*/false));
+}
+
+// softValidation=false → a failed decoder validation fails the import before the resource is stored
+
+TEST_F(CrudServiceImportNsFromVectorTest, SoftValidationFalse_InvalidDecoder_Throws)
+{
+    std::vector<json::Json> decoders = {makeJsonPayload(kDecoderJson)};
+
+    EXPECT_CALL(*validator, validateAsset(_, _)).WillOnce(Return(base::Error {"bad decoder"}));
+    EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
+    EXPECT_CALL(*nsPtr, upsertPolicy(_)).Times(0);
+
+    try
+    {
+        service->importNamespace(nsId, {}, decoders, {}, {}, makeJsonPayload(kPolicyJson), /*softValidation=*/false);
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_THAT(std::string {e.what()}, HasSubstr("Asset validation failed"));
+        EXPECT_THAT(std::string {e.what()}, HasSubstr("bad decoder"));
+    }
+}
+
+// softValidation=false → a failed filter validation fails the import before the resource is stored
+
+TEST_F(CrudServiceImportNsFromVectorTest, SoftValidationFalse_InvalidFilter_Throws)
+{
+    std::vector<json::Json> filters = {makeJsonPayload(kFilterJson)};
+
+    EXPECT_CALL(*validator, validateAsset(_, _)).WillOnce(Return(base::Error {"bad filter"}));
+    EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
+    EXPECT_CALL(*nsPtr, upsertPolicy(_)).Times(0);
+
+    try
+    {
+        service->importNamespace(nsId, {}, {}, filters, {}, makeJsonPayload(kPolicyJson), /*softValidation=*/false);
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_THAT(std::string {e.what()}, HasSubstr("Asset validation failed"));
+        EXPECT_THAT(std::string {e.what()}, HasSubstr("bad filter"));
+    }
+}
+
+// softValidation=false → a failed integration validation fails the import before the resource is stored
+
+TEST_F(CrudServiceImportNsFromVectorTest, SoftValidationFalse_InvalidIntegration_Throws)
+{
+    std::vector<json::Json> integrations = {makeJsonPayload(kIntegrationJson)};
+
+    EXPECT_CALL(*validator, softIntegrationValidate(_, _)).WillOnce(Return(base::Error {"bad integration"}));
+    EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
+    EXPECT_CALL(*nsPtr, upsertPolicy(_)).Times(0);
+
+    try
+    {
+        service->importNamespace(
+            nsId, {}, {}, {}, integrations, makeJsonPayload(kPolicyJson), /*softValidation=*/false);
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_THAT(std::string {e.what()}, HasSubstr("Integration validation failed"));
+        EXPECT_THAT(std::string {e.what()}, HasSubstr("bad integration"));
+    }
 }
 
 // softValidation=true → no validator calls at all
@@ -2529,34 +2691,7 @@ TEST_F(CrudServiceHelperFailureTest, ImportVector_KVDB_EmptyId_Throws)
     }
     catch (const std::runtime_error& e)
     {
-        EXPECT_THAT(std::string {e.what()}, HasSubstr("id"));
-    }
-}
-
-//  importNamespace (vector) rejects a resource with an invalid UUID
-
-TEST_F(CrudServiceHelperFailureTest, ImportVector_KVDB_InvalidUUID_Throws)
-{
-    constexpr const char* kKVDBBadUUID = R"({
-      "id": "not-a-uuid",
-      "metadata": {"title": "test_kvdb"},
-      "content": {"0x0": "value"},
-      "enabled": true
-    })";
-
-    std::vector<json::Json> kvdbs = {makeJsonPayload(kKVDBBadUUID)};
-
-    ON_CALL(*store, existsNamespace(_)).WillByDefault(Return(false));
-    ON_CALL(*store, createNamespace(_)).WillByDefault(Return(nsPtr));
-
-    try
-    {
-        service->importNamespace(nsId, kvdbs, {}, {}, {}, makeJsonPayload(kPolicyJson), /*softValidation=*/true);
-        FAIL() << "Expected std::runtime_error";
-    }
-    catch (const std::runtime_error& e)
-    {
-        EXPECT_THAT(std::string {e.what()}, HasSubstr("UUID"));
+        EXPECT_THAT(std::string {e.what()}, HasSubstr("UUID cannot be empty"));
     }
 }
 

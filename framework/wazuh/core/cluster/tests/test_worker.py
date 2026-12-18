@@ -1,10 +1,12 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import asyncio
+import errno
 import json
 import logging
+import os
 import sys
 from functools import partial
 from collections import defaultdict
@@ -26,9 +28,14 @@ with patch('wazuh.core.common.wazuh_uid'):
 
         wazuh.rbac.decorators.expose_resources = RBAC_bypasser
 
-        from wazuh.core.cluster import client, worker, common as cluster_common
+        from wazuh.core.cluster import client, worker, common as cluster_common, registry_publisher
         from wazuh.core import common as core_common
         from wazuh.core.wdb import AsyncWazuhDBConnection
+        from wazuh.core.cluster.utils import get_cluster_items
+
+# The confinement tests must reject the file the product really excludes, so the list comes from
+# cluster.json instead of a hardcoded 4.x name.
+EXCLUDED_FILES = get_cluster_items()['files']['excluded_files']
 
 logger = logging.getLogger("wazuh")
 cluster_items = {'node': 'master-node',
@@ -243,6 +250,21 @@ async def test_sync_wazuh_db_sync_ko(send_string_mock, json_dumps_mock, event_lo
 
 
 # Test WorkerHandler class methods.
+@pytest.mark.asyncio
+async def test_worker_handler_publish_agent_groups_enqueues(event_loop):
+    """Check that the per-chunk publications of an apply go to the Worker's registry publisher."""
+    worker_handler = get_worker_handler(event_loop)
+    publications = [{'invalidate': [1]}, {'invalidate': [2]}]
+
+    worker_handler.server = MagicMock()
+    worker_handler.publish_agent_groups(publications)
+    worker_handler.server.registry_publisher.enqueue.assert_called_once_with(publications)
+
+    # A server without a publisher (a partial setup) is a no-op, never an error in the apply path.
+    worker_handler.server = object()
+    worker_handler.publish_agent_groups(publications)
+
+
 @pytest.mark.asyncio
 async def test_worker_handler_init(event_loop):
     """Test '__init__' method from WorkerHandler class."""
@@ -667,8 +689,10 @@ async def test_worker_check_agent_groups_checksums(send_request_mock, event_loop
 @patch("wazuh.core.cluster.worker.WorkerHandler.recalculate_group_hash", return_value=AsyncMock())
 @patch('wazuh.core.cluster.worker.WorkerHandler.check_agent_groups_checksums', return_value='')
 @patch('wazuh.core.cluster.common.Handler.send_request', return_value='check')
-@patch('wazuh.core.cluster.common.Handler.update_chunks_wdb', return_value={'updated_chunks': 1})
-@patch('wazuh.core.cluster.common.Handler.get_chunks_in_task_id', return_value='chunks')
+@patch('wazuh.core.cluster.common.Handler.update_chunks_wdb',
+       return_value={'updated_chunks': 1, 'error_messages': []})
+@patch('wazuh.core.cluster.common.Handler.get_chunks_in_task_id',
+       return_value={'chunks': ['[{"data":[{"id":1,"group":["default"]}]}]']})
 async def test_worker_handler_recv_agent_groups_information(get_chunks_in_task_id_mock, update_chunks_wdb_mock,
                                                             send_request_mock, check_agent_groups_checksums_mock,
                                                             recalculate_group_hash_mock, event_loop):
@@ -692,24 +716,137 @@ async def test_worker_handler_recv_agent_groups_information(get_chunks_in_task_i
     worker_handler = get_worker_handler(event_loop)
     worker_handler.task_loggers['Agent-groups recv'] = logger
     worker_handler.task_loggers['Agent-groups recv full'] = logger_c
+    data = get_chunks_in_task_id_mock.return_value
 
     assert await worker_handler.recv_agent_groups_periodic_information(task_id=b'17',
                                                                        info_type='agent-groups') == 'check'
     get_chunks_in_task_id_mock.assert_called_once_with(b'17', b'syn_w_g_err')
-    update_chunks_wdb_mock.assert_called_once_with('chunks', 'agent-groups', logger, b'syn_w_g_err', 0)
-    send_request_mock.assert_called_once_with(command=b'syn_w_g_e', data=b'{"updated_chunks": 1}')
-    check_agent_groups_checksums_mock.assert_called_once_with('chunks', logger)
+    update_chunks_wdb_mock.assert_called_once_with(data, 'agent-groups', logger, b'syn_w_g_err', 0,
+                                                   chunk_errors_as_debug=True)
+    send_request_mock.assert_called_once_with(command=b'syn_w_g_e',
+                                              data=b'{"updated_chunks": 1, "error_messages": []}')
+    check_agent_groups_checksums_mock.assert_called_once_with(data, logger)
     assert 'Starting.' in logger._info
     assert 'Finished in 0.000s. Updated 1 chunks.' in logger._info
+    assert worker_handler.agent_groups_recv_generation == 1
+    assert worker_handler.agent_groups_generation_by_agent == {1: 1}
     reset_mock()
 
     assert await worker_handler.recv_agent_groups_entire_information(task_id=b'17', info_type='agent-groups') == 'check'
     get_chunks_in_task_id_mock.assert_called_once_with(b'17', b'syn_wgc_err')
-    update_chunks_wdb_mock.assert_called_once_with('chunks', 'agent-groups', logger_c, b'syn_wgc_err', 0)
-    send_request_mock.assert_called_once_with(command=b'syn_wgc_e', data=b'{"updated_chunks": 1}')
-    check_agent_groups_checksums_mock.assert_called_once_with('chunks', logger_c)
+    update_chunks_wdb_mock.assert_called_once_with(data, 'agent-groups', logger_c, b'syn_wgc_err', 0,
+                                                   chunk_errors_as_debug=True)
+    send_request_mock.assert_called_once_with(command=b'syn_wgc_e',
+                                              data=b'{"updated_chunks": 1, "error_messages": []}')
+    check_agent_groups_checksums_mock.assert_called_once_with(data, logger_c)
     assert 'Starting.' in logger_c._info
     assert 'Finished in 0.000s. Updated 1 chunks.' in logger_c._info
+    assert worker_handler.agent_groups_recv_generation == 2
+    assert worker_handler.agent_groups_generation_by_agent == {1: 2}
+
+    # When wazuh-manager-db rejects chunks, the retry is scheduled in the background with the first
+    # result, and the 'Finished' log already reflects that first attempt.
+    reset_mock()
+    with patch('wazuh.core.cluster.worker.WorkerHandler.retry_agent_groups_chunks',
+               return_value={'updated_chunks': 1, 'error_messages': []}) as retry_mock:
+        update_chunks_wdb_mock.return_value = {'updated_chunks': 0, 'error_messages': ['error']}
+        assert await worker_handler.recv_agent_groups_periodic_information(task_id=b'17',
+                                                                           info_type='agent-groups') == 'check'
+        # The retry runs detached; awaiting its task is deterministic, unlike polling the mock while
+        # asyncio.sleep advances (freezegun freezes the clock the plain asyncio loop reads).
+        await worker_handler.agent_groups_retry_task
+        retry_mock.assert_called_once_with(data, 'agent-groups', logger, b'syn_w_g_err', 0, 3,
+                                           {'updated_chunks': 0, 'error_messages': ['error']})
+        # The master is told the chunks are being retried, so it does not report them as failed.
+        send_request_mock.assert_called_once_with(
+            command=b'syn_w_g_e',
+            data=b'{"updated_chunks": 0, "error_messages": ["error"], "retrying_chunks": true}')
+        assert 'Finished in 0.000s. Updated 0 chunks.' in logger._info
+
+
+@pytest.mark.asyncio
+@patch('wazuh.core.cluster.worker.asyncio.sleep', new_callable=AsyncMock)
+async def test_worker_handler_retry_agent_groups_chunks(sleep_mock, event_loop):
+    """Check that rejected agent-groups chunks are retried until applied, aborted or exhausted."""
+
+    class LoggerMock:
+        """Auxiliary class."""
+
+        def __init__(self):
+            self._info = []
+            self._warning = []
+
+        def info(self, info):
+            self._info.append(info)
+
+        def warning(self, warning):
+            self._warning.append(warning)
+
+    logger = LoggerMock()
+    worker_handler = get_worker_handler(event_loop)
+    data = {'chunks': ['[{"data":[{"id":1,"group":["default"]}]}]']}
+    first_result = {'updated_chunks': 0, 'error_messages': ['error']}
+
+    # The chunks are applied on the second retry.
+    worker_handler.agent_groups_generation_by_agent = {1: 1}
+    with patch('wazuh.core.cluster.common.Handler.update_chunks_wdb',
+               side_effect=[{'updated_chunks': 0, 'error_messages': ['error']},
+                            {'updated_chunks': 1, 'error_messages': []}]) as update_chunks_wdb_mock:
+        result = await worker_handler.retry_agent_groups_chunks(data, 'agent-groups', logger, b'syn_w_g_err',
+                                                                0, 1, first_result)
+        assert result == {'updated_chunks': 1, 'error_messages': []}
+        assert update_chunks_wdb_mock.call_count == 2
+        update_chunks_wdb_mock.assert_called_with(data, 'agent-groups', logger, b'syn_w_g_err', 0,
+                                                  chunk_errors_as_debug=True)
+        assert sleep_mock.await_args == call(2)
+        assert 'Agent-groups information was successfully applied on retry 2.' in logger._info
+
+    # A newer reception carrying data for the same agent stops the retries before any attempt.
+    logger._info.clear()
+    worker_handler.agent_groups_generation_by_agent = {1: 2}
+    with patch('wazuh.core.cluster.common.Handler.update_chunks_wdb') as update_chunks_wdb_mock:
+        result = await worker_handler.retry_agent_groups_chunks(data, 'agent-groups', logger, b'syn_w_g_err',
+                                                                0, 1, first_result)
+        assert result == first_result
+        update_chunks_wdb_mock.assert_not_called()
+        assert 'More recent agent-groups information was received for one of these agents. Stopping retries.' \
+               in logger._info
+
+    # A newer reception for an unrelated agent does not stop the retries.
+    logger._info.clear()
+    worker_handler.agent_groups_generation_by_agent = {1: 1, 2: 2}
+    with patch('wazuh.core.cluster.common.Handler.update_chunks_wdb',
+               side_effect=[{'updated_chunks': 0, 'error_messages': ['error']},
+                            {'updated_chunks': 1, 'error_messages': []}]) as update_chunks_wdb_mock:
+        result = await worker_handler.retry_agent_groups_chunks(data, 'agent-groups', logger, b'syn_w_g_err',
+                                                                0, 1, first_result)
+        assert result == {'updated_chunks': 1, 'error_messages': []}
+        assert update_chunks_wdb_mock.call_count == 2
+
+    # All the retries are exhausted: every attempt keeps chunk errors at debug level and a single
+    # warning naming the affected agents is logged instead.
+    logger._info.clear()
+    worker_handler.agent_groups_generation_by_agent = {1: 1}
+    with patch('wazuh.core.cluster.common.Handler.update_chunks_wdb',
+               return_value=first_result) as update_chunks_wdb_mock:
+        result = await worker_handler.retry_agent_groups_chunks(data, 'agent-groups', logger, b'syn_w_g_err',
+                                                                0, 1, first_result)
+        assert result == first_result
+        assert update_chunks_wdb_mock.call_count == worker_handler.agent_groups_mismatch_limit
+        assert update_chunks_wdb_mock.call_args_list == \
+               [call(data, 'agent-groups', logger, b'syn_w_g_err', 0, chunk_errors_as_debug=True)] * \
+               worker_handler.agent_groups_mismatch_limit
+        assert len(logger._warning) == 1
+        assert f'agent(s) 001 after {worker_handler.agent_groups_mismatch_limit} retries' in logger._warning[0]
+
+    # A successful retry does not log any warning.
+    logger._warning.clear()
+    worker_handler.agent_groups_generation_by_agent = {1: 1}
+    with patch('wazuh.core.cluster.common.Handler.update_chunks_wdb',
+               return_value={'updated_chunks': 1, 'error_messages': []}):
+        await worker_handler.retry_agent_groups_chunks(data, 'agent-groups', logger, b'syn_w_g_err',
+                                                       0, 1, first_result)
+        assert logger._warning == []
 
 
 @freeze_time('1970-01-01')
@@ -1129,15 +1266,16 @@ async def test_worker_handler_process_files_from_master_ko(send_request_mock,
 @patch("wazuh.core.cluster.worker.safe_move")
 @patch("wazuh.core.cluster.worker.utils.mkdir_with_mode")
 @patch("wazuh.core.cluster.worker.safe_join", return_value="queue/testing/")
+@patch("wazuh.core.cluster.worker.local_path", return_value="queue/testing/")
 @patch("wazuh.core.common.wazuh_uid", return_value="wazuh_uid")
 @patch("wazuh.core.common.wazuh_gid", return_value="wazuh_gid")
-async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, wazuh_uid_mock, path_join_mock,
-                                                               mkdir_with_mode_mock, safe_move_mock, path_exists_mock,
-                                                               open_mock, event_loop):
+async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, wazuh_uid_mock, local_path_mock,
+                                                               safe_join_mock, mkdir_with_mode_mock, safe_move_mock,
+                                                               path_exists_mock, open_mock, event_loop):
     """Check if the method is properly receiving and updating files."""
 
-    all_mocks = [wazuh_gid_mock, wazuh_uid_mock, path_join_mock, mkdir_with_mode_mock, safe_move_mock, open_mock,
-                 path_exists_mock]
+    all_mocks = [wazuh_gid_mock, wazuh_uid_mock, local_path_mock, safe_join_mock, mkdir_with_mode_mock,
+                 safe_move_mock, open_mock, path_exists_mock]
 
     worker_handler = get_worker_handler(event_loop)
 
@@ -1162,15 +1300,17 @@ async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, w
                 assert result_logs['error'] == defaultdict(list)
             assert result_logs['debug2'] == {"filename1": ["Processing file filename1", "Processing file filename1"],
                                              "filename3": ["Remove file: 'filename3'"]}
-            path_join_mock.assert_has_calls([call(core_common.WAZUH_PATH, 'filename1'),
-                                             call(core_common.WAZUH_PATH, 'queue/TYPE/name'),
-                                             call(core_common.WAZUH_PATH, 'cluster_item_key'),
-                                             call(core_common.WAZUH_PATH, 'filename1'),
-                                             call('/zip/path', 'filename1'),
-                                             call(core_common.WAZUH_PATH, 'filename3')])
+            local_path_mock.assert_has_calls([call('filename1'),
+                                             call('queue/TYPE/name'),
+                                             call('cluster_item_key'),
+                                             call('filename1'),
+                                             call('cluster_item_key'),
+                                             call('filename3'),
+                                             call('cluster_item_key')])
+            safe_join_mock.assert_called_once_with('/zip/path', 'filename1')
             wazuh_uid_mock.assert_called_with()
             wazuh_gid_mock.assert_called_with()
-            mkdir_with_mode_mock.assert_any_call("queue/testing")
+            mkdir_with_mode_mock.assert_any_call("queue/testing", 0o770)
             assert safe_move_mock.call_count == 2
             open_mock.assert_called_once()
             path_exists_mock.assert_called_once()
@@ -1180,10 +1320,11 @@ async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, w
                 mock.reset_mock()
 
     # Test the first for: for -> if -> for -> except AND for -> elif -> for -> try -> except -> if
-    result_logs = worker_handler.update_master_files_in_worker(
-        {"shared": {"filename1": "data1"}, "missing": {"filename2": "data2"},
-         "extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
-        cluster_items=cluster_items)
+    with patch("os.path.commonpath", return_value="queue/testing/"):
+        result_logs = worker_handler.update_master_files_in_worker(
+            {"shared": {"filename1": "data1"}, "missing": {"filename2": "data2"},
+             "extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
+            cluster_items=cluster_items)
 
     assert result_logs["error"]["shared"][0].startswith(
         "Error processing shared file 'filename1': string indices must be integers"
@@ -1198,9 +1339,9 @@ async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, w
                                      'filename2': ["Processing file filename2"]}
     assert result_logs['generic_errors'] == ["Found errors: 1 overwriting, 1 creating and 0 removing"]
 
-    path_join_mock.assert_has_calls([call(core_common.WAZUH_PATH, "filename1"),
-                                     call(core_common.WAZUH_PATH, "filename2"),
-                                     call(core_common.WAZUH_PATH, "filename3")])
+    local_path_mock.assert_has_calls([call("filename1"),
+                                     call("filename2"),
+                                     call("filename3")])
     wazuh_uid_mock.assert_not_called()
     wazuh_gid_mock.assert_not_called()
     mkdir_with_mode_mock.assert_not_called()
@@ -1214,11 +1355,12 @@ async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, w
 
     # Test the first for: for -> if -> for -> except AND for -> elif -> for -> try -> except -> else AND
     # for -> elif -> for -> except
-    path_join_mock.return_value = "queue/testing_mock/"
-    result_logs = worker_handler.update_master_files_in_worker(
-        {"shared": {"filename1": "data1"}, "missing": {"filename2": "data2"},
-         "extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
-        cluster_items=cluster_items)
+    local_path_mock.return_value = "queue/testing_mock/"
+    with patch("os.path.commonpath", return_value="queue/testing_mock/"):
+        result_logs = worker_handler.update_master_files_in_worker(
+            {"shared": {"filename1": "data1"}, "missing": {"filename2": "data2"},
+             "extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
+            cluster_items=cluster_items)
 
     assert result_logs["error"]["shared"][0].startswith(
         "Error processing shared file 'filename1': string indices must be integers"
@@ -1231,9 +1373,9 @@ async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, w
                                      'filename3': ["Remove file: 'filename3'", "File filename3 doesn't exist."]}
     assert result_logs['generic_errors'] == ["Found errors: 1 overwriting, 1 creating and 0 removing"]
 
-    path_join_mock.assert_has_calls([call(core_common.WAZUH_PATH, "filename1"),
-                                     call(core_common.WAZUH_PATH, "filename2"),
-                                     call(core_common.WAZUH_PATH, "filename3")])
+    local_path_mock.assert_has_calls([call("filename1"),
+                                     call("filename2"),
+                                     call("filename3")])
     wazuh_uid_mock.assert_not_called()
     wazuh_gid_mock.assert_not_called()
     mkdir_with_mode_mock.assert_not_called()
@@ -1248,23 +1390,25 @@ async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, w
     # Now, we are going to test the second for
     worker_handler.cluster_items["files"]["cluster_item_key"]["remove_subdirs_if_empty"] = {
         "dir1": "value1"}
-    worker_handler.cluster_items["files"]["excluded_files"] = "dir_files"
+    worker_handler.cluster_items["files"]["excluded_files"] = ["ar.conf"]
 
     # Test the try
-    with patch("os.listdir", return_value="dir_files") as listdir_mock:
-        with patch("shutil.rmtree") as rmtree_mock:
-            result_logs = worker_handler.update_master_files_in_worker(
-                {"extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
-                cluster_items=cluster_items)
-            rmtree_mock.assert_called_once()
+    with patch("os.listdir", return_value=[]) as listdir_mock:
+        with patch("os.rmdir") as rmdir_mock:
+            with patch("os.path.commonpath", return_value="queue/testing_mock/"):
+                result_logs = worker_handler.update_master_files_in_worker(
+                    {"extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
+                    cluster_items=cluster_items)
+            rmdir_mock.assert_called_once()
             listdir_mock.assert_called_once()
 
             assert result_logs['error'] == defaultdict(list)
             assert result_logs['debug2'] == {'filename3': ["Remove file: 'filename3'",
                                                            "File filename3 doesn't exist."]}
             assert result_logs['generic_errors'] == []
-            path_join_mock.assert_has_calls([call(core_common.WAZUH_PATH, "filename3"),
-                                             call(core_common.WAZUH_PATH, "")])
+            local_path_mock.assert_has_calls([call("filename3"),
+                                             call("cluster_item_key"),
+                                             call("")])
             wazuh_uid_mock.assert_not_called()
             wazuh_gid_mock.assert_not_called()
             mkdir_with_mode_mock.assert_not_called()
@@ -1276,20 +1420,31 @@ async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, w
             for mock in all_mocks:
                 mock.reset_mock()
 
-    # Test the exception
-    result_logs = worker_handler.update_master_files_in_worker(
-        {"extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
-        cluster_items=cluster_items)
+    # A directory that is already gone is skipped, not counted
+    with patch("os.path.commonpath", return_value="queue/testing_mock/"):
+        result_logs = worker_handler.update_master_files_in_worker(
+            {"extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
+            cluster_items=cluster_items)
 
     assert result_logs['error'] == defaultdict(list)
     assert result_logs['debug2'] == {'filename3': ["Remove file: 'filename3'",
                                                    "File filename3 doesn't exist."],
-                                     '': ["Error removing directory '': [Errno 2] No such file or directory: "
-                                          "'queue/testing_mock/'"]}
+                                     '': ["Directory  doesn't exist."]}
+    assert result_logs['generic_errors'] == []
+
+    # A real failure is counted and logged at error level with the path and the reason
+    with patch("os.listdir", side_effect=PermissionError(errno.EACCES, "Permission denied")):
+        with patch("os.path.commonpath", return_value="queue/testing_mock/"):
+            result_logs = worker_handler.update_master_files_in_worker(
+                {"extra": {"filename3": {"cluster_item_key": "cluster_item_key"}}}, "/zip/path",
+                cluster_items=cluster_items)
+
+    assert result_logs['error'] == {'extra': ["Error removing directory '': [Errno 13] Permission denied"]}
     assert result_logs['generic_errors'] == ["Found errors: 0 overwriting, 0 creating and 1 removing"]
 
-    path_join_mock.assert_has_calls([call(core_common.WAZUH_PATH, "filename3"),
-                                     call(core_common.WAZUH_PATH, "")])
+    local_path_mock.assert_has_calls([call("filename3"),
+                                     call("cluster_item_key"),
+                                     call("")])
     wazuh_uid_mock.assert_not_called()
     wazuh_gid_mock.assert_not_called()
     mkdir_with_mode_mock.assert_not_called()
@@ -1297,6 +1452,257 @@ async def test_worker_handler_update_master_files_in_worker_ok(wazuh_gid_mock, w
     open_mock.assert_not_called()
     path_exists_mock.assert_not_called()
 
+
+def test_worker_handler_update_master_files_in_worker_security_checks():
+    """Verify that confinement checks block non-merged and extra files outside their declared directory."""
+    worker_handler = get_worker_handler(MagicMock())
+    sec_cluster_items = {
+        'files': {
+            'etc/': {'permissions': '0o640', 'remove_subdirs_if_empty': False},
+            'etc/shared/': {'permissions': '0o660', 'remove_subdirs_if_empty': False},
+            'excluded_files': EXCLUDED_FILES,
+        }
+    }
+
+    # Non-merged: invalid cluster_item_key
+    result = worker_handler.update_master_files_in_worker(
+        {'shared': {'etc/shared/agent.conf': {'merged': False, 'cluster_item_key': 'nonexistent/'}},
+         'missing': {}, 'extra': {}},
+        '/tmp', sec_cluster_items)
+    assert any("3061" in e and "nonexistent/" in e for e in result['error']['shared'])
+
+    # Non-merged: path outside declared cluster_item_key directory
+    result = worker_handler.update_master_files_in_worker(
+        {'shared': {'active-response/bin/evil.sh': {'merged': False, 'cluster_item_key': 'etc/shared/'}},
+         'missing': {}, 'extra': {}},
+        '/tmp', sec_cluster_items)
+    assert any("3062" in e and "outside allowed directory" in e for e in result['error']['shared'])
+
+    # Extra: invalid cluster_item_key (must not crash on directories_to_check generator)
+    result = worker_handler.update_master_files_in_worker(
+        {'shared': {}, 'missing': {},
+         'extra': {'etc/shared/agent.conf': {'cluster_item_key': 'nonexistent/'}}},
+        '/tmp', sec_cluster_items)
+    assert any("3061" in e and "etc/shared/agent.conf" in e and "nonexistent/" in e
+               for e in result['error']['extra'])
+
+    # Extra: path outside declared cluster_item_key directory
+    result = worker_handler.update_master_files_in_worker(
+        {'shared': {}, 'missing': {},
+         'extra': {'active-response/bin/evil.sh': {'cluster_item_key': 'etc/shared/'}}},
+        '/tmp', sec_cluster_items)
+    assert any("3062" in e and "active-response/bin/evil.sh" in e and "outside allowed directory" in e
+               for e in result['error']['extra'])
+
+
+@pytest.mark.parametrize('ko_files, error_key', [
+    ({'shared': {'etc/wazuh-manager.conf': {'merged': False, 'cluster_item_key': 'etc/'}}, 'missing': {},
+      'extra': {}},
+     ('error', 'shared')),
+    ({'shared': {}, 'missing': {'etc/wazuh-manager.conf': {'merged': False, 'cluster_item_key': 'etc/'}},
+      'extra': {}},
+     ('error', 'missing')),
+    ({'shared': {}, 'missing': {}, 'extra': {'etc/wazuh-manager.conf': {'cluster_item_key': 'etc/'}}},
+     ('error', 'extra')),
+    ({'shared': {}, 'missing': {}, 'extra': {'etc/shared/default/ar.conf': {'cluster_item_key': 'etc/shared/'}}},
+     ('error', 'extra')),
+    ({'shared': {}, 'missing': {'etc/x.swp': {'merged': False, 'cluster_item_key': 'etc/'}}, 'extra': {}},
+     ('error', 'missing')),
+    ({'shared': {'etc/x.tmp': {'merged': False, 'cluster_item_key': 'etc/'}}, 'missing': {}, 'extra': {}},
+     ('error', 'shared')),
+    ({'shared': {}, 'missing': {}, 'extra': {'etc/x.tmp': {'cluster_item_key': 'etc/'}}},
+     ('error', 'extra')),
+])
+@patch("wazuh.core.cluster.worker.safe_move")
+@patch("wazuh.core.cluster.worker.utils.mkdir_with_mode")
+@patch("os.remove")
+def test_worker_handler_update_master_files_in_worker_excluded_files(os_remove_mock, mkdir_mock, safe_move_mock,
+                                                                     ko_files, error_key):
+    """Verify that files in 'excluded_files' or with an excluded extension are rejected in the non-merged and extra
+    branches."""
+    worker_handler = get_worker_handler(MagicMock())
+    sec_cluster_items = {
+        'files': {
+            'etc/': {'permissions': '0o640', 'remove_subdirs_if_empty': False},
+            'etc/shared/': {'permissions': '0o660', 'remove_subdirs_if_empty': False},
+            'excluded_files': ['ar.conf', 'wazuh-manager.conf'],
+            'excluded_extensions': ['.swp', '.tmp'],
+        }
+    }
+
+    result = worker_handler.update_master_files_in_worker(ko_files, '/tmp', sec_cluster_items)
+
+    assert any("Error 3062" in e and "File is in excluded list" in e for e in result[error_key[0]][error_key[1]])
+    safe_move_mock.assert_not_called()
+    mkdir_mock.assert_not_called()
+    os_remove_mock.assert_not_called()
+
+
+@patch("wazuh.core.cluster.worker.safe_move")
+@patch("os.remove")
+@patch("wazuh.core.common.wazuh_uid", return_value="wazuh_uid")
+@patch("wazuh.core.common.wazuh_gid", return_value="wazuh_gid")
+def test_worker_handler_update_master_files_in_worker_allows_client_keys(wazuh_gid_mock, wazuh_uid_mock,
+                                                                         os_remove_mock, safe_move_mock):
+    """Verify that a file declared in the item but not excluded, such as client.keys, is still synchronized."""
+    worker_handler = get_worker_handler(MagicMock())
+    sec_cluster_items = {
+        'files': {
+            'etc/': {'permissions': '0o640', 'remove_subdirs_if_empty': False},
+            'excluded_files': ['ar.conf', 'wazuh-manager.conf'],
+        }
+    }
+
+    result = worker_handler.update_master_files_in_worker(
+        {'shared': {'etc/client.keys': {'merged': False, 'cluster_item_key': 'etc/'}}, 'missing': {}, 'extra': {}},
+        '/tmp', sec_cluster_items)
+
+    assert not result['error']
+    safe_move_mock.assert_called_once()
+
+
+@patch("os.remove")
+def test_worker_handler_update_master_files_in_worker_dir_cleanup(os_remove_mock, tmp_path):
+    """Verify that only empty directories are removed and those holding an excluded file are kept."""
+    worker_handler = get_worker_handler(MagicMock())
+    sec_cluster_items = {
+        'files': {
+            'etc/shared/': {'permissions': '0o660', 'remove_subdirs_if_empty': True},
+            'excluded_files': ['ar.conf', 'wazuh-manager.conf'],
+        }
+    }
+    # 'etc/' wire paths resolve under CONF_PATH.
+    only_excluded = tmp_path / 'shared' / 'only_excluded'
+    empty = tmp_path / 'shared' / 'empty'
+    missing_file = tmp_path / 'shared' / 'with_excluded'
+    for directory in (only_excluded, empty, missing_file):
+        directory.mkdir(parents=True)
+    (only_excluded / 'ar.conf').write_text('local')
+    (missing_file / 'ar.conf').write_text('local')
+    item = {'cluster_item_key': 'etc/shared/'}
+
+    with patch('wazuh.core.common.CONF_PATH', str(tmp_path)):
+        result = worker_handler.update_master_files_in_worker(
+            {'shared': {}, 'missing': {},
+             'extra': {'etc/shared/only_excluded/merged.mg': item,
+                       'etc/shared/empty/merged.mg': item,
+                       # Non-existent file: its parent still holds ar.conf
+                       'etc/shared/with_excluded/merged.mg': item}},
+            '/tmp', sec_cluster_items)
+
+    assert (only_excluded / 'ar.conf').read_text() == 'local'
+    assert (missing_file / 'ar.conf').read_text() == 'local'
+    assert not empty.exists()
+    assert result['generic_errors'] == []
+
+
+def test_worker_handler_update_master_files_in_worker_dir_already_removed(tmp_path):
+    """Verify that group files and directories removed before the sync, as the worker's remoted does with stale
+    multigroups, are not reported as removal errors."""
+    worker_handler = get_worker_handler(MagicMock())
+    sec_cluster_items = {
+        'files': {
+            'var/multigroups/': {'permissions': '0o660', 'remove_subdirs_if_empty': True},
+            'excluded_files': [],
+        }
+    }
+    item = {'cluster_item_key': 'var/multigroups/'}
+    (tmp_path / 'var' / 'multigroups').mkdir(parents=True)
+    extra = {f'var/multigroups/{h:08x}/merged.mg': item for h in range(10)}
+
+    with patch('wazuh.core.common.WAZUH_PATH', str(tmp_path)):
+        result = worker_handler.update_master_files_in_worker({'shared': {}, 'missing': {}, 'extra': extra},
+                                                              '/tmp', sec_cluster_items)
+
+    assert result['error'] == {}
+    assert result['generic_errors'] == []
+    for name in extra:
+        assert f"Directory {os.path.dirname(name)} doesn't exist." in result['debug2'][os.path.dirname(name)]
+
+
+def test_worker_handler_update_master_files_in_worker_dir_refilled(tmp_path):
+    """Verify that a directory that holds a file again when it is removed is kept and not reported as an error."""
+    worker_handler = get_worker_handler(MagicMock())
+    sec_cluster_items = {
+        'files': {
+            'var/multigroups/': {'permissions': '0o660', 'remove_subdirs_if_empty': True},
+            'excluded_files': [],
+        }
+    }
+    group_dir = tmp_path / 'var' / 'multigroups' / 'abcd1234'
+    group_dir.mkdir(parents=True)
+    (group_dir / 'merged.mg').write_text('old')
+
+    with patch('wazuh.core.common.WAZUH_PATH', str(tmp_path)), \
+            patch('os.rmdir', side_effect=OSError(errno.ENOTEMPTY, 'Directory not empty')):
+        result = worker_handler.update_master_files_in_worker(
+            {'shared': {}, 'missing': {}, 'extra': {'var/multigroups/abcd1234/merged.mg': {
+                'cluster_item_key': 'var/multigroups/'}}},
+            '/tmp', sec_cluster_items)
+
+    assert result['error'] == {}
+    assert result['generic_errors'] == []
+    assert result['debug2']['var/multigroups/abcd1234'] == ["Directory var/multigroups/abcd1234 is not empty."]
+
+
+
+@patch('wazuh.core.common.WAZUH_PATH', new='/var/wazuh-manager')
+@patch('wazuh.core.common.CONF_PATH', new='/etc/wazuh-manager')
+@patch('wazuh.core.common.wazuh_uid', return_value='wazuh_uid')
+@patch('wazuh.core.common.wazuh_gid', return_value='wazuh_gid')
+@patch('os.path.exists', return_value=True)
+@patch('wazuh.core.cluster.worker.safe_move')
+def test_worker_handler_update_master_files_in_worker_writes_etc_items_under_conf_path(safe_move_mock, exists_mock,
+                                                                                      gid_mock, uid_mock):
+    """Check that the 'etc' wire paths land in CONF_PATH and the confinement check compares local paths."""
+    worker_handler = get_worker_handler(MagicMock())
+    items = {
+        'files': {
+            'etc/': {'permissions': '0o640', 'remove_subdirs_if_empty': False},
+            'etc/shared/': {'permissions': '0o660', 'remove_subdirs_if_empty': True},
+            'var/multigroups/': {'permissions': '0o660', 'remove_subdirs_if_empty': True},
+            'excluded_files': EXCLUDED_FILES,
+        }
+    }
+
+    result = worker_handler.update_master_files_in_worker(
+        {'shared': {'etc/client.keys': {'merged': False, 'cluster_item_key': 'etc/'},
+                    'etc/shared/default/agent.conf': {'merged': False, 'cluster_item_key': 'etc/shared/'}},
+         'missing': {}, 'extra': {}},
+        '/zip', items)
+    assert result['error'] == defaultdict(list)
+    assert [c.args[:2] for c in safe_move_mock.call_args_list] == [
+        ('/zip/etc/client.keys', '/etc/wazuh-manager/client.keys'),
+        ('/zip/etc/shared/default/agent.conf', '/etc/wazuh-manager/shared/default/agent.conf'),
+    ]
+
+    # A file of another item is refused even when its wire path starts with 'etc'.
+    safe_move_mock.reset_mock()
+    result = worker_handler.update_master_files_in_worker(
+        {'shared': {'etc/shared/default/agent.conf': {'merged': False, 'cluster_item_key': 'var/multigroups/'}},
+         'missing': {}, 'extra': {}},
+        '/zip', items)
+    assert any('3062' in e and 'outside allowed directory' in e for e in result['error']['shared'])
+    safe_move_mock.assert_not_called()
+
+    # A wire path climbing out of the configuration directory is refused by local_path() itself.
+    result = worker_handler.update_master_files_in_worker(
+        {'shared': {'etc/../var/wazuh-manager/etc/x': {'merged': False, 'cluster_item_key': 'etc/'}},
+         'missing': {}, 'extra': {}},
+        '/zip', items)
+    assert any('3003' in e for e in result['error']['shared'])
+    safe_move_mock.assert_not_called()
+
+    # Extra files are removed from CONF_PATH, and their emptied subdirectory too.
+    with patch('os.remove') as remove_mock, patch('os.listdir', return_value=[]), \
+            patch('os.rmdir') as rmdir_mock:
+        result = worker_handler.update_master_files_in_worker(
+            {'shared': {}, 'missing': {},
+             'extra': {'etc/shared/old/agent.conf': {'cluster_item_key': 'etc/shared/'}}},
+            '/zip', items)
+    remove_mock.assert_called_once_with('/etc/wazuh-manager/shared/old/agent.conf')
+    rmdir_mock.assert_called_once_with('/etc/wazuh-manager/shared/old')
+    assert result['generic_errors'] == []
 
 @pytest.mark.asyncio
 async def test_worker_handler_get_logger(event_loop):
@@ -1329,16 +1735,19 @@ async def test_worker_init(api_request_queue, event_loop):
     assert nested_worker.extra_args["node_type"] == nested_worker.node_type
     assert nested_worker.dapi == api_request_queue.return_value
     assert nested_worker.version == "1.0.0"
+    # The agent-groups publisher lives on the Worker, so its queue survives reconnections to the master.
+    assert isinstance(nested_worker.registry_publisher, registry_publisher.RegistryPublisher)
+    assert nested_worker.registry_publisher.logger.name.endswith('Registry publish')
 
 
 @pytest.mark.asyncio
 @patch("wazuh.core.cluster.client.AbstractClientManager.add_tasks", return_value=["task"])
 @patch("wazuh.core.cluster.worker.IndexerTaskManager.manage_indexer_tasks", new_callable=MagicMock,
          return_value=("True", ()))
-@patch("wazuh.core.cluster.worker.get_ossec_conf", return_value={"enabled": True})
+@patch("wazuh.core.cluster.worker.get_manager_conf", return_value={"indexer": {"hosts": ["https://localhost:9200"]}})
 @patch("wazuh.core.cluster.worker.dapi.APIRequestQueue", return_value="APIRequestQueue object")
 @patch("wazuh.core.cluster.worker.ActiveResponseFetchTask", return_value="ActiveResponseFetchTask object")
-async def test_worker_add_tasks(ar_task, api_request_queue, get_ossec_conf_mock, manage_indexer_tasks_mock,
+async def test_worker_add_tasks(ar_task, api_request_queue, get_manager_conf_mock, manage_indexer_tasks_mock,
                                 acm_mock, event_loop):
     """Check if the tasks that the worker will run are defined."""
 
@@ -1354,6 +1763,7 @@ async def test_worker_add_tasks(ar_task, api_request_queue, get_ossec_conf_mock,
         def __init__(self):
             self.sync_integrity = "0101"
             self.sync_agent_info = "info"
+            self.follow_master_vulnerability_detection = "follow"
 
     class ActiveResponseTaskMock:
         """Auxiliary class."""
@@ -1372,15 +1782,193 @@ async def test_worker_add_tasks(ar_task, api_request_queue, get_ossec_conf_mock,
     nested_worker.active_response_task = ActiveResponseTaskMock()
 
     tasks = nested_worker.add_tasks()
-    assert tasks[:4] == ['task', ('0101', ()), ('info', ()), ('True', ())]
-    assert callable(tasks[4][0])
-    assert tasks[4][1] == ()
-    get_ossec_conf_mock.assert_called_once_with(section="indexer")
+    assert tasks[:5] == ['task', ('0101', ()), ('info', ()), ('follow', ()), ('True', ())]
+    # The registry publisher's consumer, started with every connection like the other tasks.
+    assert tasks[5] == (nested_worker.registry_publisher.run, ())
+    assert callable(tasks[6][0])
+    assert tasks[6][1] == ()
+    get_manager_conf_mock.assert_called_once_with(section="indexer")
 
     # Indexer tasks are lazily executed through the callable added to tasks.
-    run_active_response_job = tasks[4][0]
+    run_active_response_job = tasks[6][0]
     assert run_active_response_job() == ("True", ())
     manage_indexer_tasks_mock.assert_called_once_with([nested_worker.active_response_task.run])
+
+
+# Vulnerability detection is on or off for the whole cluster and the master decides: after connecting, a worker
+# asks for the master's setting, keeps it where the vulnerability scanner reads it at start, and reloads itself
+# when its scanner is running with the other value.
+
+def get_following_worker_handler(event_loop, tmp_path, master_answer):
+    """Return a connected WorkerHandler whose master answers `vd_enabled` with `master_answer`."""
+    worker_handler = get_worker_handler(event_loop)
+    worker_handler.logger = logging.getLogger('wazuh')
+    worker_handler.connected = True
+    worker_handler.send_request = AsyncMock(return_value=master_answer)
+    return worker_handler, str(tmp_path / 'master_enabled')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('master_answer, local_enabled', [(b'no', True), (b'yes', False)])
+async def test_worker_handler_follow_master_vd_reloads_on_a_difference(master_answer, local_enabled, event_loop,
+                                                                       tmp_path):
+    """The scanner runs with the other value: the master's is stored and this node is reloaded."""
+    worker_handler, path = get_following_worker_handler(event_loop, tmp_path, master_answer)
+
+    with patch('wazuh.core.cluster.worker.MASTER_VD_ENABLED_PATH', path), \
+            patch('wazuh.core.cluster.worker.MASTER_VD_RELOADED_PATH', path + '.reloaded'), \
+            patch('wazuh.core.cluster.worker.local_vulnerability_detection_enabled', return_value=local_enabled), \
+            patch('wazuh.core.cluster.worker.manager_reload') as reload_mock, \
+            patch.object(logging.getLogger('wazuh'), 'warning') as warning_mock:
+        await worker_handler.follow_master_vulnerability_detection()
+
+    worker_handler.send_request.assert_awaited_once_with(command=b'vd_enabled', data=b'')
+    assert worker.read_text(path) == master_answer.decode()
+    assert worker.read_text(path + '.reloaded') == master_answer.decode()
+    reload_mock.assert_called_once_with()
+    warning_mock.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('master_answer, local_enabled', [(b'yes', True), (b'no', False)])
+async def test_worker_handler_follow_master_vd_agreeing_does_not_reload(master_answer, local_enabled, event_loop,
+                                                                        tmp_path):
+    """The scanner already follows the master: the value is stored, nothing is reloaded, and the record of an
+    earlier reload is dropped."""
+    worker_handler, path = get_following_worker_handler(event_loop, tmp_path, master_answer)
+    worker.write_text_atomically(path + '.reloaded', master_answer.decode())
+
+    with patch('wazuh.core.cluster.worker.MASTER_VD_ENABLED_PATH', path), \
+            patch('wazuh.core.cluster.worker.MASTER_VD_RELOADED_PATH', path + '.reloaded'), \
+            patch('wazuh.core.cluster.worker.local_vulnerability_detection_enabled', return_value=local_enabled), \
+            patch('wazuh.core.cluster.worker.manager_reload') as reload_mock:
+        await worker_handler.follow_master_vulnerability_detection()
+
+    assert worker.read_text(path) == master_answer.decode()
+    assert not os.path.exists(path + '.reloaded')
+    reload_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_worker_handler_follow_master_vd_does_not_reload_twice_for_the_same_value(event_loop, tmp_path):
+    """A reload that did not make the scanner follow is not repeated on every reconnection."""
+    worker_handler, path = get_following_worker_handler(event_loop, tmp_path, b'no')
+    worker.write_text_atomically(path + '.reloaded', 'no')
+
+    with patch('wazuh.core.cluster.worker.MASTER_VD_ENABLED_PATH', path), \
+            patch('wazuh.core.cluster.worker.MASTER_VD_RELOADED_PATH', path + '.reloaded'), \
+            patch('wazuh.core.cluster.worker.local_vulnerability_detection_enabled', return_value=True), \
+            patch('wazuh.core.cluster.worker.manager_reload') as reload_mock, \
+            patch.object(logging.getLogger('wazuh'), 'error') as error_mock:
+        await worker_handler.follow_master_vulnerability_detection()
+
+    reload_mock.assert_not_called()
+    error_mock.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_worker_handler_follow_master_vd_ignores_an_answer_that_is_not_a_setting(event_loop, tmp_path):
+    """A master that could not read its configuration answers `unknown`: nothing is stored or reloaded."""
+    worker_handler, path = get_following_worker_handler(event_loop, tmp_path, b'unknown')
+
+    with patch('wazuh.core.cluster.worker.MASTER_VD_ENABLED_PATH', path), \
+            patch('wazuh.core.cluster.worker.MASTER_VD_RELOADED_PATH', path + '.reloaded'), \
+            patch('wazuh.core.cluster.worker.local_vulnerability_detection_enabled') as status_mock, \
+            patch('wazuh.core.cluster.worker.manager_reload') as reload_mock:
+        await worker_handler.follow_master_vulnerability_detection()
+
+    assert not os.path.exists(path)
+    status_mock.assert_not_called()
+    reload_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_worker_handler_follow_master_vd_keeps_asking_a_scanner_that_is_not_up_yet(event_loop, tmp_path):
+    """The local scanner does not answer right after a start: it is asked until it does, then compared."""
+    worker_handler, path = get_following_worker_handler(event_loop, tmp_path, b'no')
+
+    with patch('wazuh.core.cluster.worker.MASTER_VD_ENABLED_PATH', path), \
+            patch('wazuh.core.cluster.worker.MASTER_VD_RELOADED_PATH', path + '.reloaded'), \
+            patch('wazuh.core.cluster.worker.LOCAL_VD_STATUS_INTERVAL', 0), \
+            patch('wazuh.core.cluster.worker.LOCAL_VD_STATUS_WARN_AFTER', 2), \
+            patch('wazuh.core.cluster.worker.local_vulnerability_detection_enabled',
+                  side_effect=[exception.WazuhInternalError(2026), exception.WazuhInternalError(2026),
+                               exception.WazuhInternalError(2026), True]) as status_mock, \
+            patch('wazuh.core.cluster.worker.manager_reload') as reload_mock, \
+            patch.object(logging.getLogger('wazuh'), 'warning') as warning_mock:
+        await worker_handler.follow_master_vulnerability_detection()
+
+    assert worker.read_text(path) == 'no'
+    assert status_mock.call_count == 4
+    # One warning for the silence, one for the difference found once it answered.
+    assert warning_mock.call_count == 2
+    reload_mock.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_worker_handler_follow_master_vd_stops_asking_when_the_connection_is_lost(event_loop, tmp_path):
+    """The task belongs to one connection: the next one starts it again."""
+    worker_handler, path = get_following_worker_handler(event_loop, tmp_path, b'no')
+
+    def scanner_down():
+        worker_handler.connected = False
+        raise exception.WazuhInternalError(2026)
+
+    with patch('wazuh.core.cluster.worker.MASTER_VD_ENABLED_PATH', path), \
+            patch('wazuh.core.cluster.worker.MASTER_VD_RELOADED_PATH', path + '.reloaded'), \
+            patch('wazuh.core.cluster.worker.LOCAL_VD_STATUS_INTERVAL', 0), \
+            patch('wazuh.core.cluster.worker.local_vulnerability_detection_enabled',
+                  side_effect=scanner_down) as status_mock, \
+            patch('wazuh.core.cluster.worker.manager_reload') as reload_mock:
+        await worker_handler.follow_master_vulnerability_detection()
+
+    # The master's value is kept for the scanner's next start either way.
+    assert worker.read_text(path) == 'no'
+    assert status_mock.call_count == 1
+    reload_mock.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_worker_handler_follow_master_vd_a_refused_reload_is_tried_again(event_loop, tmp_path):
+    """A reload request that failed is not a reload: no record of it stays, so the next connection asks again."""
+    worker_handler, path = get_following_worker_handler(event_loop, tmp_path, b'no')
+
+    with patch('wazuh.core.cluster.worker.MASTER_VD_ENABLED_PATH', path), \
+            patch('wazuh.core.cluster.worker.MASTER_VD_RELOADED_PATH', path + '.reloaded'), \
+            patch('wazuh.core.cluster.worker.local_vulnerability_detection_enabled', return_value=True), \
+            patch('wazuh.core.cluster.worker.manager_reload',
+                  side_effect=exception.WazuhInternalError(1014)) as reload_mock, \
+            patch.object(logging.getLogger('wazuh'), 'error') as error_mock:
+        await worker_handler.follow_master_vulnerability_detection()
+
+    reload_mock.assert_called_once_with()
+    assert not os.path.exists(path + '.reloaded')
+    error_mock.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_worker_handler_follow_master_vd_never_raises(event_loop, tmp_path):
+    """The tasks of a connection are gathered: an exception here would close the connection to the master."""
+    worker_handler, path = get_following_worker_handler(event_loop, tmp_path, b'no')
+    worker_handler.send_request = AsyncMock(side_effect=exception.WazuhClusterError(3020))
+
+    with patch('wazuh.core.cluster.worker.MASTER_VD_ENABLED_PATH', path), \
+            patch('wazuh.core.cluster.worker.manager_reload') as reload_mock, \
+            patch.object(logging.getLogger('wazuh'), 'error') as error_mock:
+        await worker_handler.follow_master_vulnerability_detection()
+
+    assert not os.path.exists(path)
+    reload_mock.assert_not_called()
+    error_mock.assert_called_once()
+
+
+@pytest.mark.parametrize('status, expected', [({'enabled': False}, False), ({'enabled': True}, True), ({}, True)])
+def test_local_vulnerability_detection_enabled(status, expected):
+    """The scanner's own answer; one that does not say is enabled, as every reader of that field has it."""
+    with patch('wazuh.core.cluster.worker.VdHTTPClient') as client_mock:
+        client_mock.return_value.get_status.return_value = status
+        assert worker.local_vulnerability_detection_enabled() is expected
+        client_mock.return_value.close.assert_called_once_with()
 
 
 @pytest.mark.asyncio

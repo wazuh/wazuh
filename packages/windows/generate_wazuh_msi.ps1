@@ -8,6 +8,9 @@ param (
     [string]$SIGN_TOOLS_PATH = "",
     [string]$CERTIFICATE_PATH = "",
     [string]$CERTIFICATE_PASSWORD = "",
+    [string]$ALLOCATOR = "no",
+    [ValidateSet("all", "symbols", "msi")]
+    [string]$Stage = "all",
     [switch]$help
     )
 
@@ -26,7 +29,10 @@ if(($help.isPresent)) {
         4. SIGN_TOOLS_PATH: sign tools path.
         5. CERTIFICATE_PATH: Path to the .pfx certificate file.
         6. CERTIFICATE_PASSWORD: Password for the .pfx certificate file.
-
+        7. ALLOCATOR: yes or no. By default 'yes'.
+        8. Stage: all, symbols or msi. By default 'all'. Use 'symbols' to only extract debug
+           symbols (e.g. to sign binaries externally in between) and 'msi' to only build the
+           MSI afterwards, instead of running both in the same call.
     USAGE:
 
         * WAZUH:
@@ -70,7 +76,6 @@ function BuildWazuhMsi(){
         # Define files to sign
         $filesToSign = @(
             "..\build\bin\*.exe",
-            ".\InstallerScripts.vbs",
             "..\build\bin\*.dll",
             "..\build\lib\*.dll"
         )
@@ -114,7 +119,11 @@ function ExtractDebugSymbols(){
 		$procArgs += $file.BaseName
 		$procArgs += ".pdb"
 
-		$processes += Start-Process -FilePath "cv2pdb.exe" -ArgumentList $procArgs -WindowStyle Hidden -PassThru
+        if($ALLOCATOR -eq "no") {
+		    $processes += Start-Process -FilePath ".\cv2pdb.exe" -ArgumentList $procArgs -NoNewWindow -PassThru
+        } else {
+            $processes += Start-Process -FilePath "cv2pdb.exe" -ArgumentList $procArgs -NoNewWindow -PassThru
+        }
 	}
 
   Write-Host "Waiting for processes to finish"
@@ -135,5 +144,8 @@ function ExtractDebugSymbols(){
 # MAIN
 ############################
 
-ExtractDebugSymbols
-BuildWazuhMsi
+switch ($Stage) {
+    "symbols" { ExtractDebugSymbols }
+    "msi"     { BuildWazuhMsi }
+    default   { ExtractDebugSymbols; BuildWazuhMsi }
+}

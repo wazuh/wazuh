@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -30,6 +30,7 @@ typedef struct _alert_data {
     int srcport;
     char *dstip;
     int dstport;
+    char *srcuser;
     char *user;
     char *filename;
     char *old_md5;

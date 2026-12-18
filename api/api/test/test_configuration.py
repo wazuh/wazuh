@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -13,8 +13,8 @@ from api import configuration, api_exception
 custom_api_configuration = {
     "host": ["0.0.0.0", "::"],
     "port": 55000,
-    "drop_privileges": True,
     "max_upload_size": 10485760,
+    "auth_context_max_payload_size": 65536,
     "authentication_pool_size": 2,
     "https": {
         "enabled": True,
@@ -22,7 +22,7 @@ custom_api_configuration = {
         "cert": "manager.crt",
         "use_ca": False,
         "ca": "rootCA.pem",
-        "ssl_ciphers": ""
+        "ssl_ciphers": "ECDHE+AESGCM:!kRSA"
     },
     "logs": {
         "level": "info",
@@ -84,11 +84,13 @@ def test_read_configuration(mock_open, mock_exists, read_config):
         config = configuration.read_yaml_config()
         # Currently we only add SSL path to HTTPS options
         for section, subsection in [('https', 'key'), ('https', 'cert'), ('https', 'ca')]:
-            config[section][subsection] = config[section][subsection].replace(f'{api.constants.API_SSL_PATH}/', '')
+            config[section][subsection] = config[section][subsection].replace(f'{api.constants.CERTS_PATH}/', '')
 
-        # SSL paths (key, cert, ca) must preserve their original case
+        # SSL paths (key, cert, ca) and the OpenSSL cipher list must preserve their original case
         if 'https' in read_config and 'ca' in read_config['https']:
             assert config['https']['ca'] == read_config['https']['ca']
+        if 'https' in read_config and 'ssl_ciphers' in read_config['https']:
+            assert config['https']['ssl_ciphers'] == read_config['https']['ssl_ciphers']
 
         check_config_values(config, {}, read_config)
 
@@ -100,8 +102,11 @@ def test_read_configuration(mock_open, mock_exists, read_config):
     {'invalid_key': 'value'},
     {'host': 1234},
     {'port': 'invalid_type'},
-    {'drop_privileges': 'invalid_type'},
+    {'drop_privileges': True},  # removed in 5.0: only -r keeps root
     {'max_upload_size': 'invalid_type'},
+    {'auth_context_max_payload_size': 'invalid_type'},
+    {'auth_context_max_payload_size': 0},
+    {'auth_context_max_payload_size': 2097152},
     {'authentication_pool_size': 'invalid_type'},
     {'authentication_pool_size': 0},
     {'authentication_pool_size': 100},
@@ -118,6 +123,7 @@ def test_read_configuration(mock_open, mock_exists, read_config):
     {'logs': {'invalid_subkey': 'value'}},
     {'cors': {'enabled': 'invalid_type'}},
     {'cors': {'source_route': 12345}},
+    {'cors': {'source_route': [12345]}},
     {'cors': {'expose_headers': 12345}},
     {'cors': {'allow_headers': 12345}},
     {'cors': {'allow_credentials': 12345}},
@@ -142,6 +148,18 @@ def test_read_wrong_configuration(mock_exists, config):
                 configuration.read_yaml_config()
 
 
+def test_read_wrong_configuration_names_the_file(tmp_path):
+    """Error 2000 names the file that was read, not a placeholder."""
+    config_file = tmp_path / 'my-api.yaml'
+    config_file.write_text('invalid_option: 1\n')
+
+    with pytest.raises(api_exception.APIError, match=r'\b2000\b') as exc_info:
+        configuration.read_yaml_config(config_file=str(config_file))
+
+    assert f'({config_file})' in str(exc_info.value)
+    assert 'WAZUH_PATH' not in str(exc_info.value)
+
+
 @pytest.mark.parametrize('config, expected_msg', [
     ({}, False),
     ({'cache': {}}, False),
@@ -155,27 +173,6 @@ def test_read_cache_configuration(mock_exists, config, expected_msg):
             patch('builtins.open'):
         m.return_value = config
         configuration.read_yaml_config()
-
-@patch('os.chmod')
-@patch('builtins.open')
-def test_generate_private_key(mock_open, mock_chmod):
-    """Verify that genetare_private_key returns expected key and 'open' method is called with expected parameters"""
-    result_key = configuration.generate_private_key('test_path.crt', 65537, 2048)
-
-    assert result_key.key_size == 2048
-    mock_open.assert_called_once_with('test_path.crt', 'wb')
-    mock_chmod.assert_called_once()
-
-
-@patch('os.chmod')
-@patch('builtins.open')
-def test_generate_self_signed_certificate(mock_open, mock_chmod):
-    """Verify that genetare_private_key returns expected key and 'open' method is called with expected parameters"""
-    result_key = configuration.generate_private_key('test_path.crt', 65537, 2048)
-    configuration.generate_self_signed_certificate(result_key, 'test_path.crt')
-
-    assert mock_open.call_count == 2, 'Not expected number of calls'
-    assert mock_chmod.call_count == 2, 'Not expected number of calls'
 
 
 def test_fill_dict():

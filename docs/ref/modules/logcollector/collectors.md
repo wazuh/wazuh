@@ -32,7 +32,7 @@ The `<location>` field supports static paths, date-based patterns (`strftime` fo
 
 ## json — JSON log files
 
-Reads JSON-encoded log files one line at a time. Each line must be a valid JSON object; lines that fail to parse are silently discarded. If `<labels>` are configured, they are injected into each JSON object before the event is forwarded.
+Reads JSON-encoded log files one line at a time. Each line must be a valid JSON object; any other line, whether it fails to parse or is valid JSON that is not an object (an array or a scalar), is discarded and only logged at debug level 1 (`is not a JSON object`). A line that starts with a JSON object followed by other text is not discarded: the object is forwarded and the rest of the line is dropped without any log. If `<label>` elements are configured, they are added to each JSON object before the event is forwarded, without overwriting a field the event already carries; see [`label`](configuration.md#label) for the rules.
 
 ```xml
 <localfile>
@@ -95,8 +95,8 @@ Key differences from the previous format:
 
 This change standardizes event data for downstream processing and makes forwarded events directly comparable to native Windows Event Viewer exports.
 
-!!! note
-    This change applies to **Windows agents only**. The `<log_format>eventchannel</log_format>` configuration is unchanged.
+> [!NOTE]
+> This change applies to **Windows agents only**. The `<log_format>eventchannel</log_format>` configuration is unchanged.
 
 ---
 
@@ -111,8 +111,8 @@ Collects events from the Windows Event Log using the `OpenEventLog` / `ReadEvent
 </localfile>
 ```
 
-!!! note
-    For Windows Vista and later, prefer `eventchannel` — it provides access to additional channels and richer event metadata.
+> [!NOTE]
+> For Windows Vista and later, prefer `eventchannel`: it provides access to additional channels and richer event metadata.
 
 ---
 
@@ -128,7 +128,7 @@ Collects events from the macOS Unified Logging System (ULS) using the `log` CLI.
 </localfile>
 ```
 
-The `<query>` attribute `type` accepts a comma-separated list of `activity`, `log`, and `trace`. The `level` attribute sets the minimum log level (`default`, `info`, `debug`). See [Configuration](configuration.md#macos) for predicate syntax and filtering examples.
+The `<query>` attribute `type` accepts a comma-separated list of `activity`, `log`, and `trace`. The `level` attribute sets the minimum log level (`default`, `info`, `debug`). See [Configuration](configuration.md#macos-unified-logging-system) for predicate syntax and filtering examples.
 
 ---
 
@@ -143,3 +143,7 @@ Collects entries from the Linux systemd journal. Entries can be filtered by jour
   <filter field="SYSLOG_IDENTIFIER">^sshd$</filter>
 </localfile>
 ```
+
+On Linux hosts with `journalctl`, the agent installation adds a `journald` block with no `<filter>`, so the whole journal is read. The plain syslog files whose events are also in the journal (`/var/log/messages`, `/var/log/auth.log`, `/var/log/secure`, `/var/log/syslog`, `/var/log/kern.log` and the mail logs) are then left out of the default configuration.
+
+When several `journald` blocks are configured, they are merged into one reader that keeps an entry if it matches the filters of any block. A block with no filter does not add to that set: once any block has a filter, only the entries that match some filter are read. Adding a block with a filter therefore stops the default block from reading the whole journal.

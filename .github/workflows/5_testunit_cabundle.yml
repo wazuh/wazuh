@@ -1,0 +1,179 @@
+name: 5.X - CA bundle - Unit tests
+
+on:
+  pull_request:
+    types: [synchronize, opened, reopened, ready_for_review]
+    paths:
+      - ".github/workflows/5_testunit_cabundle.yml"
+      # ca_bundle_utest links only ca_bundle + gtest + the vendored `crypto` (target_link_libraries in
+      # test/CMakeLists.txt and CMakeLists.txt): the module is its whole in-tree source closure.
+      - "src/shared_modules/ca_bundle/**"
+      # Configure path: build_target_cpp configures src/ as one tree -- src/CMakeLists.txt (registers
+      # this module with add_subdirectory(shared_modules/ca_bundle), includes src/cmake/*.cmake by
+      # include(WazuhRpath)/include(WazuhJemalloc), reads VERSION.json into VERSION_JSON) and
+      # src/external/CMakeLists.txt, which defines the `crypto` alias this library links and includes
+      # src/cmake/WazuhExternalFlags.cmake.
+      - "src/CMakeLists.txt"
+      - "src/cmake/**"
+      - "src/external/CMakeLists.txt"
+      - "VERSION.json"
+      # build_external_deps runs `make deps`/`make build-external` (src/Makefile, which includes
+      # deps.lock.mk; its ref list comes from tools/get_git_refs.sh, GIT_REFS_LIST in src/Makefile) and
+      # builds the http-request submodule (its "Build http-request" step, also configured by
+      # add_subdirectory(shared_modules/http-request) in src/CMakeLists.txt). A submodule bump changes
+      # only the gitlink path, which `http-request/**` would never match.
+      # Not listed on purpose: the action's other standalone build (utils/flatbuffers). No target built
+      # here links or includes its output, and a change that breaks it is caught on its own PR by
+      # 5_testunit_shared_modules_utils.yml, which fires on that tree and runs this same action.
+      - "src/Makefile"
+      - "src/deps.lock.mk"
+      - "tools/get_git_refs.sh"
+      - "src/shared_modules/http-request"
+      # Result-affecting actions this workflow executes (reinstall_cmake runs the devContainer script,
+      # from the run step of reinstall_cmake/action.yml). upload_s3_artifact is left out on purpose: coverage_cpp calls
+      # it with continue-on-error (its "Uploading coverage report" step), so it can only report, and the
+      # agent package and -rtr lanes exercise it on PRs.
+      - ".github/actions/build_external_deps/**"
+      - ".github/actions/build_target_cpp/**"
+      - ".github/actions/coverage_cpp/**"
+      - ".github/actions/test_cpp/**"
+      - ".github/actions/reinstall_cmake/**"
+      - "tools/devContainer/reinstall-cmake.sh"
+      - ".github/actions/setup-sccache/**"
+      # Prose: no build or test reads it.
+      - "!src/shared_modules/ca_bundle/README.md"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  cabundle-modules:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Cancel previous runs
+        uses: fkirc/skip-duplicate-actions@v5.3.2
+        with:
+          cancel_others: 'true'
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          skip_after_successful_duplicate: 'false'
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install a compatible CMake
+        uses: ./.github/actions/reinstall_cmake
+      # Compilation cache (issue 38139). Skipped on fork PRs (no credentials).
+      - name: "Configure AWS credentials for the compilation cache"
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws-region: ${{ secrets.CI_AWS_REGION }}
+          role-duration-seconds: 7200
+      - name: "Set up sccache"
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/setup-sccache
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          region: ${{ secrets.CI_AWS_REGION }}
+          key-prefix: sccache/5.0.0
+
+      # Mandatory: the library links the vendored libcrypto (`crypto`), and the test target links
+      # gtest from src/external/googletest/lib, both produced by this action.
+      - name: Project dependencies
+        uses: ./.github/actions/build_external_deps
+
+      # No -DTARGET is passed, so IS_AGENT stays FALSE and the server-only branch that owns
+      # add_subdirectory(shared_modules/ca_bundle) is the one configured.
+      - name: CA bundle - Build tests
+        uses: ./.github/actions/build_target_cpp
+        with:
+          target: "ca_bundle_utest"
+          test: "true"
+          asan: "false"
+
+      # `ca_bundle` is the module-wide ctest label: it selects the GTest.
+      #
+      # Valgrind is off: this leg never had a working valgrind run (test_cpp used to wrap only the
+      # ctest driver; its branch now traces the test binaries, but turning it on needs a trial run).
+      # The ASAN job below is the memory gate.
+      - name: CA bundle - Run tests
+        uses: ./.github/actions/test_cpp
+        with:
+          valgrind: "false"
+          target: "ca_bundle"
+          allowed_skips: "0"
+
+      # Coverage is reported, not gated (threshold 0): the point of this workflow is that the suites
+      # run at all, which they did not before. The lcov report is uploaded as an artifact so the team
+      # can pin a real floor once the number has a history.
+      - name: CA bundle - Coverage
+        uses: ./.github/actions/coverage_cpp
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/shared_modules/ca_bundle
+          test_directory: src/shared_modules/ca_bundle
+          id: ca_bundle
+          threshold: "0"
+          validate_function_coverage: "false"
+      - name: "Compilation cache statistics"
+        if: always()
+        run: sccache --show-stats 2>/dev/null | grep -viE "cache location|bucket" || true
+
+  cabundle-asan:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install a compatible CMake
+        uses: ./.github/actions/reinstall_cmake
+      # Compilation cache (issue 38139). Skipped on fork PRs (no credentials).
+      - name: "Configure AWS credentials for the compilation cache"
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws-region: ${{ secrets.CI_AWS_REGION }}
+          role-duration-seconds: 7200
+      - name: "Set up sccache"
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: ./.github/actions/setup-sccache
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          region: ${{ secrets.CI_AWS_REGION }}
+          key-prefix: sccache/5.0.0
+
+      - name: Project dependencies
+        uses: ./.github/actions/build_external_deps
+
+      - name: CA bundle - Build tests
+        uses: ./.github/actions/build_target_cpp
+        with:
+          target: "ca_bundle_utest"
+          test: "true"
+          asan: "true"
+
+      # This job is not a redundant second run: build_target_cpp's asan mode compiles with
+      # -fsanitize=address,undefined,leak. Only the GTest label is selected here.
+      - name: CA bundle - Run tests
+        uses: ./.github/actions/test_cpp
+        with:
+          target: "ca_bundle_utest"
+          allowed_skips: "0"
+          valgrind: "false"

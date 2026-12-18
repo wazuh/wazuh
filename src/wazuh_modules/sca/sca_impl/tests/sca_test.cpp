@@ -3,6 +3,7 @@
 
 #include <sca.h>
 #include <sca_impl.hpp>
+#include <metadata_provider.h>
 
 #include <dbsync.hpp>
 #include <isca_policy.hpp>
@@ -17,6 +18,7 @@
 #include <atomic>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -27,9 +29,21 @@ class ScaTest : public ::testing::Test
         {
             m_logOutput.clear();
 
+            // #38601: syncModule() now asks the shared-memory provider for this agent's id, and
+            // that provider is a file at a path relative to the working directory. Resetting it
+            // is not enough on its own: sca_recovery_test publishes agent id "001" into the very
+            // same file from its own SetUp, so under a parallel ctest that write can land after
+            // this reset and put these cases on the identity-changed branch, which nothing here
+            // scripts. Own directory per binary, like sca_identity_test.
+            std::filesystem::create_directories("sca_test_workdir/var/run");
+            std::filesystem::current_path("sca_test_workdir");
+            metadata_provider_reset();
+
             // Set up the logging callback to avoid "Log callback not set" errors
+            // Cases log from a worker thread (pause(), Run()) while the main thread calls Stop().
             LoggingHelper::setLogCallback([this](const modules_log_level_t /* level */, const char* log)
             {
+                std::lock_guard<std::mutex> lock(m_logMutex);
                 m_logOutput += log;
                 m_logOutput += "\n";
             });
@@ -38,9 +52,17 @@ class ScaTest : public ::testing::Test
             m_sca = std::make_shared<SecurityConfigurationAssessment>("test_path", m_mockDBSync);
         }
 
+        void TearDown() override
+        {
+            // Back out of the per-binary directory entered in SetUp.
+            std::filesystem::current_path("..");
+        }
+
+        // Declared before m_sca so they outlive it: its teardown can still log.
+        std::mutex m_logMutex;
+        std::string m_logOutput;
         std::shared_ptr<IDBSync> m_mockDBSync = nullptr;
         std::shared_ptr<SecurityConfigurationAssessment> m_sca = nullptr;
-        std::string m_logOutput;
 };
 
 namespace
@@ -555,6 +577,259 @@ TEST_F(ScaTest, Run_WithPausedState_SkipsScanIteration)
     EXPECT_NE(m_logOutput.find("SCA module running"), std::string::npos);
 }
 
+// issue 38428: a first scan that silently never ran used to have no
+// persisted trace, so a skipped scan_on_start scan waited a full
+// m_scanInterval before the next attempt. first_scan_completed (in-memory
+// mirror: m_firstScanCompleted) closes that: false until a scan genuinely
+// finishes, true from then on -- checked by Run() to force an immediate
+// retry instead of waiting out the interval.
+TEST_F(ScaTest, Run_SetsFirstScanCompletedAfterFirstSuccessfulScan)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockFileSystem = std::make_shared<MockFileSystemWrapper>();
+    auto scaMock = std::make_shared<SCAMock>(mockDBSync, mockFileSystem);
+
+    std::vector<sca::PolicyData> policyData = {{"test_policy.yaml", true, false}};
+
+    EXPECT_CALL(*mockFileSystem, exists(::testing::_))
+    .WillRepeatedly(::testing::Return(true));
+
+    EXPECT_CALL(*mockDBSync, selectRows(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Invoke([](const nlohmann::json&,
+                                         std::function<void(ReturnTypeCallback, const nlohmann::json&)> callback)
+    {
+        nlohmann::json result = {{"count", 0}};
+        callback(SELECTED, result);
+    }));
+
+    EXPECT_CALL(*mockDBSync, handle())
+    .WillRepeatedly(::testing::Return(nullptr));
+    EXPECT_CALL(*mockDBSync, syncRow(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Return());
+
+    auto yamlToJsonFunc = [](const std::string&) -> nlohmann::json
+    {
+        nlohmann::json result;
+        result["variables"] = {{"$test_var", "/etc"}};
+        result["policy"] = {{"id", "test_policy"}, {"name", "Test Policy"}};
+        result["checks"] = nlohmann::json::array({
+            {   {"id", "check1"}, {"title", "Test Check"}, {"condition", "all"},
+                {"rules", nlohmann::json::array({"f:$test_var/passwd exists"})}
+            }
+        });
+        return result;
+    };
+
+    ASSERT_FALSE(scaMock->getFirstScanCompletedForTest());
+
+    scaMock->Setup(true, true, std::chrono::seconds(100), 30, false, policyData, yamlToJsonFunc);
+
+    std::thread runThread([&scaMock]()
+    {
+        scaMock->Run();
+    });
+
+    // Give the scan_on_start scan time to actually complete.
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+
+    scaMock->Stop();
+    runThread.join();
+
+    EXPECT_NE(m_logOutput.find("Scan ended."), std::string::npos);
+    EXPECT_TRUE(scaMock->getFirstScanCompletedForTest());
+}
+
+// A check that throws while it is evaluated or reported must not stop the rest of its policy, the other
+// policies nor the scan loop: before, the exception reached sca_start() and the whole module (periodic scans and
+// synchronization) stopped.
+TEST_F(ScaTest, Run_CheckThatThrowsDoesNotStopTheScan)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockFileSystem = std::make_shared<MockFileSystemWrapper>();
+    auto scaMock = std::make_shared<SCAMock>(mockDBSync, mockFileSystem);
+
+    std::vector<sca::PolicyData> policyData = {{"failing_policy.yaml", true, false}, {"next_policy.yaml", true, false}};
+
+    EXPECT_CALL(*mockFileSystem, exists(::testing::_))
+    .WillRepeatedly(::testing::Return(true));
+
+    std::atomic<bool> samePolicyCheckReached {false};
+    std::atomic<bool> nextPolicyReached {false};
+
+    // Reporting the first check throws, as any unexpected error while a check is handled would.
+    EXPECT_CALL(*mockDBSync, selectRows(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Invoke([&samePolicyCheckReached, &nextPolicyReached](const nlohmann::json & query,
+                                                                                    std::function<void(ReturnTypeCallback, const nlohmann::json&)> callback)
+    {
+        const auto queryText = query.dump();
+
+        if (queryText.find("id = 'failing_check'") != std::string::npos)
+        {
+            throw std::runtime_error("unexpected failure");
+        }
+
+        if (queryText.find("id = 'second_check'") != std::string::npos)
+        {
+            samePolicyCheckReached = true;
+        }
+
+        if (queryText.find("id = 'next_check'") != std::string::npos)
+        {
+            nextPolicyReached = true;
+        }
+
+        nlohmann::json result = {{"count", 0}};
+        callback(SELECTED, result);
+    }));
+
+    EXPECT_CALL(*mockDBSync, handle())
+    .WillRepeatedly(::testing::Return(nullptr));
+    EXPECT_CALL(*mockDBSync, syncRow(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Return());
+
+    auto yamlToJsonFunc = [](const std::string & path) -> nlohmann::json
+    {
+        const auto makeCheck = [](const std::string & id)
+        {
+            return nlohmann::json {{"id", id}, {"title", "Test Check"}, {"condition", "all"},
+                {"rules", nlohmann::json::array({"f:/etc/passwd exists"})}};
+        };
+
+        nlohmann::json result;
+
+        if (path.find("failing_policy") != std::string::npos)
+        {
+            result["policy"] = {{"id", "failing_policy"}, {"name", "Test Policy"}};
+            result["checks"] = nlohmann::json::array({makeCheck("failing_check"), makeCheck("second_check")});
+        }
+        else
+        {
+            result["policy"] = {{"id", "next_policy"}, {"name", "Test Policy"}};
+            result["checks"] = nlohmann::json::array({makeCheck("next_check")});
+        }
+
+        return result;
+    };
+
+    scaMock->Setup(true, true, std::chrono::seconds(100), 30, false, policyData, yamlToJsonFunc);
+
+    std::thread runThread([&scaMock]()
+    {
+        scaMock->Run();
+    });
+
+    // Wait for the scan to complete instead of a fixed delay, so a slow runner does not fail the test.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+
+    while (!scaMock->getFirstScanCompletedForTest() && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    scaMock->Stop();
+    runThread.join();
+
+    EXPECT_NE(m_logOutput.find("Failed to evaluate check 'failing_check' of policy 'failing_policy'. Skipping it. "
+                               "Error: unexpected failure"),
+              std::string::npos);
+    EXPECT_TRUE(samePolicyCheckReached);
+    EXPECT_TRUE(nextPolicyReached);
+    EXPECT_NE(m_logOutput.find("Scan ended."), std::string::npos);
+    EXPECT_TRUE(scaMock->getFirstScanCompletedForTest());
+}
+
+// issue 38428: first_scan_completed is write-once for the installation's whole
+// lifetime, so on an agent already past its first-ever scan it must NOT be
+// the thing that decides whether a scan_on_start retry is still owed --
+// otherwise a scan interrupted by a pause on such an agent would silently
+// wait out the full m_scanInterval instead of retrying once resumed. This
+// simulates that agent by driving Run() to completion once first (so
+// first_scan_completed is already true, as on a long-lived agent), then
+// calling Run() again -- as a fresh restart would -- and pausing before that
+// second scan_on_start attempt can complete.
+TEST_F(ScaTest, Run_RetriesScanOnStartAfterPauseEvenPastFirstScan)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockFileSystem = std::make_shared<MockFileSystemWrapper>();
+    auto scaMock = std::make_shared<SCAMock>(mockDBSync, mockFileSystem);
+
+    std::vector<sca::PolicyData> policyData = {{"test_policy.yaml", true, false}};
+
+    EXPECT_CALL(*mockFileSystem, exists(::testing::_))
+    .WillRepeatedly(::testing::Return(true));
+
+    EXPECT_CALL(*mockDBSync, selectRows(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Invoke([](const nlohmann::json&,
+                                         std::function<void(ReturnTypeCallback, const nlohmann::json&)> callback)
+    {
+        nlohmann::json result = {{"count", 0}};
+        callback(SELECTED, result);
+    }));
+
+    EXPECT_CALL(*mockDBSync, handle())
+    .WillRepeatedly(::testing::Return(nullptr));
+    EXPECT_CALL(*mockDBSync, syncRow(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Return());
+
+    auto yamlToJsonFunc = [](const std::string&) -> nlohmann::json
+    {
+        nlohmann::json result;
+        result["variables"] = {{"$test_var", "/etc"}};
+        result["policy"] = {{"id", "test_policy"}, {"name", "Test Policy"}};
+        result["checks"] = nlohmann::json::array({
+            {   {"id", "check1"}, {"title", "Test Check"}, {"condition", "all"},
+                {"rules", nlohmann::json::array({"f:$test_var/passwd exists"})}
+            }
+        });
+        return result;
+    };
+
+    // Long interval: if the retry-after-pause guard is broken, the second scan
+    // would only happen after this interval elapses, which this test's window
+    // will not reach -- turning the bug into a reliable failure, not a flake.
+    scaMock->Setup(true, true, std::chrono::seconds(100), 30, false, policyData, yamlToJsonFunc);
+
+    // First Run(): let scan_on_start complete normally so first_scan_completed
+    // becomes true, matching an agent well past its first-ever scan.
+    {
+        std::thread runThread([&scaMock]()
+        {
+            scaMock->Run();
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        scaMock->Stop();
+        runThread.join();
+    }
+    ASSERT_TRUE(scaMock->getFirstScanCompletedForTest());
+
+    // Second Run(): simulates a fresh restart (Run() resets m_keepRunning and
+    // its local firstScan). Pause *before* starting this Run() call at all --
+    // pause() blocks until any in-progress scan/sync clears, which is
+    // immediately true here since the first Run() already fully stopped -- so
+    // the very first loop iteration is guaranteed to see m_paused already set,
+    // deterministically landing the pause before this scan_on_start attempt
+    // can do any work (racing it via a sleep_for() after starting the thread
+    // is not reliable: the mocked scan below can complete in far under a
+    // millisecond, so a real interruption-before-completion is not
+    // guaranteed to be observed).
+    m_logOutput.clear();
+    scaMock->pause();
+    std::thread runThread2([&scaMock]()
+    {
+        scaMock->Run();
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    scaMock->resume();
+
+    // Give the retried scan_on_start scan time to actually complete.
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    scaMock->Stop();
+    runThread2.join();
+
+    EXPECT_NE(m_logOutput.find("Scan started."), std::string::npos);
+    EXPECT_NE(m_logOutput.find("Scan ended."), std::string::npos);
+}
+
 TEST_F(ScaTest, SyncModule_PerformsInitialFullSnapshotBeforeFirstSync)
 {
     const auto dbPath = makeTempPath();
@@ -598,32 +873,99 @@ TEST_F(ScaTest, SyncModule_PerformsInitialFullSnapshotBeforeFirstSync)
         {"sync", 1}
     });
 
-    EXPECT_CALL(*mockSyncProtocol, clearInMemoryData())
-    .Times(1);
-    EXPECT_CALL(*mockSyncProtocol, persistDifferenceInMemory(testing::_, Operation::CREATE, SCA_SYNC_INDEX, testing::_, 7))
+    EXPECT_CALL(*mockSyncProtocol, notifyDataClean(testing::_, Option::SYNC, true))
+    .WillOnce(testing::Return(SyncModuleResult{true}));
+    EXPECT_CALL(*mockSyncProtocol, persistDifference(testing::_, Operation::CREATE, SCA_SYNC_INDEX, testing::_, 7, false))
     .WillOnce(testing::Invoke([](const std::string&,
                                  Operation,
                                  const std::string&,
                                  const std::string & data,
-                                 uint64_t)
+                                 uint64_t,
+                                 bool)
     {
         const auto payload = nlohmann::json::parse(data);
         EXPECT_EQ(payload["check"]["id"], "check-1");
         EXPECT_EQ(payload["check"]["result"], "Not applicable");
         EXPECT_EQ(payload["policy"]["id"], "policy-1");
     }));
-    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::FULL, Option::SYNC))
-    .WillOnce(testing::Return(SyncModuleResult{true}));
     EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
-    .Times(0);
-    EXPECT_CALL(*mockSyncProtocol, persistDifference(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
-    .Times(0);
+    .WillOnce(testing::Return(SyncModuleResult{true}));
 
     EXPECT_TRUE(scaMock.syncModule(Mode::DELTA));
 
     const auto response = nlohmann::json::parse(scaMock.query(R"({"command":"get_first_sync_completed"})"));
     EXPECT_EQ(response["error"], 0);
     EXPECT_EQ(response["data"]["first_sync_completed"], 1);
+
+    dbSync->closeAndDeleteDatabase();
+}
+
+TEST_F(ScaTest, SyncModule_SnapshotKeepsGoingWhenAReasonCannotBeSerialized)
+{
+    const auto dbPath = makeTempPath();
+    auto dbSync = std::make_shared<DBSync>(
+                      HostType::AGENT,
+                      DbEngineType::SQLITE3,
+                      dbPath,
+                      kCreateStatement,
+                      DbManagement::PERSISTENT);
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(dbSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+
+    insertRow(dbSync, "sca_policy",
+    {
+        {"id", "policy-1"},
+        {"name", "Policy 1"},
+        {"file", "policy.yml"},
+        {"description", "Policy description"},
+        {"refs", "https://example.com"}
+    });
+
+    const auto check = [](const std::string & id, const std::string & reason)
+    {
+        return nlohmann::json
+        {
+            {"checksum", "abc123"},
+            {"id", id},
+            {"policy_id", "policy-1"},
+            {"name", "Check " + id},
+            {"result", "Not applicable"},
+            {"reason", reason},
+            {"condition", "all"},
+            {"compliance", "[]"},
+            {"mitre", "[]"},
+            {"rules", "f:/tmp exists"},
+            {"regex_type", "pcre2"},
+            {"version", 7},
+            {"sync", 1}
+        };
+    };
+
+    insertRow(dbSync, "sca_check", check("check-1", "Path '/tmp/\xff\xfe' does not exist"));
+    insertRow(dbSync, "sca_check", check("check-2", "Path '/tmp/other' does not exist"));
+
+    EXPECT_CALL(*mockSyncProtocol, notifyDataClean(testing::_, Option::SYNC, true))
+    .WillOnce(testing::Return(SyncModuleResult{true}));
+
+    std::vector<std::string> persisted;
+    EXPECT_CALL(*mockSyncProtocol, persistDifference(testing::_, Operation::CREATE, SCA_SYNC_INDEX, testing::_, 7, false))
+    .Times(2)
+    .WillRepeatedly(testing::Invoke([&persisted](const std::string&,
+                                                 Operation,
+                                                 const std::string&,
+                                                 const std::string & data,
+                                                 uint64_t,
+                                                 bool)
+    {
+        persisted.push_back(nlohmann::json::parse(data)["check"]["id"].get<std::string>());
+    }));
+    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
+    .WillOnce(testing::Return(SyncModuleResult{true}));
+
+    EXPECT_TRUE(scaMock.syncModule(Mode::DELTA));
+    EXPECT_THAT(persisted, testing::UnorderedElementsAre("check-1", "check-2"));
 
     dbSync->closeAndDeleteDatabase();
 }
@@ -646,11 +988,11 @@ TEST_F(ScaTest, SyncModule_UsesDeltaAfterFirstSyncCompleted)
 
     EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
     .WillOnce(testing::Return(SyncModuleResult{true}));
-    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::FULL, Option::SYNC))
+    // After the first sync, periodic syncs call synchronizeModule() directly and never go
+    // through the snapshot-rebuild path (notifyDataClean + persistDifference per item).
+    EXPECT_CALL(*mockSyncProtocol, notifyDataClean(testing::_, testing::_, testing::_))
     .Times(0);
-    EXPECT_CALL(*mockSyncProtocol, clearInMemoryData())
-    .Times(0);
-    EXPECT_CALL(*mockSyncProtocol, persistDifferenceInMemory(testing::_, testing::_, testing::_, testing::_, testing::_))
+    EXPECT_CALL(*mockSyncProtocol, persistDifference(testing::_, testing::_, testing::_, testing::_, testing::_, testing::_))
     .Times(0);
 
     EXPECT_TRUE(scaMock.syncModule(Mode::DELTA));
@@ -688,7 +1030,9 @@ TEST_F(ScaTest, SyncModule_ManagerNotReadyWithinToleranceLogsDeferred)
     expectFirstSyncCompleted(mockDBSync);
 
     EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
-    .WillOnce(testing::Return(SyncModuleResult{false, "Failed to communicate with the manager.", false, true, 1u}));
+    .WillOnce(testing::Return(SyncModuleResult{.failureReason = "Failed to communicate with the manager.",
+                                               .managerNotReady = true,
+                                               .consecutiveFailures = 1u}));
 
     m_logOutput.clear();
     EXPECT_FALSE(scaMock.syncModule(Mode::DELTA));
@@ -710,6 +1054,166 @@ TEST_F(ScaTest, SyncModule_ManagerNotReadyPastToleranceLogsWarning)
 
     const unsigned int streak = SYNC_MANAGER_NOT_READY_TOLERANCE + 1;
     EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
+    .WillOnce(testing::Return(SyncModuleResult{.failureReason = "Failed to communicate with the manager.",
+                                               .managerNotReady = true,
+                                               .consecutiveFailures = streak}));
+
+    m_logOutput.clear();
+    EXPECT_FALSE(scaMock.syncModule(Mode::DELTA));
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA synchronization failed " + std::to_string(streak) +
+                    " times in a row: Failed to communicate with the manager."));
+}
+
+// While the local sync intake itself isn't reachable yet (streak within tolerance), the periodic
+// sync is reported at INFO as deferred, not as a WARNING (issue #38621).
+TEST_F(ScaTest, SyncModule_LocalTransportUnavailableWithinToleranceLogsDeferred)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+    expectFirstSyncCompleted(mockDBSync);
+
+    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
+    .WillOnce(testing::Return(SyncModuleResult{.failureReason = "Local sync intake is unreachable.",
+                                               .consecutiveFailures = 1u,
+                                               .localTransportUnavailable = true}));
+
+    m_logOutput.clear();
+    EXPECT_FALSE(scaMock.syncModule(Mode::DELTA));
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA synchronization deferred: Local sync intake is unreachable. Will retry next cycle."));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("SCA synchronization failed")));
+}
+
+// Right at the tolerance boundary, still deferred at INFO.
+TEST_F(ScaTest, SyncModule_LocalTransportUnavailableAtToleranceLogsDeferred)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+    expectFirstSyncCompleted(mockDBSync);
+
+    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
+    .WillOnce(testing::Return(SyncModuleResult{.failureReason = "Local sync intake is unreachable.",
+                                               .consecutiveFailures = SYNC_MANAGER_NOT_READY_TOLERANCE,
+                                               .localTransportUnavailable = true}));
+
+    m_logOutput.clear();
+    EXPECT_FALSE(scaMock.syncModule(Mode::DELTA));
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA synchronization deferred: Local sync intake is unreachable. Will retry next cycle."));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("SCA synchronization failed")));
+}
+
+// Past the tolerance the periodic sync escalates to a WARNING that names the streak -- the bug this
+// issue guards against: an unreachable local sync intake must not stay silent forever, but it also
+// must not have been reported this way on the very first failure (see the two tests above).
+TEST_F(ScaTest, SyncModule_LocalTransportUnavailablePastToleranceLogsWarning)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+    expectFirstSyncCompleted(mockDBSync);
+
+    const unsigned int streak = SYNC_MANAGER_NOT_READY_TOLERANCE + 1;
+    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
+    .WillOnce(testing::Return(SyncModuleResult{.failureReason = "Local sync intake is unreachable.",
+                                               .consecutiveFailures = streak,
+                                               .localTransportUnavailable = true}));
+
+    m_logOutput.clear();
+    EXPECT_FALSE(scaMock.syncModule(Mode::DELTA));
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA synchronization failed " + std::to_string(streak) +
+                    " times in a row: Local sync intake is unreachable."));
+}
+
+// When the manager hasn't synchronized this agent's groups yet (most commonly right after
+// enrollment/restart), the periodic sync is reported at INFO as deferred, never as a WARNING --
+// regardless of how many cycles it takes to clear (no escalation, same treatment as `stopped`).
+TEST_F(ScaTest, SyncModule_AwaitingPrerequisiteLogsDeferredNotWarning)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+    expectFirstSyncCompleted(mockDBSync);
+
+    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
+    .WillOnce(testing::Return(SyncModuleResult
+    {
+        .failureReason =
+        "No groups available in metadata. Waiting for the server to synchronize the groups. Cannot proceed with synchronization.",
+        .awaitingPrerequisite = true
+    }));
+
+    m_logOutput.clear();
+    EXPECT_FALSE(scaMock.syncModule(Mode::DELTA));
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA synchronization deferred: No groups available in metadata."));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("SCA synchronization failed")));
+}
+
+// The very first sync after an agent restart clears the manager's index before resending a full
+// snapshot. While the manager is briefly not ready for that DataClean (the common case right after
+// a restart/upgrade), it is reported at INFO as deferred, not as a WARNING -- same tolerance as the
+// periodic path above. (#38579)
+TEST_F(ScaTest, SyncModule_InitialSync_DataCleanManagerNotReadyWithinToleranceLogsDeferred)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+
+    // No "first_sync_completed" row: the module takes the initial full-snapshot path.
+    EXPECT_CALL(*mockDBSync, selectRows(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Return());
+
+    EXPECT_CALL(*mockSyncProtocol, notifyDataClean(::testing::_, Option::SYNC, true))
+    .WillOnce(testing::Return(SyncModuleResult{false, "Failed to communicate with the manager.", false, true, 1u}));
+    EXPECT_CALL(*mockSyncProtocol, persistDifference(::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_, ::testing::_))
+    .Times(0);
+    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(::testing::_, ::testing::_))
+    .Times(0);
+
+    m_logOutput.clear();
+    EXPECT_FALSE(scaMock.syncModule(Mode::DELTA));
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA synchronization deferred: Failed to communicate with the manager. Will retry next cycle."));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("SCA synchronization failed")));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("WARNING")));
+}
+
+// Past the tolerance, a DataClean that keeps failing before the initial sync escalates to a
+// WARNING naming the streak -- same as any other sync failure. (#38579)
+TEST_F(ScaTest, SyncModule_InitialSync_DataCleanManagerNotReadyPastToleranceLogsWarning)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+
+    EXPECT_CALL(*mockDBSync, selectRows(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Return());
+
+    const unsigned int streak = SYNC_MANAGER_NOT_READY_TOLERANCE + 1;
+    EXPECT_CALL(*mockSyncProtocol, notifyDataClean(::testing::_, Option::SYNC, true))
     .WillOnce(testing::Return(SyncModuleResult{false, "Failed to communicate with the manager.", false, true, streak}));
 
     m_logOutput.clear();
@@ -718,6 +1222,144 @@ TEST_F(ScaTest, SyncModule_ManagerNotReadyPastToleranceLogsWarning)
     EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
                     "SCA synchronization failed " + std::to_string(streak) +
                     " times in a row: Failed to communicate with the manager."));
+}
+
+// While the manager is briefly not ready (streak within tolerance), a DataClean failure during
+// recovery is reported at INFO as deferred too, not as an immediate WARNING -- same policy as the
+// periodic sync path, not just the past-tolerance escalation covered below. (#38579)
+TEST_F(ScaTest, PerformRecovery_DataCleanManagerNotReadyWithinToleranceLogsDeferred)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+
+    EXPECT_CALL(*mockDBSync, increaseEachEntryVersion("sca_check"))
+    .Times(1);
+    EXPECT_CALL(*mockDBSync, selectRows(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Return());
+
+    EXPECT_CALL(*mockSyncProtocol, notifyDataClean(::testing::_, Option::SYNC, true))
+    .WillOnce(testing::Return(SyncModuleResult{false, "Failed to communicate with the manager.", false, true, 1u}));
+
+    m_logOutput.clear();
+    EXPECT_EQ(scaMock.callPerformRecovery(), RecoveryOutcome::FAILED);
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA recovery deferred: Failed to communicate with the manager. It will be retried in the next integrity_interval"));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("SCA recovery failed")));
+}
+
+// Once the DataClean went through, the snapshot is already queued, so a failed resend is delivered
+// by the next regular synchronization -- not by the next integrity_interval, which only a recovery
+// that failed before clearing the index waits for.
+TEST_F(ScaTest, PerformRecovery_ResendFailsAfterDataCleanSaysQueuedRowsGoWithNextSync)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+
+    EXPECT_CALL(*mockDBSync, increaseEachEntryVersion("sca_check"))
+    .Times(1);
+    EXPECT_CALL(*mockDBSync, selectRows(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Return());
+
+    EXPECT_CALL(*mockSyncProtocol, notifyDataClean(::testing::_, Option::SYNC, true))
+    .WillOnce(testing::Return(SyncModuleResult{true, "", false, false, 0u}));
+    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, ::testing::_))
+    .WillOnce(testing::Return(SyncModuleResult{false, "Failed to communicate with the manager.", false, true, 1u}));
+
+    m_logOutput.clear();
+    EXPECT_EQ(scaMock.callPerformRecovery(), RecoveryOutcome::QUEUED);
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA recovery deferred: Failed to communicate with the manager. The queued checks will be "
+                    "delivered by the next regular synchronization."));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("next integrity_interval")));
+}
+
+// performRecovery() has no periodic-cycle caller to log its outcome for it (unlike syncModule()),
+// so a DataClean failure during recovery must still be visible on its own -- at the same tolerance
+// level as any other sync failure, not silently dropped. (#38579)
+TEST_F(ScaTest, PerformRecovery_DataCleanManagerNotReadyPastToleranceLogsWarning)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+
+    EXPECT_CALL(*mockDBSync, increaseEachEntryVersion("sca_check"))
+    .Times(1);
+    EXPECT_CALL(*mockDBSync, selectRows(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Return());
+
+    const unsigned int streak = SYNC_MANAGER_NOT_READY_TOLERANCE + 1;
+    EXPECT_CALL(*mockSyncProtocol, notifyDataClean(::testing::_, Option::SYNC, true))
+    .WillOnce(testing::Return(SyncModuleResult{false, "Failed to communicate with the manager.", false, true, streak}));
+
+    m_logOutput.clear();
+    EXPECT_EQ(scaMock.callPerformRecovery(), RecoveryOutcome::FAILED);
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA recovery failed " + std::to_string(streak) +
+                    " times in a row: Failed to communicate with the manager."));
+}
+
+// logSyncFailure() treats localTransportUnavailable the same as managerNotReady (same tolerance,
+// same escalation) -- companion to the ManagerNotReady pair above, covering the local-socket-down
+// case that only became reachable through performRecovery() once it started routing through
+// notifyDataClean(). (#38579)
+TEST_F(ScaTest, PerformRecovery_DataCleanLocalTransportUnavailableWithinToleranceLogsDeferred)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+
+    EXPECT_CALL(*mockDBSync, increaseEachEntryVersion("sca_check"))
+    .Times(1);
+    EXPECT_CALL(*mockDBSync, selectRows(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Return());
+
+    EXPECT_CALL(*mockSyncProtocol, notifyDataClean(::testing::_, Option::SYNC, true))
+    .WillOnce(testing::Return(SyncModuleResult{false, "Failed to reach the sync intake socket.", false, false, 1u, false, true}));
+
+    m_logOutput.clear();
+    EXPECT_EQ(scaMock.callPerformRecovery(), RecoveryOutcome::FAILED);
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA recovery deferred: Failed to reach the sync intake socket. It will be retried in the next integrity_interval"));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("SCA recovery failed")));
+}
+
+TEST_F(ScaTest, PerformRecovery_DataCleanLocalTransportUnavailablePastToleranceLogsWarning)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+    scaMock.pause();
+
+    EXPECT_CALL(*mockDBSync, increaseEachEntryVersion("sca_check"))
+    .Times(1);
+    EXPECT_CALL(*mockDBSync, selectRows(::testing::_, ::testing::_))
+    .WillRepeatedly(::testing::Return());
+
+    const unsigned int streak = SYNC_MANAGER_NOT_READY_TOLERANCE + 1;
+    EXPECT_CALL(*mockSyncProtocol, notifyDataClean(::testing::_, Option::SYNC, true))
+    .WillOnce(testing::Return(SyncModuleResult{false, "Failed to reach the sync intake socket.", false, false, streak, false, true}));
+
+    m_logOutput.clear();
+    EXPECT_EQ(scaMock.callPerformRecovery(), RecoveryOutcome::FAILED);
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA recovery failed " + std::to_string(streak) +
+                    " times in a row: Failed to reach the sync intake socket."));
 }
 
 // A flush that fails while the manager is briefly not ready is reported at INFO as deferred, not as
@@ -730,7 +1372,9 @@ TEST_F(ScaTest, ExecuteFlushSync_ManagerNotReadyWithinToleranceLogsDeferred)
     scaMock.setSyncProtocol(mockSyncProtocol);
 
     EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
-    .WillOnce(testing::Return(SyncModuleResult{false, "Failed to communicate with the manager.", false, true, 1u}));
+    .WillOnce(testing::Return(SyncModuleResult{.failureReason = "Failed to communicate with the manager.",
+                                               .managerNotReady = true,
+                                               .consecutiveFailures = 1u}));
 
     m_logOutput.clear();
     EXPECT_EQ(scaMock.callExecuteFlushSync(), -1);
@@ -750,7 +1394,9 @@ TEST_F(ScaTest, ExecuteFlushSync_ManagerNotReadyPastToleranceLogsWarning)
 
     const unsigned int streak = SYNC_MANAGER_NOT_READY_TOLERANCE + 1;
     EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
-    .WillOnce(testing::Return(SyncModuleResult{false, "Failed to communicate with the manager.", false, true, streak}));
+    .WillOnce(testing::Return(SyncModuleResult{.failureReason = "Failed to communicate with the manager.",
+                                               .managerNotReady = true,
+                                               .consecutiveFailures = streak}));
 
     m_logOutput.clear();
     EXPECT_EQ(scaMock.callExecuteFlushSync(), -1);
@@ -758,6 +1404,30 @@ TEST_F(ScaTest, ExecuteFlushSync_ManagerNotReadyPastToleranceLogsWarning)
     EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
                     "SCA flush failed " + std::to_string(streak) +
                     " times in a row: Failed to communicate with the manager."));
+}
+
+// A flush that hits the same "no groups yet" condition is deferred at INFO too, not ERROR.
+TEST_F(ScaTest, ExecuteFlushSync_AwaitingPrerequisiteLogsDeferredNotError)
+{
+    auto mockDBSync = std::make_shared<MockDBSync>();
+    auto mockSyncProtocol = std::make_shared<MockAgentSyncProtocol>();
+    SCAMock scaMock(mockDBSync, nullptr);
+    scaMock.setSyncProtocol(mockSyncProtocol);
+
+    EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
+    .WillOnce(testing::Return(SyncModuleResult
+    {
+        .failureReason =
+        "No groups available in metadata. Waiting for the server to synchronize the groups. Cannot proceed with synchronization.",
+        .awaitingPrerequisite = true
+    }));
+
+    m_logOutput.clear();
+    EXPECT_EQ(scaMock.callExecuteFlushSync(), -1);
+
+    EXPECT_THAT(m_logOutput, ::testing::HasSubstr(
+                    "SCA flush deferred: No groups available in metadata."));
+    EXPECT_THAT(m_logOutput, ::testing::Not(::testing::HasSubstr("SCA flush failed")));
 }
 
 // A flush failure that is not a manager-not-ready condition keeps the original ERROR.
@@ -769,7 +1439,7 @@ TEST_F(ScaTest, ExecuteFlushSync_GenuineFailureKeepsError)
     scaMock.setSyncProtocol(mockSyncProtocol);
 
     EXPECT_CALL(*mockSyncProtocol, synchronizeModule(Mode::DELTA, Option::SYNC))
-    .WillOnce(testing::Return(SyncModuleResult{false, "Manager sent an unexpected or invalid response.", false, false, 0u}));
+    .WillOnce(testing::Return(SyncModuleResult{.failureReason = "Manager sent an unexpected or invalid response."}));
 
     m_logOutput.clear();
     EXPECT_EQ(scaMock.callExecuteFlushSync(), -1);

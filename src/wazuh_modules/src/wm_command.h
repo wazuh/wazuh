@@ -1,7 +1,6 @@
 /*
  * Wazuh Module for custom command execution
- * Copyright (C) 2015, Wazuh Inc.
- * October 26, 2017.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -44,5 +43,8 @@ int wm_command_read(xml_node **nodes, wmodule *module, int agent_cfg);
 
 // Validate checksums
 int validate_command_checksums(wm_command_t * command, const char * full_path);
+
+// Get the next line-aligned part of text that fits in budget bytes once JSON-escaped
+size_t wm_command_next_part(const char *text, size_t len, size_t start, size_t budget, size_t *part_len, size_t *skipped);
 
 #endif // WM_COMMAND_H

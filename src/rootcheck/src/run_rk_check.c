@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -40,15 +40,25 @@ int notify_rk(int rk_type, const char *msg)
     }
 
 #ifdef OSSECHIDS
-    /* When running in context of OSSEC-HIDS, send problem to the rootcheck queue */
+    /* When running inside the Wazuh daemons, send problem to the rootcheck queue */
     if (SendMSG(rootcheck.queue, msg, ROOTCHECK, ROOTCHECK_MQ) < 0) {
         mtdebug1(ARGV0, QUEUE_SEND);
 
         if ((rootcheck.queue = StartMQPredicated(DEFAULTQUEUE, WRITE, INFINITE_OPENQ_ATTEMPTS, fim_shutdown_process_on)) < 0) {
+            /* The queue is expected to be gone while the agent stops: not a fatal error (1211) */
+            if (fim_shutdown_process_on()) {
+                mtdebug1(ARGV0, "Rootcheck queue unavailable during shutdown. Skipping notification.");
+                return (0);
+            }
             mterror_exit(ARGV0, QUEUE_FATAL, DEFAULTQUEUE);
         }
 
         if (SendMSG(rootcheck.queue, msg, ROOTCHECK, ROOTCHECK_MQ) < 0) {
+            if (fim_shutdown_process_on()) {
+                rootcheck.queue = -1; /* SendMSG() already closed it */
+                mtdebug1(ARGV0, "Rootcheck queue unavailable during shutdown. Skipping notification.");
+                return (0);
+            }
             mterror_exit(ARGV0, QUEUE_FATAL, DEFAULTQUEUE);
         }
     }

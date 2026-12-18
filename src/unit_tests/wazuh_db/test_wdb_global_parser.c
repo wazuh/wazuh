@@ -82,6 +82,49 @@ void test_wdb_parse_global_open_global_fail(void **state)
     assert_int_equal(ret, OS_INVALID);
 }
 
+/* The HTTP routes enter through wdb_global_pre(), not wdb_parse(): they count in the total as well as
+ * in the global target, so getstats' "received" adds up to its breakdown. */
+void test_wdb_global_pre_counts_total_and_global(void **state)
+{
+    (void)state;
+    void *ctx = NULL;
+
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_wdb_open_global, NULL);
+    expect_string(__wrap__mdebug2, formatted_msg, "Couldn't open DB global: queue/db/global.db");
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+
+    assert_null(wdb_global_pre(&ctx));
+    assert_null(ctx);
+}
+
+/* A failed BEGIN must release the pool entry: wdb_global_post() receives no context on that path. */
+void test_wdb_global_pre_begin_fail_leaves_pool(void **state)
+{
+    test_struct_t *data  = (test_struct_t *)*state;
+    void *ctx = NULL;
+
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_wdb_open_global, data->wdb);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+
+    data->wdb->transaction = 0;
+    will_return(__wrap_wdb_begin2, OS_INVALID);
+    expect_string(__wrap__mdebug1, formatted_msg, "Cannot begin transaction");
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    assert_null(wdb_global_pre(&ctx));
+    assert_null(ctx);
+}
+
 void test_wdb_parse_global_no_space(void **state)
 {
     int ret = 0;
@@ -226,6 +269,99 @@ void test_wdb_parse_global_sql_fail(void **state)
     assert_int_equal(ret, OS_INVALID);
 }
 
+/* A successful `global sql`: the expectations every statement below shares. */
+static void expect_global_sql_success(test_struct_t *data, const char *logged, const char *sql)
+{
+    will_return(__wrap_wdb_open_global, data->wdb);
+    expect_string(__wrap__mdebug2, formatted_msg, logged);
+    will_return(__wrap_wdb_exec, cJSON_CreateArray());
+    expect_string(__wrap_wdb_exec, sql, sql);
+
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+    expect_function_call(__wrap_w_inc_global_sql);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_sql_time);
+
+    expect_function_call(__wrap_wdb_pool_leave);
+}
+
+static os_sha1 cached_group_hash = "0123456789abcdef0123456789abcdef01234567";
+
+/* A plain SELECT cannot change agent.group_hash, so the cached global group hash survives it. */
+void test_wdb_parse_global_sql_select_keeps_group_hash_cache(void **state)
+{
+    test_struct_t *data  = (test_struct_t *)*state;
+    char query[OS_BUFFER_SIZE] = "global sql  \tselect group_hash FROM agent";
+    os_sha1 hash = {0};
+
+    wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_WRITE, cached_group_hash);
+    expect_global_sql_success(data, "Global query: sql  \tselect group_hash FROM agent", " \tselect group_hash FROM agent");
+
+    assert_int_equal(wdb_parse(query, data->output, 0), OS_SUCCESS);
+    assert_string_equal(data->output, "ok []");
+    assert_int_equal(wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_READ, hash), OS_SUCCESS);
+    assert_string_equal(hash, cached_group_hash);
+
+    wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_CLEAR, NULL);
+}
+
+/* Any other statement may have changed the groups: the cache is dropped. */
+void test_wdb_parse_global_sql_write_clears_group_hash_cache(void **state)
+{
+    test_struct_t *data  = (test_struct_t *)*state;
+    char query[OS_BUFFER_SIZE] = "global sql UPDATE agent SET group_hash = NULL WHERE id = 1";
+    os_sha1 hash = {0};
+
+    wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_WRITE, cached_group_hash);
+    expect_global_sql_success(data, "Global query: sql UPDATE agent SET group_hash = NULL WHERE id = 1", "UPDATE agent SET group_hash = NULL WHERE id = 1");
+
+    assert_int_equal(wdb_parse(query, data->output, 0), OS_SUCCESS);
+    assert_string_equal(data->output, "ok []");
+    assert_int_equal(wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_READ, hash), OS_INVALID);
+}
+
+/* A failed write is no proof that nothing changed (UPDATE OR FAIL keeps its earlier rows). */
+void test_wdb_parse_global_sql_failed_write_clears_group_hash_cache(void **state)
+{
+    test_struct_t *data  = (test_struct_t *)*state;
+    char query[OS_BUFFER_SIZE] = "global sql DELETE FROM belongs";
+    os_sha1 hash = {0};
+
+    wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_WRITE, cached_group_hash);
+
+    will_return(__wrap_wdb_open_global, data->wdb);
+    expect_string(__wrap_wdb_exec, sql, "DELETE FROM belongs");
+    will_return(__wrap_wdb_exec, NULL);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: sql DELETE FROM belongs");
+    will_return_count(__wrap_sqlite3_errmsg, "ERROR MESSAGE", -1);
+    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot execute SQL query; err database queue/db/global.db: ERROR MESSAGE");
+    expect_string(__wrap__mdebug2, formatted_msg, "Global DB SQL query: DELETE FROM belongs");
+
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+    expect_function_call(__wrap_w_inc_global_sql);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_sql_time);
+
+    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
+    will_return(__wrap_w_is_file, 1);
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    assert_int_equal(wdb_parse(query, data->output, 0), OS_INVALID);
+    assert_string_equal(data->output, "err Cannot execute Global database query; ERROR MESSAGE");
+    assert_int_equal(wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_READ, hash), OS_INVALID);
+}
+
 void test_wdb_parse_global_actor_fail(void **state)
 {
     int ret = 0;
@@ -279,9 +415,10 @@ void test_wdb_parse_global_insert_agent_invalid_json(void **state)
     char query[OS_BUFFER_SIZE] = "global insert-agent {INVALID_JSON}";
 
     will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent {INVALID_JSON}");
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent (arguments not logged: they carry credentials)");
     expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid JSON syntax when inserting agent.");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB JSON error near: NVALID_JSON}");
+    // The offset, never the tail of the payload: it carries the key and the secret (issue #39078, H05).
+    expect_string(__wrap__mdebug2, formatted_msg, "Global DB JSON syntax error at offset 2 when inserting agent.");
 
     expect_function_call(__wrap_w_inc_queries_total);
     expect_function_call(__wrap_w_inc_global);
@@ -310,7 +447,7 @@ void test_wdb_parse_global_insert_agent_compliant_error(void **state)
     char query[OS_BUFFER_SIZE] = "global insert-agent {\"id\":1,\"name\":\"test_name\",\"date_add\":null}";
 
     will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent {\"id\":1,\"name\":\"test_name\",\"date_add\":null}");
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent (arguments not logged: they carry credentials)");
     expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid JSON data when inserting agent. Not compliant with constraints defined in the database.");
 
     expect_function_call(__wrap_w_inc_queries_total);
@@ -340,13 +477,14 @@ void test_wdb_parse_global_insert_agent_query_error(void **state)
     char query[OS_BUFFER_SIZE] = "global insert-agent {\"id\":1,\"name\":\"test_name\",\"date_add\":123}";
 
     will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent {\"id\":1,\"name\":\"test_name\",\"date_add\":123}");
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent (arguments not logged: they carry credentials)");
 
     expect_value(__wrap_wdb_global_insert_agent, id, 1);
     expect_string(__wrap_wdb_global_insert_agent, name, "test_name");
     expect_value(__wrap_wdb_global_insert_agent, ip, NULL);
     expect_value(__wrap_wdb_global_insert_agent, register_ip, NULL);
     expect_value(__wrap_wdb_global_insert_agent, internal_key, NULL);
+    expect_value(__wrap_wdb_global_insert_agent, reenroll_secret, NULL);
     expect_value(__wrap_wdb_global_insert_agent, group, NULL);
     expect_value(__wrap_wdb_global_insert_agent, date_add, 123);
     will_return(__wrap_wdb_global_insert_agent, OS_INVALID);
@@ -381,14 +519,14 @@ void test_wdb_parse_global_insert_agent_success(void **state)
     \"ip\":\"0.0.0.0\",\"register_ip\":\"1.1.1.1\",\"internal_key\":\"test_key\",\"group\":\"test_group\"}";
 
     will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent {\"id\":1,\"name\":\"test_name\",\"date_add\":123,\
-    \"ip\":\"0.0.0.0\",\"register_ip\":\"1.1.1.1\",\"internal_key\":\"test_key\",\"group\":\"test_group\"}");
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent (arguments not logged: they carry credentials)");
 
     expect_value(__wrap_wdb_global_insert_agent, id, 1);
     expect_string(__wrap_wdb_global_insert_agent, name, "test_name");
     expect_string(__wrap_wdb_global_insert_agent, ip, "0.0.0.0");
     expect_string(__wrap_wdb_global_insert_agent, register_ip, "1.1.1.1");
     expect_string(__wrap_wdb_global_insert_agent, internal_key, "test_key");
+    expect_value(__wrap_wdb_global_insert_agent, reenroll_secret, NULL); // absent from the request: NULL column
     expect_string(__wrap_wdb_global_insert_agent, group, "test_group");
     expect_value(__wrap_wdb_global_insert_agent, date_add, 123);
     will_return(__wrap_wdb_global_insert_agent, OS_SUCCESS);
@@ -411,152 +549,38 @@ void test_wdb_parse_global_insert_agent_success(void **state)
     assert_int_equal(ret, OS_SUCCESS);
 }
 
-/* Tests wdb_parse_global_update_agent_name */
-
-void test_wdb_parse_global_update_agent_name_syntax_error(void **state)
+void test_wdb_parse_global_insert_agent_success_with_reenroll_secret(void **state)
 {
     int ret = 0;
     test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global update-agent-name";
+    // The record authd's writer sends for an agent enrolled through the local socket (#38993): the
+    // re-enrollment secret rides next to the key and lands in its own column.
+    char query[OS_BUFFER_SIZE] = "global insert-agent {\"id\":1,\"name\":\"test_name\",\"date_add\":123,\
+    \"ip\":\"0.0.0.0\",\"register_ip\":\"1.1.1.1\",\"internal_key\":\"test_key\",\
+    \"reenroll_secret\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"group\":\"test_group\"}";
 
     will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: update-agent-name");
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid DB query syntax for update-agent-name.");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB query error near: update-agent-name");
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: insert-agent (arguments not logged: they carry credentials)");
+
+    expect_value(__wrap_wdb_global_insert_agent, id, 1);
+    expect_string(__wrap_wdb_global_insert_agent, name, "test_name");
+    expect_string(__wrap_wdb_global_insert_agent, ip, "0.0.0.0");
+    expect_string(__wrap_wdb_global_insert_agent, register_ip, "1.1.1.1");
+    expect_string(__wrap_wdb_global_insert_agent, internal_key, "test_key");
+    expect_string(__wrap_wdb_global_insert_agent, reenroll_secret, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    expect_string(__wrap_wdb_global_insert_agent, group, "test_group");
+    expect_value(__wrap_wdb_global_insert_agent, date_add, 123);
+    will_return(__wrap_wdb_global_insert_agent, OS_SUCCESS);
 
     expect_function_call(__wrap_w_inc_queries_total);
     expect_function_call(__wrap_w_inc_global);
     will_return(__wrap_gettimeofday, NULL);
     will_return(__wrap_gettimeofday, NULL);
     expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_update_agent_name);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid DB query syntax, near 'update-agent-name'");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_update_agent_name_invalid_json(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global update-agent-name {INVALID_JSON}";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: update-agent-name {INVALID_JSON}");
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid JSON syntax when updating agent name.");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB JSON error near: NVALID_JSON}");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
+    expect_function_call(__wrap_w_inc_global_agent_insert_agent);
     will_return(__wrap_gettimeofday, NULL);
     will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_update_agent_name);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_update_agent_name_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid JSON syntax, near '{INVALID_JSON}'");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_update_agent_name_invalid_data(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global update-agent-name {\"id\":1,\"name\":null}";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: update-agent-name {\"id\":1,\"name\":null}");
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid JSON data when updating agent name.");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_update_agent_name);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_update_agent_name_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid JSON data, near '{\"id\":1,\"name\":null}'");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_update_agent_name_query_error(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global update-agent-name {\"id\":1,\"name\":\"test_name\"}";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: update-agent-name {\"id\":1,\"name\":\"test_name\"}");
-    expect_value(__wrap_wdb_global_update_agent_name, id, 1);
-    expect_string(__wrap_wdb_global_update_agent_name, name, "test_name");
-    will_return(__wrap_wdb_global_update_agent_name, OS_INVALID);
-    will_return_count(__wrap_sqlite3_errmsg, "ERROR MESSAGE", -1);
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot execute SQL query; err database queue/db/global.db: ERROR MESSAGE");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_update_agent_name);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_update_agent_name_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Cannot execute Global database query; ERROR MESSAGE");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_update_agent_name_success(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global update-agent-name {\"id\":1,\"name\":\"test_name\"}";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: update-agent-name {\"id\":1,\"name\":\"test_name\"}");
-    expect_value(__wrap_wdb_global_update_agent_name, id, 1);
-    expect_string(__wrap_wdb_global_update_agent_name, name, "test_name");
-    will_return(__wrap_wdb_global_update_agent_name, OS_SUCCESS);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_update_agent_name);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_update_agent_name_time);
+    expect_function_call(__wrap_w_inc_global_agent_insert_agent_time);
 
     expect_function_call(__wrap_wdb_pool_leave);
 
@@ -633,15 +657,15 @@ void test_wdb_parse_global_update_agent_data_query_error(void **state)
     test_struct_t *data  = (test_struct_t *)*state;
     char query[OS_BUFFER_SIZE] = "global update-agent-data {\"id\":1,\"os_name\":\"test_name\",\"os_version\":\"test_version\",\
     \"os_major\":\"test_major\",\"os_minor\":\"test_minor\",\"os_type\":\"test_type\",\"os_platform\":\"test_platform\",\
-    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\"merged_sum\":\"test_merged\",\"node_name\":\"test_node\",\
-    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\"group_config_status\":\"synced\"}";
+    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\
+    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}";
 
     will_return(__wrap_wdb_open_global, data->wdb);
     expect_string(__wrap__mdebug2, formatted_msg,
     "Global query: update-agent-data {\"id\":1,\"os_name\":\"test_name\",\"os_version\":\"test_version\",\
     \"os_major\":\"test_major\",\"os_minor\":\"test_minor\",\"os_type\":\"test_type\",\"os_platform\":\"test_platform\",\
-    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\"merged_sum\":\"test_merged\",\"node_name\":\"test_node\",\
-    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\"group_config_status\":\"synced\"}");
+    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\
+    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}");
 
     expect_value(__wrap_wdb_global_validate_sync_status, id, 1);
     expect_string(__wrap_wdb_global_validate_sync_status, requested_sync_status, "syncreq");
@@ -656,12 +680,9 @@ void test_wdb_parse_global_update_agent_data_query_error(void **state)
     expect_string(__wrap_wdb_global_update_agent_version, os_platform, "test_platform");
     expect_string(__wrap_wdb_global_update_agent_version, os_arch, "test_arch");
     expect_string(__wrap_wdb_global_update_agent_version, version, "test_version");
-    expect_string(__wrap_wdb_global_update_agent_version, merged_sum, "test_merged");
-    expect_string(__wrap_wdb_global_update_agent_version, node_name, "test_node");
     expect_string(__wrap_wdb_global_update_agent_version, agent_ip, "test_ip");
     expect_string(__wrap_wdb_global_update_agent_version, connection_status, "active");
     expect_string(__wrap_wdb_global_update_agent_version, sync_status, "syncreq");
-    expect_string(__wrap_wdb_global_update_agent_version, group_config_status, "synced");
 
     will_return(__wrap_wdb_global_update_agent_version, OS_INVALID);
 
@@ -694,15 +715,15 @@ void test_wdb_parse_global_update_agent_data_invalid_data(void **state)
     test_struct_t *data  = (test_struct_t *)*state;
     char query[OS_BUFFER_SIZE] = "global update-agent-data {\"os_name\":\"test_name\",\"os_version\":\"test_version\",\
     \"os_major\":\"test_major\",\"os_minor\":\"test_minor\",\"os_type\":\"test_type\",\"os_platform\":\"test_platform\",\
-    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\"merged_sum\":\"test_merged\",\"node_name\":\"test_node\",\
-    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\"group_config_status\":\"synced\"}";
+    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\
+    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}";
 
     will_return(__wrap_wdb_open_global, data->wdb);
     expect_string(__wrap__mdebug2, formatted_msg,
     "Global query: update-agent-data {\"os_name\":\"test_name\",\"os_version\":\"test_version\",\
     \"os_major\":\"test_major\",\"os_minor\":\"test_minor\",\"os_type\":\"test_type\",\"os_platform\":\"test_platform\",\
-    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\"merged_sum\":\"test_merged\",\"node_name\":\"test_node\",\
-    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\"group_config_status\":\"synced\"}");
+    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\
+    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}");
 
     expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid JSON data when updating agent version.");
 
@@ -732,15 +753,15 @@ void test_wdb_parse_global_update_agent_data_success(void **state)
     test_struct_t *data  = (test_struct_t *)*state;
     char query[OS_BUFFER_SIZE] = "global update-agent-data {\"id\":1,\"os_name\":\"test_name\",\"os_version\":\"test_version\",\
     \"os_major\":\"test_major\",\"os_minor\":\"test_minor\",\"os_type\":\"test_type\",\"os_platform\":\"test_platform\",\
-    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\"merged_sum\":\"test_merged\",\"node_name\":\"test_node\",\
-    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\"group_config_status\":\"not synced\"}";
+    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\
+    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}";
 
     will_return(__wrap_wdb_open_global, data->wdb);
     expect_string(__wrap__mdebug2, formatted_msg,
     "Global query: update-agent-data {\"id\":1,\"os_name\":\"test_name\",\"os_version\":\"test_version\",\
     \"os_major\":\"test_major\",\"os_minor\":\"test_minor\",\"os_type\":\"test_type\",\"os_platform\":\"test_platform\",\
-    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\"merged_sum\":\"test_merged\",\"node_name\":\"test_node\",\
-    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\",\"group_config_status\":\"not synced\"}");
+    \"os_arch\":\"test_arch\",\"version\":\"test_version\",\
+    \"agent_ip\":\"test_ip\",\"connection_status\":\"active\",\"sync_status\":\"syncreq\"}");
 
     expect_value(__wrap_wdb_global_validate_sync_status, id, 1);
     expect_string(__wrap_wdb_global_validate_sync_status, requested_sync_status, "syncreq");
@@ -755,12 +776,9 @@ void test_wdb_parse_global_update_agent_data_success(void **state)
     expect_string(__wrap_wdb_global_update_agent_version, os_platform, "test_platform");
     expect_string(__wrap_wdb_global_update_agent_version, os_arch, "test_arch");
     expect_string(__wrap_wdb_global_update_agent_version, version, "test_version");
-    expect_string(__wrap_wdb_global_update_agent_version, merged_sum, "test_merged");
-    expect_string(__wrap_wdb_global_update_agent_version, node_name, "test_node");
     expect_string(__wrap_wdb_global_update_agent_version, agent_ip, "test_ip");
     expect_string(__wrap_wdb_global_update_agent_version, connection_status, "active");
     expect_string(__wrap_wdb_global_update_agent_version, sync_status, "syncreq");
-    expect_string(__wrap_wdb_global_update_agent_version, group_config_status, "not synced");
 
     will_return(__wrap_wdb_global_update_agent_version, OS_SUCCESS);
 
@@ -942,6 +960,154 @@ void test_wdb_parse_global_update_agent_keepalive_success(void **state)
     will_return(__wrap_gettimeofday, NULL);
     will_return(__wrap_gettimeofday, NULL);
     expect_function_call(__wrap_w_inc_global_agent_update_keepalive_time);
+
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    ret = wdb_parse(query, data->output, 0);
+
+    assert_string_equal(data->output, "ok");
+    assert_int_equal(ret, OS_SUCCESS);
+}
+
+/* Tests wdb_parse_global_set_agent_credentials (re-enrollment, #38993) */
+
+#define SAC_QUERY_JSON "{\"id\":1,\"name\":\"agent1\",\"register_ip\":\"any\",\"internal_key\":\"k\",\"reenroll_secret\":\"s\"}"
+
+// The accounting every set-agent-credentials query does, before the parser's own work.
+static void expect_set_agent_credentials_accounting(bool timed)
+{
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+    expect_function_call(__wrap_w_inc_global_agent_set_agent_credentials);
+    if (timed) {
+        will_return(__wrap_gettimeofday, NULL);
+        will_return(__wrap_gettimeofday, NULL);
+        expect_function_call(__wrap_w_inc_global_agent_set_agent_credentials_time);
+    }
+}
+
+void test_wdb_parse_global_set_agent_credentials_syntax_error(void **state)
+{
+    int ret = 0;
+    test_struct_t *data  = (test_struct_t *)*state;
+    char query[OS_BUFFER_SIZE] = "global set-agent-credentials";
+
+    will_return(__wrap_wdb_open_global, data->wdb);
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: set-agent-credentials");
+    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid DB query syntax for set-agent-credentials.");
+    expect_string(__wrap__mdebug2, formatted_msg, "Global DB query error near: set-agent-credentials");
+
+    expect_set_agent_credentials_accounting(false);
+
+    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
+    will_return(__wrap_w_is_file, 1);
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    ret = wdb_parse(query, data->output, 0);
+
+    assert_string_equal(data->output, "err Invalid DB query syntax, near 'set-agent-credentials'");
+    assert_int_equal(ret, OS_INVALID);
+}
+
+void test_wdb_parse_global_set_agent_credentials_invalid_json(void **state)
+{
+    int ret = 0;
+    test_struct_t *data  = (test_struct_t *)*state;
+    char query[OS_BUFFER_SIZE] = "global set-agent-credentials {INVALID_JSON}";
+
+    will_return(__wrap_wdb_open_global, data->wdb);
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: set-agent-credentials (arguments not logged: they carry credentials)");
+    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid JSON syntax when setting agent credentials.");
+    // Same rule: offset only (issue #39078, H05).
+    expect_string(__wrap__mdebug2, formatted_msg, "Global DB JSON syntax error at offset 2 when setting agent credentials.");
+
+    expect_set_agent_credentials_accounting(true);
+
+    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
+    will_return(__wrap_w_is_file, 1);
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    ret = wdb_parse(query, data->output, 0);
+
+    assert_string_equal(data->output, "err Invalid JSON syntax, near '{INVALID_JSON}'");
+    assert_int_equal(ret, OS_INVALID);
+}
+
+void test_wdb_parse_global_set_agent_credentials_invalid_data(void **state)
+{
+    int ret = 0;
+    test_struct_t *data  = (test_struct_t *)*state;
+    // A missing secret: the five fields are mandatory -- a key without its secret is refused whole.
+    char query[OS_BUFFER_SIZE] = "global set-agent-credentials {\"id\":1,\"name\":\"agent1\",\"register_ip\":\"any\",\"internal_key\":\"k\"}";
+
+    will_return(__wrap_wdb_open_global, data->wdb);
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: set-agent-credentials (arguments not logged: they carry credentials)");
+    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid JSON data when setting agent credentials.");
+
+    expect_set_agent_credentials_accounting(true);
+
+    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
+    will_return(__wrap_w_is_file, 1);
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    ret = wdb_parse(query, data->output, 0);
+
+    assert_string_equal(data->output, "err Invalid JSON data, near '{\"id\":1,\"name\":\"agent1\",\"registe'");
+    assert_int_equal(ret, OS_INVALID);
+}
+
+void test_wdb_parse_global_set_agent_credentials_query_error(void **state)
+{
+    int ret = 0;
+    test_struct_t *data  = (test_struct_t *)*state;
+    char query[OS_BUFFER_SIZE] = "global set-agent-credentials " SAC_QUERY_JSON;
+
+    will_return(__wrap_wdb_open_global, data->wdb);
+
+    expect_value(__wrap_wdb_global_set_agent_credentials, id, 1);
+    expect_string(__wrap_wdb_global_set_agent_credentials, name, "agent1");
+    expect_string(__wrap_wdb_global_set_agent_credentials, register_ip, "any");
+    expect_string(__wrap_wdb_global_set_agent_credentials, internal_key, "k");
+    expect_string(__wrap_wdb_global_set_agent_credentials, reenroll_secret, "s");
+    will_return(__wrap_wdb_global_set_agent_credentials, OS_INVALID);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: set-agent-credentials (arguments not logged: they carry credentials)");
+    will_return_count(__wrap_sqlite3_errmsg, "ERROR MESSAGE", -1);
+    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot execute SQL query; err database queue/db/global.db: ERROR MESSAGE");
+
+    expect_set_agent_credentials_accounting(true);
+
+    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
+    will_return(__wrap_w_is_file, 1);
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    ret = wdb_parse(query, data->output, 0);
+
+    assert_string_equal(data->output, "err Cannot execute Global database query; ERROR MESSAGE");
+    assert_int_equal(ret, OS_INVALID);
+}
+
+void test_wdb_parse_global_set_agent_credentials_success(void **state)
+{
+    int ret = 0;
+    test_struct_t *data  = (test_struct_t *)*state;
+    char query[OS_BUFFER_SIZE] = "global set-agent-credentials " SAC_QUERY_JSON;
+
+    will_return(__wrap_wdb_open_global, data->wdb);
+
+    expect_value(__wrap_wdb_global_set_agent_credentials, id, 1);
+    expect_string(__wrap_wdb_global_set_agent_credentials, name, "agent1");
+    expect_string(__wrap_wdb_global_set_agent_credentials, register_ip, "any");
+    expect_string(__wrap_wdb_global_set_agent_credentials, internal_key, "k");
+    expect_string(__wrap_wdb_global_set_agent_credentials, reenroll_secret, "s");
+    will_return(__wrap_wdb_global_set_agent_credentials, OS_SUCCESS);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: set-agent-credentials (arguments not logged: they carry credentials)");
+
+    expect_set_agent_credentials_accounting(true);
 
     expect_function_call(__wrap_wdb_pool_leave);
 
@@ -1228,6 +1394,7 @@ void test_wdb_parse_global_update_status_code_query_error(void **state)
     expect_value(__wrap_wdb_global_update_agent_status_code, id, 1);
     expect_value(__wrap_wdb_global_update_agent_status_code, status_code, 0);
     expect_string(__wrap_wdb_global_update_agent_status_code, version, "v4.5.0");
+    expect_value(__wrap_wdb_global_update_agent_status_code, connection_status, NULL);
     expect_string(__wrap_wdb_global_update_agent_status_code, sync_status, "syncreq");
     will_return(__wrap_wdb_global_update_agent_status_code, OS_INVALID);
 
@@ -1270,10 +1437,50 @@ void test_wdb_parse_global_update_status_code_success(void **state)
     expect_value(__wrap_wdb_global_update_agent_status_code, id, 1);
     expect_value(__wrap_wdb_global_update_agent_status_code, status_code, 0);
     expect_string(__wrap_wdb_global_update_agent_status_code, version, "v4.5.0");
+    expect_value(__wrap_wdb_global_update_agent_status_code, connection_status, NULL);
     expect_string(__wrap_wdb_global_update_agent_status_code, sync_status, "syncreq");
     will_return(__wrap_wdb_global_update_agent_status_code, OS_SUCCESS);
 
     expect_string(__wrap__mdebug2, formatted_msg, "Global query: update-status-code {\"id\":1,\"status_code\":0,\"version\":\"v4.5.0\",\"sync_status\":\"syncreq\"}");
+
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+    expect_function_call(__wrap_w_inc_global_agent_update_status_code);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_agent_update_status_code_time);
+
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    ret = wdb_parse(query, data->output, 0);
+
+    assert_string_equal(data->output, "ok");
+    assert_int_equal(ret, OS_SUCCESS);
+}
+
+void test_wdb_parse_global_update_status_code_connection_status_success(void **state)
+{
+    int ret = 0;
+    test_struct_t *data  = (test_struct_t *)*state;
+    char query[OS_BUFFER_SIZE] = "global update-status-code {\"id\":1,\"status_code\":0,\"version\":\"v5.0.0\",\"connection_status\":\"pending\",\"sync_status\":\"syncreq\"}";
+
+    will_return(__wrap_wdb_open_global, data->wdb);
+
+    expect_value(__wrap_wdb_global_validate_sync_status, id, 1);
+    expect_string(__wrap_wdb_global_validate_sync_status, requested_sync_status, "syncreq");
+    will_return(__wrap_wdb_global_validate_sync_status, "syncreq");
+
+    expect_value(__wrap_wdb_global_update_agent_status_code, id, 1);
+    expect_value(__wrap_wdb_global_update_agent_status_code, status_code, 0);
+    expect_string(__wrap_wdb_global_update_agent_status_code, version, "v5.0.0");
+    expect_string(__wrap_wdb_global_update_agent_status_code, connection_status, "pending");
+    expect_string(__wrap_wdb_global_update_agent_status_code, sync_status, "syncreq");
+    will_return(__wrap_wdb_global_update_agent_status_code, OS_SUCCESS);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: update-status-code {\"id\":1,\"status_code\":0,\"version\":\"v5.0.0\",\"connection_status\":\"pending\",\"sync_status\":\"syncreq\"}");
 
     expect_function_call(__wrap_w_inc_queries_total);
     expect_function_call(__wrap_w_inc_global);
@@ -1384,101 +1591,6 @@ void test_wdb_parse_global_delete_agent_success(void **state)
     assert_int_equal(ret, OS_SUCCESS);
 }
 
-/* Tests wdb_parse_global_select_agent_name */
-
-void test_wdb_parse_global_select_agent_name_syntax_error(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global select-agent-name";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: select-agent-name");
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid DB query syntax for select-agent-name.");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB query error near: select-agent-name");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_select_agent_name);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid DB query syntax, near 'select-agent-name'");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_select_agent_name_query_error(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global select-agent-name 1";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: select-agent-name 1");
-    expect_value(__wrap_wdb_global_select_agent_name, id, 1);
-    will_return(__wrap_wdb_global_select_agent_name, NULL);
-    expect_string(__wrap__mdebug1, formatted_msg, "Error getting agent name from global.db.");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_select_agent_name);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_select_agent_name_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Error getting agent name from global.db.");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_select_agent_name_success(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global select-agent-name 1";
-    cJSON *j_object = NULL;
-
-    j_object = cJSON_CreateObject();
-    cJSON_AddStringToObject(j_object, "name", "test_name");
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: select-agent-name 1");
-    expect_value(__wrap_wdb_global_select_agent_name, id, 1);
-    will_return(__wrap_wdb_global_select_agent_name, j_object);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_select_agent_name);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_select_agent_name_time);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "ok {\"name\":\"test_name\"}");
-    assert_int_equal(ret, OS_SUCCESS);
-}
-
 /* Tests wdb_parse_global_select_agent_group */
 
 void test_wdb_parse_global_select_agent_group_syntax_error(void **state)
@@ -1571,165 +1683,6 @@ void test_wdb_parse_global_select_agent_group_success(void **state)
     ret = wdb_parse(query, data->output, 0);
 
     assert_string_equal(data->output, "ok {\"name\":\"test_name\"}");
-    assert_int_equal(ret, OS_SUCCESS);
-}
-
-/* Tests wdb_parse_global_find_agent */
-
-void test_wdb_parse_global_find_agent_syntax_error(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global find-agent";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: find-agent");
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid DB query syntax for find-agent.");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB query error near: find-agent");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_find_agent);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid DB query syntax, near 'find-agent'");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_find_agent_invalid_json(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global find-agent {INVALID_JSON}";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: find-agent {INVALID_JSON}");
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid JSON syntax when finding agent id.");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB JSON error near: NVALID_JSON}");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_find_agent);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_find_agent_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid JSON syntax, near '{INVALID_JSON}'");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_find_agent_invalid_data(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global find-agent {\"ip\":null,\"name\":\"test_name\"}";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: find-agent {\"ip\":null,\"name\":\"test_name\"}");
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid JSON data when finding agent id.");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_find_agent);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_find_agent_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid JSON data, near '{\"ip\":null,\"name\":\"test_name\"}'");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_find_agent_query_error(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global find-agent {\"ip\":\"0.0.0.0\",\"name\":\"test_name\"}";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: find-agent {\"ip\":\"0.0.0.0\",\"name\":\"test_name\"}");
-    expect_string(__wrap_wdb_global_find_agent, ip, "0.0.0.0");
-    expect_string(__wrap_wdb_global_find_agent, name, "test_name");
-    will_return(__wrap_wdb_global_find_agent, NULL);
-    will_return_count(__wrap_sqlite3_errmsg, "ERROR MESSAGE", -1);
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot execute SQL query; err database queue/db/global.db: ERROR MESSAGE");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_find_agent);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_find_agent_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Cannot execute Global database query; ERROR MESSAGE");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_find_agent_success(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global find-agent {\"ip\":\"0.0.0.0\",\"name\":\"test_name\"}";
-    cJSON *j_object = NULL;
-
-    j_object = cJSON_CreateObject();
-    cJSON_AddNumberToObject(j_object, "id", 1);
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: find-agent {\"ip\":\"0.0.0.0\",\"name\":\"test_name\"}");
-    expect_string(__wrap_wdb_global_find_agent, ip, "0.0.0.0");
-    expect_string(__wrap_wdb_global_find_agent, name, "test_name");
-    will_return(__wrap_wdb_global_find_agent, j_object);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_find_agent);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_find_agent_time);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "ok {\"id\":1}");
     assert_int_equal(ret, OS_SUCCESS);
 }
 
@@ -1916,100 +1869,6 @@ void test_wdb_parse_global_insert_agent_group_success(void **state)
     ret = wdb_parse(query, data->output, 0);
 
     assert_string_equal(data->output, "ok");
-    assert_int_equal(ret, OS_SUCCESS);
-}
-
-/* Tests wdb_parse_global_select_group_belong */
-
-void test_wdb_parse_global_select_group_belong_syntax_error(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global select-group-belong";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: select-group-belong");
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid DB query syntax for select-group-belong.");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB query error near: select-group-belong");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_belongs_select_group_belong);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid DB query syntax, near 'select-group-belong'");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_select_group_belong_query_error(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global select-group-belong 1";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: select-group-belong 1");
-    expect_value(__wrap_wdb_global_select_group_belong, id_agent, 1);
-    will_return(__wrap_wdb_global_select_group_belong, NULL);
-    expect_string(__wrap__mdebug1, formatted_msg, "Error getting agent groups information from global.db.");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_belongs_select_group_belong);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_belongs_select_group_belong_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Error getting agent groups information from global.db.");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_select_group_belong_success(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global select-group-belong 1";
-    cJSON *j_response = NULL;
-
-    j_response = cJSON_Parse("[\"default\",\"new_group\"]");
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: select-group-belong 1");
-    expect_value(__wrap_wdb_global_select_group_belong, id_agent, 1);
-    will_return(__wrap_wdb_global_select_group_belong, j_response);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_belongs_select_group_belong);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_belongs_select_group_belong_time);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "ok [\"default\",\"new_group\"]");
     assert_int_equal(ret, OS_SUCCESS);
 }
 
@@ -3228,189 +3087,6 @@ void test_wdb_parse_global_sync_agent_groups_get_invalid_response(void **state)
     assert_int_equal(ret, OS_INVALID);
 }
 
-/* Tests wdb_parse_global_get_groups_integrity */
-
-void test_wdb_parse_global_get_groups_integrity_syntax_error(void **state)
-{
-    int ret = OS_SUCCESS;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global get-groups-integrity";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get-groups-integrity");
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid DB query syntax for get-groups-integrity.");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB query error near: get-groups-integrity");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid DB query syntax, near 'get-groups-integrity'");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_get_groups_integrity_hash_length_expected_fail(void **state)
-{
-    int ret = OS_SUCCESS;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global get-groups-integrity small_hash";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get-groups-integrity small_hash");
-    // Expected hash should be OS_SHA1_HEXDIGEST_SIZE (40) characters long, and the received hash, "small_hash", is 10 characters long.
-    expect_string(__wrap__mdebug1, formatted_msg, "Hash hex-digest does not have the expected length. Expected (40) got (10)");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Hash hex-digest does not have the expected length. Expected (40) got (10)");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_get_groups_integrity_query_error(void **state)
-{
-    int ret = OS_SUCCESS;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global get-groups-integrity xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get-groups-integrity xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
-    expect_string(__wrap_wdb_global_get_groups_integrity, hash, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
-    will_return(__wrap_wdb_global_get_groups_integrity, NULL);
-    expect_string(__wrap__mdebug1, formatted_msg, "Error getting groups integrity information from global.db.");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Error getting groups integrity information from global.db.");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_get_groups_integrity_success_syncreq(void **state)
-{
-    int ret = OS_SUCCESS;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global get-groups-integrity xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
-    cJSON* j_response = cJSON_Parse("[\"syncreq\"]");
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get-groups-integrity xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
-    expect_string(__wrap_wdb_global_get_groups_integrity, hash, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
-    will_return(__wrap_wdb_global_get_groups_integrity, j_response);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity_time);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "ok [\"syncreq\"]");
-    assert_int_equal(ret, OS_SUCCESS);
-}
-
-void test_wdb_parse_global_get_groups_integrity_success_synced(void **state)
-{
-    int ret = OS_SUCCESS;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global get-groups-integrity xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
-    cJSON* j_response = cJSON_Parse("[\"synced\"]");
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get-groups-integrity xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
-    expect_string(__wrap_wdb_global_get_groups_integrity, hash, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
-    will_return(__wrap_wdb_global_get_groups_integrity, j_response);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity_time);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "ok [\"synced\"]");
-    assert_int_equal(ret, OS_SUCCESS);
-}
-
-void test_wdb_parse_global_get_groups_integrity_success_hash_mismatch(void **state)
-{
-    int ret = OS_SUCCESS;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global get-groups-integrity xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
-    cJSON* j_response = cJSON_Parse("[\"hash_mismatch\"]");
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get-groups-integrity xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
-    expect_string(__wrap_wdb_global_get_groups_integrity, hash, "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
-    will_return(__wrap_wdb_global_get_groups_integrity, j_response);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_get_groups_integrity_time);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "ok [\"hash_mismatch\"]");
-    assert_int_equal(ret, OS_SUCCESS);
-}
-
 /* Tests wdb_parse_global_disconnect_agents */
 
 void test_wdb_parse_global_disconnect_agents_syntax_error(void **state)
@@ -3845,98 +3521,6 @@ void test_wdb_parse_global_get_agent_info_success(void **state)
     assert_int_equal(ret, OS_SUCCESS);
 }
 
-/* Tests wdb_parse_reset_agents_connection */
-
-void test_wdb_parse_reset_agents_connection_syntax_error(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global reset-agents-connection";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: reset-agents-connection");
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Invalid DB query syntax for reset-agents-connection.");
-    expect_string(__wrap__mdebug2, formatted_msg, "Global DB query error near: reset-agents-connection");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_reset_agents_connection);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid DB query syntax, near 'reset-agents-connection'");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_reset_agents_connection_query_error(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global reset-agents-connection syncreq";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: reset-agents-connection syncreq");
-    expect_string(__wrap_wdb_global_reset_agents_connection, sync_status, "syncreq");
-    will_return(__wrap_wdb_global_reset_agents_connection, OS_INVALID);
-    will_return_count(__wrap_sqlite3_errmsg, "ERROR MESSAGE", -1);
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot execute SQL query; err database queue/db/global.db: ERROR MESSAGE");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_reset_agents_connection);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_reset_agents_connection_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Cannot execute Global database query; ERROR MESSAGE");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_reset_agents_connection_success(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global reset-agents-connection syncreq";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: reset-agents-connection syncreq");
-    expect_string(__wrap_wdb_global_reset_agents_connection, sync_status, "syncreq");
-    will_return(__wrap_wdb_global_reset_agents_connection, OS_SUCCESS);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_reset_agents_connection);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_reset_agents_connection_time);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "ok");
-    assert_int_equal(ret, OS_SUCCESS);
-}
-
 /* Tests wdb_parse_global_get_agents_by_connection_status */
 
 void test_wdb_parse_global_get_agents_by_connection_status_syntax_error(void **state)
@@ -4025,74 +3609,6 @@ void test_wdb_parse_global_get_agents_by_connection_status_last_id_error(void **
 
     assert_string_equal(data->output, "err Invalid arguments 'last_id' not found");
     assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_get_agents_by_connection_status_limit_error(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global get-agents-by-connection-status 0 active node01";
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get-agents-by-connection-status 0 active node01");
-    expect_string(__wrap__mdebug1, formatted_msg, "Invalid arguments 'limit' not found.");
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_get_agents_by_connection_status);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_get_agents_by_connection_status_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Invalid arguments 'limit' not found");
-    assert_int_equal(ret, OS_INVALID);
-}
-
-void test_wdb_parse_global_get_agents_by_connection_status_limit_succes(void **state)
-{
-    int ret = 0;
-    test_struct_t *data  = (test_struct_t *)*state;
-    char query[OS_BUFFER_SIZE] = "global get-agents-by-connection-status 0 active node01 -1";
-    cJSON* root = cJSON_CreateArray();
-    cJSON* json_agent = cJSON_CreateObject();
-    cJSON_AddItemToObject(json_agent, "id", cJSON_CreateNumber(10));
-    cJSON_AddItemToArray(root, json_agent);
-
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get-agents-by-connection-status 0 active node01 -1");
-    expect_value(__wrap_wdb_global_get_agents_by_connection_status, last_agent_id, 0);
-    expect_string(__wrap_wdb_global_get_agents_by_connection_status, connection_status, "active");
-    expect_string(__wrap_wdb_global_get_agents_by_connection_status, node_name, "node01");
-    expect_value(__wrap_wdb_global_get_agents_by_connection_status, limit, -1);
-    will_return(__wrap_wdb_global_get_agents_by_connection_status, WDBC_OK);
-    will_return(__wrap_wdb_global_get_agents_by_connection_status, root);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-    expect_function_call(__wrap_w_inc_global_agent_get_agents_by_connection_status);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_agent_get_agents_by_connection_status_time);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    ret = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "ok [{\"id\":10}]");
-    assert_int_equal(ret, OS_SUCCESS);
 }
 
 void test_wdb_parse_global_get_agents_by_connection_status_query_success(void **state)
@@ -4269,6 +3785,74 @@ void test_wdb_parse_global_restore_backup_invalid_syntax(void **state) {
     os_free(query);
 }
 
+/* A snapshot of the wrong type is refused: it must not be read as "omitted", which restores the newest backup */
+void test_wdb_parse_global_restore_backup_snapshot_not_a_string(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    int result = OS_INVALID;
+    char *query = NULL;
+
+    os_strdup("global backup restore {\"snapshot\":5}", query);
+    will_return(__wrap_wdb_open_global, data->wdb);
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: backup restore {\"snapshot\":5}");
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Invalid backup JSON: 'snapshot' must be a string.");
+
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+    expect_function_call(__wrap_w_inc_global_backup);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_backup_time);
+
+    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
+    will_return(__wrap_w_is_file, 1);
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    result = wdb_parse(query, data->output, 0);
+
+    assert_string_equal(data->output, "err Invalid JSON data, 'snapshot' must be a string");
+    assert_int_equal(result, OS_INVALID);
+
+    os_free(query);
+}
+
+/* A save_pre_restore_state of the wrong type is refused instead of being read as false */
+void test_wdb_parse_global_restore_backup_pre_restore_not_a_boolean(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    int result = OS_INVALID;
+    char *query = NULL;
+
+    os_strdup("global backup restore {\"snapshot\":\"global.db-backup-TIMESTAMP\",\"save_pre_restore_state\":\"yes\"}", query);
+    will_return(__wrap_wdb_open_global, data->wdb);
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: backup restore {\"snapshot\":\"global.db-backup-TIMESTAMP\",\"save_pre_restore_state\":\"yes\"}");
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Invalid backup JSON: 'save_pre_restore_state' must be a boolean.");
+
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+    expect_function_call(__wrap_w_inc_global_backup);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_backup_time);
+
+    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
+    will_return(__wrap_w_is_file, 1);
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    result = wdb_parse(query, data->output, 0);
+
+    assert_string_equal(data->output, "err Invalid JSON data, 'save_pre_restore_state' must be a boolean");
+    assert_int_equal(result, OS_INVALID);
+
+    os_free(query);
+}
+
 void test_wdb_parse_global_restore_backup_success_missing_snapshot(void **state) {
     test_struct_t *data  = (test_struct_t *)*state;
     int result = OS_INVALID;
@@ -4398,12 +3982,14 @@ void test_wdb_parse_global_restore_backup_success_pre_restore_missing(void **sta
 
 /* wdb_parse_global_vacuum */
 
-void test_wdb_parse_global_vacuum_commit_error(void **state) {
+/* The `commit` verb (issue #39078, H03): authd needs to know when a write is durable, and
+ * wazuh-db's `ok` is not that -- it comes from inside a deferred transaction. */
+void test_wdb_parse_global_commit_success(void **state) {
     test_struct_t *data  = (test_struct_t *)*state;
     int result = OS_INVALID;
     char *query = NULL;
 
-    os_strdup("global vacuum", query);
+    os_strdup("global commit", query);
 
     expect_function_call(__wrap_w_inc_queries_total);
     expect_function_call(__wrap_w_inc_global);
@@ -4411,19 +3997,48 @@ void test_wdb_parse_global_vacuum_commit_error(void **state) {
     will_return(__wrap_gettimeofday, NULL);
     expect_function_call(__wrap_w_inc_global_open_time);
 
-    expect_function_call(__wrap_w_inc_global_vacuum);
+    expect_function_call(__wrap_w_inc_global_commit);
     will_return(__wrap_gettimeofday, NULL);
 
     will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: vacuum");
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: commit");
+    will_return(__wrap_wdb_commit2, OS_SUCCESS);
+
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_commit_time);
+    expect_function_call(__wrap_wdb_pool_leave);
+
+    result = wdb_parse(query, data->output, 0);
+
+    assert_string_equal(data->output, "ok ");
+    assert_int_equal(result, OS_SUCCESS);
+
+    os_free(query);
+}
+
+void test_wdb_parse_global_commit_error(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    int result = OS_SUCCESS;
+    char *query = NULL;
+
+    os_strdup("global commit", query);
+
+    expect_function_call(__wrap_w_inc_queries_total);
+    expect_function_call(__wrap_w_inc_global);
+    will_return(__wrap_gettimeofday, NULL);
+    will_return(__wrap_gettimeofday, NULL);
+    expect_function_call(__wrap_w_inc_global_open_time);
+
+    expect_function_call(__wrap_w_inc_global_commit);
+    will_return(__wrap_gettimeofday, NULL);
+
+    will_return(__wrap_wdb_open_global, data->wdb);
+    expect_string(__wrap__mdebug2, formatted_msg, "Global query: commit");
     will_return(__wrap_wdb_commit2, OS_INVALID);
-
-    expect_function_call(__wrap_wdb_finalize_all_statements);
-
     expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot end transaction.");
 
     will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_vacuum_time);
+    expect_function_call(__wrap_w_inc_global_commit_time);
 
     expect_string(__wrap_w_is_file, file, "queue/db/global.db");
     will_return(__wrap_w_is_file, 1);
@@ -4431,295 +4046,9 @@ void test_wdb_parse_global_vacuum_commit_error(void **state) {
 
     result = wdb_parse(query, data->output, 0);
 
+    // The caller has to be able to tell: on this answer authd keeps the transition journaled.
     assert_string_equal(data->output, "err Cannot end transaction");
     assert_int_equal(result, OS_INVALID);
-
-    os_free(query);
-}
-
-void test_wdb_parse_global_vacuum_vacuum_error(void **state) {
-    test_struct_t *data  = (test_struct_t *)*state;
-    int result = OS_INVALID;
-    char *query = NULL;
-
-    os_strdup("global vacuum", query);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-
-    expect_function_call(__wrap_w_inc_global_vacuum);
-    will_return(__wrap_gettimeofday, NULL);
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: vacuum");
-    will_return(__wrap_wdb_commit2, OS_SUCCESS);
-
-    expect_function_call(__wrap_wdb_finalize_all_statements);
-
-    will_return(__wrap_wdb_vacuum, OS_INVALID);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot vacuum database.");
-
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_vacuum_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    result = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Cannot vacuum database");
-    assert_int_equal(result, OS_INVALID);
-
-    os_free(query);
-}
-
-void test_wdb_parse_global_vacuum_success_get_db_state_error(void **state) {
-    test_struct_t *data  = (test_struct_t *)*state;
-    int result = OS_INVALID;
-    char *query = NULL;
-
-    os_strdup("global vacuum", query);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-
-    expect_function_call(__wrap_w_inc_global_vacuum);
-    will_return(__wrap_gettimeofday, NULL);
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: vacuum");
-    will_return(__wrap_wdb_commit2, OS_SUCCESS);
-
-    expect_function_call(__wrap_wdb_finalize_all_statements);
-
-    will_return(__wrap_wdb_vacuum, OS_SUCCESS);
-
-    will_return(__wrap_wdb_get_db_state, OS_INVALID);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Couldn't get fragmentation after vacuum for the database.");
-
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_vacuum_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    result = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Vacuum performed, but couldn't get fragmentation information after vacuum");
-    assert_int_equal(result, OS_INVALID);
-
-    os_free(query);
-}
-
-void test_wdb_parse_global_vacuum_success_update_vacuum_data_error(void **state) {
-    test_struct_t *data  = (test_struct_t *)*state;
-    int result = OS_INVALID;
-    char *query = NULL;
-
-    os_strdup("global vacuum", query);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-
-    expect_function_call(__wrap_w_inc_global_vacuum);
-    will_return(__wrap_gettimeofday, NULL);
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: vacuum");
-    will_return(__wrap_wdb_commit2, OS_SUCCESS);
-
-    expect_function_call(__wrap_wdb_finalize_all_statements);
-
-    will_return(__wrap_wdb_vacuum, OS_SUCCESS);
-
-    will_return(__wrap_wdb_get_db_state, 10);
-
-    expect_string(__wrap_wdb_update_last_vacuum_data, last_vacuum_value, "10");
-    will_return(__wrap_wdb_update_last_vacuum_data, OS_INVALID);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Couldn't update last vacuum info for the database.");
-
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_vacuum_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    result = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Vacuum performed, but last vacuum information couldn't be updated in the metadata table");
-    assert_int_equal(result, OS_INVALID);
-
-    os_free(query);
-}
-
-void test_wdb_parse_global_vacuum_success(void **state) {
-    test_struct_t *data  = (test_struct_t *)*state;
-    int result = OS_INVALID;
-    char *query = NULL;
-
-    os_strdup("global vacuum", query);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-
-    expect_function_call(__wrap_w_inc_global_vacuum);
-    will_return(__wrap_gettimeofday, NULL);
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: vacuum");
-    will_return(__wrap_wdb_commit2, OS_SUCCESS);
-
-    expect_function_call(__wrap_wdb_finalize_all_statements);
-
-    will_return(__wrap_wdb_vacuum, OS_SUCCESS);
-
-    will_return(__wrap_wdb_get_db_state, 10);
-
-    expect_string(__wrap_wdb_update_last_vacuum_data, last_vacuum_value, "10");
-    will_return(__wrap_wdb_update_last_vacuum_data, OS_SUCCESS);
-
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_vacuum_time);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    result = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "ok {\"fragmentation_after_vacuum\":10}");
-    assert_int_equal(result, OS_SUCCESS);
-
-    os_free(query);
-}
-
-/* wdb_parse_global_get_fragmentation */
-
-void test_wdb_parse_global_get_fragmentation_db_state_error(void **state) {
-    test_struct_t *data  = (test_struct_t *)*state;
-    int result = OS_INVALID;
-    char *query = NULL;
-
-    os_strdup("global get_fragmentation", query);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-
-    expect_function_call(__wrap_w_inc_global_get_fragmentation);
-    will_return(__wrap_gettimeofday, NULL);
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get_fragmentation");
-
-    will_return(__wrap_wdb_get_db_state, OS_INVALID);
-    will_return(__wrap_wdb_get_db_free_pages_percentage, 10);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot get database fragmentation.");
-
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_get_fragmentation_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    result = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Cannot get database fragmentation");
-    assert_int_equal(result, OS_INVALID);
-
-    os_free(query);
-}
-
-void test_wdb_parse_global_get_fragmentation_free_pages_error(void **state) {
-    test_struct_t *data  = (test_struct_t *)*state;
-    int result = OS_INVALID;
-    char *query = NULL;
-
-    os_strdup("global get_fragmentation", query);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-
-    expect_function_call(__wrap_w_inc_global_get_fragmentation);
-    will_return(__wrap_gettimeofday, NULL);
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get_fragmentation");
-
-    will_return(__wrap_wdb_get_db_state, 10);
-    will_return(__wrap_wdb_get_db_free_pages_percentage, OS_INVALID);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "Global DB Cannot get database fragmentation.");
-
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_get_fragmentation_time);
-
-    expect_string(__wrap_w_is_file, file, "queue/db/global.db");
-    will_return(__wrap_w_is_file, 1);
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    result = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "err Cannot get database fragmentation");
-    assert_int_equal(result, OS_INVALID);
-
-    os_free(query);
-}
-
-void test_wdb_parse_global_get_fragmentation_success(void **state) {
-    test_struct_t *data  = (test_struct_t *)*state;
-    int result = OS_INVALID;
-    char *query = NULL;
-
-    os_strdup("global get_fragmentation", query);
-
-    expect_function_call(__wrap_w_inc_queries_total);
-    expect_function_call(__wrap_w_inc_global);
-    will_return(__wrap_gettimeofday, NULL);
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_open_time);
-
-    expect_function_call(__wrap_w_inc_global_get_fragmentation);
-    will_return(__wrap_gettimeofday, NULL);
-
-    will_return(__wrap_wdb_open_global, data->wdb);
-    expect_string(__wrap__mdebug2, formatted_msg, "Global query: get_fragmentation");
-
-    will_return(__wrap_wdb_get_db_state, 50);
-    will_return(__wrap_wdb_get_db_free_pages_percentage, 10);
-
-    will_return(__wrap_gettimeofday, NULL);
-    expect_function_call(__wrap_w_inc_global_get_fragmentation_time);
-
-    expect_function_call(__wrap_wdb_pool_leave);
-
-    result = wdb_parse(query, data->output, 0);
-
-    assert_string_equal(data->output, "ok {\"fragmentation\":50,\"free_pages_percentage\":10}");
-    assert_int_equal(result, OS_SUCCESS);
 
     os_free(query);
 }
@@ -4956,11 +4285,16 @@ int main()
 {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_open_global_fail, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_global_pre_counts_total_and_global, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_global_pre_begin_fail_leaves_pool, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_no_space, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_substr_fail, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_sql_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_sql_success, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_sql_fail, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_sql_select_keeps_group_hash_cache, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_sql_write_clears_group_hash_cache, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_sql_failed_write_clears_group_hash_cache, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_actor_fail, test_setup, test_teardown),
         /* Tests wdb_parse_global_insert_agent */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_syntax_error, test_setup, test_teardown),
@@ -4968,12 +4302,7 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_compliant_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_query_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_success, test_setup, test_teardown),
-        /* Tests wdb_parse_global_update_agent_name */
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_agent_name_syntax_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_agent_name_invalid_json, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_agent_name_invalid_data, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_agent_name_query_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_agent_name_success, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_success_with_reenroll_secret, test_setup, test_teardown),
         /* Tests wdb_parse_global_update_agent_data */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_agent_data_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_agent_data_invalid_json, test_setup, test_teardown),
@@ -4986,6 +4315,12 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_agent_keepalive_invalid_data, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_agent_keepalive_query_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_agent_keepalive_success, test_setup, test_teardown),
+        /* Tests wdb_parse_global_set_agent_credentials */
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_set_agent_credentials_syntax_error, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_set_agent_credentials_invalid_json, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_set_agent_credentials_invalid_data, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_set_agent_credentials_query_error, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_set_agent_credentials_success, test_setup, test_teardown),
         /* Tests wdb_parse_global_update_connection_status */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_connection_status_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_connection_status_invalid_json, test_setup, test_teardown),
@@ -4998,24 +4333,15 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_status_code_invalid_data, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_status_code_query_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_status_code_success, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_update_status_code_connection_status_success, test_setup, test_teardown),
         /* Tests wdb_parse_global_delete_agent */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_delete_agent_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_delete_agent_query_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_delete_agent_success, test_setup, test_teardown),
-        /* Tests wdb_parse_global_select_agent_name */
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_select_agent_name_syntax_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_select_agent_name_query_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_select_agent_name_success, test_setup, test_teardown),
         /* Tests wdb_parse_global_select_agent_group */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_select_agent_group_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_select_agent_group_query_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_select_agent_group_success, test_setup, test_teardown),
-        /* Tests wdb_parse_global_find_agent */
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_find_agent_syntax_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_find_agent_invalid_json, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_find_agent_invalid_data, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_find_agent_query_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_find_agent_success, test_setup, test_teardown),
         /* Tests wdb_parse_global_find_group */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_find_group_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_find_group_query_error, test_setup, test_teardown),
@@ -5024,10 +4350,6 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_group_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_group_query_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_group_success, test_setup, test_teardown),
-        /* Tests wdb_parse_global_select_group_belong */
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_select_group_belong_syntax_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_select_group_belong_query_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_select_group_belong_success, test_setup, test_teardown),
         /* Tests wdb_parse_global_get_group_agents */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_group_agents_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_group_agents_group_missing, test_setup, test_teardown),
@@ -5072,13 +4394,6 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_sync_agent_groups_get_null_response, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_sync_agent_groups_get_success, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_sync_agent_groups_get_invalid_response, test_setup, test_teardown),
-        /* Tests wdb_parse_global_get_groups_integrity */
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_groups_integrity_syntax_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_groups_integrity_hash_length_expected_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_groups_integrity_query_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_groups_integrity_success_syncreq, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_groups_integrity_success_synced, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_groups_integrity_success_hash_mismatch, test_setup, test_teardown),
         /* Tests wdb_parse_global_disconnect_agents */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_disconnect_agents_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_disconnect_agents_last_id_error, test_setup, test_teardown),
@@ -5096,16 +4411,10 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_agent_info_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_agent_info_query_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_agent_info_success, test_setup, test_teardown),
-        /* Tests wdb_parse_reset_agents_connection */
-        cmocka_unit_test_setup_teardown(test_wdb_parse_reset_agents_connection_syntax_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_reset_agents_connection_query_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_reset_agents_connection_success, test_setup, test_teardown),
         /* Tests wdb_parse_global_get_agent_info */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_agents_by_connection_status_syntax_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_agents_by_connection_status_status_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_agents_by_connection_status_last_id_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_agents_by_connection_status_limit_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_agents_by_connection_status_limit_succes, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_agents_by_connection_status_query_success, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_agents_by_connection_status_query_fail, test_setup, test_teardown),
         /* Tests wdb_parse_global_get_backup */
@@ -5113,20 +4422,15 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_backup_success, test_setup, test_teardown),
         /* Tests wdb_parse_global_restore_backup */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_restore_backup_invalid_syntax, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_restore_backup_snapshot_not_a_string, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_restore_backup_pre_restore_not_a_boolean, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_restore_backup_success_missing_snapshot, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_restore_backup_success_pre_restore_true, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_restore_backup_success_pre_restore_false, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_restore_backup_success_pre_restore_missing, test_setup, test_teardown),
         /* Tests wdb_parse_global_vacuum */
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_vacuum_commit_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_vacuum_vacuum_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_vacuum_success_get_db_state_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_vacuum_success_update_vacuum_data_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_vacuum_success, test_setup, test_teardown),
-        /* Tests wdb_parse_global_get_fragmentation */
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_fragmentation_db_state_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_fragmentation_free_pages_error, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_fragmentation_success, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_commit_success, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_commit_error, test_setup, test_teardown),
         /* Tests wdb_parse_global_get_distinct_agent_groups */
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_distinct_agent_groups_success, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_get_distinct_agent_groups_result_null, test_setup, test_teardown),

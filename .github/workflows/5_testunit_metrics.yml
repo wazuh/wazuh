@@ -1,0 +1,145 @@
+name: 5.X - Wazuh Metrics library - Unit tests
+
+on:
+  pull_request:
+    types: [synchronize, opened, reopened, ready_for_review]
+    paths:
+      - ".github/workflows/5_testunit_metrics.yml"
+      # wazuh_metrics_utest links only wazuh_metrics + gtest/gmock (target_link_libraries in
+      # test/CMakeLists.txt); the library links only ext_rapidjson (target_link_libraries in
+      # CMakeLists.txt): the module is its whole in-tree closure.
+      - "src/shared_modules/metrics/**"
+      # Configure path: build_target_cpp configures src/ as one tree -- src/CMakeLists.txt (registers
+      # this module with add_subdirectory(shared_modules/metrics), includes src/cmake/*.cmake by
+      # include(WazuhRpath)/include(WazuhJemalloc), reads VERSION.json into VERSION_JSON) and
+      # src/external/CMakeLists.txt, which defines the ext_rapidjson target linked here and includes
+      # src/cmake/WazuhExternalFlags.cmake.
+      - "src/CMakeLists.txt"
+      - "src/cmake/**"
+      - "src/external/CMakeLists.txt"
+      - "VERSION.json"
+      # build_external_deps runs `make deps`/`make build-external` (src/Makefile, which includes
+      # deps.lock.mk; its ref list comes from tools/get_git_refs.sh, GIT_REFS_LIST in src/Makefile) and
+      # builds the http-request submodule (its "Build http-request" step, also configured by
+      # add_subdirectory(shared_modules/http-request) in src/CMakeLists.txt). A submodule bump changes
+      # only the gitlink path, which `http-request/**` would never match.
+      # Not listed on purpose: the action's other standalone build (utils/flatbuffers). No target built
+      # here links or includes its output, and a change that breaks it is caught on its own PR by
+      # 5_testunit_shared_modules_utils.yml, which fires on that tree and runs this same action.
+      - "src/Makefile"
+      - "src/deps.lock.mk"
+      - "tools/get_git_refs.sh"
+      - "src/shared_modules/http-request"
+      # Result-affecting actions this workflow executes. upload_s3_artifact is left out on purpose:
+      # coverage_cpp calls it with continue-on-error (its "Uploading coverage report" step), so it can only
+      # report, and the agent package and -rtr lanes exercise it on PRs.
+      - ".github/actions/build_external_deps/**"
+      - ".github/actions/build_target_cpp/**"
+      - ".github/actions/coverage_cpp/**"
+      - ".github/actions/test_cpp/**"
+      # Prose: no build or test reads it.
+      - "!src/shared_modules/metrics/README.md"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  metrics-modules:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Cancel previous runs
+        uses: fkirc/skip-duplicate-actions@v5.3.2
+        with:
+          cancel_others: 'true'
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          skip_after_successful_duplicate: 'false'
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # Mandatory even though the library itself is STL-only: the test target links gtest/gmock
+      # from src/external/googletest/lib (produced by `make build-external TARGET=manager TEST=1`)
+      # and jsonDump.cpp needs ext_rapidjson, which only exists after `make deps`.
+      - name: Project dependencies
+        uses: ./.github/actions/build_external_deps
+
+      # No -DTARGET is passed, so IS_AGENT stays FALSE and the server-only branch that owns
+      # add_subdirectory(shared_modules/metrics) is the one configured. The library only declares
+      # `cxx_std_17` as a PUBLIC floor for its strict-C++17 consumers; it is not pinned, so this job
+      # compiles it and its test as C++20 (the tree default) and cannot catch a C++20-ism.
+      - name: Wazuh Metrics - Build tests
+        uses: ./.github/actions/build_target_cpp
+        with:
+          target: "wazuh_metrics_utest"
+          test: "true"
+          asan: "false"
+
+      # Valgrind is deliberately off. Three reasons: (1) this leg never had a working valgrind run
+      # (test_cpp used to wrap only the ctest driver; its branch now traces the test binaries); (2)
+      # slidingWindowRate_test.cpp asserts over wall-clock windows and valgrind's serialization
+      # shifts the increments out of the window under test; (3) realisticScenarios_test.cpp is
+      # 16 threads x 100k atomic adds, which valgrind turns from seconds into minutes. The leak
+      # surface valgrind would cover is covered by the ASAN job below, which compiles with
+      # -fsanitize=leak.
+      - name: Wazuh Metrics - Run tests
+        uses: ./.github/actions/test_cpp
+        with:
+          target: "wazuh_metrics_utest"
+          allowed_skips: "0"
+          valgrind: "false"
+
+      # Function coverage is not gated: include/ is ~1.4k lines of headers of which iMetric.hpp
+      # and iManager.hpp are pure interfaces, so FNF is dominated by implicit virtual destructors
+      # and per-TU inline instantiations that no test can drive. Line coverage over src/ +
+      # include/ is the meaningful gate here.
+      - name: Wazuh Metrics - Coverage
+        uses: ./.github/actions/coverage_cpp
+        with:
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          path: src/shared_modules/metrics
+          test_directory: src/shared_modules/metrics
+          id: wazuh_metrics
+          validate_function_coverage: "false"
+
+  metrics-asan:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Project dependencies
+        uses: ./.github/actions/build_external_deps
+
+      - name: Wazuh Metrics - Build tests
+        uses: ./.github/actions/build_target_cpp
+        with:
+          target: "wazuh_metrics_utest"
+          test: "true"
+          asan: "true"
+
+      # This job is not a redundant second run of the same tests: build_target_cpp's asan mode
+      # compiles with -fsanitize=address,undefined,leak, and UBSAN is the one that matters for
+      # this library. atomicHistogram.hpp computes shift counts from an octave, casts a double
+      # percentile rank to uint64, and indexes a 128-entry std::array by a computed bucket. An
+      # off-by-one there produces a plausible number and a green test without a sanitizer.
+      - name: Wazuh Metrics - Run tests
+        uses: ./.github/actions/test_cpp
+        with:
+          target: "wazuh_metrics_utest"
+          allowed_skips: "0"
+          valgrind: "false"

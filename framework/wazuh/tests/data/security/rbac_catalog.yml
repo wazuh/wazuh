@@ -66,6 +66,8 @@ get_rbac_actions:
           effect: allow
         related_endpoints:
           - DELETE /agents
+          - POST /agents
+          - POST /agents/insert
       agent:read:
         description: Access agents information (id, name, group, last keep alive, etc)
         resources:
@@ -79,10 +81,8 @@ get_rbac_actions:
           effect: allow
         related_endpoints:
           - GET /agents
-          - GET /agents/{agent_id}/config/{component}/{configuration}
-          - GET /agents/{agent_id}/key
-          - GET /agents/{agent_id}/daemons/stats
-          - GET /agents/{agent_id}/stats/{component}
+          - PUT /agents/group/{group_id}/restart
+          - PUT /agents/group/{group_id}/reload
           - GET /agents/no_group
           - GET /agents/outdated
           - GET /agents/stats/distinct
@@ -91,6 +91,19 @@ get_rbac_actions:
           - GET /agents/summary/status
           - GET /groups/{group_id}/agents
           - GET /overview/agents
+      agent:read_secrets:
+        description: Read the agents' pre-shared keys -- the secrets stored in client.keys -- in clear
+        resources:
+          - agent:id
+          - agent:group
+        example:
+          actions:
+            - agent:read_secrets
+          resources:
+            - agent:id:*
+          effect: allow
+        related_endpoints:
+          - GET /agents/{agent_id}/key
       agent:create:
         description: Create new agents
         resources:
@@ -139,20 +152,6 @@ get_rbac_actions:
           - PUT /agents/{agent_id}/group/{group_id}
           - DELETE /agents/group
           - PUT /agents/group
-      agent:reconnect:
-        description: Force reconnect agents
-        resources:
-          - agent:id
-          - agent:group
-        example:
-          actions:
-            - agent:reconnect
-          resources:
-            - agent:id:050
-            - agent:id:049
-          effect: deny
-        related_endpoints:
-          - PUT /agents/reconnect
       agent:restart:
         description: Restart agents
         resources:
@@ -168,7 +167,6 @@ get_rbac_actions:
         related_endpoints:
           - PUT /agents/{agent_id}/restart
           - PUT /agents/group/{group_id}/restart
-          - PUT /agents/node/{node_id}/restart
           - PUT /agents/restart
       agent:reload:
         description: Reload agents
@@ -185,8 +183,58 @@ get_rbac_actions:
         related_endpoints:
           - PUT /agents/{agent_id}/reload
           - PUT /agents/group/{group_id}/reload
-          - PUT /agents/node/{node_id}/reload
           - PUT /agents/reload
+      agent:scan_vulnerability:
+        description: Trigger an on-demand vulnerability scan on agents
+        resources:
+          - agent:id
+          - agent:group
+        example:
+          actions:
+            - agent:scan_vulnerability
+          resources:
+            - agent:id:050
+            - agent:id:049
+          effect: deny
+        related_endpoints:
+          - PUT /agents/scan/vulnerability
+      enrollment_token:create:
+        description: Mint enrollment tokens (the credential a new agent pastes to enroll over HTTPS)
+        example:
+          actions:
+            - enrollment_token:create
+          resources:
+            - "*:*:*"
+          effect: allow
+        resources:
+          - "*:*"
+        related_endpoints:
+          - POST /agents/enrollment-tokens
+      enrollment_token:read:
+        description: List enrollment tokens (their id, address, dates and uses; never their credential)
+        example:
+          actions:
+            - enrollment_token:read
+          resources:
+            - "*:*:*"
+          effect: allow
+        resources:
+          - "*:*"
+        related_endpoints:
+          - GET /agents/enrollment-tokens
+      enrollment_token:delete:
+        description: Revoke enrollment tokens
+        example:
+          actions:
+            - enrollment_token:delete
+          resources:
+            - "*:*:*"
+          effect: allow
+        resources:
+          - "*:*"
+        related_endpoints:
+          - DELETE /agents/enrollment-tokens
+          - DELETE /agents/enrollment-tokens/{token_id}
       agent:uninstall:
         description: Check user's permission to uninstall agents
         example:
@@ -214,7 +262,6 @@ get_rbac_actions:
         related_endpoints:
           - PUT /agents/upgrade
           - PUT /agents/upgrade_custom
-          - GET /agents/upgrade_result
       group:delete:
         description: Delete agent groups
         resources:
@@ -238,6 +285,8 @@ get_rbac_actions:
             - group:id:*
           effect: allow
         related_endpoints:
+          - PUT /agents/group/{group_id}/restart
+          - PUT /agents/group/{group_id}/reload
           - GET /groups
           - GET /groups/{group_id}/agents
           - GET /groups/{group_id}/configuration
@@ -280,8 +329,6 @@ get_rbac_actions:
             - node:id:worker3
           effect: deny
         related_endpoints:
-          - PUT /agents/node/{node_id}/restart
-          - PUT /agents/node/{node_id}/reload
           - GET /cluster/local/info
           - GET /cluster/local/config
           - GET /cluster/nodes
@@ -289,7 +336,9 @@ get_rbac_actions:
           - GET /cluster/{node_id}/status
           - GET /cluster/{node_id}/info
           - GET /cluster/{node_id}/configuration
+          - PUT /cluster/{node_id}/configuration
           - GET /cluster/{node_id}/daemons/stats
+          - GET /cluster/{node_id}/daemons/remoted/tls
           - GET /cluster/{node_id}/logs
           - GET /cluster/{node_id}/logs/summary
           - PUT /cluster/restart
@@ -321,6 +370,22 @@ get_rbac_actions:
           effect: allow
         related_endpoints:
           - GET /cluster/api/config
+      cluster:read_secrets:
+        description: Read the sensitive configuration values -- the enrollment password and the cluster
+          key -- in clear instead of masked, and change the cluster key or the indexer section
+        example:
+          actions:
+            - cluster:read_secrets
+          resources:
+            - node:id:master-node
+          effect: allow
+        resources:
+          - node:id
+        related_endpoints:
+          - GET /cluster/local/config
+          - GET /cluster/{node_id}/configuration
+          - PUT /cluster/{node_id}/configuration
+          - GET /cluster/{node_id}/configuration/{component}/{configuration}
       cluster:update_config:
         description: Change the Wazuh's cluster node configuration
         resources:
@@ -482,6 +547,8 @@ get_rbac_actions:
             - "*:*:*"
           effect: allow
         related_endpoints:
+          - GET /security/actions
+          - GET /security/resources
           - GET /security/config
       security:update_config:
         description: Update current system security configuration
@@ -508,18 +575,6 @@ get_rbac_actions:
           effect: deny
         related_endpoints:
           - PUT /security/user/revoke
-      task:status:
-        description: Access task's status information
-        resources:
-          - "*:*"
-        example:
-          actions:
-            - task:status
-          resources:
-            - "*:*:*"
-          effect: deny
-        related_endpoints:
-          - GET /tasks/status
 
 get_rbac_resources:
   - params:

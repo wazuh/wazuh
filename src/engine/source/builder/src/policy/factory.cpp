@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "policy/factory.hpp"
 
 #include <numeric> // std::accumulate
@@ -6,6 +7,8 @@
 #include <vector>
 
 #include <fmt/format.h>
+
+#include <base/logging.hpp>
 
 #include <fastmetrics/registry.hpp>
 #include <store/utils.hpp>
@@ -99,7 +102,18 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
     {
         auto assetName = syntax::asset::getAssetName(assetData);
 
-        if (!syntax::asset::isEnabledResource(assetData))
+        bool enabled = false;
+        try
+        {
+            enabled = syntax::asset::isEnabledResource(assetData);
+        }
+        catch (const std::exception& e)
+        {
+            // Name the asset: this error is all the log says about why the policy did not build
+            throw std::runtime_error(
+                fmt::format("Error building {} {}{}: {}", assetType, assetName, contextInfo, e.what()));
+        }
+        if (!enabled)
         {
             return;
         }
@@ -164,6 +178,13 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
 
             if (!syntax::asset::isEnabledResource(decoder))
             {
+                if (decUUID == policy.getRootDecoderUUID())
+                {
+                    throw std::runtime_error(
+                        fmt::format("The root decoder '{}' [id: '{}'] is disabled; enable it before using this policy",
+                                    rootDecoderName.toStr(),
+                                    decUUID));
+                }
                 continue;
             }
 
@@ -223,6 +244,36 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
         }
     }
 
+    // Decoders that declare no parent of their own were attached above to the integration default
+    // parent or, failing that, to the policy root decoder. If any decoder ended up depending on the
+    // root but the root itself never made it into the tree, the graph is unbuildable.
+    // Reachable when the root decoder is disabled, belongs only to disabled
+    // integrations, or is not referenced by any integration of the policy.
+    // Policies whose decoders all declare explicit parents never depend on the root, so they are left
+    // alone: the root decoder is legitimately absent from the tree there.
+    const auto decodersIt = builtAssets.find(AssetPipelineStage::DECODERS_TREE);
+    if (decodersIt != builtAssets.end() && !isAlreadyBuilt(rootDecoderName.toStr(), AssetPipelineStage::DECODERS_TREE))
+    {
+        const auto& decoders = decodersIt->second.assets;
+        const bool rootIsRequired =
+            std::any_of(decoders.cbegin(),
+                        decoders.cend(),
+                        [&rootDecoderName](const auto& entry)
+                        {
+                            const auto& parents = entry.second.parents();
+                            return std::find(parents.cbegin(), parents.cend(), rootDecoderName) != parents.cend();
+                        });
+
+        if (rootIsRequired)
+        {
+            throw std::runtime_error(fmt::format(
+                "The root decoder '{}' [id: '{}'] is required by the policy decoders but is not part of its enabled "
+                "content; it must be enabled and belong to an enabled integration of the policy",
+                rootDecoderName.toStr(),
+                policy.getRootDecoderUUID()));
+        }
+    }
+
     assetBuilder->clearIntegrationData();
 
     // Filters
@@ -258,6 +309,14 @@ BuiltAssets buildAssets(const cm::store::dataType::Policy& policy,
         for (const auto& output : outputsForSpace)
         {
             buildAndStoreAsset(output, "", AssetPipelineStage::OUTPUTS_TREE, "Output");
+        }
+
+        // Not a failure, the outputs may all be disabled on purpose, but the space then delivers nothing
+        const auto outputsIt = builtAssets.find(AssetPipelineStage::OUTPUTS_TREE);
+        if (outputsIt == builtAssets.end() || outputsIt->second.assets.empty())
+        {
+            LOG_WARNING("Space '{}' has no enabled output: its events are processed and sent nowhere",
+                        policy.getOriginSpace());
         }
     }
 

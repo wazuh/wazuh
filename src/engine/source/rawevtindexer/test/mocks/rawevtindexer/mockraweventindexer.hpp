@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _RAWEVENTINDEXER_MOCKRAWEVENTINDEXER_HPP
 #define _RAWEVENTINDEXER_MOCKRAWEVENTINDEXER_HPP
 
@@ -11,6 +12,7 @@ class MockRawEventIndexer : public IRawEventIndexer
 {
 public:
     MOCK_METHOD(void, index, (const std::string& data), (override));
+    MOCK_METHOD(void, index, (std::string && data), (override));
     MOCK_METHOD(void, index, (const char* data), (override));
     MOCK_METHOD(void, index, (std::string_view data), (override));
     MOCK_METHOD(void, enable, (), (override));

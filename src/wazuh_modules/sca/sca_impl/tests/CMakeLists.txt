@@ -41,10 +41,18 @@ link_libraries(
   gmock_main)
 
 add_executable(sca_unit_test sca_test.cpp)
-target_link_libraries(sca_unit_test PRIVATE SCAImpl)
+# agent_metadata: the fixture resets the shared-memory provider so these cases do not inherit
+# whichever agent id another test binary in this tree happened to leave behind.
+target_link_libraries(sca_unit_test PRIVATE SCAImpl agent_metadata)
 add_test(NAME SCATest COMMAND sca_unit_test)
 
 set_tests_properties(SCATest PROPERTIES LABELS "sca")
+
+add_executable(sca_policy_unit_test sca_policy_test.cpp)
+target_link_libraries(sca_policy_unit_test PRIVATE SCAImpl)
+add_test(NAME SCAPolicyTest COMMAND sca_policy_unit_test)
+
+set_tests_properties(SCAPolicyTest PROPERTIES LABELS "sca")
 
 add_executable(sca_policy_loader_unit_test sca_policy_loader_test.cpp)
 target_link_libraries(sca_policy_loader_unit_test PRIVATE SCAImpl)
@@ -70,6 +78,12 @@ add_test(NAME SCAUtilsTest COMMAND sca_utils_unit_test)
 
 set_tests_properties(SCAUtilsTest PROPERTIES LABELS "sca")
 
+add_executable(sca_reason_sanitizer_unit_test sca_reason_sanitizer_test.cpp)
+target_link_libraries(sca_reason_sanitizer_unit_test PRIVATE SCAImpl)
+add_test(NAME SCAReasonSanitizerTest COMMAND sca_reason_sanitizer_unit_test)
+
+set_tests_properties(SCAReasonSanitizerTest PROPERTIES LABELS "sca")
+
 add_executable(check_condition_evaluator_unit_test
                check_condition_evaluator_test.cpp)
 target_link_libraries(check_condition_evaluator_unit_test PRIVATE SCAImpl)
@@ -77,6 +91,12 @@ add_test(NAME CheckConditionEvaluatorTest
          COMMAND check_condition_evaluator_unit_test)
 
 set_tests_properties(CheckConditionEvaluatorTest PROPERTIES LABELS "sca")
+
+add_executable(unique_lines_unit_test unique_lines_test.cpp)
+target_link_libraries(unique_lines_unit_test PRIVATE SCAImpl)
+add_test(NAME UniqueLinesTest COMMAND unique_lines_unit_test)
+
+set_tests_properties(UniqueLinesTest PROPERTIES LABELS "sca")
 
 add_executable(rule_creation_unit_test rule_creation_test.cpp)
 target_link_libraries(rule_creation_unit_test PRIVATE SCAImpl)
@@ -139,6 +159,12 @@ target_link_libraries(sca_dataclean_unit_test PRIVATE SCAImpl)
 add_test(NAME SCADataCleanTest COMMAND sca_dataclean_unit_test)
 
 set_tests_properties(SCADataCleanTest PROPERTIES LABELS "sca")
+
+add_executable(sca_identity_unit_test sca_identity_test.cpp)
+target_link_libraries(sca_identity_unit_test PRIVATE SCAImpl agent_metadata)
+add_test(NAME SCAIdentityTest COMMAND sca_identity_unit_test)
+
+set_tests_properties(SCAIdentityTest PROPERTIES LABELS "sca")
 
 if(WIN32)
   add_executable(registry_rule_evaluator_unit_test

@@ -1,16 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _JSON_H
 #define _JSON_H
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <memory>
+#include <new>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -27,10 +32,107 @@
 namespace json
 {
 
+/**
+ * @brief Base allocator of every engine JSON document: rapidjson's CrtAllocator, but an allocation failure throws
+ * std::bad_alloc instead of returning a null block that rapidjson would write through.
+ */
+struct BaseAllocator : rapidjson::CrtAllocator
+{
+    /**
+     * @brief Test hook: when non-zero, the n-th allocation of the calling thread fails with std::bad_alloc
+     * (1 = the next one) and the counter goes back to zero. Only tests set it.
+     */
+    static inline thread_local std::size_t failAt = 0;
+
+    void* Malloc(size_t size)
+    {
+        if (size != 0 && injectedFailure())
+        {
+            throw std::bad_alloc();
+        }
+        void* block = rapidjson::CrtAllocator::Malloc(size);
+        if (block == nullptr && size != 0)
+        {
+            throw std::bad_alloc();
+        }
+        return block;
+    }
+
+    void* Realloc(void* originalPtr, size_t originalSize, size_t newSize)
+    {
+        if (newSize != 0 && injectedFailure())
+        {
+            throw std::bad_alloc();
+        }
+        void* block = rapidjson::CrtAllocator::Realloc(originalPtr, originalSize, newSize);
+        if (block == nullptr && newSize != 0)
+        {
+            throw std::bad_alloc();
+        }
+        return block;
+    }
+
+private:
+    static bool injectedFailure() noexcept { return failAt != 0 && --failAt == 0; }
+};
+
+/**
+ * @brief The base allocator every pool and pointer is built with. It is stateless, so one instance serves all threads;
+ * passing it saves the base allocator rapidjson otherwise heap-allocates per document and per pointer, and the leak
+ * of that object when the constructor that created it throws.
+ */
+inline BaseAllocator& baseAllocator() noexcept
+{
+    static BaseAllocator allocator;
+    return allocator;
+}
+
+/// Pool allocator of the engine documents: rapidjson's pool on the shared base allocator.
+class Allocator : public rapidjson::MemoryPoolAllocator<BaseAllocator>
+{
+public:
+    explicit Allocator(size_t chunkSize = RAPIDJSON_ALLOCATOR_DEFAULT_CHUNK_CAPACITY)
+        : MemoryPoolAllocator(chunkSize, &baseAllocator())
+    {
+    }
+
+    Allocator(void* buffer, size_t size, size_t chunkSize = RAPIDJSON_ALLOCATOR_DEFAULT_CHUNK_CAPACITY)
+        : MemoryPoolAllocator(buffer, size, chunkSize, &baseAllocator())
+    {
+    }
+};
+
+using Document = rapidjson::GenericDocument<rapidjson::UTF8<>, Allocator, BaseAllocator>;
+using Value = rapidjson::GenericValue<rapidjson::UTF8<>, Allocator>;
+using Pointer = rapidjson::GenericPointer<Value, BaseAllocator>; ///< Token storage on the throwing allocator too.
+
+/// Builds a pointer from a path: the tokens live on the throwing allocator, an allocation failure throws
+/// std::bad_alloc.
+inline Pointer makePointer(std::string_view path)
+{
+    return Pointer(path.data(), path.size(), &baseAllocator());
+}
+using Reader = rapidjson::GenericReader<rapidjson::UTF8<>, rapidjson::UTF8<>, BaseAllocator>;
+using StringBuffer = rapidjson::GenericStringBuffer<rapidjson::UTF8<>, BaseAllocator>;
+
+} // namespace json
+
+namespace rapidjson
+{
+/// rapidjson specialises PutN() (indentation of PrettyWriter) with memset only for its default StringBuffer
+inline void PutN(json::StringBuffer& stream, char c, size_t n)
+{
+    std::memset(stream.Push(n), c, n * sizeof(c));
+}
+} // namespace rapidjson
+
+namespace json
+{
+
 class PointerPath
 {
 private:
-    rapidjson::Pointer m_pointer; ///< RapidJSON pointer object, used for JSON access. Initialized from m_path.
+    json::Pointer m_pointer; ///< RapidJSON pointer object, used for JSON access. Initialized from m_path.
 
 public:
     /**
@@ -39,7 +141,7 @@ public:
      * @throws std::runtime_error If the provided path is not a valid JSON pointer.
      */
     PointerPath(std::string_view path)
-        : m_pointer(path.data(), static_cast<rapidjson::SizeType>(path.size()))
+        : m_pointer(path.data(), path.size(), &json::baseAllocator())
     {
         if (!m_pointer.IsValid())
         {
@@ -58,16 +160,30 @@ public:
     {
     }
 
-    // Copy and move (rapidjson::Pointer is copyable)
-    PointerPath(const PointerPath&) = default;
-    PointerPath& operator=(const PointerPath&) = default;
-    PointerPath(PointerPath&&) noexcept = default;
-    PointerPath& operator=(PointerPath&&) noexcept = default;
+    // Copies allocate the tokens and may throw std::bad_alloc; the assignment copies first and swaps, so a failure
+    // leaves both objects as they were (rapidjson's own assignment frees the old tokens before allocating the new
+    // ones). Moves swap: json::Pointer has no move constructor, and a defaulted move would copy and could throw.
+    PointerPath(const PointerPath& other)
+        : m_pointer(other.m_pointer, &json::baseAllocator())
+    {
+    }
+    PointerPath& operator=(const PointerPath& other)
+    {
+        PointerPath copy(other);
+        m_pointer.Swap(copy.m_pointer);
+        return *this;
+    }
+    PointerPath(PointerPath&& other) noexcept { m_pointer.Swap(other.m_pointer); }
+    PointerPath& operator=(PointerPath&& other) noexcept
+    {
+        m_pointer.Swap(other.m_pointer);
+        return *this;
+    }
 
-    // Implicit conversion to rapidjson::Pointer
-    operator const rapidjson::Pointer&() const { return m_pointer; }
-    // Explicit getter for the rapidjson::Pointer, if needed.
-    const rapidjson::Pointer& getPointer() const { return m_pointer; }
+    // Implicit conversion to json::Pointer
+    operator const json::Pointer&() const { return m_pointer; }
+    // Explicit getter for the json::Pointer, if needed.
+    const json::Pointer& getPointer() const { return m_pointer; }
 };
 
 inline const PointerPath ROOT_PP {""}; ///< Constant PointerPath representing the root of the JSON document.
@@ -85,15 +201,19 @@ enum class RetGet
 constexpr bool RECURSIVE {true};
 constexpr bool NOT_RECURSIVE {false};
 
+class PathWriter;
+
 /**
  * @brief JSON document wrapper around RapidJSON.
  *
  * Provides a high-level, type-safe API for creating, querying and manipulating
- * JSON documents.  Internally uses a `rapidjson::Document` for storage.
+ * JSON documents.  Internally uses a `json::Document` for storage.
  * Paths are expressed as JSON Pointer strings (e.g. "/a/b/0").
  */
 class Json
 {
+    friend class PathWriter;
+
 public:
     enum class Type
     {
@@ -192,9 +312,9 @@ private:
     // document (which references the allocator) goes first, then the allocator, then
     // the buffer the allocator lives in. Both pointers are null for standard documents.
     std::unique_ptr<uint8_t[]> m_compactBuffer; ///< Initial memory block of a compact document (null otherwise).
-    std::unique_ptr<rapidjson::MemoryPoolAllocator<>>
+    std::unique_ptr<json::Allocator>
         m_ownAllocator; ///< Heap-stable small-chunk allocator of a compact document (null otherwise).
-    rapidjson::Document m_document;
+    json::Document m_document;
 
     /// Tag to select the compact-document constructor.
     struct CompactTag
@@ -213,13 +333,31 @@ private:
      */
     Json(CompactTag, size_t capacityHint);
 
+    /// Tag to select the exact-size document constructor.
+    struct ExactTag
+    {
+    };
+
     /**
-     * @brief Construct a new Json object form a rapidjason::Value.
-     * Copies the value.
+     * @brief Construct an empty document whose pool holds exactly @p poolBytes.
      *
-     * @param value The rapidjson::Value to copy.
+     * Allocates one block of the allocator bookkeeping header plus @p poolBytes bytes and binds
+     * the document to a small-chunk allocator living in it. Unlike Json(CompactTag, size_t) it
+     * never rounds up to COMPACT_INITIAL_CAPACITY; if the document later outgrows the block,
+     * the pool grows in COMPACT_CHUNK_CAPACITY steps.
+     *
+     * @param poolBytes Bytes the document will allocate from its pool (0 = header only).
      */
-    Json(const rapidjson::Value& value);
+    Json(ExactTag, size_t poolBytes);
+
+    /**
+     * @brief Construct a new Json object from a json::Value.
+     * Deep-copies the value into a pool sized exactly to it (const strings are copied too), so
+     * the new document is independent of the source and reserves no more than it uses.
+     *
+     * @param value The json::Value to copy.
+     */
+    explicit Json(const json::Value& value);
 
     /**
      * @brief Construct a new Json object form a rapidjason::GenericObject.
@@ -227,7 +365,7 @@ private:
      *
      * @param object The rapidjson::GenericObject to copy.
      */
-    Json(const rapidjson::GenericObject<true, rapidjson::Value>& object);
+    Json(const rapidjson::GenericObject<true, json::Value>& object);
 
     /**
      * @brief Get Json type from internal rapidjson type.
@@ -259,7 +397,7 @@ private:
      * @param source The RapidJSON value to merge.
      * @param path JSON pointer path to the target node.
      */
-    void merge(const bool isRecursive, const rapidjson::Value& source, std::string_view path);
+    void merge(const bool isRecursive, const json::Value& source, std::string_view path);
 
 public:
     /**
@@ -267,14 +405,153 @@ public:
      *
      */
     Json();
+    // ---------------------------------------------------------------------------------------------
+    // Bounded parsing.
+    //
+    // A document built from text goes through parseBounded() — the text constructors below,
+    // Json::compact() and the helper-argument literal parser of the builder — so a JSON text nested
+    // deeper than MAX_DEPTH never becomes a DOM and the recursions that walk a DOM afterwards
+    // (copy on Pointer::Set, Writer::Accept, merge, ...) are bounded by construction.
+    // ---------------------------------------------------------------------------------------------
 
+    /**
+     * @brief Maximum nesting depth (open objects + arrays at any point) of a document built from text.
+     *
+     * Depth 1 is the root container: a text with MAX_DEPTH nested containers parses, one with
+     * MAX_DEPTH + 1 is a parse error. It is the single engine-wide nesting limit: parsers that build
+     * structure from untrusted text without rapidjson (the containers built from an XML document, paths
+     * from event keys) use it too.
+     */
+    static constexpr std::size_t MAX_DEPTH = 256;
+
+    /**
+     * merge() between objects scans the destination for each member of the source. Once the scans of one merge have
+     * visited more than MERGE_INDEX_SCAN_FACTOR times the number of members of the destination, the rest of its
+     * lookups go through a local index of the destination members instead. Building the index costs a small fraction
+     * of the scanning already done by then, so a merge is never noticeably slower than plain scanning and the cost of
+     * merging wide objects grows almost linearly. It is public so that tests and benchmarks size their inputs from
+     * it; it is not configuration.
+     */
+    static constexpr std::size_t MERGE_INDEX_SCAN_FACTOR = 512;
+
+    /**
+     * merge() between arrays compares each element of the source with the elements of the destination, and adds it
+     * when none is equal. Once the comparisons of one merge exceed MERGE_ARRAY_INDEX_SCAN_FACTOR times the number of
+     * elements of the destination, the rest of the source is looked up through a local hash index of the destination
+     * instead, with the same result. It is public so that tests and benchmarks size their inputs from it; it is not
+     * configuration.
+     */
+    static constexpr std::size_t MERGE_ARRAY_INDEX_SCAN_FACTOR = 512;
+
+    /**
+     * Comparing two objects looks each member of the left one up in the right one by scanning it, as rapidjson does.
+     * Once the names compared for one object exceed EQUALS_INDEX_SCAN_FACTOR times its number of members, the rest of
+     * its members are looked up through a local index of the right object instead, with the same result. It is public
+     * so that tests and benchmarks size their inputs from it; it is not configuration.
+     */
+    static constexpr std::size_t EQUALS_INDEX_SCAN_FACTOR = 512;
+
+    /// Text of the depth-cap failure, as it appears in exceptions and parser traces ("... (256)" when formatted).
+    static constexpr std::string_view DEPTH_ERROR_MSG = "nesting depth exceeds the limit";
+
+    /**
+     * @brief Parse @p is into @p doc rejecting any nesting deeper than MAX_DEPTH.
+     *
+     * PRECONDITION: @p doc is a fresh (null) document. rapidjson's Document::Populate keeps a
+     * previous value when the generator fails, so parsing into a used document is not supported
+     * (asserted in debug builds). On failure @p doc stays null.
+     *
+     * The returned result is the Reader's: Populate never sets doc.HasParseError(), so callers MUST
+     * use this ParseResult. Its code is kParseErrorTermination when — and only when — the depth cap
+     * fired (json::Document's own handler never returns false); see isDepthError().
+     *
+     * @tparam parseFlags rapidjson parse flags (e.g. kParseStopWhenDoneFlag). kParseInsituFlag is not supported.
+     * @param doc Fresh document that receives the value (its allocator is used, so a compact document keeps its pool).
+     * @param is Input stream (StringStream, EncodedInputStream<UTF8<>, MemoryStream>, ...).
+     */
+    template<unsigned parseFlags = rapidjson::kParseNoFlags, typename InputStream>
+    static rapidjson::ParseResult parseBounded(json::Document& doc, InputStream& is)
+    {
+        static_assert(!(parseFlags & rapidjson::kParseInsituFlag), "in-situ parsing is not supported by parseBounded");
+        RAPIDJSON_ASSERT(doc.IsNull());
+        rapidjson::ParseResult result;
+        auto generator = [&](json::Document& handler) -> bool
+        {
+            BoundedHandler<json::Document> guard {handler, MAX_DEPTH};
+            json::Reader reader;
+            result = reader.Parse<parseFlags>(is, guard);
+            return static_cast<bool>(result);
+        };
+        doc.Populate(generator); // lvalue generator: Populate takes Generator&
+        return result;
+    }
+
+    /// @return true iff @p result is the depth-cap failure produced by parseBounded().
+    static bool isDepthError(const rapidjson::ParseResult& result)
+    {
+        return result.Code() == rapidjson::kParseErrorTermination;
+    }
+
+private:
+    /**
+     * @brief rapidjson Handler that forwards every SAX event to @p H and aborts the parse once the
+     * nesting depth exceeds @p maxDepth (returning false makes the Reader stop with kParseErrorTermination).
+     */
+    template<typename H>
+    class BoundedHandler
+    {
+    public:
+        using Ch = typename H::Ch;
+
+        BoundedHandler(H& inner, std::size_t maxDepth)
+            : m_inner(inner)
+            , m_maxDepth(maxDepth)
+        {
+        }
+
+        bool Null() { return m_inner.Null(); }
+        bool Bool(bool b) { return m_inner.Bool(b); }
+        bool Int(int i) { return m_inner.Int(i); }
+        bool Uint(unsigned u) { return m_inner.Uint(u); }
+        bool Int64(int64_t i) { return m_inner.Int64(i); }
+        bool Uint64(uint64_t u) { return m_inner.Uint64(u); }
+        bool Double(double d) { return m_inner.Double(d); }
+        bool RawNumber(const Ch* str, rapidjson::SizeType length, bool copy)
+        {
+            return m_inner.RawNumber(str, length, copy);
+        }
+        bool String(const Ch* str, rapidjson::SizeType length, bool copy) { return m_inner.String(str, length, copy); }
+        bool Key(const Ch* str, rapidjson::SizeType length, bool copy) { return m_inner.Key(str, length, copy); }
+        bool StartObject() { return enter() && m_inner.StartObject(); }
+        bool EndObject(rapidjson::SizeType memberCount)
+        {
+            --m_depth;
+            return m_inner.EndObject(memberCount);
+        }
+        bool StartArray() { return enter() && m_inner.StartArray(); }
+        bool EndArray(rapidjson::SizeType elementCount)
+        {
+            --m_depth;
+            return m_inner.EndArray(elementCount);
+        }
+
+    private:
+        /// Counts one more open container; false (abort) when the cap is exceeded.
+        bool enter() { return ++m_depth <= m_maxDepth; }
+
+        H& m_inner;
+        std::size_t m_maxDepth;
+        std::size_t m_depth {0};
+    };
+
+public:
     /**
      * @brief Construct a new Json object from a rapidjason Document.
      * Moves the document.
      *
-     * @param document The rapidjson::Document to move.
+     * @param document The json::Document to move.
      */
-    explicit Json(rapidjson::Document&& document);
+    explicit Json(json::Document&& document);
 
     /**
      * @brief Construct a new Json object from a json string
@@ -293,7 +570,7 @@ public:
     /************************************************************************************/
     // Compact documents (small allocator)
     //
-    // A standard rapidjson::Document allocates memory in 64 KB chunks. For small,
+    // A standard json::Document allocates memory in 64 KB chunks. For small,
     // long-lived documents (cached agent headers, helper-function values) that wastes
     // RSS. A compact Json starts with a small initial block and grows in small steps.
     /************************************************************************************/
@@ -306,7 +583,7 @@ public:
      *
      * The initial block is max(COMPACT_INITIAL_CAPACITY, capacityHint rounded up to a
      * COMPACT_CHUNK_CAPACITY multiple); if the document outgrows it, the pool grows in
-     * COMPACT_CHUNK_CAPACITY steps. A small allocator bookkeeping header (~48 bytes)
+     * COMPACT_CHUNK_CAPACITY steps. A small allocator bookkeeping header (56 bytes on LP64)
      * lives inside the initial block.
      *
      * @param src The JSON string to parse.
@@ -336,7 +613,9 @@ public:
     /**
      * @brief Bytes actually allocated by the document's memory pool (its capacity).
      * For a standard document this is a multiple of 64 KB once anything is allocated;
-     * for a compact one, the initial block plus COMPACT_CHUNK_CAPACITY-sized chunks.
+     * for a compact one, the initial block plus COMPACT_CHUNK_CAPACITY-sized chunks; for an
+     * element copied by getArray(), getObject() or getJson(), exactly its content (plus
+     * COMPACT_CHUNK_CAPACITY-sized chunks if it is mutated later).
      */
     size_t getAllocatedMemory() const;
 
@@ -365,10 +644,10 @@ public:
      *
      * @param lhs Left-hand side Json.
      * @param rhs Right-hand side Json.
-     * @return true if the underlying documents are equal.
+     * @return true if the underlying documents are equal, as rapidjson's operator== compares them.
      * @return false otherwise.
      */
-    friend bool operator==(const Json& lhs, const Json& rhs) { return lhs.m_document == rhs.m_document; }
+    friend bool operator==(const Json& lhs, const Json& rhs);
 
     /**
      * @brief Inequality comparison operator.
@@ -439,6 +718,15 @@ public:
      * @throws std::runtime_error If the pointer path is invalid.
      */
     bool exists(std::string_view pointerPath) const;
+
+    /**
+     * @brief Test decoded member names at one object without copying or traversing member values.
+     *
+     * Calls predicate with a length-aware view of each name, including repeated names, until it
+     * returns true. Views are valid while this document remains alive and unmodified.
+     * Returns false for an absent path, a non-object, or no match. Predicate exceptions propagate.
+     */
+    bool anyMemberName(const std::function<bool(std::string_view)>& predicate, const PointerPath& path = ROOT_PP) const;
 
     /**
      * @brief Check if the Json contains a field with the given dot path, and if so, with
@@ -521,7 +809,7 @@ public:
      * @note out its only assigned if the field is found and is a string; in all other cases it is left unchanged.
      */
     template<typename T>
-    RetGet getString(T& out, const PointerPath& path = ROOT_PP) const noexcept
+    RetGet getString(T& out, const PointerPath& path = ROOT_PP) const noexcept(std::is_same_v<T, std::string_view>)
     {
         static_assert(std::is_same_v<T, std::string_view> || std::is_same_v<T, std::string>,
                       "T must be std::string_view or std::string");
@@ -544,6 +832,19 @@ public:
         }
         return RetGet::Success;
     }
+
+    /**
+     * @brief Get a string through a unique path of object members.
+     *
+     * Each decoded pointer token must match exactly one member, comparing both bytes and length.
+     * Arrays are not traversed; numeric tokens are object member names. An empty path selects the root.
+     * Off-path members are not traversed or checked for uniqueness.
+     *
+     * @return Success, NotFound (absent or repeated member), or WrongType (non-object intermediate
+     *         or non-string leaf). The output is assigned only on success.
+     * @warning The returned view is valid only while this document remains alive and unmodified.
+     */
+    RetGet getUniqueString(std::string_view& out, const PointerPath& path = ROOT_PP) const noexcept;
 
     /**
      * @brief Get the value of the int field at the given path.
@@ -621,6 +922,10 @@ public:
     /**
      * @brief Get the value of the array field at the given path.
      *
+     * Each element is an independent document whose pool is sized exactly to its content: it is
+     * meant to be read or copied into another document. To mutate one heavily, copy it with
+     * Json(const Json&), which yields a standard (64 KB-chunk) document.
+     *
      * @param path JSON pointer path to the field (default: root).
      * @return std::optional<std::vector<Json>> The array elements, or std::nullopt if not found or not an array.
      * @throws std::runtime_error If the pointer path is invalid.
@@ -629,6 +934,10 @@ public:
 
     /**
      * @brief get the value of the object field.
+     *
+     * Each member value is an independent document whose pool is sized exactly to its content: it
+     * is meant to be read or copied into another document. To mutate one heavily, copy it with
+     * Json(const Json&), which yields a standard (64 KB-chunk) document.
      *
      * @param path The base pointer path to get.
      *
@@ -698,7 +1007,11 @@ public:
     std::optional<std::string> str(std::string_view path) const;
 
     /**
-     * @brief Get a copy of the Json object or nothing if the path not found.c++ diagram
+     * @brief Get a copy of the Json object or nothing if the path not found.
+     *
+     * The copy is an independent document whose pool is sized exactly to its content: it is meant
+     * to be read or copied into another document. To mutate it heavily, copy it with
+     * Json(const Json&), which yields a standard (64 KB-chunk) document.
      *
      * @param path The path to the object, default value is root object ("").
      * @return std::optional<Json> The Json object if it exists, std::nullopt otherwise.
@@ -920,8 +1233,10 @@ public:
      * @brief Validate the Json agains the schema.
      *
      * @param schema The schema to validate against.
-     * @return std::optional<base::Error> Error message if validation failed, std::nullopt
-     * otherwise.
+     * @return std::optional<base::Error> Error message if validation failed or could not be completed (an
+     * allocation failure while compiling the schema or validating is reported here), std::nullopt otherwise.
+     * @note rapidjson's schema machinery keeps a few internal buffers on its default allocator (schema.h,
+     * GenericStringBuffer<EncodingType>); an allocation failure inside those is not reported by this method.
      */
     std::optional<base::Error> validate(const Json& schema) const;
 
@@ -1032,6 +1347,29 @@ public:
     void setString(std::string_view value, std::string_view path = "");
 
     /**
+     * @brief Set the String object at the path, reading every token of the path as an object member name.
+     * Unlike setString, a token made only of digits is never an array index: every node on the way that is not an
+     * object becomes one, so the cost does not depend on the value of a numeric token. Use it when the path comes
+     * from event data. As in JSON Pointer, a "-" token on an existing array still appends to it.
+     *
+     * @param value The value to set.
+     * @param path The path to the object.
+     *
+     * @throws std::runtime_error If path is invalid.
+     */
+    void setStringAsMembers(std::string_view value, std::string_view path);
+
+    /**
+     * @brief Set the Null object at the path, reading every token of the path as an object member name.
+     * @see setStringAsMembers
+     *
+     * @param path The path to the object.
+     *
+     * @throws std::runtime_error If path is invalid.
+     */
+    void setNullAsMembers(std::string_view path);
+
+    /**
      * @brief Set the Array object at the path.
      * Parents objects are created if they do not exist.
      *
@@ -1076,7 +1414,8 @@ public:
     /**
      * @brief Erase Json object at the path.
      *
-     * @param path The path to the object, default value is root object ("").
+     * @param path The path to the object, default value is root object (""). The empty path sets the root to null and
+     * returns true; the root fragment "#" erases nothing and returns false.
      * @return true if object was erased, false if object was not found.
      *
      * @throws std::runtime_error If path is invalid.
@@ -1110,7 +1449,7 @@ public:
      * @param path  The path to the object, default value is root object ("").
      *
      * @throws std::runtime_error On the following conditions:
-     * - If either path are invalid.
+     * - If either path are invalid or not found; the message names the path that is.
      * - If either Json Values are not Object or Array.
      * - If Json Values are not the same type.
      */
@@ -1124,7 +1463,15 @@ public:
      * erased. The string is the key of the member (No the full path)
      * @param recursive If true, the function will recursively erase members of nested objects.
      * @param path The path to the JSON object to modify.
-     * @return true if any member was erased, false otherwise.
+     * @return true if any member was erased, false otherwise (also when path is missing or not an object).
+     *
+     * func is called once per member, in member order, repeated names included; in recursive mode each kept member
+     * whose value is an object is visited, before the next member of its parent. An erased member is not descended
+     * into, and arrays are not traversed. Once path is resolved, the descent does not go through paths again, so a
+     * name containing '~', '/' or '%' is just a name. func may keep state of its own but must not read or change the
+     * document: the kept members move forward while an object is passed through, and its tail is dropped when the pass
+     * ends, also when func throws. If func throws, the members erased before the call that threw stay erased, the
+     * others keep their relative order, and the exception propagates.
      *
      * @throws std::runtime_error if the given path is invalid.
      */
@@ -1141,6 +1488,24 @@ public:
      * @throws std::runtime_error if the current document root is not an object.
      */
     void eraseRootKeysByPrefix(std::string_view prefix);
+
+    /**
+     * @brief Erase the members of an object whose value equals the given one, in a single pass.
+     *
+     * Member values are compared like equals(pointerPath, value) does. The members that are kept stay in their order.
+     * When a member name is repeated inside the object, an occurrence is erased only if its value is equal and no
+     * earlier member with the same name holds a different value: the leading run of equal occurrences of each name
+     * is erased and the first occurrence that differs keeps the later ones. Names are compared with their whole
+     * length.
+     *
+     * @param path The path of the object to modify.
+     * @param value The value to compare each member with.
+     * @return The number of members erased; 0, leaving the document untouched, if the path does not exist or is not
+     * an object.
+     *
+     * @throws std::runtime_error if the given path is invalid.
+     */
+    size_t eraseMembersEqualTo(std::string_view path, const Json& value);
 
     /**
      * @brief In-place transformation of JSON keys and/or string values at a node selected by a RapidJSON Pointer.
@@ -1171,13 +1536,13 @@ public:
         static_assert(std::is_invocable_v<Transform&, std::string_view, std::string&>,
                       "Transform must be callable as void(std::string_view, std::string&).");
 
-        const rapidjson::Pointer pp(path.data(), static_cast<rapidjson::SizeType>(path.size()));
+        const json::Pointer pp = json::makePointer(path);
         if (!pp.IsValid())
         {
             throw std::runtime_error(fmt::format("Invalid pointer path '{}'", std::string(path)));
         }
 
-        auto* node = const_cast<rapidjson::Value*>(pp.Get(m_document));
+        auto* node = const_cast<json::Value*>(pp.Get(m_document));
         if (!node)
         {
             throw std::runtime_error(fmt::format("Path '{}' not found", std::string(path)));
@@ -1187,12 +1552,12 @@ public:
 
         struct StringEdit
         {
-            rapidjson::Value* v;
+            json::Value* v;
             std::string text;
         };
         struct KeyEdit
         {
-            rapidjson::Value* name;
+            json::Value* name;
             std::string text;
         };
 
@@ -1220,7 +1585,7 @@ public:
 
         // Validation DFS + edit collection (without writing to the DOM)
         // array_is_obj_value: true if the current array is an object value (do not transform its strings)
-        auto preflight = [&](auto&& self, rapidjson::Value& v, bool array_is_obj_value) -> bool
+        auto preflight = [&](auto&& self, json::Value& v, bool array_is_obj_value) -> bool
         {
             bool changed = false;
 
@@ -1375,14 +1740,28 @@ public:
             return false;
         }
 
-        for (auto& k : keyEdits)
+        // Every replacement string is allocated before the first node is touched: an allocation failure leaves the
+        // document as it was, and the assignments below cannot fail
+        std::vector<json::Value> newKeys;
+        newKeys.reserve(keyEdits.size());
+        for (const auto& k : keyEdits)
         {
-            k.name->SetString(k.text.c_str(), static_cast<rapidjson::SizeType>(k.text.size()), alloc);
+            newKeys.emplace_back(k.text.c_str(), static_cast<rapidjson::SizeType>(k.text.size()), alloc);
+        }
+        std::vector<json::Value> newStrings;
+        newStrings.reserve(stringEdits.size());
+        for (const auto& s : stringEdits)
+        {
+            newStrings.emplace_back(s.text.c_str(), static_cast<rapidjson::SizeType>(s.text.size()), alloc);
         }
 
-        for (auto& s : stringEdits)
+        for (size_t i = 0; i < keyEdits.size(); ++i)
         {
-            s.v->SetString(s.text.c_str(), static_cast<rapidjson::SizeType>(s.text.size()), alloc);
+            *keyEdits[i].name = newKeys[i];
+        }
+        for (size_t i = 0; i < stringEdits.size(); ++i)
+        {
+            *stringEdits[i].v = newStrings[i];
         }
 
         return true;

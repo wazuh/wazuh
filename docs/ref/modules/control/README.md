@@ -1,180 +1,321 @@
 # Control Module (wm_control)
 
-The **Control Module** provides control operations for both the Wazuh manager and agents, handling restart and reload requests through a Unix domain socket interface. It is implemented in a single source file (`wm_control.c`) that compiles differently depending on the build target:
+The **Control Module** restarts or reloads the Wazuh manager, or a Unix agent, on request. It listens
+on a local Unix domain socket and accepts exactly two commands, `restart` and `reload`. It is
+implemented in a single source file (`src/wazuh_modules/src/wm_control.c`) that compiles differently
+depending on the build target:
 
-- **Manager build** (`TARGET=manager`): `process_control()` runs directly in the main thread, binding to the manager control socket. Commands are dispatched to `wm_control_dispatch()` with `"wazuh-manager"` as the service name.
-- **Agent build** (`CLIENT` defined, Unix): `process_control()` is spawned as a thread within `wazuh-modulesd`, binding to the agent control socket. Commands are dispatched to `wm_control_dispatch()` with `"wazuh-agent"` as the service name.
+- **Manager** (`TARGET=manager`): runs inside `wazuh-manager-modulesd` and hands every accepted
+  command to the helper [`wazuh-manager-service-control`](#wazuh-manager-service-control), because
+  modulesd itself runs unprivileged as `wazuh-manager`. Where the helper cannot gain root through its setuid
+  bit (systemd installations) it leaves a request file that systemd turns into a root run of the helper;
+  otherwise it runs the setuid helper itself.
+- **Unix agent** (`CLIENT` defined): runs inside the agent's `wazuh-modulesd` and runs
+  `systemctl <action> wazuh-agent` or `bin/wazuh-control <action>` itself (on macOS it asks the
+  launcher to do it, see [Architecture](architecture.md#agent-side-unix)).
 
-On **Windows agents**, the equivalent logic is implemented in `control_dispatch()` within `client-agent/src/control.c`. The Windows path is called directly in-process by `request.c` rather than via a separate socket listener.
+On **Windows agents** the equivalent logic is `control_dispatch()` in `src/client-agent/src/control.c`,
+called in-process by `wazuh-agentd`; there is no socket.
 
-## Key Features
+The module has no configuration section: it is always added on Linux, macOS and the BSDs
+(`wm_config()` in `src/wazuh_modules/src/wmodules.c`) and logs under the tag
+`wazuh-manager-modulesd:control` on the manager (`wazuh-modulesd:control` on an agent).
 
-- **Manager Restart/Reload**: Graceful manager restart or config reload via systemctl or wazuh-control
-- **Remote Agent Restart/Reload**: Manager can send restart/reload commands to individual agents via the control channel
-- **Systemd Integration**: Automatic detection and use of systemd when available
-- **Socket-Based Control**: Unix domain socket for inter-process communication
-- **Cross-Platform Agent Support**: Unix (`wm_control` with `CLIENT` defined) and Windows (`control_dispatch`) implementations
-- **Strict Command Validation**: Unknown commands are rejected with an error response
+## Socket interface
 
-## Overview
+| Component | Socket path | Framing |
+|-----------|-------------|---------|
+| Manager | `/var/wazuh-manager/queue/sockets/control.sock` | Raw bytes: one command per connection, no length header |
+| Agent (Unix) | `/var/ossec/queue/sockets/control` | Wazuh secure framing (4-byte length header) |
 
-The control module serves as the control plane for operational commands. It:
+Both are `SOCK_STREAM` sockets created with mode `0660`, owned by the daemon's user and the Wazuh
+group. The paths are `CONTROL_SOCK` in `src/shared/include/defs.h`; the framework uses
+`common.CONTROL_SOCKET` for the manager one.
 
-1. **Manager**: Listens on `$WAZUH_HOME/queue/sockets/control` (default: `/var/wazuh-manager/queue/sockets/control`)
-2. **Agent (Unix)**: Listens on `$WAZUH_HOME/queue/sockets/control` (default: `/var/ossec/queue/sockets/control`)
-3. **Receives control commands** from the API, framework, or remoted
-4. **Executes system operations** (restart/reload) via systemctl or wazuh-control
-5. **Returns operation status** to the caller
+### Manager commands
 
-Manager-side is enabled for manager builds (`TARGET=manager`) on Unix-like systems.
-Agent-side (Unix) is the same `wm_control.c` compiled with `CLIENT` defined; Windows agents use `control_dispatch()` in `client-agent`.
+| Request | Response | Meaning |
+|---------|----------|---------|
+| `restart` | `ok accepted` | With systemd, the request file is written and systemd runs the helper next; without systemd, `wazuh-manager-service-control` validated the request and is about to restart the manager |
+| `reload` | `ok accepted` | Same, for a reload |
+| `restart` / `reload` | `err Service control request unit not active` | With systemd: the action's path unit is not active, so nothing would act on a request, typically because the manager was not started with `systemctl` (logged at `ERROR` level) |
+| `restart` / `reload` | `err Cannot write service control request` | With systemd: modulesd could not create the request file in `var/service-control/` (logged at `ERROR` level) |
+| `restart` / `reload` | `err Service control rejected action` | Without systemd: the helper refused the request, or did not confirm it within 5 seconds |
+| `restart` / `reload` | `err Cannot create service control pipe`, `err Cannot fork` | Without systemd: modulesd could not start the helper |
+| `<command> <args>` | `err Unexpected arguments` | Any argument after the command is rejected (logged as a warning, `Unexpected arguments for command: '<command>'`) |
+| anything else | `Err` | Unknown command, including a message too long to be a command (logged as `Unknown command: '<command>'` at `ERROR` level) |
 
-## Socket Interface
+The command is compared byte for byte and read with a single receive: a trailing newline
+(`echo restart | nc -U …`) makes it an unknown command answered `Err`, so send the bare word.
 
-**Socket Type**: Unix domain stream socket (`SOCK_STREAM`)
-**Protocol**: Simple text-based command protocol
+A `<command>` is logged as the client sent it, made safe for a one-line log: `\n`, `\r`, `\t` and `\\` stand
+for a newline, carriage return, tab and backslash, any other control or non-ASCII byte is written `\xHH`, and only
+the first 128 bytes are kept — a longer command ends in `...[truncated]`.
 
-| Component | Socket Path |
-|-----------|-------------|
-| Manager | `$WAZUH_HOME/queue/sockets/control` (default: `/var/wazuh-manager/queue/sockets/control`) |
-| Agent (Unix) | `$WAZUH_HOME/queue/sockets/control` (default: `/var/ossec/queue/sockets/control`) |
+Every manager reply ends in a NUL byte (`ok accepted\0`, `Err\0`): strip it, not only whitespace, before
+comparing (`.rstrip('\x00')` in Python).
 
-### Manager-Side Commands
+The manager also checks the peer's credentials (`SO_PEERCRED`): a connection from any user other than
+`root` or `wazuh-manager` is closed without an answer and logged as
+`Rejected unauthorized control socket peer.`
 
-| Command | Description | Response |
-|---------|-------------|----------|
-| `restart` | Restart the Wazuh manager | `ok ` (immediate) |
-| `reload` | Reload manager configuration | `ok ` (immediate) |
-| *(other)* | Any unrecognized command | `Err` |
+The manager socket serves **one client at a time**: the next connection waits in the listen backlog until
+the current one is answered and closed. A client that connects and sends nothing within **3 seconds** is
+disconnected without an answer and logged as a warning,
+`A local client sent no command within 3 seconds; connection closed.`, so one idle client cannot hold the
+socket for longer than that. The limit is **per client**, though, and clients are served one after another:
+idle clients waiting in the backlog add up, 3 seconds each, so four of them delay the next command by about
+12 seconds — longer than the API's default `request_timeout` of 10 seconds. While modulesd itself is stopped or busy, a connection is accepted by the
+kernel but not served: the API's `PUT /cluster/restart` or `PUT /cluster/reload` can then time out (it does
+not fall back to the helper, which it runs only when the socket is missing or refuses the connection), and
+the queued command **is still carried out** once modulesd reads it. Check `wazuh-manager-control status`
+before retrying a restart that timed out.
 
-### Agent-Side Commands (Unix: `wm_control_dispatch` / Windows: `control_dispatch`)
+`ok accepted` means the action was **accepted**, not that it finished: the restart or reload runs
+afterwards, in a process modulesd does not wait for. With systemd it does not even mean the helper's checks
+passed: they run later, in the request's own unit (see
+[Restart and reload under systemd](#restart-and-reload-under-systemd)).
 
-| Command | Description | Response |
-|---------|-------------|----------|
-| `restart` | Restart the Wazuh agent | `ok ` (immediate) |
-| `reload` | Reload agent configuration | `ok ` (immediate) |
-| *(other)* | Any unrecognized command | `Err` (Unix) / `err Unrecognized command` (Windows) |
+### Agent commands
 
-## How It Works
+| Request | Response (Unix) | Response (Windows) |
+|---------|-----------------|--------------------|
+| `restart` | `ok ` | `ok ` |
+| `reload` | `ok ` | `ok ` |
+| anything else | `Err` | `err Unrecognized command` |
 
-### Manager Control
+On the agent, anything after the first space is ignored rather than rejected. On Windows, `reload` is a
+full stop and start of the service, as `restart` is.
 
-1. **Request Received**: Client (API/framework) sends command to the manager control socket
-2. **Systemd Detection**: Module checks if systemd is available
-3. **Command Selection**:
-   - **With systemd**: `systemctl restart/reload wazuh-manager`
-   - **Without systemd**: `bin/wazuh-control restart/reload`
-4. **Fork and Execute**: Spawns child process to execute command
-5. **Immediate Response**: Returns success immediately (non-blocking)
+Before a `restart` through systemd (Unix) and before every restart or reload (Windows), the agent tests
+its configuration as a start would. When the test fails the agent keeps running and logs
+`Configuration test failed for <daemon>; the agent was not restarted.` (Unix, which answers
+`err Configuration test failed`) or `Configuration test failed; the agent was not restarted.` (Windows,
+which has already answered `ok `). See [Architecture](architecture.md#agent-side-unix).
 
-### Remote Agent Control (Unix)
+## Manager restart and reload
 
-1. **API Request**: Client calls `PUT /agents/{agent_id}/restart` or reload equivalent
-2. **Framework**: Sends `"{agent_id} control restart"` or `"{agent_id} control reload"` to the remoted socket
-3. **Remoted**: Forwards the control message to the target agent
-4. **Agent Dispatch**: `wazuh-agentd`'s `request.c` receives the `"control"` target and forwards it to the agent's control Unix socket (`CONTROL_SOCK`)
-5. **wm_control thread**: `process_control()` (running as a thread in `wazuh-modulesd`) receives the command and dispatches to `wm_control_dispatch()` with `"wazuh-agent"` as the service name
-6. **Execution**: The agent runs restart/reload via systemctl or wazuh-control
+The Server API is the usual client: `PUT /cluster/restart` and `PUT /cluster/reload` call
+`manager_restart()` / `manager_reload()` in `framework/wazuh/core/cluster/utils.py`, which send the
+command to `control.sock` and require an answer starting with `ok`. When `control.sock` does not exist or
+refuses the connection (modulesd is not running), the API does what `wm_control` would and logs
+`Control socket has not been created. Using wazuh-manager-service-control` (or the connection error) as a
+warning in `logs/api.log`. Under the same conditions as `wm_control` (see
+[below](#restart-and-reload-under-systemd)) it writes the same request file and logs
+`Manager restart requested from systemd (<request file>)` (or `reload`) at info level; otherwise it runs
+[`wazuh-manager-service-control`](#wazuh-manager-service-control) itself and logs
+`Manager restart accepted by wazuh-manager-service-control` (or `run by`) at info level. On a worker restarted
+through the master these lines go to the worker's `logs/cluster.log`. A manager whose modulesd died can still be
+restarted remotely.
 
-### Remote Agent Control (Windows)
+| Error | When |
+|-------|------|
+| `1903` *The manager service-control request could not be made or its helper could not be run* | The socket is unavailable and, with systemd, the action's path unit is not active, or the request file could not be created in `var/service-control/` or is not a regular file; otherwise, the helper could not be started (missing, wrong owner or mode) |
+| `1904` *The manager service-control helper refused the restart request* (or *reload*) | Without systemd only: the socket is unavailable and the helper refused the request, did not accept it within 5 seconds, or its check refused the restart within 4 seconds of accepting it; the message carries the helper's exit code and output. With systemd the API does not wait for the helper, so a refused check is not an API error |
+| `1014` *Error communicating with socket* | The answer did not start with `ok` (for example `err Service control rejected action`), or the exchange failed |
 
-1. **API Request**: Client calls `PUT /agents/{agent_id}/restart` or reload equivalent
-2. **Framework**: Sends `"{agent_id} control restart"` to the remoted socket
-3. **Remoted**: Forwards the control message to the target agent
-4. **Agent Dispatch**: `wazuh-agentd`'s `request.c` calls `control_dispatch()` in-process
-5. **Execution**: `control_run_detached()` spawns a detached copy of `wazuh-agent.exe service-restart` that stops and restarts the service from outside WazuhSvc
+Both routes require the `cluster:read` and `cluster:restart` RBAC actions.
 
-### Systemd Detection
+### wazuh-manager-service-control
 
-The module detects systemd by checking:
-- Existence of `/run/systemd/system` directory
-- PID 1 process name is `systemd` (read from `/proc/1/comm`)
+`/var/wazuh-manager/bin/wazuh-manager-service-control` (source `src/util/manager_service_control/main.c`)
+is the only path from `wm_control` to the manager service. It is installed `root:wazuh-manager`, mode
+`0750` on a host where systemd is PID 1 and `4750` (set-user-ID root) on one without it: the DEB and RPM
+packages choose when they are installed, and a source install leaves it `0750` only when it writes the
+systemd units below.
 
-### Reload Safety
+```text
+Usage: wazuh-manager-service-control {restart|reload}
+       wazuh-manager-service-control -h
 
-For reload operations with systemd, the module:
-1. Waits for service to be in "active" state (up to 60 seconds)
-2. Ensures service is not "inactive" or "failed"
-3. Executes reload only when service is ready
+Commands:
+  restart  Restart the Wazuh manager service
+  reload   Reload the Wazuh manager while keeping agent connections active
 
-## Integration Points
+Options:
+  -h       Show this help
+```
 
-### API Usage
+It accepts exactly one argument. It runs only when the **real** user is `root` or `wazuh-manager`
+and the effective user is `root` (through the setuid bit when the real user is `wazuh-manager`), and only
+if its own file, the install directory, `bin/`, `bin/wazuh-manager-control` and, when present,
+`bin/.process_list` are owned by `root` and not group- or world-writable and, when the real user is not
+`root`, its own file still carries the setuid bit; on a systemd host `/usr/bin/systemctl` must pass the
+same ownership check. It then
+clears the environment (`PATH=/usr/sbin:/usr/bin:/sbin:/bin`, `LANG=C`), reports acceptance to
+modulesd and becomes `root` before running:
 
-The Wazuh RESTful API uses the control channel for:
-- `PUT /manager/restart` — Manager restart
-- `PUT /agents/restart` / `PUT /agents/{agent_id}/restart` — Agent restart (requires agent v5.0.0+)
-- `PUT /agents/reload` / `PUT /agents/{agent_id}/reload` — Agent reload (requires agent v5.0.0+)
-- `PUT /agents/group/{group_id}/reload` — Reload agents in a group
-- `PUT /agents/node/{node_id}/reload` — Reload agents on a cluster node
+| Action | systemd is PID 1 | No systemd |
+|--------|------------------|------------|
+| `restart` | `bin/wazuh-manager-control check`, then `/usr/bin/systemctl restart wazuh-manager.service` | `bin/wazuh-manager-control restart` (it runs the same checks before stopping anything) |
+| `reload` | polls `systemctl is-active wazuh-manager.service` once a second, up to 60 times: `active` → `bin/wazuh-manager-control check`, then `systemctl reload wazuh-manager.service`; `inactive` or `failed` → `bin/wazuh-manager-control reload`, or a refusal when it runs in `wazuh-manager-service-control@reload.service`; any other state, or a failed query → wait | `bin/wazuh-manager-control reload` (it runs the same checks before stopping anything) |
 
-**Framework Code**:
-- Manager: `framework/wazuh/core/cluster/utils.py::manager_restart()`
-- Agents: `framework/wazuh/core/agent.py::send_restart_command()` / `send_reload_command()`
+The unit's `ExecStop` stops every daemon before its `ExecStart` checks anything, so before handing a
+restart or reload to systemd the helper runs [`wazuh-manager-control check`](../../architecture.md#wazuh-manager-control)
+— the configuration, the credentials and every daemon's `-t`, without stopping or starting anything — as
+`root`, with the cleared environment. When the check fails the helper calls no `systemctl`, prints
+`wazuh-manager-service-control: the manager configuration or credentials check failed; the manager was not restarted`
+(`… was not reloaded` for a reload) on standard error and exits `1`: the manager keeps running on its previous configuration, and the check's own
+`wazuh-manager-control: ERROR: …` lines are in `logs/wazuh-manager.log` — the validator's verdict, the
+credential verdict, or, for a daemon whose `-t` refuses, one line naming the daemon and the last line of its
+test output, for example
+`wazuh-manager-control: ERROR: wazuh-manager-analysisd: Configuration error: Error loading configuration: …`.
+Without systemd,
+`wazuh-manager-control restart|reload` runs the same checks before it stops anything.
 
-### Agent Version Requirement
+The unit's `ExecReload` is `wazuh-manager-control reload`, which restarts every daemon except
+`wazuh-manager-remoted`, so agent connections stay up. On a systemd host this helper and the unit keep the
+daemons inside the unit; `wazuh-manager-control` run by hand acts on the daemons itself and does not (see
+[`wazuh-manager-control`](../../architecture.md#wazuh-manager-control)).
 
-Agent restart and reload via the API require the target agent to be running **version 5.0.0 or higher**. Agents on older versions will return error `1761`.
+On any refusal it prints `wazuh-manager-service-control: <reason>` on standard error and exits `1`;
+`-h` prints the usage and exits `0`. When systemd runs it, standard error goes to the journal of its unit
+(`journalctl -u wazuh-manager-service-control@restart`, or `@reload`), which then ends `failed`. When
+modulesd runs it, standard error is not the manager log, so the only trace there is modulesd's
+`Privileged service control rejected or could not execute '<action>'`.
+The check runs **after** acceptance. The API has already answered `202` (`Restart request sent`, or
+`Reload request sent`) when a check refuses the restart, and the reason is only in `logs/wazuh-manager.log`
+(the check's `wazuh-manager-control: ERROR: …` lines above) and, with systemd, in the journal. The one
+exception is a host without systemd where the API runs the helper itself (modulesd is down): it waits up to
+4 seconds after acceptance, a refusal in that time comes back as error `1904`, and a later one is logged in
+`logs/api.log` (`The manager restart run by wazuh-manager-service-control failed (exit code 1): …`). Any
+other failure after acceptance (for example `cannot determine a safe manager service state` when the unit
+never settles during the 60 seconds) leaves no trace in `logs/wazuh-manager.log`; check
+`systemctl status wazuh-manager` or `wazuh-manager-control status`. A daemon that passes the check but then
+does not start (an engine that dies on an out-of-range internal option, for example) fails the start, and the
+start stops every daemon it had already launched: a failed restart leaves the manager stopped, a failed reload
+leaves only `wazuh-manager-remoted` running, never a partial set inside a failed unit.
 
-### Socket Communication Example
+Run by hand (as `root`), it does exactly what an API restart does:
+
+```bash
+/var/wazuh-manager/bin/wazuh-manager-service-control restart
+```
+
+### Restart and reload under systemd
+
+`wazuh-manager.service` sets `NoNewPrivileges=yes`, so no process of the manager can become `root` by
+running a set-user-ID file, the helper included, and wherever the units below are installed the helper has
+no setuid bit. When either holds (`prctl(PR_GET_NO_NEW_PRIVS)`, the `NoNewPrivs:` line of
+`/proc/self/status` in the API; or `stat()` on the helper), `wm_control` and the API do not run the helper:
+they check that the action's path unit is active (`systemctl is-active`), create an empty request file,
+`var/service-control/restart` (or `reload`), and answer as accepted. A helper they cannot `stat` is run.
+The open refuses a symbolic link and does not block on a FIFO, and anything but a regular file is an
+error. `var/service-control/` is `wazuh-manager:wazuh-manager` `0700` in `var/` (`root:wazuh-manager` `0750`), so
+only the service account can leave a request and only `root` can replace the directory. Three units, installed
+next to `wazuh-manager.service`, turn the file into a root run of the helper:
+
+| Unit | Role |
+|------|------|
+| `wazuh-manager-service-control-restart.path`, `wazuh-manager-service-control-reload.path` | `PathExists=` on the request file; start `wazuh-manager-service-control@<action>.service` while it exists |
+| `wazuh-manager-service-control@.service` | `Type=oneshot`, runs as `root` under the sandbox of `wazuh-manager.service`: removes the request file, then runs `bin/wazuh-manager-service-control <action>` (check, then `systemctl restart\|reload wazuh-manager.service`, as above) |
+
+The path units are started and stopped with the manager: `wazuh-manager.service` has `Wants=` on them, and
+they have `PartOf=` and `After=` on it. None of the units is enabled on its own. The manager's
+`ExecStartPre` removes both request files, so a request left over from before a reboot or a crash does not
+restart a manager that has just started. There is one pending request per action: requests that arrive while
+the helper runs trigger it once more when it ends, not once each, unless a restart is under way: the manager's
+`ExecStartPre` drops them.
+
+Run from `wazuh-manager-service-control@reload.service` (its own `/proc/self/cgroup` names that unit), the helper
+never runs `wazuh-manager-control` itself: the daemons it started would live in the oneshot's cgroup, which
+systemd kills when the oneshot ends. A reload request that finds the manager `inactive` or `failed` therefore
+ends with `wazuh-manager-service-control: the manager service is not active; start it instead of reloading it`
+in the oneshot's journal, and the unit `failed`.
+
+A daemon relaunched by hand with `wazuh-manager-control start` (or `restart`) on a systemd host runs outside the
+unit, but the helper there has no setuid bit, so `wm_control` and the API still write the request while the
+unit is active; a restart through the unit brings the daemon back into it. With the whole manager started by
+hand the path units are not active: `wm_control` answers `err Service control request unit not active` and the
+API `1903`. Start the manager through the unit (`systemctl start wazuh-manager`).
+
+### A daemon that dies is not restarted
+
+Restart and reload are the only recovery the manager has: nothing supervises the daemons. The unit
+(`Type=forking`, `RemainAfterExit=yes`, no `Restart=`) stays `active` when one of them crashes;
+`wazuh-manager-control status` reports it as `not running...` and exits `1`. Recover with
+`wazuh-manager-control check && systemctl restart wazuh-manager`, or remotely with `PUT /cluster/restart`.
+A plain `systemctl restart` runs no check before its `ExecStop`: when the start that follows refuses the
+configuration or a credential, the manager stays **down** until it is fixed and started. Check first (the
+API's helper does), or use `wazuh-manager-control restart`, which refuses before it stops anything but
+relaunches the daemons outside the unit (see
+[`wazuh-manager-control`](../../architecture.md#wazuh-manager-control)). While one of the core daemons
+(`wazuh-manager-modulesd`, `-remoted`, `-analysisd`, `-db`) is down, the Server API still answers login, the
+status queries and the restart and reload endpoints, and every other call with error `1017`. `wm_control`
+lives in `wazuh-manager-modulesd`; with modulesd down the API writes the request file or runs
+`wazuh-manager-service-control` itself (see [Manager restart and reload](#manager-restart-and-reload)), so `PUT /cluster/restart` still works as long
+as `wazuh-manager-apid` runs. With `wazuh-manager-clusterd` down on the master, `PUT /cluster/restart` and
+`PUT /cluster/reload` act on the master alone, which brings the daemon back; a worker asked for by name is
+a failed item with error `3009`. From a shell, `wazuh-manager-control start` relaunches only the dead daemon,
+outside the unit.
+
+## Agent restart and reload
+
+The API never connects to an agent's control socket. For agents on **v5.0.0 or later**,
+`PUT /agents/restart`, `PUT /agents/{agent_id}/restart`, `PUT /agents/group/{group_id}/restart` and the
+matching `reload` routes create one `agent_restart` or `agent_reload` task per agent in the Task
+Manager (`POST /v1/tasks/bulk` on `queue/sockets/task-http.sock`, up to 500 agents per request, empty
+payload). The agent fetches the task on its next `POST /control` poll to `wazuh-manager-remoted`, and
+`wazuh-agentd` hands it to the control socket (Unix) or to `control_dispatch()` (Windows). The Task
+Manager marks the task delivered when it hands it out; **no result comes back to the manager**. The
+full flow is in [Architecture](architecture.md#remote-agent-restartreload-request-flow).
+
+The routes require `agent:restart` or `agent:reload`; the `/agents/group/{group_id}/…` variants also
+require `agent:read` and `group:read`. Framework code:
+`framework/wazuh/agent.py` (`restart_agents()`, `reload_agents()` and their `_by_group` variants) and
+`framework/wazuh/core/agent_tasks.py` (`core_restart_agents()`, `core_reload_agents()`).
+
+### Agent version requirement and error codes
+
+The target agent must run **v5.0.0 or later**; an older agent is answered with error `1761`.
+
+A manager only knows the version of the agents that have connected to **it**, and it answers error `1774` ("the agent has never connected to this node, which holds no information about it") for any agent it has no version for, rather than `1761`, which would blame a version it has never seen. This applies to a single manager as much as to a cluster: **an agent that is registered but has never connected is answered with `1774`, on every deployment.**
+
+**`1774` does not mean the command was dropped.** The task is created either way, and the agent runs it on its first poll within `task-manager.task_ttl` (1 h by default), after which the unfetched copy expires and is logged at debug level. The response message ("Restart command was not sent to some agents", or "… to any agent" when every item failed; "Reload …" alike) is the generic one for a result with failed items — **do not send the request again on account of a `1774`**: task ids are derived from the request's timestamp, so a second request creates a second task and the agent runs both. `1775` ("The task could not be created") is the answer when the task could *not* be created: nothing was queued, so that request can be sent again.
+
+In a cluster this is what makes the per-node breakdown readable. The request is broadcast to every node — 5.x agents connect over stateless, load-balanced HTTPS and have no fixed owning node, so the task is created everywhere and the agent, which discards a task id it has already run, runs it once wherever it polls. `1774` is then a per-node answer, so read it in the `nodes` field: a merge drops it as soon as any node reports that agent as affected, and it reaches the top level only when no node has ever seen the agent.
+
+An id named in `agents_list` that is not registered is answered with `1701` ("Agent does not exist"), and one the caller may not act on with `4000`, exactly as for a single agent — broadcasting does not make them disappear. A node whose replicated `client.keys` has not caught up yet may answer `1701` for an agent another node knows; the merge drops that answer in favour of the other node's, so `1701` reaches the top level only when no node knows the agent. Omitting `agents_list` (all agents) reports neither.
+
+### Verifying the result
+
+Nothing reports completion. A restarted agent reconnects; check its status and `lastKeepAlive` with
+`GET /agents?agents_list=<id>`, or the agent's own log (`/var/ossec/logs/ossec.log`), where
+`wazuh-agentd` logs `https_client: task <id> (agent_restart) dispatched.` or `... failed to dispatch.`
+
+## Example: the manager socket
 
 ```python
-# Manager-side: send control command directly
 import socket
 
 def send_control_command(command):
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.connect('/var/wazuh-manager/queue/sockets/control')
+    sock.connect('/var/wazuh-manager/queue/sockets/control.sock')
     sock.send(command.encode())
-    response = sock.recv(1024).decode().strip()
+    response = sock.recv(1024).decode().rstrip('\x00')
     sock.close()
     return response
 
-result = send_control_command('restart')  # Returns: "ok "
+result = send_control_command('restart')  # "ok accepted"
 ```
 
-```python
-# Agent-side: framework sends via remoted socket
-# Format: "{agent_id} control {command}"
-# e.g.: "002 control restart"
-```
+Run it as `root` or `wazuh-manager`; any other user is disconnected without an answer.
 
-## Related Modules
+## Related modules
 
-- **wazuh-manager-modulesd / wazuh-modulesd**: Host daemon for `wm_control` (manager and agent Unix builds, respectively)
-- **wazuh-manager-remoted**: Forwards control messages from manager to agents
-- **wazuh-agentd**: Routes incoming `"control"` requests — forwards to control socket (Unix) or calls `control_dispatch()` directly (Windows)
-- **wazuh-manager-apid**: Calls control socket/framework for restart and reload API endpoints
-
-## Architecture Changes
-
-**Previous Architecture (v4.x)**:
-- Control functionality in `wazuh-execd` daemon
-- Socket: `/var/ossec/queue/sockets/com`
-- Agent restart/reload triggered via Active Response scripts (`restart.sh`, `restart-wazuh.exe`)
-
-**Current Architecture (v5.0)**:
-- Manager control in `wm_control` (within modulesd); socket: `$WAZUH_HOME/queue/sockets/control`
-- Agent control (Unix): same `wm_control.c` compiled with `CLIENT`, running as a thread in `wazuh-modulesd`; socket: `$WAZUH_HOME/queue/sockets/control`
-- Agent control (Windows): `control_dispatch()` in `client-agent`, called in-process by `request.c`
-- Agent restart/reload via direct control channel — no Active Response scripts required
-- `wcom_restart()` and `wcom_reload()` removed from `wazuh-execd`
-
-## Security Considerations
-
-- **Socket Permissions**: The control socket is created with `0660` permissions
-- **Group Access**: Socket owned by wazuh group for API/framework access
-- **No Authentication**: Local Unix socket provides implicit authentication via filesystem permissions
-- **Immediate Response**: Operations return immediately before completion to prevent timeout issues
+- **wazuh-manager-modulesd / wazuh-modulesd**: host daemon for `wm_control` (manager and Unix agent)
+- **wazuh-manager-remoted**: serves the agent's `POST /control` poll that delivers restart and reload tasks
+- **wazuh-agentd**: receives the task and forwards it to the control socket (Unix) or calls `control_dispatch()` (Windows)
+- **wazuh-manager-apid**: calls the control socket for `PUT /cluster/restart` and `PUT /cluster/reload`
+- [Task Manager](../task_manager/README.md): stores the `agent_restart` / `agent_reload` tasks
 
 ## Documentation
 
 | Document | Description |
 |----------|-------------|
-| [Architecture](architecture.md) | Technical architecture and implementation details |
+| [Architecture](architecture.md) | Components, data flows, privilege model and the 4.x migration |
 
 ## See Also
 
-- [Manager Installation](../../getting-started/installation.md) - Manager installation and systemctl usage
 - [Server API Reference](../server-api/api-reference.md) - API endpoints that use the control channel
-- [RBAC](../rbac/index.html) - `agent:reload` and `agent:restart` RBAC actions
+- [RBAC](../rbac/README.md) - `agent:reload`, `agent:restart` and `cluster:restart` RBAC actions

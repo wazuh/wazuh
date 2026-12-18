@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "manager.hpp"
 
 #include <ctime>
@@ -239,16 +240,26 @@ base::OptError Manager::processDbEntry(const std::string& path,
         }
 
         auto downloadResp = m_downloader->downloadHTTPS(gzUrl);
+
+        // A transfer cut by the shutdown ends as a success with a partial body, so the flag is checked after every
+        // download: whatever came back is discarded instead of being validated or retried
+        if (!m_shouldRun->load())
+        {
+            return base::Error {"Shutdown requested, aborting geo database download"};
+        }
+
         if (base::isError(downloadResp))
         {
-            // If shutdown was requested mid-transfer, exit immediately instead of retrying
-            if (!m_shouldRun->load())
-            {
-                return base::Error {"Shutdown requested, aborting geo database download"};
-            }
-
             error = base::Error {
                 fmt::format("Cannot download database from '{}': {}", gzUrl, base::getError(downloadResp).message)};
+            if (i + 1 < MAX_RETRIES)
+            {
+                LOG_DEBUG("[Geo::Manager] Download attempt {}/{} for '{}' failed: {}. Retrying.",
+                          i + 1,
+                          MAX_RETRIES,
+                          gzUrl,
+                          base::getError(downloadResp).message);
+            }
             continue;
         }
 
@@ -264,6 +275,14 @@ base::OptError Manager::processDbEntry(const std::string& path,
 
         error = base::Error {
             fmt::format("MD5 mismatch for database '{}'. Expected: {}, Got: {}", gzUrl, expectedMd5, computedMd5)};
+        if (i + 1 < MAX_RETRIES)
+        {
+            LOG_DEBUG("[Geo::Manager] Download attempt {}/{} for '{}' returned a corrupt file (MD5 mismatch). "
+                      "Retrying.",
+                      i + 1,
+                      MAX_RETRIES,
+                      gzUrl);
+        }
     }
 
     if (base::isError(error))
@@ -336,6 +355,15 @@ void Manager::remoteUpsert(const std::string& manifestUrl, const std::string& ci
 
     // Download and parse manifest
     auto manifestResp = m_downloader->downloadManifest(manifestUrl);
+
+    // A manifest download cut by the shutdown ends as a success with a partial or empty body: whatever came back is
+    // not a real failure, so nothing is logged as one and no status changes
+    if (!m_shouldRun->load())
+    {
+        LOG_DEBUG("[Geo::Manager] Shutdown requested after the manifest download, skipping geo sync");
+        return;
+    }
+
     if (base::isError(manifestResp))
     {
         LOG_WARNING(
@@ -377,12 +405,37 @@ void Manager::remoteUpsert(const std::string& manifestUrl, const std::string& ci
             return;
         }
 
+        // The creation timestamp is stored with the database: without it the update cannot proceed
+        if (!createdAt.has_value())
+        {
+            // Failed update: keep previous availability/hash, only report FAILED status.
+            m_typeState[type].status = base::SyncStatus::FAILED;
+            LOG_WARNING("[Geo::Manager] Cannot update {} database '{}': manifest has no valid '{}' field",
+                        typeName,
+                        dbName,
+                        GENERATED_AT_PATH.substr(1));
+            updateGeoStatusSnapshot();
+            return;
+        }
+
         // Mark this type as running (a previously loaded version, if any, stays available)
+        const auto previousStatus = m_typeState[type].status;
         m_typeState[type].status = base::SyncStatus::UPDATING;
         updateGeoStatusSnapshot();
 
         LOG_INFO("[Geo::Manager] Changes detected for {} database '{}', updating...", typeName, dbName);
         auto error = processDbEntry(path, type, url, md5, createdAt.value());
+        if (base::isError(error) && !m_shouldRun->load())
+        {
+            // Stopped mid-update: not a failure of the database, so the type goes back to the status it had
+            m_typeState[type].status = previousStatus;
+            LOG_DEBUG("[Geo::Manager] Shutdown requested while updating {} database '{}', keeping its previous status",
+                      typeName,
+                      dbName);
+            updateGeoStatusSnapshot();
+            return;
+        }
+
         if (base::isError(error))
         {
             // Failed update: keep previous availability/hash, only report FAILED status.

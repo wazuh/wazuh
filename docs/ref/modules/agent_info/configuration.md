@@ -2,9 +2,9 @@
 
 Complete configuration reference for the Agent Info module.
 
-The agent info module collects and synchronizes agent metadata including system information, network configuration, and group memberships. This module runs on both managers and agents.
+The agent info module collects and synchronizes agent metadata including system information, network configuration, and group memberships. This module is agent-only.
 
-For module overview and architecture, see [Agent Info Module](index.html).
+For module overview and architecture, see [Agent Info Module](README.md).
 
 ---
 
@@ -16,16 +16,18 @@ For module overview and architecture, see [Agent Info Module](index.html).
 
 **Module:** Agent-only
 
-**Internal Options:** None
+**Internal Options:** `agent_info.max_entries`, `agent_info.ttl` (see [Internal Options](#internal-options))
 
-The agent info module is configured identically on both managers and agents.
+The module runs on every agent, with or without an `<agent-info>` block: without one, the defaults below apply. It has no option to disable it.
+
+The manager has no `agent-info` section. Its configuration, `/etc/wazuh-manager/wazuh-manager.conf`, is validated against a schema that accepts no unknown element, so an `<agent-info>` block there is rejected as `unknown option (does not satisfy 'additionalProperties')`.
 
 ### interval
 
 Time between periodic scans to collect agent metadata.
 
 - **Default value:** `60`
-- **Allowed values:** Positive integer (seconds)
+- **Allowed values:** Integer from 60 to 86400 (seconds). Out-of-range values are ignored with a warning and the previous value is kept
 - **Note:** Lower values increase metadata freshness but consume more resources
 
 ### integrity_interval
@@ -33,53 +35,19 @@ Time between periodic scans to collect agent metadata.
 Time between integrity checks to verify that the agent's state is synchronized with the manager.
 
 - **Default value:** `86400` (24 hours)
-- **Allowed values:** Positive integer (seconds)
+- **Allowed values:** Integer from 60 to 604800 (seconds, 1 minute to 7 days). Out-of-range values are ignored with a warning and the previous value is kept
 - **Note:** Periodic verification ensures consistency between agent and manager state
 
-### enabled (synchronization)
+---
 
-Enables or disables the module coordination and synchronization features.
+## Internal Options
 
-- **Default value:** `yes`
-- **Allowed values:** `yes`, `no`
-- **Parent:** `<synchronization>`
-- **Note:** Controls whether the module participates in coordination with other modules
+Set these in `local_internal_options.conf`, next to `ossec.conf` (`/var/ossec/etc/` on Linux, `C:\Program Files (x86)\ossec-agent\` on Windows). They bound the [`tasks`](database-schema.md#tasks) table, which remembers the `/control` task IDs already handled so a redelivered task is not run twice. Both limits are applied on every `interval` cycle.
 
-### sync_end_delay (synchronization)
-
-Delay before sending the synchronization end message.
-
-- **Default value:** `1s`
-- **Allowed values:** Time string with suffix: `s` (seconds), `m` (minutes), `h` (hours), `d` (days)
-- **Parent:** `<synchronization>`
-- **Note:** Allows buffering before signaling completion
-
-### response_timeout (synchronization)
-
-Timeout to wait for a response from other modules during coordination.
-
-- **Default value:** `30s`
-- **Allowed values:** Time string with suffix: `s` (seconds), `m` (minutes), `h` (hours), `d` (days)
-- **Parent:** `<synchronization>`
-- **Note:** Controls how long to wait for coordination responses
-
-### retries (synchronization)
-
-Number of retry attempts when a coordination command fails.
-
-- **Default value:** `5`
-- **Allowed values:** Positive integer
-- **Parent:** `<synchronization>`
-- **Note:** Prevents transient failures from blocking synchronization
-
-### max_eps (synchronization)
-
-Maximum events per second to send during synchronization.
-
-- **Default value:** `50`
-- **Allowed values:** Positive integer
-- **Parent:** `<synchronization>`
-- **Note:** Rate limiting prevents overwhelming the receiver during bulk updates
+| Option | Default | Allowed values | Description |
+|---|---|---|---|
+| `agent_info.max_entries` | `4096` | `1`–`1000000` | Maximum number of task IDs kept. The oldest are removed first. |
+| `agent_info.ttl` | `86400` | `1`–`31536000` (seconds) | How long a task ID is kept. |
 
 ---
 
@@ -93,31 +61,17 @@ Standard agent info settings for most deployments:
 <agent-info>
   <interval>60</interval>
   <integrity_interval>86400</integrity_interval>
-  <synchronization>
-    <enabled>yes</enabled>
-    <sync_end_delay>1s</sync_end_delay>
-    <response_timeout>30s</response_timeout>
-    <retries>5</retries>
-    <max_eps>50</max_eps>
-  </synchronization>
 </agent-info>
 ```
 
 ### High-Frequency Scanning
 
-Collect metadata more frequently for dynamic environments:
+Scan at the minimum interval and check integrity every hour, for dynamic environments:
 
 ```xml
 <agent-info>
-  <interval>30</interval>
+  <interval>60</interval>
   <integrity_interval>3600</integrity_interval>
-  <synchronization>
-    <enabled>yes</enabled>
-    <sync_end_delay>1s</sync_end_delay>
-    <response_timeout>30s</response_timeout>
-    <retries>5</retries>
-    <max_eps>100</max_eps>
-  </synchronization>
 </agent-info>
 ```
 
@@ -129,45 +83,6 @@ Reduce scanning frequency to minimize resource usage:
 <agent-info>
   <interval>300</interval>
   <integrity_interval>86400</integrity_interval>
-  <synchronization>
-    <enabled>yes</enabled>
-    <sync_end_delay>2s</sync_end_delay>
-    <response_timeout>60s</response_timeout>
-    <retries>3</retries>
-    <max_eps>25</max_eps>
-  </synchronization>
-</agent-info>
-```
-
-### Unreliable Networks
-
-Adjust timeouts and retries for networks with high latency or packet loss:
-
-```xml
-<agent-info>
-  <interval>60</interval>
-  <integrity_interval>86400</integrity_interval>
-  <synchronization>
-    <enabled>yes</enabled>
-    <sync_end_delay>5s</sync_end_delay>
-    <response_timeout>120s</response_timeout>
-    <retries>10</retries>
-    <max_eps>25</max_eps>
-  </synchronization>
-</agent-info>
-```
-
-### Disable Synchronization
-
-Run metadata collection without coordination features:
-
-```xml
-<agent-info>
-  <interval>60</interval>
-  <integrity_interval>86400</integrity_interval>
-  <synchronization>
-    <enabled>no</enabled>
-  </synchronization>
 </agent-info>
 ```
 
@@ -179,10 +94,10 @@ Run metadata collection without coordination features:
 
 The agent info module collects:
 
-- **System information:** OS name, version, architecture, hostname
-- **Network configuration:** IP addresses, MAC addresses, network interfaces
-- **Agent configuration:** Group memberships, labels, configuration hash
-- **Resource usage:** CPU, memory, disk space (depending on configuration)
+- **Agent identity:** Agent ID, name and version
+- **System information:** OS name, type, platform, version, architecture, hostname
+- **Agent configuration:** Group memberships and the manager cluster name
+- **Vulnerability detection feed offset:** When known, it is added to the metadata sent to the manager during synchronization
 
 ### Collection Flow
 
@@ -199,22 +114,17 @@ The agent info module collects:
 
 ### Coordination Events
 
-When agent metadata changes (e.g., group assignment, label update):
+When agent metadata changes (e.g., group assignment, cluster name):
 
-1. **Initiate sync:** Agent info module detects change
-2. **Notify peers:** Sends coordination messages to other modules
-3. **Wait for responses:** Collects acknowledgments within `response_timeout`
-4. **Retry on failure:** Retries up to `retries` times if responses fail
-5. **Complete sync:** Sends end message after `sync_end_delay`
-6. **Rate limiting:** Respects `max_eps` limit during bulk updates
+1. **Pause:** Pauses FIM, SCA and Syscollector
+2. **Version:** Reads each module's synchronization version and sets the new one on all of them
+3. **Flush:** Has each module flush its pending data
+4. **Resume:** Resumes the paused modules
+5. **Synchronize:** Once the flushes complete, sends the changed metadata to the manager
 
-### Rate Limiting
+If FIM, SCA or Syscollector has not finished its first synchronization, the cycle is deferred and retried on the next interval.
 
-The `max_eps` setting prevents synchronization storms:
-
-- Controls maximum events per second during sync
-- Prevents overwhelming the manager during mass updates
-- Useful when many agents synchronize simultaneously
+See [Architecture](architecture.md) for the full protocol.
 
 ---
 
@@ -222,14 +132,9 @@ The `max_eps` setting prevents synchronization storms:
 
 ### Scan Intervals
 
-**Frequent scans (30-60 seconds):**
-- Suitable for dynamic cloud environments
-- Faster detection of configuration changes
-- Higher resource usage
-
-**Standard scans (60-120 seconds):**
-- Balanced for most deployments
-- Default recommended setting
+**Default scans (60 seconds, also the minimum):**
+- Fastest detection of configuration changes
+- Suitable for most deployments, including dynamic cloud environments
 
 **Infrequent scans (300+ seconds):**
 - Suitable for static environments
@@ -272,33 +177,11 @@ tail -f /var/ossec/logs/ossec.log | grep agent-info
 /var/ossec/bin/wazuh-control restart
 ```
 
-### Synchronization Failures
-
-**Check coordination timeouts:**
-```bash
-grep -A10 "<synchronization>" /var/ossec/etc/ossec.conf
-```
-
-**Increase timeout and retries:**
-```xml
-<synchronization>
-  <response_timeout>120s</response_timeout>
-  <retries>10</retries>
-</synchronization>
-```
-
 ### High Resource Usage
 
 **Reduce scan frequency:**
 ```xml
 <interval>300</interval>  <!-- 5 minutes -->
-```
-
-**Lower event rate during sync:**
-```xml
-<synchronization>
-  <max_eps>25</max_eps>
-</synchronization>
 ```
 
 ---
@@ -307,22 +190,25 @@ grep -A10 "<synchronization>" /var/ossec/etc/ossec.conf
 
 ### View Collected Metadata
 
-**On manager (query agent info):**
+**On manager (query agent info through the Server API, master node):**
 ```bash
 # View agent system information
-/var/wazuh-manager/bin/wazuh-control info agent 001
+TOKEN=$(curl -s -k -u wazuh:<WAZUH_MANAGER_API_PASSWORD> -X POST "https://localhost:55000/security/user/authenticate?raw=true")
+curl -s -k -X GET "https://localhost:55000/agents?agents_list=001&pretty=true" \
+    -H "Authorization: Bearer $TOKEN"
 ```
 
-**Check synchronization status:**
+**On agent (check synchronization status):**
 ```bash
-tail -f /var/ossec/logs/ossec.log | grep "agent-info.*sync"
+tail -f /var/ossec/logs/ossec.log | grep -i "agent-info.*\(coordinat\|synchroniz\|integrity\)"
 ```
 
 ### Monitor Scan Activity
 
+**On agent:**
 ```bash
-# View metadata collection events
-tail -f /var/ossec/logs/ossec.log | grep "agent-info.*scan"
+# View metadata collection activity (debug level: set wazuh_modules.debug=1 in local_internal_options.conf; Windows agents use windows.debug)
+tail -f /var/ossec/logs/ossec.log | grep "agent-info.*Populating agent metadata"
 ```
 
 ---
@@ -331,17 +217,16 @@ tail -f /var/ossec/logs/ossec.log | grep "agent-info.*scan"
 
 The module performs the following validation at startup:
 
-- **Boolean Values:** Ensures boolean values are either `yes` or `no`
-- **Time Values:** Validates time format and acceptable ranges
-- **Integer Values:** Ensures integer values are within valid ranges
-- **Interval Constraints:** Verifies `interval` and `integrity_interval` are positive
+- **`interval`:** Must be an integer from 60 to 86400
+- **`integrity_interval`:** Must be an integer from 60 to 604800
+- **Unknown elements:** Logged as a warning and ignored
 
-If the configuration is invalid, the module will log a warning and use default values or, in case of critical errors, fail to start.
+A value that is out of range or not a number is logged as a warning and the previous value is kept (the default, unless the element appeared earlier in the block). An empty element name is a configuration error.
 
 ---
 
 ## See Also
 
-- [Agent Info Module](index.html) - Module overview and architecture
+- [Agent Info Module](README.md) - Module overview and architecture
 - [Agent Configuration Reference](../../configuration/agent/README.md) - All agent configuration options
 - [Manager Configuration Reference](../../configuration/manager/README.md) - All manager configuration options

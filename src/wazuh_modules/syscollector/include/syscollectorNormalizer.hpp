@@ -1,7 +1,6 @@
 /*
  * Wazuh SysCollector
- * Copyright (C) 2015, Wazuh Inc.
- * January 12, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -12,12 +11,47 @@
 #pragma once
 
 #include <json.hpp>
-#include <string>
 #include <map>
+#include <optional>
+#include <regex>
+#include <string>
+#include <vector>
 
 class SysNormalizer
 {
     public:
+        struct ExclusionRule
+        {
+            std::regex pattern;
+            std::string fieldName;
+        };
+
+        struct FindRule
+        {
+            std::regex pattern;
+            std::string fieldName;
+        };
+
+        struct ReplaceRule
+        {
+            std::regex pattern;
+            std::string fieldName;
+            std::string value;
+        };
+
+        struct AddRule
+        {
+            std::string fieldName;
+            std::string value;
+        };
+
+        struct DictionaryRule
+        {
+            std::optional<FindRule> find;
+            std::optional<ReplaceRule> replace;
+            std::optional<AddRule> add;
+        };
+
         SysNormalizer(const std::string& configFile,
                       const std::string& target);
         ~SysNormalizer() = default;
@@ -29,6 +63,11 @@ class SysNormalizer
         static std::map<std::string, nlohmann::json> getTypeValues(const std::string& configFile,
                                                                    const std::string& target,
                                                                    const std::string& type);
-        const std::map<std::string, nlohmann::json> m_typeExclusions;
-        const std::map<std::string, nlohmann::json> m_typeDictionary;
+        static std::map<std::string, std::vector<ExclusionRule>> compileExclusions(
+                                                                  const std::map<std::string, nlohmann::json>& rawExclusions);
+        static std::map<std::string, std::vector<DictionaryRule>> compileDictionary(
+                                                                   const std::map<std::string, nlohmann::json>& rawDictionary);
+
+        const std::map<std::string, std::vector<ExclusionRule>> m_typeExclusions;
+        const std::map<std::string, std::vector<DictionaryRule>> m_typeDictionary;
 };

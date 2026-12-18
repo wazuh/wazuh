@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -13,13 +13,9 @@
 
 #include "cJSON.h"
 
-int __wrap_sysinfo_hardware(cJSON** js_result);
-int __wrap_sysinfo_packages(cJSON** js_result);
 int __wrap_sysinfo_os(cJSON** js_result);
 int __wrap_sysinfo_processes(cJSON** js_result);
 int __wrap_sysinfo_networks(cJSON** js_result);
-int __wrap_sysinfo_ports(cJSON** js_result);
-int __wrap_sysinfo_browser_extensions(cJSON ** js_result);
 void __wrap_sysinfo_free_result(cJSON** js_data);
 
 #endif

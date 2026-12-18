@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -167,13 +167,6 @@ void *__wrap_OSHash_Get_ex(const OSHash *self, const char *key) {
 void *__wrap_OSHash_Get_ex_dup(const OSHash *self, const char *key, __attribute__((unused)) void*(*duplicator)(void*)) {
     check_expected(self);
     check_expected(key);
-    return mock_type(void*);
-}
-
-void *__wrap_OSHash_Numeric_Get_ex(const OSHash *self, int key) {
-    check_expected(self);
-    check_expected(key);
-
     return mock_type(void*);
 }
 

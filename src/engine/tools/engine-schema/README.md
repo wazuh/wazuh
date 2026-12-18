@@ -2,48 +2,58 @@
 
 Standalone tool for generating engine schema and associated configuration files from Wazuh Common Schema (WCS).
 
+The installer runs it to produce the engine's schema files (`generateSchemaFiles()` in
+`src/init/inst-functions.sh`), and so does the standalone package build
+(`src/engine/standalone/generate_package.sh`).
+
 ## Installation
 
-```bash
-pip install -e .
-```
-
-It can also be used directly without the installation:
+The tool is not a pip package (there is no `setup.py` or `pyproject.toml`) and installs no `engine-schema`
+command: run `engine_schema.py`, which adds `src/` to the import path. It needs Python 3.10 or newer (the
+code uses `str | None` annotations) and PyYAML:
 
 ```bash
-python3 engine_schema.py generate --output-dir /engine_schema_test --wcs-path "ecs_flat_1.yaml , ecs_flat_2.yaml" --decoder-template /path/to/wazuh-decoders.template.json
+pip install -r requirements.txt
 ```
 
 ## Usage
 
+From `src/`, as the installer runs it (the WCS flat files are downloaded into `src/external/wcs-flat-files/`
+by `make -C src deps`):
+
 ```bash
-# Using a single YAML file
-engine-schema generate --wcs-path /path/to/wcs_flat.yml --output-dir ./output --decoder-template /path/to/wazuh-decoders.template.json
-
-# Using a directory with multiple YAML files (they will be merged)
-engine-schema generate --wcs-path /path/to/wcs_directory/ --output-dir ./output --decoder-template /path/to/wazuh-decoders.template.json
-
-# Using a list of YAML files (they will be merged)
-engine-schema generate --wcs-path "/path/to/wcs_directory/file_1.yaml , /path/to/wcs_directory/file_2.yaml" --output-dir ./output --decoder-template /path/to/wazuh-decoders.template.json
+python3 engine/tools/engine-schema/engine_schema.py generate \
+    --output-dir engine/ruleset/schemas/ \
+    --wcs-path external/wcs-flat-files/ \
+    --decoder-template engine/ruleset/schemas/wazuh-decoders.template.json \
+    --exclude-geo engine/ruleset/schemas/exclude-enrichment-geo.json \
+    --ioc-enrichment-cfg engine/ruleset/schemas/ioc-enrichment-cfg.json
 ```
+
+`--wcs-path` also accepts a single YAML file, or a comma-separated list of files (`"file_1.yaml , file_2.yaml"`);
+the files are merged.
 
 ## Arguments
 
-- `--wcs-path`: Path to the Wazuh Common Schema YAML file, directory containing YAML files or list of files separated by comma. If a directory is provided, all .yml and .yaml files will be merged into a single schema without duplicated keys
+- `--wcs-path` (required): Path to the Wazuh Common Schema YAML file, directory containing YAML files or list of files separated by comma. If a directory is provided, all .yml and .yaml files will be merged into a single schema without duplicated keys
 - `--output-dir`: Root directory to store generated files (default: current directory)
-- `--decoder-template`: Path to wazuh-decoders.json template file for fields injection
-- `--types-output`: Optional path to write the list of ECS field types
-- `--exclude-geo-ip`: Optional comma-separated list of IP fields to exclude from geo enrichment (e.g., "observer.ip,client.nat.ip")
-- `--ioc-enrichment-cfg`: Optional path to a JSON file that defines IOC enrichment configuration (which fields to check for IOCs)
+- `--decoder-template` (required): Path to the `wazuh-decoders.template.json` template; its `definitions._fieldsDecoder` must hold the placeholder `__FIELDS_DECODER_PLACEHOLDER__`, which is replaced by the fields
+- `--types-output`: Optional path to write the list of ECS field types (not written when omitted)
+- `--exclude-geo`: Optional path to a JSON file holding an array of IP field names to exclude from Geo/AS enrichment (e.g. `ruleset/schemas/exclude-enrichment-geo.json`)
+- `--ioc-enrichment-cfg`: Optional path to a JSON file that defines the IOC enrichment configuration (which fields to check for IOCs); without it no IOC source is selected
 
 ## Generated Files
 
-The tool generates the following files:
+The tool generates the following files in the output directory:
 - `wazuh-decoders.json`: Unified decoder schema with all fields injected into the template
 - `wazuh-logpar-overrides.json`: Logpar configuration overrides
 - `engine-schema.json`: Engine schema definition
 - `enrichment-geo.json`: Geo/AS enrichment configuration mapping
 - `enrichment-ioc.json`: IOC enrichment source fields configuration
+
+The other files in `src/engine/ruleset/schemas/` (`allowed-fields.json`, `wazuh-filters.json`, the template
+and the two configuration files) are maintained by hand; `ecs_types.json` is the `--types-output` list, which
+the installer's run does not write.
 
 ## Enrichment Configuration
 
@@ -70,11 +80,13 @@ The tool automatically generates a geo enrichment mapping (`enrichment-geo.json`
 }
 ```
 
+- An IP field whose parent has both `<parent>.as` and `<parent>.asn` uses `<parent>.as`.
+- Generation fails when two IP fields map to the same geo/AS targets.
+
 **Exclude IP fields from geo enrichment:**
-You can exclude specific IP fields using the `--exclude-geo-ip` argument:
-```bash
-engine-schema generate --wcs-path /path/to/wcs.yml --output-dir ./output \
-  --exclude-geo-ip "observer.ip,cloud.instance.id"
+You can exclude specific IP fields with `--exclude-geo` and a JSON file holding an array of field names:
+```json
+["threat.indicator.ip", "threat.enrichments.indicator.ip"]
 ```
 
 ### IOC Enrichment
@@ -96,7 +108,7 @@ The IOC enrichment is controlled by a JSON configuration file (typically `ioc-en
   }
 }
 ```
-- `exclude_trees`: List of field prefixes to globally exclude from ALL IOC types. Any field starting with these prefixes will never be checked for IOCs.
+- `exclude_trees`: List of field trees to exclude from ALL IOC types. A field equal to one of them, or under it (`threat.indicator` covers `threat.indicator.ip`), is never checked for IOCs. The shipped configuration also excludes the `wazuh.threat.indicator` and `wazuh.threat.enrichments` trees.
 
 **Types Section:**
 
@@ -106,7 +118,7 @@ The `types` section defines configuration for each IOC type. Each type can be in
 
 Detects malicious IP:port pairs. It looks for sibling fields where an IP and port exist under the same parent.
 
-```json
+```json,fragment
 "connection": {
   "enabled": true,
   "include": {
@@ -123,14 +135,14 @@ Detects malicious IP:port pairs. It looks for sibling fields where an IP and por
 
 - `enabled`: Set to `true` to activate connection IOC checking
 - `sibling_pair_rule`: Defines which leaf field names to look for
-  - `ip_field_names`: Array of IP field leaf names (e.g., "ip", "address")
+  - `ip_field_names`: Array of IP field leaf names (e.g., "ip", "address"); only a field whose WCS type is `ip` is taken
   - `port_field_names`: Array of port field leaf names (e.g., "port")
 - `exclude.exclude_trees`: Additional field prefixes to exclude (on top of global exclusions)
 
 **How it works:** The tool scans for fields like `source.ip` + `source.port` or `destination.ip` + `destination.port` and creates pairs.
 
 **Generated output:**
-```json
+```json,fragment
 "connection": {
   "sources": [
     {"ip_field": "source.ip", "port_field": "source.port"},
@@ -143,7 +155,7 @@ Detects malicious IP:port pairs. It looks for sibling fields where an IP and por
 
 Checks complete URLs against IOC databases.
 
-```json
+```json,fragment
 "url_full": {
   "enabled": true,
   "include": {
@@ -159,11 +171,11 @@ Checks complete URLs against IOC databases.
 ```
 
 - `enabled`: Set to `true` to activate URL full matching
-- `explicit_fields`: Exact field paths to check for full URLs
+- `explicit_fields`: Exact field paths to check for full URLs; a path the WCS does not define is dropped
 - `exclude.exclude_trees`: Field prefixes to exclude
 
 **Generated output:**
-```json
+```json,fragment
 "url_full": {
   "sources": ["url.full", "url.original"]
 }
@@ -173,7 +185,7 @@ Checks complete URLs against IOC databases.
 
 Checks domain names, subdomains, and hostnames against IOC databases.
 
-```json
+```json,fragment
 "url_domain": {
   "enabled": true,
   "include": {
@@ -202,14 +214,14 @@ Checks domain names, subdomains, and hostnames against IOC databases.
 
 - `enabled`: Set to `true` to activate domain IOC checking
 - `by_field_contains`: Array of tokens to search in field names. Any field containing these tokens will be included (e.g., "dns.question.domain", "url.registered_domain")
-- `explicit_fields`: Specific field paths to always include
-- `by_description_exact`: **Exclusion filter** based on field descriptions in WCS
+- `explicit_fields`: Specific field paths to include when the WCS defines them
+- `by_description_exact`: **Exclusion filter** based on field descriptions in WCS (the `short` description)
   - `enabled`: Set to `true` to activate this filter
   - `values`: Array of exact description strings. Fields with these descriptions will be EXCLUDED (useful to filter out fields like "user.domain" which refers to Active Directory, not internet domains)
 - `exclude.exclude_trees`: Additional field prefixes to exclude
 
 **Generated output:**
-```json
+```json,fragment
 "url_domain": {
   "sources": [
     "dns.question.name",
@@ -224,7 +236,7 @@ Checks domain names, subdomains, and hostnames against IOC databases.
 
 Checks file hashes against IOC databases. Supports multiple hash algorithms.
 
-```json
+```json,fragment
 "hash": {
   "enabled": true,
   "algorithms": {
@@ -261,7 +273,9 @@ Checks file hashes against IOC databases. Supports multiple hash algorithms.
 
 - `enabled`: Set to `true` to activate hash IOC checking globally
 - `algorithms`: Object containing configuration for each hash algorithm
-  - Each algorithm (md5, sha1, sha256, sha384, sha512, tlsh, ssdeep, cdhash) can be independently enabled
+  - Each algorithm is enabled independently and produces a `hash_<algorithm>` entry in the output (the shipped
+    `ruleset/schemas/ioc-enrichment-cfg.json` lists md5, sha1, sha256, sha384, sha512, tlsh, ssdeep and cdhash, and
+    enables md5, sha1 and sha256)
   - `by_field_contains`: Array of tokens to search in field names
   - `exclude.exclude_trees`: Field prefixes to exclude for this specific algorithm
 
@@ -273,7 +287,7 @@ Checks file hashes against IOC databases. Supports multiple hash algorithms.
 All three levels are merged (union) when filtering fields.
 
 **Generated output:**
-```json
+```json,fragment
 "hash_md5": {
   "sources": ["file.hash.md5", "process.hash.md5", "dll.hash.md5"]
 },
@@ -281,6 +295,9 @@ All three levels are merged (union) when filtering fields.
   "sources": ["file.hash.sha256", "process.hash.sha256"]
 }
 ```
+
+The output always has `connection`, `url_full` and `url_domain` entries (with an empty `sources` list when the
+type is disabled), and one `hash_<algorithm>` entry per enabled algorithm.
 
 #### Complete Example Configuration
 
@@ -352,7 +369,7 @@ All three levels are merged (union) when filtering fields.
 
 ```bash
 # Generate enrichment configurations with IOC support
-engine-schema generate \
+python3 engine_schema.py generate \
   --wcs-path /path/to/wcs.yml \
   --output-dir ./output \
   --decoder-template /path/to/wazuh-decoders.template.json \

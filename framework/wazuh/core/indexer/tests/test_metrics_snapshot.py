@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -18,7 +18,8 @@ TestBulkActionShape                          – _op_type: create on every actio
 TestBuildJsonschemaProperties                – nested property schema building
 TestOpensearchTemplateToJsonschema           – OpenSearch template to JSON Schema conversion
 TestLoadSchema                               – schema loading, caching, and missing-file handling
-TestValidateDocuments                        – per-document validation and invalid-doc filtering
+TestValidateDocuments                        – per-document validation, invalid-doc filtering, one validator per call
+TestCollectAndIndexWithValidation            – validation wiring, run off the event loop
 """
 
 import asyncio
@@ -28,11 +29,20 @@ from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock, mock_open, patch
 
 import pytest
+# Imported before the patch.dict(sys.modules) below, which drops every module first imported inside
+# it: otherwise the module under test and these tests hold two jsonschema copies, with different
+# exception classes.
+from jsonschema import SchemaError, ValidationError, validate
+from jsonschema.validators import validator_for
 
 # opensearchpy must be mocked before any wazuh.core.indexer module is imported
 # because wazuh.core.indexer.indexer imports AsyncOpenSearch at the top level.
 _mock_opensearchpy = MagicMock()
 _mock_opensearchpy.__path__ = []
+
+# get_system_nodes is awaited by both fan-outs, so the stand-in has to be awaitable.
+_mock_cluster_control = MagicMock()
+_mock_cluster_control.get_system_nodes = AsyncMock(return_value=["node01", "node02"])
 
 mocked_modules = {
     "opensearchpy": _mock_opensearchpy,
@@ -45,11 +55,11 @@ mocked_modules = {
     "wazuh.core.utils": MagicMock(),
     "wazuh.core.InputValidator": MagicMock(),
     "wazuh.core.cluster": MagicMock(),
+    "wazuh.core.cluster.control": _mock_cluster_control,
     "wazuh.core.cluster.utils": MagicMock(),
     "wazuh.core.cluster.dapi": MagicMock(),
     "wazuh.core.cluster.dapi.dapi": MagicMock(),
     "wazuh.core.exception": MagicMock(),
-    "wazuh.core.wazuh_queue": MagicMock(),
     "wazuh.core.wazuh_socket": MagicMock(),
     "wazuh.core.wdb": MagicMock(),
     "wazuh.core.wdb_http": MagicMock(),
@@ -157,11 +167,39 @@ def _make_tasks(server=None, cluster_items=None):
     )
 
 
-def _make_dapi_result(items):
-    """Return a mock AffectedItemsWazuhResult with the given affected_items list."""
+def _make_dapi_result(items, failed=None):
+    """Return a mock AffectedItemsWazuhResult. failed_items defaults to empty, as it is on a
+    result that rejected nothing: a bare MagicMock attribute would read as truthy.
+    """
     result = MagicMock()
     result.affected_items = items
+    result.failed_items = failed or {}
     return result
+
+
+class _DapiReturnedError(Exception):
+    """Stand-in for the WazuhException DistributedAPI returns instead of raising. Real rather
+    than a MagicMock, which would answer affected_items and hide the drop under test.
+    """
+
+
+_DAPI_RETURNED_ERROR = _DapiReturnedError("cluster transport failed")
+
+
+def _agents_http_patch(items):
+    """Patch get_wdb_http_client so _collect_agents() sees `items` from get_all_agents().
+
+    Mirrors the async-context-manager shape production code expects:
+    `async with get_wdb_http_client() as wdb_client: ... wdb_client.get_all_agents()`.
+    """
+    mock_wdb_client = AsyncMock()
+    mock_wdb_client.get_all_agents.return_value = items
+    mock_get_wdb_http_client = MagicMock()
+    mock_get_wdb_http_client.return_value.__aenter__.return_value = mock_wdb_client
+    return patch(
+        "wazuh.core.indexer.metrics_snapshot.get_wdb_http_client",
+        mock_get_wdb_http_client,
+    )
 
 
 def _deep_keys(doc, prefix=""):
@@ -182,25 +220,23 @@ def _deep_keys(doc, prefix=""):
 
 
 @pytest.mark.asyncio
-@patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-async def test_collect_agents(mock_wazuh_db_query_agents):
+@patch("wazuh.core.indexer.metrics_snapshot.get_wdb_http_client")
+async def test_collect_agents(mock_get_wdb_http_client):
     mock_server = _make_server(node_name="node01")
 
-    mock_query_instance = MagicMock()
-    mock_query_instance.run.return_value = {
-        "items": [
-            {"id": "001", "name": "ubuntu-agent"},
-            {"id": "002", "name": "windows-agent"},
-        ]
-    }
-    mock_wazuh_db_query_agents.return_value = mock_query_instance
+    mock_wdb_client = AsyncMock()
+    mock_wdb_client.get_all_agents.return_value = [
+        {"id": "001", "name": "ubuntu-agent"},
+        {"id": "002", "name": "windows-agent"},
+    ]
+    mock_get_wdb_http_client.return_value.__aenter__.return_value = mock_wdb_client
 
     task = MetricsSnapshotTasks(server=mock_server, cluster_items=CLUSTER_ITEMS)
     TEST_TIMESTAMP = "2026-03-13T10:00:00Z"
 
     result = await task._collect_agents(TEST_TIMESTAMP)
 
-    mock_wazuh_db_query_agents.assert_called_once_with(limit=None)
+    mock_wdb_client.get_all_agents.assert_called_once()
 
     assert len(result) == 2
     for agent_doc in result:
@@ -209,6 +245,52 @@ async def test_collect_agents(mock_wazuh_db_query_agents):
         assert agent_doc["wazuh"]["cluster"]["name"] == "wazuh"
         assert "id" in agent_doc["wazuh"]["agent"]
         assert "name" in agent_doc["wazuh"]["agent"]
+
+
+@pytest.mark.asyncio
+@patch("wazuh.core.indexer.metrics_snapshot.get_wdb_http_client")
+async def test_collect_agents_wdb_failure_is_local(mock_get_wdb_http_client):
+    """A wazuh-db failure yields an empty agent list and is logged, instead of
+    propagating out of _collect_and_index()'s asyncio.gather() and skipping the
+    comms and normalization collectors too."""
+    mock_server = _make_server(node_name="node01")
+    mock_get_wdb_http_client.return_value.__aenter__.side_effect = RuntimeError(
+        "wazuh-db unreachable"
+    )
+
+    task = MetricsSnapshotTasks(server=mock_server, cluster_items=CLUSTER_ITEMS)
+
+    result = await task._collect_agents("2026-03-13T10:00:00Z")
+
+    assert result == []
+    task.logger.exception.assert_called_once()
+
+
+@pytest.mark.asyncio
+@patch("wazuh.core.indexer.metrics_snapshot.get_wdb_http_client")
+async def test_collect_agents_normalization_failure_is_local(mock_get_wdb_http_client):
+    """A raw row that blows up _normalize_agent_doc() costs that row only: the other
+    agents are still returned, the failure is logged, and nothing propagates out of
+    _collect_and_index()'s asyncio.gather()."""
+    mock_server = _make_server(node_name="node01")
+    mock_wdb_client = AsyncMock()
+    # _to_iso() falls through to str(value) on odd input, so a bad row would not raise
+    # by itself. Force the failure directly in the normalization loop instead.
+    mock_wdb_client.get_all_agents.return_value = [{"id": "001"}, {"id": "002"}]
+    mock_get_wdb_http_client.return_value.__aenter__.return_value = mock_wdb_client
+
+    task = MetricsSnapshotTasks(server=mock_server, cluster_items=CLUSTER_ITEMS)
+    good_doc = {"wazuh": {"agent": {"id": "002"}}}
+
+    with patch.object(
+        task,
+        "_normalize_agent_doc",
+        side_effect=[RuntimeError("malformed agent row"), good_doc],
+    ):
+        result = await task._collect_agents("2026-03-13T10:00:00Z")
+
+    assert result == [good_doc]
+    task.logger.exception.assert_called_once_with("Failed to normalize agent %s", "001")
 
 
 # ---------------------------------------------------------------------------
@@ -242,13 +324,24 @@ EXPECTED_COMMS_FIELDS = {
 # exist in the legacy flat format).
 EXPECTED_COMMS_FIELDS_V5_ONLY = {
     "events.failed.total",
-    "messages.states.total",
     "messages.upgrades.total",
 }
 
 
 class TestCollectCommsAllNodes:
     """Tests for MetricsSnapshotTasks._collect_comms_all_nodes."""
+
+    @pytest.fixture(autouse=True)
+    def _stub_system_nodes(self):
+        """Stub get_system_nodes, which opens a LocalClient these tests have none of. Patched
+        on the module under test: once the whole suite has imported metrics_snapshot, the
+        sys.modules mock above no longer applies and the real function stays bound.
+        """
+        with patch(
+            "wazuh.core.indexer.metrics_snapshot.get_system_nodes",
+            AsyncMock(return_value=["node01", "node02"]),
+        ):
+            yield
 
     @pytest.mark.asyncio
     async def test_single_master_node_injects_metadata(self):
@@ -398,12 +491,131 @@ class TestCollectCommsAllNodes:
         assert call_kwargs["f_kwargs"]["node_list"] == ["node02"]
         assert call_kwargs["request_type"] == "distributed_master"
 
+    @pytest.mark.asyncio
+    async def test_dapi_returned_error_is_logged_not_swallowed(self):
+        """A DAPI error returned for a worker is reported, not read as an empty result: an
+        exception carries no affected_items, so the node was dropped with no document and no log.
+        """
+        server = _make_server(node_name="node01", workers={"node02": MagicMock()})
+        tasks = _make_tasks(server=server)
+
+        with (
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.get_daemons_stats",
+                return_value=_make_dapi_result([dict(REMOTED_STATS)]),
+            ),
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.DistributedAPI",
+                return_value=AsyncMock(
+                    distribute_function=AsyncMock(return_value=_DAPI_RETURNED_ERROR)
+                ),
+            ),
+        ):
+            docs = await tasks._collect_comms_all_nodes(TIMESTAMP)
+
+        # The master's own document is unaffected: one failing node does not lose the rest.
+        assert [doc["wazuh"]["cluster"]["node"] for doc in docs] == ["node01"]
+        tasks.logger.exception.assert_called_once()
+        assert "node02" in tasks.logger.exception.call_args.args
+
+    @pytest.mark.asyncio
+    async def test_dapi_receives_the_cluster_node_list(self):
+        """The fan-out passes `nodes`: DistributedAPI defaults it to an empty list, which
+        forward_request seeds common.cluster_nodes from, so get_nodes_info answers 1730
+        "Node does not exist" for every worker instead of forwarding.
+        """
+        server = _make_server(node_name="node01", workers={"node02": MagicMock()})
+        tasks = _make_tasks(server=server)
+
+        with (
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.get_daemons_stats",
+                return_value=_make_dapi_result([dict(REMOTED_STATS)]),
+            ),
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.get_system_nodes",
+                AsyncMock(return_value=["node01", "node02"]),
+            ) as mock_system_nodes,
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.DistributedAPI",
+                return_value=AsyncMock(
+                    distribute_function=AsyncMock(
+                        return_value=_make_dapi_result([dict(REMOTED_STATS)])
+                    )
+                ),
+            ) as MockDAPI,
+        ):
+            await tasks._collect_comms_all_nodes(TIMESTAMP)
+
+        assert MockDAPI.call_args.kwargs["nodes"] == ["node01", "node02"]
+        # Resolved once per cycle, not once per worker.
+        mock_system_nodes.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_failing_node_lookup_costs_only_the_worker_fan_out(self):
+        """The lookup runs inside the per-node try. Out of it, _collect_and_index's gather has no
+        return_exceptions and the whole cycle's documents go with it.
+        """
+        server = _make_server(node_name="node01", workers={"node02": MagicMock()})
+        tasks = _make_tasks(server=server)
+
+        with (
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.get_daemons_stats",
+                return_value=_make_dapi_result([dict(REMOTED_STATS)]),
+            ),
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.get_system_nodes",
+                AsyncMock(side_effect=RuntimeError("cluster control unavailable")),
+            ),
+        ):
+            docs = await tasks._collect_comms_all_nodes(TIMESTAMP)
+
+        assert [doc["wazuh"]["cluster"]["node"] for doc in docs] == ["node01"]
+        tasks.logger.exception.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_failed_items_are_reported(self):
+        """A node rejected into failed_items is reported. This is the shape a refused forward
+        takes: a valid result with empty affected_items, invisible to the exception guard.
+        """
+        server = _make_server(node_name="node01", workers={"node02": MagicMock()})
+        tasks = _make_tasks(server=server)
+
+        rejected = MagicMock()
+        rejected.affected_items = []
+        rejected.failed_items = {"Node does not exist": {"node02"}}
+
+        with (
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.get_daemons_stats",
+                return_value=_make_dapi_result([dict(REMOTED_STATS)]),
+            ),
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.get_system_nodes",
+                AsyncMock(return_value=["node01", "node02"]),
+            ),
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.DistributedAPI",
+                return_value=AsyncMock(
+                    distribute_function=AsyncMock(return_value=rejected)
+                ),
+            ),
+        ):
+            docs = await tasks._collect_comms_all_nodes(TIMESTAMP)
+
+        assert [doc["wazuh"]["cluster"]["node"] for doc in docs] == ["node01"]
+        tasks.logger.warning.assert_called_once()
+        assert "node02" in tasks.logger.warning.call_args.args
+
 
 # ---------------------------------------------------------------------------
 # Agent field mapping
 # ---------------------------------------------------------------------------
 
-# Representative raw agent document as returned by WazuhDBQueryAgents.run()["items"].
+# Representative raw agent document. Uses the nested "os" dict / datetime shape that
+# _normalize_agent_doc also supports (its legacy/WazuhDBQueryAgents-compatible input format),
+# exercising that code path independently of the flat-field HTTP endpoint format.
 AGENT_DOC_FULL = {
     "id": "001",
     "name": "ubuntu-agent",
@@ -425,12 +637,10 @@ AGENT_DOC_FULL = {
     # as tz-aware datetime objects.
     "dateAdd": datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc),
     "group": ["default"],
-    "mergedSum": "abcdef1234567890",
     "node_name": "node01",
     "lastKeepAlive": datetime(2026, 3, 17, 10, 0, 0, tzinfo=timezone.utc),
     "disconnection_time": datetime(2026, 3, 17, 10, 5, 0, tzinfo=timezone.utc),
     "registerIP": "10.0.1.5",
-    "group_config_status": "synced",
     "status_code": 0,
 }
 
@@ -448,8 +658,6 @@ EXPECTED_AGENT_FIELDS = {
     "wazuh.agent.registered_at",
     "wazuh.agent.last_seen",
     "wazuh.agent.disconnected_at",
-    "wazuh.agent.config.group.synced",
-    "wazuh.agent.config.group.hash.md5",
     "wazuh.agent.host.architecture",
     "wazuh.agent.host.os.name",
     "wazuh.agent.host.os.version",
@@ -464,15 +672,11 @@ class TestAgentFieldMapping:
     """TC-1 – All expected normalized agent fields are present and correctly typed."""
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_all_fields_present(self, mock_wazuh_db_query_agents):
+    async def test_all_fields_present(self):
         """Every normalized field key exists in the output document."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [dict(AGENT_DOC_FULL)]
-        }
-
         tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch([dict(AGENT_DOC_FULL)]):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         assert len(docs) == 1
         doc = docs[0]
@@ -481,21 +685,16 @@ class TestAgentFieldMapping:
         assert not missing, f"Missing normalized fields: {missing}"
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_field_types(self, mock_wazuh_db_query_agents):
+    async def test_field_types(self):
         """Spot-check field types: normalized string/bool/list fields have correct types."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [dict(AGENT_DOC_FULL)]
-        }
-
         tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch([dict(AGENT_DOC_FULL)]):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         doc = docs[0]
         assert isinstance(doc["wazuh"]["agent"]["id"], str)
         assert isinstance(doc["wazuh"]["agent"]["name"], str)
         assert isinstance(doc["wazuh"]["agent"]["status"], str)
-        assert isinstance(doc["wazuh"]["agent"]["config"]["group"]["synced"], bool)
         assert isinstance(doc["wazuh"]["agent"]["groups"], list)
         assert isinstance(doc["@timestamp"], str)
         assert isinstance(doc["wazuh"]["cluster"]["node"], str)
@@ -503,20 +702,16 @@ class TestAgentFieldMapping:
         assert isinstance(doc["wazuh"]["schema"]["version"], str)
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_multiple_agents_all_have_expected_fields(
-        self, mock_wazuh_db_query_agents
-    ):
+    async def test_multiple_agents_all_have_expected_fields(self):
         """Normalization applies to every document in a multi-agent result."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [
+        tasks = _make_tasks()
+        with _agents_http_patch(
+            [
                 dict(AGENT_DOC_FULL),
                 {**AGENT_DOC_FULL, "id": "002", "name": "windows-agent"},
             ]
-        }
-
-        tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        ):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         assert len(docs) == 2
         for doc in docs:
@@ -528,85 +723,39 @@ class TestAgentFieldMapping:
             )
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_register_ip_any_converted_to_cidr(self, mock_wazuh_db_query_agents):
+    async def test_register_ip_any_converted_to_cidr(self):
         """registerIP='any' is converted to '0.0.0.0' for the ip field type."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [{**AGENT_DOC_FULL, "registerIP": "any"}]
-        }
-
         tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch([{**AGENT_DOC_FULL, "registerIP": "any"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         assert docs[0]["wazuh"]["agent"]["register"]["ip"] == "0.0.0.0"
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_register_ip_real_value_preserved(self, mock_wazuh_db_query_agents):
+    async def test_register_ip_real_value_preserved(self):
         """A real IP for registerIP passes through unchanged."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [{**AGENT_DOC_FULL, "registerIP": "10.0.1.5"}]
-        }
-
         tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch([{**AGENT_DOC_FULL, "registerIP": "10.0.1.5"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         assert docs[0]["wazuh"]["agent"]["register"]["ip"] == "10.0.1.5"
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_register_ip_empty_field_omitted(self, mock_wazuh_db_query_agents):
+    async def test_register_ip_empty_field_omitted(self):
         """An empty/missing registerIP does not produce an empty string in the output."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [{**AGENT_DOC_FULL, "registerIP": ""}]
-        }
-
         tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch([{**AGENT_DOC_FULL, "registerIP": ""}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         agent = docs[0].get("wazuh", {}).get("agent", {})
         assert agent.get("register") is None or "ip" not in agent.get("register", {})
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_group_config_status_synced_maps_to_true(
-        self, mock_wazuh_db_query_agents
-    ):
-        """group_config_status='synced' maps to boolean True."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [{**AGENT_DOC_FULL, "group_config_status": "synced"}]
-        }
-
-        tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
-
-        assert docs[0]["wazuh"]["agent"]["config"]["group"]["synced"] is True
-
-    @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_group_config_status_not_synced_maps_to_false(
-        self, mock_wazuh_db_query_agents
-    ):
-        """group_config_status='not synced' maps to boolean False."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [{**AGENT_DOC_FULL, "group_config_status": "not synced"}]
-        }
-
-        tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
-
-        assert docs[0]["wazuh"]["agent"]["config"]["group"]["synced"] is False
-
-    @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_redundant_raw_fields_dropped(self, mock_wazuh_db_query_agents):
+    async def test_redundant_raw_fields_dropped(self):
         """Raw fields (manager, node_name, id, etc.) are absent after normalization."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [dict(AGENT_DOC_FULL)]
-        }
-
         tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch([dict(AGENT_DOC_FULL)]):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         doc = docs[0]
         # Top-level keys must only be "@timestamp" and "wazuh" — no raw fields
@@ -618,10 +767,8 @@ class TestAgentFieldMapping:
             "ip",
             "status",
             "group",
-            "mergedSum",
             "dateAdd",
             "lastKeepAlive",
-            "group_config_status",
             "status_code",
         ):
             assert dropped not in doc, (
@@ -638,19 +785,14 @@ class TestMetadataInjection:
     """TC-2 – @timestamp, wazuh.cluster.node, wazuh.cluster.name in every document."""
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_agent_docs_have_all_metadata_fields(
-        self, mock_wazuh_db_query_agents
-    ):
+    async def test_agent_docs_have_all_metadata_fields(self):
         """All three metadata fields are injected into every agent document."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [{"id": "001"}, {"id": "002"}, {"id": "003"}]
-        }
-
         server = _make_server(node_name="node01")
         tasks = _make_tasks(server=server)
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch([{"id": "001"}, {"id": "002"}, {"id": "003"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
+        assert len(docs) == 3
         for doc in docs:
             assert "@timestamp" in doc, f"@timestamp missing in doc {doc}"
             assert "wazuh" in doc
@@ -658,18 +800,12 @@ class TestMetadataInjection:
             assert "name" in doc["wazuh"]["cluster"]
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_agent_metadata_values_match_server_config(
-        self, mock_wazuh_db_query_agents
-    ):
+    async def test_agent_metadata_values_match_server_config(self):
         """Metadata values are sourced from server.configuration."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [{"id": "001"}]
-        }
-
         server = _make_server(node_name="node01")
         tasks = _make_tasks(server=server)
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch([{"id": "001"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         doc = docs[0]
         assert doc["@timestamp"] == TIMESTAMP
@@ -875,6 +1011,34 @@ class TestRunMetricsSnapshot:
         mock_sleep.assert_called_with(1200)
 
     @pytest.mark.asyncio
+    async def test_first_cycle_runs_before_any_sleep(self):
+        """The first _collect_and_index() call happens before the first asyncio.sleep,
+        not after: a manager restart must not wait a full interval for the first
+        snapshot."""
+        tasks = _make_tasks()
+        call_order = []
+
+        async def _record_sleep(*_args, **_kwargs):
+            call_order.append("sleep")
+
+        async def _record_collect():
+            call_order.append("collect")
+            if len(call_order) >= 2:
+                raise asyncio.CancelledError
+
+        with (
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.asyncio.sleep",
+                side_effect=_record_sleep,
+            ),
+            patch.object(tasks, "_collect_and_index", side_effect=_record_collect),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await tasks.run_metrics_snapshot()
+
+        assert call_order == ["collect", "sleep", "collect"]
+
+    @pytest.mark.asyncio
     async def test_collection_exception_is_caught_and_logged(self):
         """Exceptions from _collect_and_index are logged and the loop continues."""
         tasks = _make_tasks()
@@ -905,27 +1069,23 @@ class TestDisconnectionTimeOmission:
     """TC-5 – wazuh.agent.disconnected_at is absent when disconnection_time is 0."""
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_disconnection_time_zero_is_absent(self, mock_wazuh_db_query_agents):
-        """TC-5: WazuhDBQueryAgents strips disconnection_time=0; normalized field must not appear."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [{"id": "001", "name": "agent-active", "status": "active"}]
-        }
-
+    async def test_disconnection_time_zero_is_absent(self):
+        """TC-5: an active agent has no disconnection_time; normalized field must not appear."""
         tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch(
+            [{"id": "001", "name": "agent-active", "status": "active"}]
+        ):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         agent = docs[0].get("wazuh", {}).get("agent", {})
         assert "disconnected_at" not in agent
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_nonzero_disconnection_time_is_preserved(
-        self, mock_wazuh_db_query_agents
-    ):
+    async def test_nonzero_disconnection_time_is_preserved(self):
         """A non-zero disconnection_time maps to wazuh.agent.disconnected_at as ISO 8601."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [
+        tasks = _make_tasks()
+        with _agents_http_patch(
+            [
                 {
                     "id": "002",
                     "name": "agent-disconnected",
@@ -935,21 +1095,17 @@ class TestDisconnectionTimeOmission:
                     ),
                 }
             ]
-        }
-
-        tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        ):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         assert docs[0]["wazuh"]["agent"]["disconnected_at"] == "1970-08-12T21:50:09Z"
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_mixed_agents_disconnection_time_handled_per_agent(
-        self, mock_wazuh_db_query_agents
-    ):
+    async def test_mixed_agents_disconnection_time_handled_per_agent(self):
         """Active (no key) and disconnected (non-zero value) agents are handled independently."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [
+        tasks = _make_tasks()
+        with _agents_http_patch(
+            [
                 {"id": "001", "status": "active"},
                 {
                     "id": "002",
@@ -959,10 +1115,8 @@ class TestDisconnectionTimeOmission:
                     ),
                 },
             ]
-        }
-
-        tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        ):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
         active_doc = next(
             d for d in docs if d.get("wazuh", {}).get("agent", {}).get("id") == "001"
@@ -986,11 +1140,11 @@ class TestDatetimeFieldsSerialization:
     JSON-serializable)."""
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_datetime_inputs_become_iso_strings(self, mock_wazuh_db_query_agents):
+    async def test_datetime_inputs_become_iso_strings(self):
         """dateAdd, lastKeepAlive and disconnection_time datetimes map to ISO strings."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [
+        tasks = _make_tasks()
+        with _agents_http_patch(
+            [
                 {
                     "id": "003",
                     "name": "agent-disconnected",
@@ -1004,10 +1158,8 @@ class TestDatetimeFieldsSerialization:
                     ),
                 }
             ]
-        }
-
-        tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        ):
+            docs = await tasks._collect_agents(TIMESTAMP)
         agent = docs[0]["wazuh"]["agent"]
 
         assert agent["registered_at"] == "2026-07-01T10:00:00Z"
@@ -1060,11 +1212,11 @@ class TestDisconnectedAgentPassesSchemaValidation:
     }
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_disconnected_agent_doc_is_valid(self, mock_wazuh_db_query_agents):
+    async def test_disconnected_agent_doc_is_valid(self):
         """A document with a datetime disconnection_time survives _validate_documents."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [
+        tasks = _make_tasks()
+        with _agents_http_patch(
+            [
                 {
                     "id": "003",
                     "name": "agent-disconnected",
@@ -1074,10 +1226,8 @@ class TestDisconnectedAgentPassesSchemaValidation:
                     ),
                 }
             ]
-        }
-
-        tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        ):
+            docs = await tasks._collect_agents(TIMESTAMP)
         schema = _opensearch_template_to_jsonschema(self.MINIMAL_TEMPLATE)
 
         valid = tasks._validate_documents(docs, schema, "wazuh-metrics-agents")
@@ -1329,7 +1479,7 @@ class TestCollectAndIndex:
 
     @pytest.mark.asyncio
     async def test_bulk_index_called_for_comms_index(self):
-        """bulk_index is called with 'wazuh-metrics-comms' and the normalized comms docs."""
+        """bulk_index is called with 'wazuh-metrics-comms-v4' and the normalized comms docs."""
         comms_docs = [{"events": {"total": 1000}}]
 
         mock_indexer = AsyncMock()
@@ -1340,7 +1490,7 @@ class TestCollectAndIndex:
             await tasks._collect_and_index()
 
         mock_indexer.metrics.bulk_index.assert_any_await(
-            "wazuh-metrics-comms", comms_docs, tasks.bulk_size
+            "wazuh-metrics-comms-v4", comms_docs, tasks.bulk_size
         )
 
     @pytest.mark.asyncio
@@ -1365,6 +1515,32 @@ class TestCollectAndIndex:
         ts = captured_timestamps[0]
         parsed = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
         assert parsed is not None
+
+    @pytest.mark.asyncio
+    async def test_cycle_summary_marks_skipped_validation(self):
+        """With no schema available the documents go out unvalidated; the summary must
+        say so instead of repeating the collected count as if validation had run."""
+        mock_indexer = AsyncMock()
+        mock_indexer.metrics.bulk_index = AsyncMock(
+            side_effect=lambda index, docs, bulk_size: len(docs)
+        )
+        tasks = _make_tasks()
+        agent_docs = [{"wazuh": {"agent": {"id": "001"}}}, {"wazuh": {"agent": {"id": "002"}}}]
+
+        with (
+            _patch_collect_and_index(tasks, mock_indexer, agent_docs=agent_docs),
+            patch.object(tasks, "_load_schema", return_value=None),
+        ):
+            await tasks._collect_and_index()
+
+        tasks.logger.info.assert_called_with(
+            "Metrics snapshot cycle completed. Collected/validated/indexed per index: %s",
+            {
+                "wazuh-metrics-agents": "2/-/2",
+                "wazuh-metrics-comms-v4": "0/-/0",
+                "wazuh-metrics-normalization": "0/-/0",
+            },
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1738,6 +1914,44 @@ class TestValidateDocuments:
 
         assert result == docs
 
+    def test_validator_is_built_once_per_call(self):
+        """The schema is checked and compiled once, not once per document: per document it
+        cost minutes of event loop with thousands of agents."""
+        tasks = _make_tasks()
+        schema = self._make_flat_schema()
+        docs = [{"id": str(i), "@timestamp": TIMESTAMP, "wazuh_cluster_node": "n"} for i in range(50)]
+
+        with patch(
+            "wazuh.core.indexer.metrics_snapshot.validator_for", wraps=validator_for
+        ) as spy:
+            result = tasks._validate_documents(docs, schema, "wazuh-metrics-agents")
+
+        assert result == docs
+        spy.assert_called_once_with(schema)
+
+    def test_logged_reason_matches_jsonschema_validate(self):
+        """The logged reason is the one jsonschema.validate() would raise."""
+        tasks = _make_tasks()
+        schema = self._make_flat_schema()
+        bad_doc = {"id": 123, "@timestamp": 5, "unknown_field": "value"}
+        with pytest.raises(ValidationError) as excinfo:
+            validate(instance=bad_doc, schema=schema)
+
+        tasks._validate_documents([bad_doc], schema, "wazuh-metrics-agents")
+
+        tasks.logger.error.assert_called_once_with(
+            "Document failed schema validation for index '%s': %s",
+            "wazuh-metrics-agents",
+            excinfo.value.message,
+        )
+
+    def test_invalid_schema_raises(self):
+        """A broken schema still fails loudly, as jsonschema.validate() did."""
+        tasks = _make_tasks()
+
+        with pytest.raises(SchemaError):
+            tasks._validate_documents([{}], {"type": 12}, "wazuh-metrics-agents")
+
 
 # ---------------------------------------------------------------------------
 # _collect_and_index with schema validation
@@ -1763,6 +1977,35 @@ class TestCollectAndIndexWithValidation:
                     await tasks._collect_and_index()
 
         mock_validate.assert_not_called()
+        mock_indexer.metrics.bulk_index.assert_any_await(
+            "wazuh-metrics-agents", agent_docs, tasks.bulk_size
+        )
+
+    @pytest.mark.asyncio
+    async def test_validation_runs_off_the_event_loop(self):
+        """Validation is CPU-bound and grows with the agent count: it must not run on the
+        event loop thread, where it blocks workers, local clients and timers."""
+        import threading
+
+        agent_docs = [{"id": "001"}]
+        loop_thread = threading.get_ident()
+        validation_threads = []
+
+        def _record_thread(docs, schema, index):
+            validation_threads.append(threading.get_ident())
+            return docs
+
+        mock_indexer = AsyncMock()
+        mock_indexer.metrics.bulk_index = AsyncMock()
+        tasks = _make_tasks()
+
+        with _patch_collect_and_index(tasks, mock_indexer, agent_docs, []):
+            with patch.object(tasks, "_load_schema", return_value={"type": "object"}):
+                with patch.object(tasks, "_validate_documents", side_effect=_record_thread):
+                    await tasks._collect_and_index()
+
+        assert len(validation_threads) == 3
+        assert loop_thread not in validation_threads
         mock_indexer.metrics.bulk_index.assert_any_await(
             "wazuh-metrics-agents", agent_docs, tasks.bulk_size
         )
@@ -1816,7 +2059,7 @@ class TestCollectAndIndexWithValidation:
                     await tasks._collect_and_index()
 
         mock_validate.assert_called_once_with(
-            comms_docs, fake_schema, "wazuh-metrics-comms"
+            comms_docs, fake_schema, "wazuh-metrics-comms-v4"
         )
 
     @pytest.mark.asyncio
@@ -1905,48 +2148,208 @@ class TestDropNone:
 
 
 # ---------------------------------------------------------------------------
-# _normalize_agent_doc – no empty config.hash (FR-1 fix)
+# _normalize_agent_doc – no wazuh.agent.config field
 # ---------------------------------------------------------------------------
 
 
-class TestNormalizeAgentDocNoEmptyHash:
-    """config.hash must not appear when configSum is absent from the raw doc."""
+class TestNormalizeAgentDocNoConfigField:
+    """wazuh.agent.config is not emitted: it has no field in the wazuh-metrics-agents
+    index template (dynamic: strict), and configSum is never populated by
+    /agents/all in 5.x, so any document carrying it would be rejected outright."""
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_config_hash_absent_when_configsum_missing(
-        self, mock_wazuh_db_query_agents
-    ):
-        """wazuh.agent.config.hash is absent from the output when configSum is not in the raw doc."""
-        # AGENT_DOC_FULL does not contain 'configSum', matching real v5.0 agent rows.
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [dict(AGENT_DOC_FULL)]
-        }
-
+    async def test_config_absent_when_configsum_missing(self):
+        """wazuh.agent.config is absent when configSum is not in the raw doc."""
         tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch([dict(AGENT_DOC_FULL)]):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
-        agent_config = docs[0].get("wazuh", {}).get("agent", {}).get("config", {})
-        assert "hash" not in agent_config, (
-            "wazuh.agent.config.hash should be absent when configSum is not in the raw doc; "
-            f"got: {agent_config.get('hash')}"
-        )
+        assert "config" not in docs[0]["wazuh"]["agent"]
 
     @pytest.mark.asyncio
-    @patch("wazuh.core.indexer.metrics_snapshot.WazuhDBQueryAgents")
-    async def test_config_hash_present_when_configsum_provided(
-        self, mock_wazuh_db_query_agents
-    ):
-        """wazuh.agent.config.hash.md5 is present and correct when configSum IS supplied."""
-        mock_wazuh_db_query_agents.return_value.run.return_value = {
-            "items": [{**AGENT_DOC_FULL, "configSum": "deadbeef"}]
-        }
-
+    async def test_config_absent_even_when_configsum_provided(self):
+        """wazuh.agent.config stays absent even if a raw doc happens to carry configSum."""
         tasks = _make_tasks()
-        docs = await tasks._collect_agents(TIMESTAMP)
+        with _agents_http_patch([{**AGENT_DOC_FULL, "configSum": "deadbeef"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
 
-        agent_config = docs[0]["wazuh"]["agent"]["config"]
-        assert agent_config["hash"]["md5"] == "deadbeef"
+        assert "config" not in docs[0]["wazuh"]["agent"]
+
+
+# ---------------------------------------------------------------------------
+# Agent id zero-padding (regression: /agents/all returns a raw int64 id;
+# every other Wazuh index expects the 3-digit zero-padded string convention)
+# ---------------------------------------------------------------------------
+
+
+class TestNormalizeAgentDocIdZeroPadding:
+    """wazuh.agent.id must always be a 3-digit zero-padded string, regardless of
+    whether the raw doc's id arrived as an int (HTTP endpoint) or a string."""
+
+    @pytest.mark.asyncio
+    async def test_int_id_is_zero_padded(self):
+        """A raw int id (as returned by /agents/all) is zero-padded to 3 digits."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 1, "name": "ubuntu-agent"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert docs[0]["wazuh"]["agent"]["id"] == "001"
+
+    @pytest.mark.asyncio
+    async def test_larger_int_id_is_zero_padded(self):
+        """A multi-digit int id is padded up to (but not beyond) 3 digits."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 42, "name": "windows-agent"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert docs[0]["wazuh"]["agent"]["id"] == "042"
+
+    @pytest.mark.asyncio
+    async def test_id_beyond_three_digits_is_not_truncated(self):
+        """An id with more than 3 digits is left as-is, not truncated."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 12345, "name": "agent-12345"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert docs[0]["wazuh"]["agent"]["id"] == "12345"
+
+    @pytest.mark.asyncio
+    async def test_already_padded_string_id_is_unchanged(self):
+        """A string id that's already zero-padded (legacy input shape) is left unchanged."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": "001", "name": "ubuntu-agent"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert docs[0]["wazuh"]["agent"]["id"] == "001"
+
+    @pytest.mark.asyncio
+    async def test_missing_id_stays_absent(self):
+        """No id in the raw doc means no wazuh.agent.id in the output (not '000' or 'None')."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"name": "no-id-agent"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert "id" not in docs[0].get("wazuh", {}).get("agent", {})
+
+
+# ---------------------------------------------------------------------------
+# Agent groups (regression: /agents/all returns the raw comma-separated `group`
+# column, so the field must be split, and must be absent when the agent has none)
+# ---------------------------------------------------------------------------
+
+
+class TestNormalizeAgentDocGroups:
+    """wazuh.agent.groups must carry the same value the /agents API reports."""
+
+    @pytest.mark.asyncio
+    async def test_comma_separated_group_becomes_a_list(self):
+        """The comma-separated `group` column is split into one entry per group."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 2, "name": "agent2", "group": "default,qa-group"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert docs[0]["wazuh"]["agent"]["groups"] == ["default", "qa-group"]
+
+    @pytest.mark.asyncio
+    async def test_single_group_becomes_a_single_entry_list(self):
+        """A single group name yields a one-element list, not the bare string."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 1, "name": "agent1", "group": "default"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert docs[0]["wazuh"]["agent"]["groups"] == ["default"]
+
+    @pytest.mark.asyncio
+    async def test_legacy_list_group_is_kept(self):
+        """WazuhDBQueryAgents already returns a list; it is passed through unchanged."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 1, "name": "agent1", "group": ["default", "qa-group"]}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert docs[0]["wazuh"]["agent"]["groups"] == ["default", "qa-group"]
+
+    @pytest.mark.asyncio
+    async def test_missing_group_leaves_the_field_out(self):
+        """No group in the raw doc means no wazuh.agent.groups, not an empty array."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 1, "name": "agent1"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert "groups" not in docs[0]["wazuh"]["agent"]
+
+    @pytest.mark.asyncio
+    async def test_empty_group_leaves_the_field_out(self):
+        """An empty `group` column is not rendered as an empty array either."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 1, "name": "agent1", "group": ""}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert "groups" not in docs[0]["wazuh"]["agent"]
+
+
+# ---------------------------------------------------------------------------
+# Agent dates from /agents/all (regression: the endpoint returns epoch seconds as
+# digit strings, and the index maps these leaves as `date` with no format, so a raw
+# digit string is read as epoch milliseconds and lands in 1970; "0" means never)
+# ---------------------------------------------------------------------------
+
+
+class TestNormalizeAgentDocEpochDates:
+    """registered_at, last_seen and disconnected_at must be ISO 8601 or absent."""
+
+    @pytest.mark.asyncio
+    async def test_epoch_string_becomes_iso(self):
+        """A digit-string epoch (the /agents/all shape) is converted to UTC ISO 8601."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 1, "name": "a", "lastKeepAlive": "1787603534"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert docs[0]["wazuh"]["agent"]["last_seen"] == "2026-08-24T20:32:14Z"
+
+    @pytest.mark.asyncio
+    async def test_epoch_int_becomes_iso(self):
+        """An int epoch is converted the same way."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 1, "name": "a", "dateAdd": 1787603534}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert docs[0]["wazuh"]["agent"]["registered_at"] == "2026-08-24T20:32:14Z"
+
+    @pytest.mark.asyncio
+    async def test_zero_epoch_string_leaves_the_field_out(self):
+        """disconnection_time "0" is wazuh-db's "never" and must not be indexed as a date."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 1, "name": "a", "disconnection_time": "0"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert "disconnected_at" not in docs[0]["wazuh"]["agent"]
+
+    @pytest.mark.asyncio
+    async def test_iso_string_is_kept(self):
+        """A value that is already ISO 8601 passes through unchanged."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 1, "name": "a", "lastKeepAlive": "2026-03-17T10:00:00Z"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert docs[0]["wazuh"]["agent"]["last_seen"] == "2026-03-17T10:00:00Z"
+
+
+# ---------------------------------------------------------------------------
+# Absence is expressed one way: a missing field, never an empty array
+# ---------------------------------------------------------------------------
+
+
+class TestNormalizeAgentDocAbsentValues:
+    """host.ip leaves the field out when there is nothing to report."""
+
+    @pytest.mark.asyncio
+    async def test_missing_ip_leaves_host_ip_out(self):
+        """No ip in the raw doc means no wazuh.agent.host.ip, not an empty array."""
+        tasks = _make_tasks()
+        with _agents_http_patch([{"id": 1, "name": "a", "os.name": "Ubuntu"}]):
+            docs = await tasks._collect_agents(TIMESTAMP)
+
+        assert "ip" not in docs[0]["wazuh"]["agent"]["host"]
 
 
 # ---------------------------------------------------------------------------
@@ -1962,7 +2365,6 @@ REMOTED_STATS_V5_ALL_ZEROS = {
             "received_breakdown": {
                 "events": 0,
                 "events_failed": 0,
-                "states": 0,
                 "upgrade_ack": 0,
                 "discarded": 0,
                 "dequeued_after": 0,
@@ -1988,7 +2390,6 @@ REMOTED_STATS_V5_NONZERO = {
             "received_breakdown": {
                 "events": 1000,
                 "events_failed": 4,
-                "states": 333,
                 "upgrade_ack": 2,
                 "discarded": 3,
                 "dequeued_after": 1,
@@ -2098,7 +2499,7 @@ class TestNormalizeCommsDocZeroPreservation:
         assert doc["messages"]["control"]["replaced"]["total"] == 8
         assert doc["messages"]["control"]["processed"]["total"] == 202
         assert doc["messages"]["control"]["dropped_on_close"]["total"] == 1
-        assert doc["messages"]["states"]["total"] == 333
+        assert "states" not in doc["messages"]
         assert doc["messages"]["upgrades"]["total"] == 2
 
     @pytest.mark.asyncio
@@ -2288,6 +2689,15 @@ class TestNormalizeNormalizationDoc:
 class TestCollectNormalizationAllNodes:
     """Tests for MetricsSnapshotTasks._collect_normalization_all_nodes."""
 
+    @pytest.fixture(autouse=True)
+    def _stub_system_nodes(self):
+        """Same stub as the comms fan-out; see TestCollectCommsAllNodes."""
+        with patch(
+            "wazuh.core.indexer.metrics_snapshot.get_system_nodes",
+            AsyncMock(return_value=["node01", "node02"]),
+        ):
+            yield
+
     @pytest.mark.asyncio
     async def test_single_master_generates_one_doc_per_metric(self):
         """Master-only cluster: one document per metric entry (global + spaces)."""
@@ -2302,6 +2712,32 @@ class TestCollectNormalizationAllNodes:
 
         # 3 global + 2 space metrics = 5 documents
         assert len(docs) == 5
+
+    @pytest.mark.asyncio
+    async def test_dapi_returned_error_is_logged_not_swallowed(self):
+        """The Engine fan-out reports a returned DAPI error instead of dropping the node."""
+        server = _make_server(node_name="node01", workers={"node02": MagicMock()})
+        tasks = _make_tasks(server=server)
+
+        with (
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.get_engine_metrics",
+                return_value=_make_dapi_result([dict(ENGINE_DUMP)]),
+            ),
+            patch(
+                "wazuh.core.indexer.metrics_snapshot.DistributedAPI",
+                return_value=AsyncMock(
+                    distribute_function=AsyncMock(return_value=_DAPI_RETURNED_ERROR)
+                ),
+            ),
+        ):
+            docs = await tasks._collect_normalization_all_nodes(TIMESTAMP)
+
+        # Only the master's five documents survive, and the worker's failure is reported.
+        assert len(docs) == 5
+        assert {doc["wazuh"]["cluster"]["node"] for doc in docs} == {"node01"}
+        tasks.logger.exception.assert_called_once()
+        assert "node02" in tasks.logger.exception.call_args.args
 
     @pytest.mark.asyncio
     async def test_global_metrics_have_null_space_name(self):

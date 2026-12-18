@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -117,6 +117,44 @@ void expect_wfopen(const char * path, const char * mode, FILE *ret) {
     will_return(__wrap_wfopen, ret);
 }
 
+// No __real_ fallback on purpose: referencing it would force every test binary that links these
+// wrappers to pass -Wl,--wrap,w_fopen_nofollow, as happens with wfopen above.
+FILE *__wrap_w_fopen_nofollow(const char * basedir, const char * filename, const char * mode) {
+    check_expected(basedir);
+    check_expected(filename);
+    check_expected(mode);
+    FILE *ret = mock_type(FILE *);
+    const int error = mock_type(int);
+    if (ret == NULL && error != 0) {
+        errno = error;
+    }
+    return ret;
+}
+
+void expect_w_fopen_nofollow(const char * basedir, const char * filename, const char * mode, FILE *ret) {
+    expect_w_fopen_nofollow_errno(basedir, filename, mode, ret, 0);
+}
+
+void expect_w_fopen_nofollow_errno(const char * basedir, const char * filename, const char * mode, FILE *ret, int error) {
+    expect_string(__wrap_w_fopen_nofollow, basedir, basedir);
+    expect_string(__wrap_w_fopen_nofollow, filename, filename);
+    expect_string(__wrap_w_fopen_nofollow, mode, mode);
+    will_return(__wrap_w_fopen_nofollow, ret);
+    will_return(__wrap_w_fopen_nofollow, error);
+}
+
+FILE *__wrap_w_fopen_regular(const char * pathname, const char * mode) {
+    check_expected(pathname);
+    check_expected(mode);
+    return mock_type(FILE *);
+}
+
+void expect_w_fopen_regular(const char * pathname, const char * mode, FILE *ret) {
+    expect_string(__wrap_w_fopen_regular, pathname, pathname);
+    expect_string(__wrap_w_fopen_regular, mode, mode);
+    will_return(__wrap_w_fopen_regular, ret);
+}
+
 #ifdef WIN32
 // Always-mock wrapper (no __real_w_fopen_r fallback): the only callers in
 // tests are setup_group-wrapped (test_mode=1), and dropping the __real
@@ -144,6 +182,19 @@ void expect_w_fopen_r(const char * file, const char * mode, FILE *ret) {
 }
 #endif
 
+// No __real_ fallback, for the same reason as w_fopen_nofollow above.
+FILE *__wrap_w_fopen_vetted_follow(const char * path, const char * mode) {
+    check_expected(path);
+    check_expected(mode);
+    return mock_type(FILE *);
+}
+
+void expect_w_fopen_vetted_follow(const char * path, const char * mode, FILE *ret) {
+    expect_string(__wrap_w_fopen_vetted_follow, path, path);
+    expect_string(__wrap_w_fopen_vetted_follow, mode, mode);
+    will_return(__wrap_w_fopen_vetted_follow, ret);
+}
+
 char ** __wrap_wreaddir(const char * name) {
     check_expected(name);
     return mock_type(char**);
@@ -160,13 +211,13 @@ off_t __wrap_FileSize(const char * path) {
     return mock();
 }
 #else
-DWORD __wrap_FileSizeWin(const char * file) {
+int64_t __wrap_FileSizeWin(const char * file) {
     check_expected(file);
     return mock();
 }
 #endif
 
-void expect_FileSize(const char *path, int ret) {
+void expect_FileSize(const char *path, int64_t ret) {
 #ifndef WIN32
     expect_string(__wrap_FileSize, path, path);
     will_return(__wrap_FileSize, ret);
@@ -221,6 +272,12 @@ int __wrap_w_ref_parent_folder(const char * path) {
     return mock();
 }
 
+int __wrap_w_is_bare_filename(const char * filename) {
+    check_expected(filename);
+
+    return mock();
+}
+
 int __wrap_cldir_ex(__attribute__((unused)) const char *name) {
     return mock();
 }
@@ -242,6 +299,61 @@ long long __wrap_get_UTC_modification_time(const char *file_path) {
     check_expected(file_path);
     return mock();
 }
+
+int __wrap_w_win_path_has_link(const char *path, size_t skip) {
+    int ret;
+
+    check_expected(path);
+    check_expected(skip);
+
+    if (ret = mock_type(int), ret < 0) {
+        errno = mock_type(int);
+    }
+
+    return ret;
+}
+
+void expect_w_win_path_has_link(const char *path, size_t skip, int ret) {
+    expect_string(__wrap_w_win_path_has_link, path, path);
+    expect_value(__wrap_w_win_path_has_link, skip, skip);
+    will_return(__wrap_w_win_path_has_link, ret);
+}
+
+void expect_w_win_path_has_link_error(const char *path, size_t skip, int error) {
+    expect_w_win_path_has_link(path, skip, -1);
+    will_return(__wrap_w_win_path_has_link, error);
+}
+
+int __wrap_w_win_dir_id(const char *path, struct w_win_file_id_t *id) {
+    int ret;
+
+    check_expected(path);
+
+    if (ret = mock_type(int), ret < 0) {
+        errno = mock_type(int);
+    } else {
+        id->volume = 1;
+        id->index_high = 0;
+        id->index_low = mock_type(DWORD);
+        id->reparse = mock_type(bool);
+    }
+
+    return ret;
+}
+
+void expect_w_win_dir_id(const char *path, DWORD index, bool reparse) {
+    expect_string(__wrap_w_win_dir_id, path, path);
+    will_return(__wrap_w_win_dir_id, 0);
+    will_return(__wrap_w_win_dir_id, index);
+    will_return(__wrap_w_win_dir_id, reparse);
+}
+
+void expect_w_win_dir_id_error(const char *path, int error) {
+    expect_string(__wrap_w_win_dir_id, path, path);
+    will_return(__wrap_w_win_dir_id, -1);
+    will_return(__wrap_w_win_dir_id, error);
+}
+
 #endif
 
 int64_t __wrap_w_ftell (FILE *x) {

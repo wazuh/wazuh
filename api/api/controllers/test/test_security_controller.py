@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -6,6 +6,7 @@ import sys
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
 import pytest
+from connexion.exceptions import ProblemException
 from connexion.lifecycle import ConnexionResponse
 from connexion.testing import TestContext
 
@@ -49,10 +50,11 @@ def mock_request():
             m_req.get = MagicMock(return_value=None)
             m_req.client = MagicMock()
             m_req.client.host = 'ip'
+            m_req.headers = {}
             m_req.query_params = MagicMock()
             m_req.query_params.get = MagicMock(return_value=None)
             m_req.context = {
-                'token_info': {'sub': 'wazuh', 'run_as': 'manager', 'rbac_policies': {}}
+                'token_info': {'sub': 'wazuh', 'run_as': 'manager', 'rbac_policies': {}, 'auth_time_ms': 1234}
             }
             yield m_req
 
@@ -76,8 +78,8 @@ async def test_login_user(mock_token, mock_exc, mock_dapi, mock_remove, mock_dfu
                                       )
     mock_remove.assert_called_once_with(f_kwargs)
     mock_exc.assert_called_once_with(mock_dfunc.return_value)
-    mock_token.assert_called_once_with(user_id=f_kwargs['user_id'],
-                                       data=mock_exc.return_value.dikt)
+    mock_token.assert_called_once_with(issued_at_ms=mock_request.context['token_info']['auth_time_ms'],
+                                       user_id=f_kwargs['user_id'], data=mock_exc.return_value.dikt)
     assert isinstance(result, ConnexionResponse)
     assert result.content_type == 'text/plain' if raw else result.content_type == JSON_CONTENT_TYPE
 
@@ -108,15 +110,17 @@ async def test_login_user_ko(mock_token, mock_exc, mock_dapi, mock_remove, mock_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('raw', [True, False])
+@patch('api.controllers.security_controller.Body.validate_content_type')
 @patch('api.controllers.security_controller.DistributedAPI.distribute_function', return_value=AsyncMock())
 @patch('api.controllers.security_controller.remove_nones_to_dict')
 @patch('api.controllers.security_controller.DistributedAPI.__init__', return_value=None)
 @patch('api.controllers.security_controller.raise_if_exc', return_value=CustomAffectedItems())
 @patch('api.controllers.security_controller.generate_token', return_value='token')
-async def test_run_as_login(mock_token, mock_exc, mock_dapi, mock_remove, mock_dfunc,
+async def test_run_as_login(mock_token, mock_exc, mock_dapi, mock_remove, mock_dfunc, mock_validate,
                             raw, mock_request):
     """Verify 'run_as_login' endpoint is working as expected."""
     result = await run_as_login(user='001', raw=raw)
+    mock_validate.assert_called_once_with(mock_request, expected_content_type=JSON_CONTENT_TYPE)
     auth_context = await mock_request.json()
     f_kwargs = {'user_id': '001', 'auth_context': auth_context}
     mock_dapi.assert_called_once_with(f=preprocessor.get_permissions,
@@ -127,20 +131,48 @@ async def test_run_as_login(mock_token, mock_exc, mock_dapi, mock_remove, mock_d
                                       )
     mock_remove.assert_called_once_with(f_kwargs)
     mock_exc.assert_called_once_with(mock_dfunc.return_value)
-    mock_token.assert_called_once_with(user_id=f_kwargs['user_id'], data=mock_exc.return_value.dikt,
+    mock_token.assert_called_once_with(issued_at_ms=mock_request.context['token_info']['auth_time_ms'],
+                                       user_id=f_kwargs['user_id'], data=mock_exc.return_value.dikt,
                                        auth_context=auth_context)
     assert isinstance(result, ConnexionResponse)
     assert result.content_type == 'text/plain' if raw else result.content_type == JSON_CONTENT_TYPE
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('auth_context', [
+    {},
+    {'user_name': 'wazuh-admin'},
+])
+@patch('api.controllers.security_controller.Body.validate_content_type')
+@patch('api.controllers.security_controller.DistributedAPI.distribute_function', return_value=AsyncMock())
+@patch('api.controllers.security_controller.remove_nones_to_dict')
+@patch('api.controllers.security_controller.DistributedAPI.__init__', return_value=None)
+@patch('api.controllers.security_controller.raise_if_exc', return_value=CustomAffectedItems())
+@patch('api.controllers.security_controller.generate_token', return_value='token')
+async def test_run_as_login_auth_context(mock_token, mock_exc, mock_dapi, mock_remove, mock_dfunc, mock_validate,
+                                         auth_context, mock_request):
+    """Verify 'run_as_login' forwards any object authorization context, empty included."""
+    mock_request.json = AsyncMock(return_value=auth_context)
+
+    result = await run_as_login(user='001', raw=False)
+
+    f_kwargs = {'user_id': '001', 'auth_context': auth_context}
+    mock_remove.assert_called_once_with(f_kwargs)
+    mock_token.assert_called_once_with(issued_at_ms=mock_request.context['token_info']['auth_time_ms'],
+                                       user_id='001', data=mock_exc.return_value.dikt,
+                                       auth_context=auth_context)
+    assert isinstance(result, ConnexionResponse)
+
+
+@pytest.mark.asyncio
+@patch('api.controllers.security_controller.Body.validate_content_type')
 @patch('api.controllers.security_controller.DistributedAPI.distribute_function', return_value=AsyncMock())
 @patch('api.controllers.security_controller.remove_nones_to_dict')
 @patch('api.controllers.security_controller.DistributedAPI.__init__', return_value=None)
 @patch('api.controllers.security_controller.raise_if_exc', return_value=CustomAffectedItems())
 @patch('api.controllers.security_controller.generate_token', return_value='token')
 @pytest.mark.parametrize('mock_bool', [True, False])
-async def test_run_as_login_ko(mock_token, mock_exc, mock_dapi, mock_remove, mock_dfunc,
+async def test_run_as_login_ko(mock_token, mock_exc, mock_dapi, mock_remove, mock_dfunc, mock_validate,
                                mock_bool, mock_request):
     """Verify 'run_as_login' endpoint is handling WazuhException as expected."""
     mock_token.side_effect = WazuhException(999)
@@ -156,6 +188,23 @@ async def test_run_as_login_ko(mock_token, mock_exc, mock_dapi, mock_remove, moc
     assert mock_exc.call_count == 2
     mock_remove.assert_called_once_with(f_kwargs)
     assert isinstance(result, ConnexionResponse)
+
+
+
+@pytest.mark.asyncio
+@patch('api.controllers.security_controller.DistributedAPI.__init__', return_value=None)
+@patch('api.controllers.security_controller.generate_token', return_value='token')
+async def test_run_as_login_requires_json_content_type(mock_token, mock_dapi, mock_request):
+    """Verify 'run_as_login' refuses a body sent with no Content-Type (6002, HTTP 415) before resolving it."""
+    with patch.object(mock_request, 'mimetype', None, create=True):
+        with pytest.raises(ProblemException) as exc_info:
+            await run_as_login(user='001', raw=False)
+
+    assert exc_info.value.status == 415
+    assert exc_info.value.ext['code'] == 6002
+
+    mock_dapi.assert_not_called()
+    mock_token.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -200,6 +249,8 @@ async def test_logout_user(mock_exc, mock_dapi, mock_dfunc, mock_request):
     """Verify 'logout_user' endpoint is working as expected."""
     result = await logout_user()
     mock_dapi.assert_called_once_with(f=security.revoke_current_user_tokens,
+                                      f_kwargs={'run_as': mock_request.context['token_info']['run_as'],
+                                                'hash_auth_context': None},
                                       request_type='local_master',
                                       is_async=False,
                                       logger=ANY,
@@ -208,6 +259,18 @@ async def test_logout_user(mock_exc, mock_dapi, mock_dfunc, mock_request):
                                       )
     mock_exc.assert_called_once_with(mock_dfunc.return_value)
     assert isinstance(result, ConnexionResponse)
+
+
+@pytest.mark.asyncio
+@patch('api.controllers.security_controller.DistributedAPI.distribute_function', return_value=AsyncMock())
+@patch('api.controllers.security_controller.DistributedAPI.__init__', return_value=None)
+@patch('api.controllers.security_controller.raise_if_exc', return_value=CustomAffectedItems())
+async def test_logout_user_run_as(mock_exc, mock_dapi, mock_dfunc, mock_request):
+    """Verify 'logout_user' hands a run_as token's authorization context to the revocation."""
+    mock_request.context['token_info'] = mock_request.context['token_info'] | {'run_as': True,
+                                                                               'hash_auth_context': 'abc'}
+    await logout_user()
+    assert mock_dapi.call_args.kwargs['f_kwargs'] == {'run_as': True, 'hash_auth_context': 'abc'}
 
 
 @pytest.mark.asyncio
@@ -249,9 +312,12 @@ async def test_get_users(mock_exc, mock_dapi, mock_remove, mock_dfunc, mock_requ
 @patch('api.controllers.security_controller.raise_if_exc', return_value=CustomAffectedItems())
 async def test_edit_run_as(mock_exc, mock_dapi, mock_remove, mock_dfunc, mock_request):
     """Verify 'edit_run_as' endpoint is working as expected."""
+    mock_request.context['token_info'].update({'sub': 'wazuh-internal-client', 'run_as': True})
     result = await edit_run_as(user_id='001', allow_run_as=False)
     f_kwargs = {'user_id': '001',
-                'allow_run_as': False
+                'allow_run_as': False,
+                'current_user': 'wazuh-internal-client',
+                'run_as': True
                 }
     mock_dapi.assert_called_once_with(f=security.edit_run_as,
                                       f_kwargs=mock_remove.return_value,
@@ -299,6 +365,7 @@ async def test_create_user(mock_exc, mock_dapi, mock_remove, mock_dfunc, mock_re
 @patch('api.controllers.security_controller.raise_if_exc', return_value=CustomAffectedItems())
 async def test_update_user(mock_exc, mock_dapi, mock_remove, mock_dfunc, mock_request):
     """Verify 'update_user' endpoint is working as expected."""
+    mock_request.context['token_info'].update({'sub': 'wazuh-internal-client', 'run_as': True})
     with patch('api.controllers.security_controller.Body.validate_content_type'):
         with patch('api.controllers.security_controller.UpdateUserModel.get_kwargs',
                    return_value=AsyncMock()) as mock_getkwargs:
@@ -310,6 +377,7 @@ async def test_update_user(mock_exc, mock_dapi, mock_remove, mock_dfunc, mock_re
             assert 'additional_kwargs' in call_kwargs
             assert call_kwargs['additional_kwargs']['user_id'] == '001'
             assert call_kwargs['additional_kwargs']['current_user'] == mock_request.context['token_info']['sub']
+            assert call_kwargs['additional_kwargs']['run_as'] is True
 
             mock_dapi.assert_called_once_with(
                 f=security.update_user,
@@ -897,25 +965,21 @@ async def test_get_rbac_actions(mock_exc, mock_dapi, mock_remove, mock_dfunc, mo
 @patch('api.controllers.security_controller.remove_nones_to_dict')
 @patch('api.controllers.security_controller.DistributedAPI.__init__', return_value=None)
 @patch('api.controllers.security_controller.raise_if_exc', return_value=CustomAffectedItems())
-@pytest.mark.parametrize('mock_snodes', [None, AsyncMock()])
-async def test_revoke_all_tokens(mock_exc, mock_dapi, mock_remove, mock_dfunc, mock_snodes,
+async def test_revoke_all_tokens(mock_exc, mock_dapi, mock_remove, mock_dfunc,
                                  mock_request):
     """Verify 'revoke_all_tokens' endpoint is working as expected."""
-    with patch('api.controllers.security_controller.get_system_nodes_or_none', return_value=mock_snodes):
-        result = await revoke_all_tokens()
-        mock_dapi.assert_called_once_with(f=security.wrapper_revoke_tokens,
-                                          f_kwargs=mock_remove.return_value,
-                                          request_type='distributed_master' if mock_snodes is not None else 'local_any',
-                                          is_async=False,
-                                          broadcasting=mock_snodes is not None,
-                                          logger=ANY,
-                                          wait_for_complete=True,
-                                          rbac_permissions=mock_request.context['token_info']['rbac_policies'],
-                                          nodes=mock_snodes
-                                          )
-        mock_exc.assert_called_once_with(mock_dfunc.return_value)
-        mock_remove.assert_called_once_with({})
-        assert isinstance(result, ConnexionResponse)
+    result = await revoke_all_tokens()
+    mock_dapi.assert_called_once_with(f=security.wrapper_revoke_tokens,
+                                      f_kwargs=mock_remove.return_value,
+                                      request_type='local_master',
+                                      is_async=False,
+                                      logger=ANY,
+                                      wait_for_complete=True,
+                                      rbac_permissions=mock_request.context['token_info']['rbac_policies']
+                                      )
+    mock_exc.assert_called_once_with(mock_dfunc.return_value)
+    mock_remove.assert_called_once_with({})
+    assert isinstance(result, ConnexionResponse)
 
 
 @pytest.mark.asyncio
@@ -928,23 +992,20 @@ async def test_revoke_all_tokens(mock_exc, mock_dapi, mock_remove, mock_dfunc, m
 async def test_revoke_all_tokens_ko(mock_type, mock_len, mock_exc, mock_dapi, mock_remove, mock_dfunc,
                                     mock_request):
     """Verify 'revoke_all_tokens' endpoint is handling WazuhPermissionError as expected."""
-    with patch('api.controllers.security_controller.get_system_nodes_or_none', return_value=AsyncMock()) as mock_snodes:
-        result = await revoke_all_tokens()
-        mock_dapi.assert_called_once_with(f=security.wrapper_revoke_tokens,
-                                          f_kwargs=mock_remove.return_value,
-                                          request_type='distributed_master',
-                                          is_async=False,
-                                          broadcasting=True,
-                                          logger=ANY,
-                                          wait_for_complete=True,
-                                          rbac_permissions=mock_request.context['token_info']['rbac_policies'],
-                                          nodes=mock_snodes.return_value
-                                          )
-        mock_exc.assert_has_calls([call(mock_dfunc.return_value),
-                                   call(WazuhPermissionError(4000, mock_exc.return_value.message))])
-        assert mock_exc.call_count == 2
-        mock_remove.assert_called_once_with({})
-        assert isinstance(result, ConnexionResponse)
+    result = await revoke_all_tokens()
+    mock_dapi.assert_called_once_with(f=security.wrapper_revoke_tokens,
+                                      f_kwargs=mock_remove.return_value,
+                                      request_type='local_master',
+                                      is_async=False,
+                                      logger=ANY,
+                                      wait_for_complete=True,
+                                      rbac_permissions=mock_request.context['token_info']['rbac_policies']
+                                      )
+    mock_exc.assert_has_calls([call(mock_dfunc.return_value),
+                               call(WazuhPermissionError(4000, mock_exc.return_value.message))])
+    assert mock_exc.call_count == 2
+    mock_remove.assert_called_once_with({})
+    assert isinstance(result, ConnexionResponse)
 
 
 @pytest.mark.asyncio
@@ -972,20 +1033,16 @@ async def test_get_security_config(mock_exc, mock_dapi, mock_remove, mock_dfunc,
 @patch('api.controllers.security_controller.DistributedAPI.distribute_function', return_value=AsyncMock())
 @patch('api.controllers.security_controller.DistributedAPI.__init__', return_value=None)
 @patch('api.controllers.security_controller.raise_if_exc', return_value=CustomAffectedItems())
-@pytest.mark.parametrize('mock_snodes', [None, AsyncMock()])
-async def test_security_revoke_tokens(mock_exc, mock_dapi, mock_dfunc, mock_snodes):
+async def test_security_revoke_tokens(mock_exc, mock_dapi, mock_dfunc):
     """Verify 'security_revoke_tokens' endpoint is working as expected."""
-    with patch('api.controllers.security_controller.get_system_nodes_or_none', return_value=mock_snodes):
-        await security_revoke_tokens()
-        mock_dapi.assert_called_once_with(f=security.revoke_tokens,
-                                          request_type='distributed_master' if mock_snodes is not None else 'local_any',
-                                          is_async=False,
-                                          wait_for_complete=True,
-                                          broadcasting=mock_snodes is not None,
-                                          logger=ANY,
-                                          nodes=mock_snodes
-                                          )
-        mock_exc.assert_called_once_with(mock_dfunc.return_value)
+    await security_revoke_tokens()
+    mock_dapi.assert_called_once_with(f=security.revoke_tokens,
+                                      request_type='local_master',
+                                      is_async=False,
+                                      wait_for_complete=True,
+                                      logger=ANY
+                                      )
+    mock_exc.assert_called_once_with(mock_dfunc.return_value)
 
 
 @pytest.mark.asyncio

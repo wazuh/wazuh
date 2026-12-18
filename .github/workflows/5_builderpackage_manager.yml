@@ -109,13 +109,13 @@ jobs:
       AWS_MAX_ATTEMPTS: "10"
       AWS_RETRY_MODE: adaptive
 
-    runs-on: ${{ (inputs.architecture == 'arm64' || inputs.architecture == 'aarch64') && format('codebuild-github-actions-codebuild-runner-server-arm-{0}-{1}', github.run_id, github.run_attempt) || format('codebuild-github-actions-codebuild-runner-server-amd-{0}-{1}', github.run_id, github.run_attempt) }}
+    runs-on: ${{ (inputs.architecture == 'arm64' || inputs.architecture == 'aarch64') && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 90
     name: Build ${{ inputs.system }} wazuh-manager on ${{ inputs.architecture }}
 
     steps:
       - name: Cancel previous runs
-        uses: fkirc/skip-duplicate-actions@master
+        uses: fkirc/skip-duplicate-actions@v5.3.2
         with:
           cancel_others: "true"
           github_token: ${{ secrets.GITHUB_TOKEN }}
@@ -163,20 +163,10 @@ jobs:
           else echo "TAG=${{ inputs.docker_image_tag }}" >> $GITHUB_ENV; fi
           echo "CONTAINER_NAME=pkg_${{ inputs.system }}_manager_builder_${{ env.PACKAGE_ARCH }}" >> $GITHUB_ENV
 
-      - name: CodeBuild workarounds
-        # TODO: Remove once DevOps exposes host Docker socket or configures DinD in CodeBuild
+      - name: Prepare build environment
         run: |
-          # 1. Docker daemon: CodeBuild has no systemd so dockerd never starts.
-          #    VFS storage driver avoids overlay-on-overlay which is not supported inside containers.
-          if ! docker info &>/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y docker.io
-            sudo nohup dockerd --storage-driver vfs > /var/log/dockerd.log 2>&1 &
-            timeout 60 bash -c 'until docker info &>/dev/null 2>&1; do sleep 1; done'
-            sudo chmod 666 /var/run/docker.sock
-          fi
-          # 2. Git repo format: actions/checkout on newer git writes repositoryformatversion=1
-          #    which the older git inside builder Docker images cannot read.
+          # Git repo format: actions/checkout on newer git writes repositoryformatversion=1
+          # which the older git inside builder Docker images cannot read.
           git config core.repositoryformatversion 0
           # Install uuidgen
           if ! command -v uuidgen >/dev/null 2>&1; then
@@ -186,7 +176,7 @@ jobs:
       - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
-          username: ${{ secrets.CI_WAZUHCI_DOCKERHUB_USER }} 
+          username: ${{ secrets.CI_WAZUHCI_DOCKERHUB_USER }}
           password: ${{ secrets.CI_WAZUHCI_DOCKERHUB_TOKEN }}
 
       - name: Download docker image for package building
@@ -203,7 +193,7 @@ jobs:
           cat VERSION.json
 
       - name: Build ${{ inputs.system }} wazuh-manager on ${{ inputs.architecture }}
-        timeout-minutes: 45
+        timeout-minutes: 60
         working-directory: packages
         run: |
           SHORT_COMMIT=$(git rev-parse --short HEAD)
@@ -241,7 +231,7 @@ jobs:
           TESTS_PATH=$GITHUB_WORKSPACE/.github/actions/test-install-components/
           if [ -z "${{ env.PACKAGE_NAME }}" ]; then echo "No package found matching the pattern!"; exit 1; fi
 
-          CONTAINER_ID=$(sudo docker run -d -v $TESTS_PATH/:/tests -v /tmp/:/packages -v /var/wazuh-manager:/var/wazuh-manager \
+          CONTAINER_ID=$(sudo docker run -d -v $TESTS_PATH/:/tests -v /tmp/:/packages -v /var/wazuh-manager:/var/wazuh-manager -v /etc/wazuh-manager:/etc/wazuh-manager \
             --entrypoint '/bin/sh' $CONTAINER_NAME:${{ env.TAG }} -c "tail -f /dev/null")
 
           sudo docker exec $CONTAINER_ID /tests/install_component.sh $PACKAGE_NAME manager
@@ -270,7 +260,7 @@ jobs:
           wazuh_group_name: wazuh-manager
           size_check: "false"
           ignore: "site-packages,/var/wazuh-manager/framework/python"
-          installation_directory: "/var/wazuh-manager"
+          installation_directory: "/var/wazuh-manager,/etc/wazuh-manager"
 
       - name: Check embedded Python version
         run: |
@@ -345,11 +335,11 @@ jobs:
           VERSION=${{ env.PUBLIC_RELEASE_VERSION }}
 
           if [ "${{ inputs.system }}" = "deb" ]; then
-            FILE_NAME_PUBLIC="wazuh-manager_${VERSION}-1_${ARCH}.deb"
-            BASE_URL="https://packages.wazuh.com/5.x/apt/pool/main/w/wazuh-manager"
+            FILE_NAME_PUBLIC="wazuh-manager_${VERSION}_${ARCH}.deb"
+            BASE_URL="https://packages.wazuh.com/production/5.x/apt/pool/main/w/wazuh-manager"
           elif [ "${{ inputs.system }}" = "rpm" ]; then
-            FILE_NAME_PUBLIC="wazuh-manager-${VERSION}-1.${ARCH}.rpm"
-            BASE_URL="https://packages.wazuh.com/5.x/yum"
+            FILE_NAME_PUBLIC="wazuh-manager-${VERSION}.${ARCH}.rpm"
+            BASE_URL="https://packages.wazuh.com/production/5.x/yum"
           else
             echo "Unsupported system type: ${{ inputs.system }}"
             exit 1
@@ -421,7 +411,6 @@ jobs:
           fi
 
           echo "Upgrading to current version with package: $FILE_NAME"
-          docker cp /tmp/$FILE_NAME $UPGRADE_CONTAINER:/packages/$FILE_NAME
           "$RETRY_SCRIPT" --attempts 3 --delay 15 --backoff 2 --max-delay 45 --timeout 900 \
             --label "Upgrade manager package in test container" -- \
             docker exec $UPGRADE_CONTAINER bash -lc "$INSTALL_CMD"
@@ -457,12 +446,11 @@ jobs:
           name: ${{ env.PACKAGE_SYMBOLS_NAME }}
           path: /tmp/${{ env.PACKAGE_SYMBOLS_NAME }}
 
-      - name: Set up AWS CLI
+      - name: Configure AWS credentials via OIDC
         if: ${{ env.SHOULD_UPLOAD == 'true' }}
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6
         with:
-          aws-access-key-id: ${{ secrets.CI_INTERNAL_DEVELOPMENT_BUCKET_USER_ACCESS_KEY }}
-          aws-secret-access-key: ${{ secrets.CI_INTERNAL_DEVELOPMENT_BUCKET_USER_SECRET_KEY }}
+          role-to-assume: ${{ secrets.CI_OIDC_ROLE_ARN }}
           aws-region: ${{ secrets.CI_AWS_REGION }}
 
       - name: Upload package to S3

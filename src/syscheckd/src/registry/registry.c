@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All rights reserved.
  *
@@ -153,6 +153,15 @@ cJSON* build_stateful_event_registry(const char* path, const char* sha1_hash, co
 
 cJSON* build_stateful_event_registry_key(const char* path, const char* sha1_hash, const uint64_t document_version, int arch, const cJSON *dbsync_event, fim_registry_key *registry_data){
     const registry_t* config = fim_registry_configuration(path, arch);
+
+    // If config is NULL the attributes cannot be translated: fim_registry_key_attributes_json needs it
+    // to know which checks are enabled. Callers replaying rows from the local DB (startup promotion,
+    // recovery resync) may hand us a path that is no longer covered by the current configuration.
+    if (config == NULL) {
+        merror("Failed to get configuration for registry path: %s", path);
+        return NULL;
+    }
+
     cJSON* registry_stateful = fim_registry_key_attributes_json(dbsync_event, registry_data, config);
 
     cJSON* stateful_event = build_stateful_event_registry(path, sha1_hash, document_version, arch, dbsync_event, registry_stateful);
@@ -168,6 +177,13 @@ cJSON* build_stateful_event_registry_key(const char* path, const char* sha1_hash
 
 cJSON* build_stateful_event_registry_value(const char* path, const char* value, const char* sha1_hash, const uint64_t document_version, int arch, const cJSON *dbsync_event, fim_registry_value_data *registry_data){
     const registry_t* config = fim_registry_configuration(path, arch);
+
+    // Same as build_stateful_event_registry_key: without configuration there is nothing to translate.
+    if (config == NULL) {
+        merror("Failed to get configuration for registry path: %s", path);
+        return NULL;
+    }
+
     cJSON* registry_stateful = fim_registry_value_attributes_json(dbsync_event, registry_data, config);
 
     char *utf8_value = auto_to_utf8(value);
@@ -1173,6 +1189,15 @@ registry_t *fim_registry_configuration(const char *key, int arch) {
     int match;
     registry_t *ret = NULL;
 
+    // syscheck.registry is normally left as REGISTRY_EMPTY by Read_Syscheck_Config, but that fallback
+    // sits after its OS_INVALID returns: an unparseable ossec.conf leaves it NULL, and
+    // Start_win32_Syscheck's dump_syscheck_registry() recovery only runs on the "disabled" branch,
+    // while fim_initialize() runs unconditionally. Guard here so every caller is safe.
+    if (syscheck.registry == NULL) {
+        mdebug2(FIM_CONFIGURATION_NOTFOUND, "registry", key);
+        return NULL;
+    }
+
     for (it = 0; syscheck.registry[it].entry; it++) {
         if (arch != syscheck.registry[it].arch) {
             continue;
@@ -1876,6 +1901,14 @@ void fim_open_key(HKEY root_key_handle,
     registry_t *configuration;
     int result_transaction = -1;
 
+    /* Same pruning as fim_checker(): this recursion runs under fim_registry_scan_mutex, which the
+     * shutdown teardown needs to release the registry transaction contexts (issue #38212). The
+     * check belongs here and not only in the caller's loop, because a single top level key takes
+     * minutes on its own. */
+    if (mode == FIM_SCHEDULED && fim_shutdown_process_on()) {
+        return;
+    }
+
     if (root_key_handle == NULL || full_key == NULL || sub_key == NULL) {
         return;
     }
@@ -1996,14 +2029,256 @@ void fim_open_key(HKEY root_key_handle,
     RegCloseKey(current_key_handle);
 }
 
+static void free_failed_registry_key(void *data) {
+    failed_registry_key_t *key = (failed_registry_key_t *)data;
+
+    if (key != NULL) {
+        os_free(key->path);
+        os_free(key);
+    }
+}
+
+static void free_failed_registry_value(void *data) {
+    failed_registry_value_t *value = (failed_registry_value_t *)data;
+
+    if (value != NULL) {
+        os_free(value->path);
+        os_free(value->value);
+        os_free(value);
+    }
+}
+
+/**
+ * @brief Builds the key used to index a registry entry by its path and arch.
+ *
+ * @param path Full path of the key
+ * @param arch Arch of the entry
+ * @return Allocated string, to be freed by the caller
+ */
+static char *fim_registry_index_key(const char *path, int arch) {
+    size_t length = strlen(path) + 5;
+    char *key = NULL;
+
+    os_malloc(length, key);
+    snprintf(key, length, "%s|%s", arch == ARCH_64BIT ? "x64" : "x32", path);
+    return key;
+}
+
+/**
+ * @brief Checks whether the key of a registry entry no longer exists.
+ *
+ * @param entry The registry entry
+ * @return true only when opening the key fails because it is not found
+ */
+static bool fim_registry_key_missing(const registry_t *entry) {
+    HKEY root_key_handle = NULL;
+    HKEY key_handle = NULL;
+    const char *sub_key = NULL;
+    WCHAR *sub_key_wide = NULL;
+    LONG result;
+
+    if (fim_set_root_key(&root_key_handle, entry->entry, &sub_key) != 0) {
+        return true;
+    }
+
+    if (sub_key_wide = auto_to_wide(sub_key), sub_key_wide == NULL) {
+        return false;
+    }
+
+    result = RegOpenKeyExW(root_key_handle, sub_key_wide, 0,
+                           KEY_READ | (entry->arch == ARCH_32BIT ? KEY_WOW64_32KEY : KEY_WOW64_64KEY), &key_handle);
+    os_free(sub_key_wide);
+
+    if (result == ERROR_SUCCESS) {
+        RegCloseKey(key_handle);
+        return false;
+    }
+
+    return result == ERROR_FILE_NOT_FOUND;
+}
+
+/**
+ * @brief Logs the problems of a wildcard expansion when they change.
+ *
+ * @param pattern The wildcard pattern
+ * @param status FIM_REG_EXPAND_* flags of the expansion
+ */
+static void fim_registry_log_expand_status(registry_t *pattern, int status) {
+    if ((status & FIM_REG_EXPAND_TRUNCATED) && !(pattern->expand_status & FIM_REG_EXPAND_TRUNCATED)) {
+        mwarn(FIM_WARN_REG_WILDCARD_LIMIT, pattern->entry, OS_SIZE_8192 - 1);
+    }
+    if ((status & FIM_REG_EXPAND_FAILED) && !(pattern->expand_status & FIM_REG_EXPAND_FAILED)) {
+        mwarn(FIM_WARN_REG_WILDCARD_LIST, pattern->entry);
+    }
+    pattern->expand_status = status;
+}
+
+/**
+ * @brief Expands the registry wildcards again, adding the keys created since the last scan.
+ *
+ * The entries that no longer match are only marked, so the scan reports their deletion
+ * before fim_registry_remove_unexpanded() drops them. The callbacks of the scan transactions
+ * read syscheck.registry from the dbsync threads, so it must not change between this call and
+ * the deleted rows of both transactions.
+ */
+STATIC void fim_registry_update_wildcards() {
+    char optstr[1024];
+    OSHash *index = NULL;
+    int count = 0;
+    int size = 0;
+    int i;
+
+    if (syscheck.registry_wildcards == NULL) {
+        return;
+    }
+
+    mdebug1(FIM_WILDCARDS_REGISTERS_START);
+
+    if (index = OSHash_Create(), index == NULL) {
+        merror(MEM_ERROR, errno, strerror(errno));
+        // Keep every entry rather than reporting them as deleted
+        for (i = 0; syscheck.registry[i].entry; i++) {
+            syscheck.registry[i].is_expanded = 1;
+        }
+        return;
+    }
+
+    for (size = 0; syscheck.registry[size].entry; size++) {
+        char *key = fim_registry_index_key(syscheck.registry[size].entry, syscheck.registry[size].arch);
+
+        syscheck.registry[size].is_expanded = 0;
+        OSHash_Add_ins(index, key, (void *)(intptr_t)(size + 1));
+        os_free(key);
+    }
+
+    while (syscheck.registry_wildcards[count].entry) {
+        count++;
+    }
+
+    // Backwards, so the last pattern wins when several match a key
+    for (int w = count - 1; w >= 0; w--) {
+        registry_t *pattern = &syscheck.registry_wildcards[w];
+        HKEY root_key_handle = NULL;
+        const char *sub_key = NULL;
+        char **paths = NULL;
+        int added = 0;
+        int status;
+
+        // The scan would discard its keys and they would be added again on every scan
+        if (fim_set_root_key(&root_key_handle, pattern->entry, &sub_key) != 0) {
+            if (*pattern->entry != '\0') {
+                mwarn(FIM_WARN_REG_WILDCARD_ROOT, pattern->entry);
+                // Emptied so the warning is logged only once, also for the other view of arch="both"
+                for (i = 0; i < count; i++) {
+                    if (i != w && strcmp(syscheck.registry_wildcards[i].entry, pattern->entry) == 0) {
+                        *syscheck.registry_wildcards[i].entry = '\0';
+                    }
+                }
+                *pattern->entry = '\0';
+            }
+            continue;
+        }
+
+        os_calloc(OS_SIZE_8192, sizeof(char *), paths);
+        status = expand_wildcard_registers(pattern->entry, paths, pattern->arch);
+
+        for (int p = 0; paths[p]; p++) {
+            char *key = fim_registry_index_key(paths[p], pattern->arch);
+            intptr_t position = (intptr_t)OSHash_Get_ins(index, key);
+
+            if (position > size) {
+                // Already added by this expansion
+            } else if (position > 0) {
+                // Explicit entries and the ones of other patterns keep their options
+                syscheck.registry[position - 1].is_expanded = 1;
+            } else {
+                // New key: moved to the front of paths, it will be appended at this position
+                char *swap = paths[added];
+                paths[added] = paths[p];
+                paths[p] = swap;
+                added++;
+                OSHash_Add_ins(index, key, (void *)(intptr_t)(size + added));
+            }
+            os_free(key);
+        }
+
+        if (added > 0) {
+            w_rwlock_wrlock(&syscheck.registry_lock);
+            registry_t *entries = append_syscheck_registry(&syscheck, pattern, paths, added);
+            for (int a = 0; a < added; a++) {
+                entries[a].wildcard = w + 1;
+                entries[a].is_expanded = 1;
+            }
+            w_rwlock_unlock(&syscheck.registry_lock);
+            size += added;
+
+            for (int a = 0; a < added; a++) {
+                mdebug2(FIM_WILDCARDS_ADD_REGISTER, pattern->entry, paths[a]);
+                minfo(FIM_MONITORING_REGISTRY, paths[a], pattern->arch == ARCH_64BIT ? " [x64]" : "",
+                      syscheck_opts2str(optstr, sizeof(optstr), pattern->opts));
+            }
+        }
+        free_strarray(paths);
+
+        // An incomplete expansion only drops the entries whose key is really gone
+        if (status != 0) {
+            for (i = 0; syscheck.registry[i].entry; i++) {
+                if (syscheck.registry[i].wildcard == (unsigned int)(w + 1) && !syscheck.registry[i].is_expanded &&
+                    !fim_registry_key_missing(&syscheck.registry[i])) {
+                    syscheck.registry[i].is_expanded = 1;
+                }
+            }
+        }
+        fim_registry_log_expand_status(pattern, status);
+    }
+
+    OSHash_Free(index);
+    mdebug1(FIM_WILDCARDS_REGISTERS_FINALIZE);
+}
+
+/**
+ * @brief Drops the wildcard entries that were not expanded in this scan.
+ */
+STATIC void fim_registry_remove_unexpanded() {
+    int i;
+    int last = 0;
+
+    if (syscheck.registry_wildcards == NULL) {
+        return;
+    }
+
+    w_rwlock_wrlock(&syscheck.registry_lock);
+    for (i = 0; syscheck.registry[i].entry; i++) {
+        if (syscheck.registry[i].wildcard && !syscheck.registry[i].is_expanded) {
+            mdebug2(FIM_WILDCARDS_REMOVE_REGISTER, syscheck.registry[i].entry,
+                    syscheck.registry[i].arch == ARCH_64BIT ? "[x64]" : "[x32]");
+            free_registry_entry(&syscheck.registry[i]);
+            continue;
+        }
+        syscheck.registry[last++] = syscheck.registry[i];
+    }
+    // Move the terminator too
+    syscheck.registry[last] = syscheck.registry[i];
+    w_rwlock_unlock(&syscheck.registry_lock);
+}
+
 void fim_registry_scan() {
+    if (fim_shutdown_process_on()) {
+        return;
+    }
+
     HKEY root_key_handle = NULL;
     const char *sub_key = NULL;
     int i = 0;
 
     // Check if registries are configured - if syscheck.registry is NULL or empty,
-    // but we have data in the database, we need to send DataClean for registry indices
-    if (syscheck.registry == NULL || syscheck.registry[0].entry == NULL) {
+    // but we have data in the database, we need to send DataClean for registry indices.
+    // Wildcard patterns that match no key yet still need the scan: it expands them.
+    if (syscheck.registry == NULL || (syscheck.registry[0].entry == NULL && syscheck.registry_wildcards == NULL)) {
+        if (fim_shutdown_process_on()) {
+            return;
+        }
+
         int registry_keys_count = fim_db_get_count_registry_key();
         int registry_values_count = fim_db_get_count_registry_data();
 
@@ -2011,7 +2286,15 @@ void fim_registry_scan() {
             mdebug1("No registry paths configured but database has %d keys and %d values. Initiating DataClean for registries.",
                     registry_keys_count, registry_values_count);
 
+            // Under the handle read lock, like the file path does: the shutdown destroys the handle
+            // under the write lock, so reading it unlocked is a use-after-free window (issue #38212).
+            bool sync_handle_available = false;
+            bool dataCleanSent = false;
+
+            w_rwlock_rdlock(&fim_sync_handle_rwlock);
             if (syscheck.sync_handle) {
+                sync_handle_available = true;
+
                 // Prepare indices vector for data clean notification
                 const char* indices[2] = {NULL, NULL};
                 size_t indices_count = 0;
@@ -2024,7 +2307,11 @@ void fim_registry_scan() {
                 }
 
                 // Send DataClean notification for registry indices
-                bool dataCleanSent = asp_notify_data_clean(syscheck.sync_handle, indices, indices_count);
+                dataCleanSent = asp_notify_data_clean(syscheck.sync_handle, indices, indices_count);
+            }
+            w_rwlock_unlock(&fim_sync_handle_rwlock);
+
+            if (sync_handle_available) {
                 if (dataCleanSent) {
                     minfo("DataClean notification sent successfully for registry indices (all registry paths removed from configuration).");
                 } else {
@@ -2043,30 +2330,55 @@ void fim_registry_scan() {
 
     // Create lists for deferred deletion of validation failures
     OSList *failed_keys = OSList_Create();
-    OSList *failed_values = OSList_Create();
-    if (!failed_keys || !failed_values) {
-        merror("Failed to create failed registry lists for schema validation cleanup");
-        if (failed_keys) OSList_Destroy(failed_keys);
-        if (failed_values) OSList_Destroy(failed_values);
+    if (!failed_keys) {
+        merror("Failed to create failed_keys list for schema validation cleanup");
         return;
     }
-    // Set free functions that will free the structures AND their string members
-    OSList_SetFreeDataPointer(failed_keys, (void (*)(void *))free);
-    OSList_SetFreeDataPointer(failed_values, (void (*)(void *))free);
+    OSList_SetFreeDataPointer(failed_keys, free_failed_registry_key);
+
+    OSList *failed_values = OSList_Create();
+    if (!failed_values) {
+        merror("Failed to create failed_values list for schema validation cleanup");
+        OSList_Destroy(failed_keys);
+        return;
+    }
+    OSList_SetFreeDataPointer(failed_values, free_failed_registry_value);
 
     // Create lists for pending sync flag updates
     OSList *pending_sync_keys = OSList_Create();
-    OSList *pending_sync_values = OSList_Create();
-    if (!pending_sync_keys || !pending_sync_values) {
-        merror("Failed to create pending sync lists for registry");
-        if (pending_sync_keys) OSList_Destroy(pending_sync_keys);
-        if (pending_sync_values) OSList_Destroy(pending_sync_values);
-        if (failed_keys) OSList_Destroy(failed_keys);
-        if (failed_values) OSList_Destroy(failed_values);
+    if (!pending_sync_keys) {
+        merror("Failed to create pending sync keys list");
+        OSList_Destroy(failed_keys);
+        OSList_Destroy(failed_values);
         return;
     }
     OSList_SetFreeDataPointer(pending_sync_keys, free_pending_sync_item);
+
+    OSList *pending_sync_values = OSList_Create();
+    if (!pending_sync_values) {
+        merror("Failed to create pending sync values list");
+        OSList_Destroy(pending_sync_keys);
+        OSList_Destroy(failed_keys);
+        OSList_Destroy(failed_values);
+        return;
+    }
     OSList_SetFreeDataPointer(pending_sync_values, free_pending_sync_item);
+
+    /* The whole transaction lifecycle stays inside fim_registry_scan_mutex, like the file scan keeps
+     * its own inside fim_scan_mutex: the shutdown teardown takes this mutex to know no registry
+     * transaction is in flight before it releases the database context (issue #38212). */
+    w_mutex_lock(&syscheck.fim_registry_scan_mutex);
+
+    // Re-checked with the mutex held: the teardown may have run while this scan was waiting.
+    if (fim_shutdown_process_on()) {
+        mdebug1("Shutdown in progress: skipping the registry scan.");
+        w_mutex_unlock(&syscheck.fim_registry_scan_mutex);
+        OSList_Destroy(pending_sync_keys);
+        OSList_Destroy(pending_sync_values);
+        OSList_Destroy(failed_keys);
+        OSList_Destroy(failed_values);
+        return;
+    }
 
     // Initialize synced docs counters from database before scan
     synced_docs_registry_keys = fim_db_count_synced_docs(FIMDB_REGISTRY_KEY_TABLENAME);
@@ -2080,13 +2392,39 @@ void fim_registry_scan() {
     TXN_HANDLE regval_txn_handler = fim_db_transaction_start(FIMDB_REGISTRY_VALUE_TXN_TABLE,
                                                              registry_value_transaction_callback, &txn_ctx_regval);
 
-    w_mutex_lock(&syscheck.fim_registry_scan_mutex);
+    if (regkey_txn_handler == NULL || regval_txn_handler == NULL) {
+        if (regkey_txn_handler == NULL) {
+            merror(FIM_ERROR_TRANSACTION, FIMDB_REGISTRY_KEY_TXN_TABLE);
+        }
+        if (regval_txn_handler == NULL) {
+            merror(FIM_ERROR_TRANSACTION, FIMDB_REGISTRY_VALUE_TXN_TABLE);
+        }
+        if (regkey_txn_handler != NULL) {
+            fim_db_transaction_close(regkey_txn_handler);
+        }
+        if (regval_txn_handler != NULL) {
+            fim_db_transaction_close(regval_txn_handler);
+        }
+        w_mutex_unlock(&syscheck.fim_registry_scan_mutex);
+        OSList_Destroy(pending_sync_keys);
+        OSList_Destroy(pending_sync_values);
+        OSList_Destroy(failed_keys);
+        OSList_Destroy(failed_values);
+        return;
+    }
+
     /* Debug entries */
     mdebug1(FIM_WINREGISTRY_START);
+    fim_registry_update_wildcards();
     /* Get sub class and a valid registry entry */
     for (i = 0; syscheck.registry[i].entry; i++) {
         /* Ignored entries are zeroed */
         if (*syscheck.registry[i].entry == '\0') {
+            continue;
+        }
+
+        /* The key no longer matches its wildcard: let the transaction report it as deleted */
+        if (syscheck.registry[i].wildcard && !syscheck.registry[i].is_expanded) {
             continue;
         }
 
@@ -2100,31 +2438,45 @@ void fim_registry_scan() {
             *syscheck.registry[i].entry = '\0';
             continue;
         }
+        if (fim_shutdown_process_on()) {
+            break;
+        }
+
         fim_open_key(root_key_handle, syscheck.registry[i].entry, sub_key, syscheck.registry[i].arch, FIM_SCHEDULED,
                      NULL, regkey_txn_handler, regval_txn_handler, &txn_ctx_regval, &txn_ctx_reg);
     }
-    w_mutex_unlock(&syscheck.fim_registry_scan_mutex);
     txn_ctx_reg.key = NULL;
     txn_ctx_regval.data = NULL;
-    fim_db_transaction_deleted_rows(regval_txn_handler, registry_value_transaction_callback, &txn_ctx_regval);
-    fim_db_transaction_deleted_rows(regkey_txn_handler, registry_key_transaction_callback, &txn_ctx_reg);
+
+    if (fim_shutdown_process_on()) {
+        mdebug1("Shutdown in progress: closing the registry scan transactions without the deleted rows stage.");
+        fim_db_transaction_close(regval_txn_handler);
+        fim_db_transaction_close(regkey_txn_handler);
+    } else {
+        fim_db_transaction_deleted_rows(regval_txn_handler, registry_value_transaction_callback, &txn_ctx_regval);
+        fim_db_transaction_deleted_rows(regkey_txn_handler, registry_key_transaction_callback, &txn_ctx_reg);
+
+        // Process pending sync flag updates after transaction commit. Runs once per full
+        // registry scan, so log the summary here (process_pending_sync_updates() itself doesn't).
+        int synced_keys = process_pending_sync_updates(FIMDB_REGISTRY_KEY_TABLENAME, pending_sync_keys);
+        mdebug1("Processed %d pending sync flag updates (keys)", synced_keys);
+        int synced_values = process_pending_sync_updates(FIMDB_REGISTRY_VALUE_TABLENAME, pending_sync_values);
+        mdebug1("Processed %d pending sync flag updates (values)", synced_values);
+
+        // Delete registry keys and values that failed schema validation (outside transaction)
+        cleanup_failed_registry_keys(failed_keys);
+        cleanup_failed_registry_values(failed_values);
+    }
     regkey_txn_handler = NULL;
     regval_txn_handler = NULL;
 
-    // Process pending sync flag updates after transaction commit
-    if (pending_sync_keys != NULL) {
-        process_pending_sync_updates(FIMDB_REGISTRY_KEY_TABLENAME, pending_sync_keys);
-        OSList_Destroy(pending_sync_keys);
-    }
-    if (pending_sync_values != NULL) {
-        process_pending_sync_updates(FIMDB_REGISTRY_VALUE_TABLENAME, pending_sync_values);
-        OSList_Destroy(pending_sync_values);
-    }
+    // Done after the deleted rows, as their events need the configuration of the removed entries
+    fim_registry_remove_unexpanded();
 
-    // Delete registry keys and values that failed schema validation (outside transaction)
-    cleanup_failed_registry_keys(failed_keys);
-    cleanup_failed_registry_values(failed_values);
+    w_mutex_unlock(&syscheck.fim_registry_scan_mutex);
 
+    OSList_Destroy(pending_sync_keys);
+    OSList_Destroy(pending_sync_values);
     OSList_Destroy(failed_keys);
     OSList_Destroy(failed_values);
 

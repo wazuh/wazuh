@@ -1,7 +1,6 @@
 /*
  * JSON support library
- * Copyright (C) 2015, Wazuh Inc.
- * May 11, 2018.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -47,12 +46,5 @@ void json_strip(char * json);
 
 // Check if a JSON object is tagged
 #define json_tagged_obj(x) (x && x->string)
-
-/**
- * Parses agents array and returns an array of agent ids
- * @param agents array of agents
- * @return pointer to array of agent ids
- * */
-int* json_parse_agents(const cJSON* agents);
 
 #endif

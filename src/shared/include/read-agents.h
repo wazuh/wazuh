@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -21,9 +21,6 @@ typedef enum agent_status_t {
     GA_STATUS_PENDING,
     GA_STATUS_UNKNOWN
 } agent_status_t;
-
-/* Delete diff folders */
-void delete_diff(const char *name);
 
 #ifndef WIN32
 /* Return the unix permission string

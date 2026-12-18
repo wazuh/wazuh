@@ -1,12 +1,13 @@
 /*
  * Socket DB Wrapper
- * Copyright (C) 2015, Wazuh Inc.
- * October 30, 2023.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef _SOCKET_DB_WRAPPER_HPP
@@ -21,7 +22,7 @@
 #include <string>
 #include <utility>
 
-auto constexpr WDB_SOCKET {"queue/db/wdb"};
+auto constexpr WDB_SOCKET {"queue/sockets/wdb.sock"};
 
 char constexpr DB_WRAPPER_OK[] = {"ok"};
 char constexpr DB_WRAPPER_ERROR[] = {"err"};
@@ -162,21 +163,28 @@ public:
             return;
         }
 
-        // Acquire lock before clearing the response
-        std::unique_lock lockResponse {m_mutexResponse};
+        {
+            // Acquire lock before clearing the response
+            std::scoped_lock lockReset {m_mutexResponse};
 
-        m_dataReady = false;
-        m_response.clear();
-        m_responsePartial.clear();
-        // coverity[missing_lock]
-        m_exceptionStr.clear();
+            m_dataReady = false;
+            m_response.clear();
+            m_responsePartial.clear();
+            m_exceptionStr.clear();
+        }
 
         if (!m_dbSocket)
         {
             throw std::runtime_error("Socket DB Wrapper not initialized");
         }
 
+        // m_mutexResponse must not be held here: the SocketClient reader thread runs the response callback while
+        // holding its socket mutex exclusively, and the callback takes m_mutexResponse. Taking them here in the
+        // opposite order would invert the lock order. A response that arrives before the lock is taken again below
+        // is not lost: the wait predicate sees m_dataReady before sleeping.
         m_dbSocket->send(query.c_str(), query.size());
+
+        std::unique_lock lockResponse {m_mutexResponse};
         m_conditionVariable.wait(lockResponse, [this] { return m_dataReady || m_teardown; });
 
         if (!m_exceptionStr.empty())

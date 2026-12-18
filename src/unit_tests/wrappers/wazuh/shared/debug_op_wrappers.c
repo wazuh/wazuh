@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,10 +14,6 @@
 #include <cmocka.h>
 #include <string.h>
 #include <stdio.h>
-
-int __wrap_isChroot() {
-    return mock();
-}
 
 void __wrap__mdebug1(__attribute__((unused)) const char * file,
                      __attribute__((unused)) int line,

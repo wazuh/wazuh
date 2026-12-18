@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All rights reserved.
  *
@@ -7,6 +7,8 @@
  * License (version 2) as published by the FSF - Free Software
  * Foundation.
  */
+
+#include <limits.h>
 
 #include "shared.h"
 #include "sec.h"
@@ -39,6 +41,10 @@
 #define GLOBAL_COUNTER_SIZE 10
 #define LOCAL_COUNTER_SIZE 4
 #define COUNTER_FORMAT_SIZE 1 /* For the ':' character */
+/* Whether a message's (global, local) counters are ahead of the ones stored for the agent */
+#define COUNTERS_AHEAD(msg_g, msg_l, entry) \
+    (((msg_g) > (entry)->global) || (((msg_g) == (entry)->global) && ((msg_l) > (entry)->local)))
+
 #define MSG_OVERHEAD (MD5_CHECKSUM_SIZE + RANDOM_DATA_SIZE + GLOBAL_COUNTER_SIZE + LOCAL_COUNTER_SIZE + 2 * COUNTER_FORMAT_SIZE)
 
 /* Prototypes */
@@ -48,8 +54,17 @@ STATIC void ReloadCounter(const keystore *keys, unsigned int id, const char * ci
 STATIC char *CheckSum(char *msg, size_t length) __attribute((nonnull));
 
 /* Sending counts */
-static _Atomic (unsigned int) global_count = 0;
-static _Atomic (unsigned int) local_count  = 0;
+STATIC _Atomic (unsigned int) global_count = 0;
+STATIC _Atomic (unsigned int) local_count  = 0;
+
+/* Counter files that could not be opened since the last report, and when that report was logged */
+#define COUNTER_OPEN_REPORT_INTERVAL 60
+static pthread_mutex_t counter_open_mutex = PTHREAD_MUTEX_INITIALIZER;
+STATIC unsigned int counter_open_failures = 0;
+STATIC time_t counter_open_last_report = 0;
+
+/* Descriptor number from which a counter file is closed after being written (INT_MAX: never) */
+static _Atomic (int) counter_fd_ceiling = INT_MAX;
 
 /* Average compression rates */
 static _Atomic (unsigned int) evt_count = 0;
@@ -92,13 +107,73 @@ void os_set_agent_crypto_method(keystore * keys,const int method){
 
 static time_t saved_time = 0;
 
-/* Read counters for each agent */
-void OS_StartCounter(keystore *keys)
+/* Open a counter file for reading and writing. On the manager it is only created when it does not
+ * exist, so that an existing file is never truncated; the agent creates it on any open error.
+ * *created tells whether the file was opened with "w" (no previous counter to read). */
+static FILE *open_counter_file(const char *path, bool *created)
+{
+    FILE *fp = wfopen(path, "r+");
+
+    *created = false;
+
+    if (!fp) {
+#ifndef CLIENT
+        if (errno != ENOENT) {
+            return NULL;
+        }
+#endif
+        fp = wfopen(path, "w");
+        *created = (fp != NULL);
+    }
+
+    return fp;
+}
+
+/* Log the counter files that could not be opened, at most once per COUNTER_OPEN_REPORT_INTERVAL */
+static void report_counter_open_failure(const char *path, int err, unsigned int n)
+{
+    time_t now;
+    unsigned int failures = 0;
+
+    w_mutex_lock(&counter_open_mutex);
+
+    counter_open_failures += n;
+    now = time(NULL);
+
+    if (now < counter_open_last_report || now - counter_open_last_report >= COUNTER_OPEN_REPORT_INTERVAL) {
+        failures = counter_open_failures;
+        counter_open_failures = 0;
+        counter_open_last_report = now;
+    }
+
+    w_mutex_unlock(&counter_open_mutex);
+
+    /* Logged with the mutex released */
+    if (failures > 0) {
+        merror("Could not open message counter file '%s': %s (%d). Counter not saved; %u such failures since the last report.",
+               path, strerror(err), err, failures);
+    }
+}
+
+void OS_SetCounterFdCeiling(int ceiling)
+{
+    counter_fd_ceiling = ceiling;
+}
+
+/* Read counters for each agent. With tolerant, a counter file that cannot be opened leaves the
+ * entry's counters as they are, the sender counter in memory is kept, and the internal options are
+ * not read again. */
+static void start_counters(keystore *keys, bool tolerant)
 {
     unsigned int i;
+    unsigned int failures = 0;
+    int first_error = 0;
+    bool created;
     char rids_file[OS_FLSIZE + 1];
+    char first_file[OS_FLSIZE + 1];
 
     rids_file[OS_FLSIZE] = '\0';
+    first_file[0] = '\0';
 
     mdebug1("OS_StartCounter: keysize: %u", keys->keysize);
 
@@ -111,18 +186,26 @@ void OS_StartCounter(keystore *keys)
             snprintf(rids_file, OS_FLSIZE, "%s/%s", RIDS_DIR, keys->keyentries[i]->id);
         }
 
-        keys->keyentries[i]->fp = wfopen(rids_file, "r+");
+        /* If nothing is there, it is created as write only */
+        keys->keyentries[i]->fp = open_counter_file(rids_file, &created);
 
-        /* If nothing is there, try to open as write only */
         if (!keys->keyentries[i]->fp) {
-            keys->keyentries[i]->fp = wfopen(rids_file, "w");
-            if (!keys->keyentries[i]->fp) {
-                int my_error = errno;
+            int my_error = errno;
 
+            if (!tolerant) {
                 merror("Unable to open agent file. errno: %d", my_error);
                 merror_exit(FOPEN_ERROR, rids_file, errno, strerror(errno));
             }
-        } else {
+
+            /* The counters in memory are kept; the file is opened again when the counter is saved */
+            if (failures++ == 0) {
+                first_error = my_error;
+                snprintf(first_file, sizeof(first_file), "%s", rids_file);
+            }
+
+            keys->keyentries[i]->inode = File_Inode(rids_file);
+            continue;
+        } else if (!created) {
             unsigned int g_c = 0, l_c = 0;
             if (fscanf(keys->keyentries[i]->fp, "%u:%u", &g_c, &l_c) != 2) {
                 if (i == keys->keysize) {
@@ -139,8 +222,13 @@ void OS_StartCounter(keystore *keys)
             if (i == keys->keysize) {
                 mdebug1("Assigning sender counter: %u:%u",
                         g_c, l_c);
-                global_count = g_c;
-                local_count = l_c;
+
+                /* After the start only this process writes the file, and a skipped write leaves it
+                 * behind the counter in memory: the one in memory stays */
+                if (!tolerant) {
+                    global_count = g_c;
+                    local_count = l_c;
+                }
             } else {
                 mdebug1("Assigning counter for agent %s: '%u:%u'.",
                         keys->keyentries[i]->name, g_c, l_c);
@@ -157,10 +245,19 @@ void OS_StartCounter(keystore *keys)
         keys->keyentries[i]->inode = File_Inode(rids_file);
     }
 
+    if (failures > 0) {
+        report_counter_open_failure(first_file, first_error, failures);
+    }
+
     mdebug2("Stored counter.");
     keys->opened_fp_queue = linked_queue_init();
 
-    /* Get counter values */
+    if (tolerant) {
+        return;
+    }
+
+    /* Get counter values. On the manager RemotedConfig() has already read both (on the `-t` path too),
+     * so these reads only run on the agent; keep their ranges and defaults identical to that copy. */
     if (_s_recv_flush == 0) {
         _s_recv_flush = (unsigned int) getDefine_Int_default("remoted",
                         "recv_counter_flush",
@@ -178,6 +275,18 @@ void OS_StartCounter(keystore *keys)
     _s_verify_counter = getDefine_Int_default("remoted", "verify_msg_id" , 0, 1, 0);
 }
 
+void OS_StartCounter(keystore *keys)
+{
+    start_counters(keys, false);
+}
+
+#ifndef CLIENT
+void OS_RestartCounter(keystore *keys)
+{
+    start_counters(keys, true);
+}
+#endif
+
 /* Remove the ID counter */
 void OS_RemoveCounter(const char *id)
 {
@@ -189,6 +298,19 @@ void OS_RemoveCounter(const char *id)
 /* Store sender counter */
 STATIC void StoreSenderCounter(const keystore *keys, unsigned int global, unsigned int local)
 {
+    if (!keys->keyentries[keys->keysize]->fp) {
+        char rids_file[OS_FLSIZE + 1];
+        bool created;
+
+        snprintf(rids_file, OS_FLSIZE, "%s/%s", RIDS_DIR, SENDER_COUNTER);
+        keys->keyentries[keys->keysize]->fp = open_counter_file(rids_file, &created);
+
+        if (!keys->keyentries[keys->keysize]->fp) {
+            report_counter_open_failure(rids_file, errno, 1);
+            return;
+        }
+    }
+
     /* Write to the beginning of the file */
     fseek(keys->keyentries[keys->keysize]->fp, 0, SEEK_SET);
     fprintf(keys->keyentries[keys->keysize]->fp, "%u:%u:", global, local);
@@ -198,18 +320,17 @@ STATIC void StoreSenderCounter(const keystore *keys, unsigned int global, unsign
 /* Store the global and local count of events */
 STATIC void StoreCounter(const keystore *keys, int id, unsigned int global, unsigned int local)
 {
+    int ceiling;
+
     if (!keys->keyentries[id]->fp) {
         char rids_file[OS_FLSIZE + 1];
-        snprintf(rids_file, OS_FLSIZE, "%s/%s", RIDS_DIR, keys->keyentries[id]->id);
-        keys->keyentries[id]->fp = wfopen(rids_file, "r+");
-        if (!keys->keyentries[id]->fp) {
-            keys->keyentries[id]->fp = wfopen(rids_file, "w");
-            if (!keys->keyentries[id]->fp) {
-                int my_error = errno;
+        bool created;
 
-                merror("Unable to open agent file. errno: %d", my_error);
-                merror_exit(FOPEN_ERROR, rids_file, errno, strerror(errno));
-            }
+        snprintf(rids_file, OS_FLSIZE, "%s/%s", RIDS_DIR, keys->keyentries[id]->id);
+        keys->keyentries[id]->fp = open_counter_file(rids_file, &created);
+        if (!keys->keyentries[id]->fp) {
+            report_counter_open_failure(rids_file, errno, 1);
+            return;
         }
         mdebug2("Opening rids for agent %s.", keys->keyentries[id]->id);
     }
@@ -218,6 +339,14 @@ STATIC void StoreCounter(const keystore *keys, int id, unsigned int global, unsi
     fseek(keys->keyentries[id]->fp, 0, SEEK_SET);
     fprintf(keys->keyentries[id]->fp, "%u:%u:", global, local);
     fflush(keys->keyentries[id]->fp);
+
+    /* Above the descriptor ceiling the file is not kept open */
+    ceiling = counter_fd_ceiling;
+    if (ceiling != INT_MAX && fileno(keys->keyentries[id]->fp) >= ceiling) {
+        fclose(keys->keyentries[id]->fp);
+        keys->keyentries[id]->fp = NULL;
+        return;
+    }
 
     keys->keyentries[id]->updating_time = time(0);
     if (!keys->keyentries[id]->rids_node) {
@@ -239,15 +368,17 @@ STATIC void ReloadCounter(const keystore *keys, unsigned int id, const char * ci
     new_inode = File_Inode(rids_file);
 
     if (keys->keyentries[id]->inode != new_inode) {
-        keys->keyentries[id]->fp = wfopen(rids_file, "r+");
+        bool created;
+        FILE *fp = open_counter_file(rids_file, &created);
 
-        if (!keys->keyentries[id]->fp) {
-            keys->keyentries[id]->fp = wfopen(rids_file, "w");
-            if (!keys->keyentries[id]->fp) {
-                goto fail_open;
-            }
+        /* On failure the entry keeps its file and inode */
+        if (!fp) {
+            goto fail_open;
         }
-        else {
+
+        keys->keyentries[id]->fp = fp;
+
+        if (!created) {
             unsigned int g_c = 0;
             unsigned int l_c = 0;
 
@@ -280,7 +411,7 @@ STATIC void ReloadCounter(const keystore *keys, unsigned int id, const char * ci
     return;
 
 fail_open:
-    merror("Unable to reload counter '%s': %s (%d)", cid, strerror(errno), errno);
+    report_counter_open_failure(rids_file, errno, 1);
 }
 
 /* Verify the checksum of the message
@@ -306,6 +437,18 @@ STATIC char *CheckSum(char *msg, size_t length)
     return (msg);
 }
 
+/* Failures before the checksum proves the sender holds the agent's key. On the manager they come from an
+ * unauthenticated peer: remoted logs one throttled line per reason naming only the source address, so the
+ * details here stay at debug level and never name the claimed agent at a higher one. The agent keeps its
+ * levels: there the peer is its own manager. */
+#ifdef CLIENT
+#define preauth_merror(...) merror(__VA_ARGS__)
+#define preauth_mwarn(...) mwarn(__VA_ARGS__)
+#else
+#define preauth_merror(...) mdebug1(__VA_ARGS__)
+#define preauth_mwarn(...) mdebug1(__VA_ARGS__)
+#endif
+
 int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned int buffer_size, size_t *final_size, const char *srcip, char **output)
 {
     if (keys->flags.key_mode != W_ENCRYPTION_KEY && keys->flags.key_mode != W_DUAL_KEY) {
@@ -316,35 +459,47 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
     unsigned int msg_global = 0;
     unsigned int msg_local = 0;
     char *f_msg;
+    crypt_method method;
+#ifndef CLIENT
+    bool stale = false;
+#endif
 
     w_mutex_lock(&keys->keyentries[id]->mutex);
+
+    /* The "#AES" prefix travels in clear, so it only selects the cipher for
+     * this message. The manager records it on the key entry (used to encrypt
+     * the replies) once the message has been decrypted and authenticated. The
+     * agent always uses its configured method and records nothing. */
+#ifdef CLIENT
+    method = keys->keyentries[id]->crypto_method;
+#endif
 
     if(strncmp(buffer, "#AES", 4)==0){
         buffer+=4;
         #ifndef CLIENT
-            keys->keyentries[id]->crypto_method = W_METH_AES;
+            method = W_METH_AES;
         #endif
     }
     else{
         #ifndef CLIENT
-            keys->keyentries[id]->crypto_method = W_METH_BLOWFISH;
+            method = W_METH_BLOWFISH;
         #endif
     }
 
     if (*buffer == ':') {
         buffer++;
     } else {
-        merror(ENCFORMAT_ERROR, keys->keyentries[id]->id, srcip);
+        preauth_merror(ENCFORMAT_ERROR, keys->keyentries[id]->id, srcip);
         w_mutex_unlock(&keys->keyentries[id]->mutex);
         return KS_CORRUPT;
     }
 
     /* Decrypt message */
-    switch((crypt_method)keys->keyentries[id]->crypto_method){
+    switch(method){
         case W_METH_BLOWFISH:
             if (!OS_BF_Str(buffer, cleartext, keys->keyentries[id]->encryption_key,
                         buffer_size, OS_DECRYPT)) {
-                mwarn(ENCKEY_ERROR, keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
+                preauth_mwarn(ENCKEY_ERROR, keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
                 w_mutex_unlock(&keys->keyentries[id]->mutex);
                 return KS_ENCKEY;
             }
@@ -352,7 +507,7 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
         case W_METH_AES:
             if (!OS_AES_Str(buffer, cleartext, keys->keyentries[id]->encryption_key,
                 buffer_size-4, OS_DECRYPT)) {
-                mwarn(ENCKEY_ERROR, keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
+                preauth_mwarn(ENCKEY_ERROR, keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
                 w_mutex_unlock(&keys->keyentries[id]->mutex);
                 return KS_ENCKEY;
             }
@@ -384,19 +539,19 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
         }
 #else
         if (*final_size == 0) {
-            mwarn(UNCOMPRESS_ERR " Message received from agent '%s' at '%s'", keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
+            mdebug1(UNCOMPRESS_ERR " Message received from agent '%s' at '%s'", keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
             return KS_CORRUPT;
         }
 
         if (*final_size < MSG_OVERHEAD) {
-            mwarn("Decompressed message too short from agent '%s'", keys->keyentries[id]->id);
+            mdebug1("Decompressed message too short from agent '%s'", keys->keyentries[id]->id);
             return KS_CORRUPT;
         }
 #endif
 
         /* Check checksum */
         if (f_msg = CheckSum(decompress_buffer, *final_size), !f_msg) {
-            merror(ENCSUM_ERROR, keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
+            preauth_merror(ENCSUM_ERROR, keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
             return KS_CORRUPT;
         }
 
@@ -430,6 +585,16 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
 
         /* Return the message if we don't need to verify the counter */
         if (!_s_verify_counter) {
+#ifndef CLIENT
+            /* The manager accepts the message, but an older or repeated one (a replay, or a frame a
+             * concurrent worker overtook) never rolls the stored counters back, and is reported as
+             * stale so that it cannot take over the agent's session. */
+            if (!COUNTERS_AHEAD(msg_global, msg_local, keys->keyentries[id])) {
+                stale = true;
+                *output = f_msg;
+                goto authenticated;
+            }
+#endif
             /* Update current counts */
             keys->keyentries[id]->global = msg_global;
             keys->keyentries[id]->local = msg_local;
@@ -438,9 +603,8 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
                 rcv_count = 0;
             }
             rcv_count++;
-            w_mutex_unlock(&keys->keyentries[id]->mutex);
             *output = f_msg;
-            return KS_VALID;
+            goto authenticated;
         }
 
         if (rcv_count >= _s_recv_flush) {
@@ -458,9 +622,8 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
                 rcv_count = 0;
             }
             rcv_count++;
-            w_mutex_unlock(&keys->keyentries[id]->mutex);
             *output = f_msg;
-            return KS_VALID;
+            goto authenticated;
         }
 
         /* Check if it is a duplicated message */
@@ -485,7 +648,7 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
         unsigned int msg_time;
 
         if (buffer_size < MSG_OVERHEAD) {
-            mwarn("Message too short from agent '%s'", keys->keyentries[id]->id);
+            preauth_mwarn("Message too short from agent '%s'", keys->keyentries[id]->id);
             return KS_CORRUPT;
         }
 
@@ -496,7 +659,7 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
         cleartext++;
         f_msg = CheckSum(cleartext, buffer_size);
         if (f_msg == NULL) {
-            merror(ENCSUM_ERROR, keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
+            preauth_merror(ENCSUM_ERROR, keys->keyentries[id]->id, keys->keyentries[id]->ip->ip);
             return KS_CORRUPT;
         }
 
@@ -511,17 +674,27 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
 
         /* Return the message if we don't need to verify the counter */
         if (!_s_verify_counter) {
+#ifndef CLIENT
+            /* As in the compressed format: a message not ahead of the stored counters is accepted as
+             * stale and leaves them as they are; one ahead advances them. */
+            if (!COUNTERS_AHEAD(msg_time, msg_count, keys->keyentries[id])) {
+                stale = true;
+            } else {
+                keys->keyentries[id]->global = msg_time;
+                keys->keyentries[id]->local = msg_count;
+            }
+#else
             /* Update current counts */
             keys->keyentries[id]->global = msg_time;
             keys->keyentries[id]->local = msg_local;
+#endif
 
             f_msg = strchr(f_msg, ':');
             if (f_msg) {
                 f_msg++;
                 *final_size = buffer_size - (f_msg - cleartext);
                 *output = f_msg;
-                w_mutex_unlock(&keys->keyentries[id]->mutex);
-                return KS_VALID;
+                goto authenticated;
             } else {
                 w_mutex_unlock(&keys->keyentries[id]->mutex);
                 merror(ENCFORMAT_ERROR, keys->keyentries[id]->id, srcip);
@@ -541,8 +714,7 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
                 f_msg++;
                 *final_size = buffer_size - (f_msg - cleartext);
                 *output = f_msg;
-                w_mutex_unlock(&keys->keyentries[id]->mutex);
-                return KS_VALID;
+                goto authenticated;
             } else {
                 w_mutex_unlock(&keys->keyentries[id]->mutex);
                 merror(ENCFORMAT_ERROR, keys->keyentries[id]->id, srcip);
@@ -570,8 +742,20 @@ int ReadSecMSG(keystore *keys, char *buffer, char *cleartext, int id, unsigned i
         w_mutex_unlock(&keys->keyentries[id]->mutex);
         return KS_RIDS;
     }
-    mwarn(ENCKEY_ERROR, keys->keyentries[id]->id, srcip);
+    preauth_mwarn(ENCKEY_ERROR, keys->keyentries[id]->id, srcip);
     return KS_ENCKEY;
+
+authenticated:
+    /* Every message accepted above ends here: decrypted, its checksum and counters checked, the
+     * entry's mutex still held. Only the manager records the cipher, to answer the agent with it. */
+#ifndef CLIENT
+    keys->keyentries[id]->crypto_method = method;
+    w_mutex_unlock(&keys->keyentries[id]->mutex);
+    return stale ? KS_STALE : KS_VALID;
+#else
+    w_mutex_unlock(&keys->keyentries[id]->mutex);
+    return KS_VALID;
+#endif
 }
 
 /* Create an encrypted message

@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -199,7 +199,7 @@ typedef struct w_journal_log_config_t
 
 /* Logreader config */
 typedef struct _logreader {
-    off_t size;
+    int64_t size;
     int ign;
     dev_t dev;
 
@@ -244,6 +244,8 @@ typedef struct _logreader {
     int exists;
     unsigned int age;
     char *age_str;
+    char mysql_last_time[36];  ///< Timestamp of the last mysql_log entry, for the lines in the same second
+    bool delayed;              ///< A read pass was refused a queue slot and none reached the end since: lines may be waiting
 
     void *(*read)(struct _logreader *lf, int *rc, int drop_it);
 

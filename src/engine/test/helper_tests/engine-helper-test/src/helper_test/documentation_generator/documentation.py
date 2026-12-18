@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from helper_test.documentation_generator.html_generator import HTMLGenerator
 from helper_test.documentation_generator.pdf_generator import PDFGenerator
 from helper_test.documentation_generator.mark_down_generator import MarkdownGenerator
@@ -23,10 +24,14 @@ def parse_yaml_to_documentation(parser: Parser):
 
     metadata = Metadata(
         parser.get_metadata()["description"],
-        parser.get_metadata()["keywords"])
+        parser.get_group(),
+        parser.get_fails_when(),
+        parser.get_metadata().get("deletes_arguments", []))
 
     arguments = {name: Argument(parser.get_types()[index], parser.get_sources()[index], parser.get_subset(
-    )[index], parser.get_restrictions()[index]) for index, (name, arg_info) in enumerate(parser.get_arguments().items())}
+    )[index], parser.get_restrictions()[index], bool(arg_info.get("optional", False)),
+        arg_info.get("accepted_values"))
+        for index, (name, arg_info) in enumerate(parser.get_arguments().items())}
 
     if parser.get_helper_type() == "map":
         output = Output(parser.get_output()[

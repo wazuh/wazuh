@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 #
 # This program is free software; you can redistribute it and/or modify
 # it under the terms of the GNU General Public License as published by
@@ -68,18 +68,15 @@ EXTERNAL_MAXMINDDB=external/libmaxminddb/
 EXTERNAL_PROTOBUF=external/protobuf/
 EXTERNAL_DATE=external/date/
 EXTERNAL_SIMDJSON=external/simdjson/
-EXTERNAL_LZMA=external/lzma/
 EXTERNAL_LUA=external/lua/
 EXTERNAL_LIBPCRE2=external/libpcre2/
-EXTERNAL_SIMDJSON=external/simdjson/
 EXTERNAL_PROCPS=external/procps/
 EXTERNAL_LIBDB=external/libdb/build_unix/
-EXTERNAL_LIBARCHIVE=external/libarchive/
 EXTERNAL_JEMALLOC=external/jemalloc/
 EXTERNAL_RPM=external/rpm/
 EXTERNAL_POPT=external/popt/
-EXTERNAL_LIBBPF=external/libbpf-bootstrap/
 EXTERNAL_DBUS=external/dbus/
+EXTERNAL_LLHTTP=external/llhttp/
 # XXX Becareful NO EXTRA Spaces here
 ifeq ($(TARGET),manager)
 WAZUH_USER?=wazuh-manager
@@ -93,12 +90,17 @@ USE_BIG_ENDIAN=no
 USE_AUDIT=no
 DISABLE_JEMALLOC?=no
 IMAGE_TRUST_CHECKS?=1
-CA_NAME?=DigiCert Assured ID Root CA
-HTTP_REQUEST_BRANCH?=ebf9d2f82533ff2f84c3304ab29db01fcfb6735e
+CA_NAME?=Microsoft Identity Verification Root Certificate Authority 2020
+HTTP_REQUEST_BRANCH?=46c68833712c83c719da04b8244798ec8fa85895
 
+# The `# deps-recipe` blocks hold what reaches the external dependencies build and go into their pool keys
+# (packages/externals/deps.py); an option that changes how the dependencies compile goes inside one. The test,
+# Debug and sanitizer options stay out: the pool is always built without them (packages/externals/build_external.sh).
+# deps-recipe: begin
 ifeq (${TARGET},winagent)
-CMAKE_OPTS=-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=${MING_BASE}${CC} -DCMAKE_CXX_COMPILER=${MING_BASE}${CXX} -DEVENTCHANNEL_SUPPORT=ON
+CMAKE_OPTS=-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_C_COMPILER=${MING_BASE}${CC}$(if $(filter gcc,${CC}),-posix) -DCMAKE_CXX_COMPILER=${MING_BASE}${CXX} -DEVENTCHANNEL_SUPPORT=ON
 endif
+# deps-recipe: end
 
 ifneq (,$(filter ${TEST},YES yes y Y 1))
 WAZUH_TEST=-DUNIT_TEST=ON
@@ -112,6 +114,15 @@ endif
 endif
 ifneq (,$(filter ${FSANITIZE},YES yes y Y 1))
 CMAKE_OPTS+=-DFSANITIZE=ON
+endif
+ifneq (,$(filter ${TSANITIZE},YES yes y Y 1))
+CMAKE_OPTS+=-DTSANITIZE=ON
+endif
+ifneq (,$(filter ${EXTERNAL_SANITIZE},YES yes y Y 1))
+CMAKE_OPTS+=-DEXTERNAL_SANITIZE=ON
+endif
+ifneq (,$(filter ${ENGINE_TSAN},YES yes y Y 1))
+CMAKE_OPTS+=-DENGINE_ENABLE_TSAN=ON
 endif
 ifneq (,$(filter ${DISABLE_JEMALLOC},YES yes y Y 1))
 CMAKE_OPTS+=-DDISABLE_JEMALLOC=ON
@@ -158,6 +169,7 @@ endif
 ifeq (${TARGET},manager)
 override USE_SELINUX := no
 endif
+# deps-recipe: begin
 
 ifneq (${TARGET},winagent)
 ifeq (${uname_S},Linux)
@@ -187,6 +199,7 @@ ifneq (,$(SYMBOLS_IN_RELEASE))
 	CMAKE_OPTS+=-DCMAKE_SYMBOLS_IN_RELEASE=ON
 endif
 
+# deps-recipe: end
 MAKECOLOR="\033[32;1m"
 ENDCOLOR="\033[0m"
 
@@ -194,6 +207,7 @@ ifeq (,$(filter ${V},YES yes y Y 1))
 	QUIET_NOTICE  = @printf '%b' ${MAKECOLOR} 1>&2;
 	QUIET_ENDCOLOR= @printf '%b' ${ENDCOLOR} 1>&2;
 endif
+# deps-recipe: begin
 
 MING_BASE:=
 ifeq (${TARGET}, winagent)
@@ -230,6 +244,7 @@ endif
 endif
 endif
 endif #winagent
+# deps-recipe: end
 
 ####################
 #### Target ########
@@ -264,22 +279,22 @@ help: failtarget
 	@echo "   make V=yes                   						Display full compiler messages. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make DEBUG=yes               						Build with symbols and without optimization. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make INSTALLDIR=/path        						Wazuh's installation path. Mandatory when compiling the python interpreter from sources using PYTHON_SOURCE."
-	@echo "   make RESOURCES_URL           						Set the Wazuh resources URL"
+	@echo "   make DEPS_POOL_URL           						Set the URL of the dependency pool that the refs of deps.lock.mk are read from"
 	@echo "   make EXTERNAL_SRC_ONLY=yes   						Combined with 'deps', it downloads only the external source code to be compiled as part of Wazuh building."
 	@echo "   make USE_INOTIFY=yes         						Build with inotify support. Allowed values are auto, 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make USE_BIG_ENDIAN=yes      						Build with big endian support. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
-	@echo "   make USE_SELINUX=yes         						Build with SELinux policies. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
+	@echo "   make USE_SELINUX=yes         						Build with SELinux policies (agent only: forced to no for the manager). Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make USE_AUDIT=yes           						Build with audit service support. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
-	@echo "   make DISABLE_JEMALLOC=yes    						Not to build the JEMalloc library. Allowed values are 1, yes, YES, y, and Y, otherwise, the flag is ignored"
+	@echo "   make DISABLE_JEMALLOC=yes    						Not to link jemalloc into the daemons (it is still fetched, built and installed). Allowed values are 1, yes, YES, y, and Y, otherwise, the flag is ignored"
 	@echo "   make OPTIMIZE_CPYTHON=yes    						Enable this flag to optimize the python interpreter build, which is performed when used PYTHON_SOURCE. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make PYTHON_SOURCE=yes       						Used along the deps target. Downloads the sources needed to build the python interpreter. Allowed values are 1, yes, YES, y and Y, otherwise, the flag is ignored"
 	@echo "   make IMAGE_TRUST_CHECKS=1     					This flag controls the dll and exe files signature verification mechanism. Allowed values are 0 (disabled), 1 (warning only) and 2 (full enforce). The default value is 1."
-	@echo "   make CA_NAME="DigiCert Assured ID Root CA" 		This flag controls the CA name used to verify the dll and exe files signature. The default value is DigiCert Assured ID Root CA."
+	@echo "   make CA_NAME="Microsoft Identity Verification Root Certificate Authority 2020" 		This flag controls the CA name used to verify the dll and exe files signature. The default value is Microsoft Identity Verification Root Certificate Authority 2020."
 	@echo "   make deps HTTP_REQUEST_BRANCH=main 				Build dependencies for http-request tool from selected branch/tag only if submodule isn't checked out, valid at make deps stage. Allowed values are any existing branch/tag."
 	@echo
 	@echo "User options: "
 	@echo "   make WAZUH_GROUP=wazuh       Set wazuh group"
-	@echo "   make WAZUH_USER=wazuh        Set wazuh user"
+	@echo "   make WAZUH_USER=wazuh        Shown by 'make settings'; only WAZUH_GROUP is used (chown of the bundled Python)"
 	@echo
 	@echo "Examples: Client with debugging enabled"
 	@echo "   make TARGET=agent DEBUG=yes"
@@ -292,7 +307,7 @@ settings:
 	@echo "    V:                  ${V}"
 	@echo "    DEBUG:              ${DEBUG}"
 	@echo "    INSTALLDIR:         ${INSTALLDIR}"
-	@echo "    RESOURCES_URL:      ${RESOURCES_URL}"
+	@echo "    DEPS_POOL_URL:      ${DEPS_POOL_URL}"
 	@echo "    EXTERNAL_SRC_ONLY:  ${EXTERNAL_SRC_ONLY}"
 	@echo "    HTTP_REQUEST_BRANCH:${HTTP_REQUEST_BRANCH}"
 	@echo "User settings:"
@@ -339,13 +354,14 @@ agent: ${CPPLIBDEPS}
 ifneq (,$(filter ${USE_SELINUX},YES yes y Y 1))
 SELINUX_MODULE=selinux/wazuh.mod
 SELINUX_ENFORCEMENT=selinux/wazuh.te
+SELINUX_FILECONTEXT=selinux/wazuh.fc
 SELINUX_POLICY=selinux/wazuh.pp
 agent: selinux
 
 selinux: $(SELINUX_POLICY)
 
-$(SELINUX_POLICY): $(SELINUX_MODULE)
-	semodule_package -o $@ -m $?
+$(SELINUX_POLICY): $(SELINUX_MODULE) $(SELINUX_FILECONTEXT)
+	semodule_package -o $@ -m $(SELINUX_MODULE) -f $(SELINUX_FILECONTEXT)
 
 $(SELINUX_MODULE): $(SELINUX_ENFORCEMENT)
 	checkmodule -M -m -o $@ $?
@@ -373,21 +389,14 @@ build_wazuh_cmake:
 #### External ######
 ####################
 
+# deps-recipe: begin
 # Build all external dependencies
 .PHONY: build-external
 build-external:
 	@echo "Building external dependencies for TARGET=${TARGET}..."
 	mkdir -p build && cd build && cmake .. -DTARGET=${TARGET} ${CMAKE_OPTS} ${WAZUH_RELEASE_TYPE} ${WAZUH_TEST} ${CMAKE_ENGINE_OPTS}
 	cd build/external && $(MAKE) all
-
-# CPython build
-ifneq (${TARGET},winagent)
-ifneq (${TARGET},agent)
-ifneq (,$(wildcard ${EXTERNAL_CPYTHON}))
-server: build_python
-endif
-endif
-endif
+# deps-recipe: end
 
 TAR := tar -xf
 GUNZIP := gunzip
@@ -401,18 +410,31 @@ ifneq (,$(shell curl --help all 2>/dev/null | grep -F -- '--retry-all-errors'))
 	TZDATA_CURL_FLAGS += --retry-all-errors
 endif
 TZDATA_CURL := curl $(TZDATA_CURL_FLAGS) -o
-# Curl flags for indexer templates and WCS flat files with retry logic
-INDEXER_CURL_FLAGS := -fsS --retry 5 --retry-delay 2 --connect-timeout 20 --max-time 300
+# Curl for every ref-based download below -- indexer templates and WCS flat files. Distinct from
+# $(CURL) above in that it retries and fails on an HTTP error status instead of writing the error
+# page to the output file, which is what makes the ref-fallback loops work: they depend on a 404
+# being a non-zero exit.
+FETCH_CURL_FLAGS := -fsS --retry 5 --retry-delay 2 --connect-timeout 20 --max-time 300
 ifneq (,$(shell curl --help all 2>/dev/null | grep -F -- '--retry-connrefused'))
-	INDEXER_CURL_FLAGS += --retry-connrefused
+	FETCH_CURL_FLAGS += --retry-connrefused
 endif
 ifneq (,$(shell curl --help all 2>/dev/null | grep -F -- '--retry-all-errors'))
-	INDEXER_CURL_FLAGS += --retry-all-errors
+	FETCH_CURL_FLAGS += --retry-all-errors
 endif
-INDEXER_CURL := curl $(INDEXER_CURL_FLAGS) -o
-DEPS_VERSION = 99-37361
-RESOURCES_URL_BASE := https://packages.wazuh.com/deps/
-RESOURCES_URL := $(RESOURCES_URL_BASE)$(DEPS_VERSION)
+FETCH_CURL := curl $(FETCH_CURL_FLAGS) -o
+# Curl for the dependency pool: it retries transient errors but not a 403/404, which is how a missing
+# precompiled tarball looks, so the fallback to the sources is immediate. A stalled transfer, not a
+# slow one, is what fails: the cpython sources are about 175 MB.
+POOL_CURL_FLAGS := -fsS --retry 5 --retry-delay 2 --connect-timeout 20 --speed-limit 1024 --speed-time 60
+ifneq (,$(shell curl --help all 2>/dev/null | grep -F -- '--retry-connrefused'))
+	POOL_CURL_FLAGS += --retry-connrefused
+endif
+POOL_CURL := curl $(POOL_CURL_FLAGS) -o
+# Every dependency is downloaded from $(DEPS_POOL_URL)/<ref>/, with its ref from deps.lock.mk.
+include $(dir $(lastword $(MAKEFILE_LIST)))deps.lock.mk
+DEPS_POOL_URL ?= https://packages.wazuh.com/deps/pool
+dep_url = $(DEPS_POOL_URL)/$(or $(DEP_REF_$(1)),$(error $(1): no DEP_REF_$(1) in deps.lock.mk; run packages/externals/deps.py lock))/$(2)
+dep_failed = { printf "\033[31m[-] Dependency %s failed installation\033[0m\n" "$(1)"; exit 1; }
 CPYTHON := cpython
 PYTHON_SOURCE := no
 
@@ -475,7 +497,7 @@ endif
 #     shared by the unit-test CI, whose deps step runs `make deps TARGET=...`
 #     WITHOUT TEST=1 and only enables tests at build time. Gating these behind a
 #     TEST flag drops them from that bundle and breaks every test build (#36247).
-EXTERNAL_RES := cJSON openssl zlib sqlite libyaml curl libpcre2 nlohmann flatbuffers bzip2 googletest benchmark
+EXTERNAL_RES := cJSON openssl zlib sqlite libyaml curl libpcre2 nlohmann flatbuffers bzip2 zstd googletest benchmark jwt-cpp rapidjson
 
 # Linux unit-test wrapper dependencies (every Linux leg except the winagent
 # cross-compile). unit_tests/wrappers/externals/{audit,procpc} include
@@ -485,7 +507,7 @@ EXTERNAL_RES := cJSON openssl zlib sqlite libyaml curl libpcre2 nlohmann flatbuf
 # production (ext_audit/ext_procps are gated IS_LINUX AND IS_AGENT).
 ifneq (${TARGET},winagent)
 ifeq (${uname_S}, Linux)
-	EXTERNAL_RES += audit-userspace procps
+	EXTERNAL_RES += audit-userspace procps brotli
 endif
 endif
 
@@ -503,7 +525,7 @@ endif
 # Manager-only dependencies.
 ifneq (${TARGET},agent)
 ifneq (${TARGET},winagent)
-	EXTERNAL_RES += $(CPYTHON) libffi jemalloc rocksdb simdjson abseil-cpp spdlog yaml-cpp pugixml libmaxminddb protobuf date fmt re2 rapidjson taskflow RxCpp concurrentqueue fast_float geo_db tzdata cpp-httplib
+	EXTERNAL_RES += $(CPYTHON) libffi jemalloc rocksdb simdjson abseil-cpp spdlog yaml-cpp pugixml libmaxminddb protobuf date fmt re2 taskflow RxCpp concurrentqueue fast_float tzdata cpp-httplib asio expected-lite llhttp restinio
 endif
 endif
 
@@ -511,7 +533,11 @@ EXTERNAL_DIR := $(EXTERNAL_RES:%=external/%)
 EXTERNAL_TAR := $(EXTERNAL_RES:%=external/%.tar.gz)
 
 # Shared tools like dependencies
+# http-request is only built by the manager and the Linux agent (data_provider),
+# and the native tar on AIX, HP-UX and Solaris lacks --strip-components
+ifeq (,$(filter ${uname_S},AIX HP-UX SunOS))
 SHARED_RES := http-request
+endif
 SHARED_TAR := $(SHARED_RES:%=shared_modules/%.tar.gz)
 
 # Indexer plugin templates
@@ -559,11 +585,17 @@ WCS_FLAT_YAML_FILES := wcs_flat.yml
 # Create WCS flat file paths
 WCS_FLAT_FILES := $(WCS_FLAT_YAML_FILES:%=$(WCS_FLAT_DIR)/%)
 
+# GeoIP databases the manager embeds: the export the Cloud manifest lists when `make deps` runs
+GEO_DB_DIR := external/geo_db
+GEO_DB_MANIFEST_URL := https://api.cloud.wazuh.com/maxmind_geoip/manifest.json
+GEO_DB_FILES := $(GEO_DB_DIR)/manifest.json
+
 # Select templates based on TARGET
 ifneq (,$(filter agent winagent, ${TARGET}))
 INDEXER_TEMPLATES_STATES := $(INDEXER_TEMPLATES_BASE)
 INDEXER_TEMPLATES_STREAMS :=
 WCS_FLAT_FILES :=
+GEO_DB_FILES :=
 else
 INDEXER_TEMPLATES_STATES := $(INDEXER_TEMPLATES_BASE) $(INDEXER_TEMPLATES_SERVER_STATES)
 INDEXER_TEMPLATES_STREAMS := $(INDEXER_TEMPLATES_SERVER_STREAMS)
@@ -578,8 +610,10 @@ INDEXER_TEMPLATE_FILES := $(INDEXER_TEMPLATES_STATES:%=$(INDEXER_PLUGINS_DIR)/%)
 print-%:
 	@echo '$($*)'
 
+# The GeoIP databases go first. install.sh goes on to build after a failed `make deps`: with them last,
+# everything else would be there, the build would pass and the manager would be installed without them.
 .PHONY: deps
-deps: $(EXTERNAL_TAR) $(SHARED_TAR) $(INDEXER_TEMPLATE_FILES) $(WCS_FLAT_FILES)
+deps: $(GEO_DB_FILES) $(EXTERNAL_TAR) $(SHARED_TAR) $(INDEXER_TEMPLATE_FILES) $(WCS_FLAT_FILES)
 
 external/$(CPYTHON).tar.gz:
 # Python interpreter
@@ -588,64 +622,81 @@ ifneq (,$(PRECOMPILED_RES))
 external/$(CPYTHON).tar.gz: external-precompiled/$(CPYTHON).tar.gz
 	 @echo "[-] Downloading dependency $(notdir $(patsubst %.tar.gz,%,$@)) ..."
 	@test -e $(patsubst %.gz,%,$@) ||\
-	($(CURL) $@ $(RESOURCES_URL)/libraries/sources/$(CPYTHON_ARCHIVE).tar.gz &&\
+	(($(POOL_CURL) $@ $(call dep_url,cpython,sources/$(CPYTHON_ARCHIVE).tar.gz) || $(call dep_failed,cpython)) &&\
 	cd external && $(GUNZIP) $(patsubst external/%,%,$@) && $(TAR) $(patsubst external/%.gz,%,$@) && rm $(patsubst external/%.gz,%,$@))
 	@test -d $(patsubst %.tar.gz,%,$@) || (cd external && $(GZIP) $(patsubst external/%.gz,%,$@))
-	 @echo "[+] Dependency $(notdir $(patsubst %.tar.gz,%,$@)) installed successfully"
+	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "$(notdir $(patsubst %.tar.gz,%,$@))"
 
 external-precompiled/$(CPYTHON).tar.gz:
-	-@$(CURL) external/$(patsubst external-precompiled/%,%,$@) $(RESOURCES_URL)/libraries/$(PRECOMPILED_RES)/$(patsubst external-precompiled/%,%,$@) || true
+	-@$(POOL_CURL) external/$(patsubst external-precompiled/%,%,$@) $(call dep_url,cpython,$(PRECOMPILED_RES)/cpython.tar.gz) 2>/dev/null || true
 	-@cd external && [ -f $(patsubst external-precompiled/%,%,$@) ] && $(GUNZIP) $(patsubst external-precompiled/%,%,$@) || true
 else
 external/$(CPYTHON).tar.gz:
 	 @echo "[-] Downloading dependency $(notdir $(patsubst %.tar.gz,%,$@)) ..."
-	@$(CURL) $@ $(RESOURCES_URL)/libraries/sources/$(CPYTHON_ARCHIVE).tar.gz || { echo "[-] Dependency $(notdir $(patsubst %.tar.gz,%,$@)) failed installation"; exit 1; }
+	@$(POOL_CURL) $@ $(call dep_url,cpython,sources/$(CPYTHON_ARCHIVE).tar.gz) || $(call dep_failed,cpython)
 	 @cd external && $(GUNZIP) $(patsubst external/%,%,$@)
 	 @cd external && $(TAR) $(patsubst external/%.gz,%,$@)
 	 @rm $(patsubst %.gz,%,$@)
-	 @echo "[+] Dependency $(notdir $(patsubst %.tar.gz,%,$@)) installed successfully"
+	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "$(notdir $(patsubst %.tar.gz,%,$@))"
 endif
 else
 external/$(CPYTHON).tar.gz:
 	 @echo "[-] Downloading dependency $(notdir $(patsubst %.tar.gz,%,$@)) ..."
-	@$(CURL) $@ $(RESOURCES_URL)/libraries/sources/$(CPYTHON_ARCHIVE).tar.gz || { echo "[-] Dependency $(notdir $(patsubst %.tar.gz,%,$@)) failed installation"; exit 1; }
+	@$(POOL_CURL) $@ $(call dep_url,cpython,sources/$(CPYTHON_ARCHIVE).tar.gz) || $(call dep_failed,cpython)
 	 @cd external && $(GUNZIP) $(patsubst external/%,%,$@)
 	 @cd external && $(TAR) $(patsubst external/%.gz,%,$@)
 	 @rm $(patsubst %.gz,%,$@)
-	 @echo "[+] Dependency $(notdir $(patsubst %.tar.gz,%,$@)) installed successfully"
+	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "$(notdir $(patsubst %.tar.gz,%,$@))"
 endif
 
 # Explicit rule for tzdata - always download from sources URL
 external/tzdata.tar.gz:
 	test -d $(patsubst %.tar.gz,%,$@) ||\
-	($(TZDATA_CURL) $@ $(RESOURCES_URL)/libraries/sources/tzdata.tar.gz && \
+	($(TZDATA_CURL) $@ $(call dep_url,tzdata,sources/tzdata.tar.gz) && \
 	cd external && $(GUNZIP) $(patsubst external/%,%,$@) && $(TAR) $(patsubst external/%.gz,%,$@) && rm $(patsubst external/%.gz,%,$@))
 	rm -f external/tzdata/tzdata.tar.gz
+
+# libbpf-bootstrap has no sources/: build_ebpf.sh builds it outside the Wazuh build, so a sources-only
+# fetch skips it and the agent is installed without libbpf.so and modern.bpf.o (no eBPF whodata).
+ifeq (,$(PRECOMPILED_RES))
+external/libbpf-bootstrap.tar.gz:
+	@printf "\033[33m[!] Dependency libbpf-bootstrap skipped: it has no sources (built by build_ebpf.sh); the agent runs without eBPF\033[0m\n"
+endif
 
 # Remaining dependencies
 ifneq (,$(PRECOMPILED_RES))
 external/%.tar.gz: external-precompiled/%.tar.gz
 	 @echo "[-] Downloading dependency $(notdir $(patsubst %.tar.gz,%,$@)) ..."
 	@test -d $(patsubst %.tar.gz,%,$@) ||\
-	($(CURL) $@ $(RESOURCES_URL)/libraries/sources/$(patsubst external/%,%,$@) &&\
+	(($(POOL_CURL) $@ $(call dep_url,$*,sources/$*.tar.gz) || $(call dep_failed,$*)) &&\
 	cd external && $(GUNZIP) $(patsubst external/%,%,$@) && $(TAR) $(patsubst external/%.gz,%,$@) && rm $(patsubst external/%.gz,%,$@))
-	 @echo "[+] Dependency $(notdir $(patsubst %.tar.gz,%,$@)) installed successfully"
+	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "$(notdir $(patsubst %.tar.gz,%,$@))"
 else
 external/%.tar.gz:
 	 @echo "[-] Downloading dependency $(notdir $(patsubst %.tar.gz,%,$@)) ..."
-	@$(CURL) $@ $(RESOURCES_URL)/libraries/sources/$(patsubst external/%,%,$@) || { echo "[-] Dependency $(notdir $(patsubst %.tar.gz,%,$@)) failed installation"; exit 1; }
+	@$(POOL_CURL) $@ $(call dep_url,$*,sources/$*.tar.gz) || $(call dep_failed,$*)
 	 @cd external && $(GUNZIP) $(patsubst external/%,%,$@)
 	 @cd external && $(TAR) $(patsubst external/%.gz,%,$@)
 	 @rm $(patsubst %.gz,%,$@)
-	 @echo "[+] Dependency $(notdir $(patsubst %.tar.gz,%,$@)) installed successfully"
+	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "$(notdir $(patsubst %.tar.gz,%,$@))"
 endif
 
 ifneq (,$(PRECOMPILED_RES))
+# A dependency without a precompiled tarball for this platform (403 or 404, or a missing file in a file:// pool) is
+# built from sources silently; any other failure is reported, since it means the pool did not serve what it has.
+# A broken archive is built from sources: one that is not gzip leaves the tree as it was, and a tar that fails
+# partway removes the tree it wrote into, so the sources are downloaded again.
 external-precompiled/%.tar.gz:
-	-@$(CURL) external/$(patsubst external-precompiled/%,%,$@) $(RESOURCES_URL)/libraries/$(PRECOMPILED_RES)/$(patsubst external-precompiled/%,%,$@) || true
-	-@cd external && [ -f $(patsubst external-precompiled/%,%,$@) ] && $(GUNZIP) $(patsubst external-precompiled/%,%,$@) || true
-	-@cd external && [ -f $(patsubst external-precompiled/%.gz,%,$@) ] && $(TAR) $(patsubst external-precompiled/%.gz,%,$@) || true
-	-@[ -f external/$(patsubst external-precompiled/%.gz,%,$@) ] && rm external/$(patsubst external-precompiled/%.gz,%,$@) || true
+	-@f=$(patsubst external-precompiled/%,%,$@); broken=; \
+	code=$$($(POOL_CURL) external/$$f -w '%{http_code}' $(call dep_url,$*,$(PRECOMPILED_RES)/$*.tar.gz) 2>/dev/null); rc=$$?; \
+	if [ $$rc -eq 0 ]; then \
+	  if ! (cd external && $(GUNZIP) $$f) 2>/dev/null; then broken=yes; \
+	  elif ! (cd external && $(TAR) $${f%.gz}) 2>/dev/null; then rm -rf external/$*; broken=yes; fi; \
+	  [ -z "$$broken" ] || printf "\033[33m[!] Precompiled %s is not a valid archive: it is built from sources\033[0m\n" "$*"; \
+	elif [ $$rc -ne 37 ] && [ "$$code" != 403 ] && [ "$$code" != 404 ]; then \
+	  printf "\033[33m[!] Precompiled %s could not be downloaded (curl exit %s, HTTP %s): it is built from sources\033[0m\n" "$*" "$$rc" "$$code"; \
+	fi; \
+	rm -f external/$$f external/$${f%.gz}
 endif
 
 # Shared tools
@@ -656,37 +707,49 @@ CA_BUNDLE := /etc/ssl/certs/ca-certificates.crt
 CACERT_OPT := $(shell test -f $(CA_BUNDLE) && echo "--cacert $(CA_BUNDLE)" || echo "")
 
 shared_modules/http-request.tar.gz:
-	 @echo "[-] Downloading dependency $(notdir $(patsubst %.tar.gz,%,$@)) ..."
-	@find $(patsubst %.tar.gz,%,$@) -type f -exec false {} + &&\
-	((test -e $(patsubst %.gz,%,$@) || $(CURL) $@ $(CACERT_OPT) -L $(HTTP_REQUEST_URL)) &&\
-	($(GUNZIP) $@ || (rm -f $@ && echo "[-] Error decompressing $@, maybe wrong branch was supplied" && false)) &&\
-	$(TAR) $(patsubst %.gz,%,$@) --strip-components=1 -C $(patsubst %.tar.gz,%,$@) &&\
-	rm $(patsubst %.gz,%,$@)) || true
-	 @echo "[+] Dependency $(notdir $(patsubst %.tar.gz,%,$@)) installed successfully"
+	@dir=$(patsubst %.tar.gz,%,$@); name=$(notdir $(patsubst %.tar.gz,%,$@)); \
+	if test -f $$dir/CMakeLists.txt; then \
+	  printf "\033[32m[+] Dependency %s already present, download skipped\033[0m\n" "$$name"; \
+	else \
+	  echo "[-] Downloading dependency $$name ..."; \
+	  { mkdir -p $$dir && $(FETCH_CURL) $@ $(CACERT_OPT) -L $(HTTP_REQUEST_URL) && $(GUNZIP) -f $@ && \
+	    $(TAR) $(patsubst %.gz,%,$@) --strip-components=1 -C $$dir && rm $(patsubst %.gz,%,$@) && \
+	    test -f $$dir/CMakeLists.txt; } || \
+	  { rm -f $@ $(patsubst %.gz,%,$@); printf "\033[31m[-] Error installing dependency %s from %s\033[0m\n" "$$name" "$(HTTP_REQUEST_URL)" >&2; exit 1; }; \
+	  printf "\033[32m[+] Dependency %s downloaded successfully\033[0m\n" "$$name"; \
+	fi
 
-# Indexer plugin templates download
-# Get refs from get_git_refs.sh if INDEXER_PLUGINS_REFS is not set
-ifdef INDEXER_PLUGINS_REFS
-INDEXER_PLUGIN_REFS_LIST := $(INDEXER_PLUGINS_REFS)
+# Ref list for every ref-based download below. get_git_refs.sh reports THIS repository's branch and
+# tag, which each rule then walks against its own upstream until one resolves -- nothing here is
+# specific to any one of them.
+#
+# Override with GIT_REFS to pin what the rules try. INDEXER_PLUGINS_REFS is the name this input had
+# when the indexer templates were its only consumer and is still honoured: an `ifdef` that stops
+# matching does not fail, it silently falls back to the branch of whoever is building, which is the
+# kind of change that shows up as a mysteriously wrong template three releases later.
+ifdef GIT_REFS
+GIT_REFS_LIST := $(GIT_REFS)
+else ifdef INDEXER_PLUGINS_REFS
+GIT_REFS_LIST := $(INDEXER_PLUGINS_REFS)
 else
-INDEXER_PLUGIN_REFS_LIST := $(shell $(ROUTE_PATH)/../tools/get_git_refs.sh 2>/dev/null)
+GIT_REFS_LIST := $(shell $(ROUTE_PATH)/../tools/get_git_refs.sh 2>/dev/null)
 endif
 
 $(INDEXER_PLUGINS_DIR):
-	mkdir -p $(INDEXER_PLUGINS_DIR)
+	@mkdir -p $(INDEXER_PLUGINS_DIR)
 
 $(INDEXER_TEMPLATES_SERVER_STREAMS:%=$(INDEXER_PLUGINS_DIR)/%): | $(INDEXER_PLUGINS_DIR)
 	@success=0; \
-	for ref in $(INDEXER_PLUGIN_REFS_LIST); do \
+	for ref in $(GIT_REFS_LIST); do \
 		url="$(INDEXER_PLUGINS_BASE_URL)/$$ref/$(INDEXER_PLUGINS_STREAMS_PATH)/$(notdir $@)"; \
-		echo "$(INDEXER_CURL) $@ $(CACERT_OPT) -f $$url"; \
-		if $(INDEXER_CURL) $@ $(CACERT_OPT) -f "$$url"; then \
+		echo "$(FETCH_CURL) $@ $(CACERT_OPT) -f $$url"; \
+		if $(FETCH_CURL) $@ $(CACERT_OPT) -f "$$url"; then \
 			success=1; \
 			break; \
 		fi; \
 	done; \
 	if [ $$success -eq 0 ]; then \
-		echo "ERROR: Failed to download $(notdir $@) from any reference" >&2; \
+		printf "\033[31mERROR: Failed to download %s from any reference\033[0m\n" "$(notdir $@)" >&2; \
 		exit 1; \
 	fi
 
@@ -694,50 +757,86 @@ $(INDEXER_TEMPLATES_SERVER_STREAMS:%=$(INDEXER_PLUGINS_DIR)/%): | $(INDEXER_PLUG
 $(INDEXER_PLUGINS_DIR)/%.json: | $(INDEXER_PLUGINS_DIR)
 	 @echo "[-] Downloading dependency $(notdir $@) ..."
 	 @success=0; \
-	for ref in $(INDEXER_PLUGIN_REFS_LIST); do \
+	for ref in $(GIT_REFS_LIST); do \
 		url="$(INDEXER_PLUGINS_BASE_URL)/$$ref/$(INDEXER_PLUGINS_STATES_PATH)/$(notdir $@)"; \
-		echo "$(INDEXER_CURL) $@ $(CACERT_OPT) -f $$url"; \
-		if $(INDEXER_CURL) $@ $(CACERT_OPT) -f "$$url"; then \
+		echo "$(FETCH_CURL) $@ $(CACERT_OPT) -f $$url"; \
+		if $(FETCH_CURL) $@ $(CACERT_OPT) -f "$$url"; then \
 			success=1; \
 			break; \
 		fi; \
 	done; \
 	if [ $$success -eq 0 ]; then \
-		echo "ERROR: Failed to download $(notdir $@) from any reference" >&2; \
+		printf "\033[31mERROR: Failed to download %s from any reference\033[0m\n" "$(notdir $@)" >&2; \
 		exit 1; \
 	fi
-	 @echo "[+] Dependency $(notdir $@) installed successfully"
+	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "$(notdir $@)"
 
 # WCS flat files directory
 $(WCS_FLAT_DIR):
-	mkdir -p $(WCS_FLAT_DIR)
+	@mkdir -p $(WCS_FLAT_DIR)
 
 # Rule for WCS flat consolidated YAML file
 $(WCS_FLAT_DIR)/wcs_flat.yml: | $(WCS_FLAT_DIR)
 	 @echo "[-] Downloading dependency $(notdir $@) ..."
 	 @success=0; \
-	for ref in $(INDEXER_PLUGIN_REFS_LIST); do \
+	for ref in $(GIT_REFS_LIST); do \
 		url="$(INDEXER_PLUGINS_BASE_URL)/$$ref/$(WCS_FLAT_STATELESS_PATH)/$(notdir $@)"; \
-		echo "$(INDEXER_CURL) $@ $(CACERT_OPT) -f $$url"; \
-		if $(INDEXER_CURL) $@ $(CACERT_OPT) -f "$$url"; then \
+		echo "$(FETCH_CURL) $@ $(CACERT_OPT) -f $$url"; \
+		if $(FETCH_CURL) $@ $(CACERT_OPT) -f "$$url"; then \
 			success=1; \
 			break; \
 		fi; \
 	done; \
 	if [ $$success -eq 0 ]; then \
-		echo "ERROR: Failed to download $(notdir $@) from any reference" >&2; \
+		printf "\033[31mERROR: Failed to download %s from any reference\033[0m\n" "$(notdir $@)" >&2; \
 		exit 1; \
 	fi
-	 @echo "[+] Dependency $(notdir $@) installed successfully"
+	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "$(notdir $@)"
+
+# Each database is checked against the md5 the manifest gives for its .gz. The manifest is written in the
+# layout installGeoIP (init/inst-functions.sh) reads, whatever layout it is served in, and reaches its
+# place last. `generated_at` is the integer of the top level. A run that fails removes what it wrote.
+$(GEO_DB_DIR)/manifest.json:
+	 @echo "[-] Downloading dependency geo_db ..."
+	 @mkdir -p $(GEO_DB_DIR); served=$@.tmp; success=0; \
+	field() { tr -d '[:space:]' < $$served | sed -n 's/.*"'"$$1"'":{[^}]*"'"$$2"'":"\([^"]*\)".*/\1/p'; }; \
+	if $(FETCH_CURL) $$served $(CACERT_OPT) "$(GEO_DB_MANIFEST_URL)" && \
+		generated=$$(tr -d '[:space:]' < $$served | sed -n -e ':a' -e 's/{[^{}]*}\(.\)/\1/' -e 'ta' -e 's/.*"generated_at":\([0-9][0-9]*\)[,}].*/\1/p') && \
+		[ -n "$$generated" ]; then \
+		success=1; \
+		for db in asn:ASN city:City; do \
+			gz=$(GEO_DB_DIR)/GeoLite2-$${db#*:}.mmdb.gz; \
+			$(POOL_CURL) $$gz $(CACERT_OPT) "$$(field $${db%:*} url)" && \
+			printf '%s  %s\n' "$$(field $${db%:*} md5)" "$$gz" | md5sum -c - >/dev/null 2>&1 && \
+			$(GUNZIP) -f $$gz || { success=0; break; }; \
+		done; \
+	fi; \
+	if [ $$success -eq 1 ]; then \
+		printf '{\n  "asn": {\n    "md5": "%s",\n    "url": "%s"\n  },\n  "city": {\n    "md5": "%s",\n    "url": "%s"\n  },\n  "generated_at": %s\n}\n' \
+			"$$(field asn md5)" "$$(field asn url)" "$$(field city md5)" "$$(field city url)" "$$generated" > $@.new && \
+		mv $@.new $@ || success=0; \
+	fi; \
+	rm -f $$served $@.new; \
+	if [ $$success -eq 0 ]; then \
+		rm -f $(GEO_DB_DIR)/GeoLite2-*; rmdir $(GEO_DB_DIR) 2>/dev/null; \
+		printf "\033[31mERROR: Failed to download geo_db from %s\033[0m\n" "$(GEO_DB_MANIFEST_URL)" >&2; \
+		exit 1; \
+	fi
+	@printf "\033[32m[+] Dependency %s installed successfully\033[0m\n" "geo_db"
 
 ####################
 #### Python ########
 ####################
 
+# cpython-recipe: begin
 WPYTHON_DIR := ${INSTALLDIR}/framework/python
 OPTIMIZE_CPYTHON?=no
 WPYTHON_TAR=cpython.tar.gz
 WLIBPYTHON=libpython3.12.so.1.0
+# The only run-time search path of the interpreter, libpython and the extension modules. It must be a
+# make variable: a shell variable referenced as $${...} in the recipe is expanded by make to nothing, and
+# an empty rpath element makes the loader search the current directory.
+WPYTHON_RPATH := -Wl,-rpath,'\$$\$$ORIGIN/../../../lib'
 
 ifneq (,$(filter ${OPTIMIZE_CPYTHON},YES yes y Y 1))
 CPYTHON_FLAGS=--enable-optimizations
@@ -751,20 +850,21 @@ ifeq (,${INSTALLDIR})
 endif
 
 ifeq (,$(wildcard ${EXTERNAL_CPYTHON}/python))
-	export WPATH_LIB="'\$$\$$ORIGIN/../../../lib'" && \
-	export LDFLAGS="-L${ROUTE_PATH}/build/lib -lwazuhext -Wl,-rpath,'${WPATH_LIB}'" && \
+	export LDFLAGS="-L${ROUTE_PATH}/build/lib -lwazuhext ${WPYTHON_RPATH}" && \
 	export LIBSQLITE3_CFLAGS="-I${ROUTE_PATH}/${EXTERNAL_SQLITE}" && \
-	export LIBSQLITE3_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext -Wl,-rpath,'${WPATH_LIB}'" && \
+	export LIBSQLITE3_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext ${WPYTHON_RPATH}" && \
 	export LIBFFI_CFLAGS="-I${ROUTE_PATH}/${EXTERNAL_LIBFFI}/include" && \
-	export LIBFFI_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext -Wl,-rpath,'${WPATH_LIB}'" && \
+	export LIBFFI_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext ${WPYTHON_RPATH}" && \
+	export ZLIB_CFLAGS="-I${ROUTE_PATH}/${EXTERNAL_ZLIB}" && \
+	export ZLIB_LIBS="-L${ROUTE_PATH}/build/lib -lwazuhext ${WPYTHON_RPATH}" && \
 	export CUSTOM_OPENSSL_INCLUDES="-I${ROUTE_PATH}/${EXTERNAL_OPENSSL}/include" && \
 	export CUSTOM_OPENSSL_LIBS="-lwazuhext" && \
-	export CUSTOM_OPENSSL_LDFLAGS="-L${ROUTE_PATH}/build/lib -Wl,-rpath,'${WPATH_LIB}'" && \
+	export CUSTOM_OPENSSL_LDFLAGS="-L${ROUTE_PATH}/build/lib ${WPYTHON_RPATH}" && \
 	export LD_LIBRARY_PATH=${ROUTE_PATH}/build/lib && \
 	cd ${EXTERNAL_CPYTHON} && \
 	./configure --prefix="${WPYTHON_DIR}" --libdir="${WPYTHON_DIR}/lib" --enable-shared \
 		--with-openssl="${ROUTE_PATH}/${EXTERNAL_OPENSSL}" \
-		LDFLAGS="-L${ROUTE_PATH}/build/lib -lwazuhext -Wl,-rpath,'\$$\$$ORIGIN/../../../lib',--disable-new-dtags" \
+		LDFLAGS="-L${ROUTE_PATH}/build/lib -lwazuhext ${WPYTHON_RPATH},--disable-new-dtags" \
 		CPPFLAGS="-I${ROUTE_PATH}/${EXTERNAL_OPENSSL}" $(CPYTHON_FLAGS) && ${MAKE}
 endif
 
@@ -783,9 +883,11 @@ python_dependencies := requirements.txt
 
 install_dependencies: install_python
 ifneq (,$(wildcard ${EXTERNAL_CPYTHON}))
-	${WPYTHON_DIR}/bin/python3 -m pip install --upgrade pip --index-url=file://${ROUTE_PATH}/${EXTERNAL_CPYTHON}/Dependencies/simple
-	LD_LIBRARY_PATH="${INSTALLDIR}/lib" LDFLAGS="-L${INSTALLDIR}/lib" ${WPYTHON_DIR}/bin/pip3 install -r ../framework/${python_dependencies}  --index-url=file://${ROUTE_PATH}/${EXTERNAL_CPYTHON}/Dependencies/simple
+	${WPYTHON_DIR}/bin/python3 -m pip install --upgrade pip --no-index --find-links=file://${ROUTE_PATH}/${EXTERNAL_CPYTHON}/Dependencies
+	LD_LIBRARY_PATH="${INSTALLDIR}/lib" LDFLAGS="-L${INSTALLDIR}/lib" ${WPYTHON_DIR}/bin/pip3 install -r ../framework/${python_dependencies}  --no-index --find-links=file://${ROUTE_PATH}/${EXTERNAL_CPYTHON}/Dependencies
 endif
+
+# cpython-recipe: end
 
 install_framework: install_python
 	cd ../framework && ${WPYTHON_DIR}/bin/python3 -m pip install . --use-pep517 --prefix=${WPYTHON_DIR} && rm -rf build/
@@ -828,14 +930,12 @@ ifneq ($(wildcard external/*/*),)
 	rm -rf ${EXTERNAL_LUA}install/*
 	-cd ${EXTERNAL_DBUS} && test -f configure && ${MAKE} distclean 2>/dev/null || true
 	-cd ${EXTERNAL_LIBDB} && ${MAKE} realclean 2>/dev/null || true
-	-cd ${EXTERNAL_LIBARCHIVE} && ${MAKE} clean 2>/dev/null || true
 	-cd ${EXTERNAL_JEMALLOC} && ${MAKE} clean 2>/dev/null || true
 # CMake-based dependencies - remove build directories only
 	rm -rf $(EXTERNAL_GOOGLE_TEST)lib $(EXTERNAL_GOOGLE_TEST)build
 	rm -rf $(EXTERNAL_GOOGLE_BENCHMARK)build
 	rm -rf $(EXTERNAL_ROCKSDB)build
 	rm -rf $(EXTERNAL_SIMDJSON)build
-	rm -rf $(EXTERNAL_LIBBPF)build
 	rm -rf $(EXTERNAL_FLATBUFFERS)build
 	rm -rf $(EXTERNAL_FMT)build
 	rm -rf $(EXTERNAL_SPDLOG)build
@@ -846,9 +946,11 @@ ifneq ($(wildcard external/*/*),)
 	rm -rf $(EXTERNAL_MAXMINDDB)build
 	rm -rf $(EXTERNAL_RE2)build
 	rm -rf $(EXTERNAL_PROTOBUF)build
-	rm -rf $(EXTERNAL_LZMA)build
 	rm -rf $(EXTERNAL_POPT)build
 	rm -rf $(EXTERNAL_RPM)builddir
+	rm -rf $(EXTERNAL_LLHTTP)build
+	rm -rf external/zstd/build/cmake-build*
+	rm -rf ${EXTERNAL_DBUS}lib
 # Manually-compiled dependencies - remove object files and build artifacts
 	rm -f $(EXTERNAL_JSON)*.o $(EXTERNAL_JSON)*.a
 	rm -f $(EXTERNAL_SQLITE)*.o $(EXTERNAL_SQLITE)*.a
@@ -884,6 +986,7 @@ clean-internals:
 	rm -f wazuh_modules/syscollector/include/*_generated.h
 	rm -f wazuh_modules/vulnerability_scanner/include/*_generated.h
 	rm -f wazuh_modules/vulnerability_scanner/include/*_schema.h
+	rm -rf wazuh_modules/vulnerability_scanner/include/*_generated.h
 # Selinux
 	rm -f selinux/wazuh.mod
 	rm -f selinux/wazuh.pp

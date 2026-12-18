@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * July 6, 2026.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -10,12 +9,14 @@
  */
 
 #include <algorithm>
+#include <optional>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include "gtest/gtest.h"
 #include "packages/appxWindowsWrapper.h"
+#include "sysInfoWin_test.h"
 
 /*
  * In-memory registry replacement for AppxWindowsWrapper tests.
@@ -151,12 +152,34 @@ struct FakeExeVersionReader
 
 std::map<std::string, std::string> FakeExeVersionReader::versions;
 
+/*
+ * In-memory replacement of AppxDirectorySize: maps a package root folder to the size its walk
+ * would establish, and counts the walks. A folder not in the map cannot be measured.
+ */
+struct FakeDirectorySize
+{
+    static std::map<std::string, std::uintmax_t> sizes;
+    static int walks;
+
+    static std::optional<std::uintmax_t> measure(const std::string& path)
+    {
+        ++walks;
+        const auto it { sizes.find(path) };
+        return it == sizes.end() ? std::nullopt : std::optional<std::uintmax_t> { it->second };
+    }
+};
+
+std::map<std::string, std::uintmax_t> FakeDirectorySize::sizes;
+int FakeDirectorySize::walks { 0 };
+
 constexpr auto TEST_USER_SID { "S-1-5-21-1111111111-2222222222-3333333333-1001" };
 constexpr auto TEST_STORE_REGISTRY { "SOFTWARE\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Packages" };
 constexpr auto TEST_CLASSES_REGISTRY { "SOFTWARE\\Classes" };
+constexpr auto TEST_FAMILIES_REGISTRY { "SOFTWARE\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository\\Families" };
 constexpr auto TEST_CACHE_REGISTRY { "SOFTWARE\\Classes\\Local Settings\\MrtCache" };
+constexpr auto TEST_CLASSES_ROOT { "S-1-5-21-1111111111-2222222222-3333333333-1001\\SOFTWARE\\Classes" };
 
-using TestAppxWrapper = TAppxWindowsWrapper<FakeRegistry, FakeExeVersionReader>;
+using TestAppxWrapper = TAppxWindowsWrapper<FakeRegistry, FakeExeVersionReader, FakeDirectorySize>;
 
 class SysInfoWinAppxTest : public ::testing::Test
 {
@@ -165,6 +188,8 @@ class SysInfoWinAppxTest : public ::testing::Test
         {
             FakeRegistry::data.clear();
             FakeExeVersionReader::versions.clear();
+            FakeDirectorySize::sizes.clear();
+            FakeDirectorySize::walks = 0;
         }
 
         std::string packagePath(const std::string& packageFullName) const
@@ -203,11 +228,64 @@ class SysInfoWinAppxTest : public ::testing::Test
 
 constexpr auto PYTHON_PACKAGE { "PythonSoftwareFoundation.Python.3.13_3.13.3824.0_x64__qbz5n2kfra8p0" };
 
+constexpr auto PYTHON_PACKAGE_ROOT { "C:\\Program Files\\WindowsApps\\PythonSoftwareFoundation.Python.3.13_3.13.3824.0_x64__qbz5n2kfra8p0" };
+
+TEST_F(SysInfoWinAppxTest, SizeIsTheMeasuredPackageRootFolder)
+{
+    loadPythonStorePackage(PYTHON_PACKAGE, true);
+    FakeDirectorySize::sizes[PYTHON_PACKAGE_ROOT] = 123456;
+
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, PYTHON_PACKAGE, {});
+
+    EXPECT_EQ(wrapper.size(), 123456);
+}
+
+TEST_F(SysInfoWinAppxTest, SizeIsUnknownRatherThanZero)
+{
+    loadPythonStorePackage(PYTHON_PACKAGE, true);
+
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, PYTHON_PACKAGE, {});
+
+    // The walk could not establish a size. Reporting 0 would be indistinguishable from a
+    // package that genuinely occupies nothing, and would overwrite a previously known size.
+    EXPECT_EQ(wrapper.size(), std::nullopt);
+    EXPECT_NE(wrapper.size(), 0);
+}
+
+TEST_F(SysInfoWinAppxTest, EmptyPackageRootFolderSizeIsUnknown)
+{
+    loadPythonStorePackage(PYTHON_PACKAGE, true);
+    FakeDirectorySize::sizes[PYTHON_PACKAGE_ROOT] = 0;
+
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, PYTHON_PACKAGE, {});
+
+    EXPECT_EQ(wrapper.size(), std::nullopt);
+}
+
+TEST_F(SysInfoWinAppxTest, PackageSharedByUsersIsWalkedOnce)
+{
+    constexpr auto OTHER_USER_SID { "S-1-5-21-1111111111-2222222222-3333333333-1002" };
+    loadPythonStorePackage(PYTHON_PACKAGE, true);
+    const auto root { packagePath(PYTHON_PACKAGE) };
+    const auto otherRoot { std::string{ OTHER_USER_SID } + "\\" + TEST_STORE_REGISTRY + "\\" + PYTHON_PACKAGE };
+    FakeRegistry::data[otherRoot] = FakeRegistry::data[root];
+    FakeRegistry::data[otherRoot + "\\Python\\Capabilities"] = FakeRegistry::data[root + "\\Python\\Capabilities"];
+    FakeDirectorySize::sizes[PYTHON_PACKAGE_ROOT] = 123456;
+
+    AppxSizeCache cache;
+    TestAppxWrapper first(HKEY_USERS, TEST_CLASSES_ROOT, PYTHON_PACKAGE, {}, &cache);
+    TestAppxWrapper second(HKEY_USERS, std::string{ OTHER_USER_SID } + "\\" + TEST_CLASSES_REGISTRY, PYTHON_PACKAGE, {}, &cache);
+
+    EXPECT_EQ(first.size(), 123456);
+    EXPECT_EQ(second.size(), 123456);
+    EXPECT_EQ(FakeDirectorySize::walks, 1);
+}
+
 TEST_F(SysInfoWinAppxTest, MultiApplicationPackageUsesDisplayName)
 {
     loadPythonStorePackage(PYTHON_PACKAGE, true);
 
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, PYTHON_PACKAGE, {});
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, PYTHON_PACKAGE, {});
 
     EXPECT_EQ("Python 3.13", wrapper.name());
     EXPECT_EQ("3.13.3824.0", wrapper.version());
@@ -221,7 +299,7 @@ TEST_F(SysInfoWinAppxTest, FallbackToFirstApplicationNameWithoutDisplayName)
 {
     loadPythonStorePackage(PYTHON_PACKAGE, false);
 
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, PYTHON_PACKAGE, {});
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, PYTHON_PACKAGE, {});
 
     // Legacy behavior: without DisplayName the first sub-application found is reported.
     EXPECT_EQ("pip (Python 3.13)", wrapper.name());
@@ -236,10 +314,27 @@ TEST_F(SysInfoWinAppxTest, SingleApplicationPackageKeepsItsName)
     FakeRegistry::data[root].strings["DisplayName"] = "Microsoft Edge";
     FakeRegistry::data[root + "\\Msedge\\Capabilities"].strings["ApplicationName"] = "Microsoft Edge";
 
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, edgePackage, {});
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, edgePackage, {});
 
     EXPECT_EQ("Microsoft Edge", wrapper.name());
     EXPECT_EQ("120.0.2210.91", wrapper.version());
+}
+
+TEST_F(SysInfoWinAppxTest, InstallTimeIsReportedInUTC)
+{
+    constexpr auto edgePackage { "Microsoft.MicrosoftEdge.Stable_120.0.2210.91_x64__8wekyb3d8bbwe" };
+    const auto root { packagePath(edgePackage) };
+
+    FakeRegistry::data[root].strings["DisplayName"] = "Microsoft Edge";
+    FakeRegistry::data[root + "\\Msedge\\Capabilities"].strings["ApplicationName"] = "Microsoft Edge";
+    // FILETIME of 2026-10-23T18:02:28Z
+    FakeRegistry::data[std::string{ TEST_USER_SID } + "\\" + TEST_FAMILIES_REGISTRY + "\\Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe\\" + edgePackage]
+    .qwords["InstallTime"] = 134372521480000000ULL;
+
+    const ScopedTimezone timezone { "JST-9" };
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, edgePackage, {});
+
+    EXPECT_EQ("2026-10-23T18:02:28.000Z", wrapper.install_time());
 }
 
 TEST_F(SysInfoWinAppxTest, LocalizedDisplayNameResolvedFromCacheRegistry)
@@ -254,7 +349,7 @@ TEST_F(SysInfoWinAppxTest, LocalizedDisplayNameResolvedFromCacheRegistry)
     FakeRegistry::data[root + "\\App\\Capabilities"].strings["ApplicationName"] = resourceKey;
     FakeRegistry::data[std::string{ TEST_USER_SID } + "\\" + TEST_CACHE_REGISTRY + "\\" + cacheFolder].strings[resourceKey] = "Calculator";
 
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, calculatorPackage, { cacheFolder });
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, calculatorPackage, { cacheFolder });
 
     EXPECT_EQ("Calculator", wrapper.name());
 }
@@ -268,7 +363,7 @@ TEST_F(SysInfoWinAppxTest, UnresolvedLocalizedDisplayNameFallsBackToCapabilities
     FakeRegistry::data[root].strings["DisplayName"] = "@{Microsoft.Windows.Photos?ms-resource://AppName}";
     FakeRegistry::data[root + "\\App\\Capabilities"].strings["ApplicationName"] = "Microsoft Photos";
 
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, photosPackage, {});
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, photosPackage, {});
 
     EXPECT_EQ("Microsoft Photos", wrapper.name());
 }
@@ -283,7 +378,7 @@ TEST_F(SysInfoWinAppxTest, RawMsResourceDisplayNameFallsBackToCapabilities)
     FakeRegistry::data[root].strings["DisplayName"] = "ms-resource:AppStoreName";
     FakeRegistry::data[root + "\\App\\Capabilities"].strings["ApplicationName"] = "Calculadora";
 
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, calculatorPackage, {});
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, calculatorPackage, {});
 
     EXPECT_EQ("Calculadora", wrapper.name());
 }
@@ -299,7 +394,7 @@ TEST_F(SysInfoWinAppxTest, CacheRegistryErrorFallsBackToCapabilities)
 
     // The cache folder matches the package but its MrtCache key is unreadable: the
     // resulting registry error must not prevent the ApplicationName fallback.
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, notesPackage, { "Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe" });
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, notesPackage, { "Microsoft.MicrosoftStickyNotes_8wekyb3d8bbwe" });
 
     EXPECT_EQ("Sticky Notes", wrapper.name());
 }
@@ -312,7 +407,7 @@ TEST_F(SysInfoWinAppxTest, PythonVersionEnrichedFromInterpreterExecutable)
     // where the MSIX revision of the same package is 3.13.3824.0.
     FakeExeVersionReader::versions[std::string{ "C:\\Program Files\\WindowsApps\\" } + PYTHON_PACKAGE + "\\python.exe"] = "3.13.14";
 
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, PYTHON_PACKAGE, {});
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, PYTHON_PACKAGE, {});
 
     EXPECT_EQ("Python 3.13", wrapper.name());
     EXPECT_EQ("3.13.14", wrapper.version());
@@ -323,9 +418,37 @@ TEST_F(SysInfoWinAppxTest, PythonWithoutReadableExecutableKeepsMsixVersion)
     loadPythonStorePackage(PYTHON_PACKAGE, true);
 
     // python.exe missing or without VERSIONINFO: keep the MSIX package revision.
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, PYTHON_PACKAGE, {});
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, PYTHON_PACKAGE, {});
 
     EXPECT_EQ("3.13.3824.0", wrapper.version());
+}
+
+TEST_F(SysInfoWinAppxTest, PythonOnNetworkPathNeverOpensExecutable)
+{
+    loadPythonStorePackage(PYTHON_PACKAGE, true);
+
+    const std::string networkRoot { std::string{ "\\\\10.0.0.5\\s\\C:\\Program Files\\WindowsApps\\" } + PYTHON_PACKAGE };
+    FakeRegistry::data[packagePath(PYTHON_PACKAGE)].strings["PackageRootFolder"] = networkRoot;
+    FakeExeVersionReader::versions[networkRoot + "\\python.exe"] = "9.9.9";
+
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, PYTHON_PACKAGE, {});
+
+    EXPECT_EQ("3.13.3824.0", wrapper.version());
+}
+
+TEST_F(SysInfoWinAppxTest, PackageOnNetworkPathIsNeverWalked)
+{
+    loadPythonStorePackage(PYTHON_PACKAGE, true);
+
+    // Contains the WindowsApps text, so it passes the substring check, but it is a network share
+    const std::string networkRoot { std::string{ "\\\\10.0.0.5\\s\\C:\\Program Files\\WindowsApps\\" } + PYTHON_PACKAGE };
+    FakeRegistry::data[packagePath(PYTHON_PACKAGE)].strings["PackageRootFolder"] = networkRoot;
+    FakeDirectorySize::sizes[networkRoot] = 123456;
+
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, PYTHON_PACKAGE, {});
+
+    EXPECT_EQ(wrapper.size(), std::nullopt);
+    EXPECT_EQ(FakeDirectorySize::walks, 0);
 }
 
 TEST_F(SysInfoWinAppxTest, NonPythonPackageNeverUsesExecutableVersion)
@@ -341,7 +464,7 @@ TEST_F(SysInfoWinAppxTest, NonPythonPackageNeverUsesExecutableVersion)
     // version: bundled executables often publish bogus VERSIONINFO values.
     FakeExeVersionReader::versions[std::string{ "C:\\Program Files\\WindowsApps\\" } + edgePackage + "\\python.exe"] = "9.9.9";
 
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, edgePackage, {});
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, edgePackage, {});
 
     EXPECT_EQ("120.0.2210.91", wrapper.version());
 }
@@ -355,11 +478,13 @@ TEST_F(SysInfoWinAppxTest, PackageOutsideStoreDatabaseIsDiscarded)
     FakeRegistry::data[root].strings["DisplayName"] = "Stray App";
     FakeRegistry::data[root + "\\App\\Capabilities"].strings["ApplicationName"] = "Stray App";
 
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, strayPackage, {});
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, strayPackage, {});
 
     EXPECT_TRUE(wrapper.name().empty());
     EXPECT_TRUE(wrapper.version().empty());
     EXPECT_TRUE(wrapper.location().empty());
+    // A package that is not reported is not worth walking
+    EXPECT_EQ(FakeDirectorySize::walks, 0);
 }
 
 TEST_F(SysInfoWinAppxTest, MalformedPackageNameIsDiscarded)
@@ -370,8 +495,33 @@ TEST_F(SysInfoWinAppxTest, MalformedPackageNameIsDiscarded)
     FakeRegistry::data[root].strings["DisplayName"] = "Whatever";
     FakeRegistry::data[root + "\\App\\Capabilities"].strings["ApplicationName"] = "Whatever";
 
-    TestAppxWrapper wrapper(HKEY_USERS, TEST_USER_SID, malformedPackage, {});
+    TestAppxWrapper wrapper(HKEY_USERS, TEST_CLASSES_ROOT, malformedPackage, {});
 
     EXPECT_TRUE(wrapper.name().empty());
     EXPECT_TRUE(wrapper.version().empty());
+}
+
+TEST_F(SysInfoWinAppxTest, PackageFromMountedClassesHive)
+{
+    /*
+     * The classes hive of a profile with no session is mounted on its own, so the keys are
+     * relative to the hive root instead of <sid>\SOFTWARE\Classes.
+     */
+    constexpr auto calculatorPackage { "Microsoft.WindowsCalculator_11.2401.0.0_x64__8wekyb3d8bbwe" };
+    constexpr auto resourceKey { "@{Microsoft.WindowsCalculator?ms-resource://AppName}" };
+    constexpr auto cacheFolder { "Microsoft.WindowsCalculator_8wekyb3d8bbwe" };
+    const std::string root { std::string{ APPLICATION_STORE_REGISTRY } + "\\" + calculatorPackage };
+
+    FakeRegistry::data[root].strings["PackageRootFolder"] = std::string{ "C:\\Program Files\\WindowsApps\\" } + calculatorPackage;
+    FakeRegistry::data[root].strings["DisplayName"] = resourceKey;
+    FakeRegistry::data[root + "\\App\\Capabilities\\FileAssociations"].strings[".calc"] = "AppX.calculator";
+    FakeRegistry::data["AppX.calculator\\Application"].strings["ApplicationCompany"] = "Microsoft Corporation";
+    FakeRegistry::data[std::string{ CACHE_NAME_REGISTRY } + "\\" + cacheFolder].strings[resourceKey] = "Calculator";
+
+    TestAppxWrapper wrapper(nullptr, "", calculatorPackage, { cacheFolder });
+
+    EXPECT_EQ("Calculator", wrapper.name());
+    EXPECT_EQ("11.2401.0.0", wrapper.version());
+    EXPECT_EQ("Microsoft Corporation", wrapper.vendor());
+    EXPECT_EQ(std::string{ "C:\\Program Files\\WindowsApps\\" } + calculatorPackage, wrapper.location());
 }

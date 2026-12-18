@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -24,6 +24,13 @@ int __wrap_wnotify_modify(wnotify_t * notify, int fd, const woperation_t op) {
 }
 
 int __wrap_wnotify_add(wnotify_t * notify, int fd, const woperation_t op) {
+    check_expected_ptr(notify);
+    check_expected(fd);
+    check_expected(op);
+    return mock();
+}
+
+int __wrap_wnotify_delete(wnotify_t * notify, int fd, const woperation_t op) {
     check_expected_ptr(notify);
     check_expected(fd);
     check_expected(op);

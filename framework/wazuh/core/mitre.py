@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GP
 
@@ -29,6 +29,9 @@ SELECT_FIELDS_REFERENCES = ['url', 'description', 'source', 'external_id']
 
 # Extra fields from references
 EXTRA_FIELDS = {'url', 'source', 'external_id'}
+
+# Fields stored as SQLAlchemy Boolean columns, which SQLite returns as 0 or 1. `q` compares them as booleans.
+BOOLEAN_FIELDS = frozenset({'deprecated', 'network_requirements', 'remote_support'})
 
 # Table name and keys
 DEFAULT_PK = 'id'
@@ -943,4 +946,5 @@ def get_results_with_select(mitre_class: callable, filters: str, select: list, o
                          sort_ascending=sort_ascending, offset=offset, limit=limit, q=q,
                          allowed_sort_fields=fields_info['allowed_fields'],
                          allowed_select_fields=fields_info['allowed_fields'],
-                         required_fields=fields_info['min_select_fields'], distinct=distinct)
+                         required_fields=fields_info['min_select_fields'], distinct=distinct,
+                         boolean_fields=BOOLEAN_FIELDS, nullable_fields=fields_info['allowed_fields'])

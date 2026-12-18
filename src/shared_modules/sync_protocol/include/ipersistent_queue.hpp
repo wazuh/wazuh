@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -11,6 +11,7 @@
 
 #include "agent_sync_protocol_c_interface_types.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <optional>
@@ -28,7 +29,6 @@ enum class Operation : int
 /// @brief Defines the type of synchronization mode.
 enum class Mode : int
 {
-    FULL  = MODE_FULL,               ///< Full synchronization mode.
     DELTA = MODE_DELTA,              ///< Delta synchronization mode.
     CHECK = MODE_CHECK,              ///< Integrity check mode.
     METADATA_DELTA = MODE_METADATA_DELTA, ///< Metadata delta synchronization mode.
@@ -73,6 +73,16 @@ struct PersistedData
     bool is_data_context = false;
 };
 
+/// @brief Progress of an unconfirmed checksum mismatch for one index, kept across restarts.
+struct IntegrityProgress
+{
+    /// @brief Checksum mismatches (409) the manager has reported in a row.
+    unsigned int mismatches{};
+
+    /// @brief When the last of them was reported, in milliseconds since the epoch.
+    int64_t lastMismatchMs{};
+};
+
 /// @brief Interface for persistent message queues.
 ///
 /// This abstraction allows storing, retrieving, and deleting messages
@@ -100,9 +110,10 @@ class IPersistentQueue
                             uint64_t version,
                             bool isDataContext = false) = 0;
 
-        /// @brief Fetches a batch of pending messages and marks them for synchronization.
+        /// @brief Fetches a batch of pending messages up to a byte budget and marks them for synchronization.
+        /// @param maxBytes Maximum estimated payload size to collect. 0 means no byte cap.
         /// @return A vector of messages now marked as SYNCING.
-        virtual std::vector<PersistedData> fetchAndMarkForSync() = 0;
+        virtual std::vector<PersistedData> fetchAndMarkForSync(size_t maxBytes = 0) = 0;
 
         /// @brief Fetches pending DataValue items without marking them for sync.
         /// @param onlyDataValues If true, only returns items with is_data_context=false
@@ -113,6 +124,8 @@ class IPersistentQueue
         virtual void clearSyncedItems() = 0;
 
         /// @brief Resets items that failed to synchronize.
+        /// The manager may have applied them, so they are no longer treated as new: a later
+        /// DELETE of them is sent instead of coalesced away.
         virtual void resetSyncingItems() = 0;
 
         /// @brief Clears all items belonging to a specific index.
@@ -125,4 +138,18 @@ class IPersistentQueue
         /// @brief Deletes the database file.
         /// This method closes the database connection and removes the database file from disk.
         virtual void deleteDatabase() = 0;
+
+        /// @brief Returns the stored checksum mismatch progress of an index.
+        /// @param index The index to look up.
+        /// @return The progress, or std::nullopt if none is stored.
+        virtual std::optional<IntegrityProgress> getIntegrityProgress(const std::string& index) = 0;
+
+        /// @brief Stores the checksum mismatch progress of an index, replacing any previous one.
+        /// @param index The index the progress belongs to.
+        /// @param progress The progress to store.
+        virtual void setIntegrityProgress(const std::string& index, const IntegrityProgress& progress) = 0;
+
+        /// @brief Removes the checksum mismatch progress of an index, if any.
+        /// @param index The index whose progress is removed.
+        virtual void clearIntegrityProgress(const std::string& index) = 0;
 };

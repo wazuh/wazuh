@@ -1,6 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
- * April 15, 2019.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -26,7 +25,6 @@ typedef enum agent_status_code_t
     ERR_VERSION_RECV,    ///< Error retrieving version
     HC_SHUTDOWN_RECV,    ///< Shutdown message received
     NO_KEEPALIVE,        ///< Disconnected because no keepalive received
-    RESET_BY_MANAGER,    ///< Connection reset by manager
 } agent_status_code_t;
 
 /// OS information data structure
@@ -49,11 +47,9 @@ typedef struct agent_info_data
     os_data* osd;
     char* version;
     char* merged_sum;
-    char* node_name;
     char* agent_ip;
     char* connection_status;
     char* sync_status;
-    char* group_config_status;
     agent_status_code_t status_code;
 } agent_info_data;
 
@@ -96,10 +92,47 @@ typedef enum wdbc_result
 
 extern const char* WDBC_RESULT[];
 
+/**
+ * @brief Log a failure to reach or be answered by wazuh-db at the right severity.
+ *
+ * ERROR, unless this daemon has already taken its termination signal (w_shutdown_requested): then
+ * debug. wazuh-server.sh signals every daemon in one pass and wazuh-db exits in milliseconds, so a
+ * thread that queries it while its own daemon runs the exit handlers -- remoted refreshing its group
+ * list, or saving a keepalive -- sees it close under it on a clean stop. Outside a shutdown the same
+ * failure is the fault it always was. For the client's own lines and for the helper that logs on top
+ * of them, so that the message does not just move one layer up.
+ */
+#define wdbc_fail(...) \
+    do { \
+        if (w_shutdown_requested()) { \
+            mdebug1(__VA_ARGS__); \
+        } else { \
+            merror(__VA_ARGS__); \
+        } \
+    } while (0)
+
 int wdbc_connect();
 int wdbc_connect_with_attempts(int max_attempts);
 int wdbc_query(const int sock, const char* query, char* response, const int len);
 int wdbc_query_ex(int* sock, const char* query, char* response, const int len);
+
+/**
+ * @brief Check connection to Wazuh-DB, send a query and store the response, under a deadline.
+ *
+ * Same contract as wdbc_query_ex(), which is this function with a zero timeout, except that a
+ * positive timeout puts SO_SNDTIMEO and SO_RCVTIMEO on the socket and skips the connect retry
+ * ladder. A stalled wazuh-db then surfaces as -1 with EAGAIN instead of hanging the caller.
+ *
+ * @param[in] sock Pointer to the client socket descriptor.
+ * @param[in] query Query to be sent to Wazuh-DB.
+ * @param[out] response Char pointer where the response from Wazuh-DB will be stored.
+ * @param[in] len Length of the response param.
+ * @param[in] timeout Send and receive deadline in seconds, or 0 to wait indefinitely.
+ * @retval -2 Error in the communication.
+ * @retval -1 Error in the response from socket.
+ * @retval 0 Success.
+ */
+int wdbc_query_ex_timeout(int* sock, const char* query, char* response, const int len, int timeout);
 int wdbc_parse_result(char* result, char** payload);
 cJSON* wdbc_query_parse_json(int* sock, const char* query, char* response, const int len);
 wdbc_result wdbc_query_parse(int* sock, const char* query, char* response, const int len, char** payload);

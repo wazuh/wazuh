@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -18,6 +18,7 @@ from api.validator import (
     _sort_param,
     _timeframe_type,
     allowed_fields,
+    format_agent_id,
     is_safe_path,
     _wazuh_version,
     _symbols_alphanumeric_param,
@@ -68,7 +69,7 @@ from wazuh import WazuhError
         ("sort param-", _sort_param),
         ("search param3", _search_param),
         # paths
-        ("/var/wazuh-manager/etc/internal_options", _paths),
+        ("/etc/wazuh-manager/internal_options", _paths),
         ("correct.wpk", _wpk_path),
         # version
         ("v4.4.0", _wazuh_version),
@@ -91,6 +92,10 @@ def test_validation_check_exp_ok(exp, regex_name):
         ("543a", _numbers),
         ("number", _numbers_or_all),
         ("2380234all", _numbers_or_all),
+        ("5\n", _numbers),
+        ("all\n", _numbers_or_all),
+        ("\u0665", _numbers),
+        ("\uff15", _numbers_or_all),
         # names
         ("alphanumeric1_$param2", _alphanumeric_param),
         ("all", _group_names),
@@ -104,9 +109,14 @@ def test_validation_check_exp_ok(exp, regex_name):
         # query parameters
         ("sort param@", _sort_param),
         ("search param;", _search_param),
+        ("search\r\nX:1", _search_param),
+        ("search\n", _search_param),
+        ("search\x00x", _search_param),
         # hashes
         ("$$d909c290d0fb1ca068ffaddf22cbd0", _hashes),
         ("449e3b6ffd9b484c5c645321edd4d61$", _wazuh_key),
+        ("\u0664" * 32, _hashes),
+        ("449e3b6ffd9b484c5c645321edd4d610\n", _wazuh_key),
         # date
         ("2021-13-28", _iso8601_date),
         ("2021-10-35", _iso8601_date),
@@ -114,8 +124,9 @@ def test_validation_check_exp_ok(exp, regex_name):
         # time
         ("1j", _timeframe_type),
         ("12x", _timeframe_type),
+        ("\u0661d", _timeframe_type),
         # paths
-        ("/var/wazuh-manager/etc/internal_options$", _paths),
+        ("/etc/wazuh-manager/internal_options$", _paths),
         ("incorrect.txt", _wpk_path),
         (".wpk", _wpk_path),
         # version
@@ -123,6 +134,7 @@ def test_validation_check_exp_ok(exp, regex_name):
         ("4.4", _wazuh_version),
         ("wazuh 4.4", _wazuh_version),
         ("wazuh v4.4", _wazuh_version),
+        ("4.4.\u0660", _wazuh_version),
         # miscellaneous
         ("aDhjasdh3=", _base64),
     ],
@@ -146,15 +158,41 @@ def test_is_safe_path():
     assert not is_safe_path("/api/configuration/api.yaml", basedir="non-existent", relative=False)
     assert not is_safe_path("/..")
     assert not is_safe_path("\\..")
+    # A NUL byte is refused, never raised from os.path.realpath() (a 500 instead of a 400).
+    assert not is_safe_path("\0")
+    assert not is_safe_path("a\0.wpk", relative=False)
+    assert not is_safe_path("/var/a\0.wpk", relative=False)
+
+
+@pytest.mark.parametrize("value", [None, 123, ["1"], {"id": "1"}])
+def test_format_agent_id_rejects_non_string(value):
+    """format_agent_id() must reject a non-string value instead of raising."""
+    assert format_agent_id(value) is False
+
+
+@pytest.mark.parametrize("value, expected", [("1" * 5000, False), ("0" * 5000 + "1", False),
+                                             ("0" * 31 + "1", True), ("0" * 32 + "1", False)])
+def test_format_agent_id_bounds_long_digit_strings(value, expected):
+    """format_agent_id() refuses an id longer than 32 characters, leading zeros included, instead of raising."""
+    assert format_agent_id(value) is expected
+
 
 @pytest.mark.parametrize(
     "value, format",
     [
         ("test.33alphanumeric:", "alphanumeric"),
+        ("192.168.1.10", "ip_filter"),
+        ("192.168.1.0/24", "ip_filter"),
+        ("fd00:abcd::1", "ip_filter"),
+        ("fd00:abcd::/64", "ip_filter"),
+        ("any", "ip_filter"),
         ("cGVwZQ==", "base64"),
         ("AB0264EA00FD9BCDCF1A5B88BC1BDEA4", "hash"),
         ("file_test-33.xml", "names"),
         ("651403650840", "numbers"),
+        ("001", "agent_id"),
+        ("9999999", "agent_id"),
+        ("09999999", "agent_id"),
         ("/var/wazuh/test", "path"),
         ("test,.", "search"),
         ("+field", "sort"),
@@ -162,7 +200,7 @@ def test_is_safe_path():
         ("7d", "timeframe"),
         ("1s", "timeframe"),
         ("7m", "timeframe"),
-        ("asdfASD0101", "wazuh_key"),
+        ("abcdef0123", "wazuh_key"),
         ("2019-02-26", "date"),
         ("2020-06-24T17:02:53Z", "date-time"),
         ("group_name.test", "group_names"),
@@ -184,17 +222,38 @@ def test_validation_json_ok(value, format):
     "value, format",
     [
         ("~test.33alphanumeric:", "alphanumeric"),
+        ("10.0.0.0/24;", "ip_filter"),
+        ("10.0.0.*", "ip_filter"),
         ("cGVwZQ===", "base64"),
         ("AB0264EA00FD9BCDCF1A5B88BC1BDEA4.", "hash"),
         ("../../file_test-33.xml", "names"),
         ("a651403650840", "numbers"),
+        ("0", "agent_id"),
+        ("000", "agent_id"),
+        # Above the 7-digit bound: an insert up to 99999999 could leave no automatic id the agent accepts
+        ("10000000", "agent_id"),
+        ("99999999", "agent_id"),
+        ("100000000", "agent_id"),
+        ("2147483647", "agent_id"),
+        ("2147483648", "agent_id"),
+        ("4294967296", "agent_id"),
         ("!/var/wazuh/test", "path"),
+        # NUL bytes: wpk_repo and upgrade_custom's file_path
+        ("\0", "path"),
+        ("a\0b", "path"),
+        ("packages.wazuh.com\0", "path"),
+        ("\0", "wpk_path"),
+        ("a\0.wpk", "wpk_path"),
+        ("/var/a\0.wpk", "wpk_path"),
         ("test,.&", "search"),
         ("+field&", "sort"),
         ("-field;+field.subfield", "sort"),
         ("7a", "timeframe"),
         ("s1", "timeframe"),
         ("asdfASD0101!", "wazuh_key"),
+        # alphanumeric but not hex (#38582 follow-up: keys accepted by the API must decode as hex)
+        ("asdfASD0101", "wazuh_key"),
+        ("g" * 64, "wazuh_key"),
         ("2019-02-26-test", "date"),
         ("2020-06-24 17:02:53.034374", "date-time"),
         ("group_name.test ", "group_names"),

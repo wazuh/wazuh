@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * October 26, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -29,6 +28,7 @@ class INetworkInterfaceWrapper
         virtual std::string netmaskV6() const = 0;
         virtual std::string broadcastV6() const = 0;
         virtual std::string gateway() const = 0;
+        virtual std::string gatewayV6() const = 0;
         virtual std::string metrics() const = 0;
         virtual std::string metricsV6() const = 0;
         virtual uint32_t dhcp() const = 0;

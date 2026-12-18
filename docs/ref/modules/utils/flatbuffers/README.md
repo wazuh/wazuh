@@ -1,69 +1,50 @@
-# Flatbuffers
+# FlatBuffers
 
-FlatBuffers is a high-performance serialization library used throughout Wazuh for efficient data exchange between components. It enables zero-copy deserialization and provides direct access to data without unpacking or parsing overhead.
+[FlatBuffers](https://flatbuffers.dev/) is the binary serialization format two manager
+modules use: the inventory synchronization wire protocol between agents and the
+[Inventory Sync Server](../../inventory-sync-server/README.md), and the
+[Vulnerability Scanner](../../vulnerability-scanner/README.md)'s local feed database. A
+reader accesses fields in place, without unpacking the buffer first.
 
-## Usage in Wazuh
+## Schemas on the manager
 
-### Inventory Sync Module
+| Schema (`.fbs`) | Location | Used by | For |
+|---|---|---|---|
+| `inventorySync.fbs` | `src/shared_modules/utils/flatbuffers/schemas/` | Inventory Sync Server (decodes); the agents' [sync protocol](../sync-protocol/README.md) (encodes); Vulnerability Scanner (its `Mode`/`Option` enums in the scan context) | The synchronization session on the wire |
+| `cve5.fbs`, `packageTranslation.fbs`, `vulnerabilityCandidate.fbs`, `vulnerabilityDescription.fbs`, `vulnerabilityRemediations.fbs` | `src/wazuh_modules/vulnerability_scanner/schemas/` | Vulnerability Scanner | Feed records stored in its RocksDB database |
 
-The Inventory Sync module uses FlatBuffers as its primary communication protocol for synchronizing inventory data between agents and the manager. The protocol supports multiple synchronization modes:
+The headers are generated at build time by `flatc` (built from `src/external/flatbuffers`,
+the FlatBuffers release pinned in `src/deps.lock.mk` — 23.5.26 at this writing) into
+`*_generated.h`, together with a `*_schema.h` that embeds the schema text as a C++ string.
+`inventorySync` lands in the gitignored `include/` directory under `src/shared_modules/utils/flatbuffers`, the
+scanner's five in its build directory; nothing generated is committed. The agent compiles
+the same `inventorySync.fbs` for its sync protocol, with `--scoped-enums`.
 
-**Module Synchronization** (agent-side inventory modules):
-- `ModuleFull`: Complete inventory replacement for a module (syscollector, FIM, SCA)
-- `ModuleDelta`: Incremental updates for inventory changes
-- `ModuleCheck`: Integrity verification using checksums
+## Inventory synchronization
 
-**Agent Context Synchronization** (agent-info module):
-- `MetadataDelta`: Agent metadata updates (name, version, IP, OS details)
-- `MetadataCheck`: Disaster recovery for metadata across all indices
-- `GroupDelta`: Agent group membership updates
-- `GroupCheck`: Disaster recovery for groups across all indices
+A whole synchronization session travels as **one** `Message{FullSession}` in the body of
+`POST /stateful` — the `Start` metadata plus the session's payload, with no
+acknowledgments, no `End` message and no per-item sequence numbers. The HTTP response is
+the session's result; there is no status enum in the schema. The session modes, the
+payload tables, the pinned enum values and what the server validates are documented in
+[Inventory Sync Server Schemas](../../inventory-sync-server/flatbuffers.md); the
+statuses a session can end with, in the
+[response contract](../../inventory-sync-server/api-reference.md#response-contract).
 
-All synchronization messages (Start, Data, End, Acknowledgments) are encoded as FlatBuffers, providing:
+## Vulnerability Scanner feed
 
-- **Zero-copy access**: Direct field access without intermediate object creation
-- **Compact binary format**: Significantly smaller than JSON for large inventory datasets
-- **Schema evolution**: Backward and forward compatibility for protocol updates
-- **Type safety**: Compile-time validation of message structures
+When the scanner processes its CVE feed, each `cve5` and `packageTranslation` resource
+is parsed from JSON by a `flatbuffers::Parser` loaded with the embedded schema text and
+stored as a FlatBuffers buffer in a column of the scanner's RocksDB database (an update
+re-reads the stored buffer, patches it as JSON and re-parses it); the candidate,
+description and remediation records derived from each `cve5` entry use the other three
+schemas. Every read verifies the buffer (`flatbuffers::Verifier`) before a scan accesses
+it in place. The tables and fields are documented in the
+[Vulnerability Scanner schemas](../../vulnerability-scanner/flatbuffers.md).
 
-See [Inventory Sync FlatBuffers documentation](../../inventory-sync/flatbuffers.md) for detailed schema information.
+## Checking a JSON sample against a schema
 
-### Vulnerability Scanner Module
-
-The Vulnerability Scanner uses FlatBuffers for processing vulnerability feeds, particularly CVE5 schema data. This avoids deserialization overhead during scanning operations where performance is critical.
-
-### Agent Info Module
-
-The Agent Info module uses FlatBuffers to communicate metadata and group information updates to the Inventory Sync module, ensuring efficient propagation of agent context changes.
-
-## Performance Characteristics
-
-FlatBuffers provides significant performance advantages over traditional serialization formats:
-
-- **Memory efficiency**: No intermediate allocations during deserialization
-- **Processing speed**: Direct field access without parsing overhead
-- **Scalability**: Handles high-volume message throughput efficiently
-- **Low latency**: Minimal CPU overhead for serialization/deserialization
-
-## Schema Files
-
-FlatBuffer schemas are defined in `.fbs` files located in `src/shared_modules/utils/flatbuffers/schemas/`:
-
-- `inventorySync.fbs`: Inventory synchronization protocol messages
-- Additional schemas for other modules as needed
-
-These schemas are compiled into C++ headers during the build process.
-
-### `inventorySync.fbs` — Status Enum
-
-The `Status` enum is used in acknowledgment messages (`StartAck`, `EndAck`) to convey the outcome of a protocol phase:
-
-| Value | Meaning |
-|-------|---------|
-| `Ok` | Operation completed successfully |
-| `Error` | Operation failed (e.g. manager-side error) |
-| `Offline` | Agent is offline |
-| `ChecksumMismatch` | Integrity check detected a mismatch; full sync required |
-| `Processing` | Manager acknowledged receipt of `End` but is still processing the session; the agent must wait without resending `End` |
-
-The `Processing` status is sent by the manager as an intermediate `EndAck` when the session is queued for indexing but not yet complete. This prevents the agent from interpreting the absence of a final `EndAck` as a timeout and retransmitting `End`, which would otherwise cause duplicate first-scan events.
+A manager build also produces `flatbuffer_tool` (`src/shared_modules/utils/flatbuffers/src/`;
+not installed). `flatbuffer_tool -s <schema.fbs> -i <file.json>` parses the JSON file
+against the schema and prints the result back as JSON. If the schema or the JSON does not
+parse, it prints the parser's error and exits 1.

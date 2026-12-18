@@ -3,46 +3,192 @@ name: 5.X - Package - Build multiple Wazuh Manager Packages
 on:
   pull_request:
     types: [synchronize, opened, reopened, ready_for_review]
+    # The closure is what the package build compiles and installs, plus what the integration
+    # suites run against the installed .deb (test_modules_manager.json selects which ones).
     paths:
+      # Python plane: pip-installed into the embedded interpreter (src/Makefile install_framework /
+      # install_api) and installed by api/Makefile.
       - "api/**"
       - "framework/**"
+      # Compiled by debian/rules override_dh_install / the RPM %build (`make TARGET=manager`,
+      # the default `all` target, so every unconditional add_subdirectory -- the module testtool/
+      # directories included -- is built), installed by install.sh -> src/init/inst-functions.sh, and
+      # src/init/* copied into the package for the maintainer scripts (debian/rules recursively,
+      # the RPM %install the *.sh, listed in its %files and so in the check_files CSV).
+      # Narrowed by the negations at the end of this list.
       - "src/**"
+      # Packaging inputs read from the checkout (mounted at /wazuh-local-src by generate_package.sh).
+      # packages/build.sh, packages/{debs,rpms}/utils/* and the builder Dockerfiles are NOT read
+      # here: they are baked into the GHCR image this lane pulls (pull_image_from_ghcr.sh, Dockerfile
+      # `ADD build.sh` / `ADD helper_function.sh`), so they are 5_builderprecompiled_docker-images-
+      # upload-manager.yml's closure, not this lane's.
+      - "packages/generate_package.sh"
+      - "packages/debs/SPECS/wazuh-manager/**"
+      - "packages/rpms/SPECS/wazuh-manager.spec"
+      # install.sh drives the install the package recipes run (debian/rules override_dh_install,
+      # the RPM %install); VERSION.json is read by CMake, by install.sh and copied into the tree
+      # (inst-functions.sh, debian/rules, the RPM %install).
+      - "install.sh"
+      - "VERSION.json"
+      # License texts both recipes install by name (debian/rules, the RPM %license);
+      # the two engine ones are under src/**. A rename or removal fails the package build.
+      - "LICENSE"
+      - "THIRD-PARTY-NOTICES"
+      # Configuration templates, internal options and agent.conf installed by InstallCommon /
+      # InstallServer; etc/templates/config/{generic,debian,ubuntu,centos,rhel} are also shipped
+      # for the maintainer scripts (debian/rules, the RPM %install).
+      - "etc/**"
+      # install.sh sources only etc/templates/${LANGUAGE}/messages.txt (install.sh), and
+      # both recipes preload USER_LANGUAGE="en" (debian/rules, the RPM %install), so the
+      # other languages never reach a package.
+      - "!etc/templates/**"
+      - "etc/templates/en/**"
+      - "etc/templates/config/**"
+      # ...and not the agent's files: InstallCommon reads these only when INSTYPE is agent
+      # (inst-functions.sh: ossec-agent.conf, internal_options.conf and
+      # local_internal_options.conf, InstallAgent wpk_root.pem), and the Windows/macOS agent
+      # templates are never selected for a Linux manager.
+      - "!etc/ossec-agent.conf"
+      - "!etc/internal_options.conf"
+      - "!etc/local_internal_options.conf"
+      - "!etc/local_internal_options-win.conf"
+      - "!etc/wpk_root.pem"
+      - "!etc/templates/config/windows/**"
+      - "!etc/templates/config/darwin/**"
+      # mitre.db is built at install time: src/Makefile install_mitre runs tools/mitre/mitredb.py,
+      # which reads ruleset/mitre/enterprise-attack.json (mitredb.py).
+      - "tools/mitre/**"
+      - "ruleset/mitre/**"
+      # `make deps` resolves every download (indexer templates, WCS files)
+      # through this script (src/Makefile GIT_REFS_LIST).
+      - "tools/get_git_refs.sh"
+      # CI plumbing: this workflow, the reusable build and integration workflows it calls, and every
+      # script/action they run that can change the result. reinstall_cmake and setup-sccache are
+      # not listed: 5_testintegration_manager.yml runs them only on its from-source path
+      # (build_run_id == ''), which a pull request never takes -- this caller always passes the run id.
       - ".github/workflows/5_builderpackage_manager-multiples.yml"
       - ".github/workflows/5_builderpackage_manager.yml"
-      - "packages/*/SPECS/wazuh-manager/**"
-      - "packages/*"
-      - "packages/*/utils/*"
       - ".github/workflows/5_testintegration_manager.yml"
-      - ".github/workflows/5_testintegration_inventory-sync.yml"
       - ".github/workflows/.python-version-it"
       - ".github/test_modules_manager.json"
-      - ".github/actions/reinstall_cmake/**"
+      - ".github/scripts/run_with_retry.sh"
+      - ".github/actions/ghcr-pull-and-push/pull_image_from_ghcr.sh"
+      - ".github/actions/test-install-components/**"
+      - ".github/actions/check_files/action.yml"
+      - ".github/actions/check_files/check_files.py"
+      - ".github/actions/check_files/requirements.txt"
+      - ".github/actions/check_files/manager_base.csv"
+      - ".github/actions/5_builderpackage_manager-upgrade-rules-test/**"
+      # The build job uploads the .deb with it (if: always()) and the integration job installs the
+      # package that download_package fetches back: the hand-off between the two jobs.
+      - ".github/actions/upload_s3_artifact/**"
+      - ".github/actions/download_package/**"
+      # Issues the TLS pairs every integration run installs (5_testintegration_manager.yml
+      # "Provision TLS certificates", unconditional, so also on the pull-request path).
+      - "tools/devContainer/scripts/wazuh-certs-tool.sh"
+      # Integration suites run by test_modules_manager.json (and their shared configuration).
       - "tests/integration/conftest.py"
+      - "tests/integration/pytest.ini"
+      - "tests/integration/start_lock.py"
+      - "tests/integration/unit_control.py"
+      - "tests/integration/test_manager_control/**"
       - "tests/integration/test_api/**"
       - "tests/integration/test_wazuh_db/**"
       - "tests/integration/test_remoted/**"
       - "tests/integration/test_authd/**"
-      # Agent-only trees, never built for the manager target (src/CMakeLists.txt gating)
+      # Agent-only trees, never built for the manager target (src/CMakeLists.txt adds them
+      # only if(IS_AGENT); src/wazuh_modules/CMakeLists.txt likewise for agent_info, sca and
+      # syscollector). Their include/ directories stay: manager code compiles against them --
+      # shared/include/shared.h -> dbsync/include/dbsync.h, shared/include/syscheck_op.h ->
+      # syscheckd/include/syscheck.h, shared/src/agent_op.c -> data_provider/include/sysInfo.h,
+      # shared/src/log_builder.c -> client-agent/include/agentd.h, util/src/verify-agent-conf.c ->
+      # logcollector/include/logcollector.h, wazuh_modules/src/wm_{agent_info,sca,syscollector}.c
+      # (globbed for every target, wazuh_modules/CMakeLists.txt) -> each module's include/,
+      # and those headers -> sync_protocol/include. Of active-response (registered only
+      # if(IS_AGENT), src/CMakeLists.txt; its binaries installed only for an agent,
+      # inst-functions.sh) the manager compiles one file into libwazuh
+      # (shared/CMakeLists.txt: active_responses.c, which includes active_responses.h).
+      - "!src/active-response/**"
+      - "src/active-response/include/**"
+      - "src/active-response/src/active_responses.c"
       - "!src/rootcheck/**"
       - "!src/addagent/**"
       - "!src/os_execd/**"
       - "!src/win32/**"
+      - "!src/client-agent/**"
+      - "src/client-agent/include/**"
+      - "!src/data_provider/**"
+      - "src/data_provider/include/**"
+      - "!src/logcollector/**"
+      - "src/logcollector/include/**"
+      - "!src/syscheckd/**"
+      - "src/syscheckd/include/**"
+      - "!src/shared_modules/agent_metadata/**"
+      - "src/shared_modules/agent_metadata/include/**"
+      - "!src/shared_modules/dbsync/**"
+      - "src/shared_modules/dbsync/include/**"
+      - "!src/shared_modules/sync_protocol/**"
+      - "src/shared_modules/sync_protocol/include/**"
+      - "!src/wazuh_modules/agent_info/**"
+      - "src/wazuh_modules/agent_info/include/**"
+      - "!src/wazuh_modules/sca/**"
+      - "src/wazuh_modules/sca/include/**"
+      - "!src/wazuh_modules/syscollector/**"
+      - "src/wazuh_modules/syscollector/include/**"
       # Manager build forces USE_SELINUX=no (src/Makefile); only agent specs package it
       - "!src/selinux/**"
-      # Test trees: UNIT_TEST/WAZUH_ENGINE_TEST-gated or excluded from the wheel (setup.py)
+      # Agent build tooling (src/build.py and its src/ci/ helpers), never run by the package build
+      - "!src/build.py"
+      - "!src/ci/**"
+      # Test trees: UNIT_TEST/WAZUH_ENGINE_TEST-gated or excluded from the wheel (setup.py).
+      # The package build passes neither TEST nor ENGINE_TEST (debian/rules,
+      # the RPM %build), so nothing under them is configured or compiled. Both spellings:
+      # `tests/` and the singular `test/` of the engine modules (every reference sits inside
+      # if(ENGINE_BUILD_TEST) in src/engine/source/*/CMakeLists.txt), src/engine/test and
+      # remoted_module, inventory_sync_server, task_manager, keystore_server, metrics,
+      # uds_http_server, ca_bundle (each `if(UNIT_TEST) add_subdirectory(test)`).
       - "!src/unit_tests/**"
       - "!src/**/tests/**"
-      - "!src/**/integrationTests/**"
-      # qa/ suites run in other workflows; inventory_sync/qa stays (its IT is
-      # dispatched from here) and indexer_connector/** is detect-changes-mapped
-      - "!src/data_provider/qa/**"
-      - "!src/shared_modules/keystore/qa/**"
-      - "!src/wazuh_modules/vulnerability_scanner/qa/**"
-      - "!src/engine/test/**"
+      - "!src/**/test/**"
+      # Benchmarks: if(ENGINE_BUILD_BENCHMARK) in the engine modules, if(UNIT_TEST) in
+      # shared_modules/utils/CMakeLists.txt; utils/mocks is included only by test sources.
+      - "!src/**/benchmark/**"
+      - "!src/shared_modules/utils/mocks/**"
+      # Not excluded: the testtool/ directories. They are added unconditionally
+      # (e.g. in vulnerability_scanner/CMakeLists.txt and task_manager/CMakeLists.txt), so the
+      # package build compiles them and a broken one fails it.
       - "!src/engine/docs/**"
+      # Engine developer tooling and the packaging of other products. The install runs only
+      # engine-schema (inst-functions.sh generateSchemaFiles); internal_packages/ and
+      # standalone/ are built by 5_buildpackage_internal_tools.yml and
+      # 5_builderpackage_engine-standalone_onpush.yml.
+      - "!src/engine/tools/**"
+      - "src/engine/tools/engine-schema/**"
+      - "!src/engine/internal_packages/**"
+      - "!src/engine/standalone/**"
+      # Request drivers and load-balancer fixtures for developers; no CMake file or install line
+      # names them.
+      - "!src/remoted/remoted_module/tools/**"
+      - "!src/wazuh_modules/inventory_sync_server/tools/**"
+      # Linter and documentation-generator configuration, read by no build step.
+      - "!src/Doxyfile"
+      - "!src/engine/.clang-format"
+      - "!src/engine/.clang-tidy"
+      # qa/ harnesses (pytest + test tools) run in their own workflows; nothing installs them
+      - "!src/**/qa/**"
       - "!framework/**/tests/**"
+      # api/**/test/** also covers api/test/** (`**` matches zero directories)
       - "!api/**/test/**"
-      - "!api/test/**"
+      # Docker developer environment, not part of the api wheel (api/setup.py packages only .py)
+      - "!api/tools/**"
+      # Framework developer/wodles requirement sets: the package installs only
+      # framework/requirements.txt (src/Makefile python_dependencies)
+      - "!framework/requirements-dev.txt"
+      - "!framework/requirements-wodles.txt"
+      - "!framework/requirements-wodles-dev.txt"
+      - "!framework/pytest.ini"
+      # Prose: nothing builds or installs Markdown (last, so it wins over the re-included include/)
+      - "!**/*.md"
   workflow_dispatch:
     inputs:
       targets:
@@ -124,8 +270,6 @@ jobs:
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       any_matched: ${{ steps.set-matrix.outputs.any_matched }}
-      inventory_sync_changed: ${{ steps.set-matrix.outputs.inventory_sync_changed }}
-      inventory_sync_timeout: ${{ steps.set-matrix.outputs.inventory_sync_timeout }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -139,11 +283,16 @@ jobs:
           RUN_ALL: ${{ inputs.run_all }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          # The branch a manual run without run_all is compared with: the dispatch input, as the
+          # integration job below uses it, not the repository's default branch.
+          BASE_BRANCH: ${{ inputs.base_branch || github.event.repository.default_branch || 'main' }}
         shell: python
         run: |
           import json, os, re, subprocess
 
+          # Positive globs only: `**` spans directories, `*` and `?` stay inside one. There is no
+          # `!` negation -- a "!pattern" entry would be a literal that matches nothing. What must
+          # never select a suite goes in the "exclude" list of test_modules_manager.json instead.
           def github_glob_to_regex(pattern):
               parts = pattern.split("**")
               return ".*".join(
@@ -179,9 +328,6 @@ jobs:
                   "timeout_minutes":   mod.get("timeout_minutes", 120),
               }
 
-          inv_mod = next((m for m in config["modules"] if m["suite_type"] == "inventory_sync"), {})
-          inv_timeout = inv_mod.get("timeout_minutes", 60)
-
           # Manual dispatch without run_all has no PR SHAs, so resolve them by diffing the
           # dispatched branch against its base branch. If it can't be resolved, the SHAs stay
           # empty and the logic below falls back to running everything.
@@ -196,37 +342,35 @@ jobs:
 
           if event_name == "workflow_dispatch" and run_all:
               matrix_entries = []
-              inventory_sync_matched = True
               for mod in config["modules"]:
-                  if mod["suite_type"] == "inventory_sync":
-                      continue
                   for tier in mod.get("tiers", ["0 1"]):
                       matrix_entries.append(build_entry(mod, tier))
           elif base_sha and head_sha:
+              # Three-dot: the PR's own changes since the merge base, as GitHub's `paths` filter
+              # sees them. A two-dot diff against the base tip would also list commits that landed
+              # on the base branch after the PR branched, selecting modules the PR never touched.
               result = subprocess.run(
-                  ["git", "diff", "--name-only", base_sha, head_sha],
+                  ["git", "diff", "--name-only", f"{base_sha}...{head_sha}"],
                   capture_output=True, text=True, check=True,
               )
               changed = set(result.stdout.splitlines())
+              # Files that can change no suite's result (unit-test, qa and benchmark trees, prose):
+              # the same trees the `paths` filter above keeps from firing this workflow, dropped
+              # here so that they do not select a suite when another file of the PR fired it.
+              excluded = [github_glob_to_regex(p) for p in config.get("exclude", [])]
+              changed = {fp for fp in changed if not any(re.fullmatch(rx, fp) for rx in excluded)}
               matrix_entries = []
-              inventory_sync_matched = False
               for mod in config["modules"]:
                   regexes = [github_glob_to_regex(p) for p in mod["paths"]]
                   if not any(any(re.fullmatch(rx, fp) for rx in regexes) for fp in changed):
                       continue
-                  if mod["suite_type"] == "inventory_sync":
-                      inventory_sync_matched = True
-                  else:
-                      for tier in mod.get("tiers", ["0 1"]):
-                          matrix_entries.append(build_entry(mod, tier))
+                  for tier in mod.get("tiers", ["0 1"]):
+                      matrix_entries.append(build_entry(mod, tier))
           else:
               # Fallback: no diff base could be resolved — run everything to stay safe.
               print("::warning::Could not resolve a diff base — running all modules.")
               matrix_entries = []
-              inventory_sync_matched = True
               for mod in config["modules"]:
-                  if mod["suite_type"] == "inventory_sync":
-                      continue
                   for tier in mod.get("tiers", ["0 1"]):
                       matrix_entries.append(build_entry(mod, tier))
 
@@ -236,8 +380,6 @@ jobs:
           with open(os.environ["GITHUB_OUTPUT"], "a") as f:
               f.write(f"matrix={json.dumps(matrix)}\n")
               f.write(f"any_matched={any_matched}\n")
-              f.write(f"inventory_sync_changed={'true' if inventory_sync_matched else 'false'}\n")
-              f.write(f"inventory_sync_timeout={inv_timeout}\n")
 
   build-wazuh-manager:
     if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
@@ -279,19 +421,5 @@ jobs:
       pytest_extra_args: ${{ matrix.pytest_extra_args }}
       pytest_tier_args: ${{ matrix.pytest_tier_args }}
       timeout_minutes: ${{ matrix.timeout_minutes }}
-      base_branch: ${{ github.event.pull_request.base.ref || inputs.base_branch || 'main' }}
-    secrets: inherit
-
-  run-inventory-sync:
-    if: >
-      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
-      needs.detect-changes.outputs.inventory_sync_changed == 'true' &&
-      needs.build-wazuh-manager.result == 'success'
-    name: ${{ needs.detect-changes.outputs.inventory_sync_changed == 'true' && 'Integration tests - inventory_sync' || 'Integration tests - inventory_sync - No relevant changes' }}
-    needs: [build-wazuh-manager, detect-changes]
-    uses: ./.github/workflows/5_testintegration_inventory-sync.yml
-    with:
-      build_run_id: ${{ github.run_id }}
-      timeout_minutes: ${{ fromJSON(needs.detect-changes.outputs.inventory_sync_timeout) }}
       base_branch: ${{ github.event.pull_request.base.ref || inputs.base_branch || 'main' }}
     secrets: inherit

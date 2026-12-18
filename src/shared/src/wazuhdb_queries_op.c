@@ -1,7 +1,6 @@
 /*
  * Wazuh SQLite integration
- * Copyright (C) 2015, Wazuh Inc.
- * July 5, 2016.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -12,39 +11,56 @@
 #include "wazuhdb_queries_op.h"
 #include "defs.h"
 #include "wazuhdb_op.h"
+#include <openssl/crypto.h>
 
 #ifndef WIN32
 
 static const char *global_db_commands[] = {
     [WDB_INSERT_AGENT] = "global insert-agent %s",
     [WDB_INSERT_AGENT_GROUP] = "global insert-agent-group %s",
-    [WDB_UPDATE_AGENT_NAME] = "global update-agent-name %s",
     [WDB_UPDATE_AGENT_DATA] = "global update-agent-data %s",
     [WDB_UPDATE_AGENT_KEEPALIVE] = "global update-keepalive %s",
+    [WDB_SET_AGENT_CREDENTIALS] = "global set-agent-credentials %s",
     [WDB_UPDATE_AGENT_CONNECTION_STATUS] = "global update-connection-status %s",
     [WDB_UPDATE_AGENT_STATUS_CODE] = "global update-status-code %s",
     [WDB_GET_ALL_AGENTS] = "global get-all-agents last_id %d",
-    [WDB_FIND_AGENT] = "global find-agent %s",
     [WDB_GET_AGENT_INFO] = "global get-agent-info %d",
-    [WDB_SELECT_AGENT_NAME] = "global select-agent-name %d",
     [WDB_SELECT_AGENT_GROUP] = "global select-agent-group %d",
     [WDB_FIND_GROUP] = "global find-group %s",
     [WDB_SELECT_GROUPS] = "global select-groups",
     [WDB_DELETE_AGENT] = "global delete-agent %d",
     [WDB_DELETE_GROUP] = "global delete-group %s",
     [WDB_SET_AGENT_GROUPS] = "global set-agent-groups %s",
-    [WDB_RESET_AGENTS_CONNECTION] = "global reset-agents-connection %s",
     [WDB_GET_AGENTS_BY_CONNECTION_STATUS] = "global get-agents-by-connection-status %d %s",
-    [WDB_GET_AGENTS_BY_CONNECTION_STATUS_AND_NODE] = "global get-agents-by-connection-status %d %s %s %d",
     [WDB_DISCONNECT_AGENTS] = "global disconnect-agents %d %d %s",
-    [WDB_GET_DISTINCT_AGENT_GROUP] = "global get-distinct-groups %s"
+    [WDB_GET_DISTINCT_AGENT_GROUP] = "global get-distinct-groups %s",
+    [WDB_COMMIT] = "global commit"
 };
+
+/**
+ * @brief Whether a command was written whole into its buffer.
+ *
+ * A command that does not fit is never sent: cut, it would be another command (a group name that
+ * loses its end names another group) or text wazuh-db cannot parse.
+ *
+ * @param written Result of the snprintf() that built the command.
+ * @param size Size of the buffer it was built in.
+ * @param command Name of the command, for the log.
+ */
+static bool wdb_query_fits(int written, size_t size, const char *command) {
+    if (written >= 0 && (size_t)written < size) {
+        return true;
+    }
+    mwarn("Global DB query '%s' is too long to be sent.", command);
+    return false;
+}
 
 int wdb_insert_agent(int id,
                      const char *name,
                      const char *ip,
                      const char *register_ip,
                      const char *internal_key,
+                     const char *reenroll_secret,
                      const char *group,
                      int keep_date,
                      int *sock) {
@@ -75,13 +91,27 @@ int wdb_insert_agent(int id,
     cJSON_AddStringToObject(data_in, "ip", ip);
     cJSON_AddStringToObject(data_in, "register_ip", register_ip);
     cJSON_AddStringToObject(data_in, "internal_key", internal_key);
+    if (reenroll_secret) {
+        cJSON_AddStringToObject(data_in, "reenroll_secret", reenroll_secret);
+    }
     cJSON_AddStringToObject(data_in, "group", group);
     cJSON_AddNumberToObject(data_in, "date_add", date_add);
 
     data_in_str = cJSON_PrintUnformatted(data_in);
     cJSON_Delete(data_in);
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_INSERT_AGENT], data_in_str);
+    if (!data_in_str) {
+        mdebug1("Error creating data JSON for Wazuh DB.");
+        return OS_INVALID;
+    }
+    const bool fits = wdb_query_fits(snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_INSERT_AGENT], data_in_str),
+                                     sizeof(wdbquery), "insert-agent");
+    // The key and the secret went through these buffers: wiped, not just freed.
+    OPENSSL_cleanse(data_in_str, strlen(data_in_str));
     os_free(data_in_str);
+    if (!fits) {
+        OPENSSL_cleanse(wdbquery, sizeof(wdbquery));
+        return OS_INVALID;
+    }
 
     result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
 
@@ -98,11 +128,13 @@ int wdb_insert_agent(int id,
             break;
         case OS_INVALID:
             mdebug1("Global DB Error in the response from socket");
-            mdebug2("Global DB SQL query: %s", wdbquery);
+            // Never the query: its payload carries internal_key and reenroll_secret, and this log is
+            // readable through GET /cluster/<node>/logs with ordinary read permission (issue #39078, H05).
+            mdebug2("Global DB SQL query: global insert-agent for agent '%03d'", id);
             break;
         default:
             mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db", WDB2_DIR, WDB_GLOB_NAME);
-            mdebug2("Global DB SQL query: %s", wdbquery);
+            mdebug2("Global DB SQL query: global insert-agent for agent '%03d'", id);
             result = OS_INVALID;
     }
 
@@ -116,56 +148,10 @@ int wdb_insert_group(const char *name, int *sock) {
     char *payload = NULL;
     int aux_sock = -1;
 
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_INSERT_AGENT_GROUP], name);
-    result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
-
-    if (!sock) {
-        wdbc_close(&aux_sock);
-    }
-
-    switch (result) {
-        case OS_SUCCESS:
-            if (WDBC_OK != wdbc_parse_result(wdboutput, &payload)) {
-                mdebug1("Global DB Error reported in the result of the query");
-                result = OS_INVALID;
-            }
-            break;
-        case OS_INVALID:
-            mdebug1("Global DB Error in the response from socket");
-            mdebug2("Global DB SQL query: %s", wdbquery);
-            return OS_INVALID;
-        default:
-            mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db", WDB2_DIR, WDB_GLOB_NAME);
-            mdebug2("Global DB SQL query: %s", wdbquery);
-            return OS_INVALID;
-    }
-
-    return result;
-}
-
-int wdb_update_agent_name(int id, const char *name, int *sock) {
-    int result = 0;
-    cJSON *data_in = NULL;
-    char* data_in_str = NULL;
-    char wdbquery[WDBQUERY_SIZE] = "";
-    char wdboutput[WDBOUTPUT_SIZE] = "";
-    char *payload = NULL;
-    int aux_sock = -1;
-
-    data_in = cJSON_CreateObject();
-
-    if (!data_in) {
-        mdebug1("Error creating data JSON for Wazuh DB.");
+    if (!wdb_query_fits(snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_INSERT_AGENT_GROUP], name),
+                        sizeof(wdbquery), "insert-agent-group")) {
         return OS_INVALID;
     }
-
-    cJSON_AddNumberToObject(data_in, "id", id);
-    cJSON_AddStringToObject(data_in, "name", name);
-    data_in_str = cJSON_PrintUnformatted(data_in);
-    cJSON_Delete(data_in);
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_UPDATE_AGENT_NAME], data_in_str);
-    os_free(data_in_str);
-
     result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
 
     if (!sock) {
@@ -182,11 +168,11 @@ int wdb_update_agent_name(int id, const char *name, int *sock) {
         case OS_INVALID:
             mdebug1("Global DB Error in the response from socket");
             mdebug2("Global DB SQL query: %s", wdbquery);
-            break;
+            return OS_INVALID;
         default:
             mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db", WDB2_DIR, WDB_GLOB_NAME);
             mdebug2("Global DB SQL query: %s", wdbquery);
-            result = OS_INVALID;
+            return OS_INVALID;
     }
 
     return result;
@@ -215,12 +201,9 @@ int wdb_update_agent_data(agent_info_data *agent_data, int *sock) {
 
     cJSON_AddNumberToObject(data_in, "id", agent_data->id);
     cJSON_AddStringToObject(data_in, "version", agent_data->version);
-    cJSON_AddStringToObject(data_in, "merged_sum", agent_data->merged_sum);
-    cJSON_AddStringToObject(data_in, "node_name", agent_data->node_name);
     cJSON_AddStringToObject(data_in, "agent_ip", agent_data->agent_ip);
     cJSON_AddStringToObject(data_in, "connection_status", agent_data->connection_status);
     cJSON_AddStringToObject(data_in, "sync_status", agent_data->sync_status);
-    cJSON_AddStringToObject(data_in, "group_config_status", agent_data->group_config_status);
 
     if (agent_data->osd) {
         cJSON_AddStringToObject(data_in, "os_name", agent_data->osd->os_name);
@@ -239,7 +222,12 @@ int wdb_update_agent_data(agent_info_data *agent_data, int *sock) {
     data_in_str = cJSON_PrintUnformatted(data_in);
 
     os_malloc(WDBQUERY_SIZE, wdbquery);
-    snprintf(wdbquery, WDBQUERY_SIZE, global_db_commands[WDB_UPDATE_AGENT_DATA], data_in_str);
+    if (!data_in_str ||
+        !wdb_query_fits(snprintf(wdbquery, WDBQUERY_SIZE, global_db_commands[WDB_UPDATE_AGENT_DATA], data_in_str),
+                        WDBQUERY_SIZE, "update-agent-data")) {
+        result = OS_INVALID;
+        goto end;
+    }
 
     os_malloc(WDBOUTPUT_SIZE, wdboutput);
     result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, WDBOUTPUT_SIZE);
@@ -261,6 +249,7 @@ int wdb_update_agent_data(agent_info_data *agent_data, int *sock) {
             result = OS_INVALID;
     }
 
+end:
     if (!sock) {
         wdbc_close(&aux_sock);
     }
@@ -325,6 +314,111 @@ int wdb_update_agent_keepalive(int id, const char *connection_status, const char
     os_free(data_in_str);
     os_free(wdbquery);
     os_free(wdboutput);
+
+    return result;
+}
+
+int wdb_set_agent_credentials(int id, const char *name, const char *register_ip, const char *internal_key, const char *reenroll_secret, int *sock) {
+    int result = 0;
+    cJSON *data_in = NULL;
+    char *data_in_str = NULL;
+    char *wdbquery = NULL;
+    char *wdboutput = NULL;
+    char *payload = NULL;
+    int aux_sock = -1;
+
+    data_in = cJSON_CreateObject();
+
+    if (!data_in) {
+        mdebug1("Error creating data JSON for Wazuh DB.");
+        return OS_INVALID;
+    }
+
+    cJSON_AddNumberToObject(data_in, "id", id);
+    cJSON_AddStringToObject(data_in, "name", name);
+    cJSON_AddStringToObject(data_in, "register_ip", register_ip);
+    cJSON_AddStringToObject(data_in, "internal_key", internal_key);
+    cJSON_AddStringToObject(data_in, "reenroll_secret", reenroll_secret);
+    data_in_str = cJSON_PrintUnformatted(data_in);
+
+    os_malloc(WDBQUERY_SIZE, wdbquery);
+    if (!data_in_str ||
+        !wdb_query_fits(snprintf(wdbquery, WDBQUERY_SIZE, global_db_commands[WDB_SET_AGENT_CREDENTIALS], data_in_str),
+                        WDBQUERY_SIZE, "set-agent-credentials")) {
+        result = OS_INVALID;
+        goto end;
+    }
+
+    os_malloc(WDBOUTPUT_SIZE, wdboutput);
+    result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, WDBOUTPUT_SIZE);
+
+    switch (result) {
+        case OS_SUCCESS:
+            if (WDBC_OK != wdbc_parse_result(wdboutput, &payload)) {
+                mdebug1("Global DB Error reported in the result of the query");
+                result = OS_INVALID;
+            }
+            break;
+        case OS_INVALID:
+            mdebug1("Global DB Error in the response from socket");
+            // Same rule as insert-agent: the payload is the agent's whole credential set (issue #39078, H05).
+            mdebug2("Global DB SQL query: global set-agent-credentials for agent '%03d'", id);
+            break;
+        default:
+            mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db", WDB2_DIR, WDB_GLOB_NAME);
+            mdebug2("Global DB SQL query: global set-agent-credentials for agent '%03d'", id);
+            result = OS_INVALID;
+    }
+
+end:
+    if (!sock) {
+        wdbc_close(&aux_sock);
+    }
+
+    // The key and the secret went through these buffers: wiped, not just freed (issue #38993).
+    OPENSSL_cleanse(wdbquery, WDBQUERY_SIZE);
+    if (data_in_str) {
+        OPENSSL_cleanse(data_in_str, strlen(data_in_str));
+    }
+    cJSON_Delete(data_in);
+    os_free(data_in_str);
+    os_free(wdbquery);
+    os_free(wdboutput);
+
+    return result;
+}
+
+int wdb_commit_global(int *sock) {
+    int result = 0;
+    char wdbquery[WDBQUERY_SIZE] = "";
+    char wdboutput[WDBOUTPUT_SIZE] = "";
+    char *payload = NULL;
+    int aux_sock = -1;
+
+    snprintf(wdbquery, sizeof(wdbquery), "%s", global_db_commands[WDB_COMMIT]);
+
+    result = wdbc_query_ex(sock ? sock : &aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
+
+    if (!sock) {
+        wdbc_close(&aux_sock);
+    }
+
+    switch (result) {
+    case OS_SUCCESS:
+        if (WDBC_OK != wdbc_parse_result(wdboutput, &payload)) {
+            mdebug1("Global DB Error reported in the result of the query");
+            result = OS_INVALID;
+        }
+        break;
+    case OS_INVALID:
+        mdebug1("Global DB Error in the response from socket");
+        mdebug2("Global DB SQL query: %s", wdbquery);
+        break;
+    default:
+        mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db", WDB2_DIR, WDB_GLOB_NAME);
+        mdebug2("Global DB SQL query: %s", wdbquery);
+        result = OS_INVALID;
+    }
 
     return result;
 }
@@ -469,7 +563,7 @@ rb_tree* wdb_get_all_agents_rbtree(int *sock) {
     }
 
     if (status == WDBC_ERROR) {
-        merror("Error querying Wazuh DB to get agent's IDs.");
+        wdbc_fail("Error querying Wazuh DB to get agent's IDs.");
         rbtree_destroy(tree);
         tree = NULL;
     }
@@ -479,59 +573,6 @@ rb_tree* wdb_get_all_agents_rbtree(int *sock) {
     }
 
     return tree;
-}
-
-int wdb_find_agent(const char *name, const char *ip, int *sock) {
-    int output = OS_INVALID;
-    char wdbquery[WDBQUERY_SIZE] = "";
-    char wdboutput[WDBOUTPUT_SIZE] = "";
-    cJSON *data_in = NULL;
-    char *data_in_str = NULL;
-    cJSON *root = NULL;
-    cJSON *json_id = NULL;
-    int aux_sock = -1;
-
-    if (!name || !ip) {
-        mdebug1("Empty agent name or ip when trying to get agent ID.");
-        return OS_INVALID;
-    }
-
-    data_in = cJSON_CreateObject();
-
-    if (!data_in) {
-        mdebug1("Error creating data JSON for Wazuh DB.");
-        return OS_INVALID;
-    }
-
-    cJSON_AddStringToObject(data_in, "name", name);
-    cJSON_AddStringToObject(data_in, "ip", ip);
-
-    data_in_str = cJSON_PrintUnformatted(data_in);
-    cJSON_Delete(data_in);
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_FIND_AGENT], data_in_str);
-    os_free(data_in_str);
-
-    root = wdbc_query_parse_json(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
-
-    if (!sock) {
-        wdbc_close(&aux_sock);
-    }
-
-    if (!root) {
-        merror("Error querying Wazuh DB for agent ID.");
-        return OS_INVALID;
-    }
-
-    json_id = cJSON_GetObjectItem(root->child,"id");
-    if (cJSON_IsNumber(json_id)) {
-        output = json_id->valueint;
-    }
-    else {
-        output = -2;
-    }
-
-    cJSON_Delete(root);
-    return output;
 }
 
 cJSON* wdb_get_agent_info(int id, int *sock) {
@@ -548,42 +589,11 @@ cJSON* wdb_get_agent_info(int id, int *sock) {
     }
 
     if (!root) {
-        merror("Error querying Wazuh DB to get the agent's %d information.", id);
+        wdbc_fail("Error querying Wazuh DB to get the agent's %d information.", id);
         return NULL;
     }
 
     return root;
-}
-
-char* wdb_get_agent_name(int id, int *sock) {
-    char *output = NULL;
-    char wdbquery[WDBQUERY_SIZE] = "";
-    char wdboutput[WDBOUTPUT_SIZE] = "";
-    cJSON *root = NULL;
-    cJSON *json_name = NULL;
-    int aux_sock = -1;
-
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_SELECT_AGENT_NAME], id);
-    root = wdbc_query_parse_json(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
-
-    if (!sock) {
-        wdbc_close(&aux_sock);
-    }
-
-    if (!root) {
-        merror("Error querying Wazuh DB to get the agent's %d name.", id);
-        return NULL;
-    }
-
-    json_name = cJSON_GetObjectItem(root->child,"name");
-    if (cJSON_IsString(json_name) && json_name->valuestring != NULL) {
-        os_strdup(json_name->valuestring, output);
-    } else {
-        os_strdup("", output);
-    }
-
-    cJSON_Delete(root);
-    return output;
 }
 
 char* wdb_get_agent_group(int id, int *sock) {
@@ -602,7 +612,7 @@ char* wdb_get_agent_group(int id, int *sock) {
     }
 
     if (!root) {
-        merror("Error querying Wazuh DB to get the agent's %d group.", id);
+        wdbc_fail("Error querying Wazuh DB to get the agent's %d group.", id);
         return NULL;
     }
 
@@ -623,7 +633,10 @@ int wdb_find_group(const char *name, int *sock) {
     cJSON *json_group = NULL;
     int aux_sock = -1;
 
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_FIND_GROUP], name);
+    if (!wdb_query_fits(snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_FIND_GROUP], name),
+                        sizeof(wdbquery), "find-group")) {
+        return OS_INVALID;
+    }
     root = wdbc_query_parse_json(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
 
     if (!sock) {
@@ -631,7 +644,7 @@ int wdb_find_group(const char *name, int *sock) {
     }
 
     if (!root) {
-        merror("Error querying Wazuh DB to get the agent group id.");
+        wdbc_fail("Error querying Wazuh DB to get the agent group id.");
         return OS_INVALID;
     }
 
@@ -654,7 +667,7 @@ int wdb_update_groups(const char *dirname, int *sock) {
     root = wdbc_query_parse_json(sock?sock:&aux_sock, global_db_commands[WDB_SELECT_GROUPS], wdboutput, sizeof(wdboutput));
 
     if (!root) {
-        merror("Error querying Wazuh DB to update groups.");
+        wdbc_fail("Error querying Wazuh DB to update groups.");
         if (!sock) {
             wdbc_close(&aux_sock);
         }
@@ -766,7 +779,10 @@ int wdb_remove_group_db(const char *name, int *sock) {
     char *payload = NULL;
     int aux_sock = -1;
 
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_DELETE_GROUP], name);
+    if (!wdb_query_fits(snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_DELETE_GROUP], name),
+                        sizeof(wdbquery), "delete-group")) {
+        return OS_INVALID;
+    }
     result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
 
     if (!sock) {
@@ -828,10 +844,18 @@ int wdb_set_agent_groups(int id, char** groups_array, char* mode, char* sync_sta
 
     char* data_in_str = cJSON_PrintUnformatted(j_data_in);
     cJSON_Delete(j_data_in);
+    if (!data_in_str) {
+        mdebug1("Error creating data JSON for Wazuh DB.");
+        return OS_INVALID;
+    }
     char wdbquery[WDBQUERY_SIZE] = "";
     char wdboutput[WDBOUTPUT_SIZE] = "";
-    snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_SET_AGENT_GROUPS], data_in_str);
+    const bool fits = wdb_query_fits(snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_SET_AGENT_GROUPS], data_in_str),
+                                     sizeof(wdbquery), "set-agent-groups");
     os_free(data_in_str);
+    if (!fits) {
+        return OS_INVALID;
+    }
 
     int result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput));
     if (!sock) {
@@ -858,51 +882,9 @@ int wdb_set_agent_groups(int id, char** groups_array, char* mode, char* sync_sta
     return result;
 }
 
-int wdb_reset_agents_connection(const char *sync_status, int *sock) {
-    int result = OS_SUCCESS;
-    char *wdbquery = NULL;
-    char *wdboutput = NULL;
-    int aux_sock = -1;
-
-    os_malloc(WDBQUERY_SIZE, wdbquery);
-    snprintf(wdbquery, WDBQUERY_SIZE, global_db_commands[WDB_RESET_AGENTS_CONNECTION], sync_status);
-
-    os_malloc(WDBOUTPUT_SIZE, wdboutput);
-    result = wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, WDBOUTPUT_SIZE);
-
-    if (!sock) {
-        wdbc_close(&aux_sock);
-    }
-
-    switch (result) {
-        case OS_SUCCESS:
-            if (WDBC_OK != wdbc_parse_result(wdboutput, NULL)) {
-                mdebug1("Global DB Error reported in the result of the query");
-                result = OS_INVALID;
-            }
-            break;
-        case OS_INVALID:
-            mdebug1("Global DB Error in the response from socket");
-            mdebug2("Global DB SQL query: %s", wdbquery);
-            result = OS_INVALID;
-            break;
-        default:
-            mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db", WDB2_DIR, WDB_GLOB_NAME);
-            mdebug2("Global DB SQL query: %s", wdbquery);
-            result = OS_INVALID;
-            break;
-    }
-
-    os_free(wdbquery);
-    os_free(wdboutput);
-
-    return result;
-}
-
-int* wdb_get_agents_by_connection_status(const char* connection_status, int *sock) {
+int* wdb_get_agents_by_connection_status_from(int last_id, const char* connection_status, int *sock) {
     char wdbquery[WDBQUERY_SIZE] = "";
     char wdboutput[WDBOUTPUT_SIZE] = "";
-    int last_id = 0;
     int *array = NULL;
     int len = 0;
     wdbc_result status = WDBC_DUE;
@@ -1121,39 +1103,6 @@ time_t get_agent_date_added(int agent_id) {
     return 0;
 }
 
-int* wdb_get_agents_ids_of_current_node(const char* connection_status, int *sock, int last_id, int limit) {
-    char wdbquery[WDBQUERY_SIZE] = "";
-    char wdboutput[WDBOUTPUT_SIZE] = "";
-    int *array = NULL;
-    int len = 0;
-    wdbc_result status = WDBC_DUE;
-    char *node_name = NULL;
-    int aux_sock = -1;
-
-    node_name = get_node_name();
-    while (status == WDBC_DUE) {
-        // Query WazuhDB
-        snprintf(wdbquery, sizeof(wdbquery), global_db_commands[WDB_GET_AGENTS_BY_CONNECTION_STATUS_AND_NODE], last_id, connection_status, node_name, limit);
-        if (wdbc_query_ex(sock?sock:&aux_sock, wdbquery, wdboutput, sizeof(wdboutput)) == 0) {
-            status = wdb_parse_chunk_to_int(wdboutput, &array, "id", &last_id, &len);
-        }
-        else {
-            status = WDBC_ERROR;
-        }
-    }
-    os_free(node_name);
-
-    if (status == WDBC_ERROR) {
-        os_free(array);
-    }
-
-    if (!sock) {
-        wdbc_close(&aux_sock);
-    }
-
-    return array;
-}
-
 wdbc_result wdb_parse_chunk_to_json_by_string_item(char* input, cJSON** output_json, const char *item, char **last_item_value) {
     char* payload = NULL;
 
@@ -1213,7 +1162,7 @@ cJSON* wdb_get_distinct_agent_groups(int *sock) {
     os_free(tmp_last_hash_group);
 
     if (status == WDBC_ERROR) {
-        merror("Error querying Wazuh DB to get agent's groups.");
+        wdbc_fail("Error querying Wazuh DB to get agent's groups.");
         cJSON_Delete(root);
         root = NULL;
     }

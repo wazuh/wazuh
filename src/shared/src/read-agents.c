@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -13,21 +13,6 @@
 #include "os_net.h"
 #include "wazuhdb_op.h"
 #include "wazuhdb_queries_op.h"
-
-/* Delete diff folders */
-void delete_diff(const char *name)
-{
-    if (NULL == name || *name == '\0') {
-        return;
-    }
-
-    char tmp_folder[513] = {0};
-    snprintf(tmp_folder, 512, "%s/%s",
-             DIFF_DIR,
-             name);
-
-    rmdir_ex(tmp_folder);
-}
 
 #ifndef WIN32
 /* Non-windows functions from now on */

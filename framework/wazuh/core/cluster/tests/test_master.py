@@ -1,9 +1,10 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import asyncio
 import logging
+import os
 import sys
 from collections import defaultdict
 from contextvars import ContextVar
@@ -30,7 +31,14 @@ with patch('wazuh.core.common.wazuh_uid'):
         from wazuh.core.cluster.master import DEFAULT_DATE
         from wazuh.core import common
         from wazuh.core.cluster.dapi import dapi
+        from wazuh.core.cluster.utils import get_cluster_items
         from wazuh.core.common import DECIMALS_DATE_FORMAT
+
+# The exclusion guard matches a file name, so the name under test and the list it is matched
+# against both come from production sources (common.MANAGER_CONF and cluster.json): dropping the
+# entry from cluster.json must make these tests fail.
+MANAGER_CONF_FILENAME = os.path.basename(common.MANAGER_CONF)
+EXCLUDED_FILES = get_cluster_items()['files']['excluded_files']
 
 # Global variables
 
@@ -307,7 +315,9 @@ def test_master_handler_init():
         assert master_handler.cluster_name == ""
         assert master_handler.node_type == ""
         assert master_handler.task_loggers == {}
-        assert master_handler.tag == "Worker"
+        # Not a worker until its hello says so; the hello then tags it 'Worker <name>'.
+        assert master_handler.tag == "Incoming connection"
+        assert master_handler.peer_tag == "Worker"
         assert master_handler.current_zip_limit == cluster_items['intervals']['communication']['max_zip_size']
         assert cv.get() == master_handler.tag
 
@@ -374,6 +384,7 @@ def test_master_handler_process_request(logger_mock):
         def __init__(self):
             self.local_server = LocalServer()
             self.sendsync = DapiMock()
+            self.vulnerability_detection_enabled = b'no'
 
     class LocalServer:
         """Auxiliary class."""
@@ -485,6 +496,9 @@ def test_master_handler_process_request(logger_mock):
                                                                                      b'requests queue')
         add_request_mock.assert_called_once_with(master_handler.name.encode() + b"*" + b"data")
 
+    # A worker asking for the master's vulnerability detection setting gets the value read at start
+    assert master_handler.process_request(command=b'vd_enabled', data=b"") == (b'ok', b'no')
+
     # Test the fourteenth condition
     with patch("wazuh.core.cluster.server.AbstractServerHandler.process_request",
                return_value=b"ok") as process_request_mock:
@@ -500,6 +514,7 @@ def test_master_handler_process_request(logger_mock):
                                   call("Command received: b'dapi'"), call("Command received: b'dapi_res'"),
                                   call("Command received: b'get_nodes'"),
                                   call("Command received: b'get_health'"), call("Command received: b'sendsync'"),
+                                  call("Command received: b'vd_enabled'"),
                                   call("Command received: b'random'")])
 
 
@@ -671,6 +686,8 @@ def test_master_handler_hello_ko(super_hello_mock):
 
     master_handler.server = Server()
     master_handler.server.configuration["name"] = "other name"
+    master_handler.transport = MagicMock()
+    master_handler.loop = MagicMock()
 
     #  Test the first exception
     with pytest.raises(exception.WazuhClusterError, match=r".* 3030 .*"):
@@ -681,8 +698,15 @@ def test_master_handler_hello_ko(super_hello_mock):
     with pytest.raises(exception.WazuhClusterError, match=r".* 3031 .*"):
         master_handler.hello(b"name cluster_name node_type version")
 
-    super_hello_mock.assert_called_with(b"name")
-    assert super_hello_mock.call_count == 2
+    #  A malformed request is refused without an unhandled error
+    for data in (b"name cluster_name", b"", b"a b c d e"):
+        with pytest.raises(exception.WazuhClusterError, match=r".* 3063 .*"):
+            master_handler.hello(data)
+
+    # A refused worker is never registered, and the master leaves the close to the worker or the handshake deadline
+    super_hello_mock.assert_not_called()
+    master_handler.loop.call_soon.assert_not_called()
+    master_handler.transport.close.assert_not_called()
 
 
 def test_master_handler_get_manager():
@@ -784,6 +808,27 @@ def test_master_handler_get_nodes():
 
     assert master_handler.get_nodes({"arguments": None}) == (b"ok", {"ok": "ok_value"})
     assert master_handler.server.get_connected_nodes_flag is True
+
+
+@pytest.mark.parametrize('command, error, level', [
+    (b'get_nodes', exception.WazuhResourceNotFound(1730), 'debug'),
+    (b'get_health', exception.WazuhError(1728), 'debug'),
+    (b'get_nodes', exception.WazuhInternalError(1000), 'error'),
+    # A WazuhError in a worker's own exchange is still this node's error.
+    (b'syn_i_w_m', exception.WazuhError(3001), 'error'),
+])
+def test_master_handler_log_request_error(command, error, level):
+    """A worker relaying its local client's mistake (an unknown node name) is not logged as an error."""
+    master_handler = get_master_handler()
+    with patch.object(master_handler.logger, 'debug') as debug_mock, \
+            patch.object(master_handler.logger, 'error') as error_mock:
+        master_handler.log_request_error(command, error)
+
+    if level == 'debug':
+        debug_mock.assert_called_once_with(f"Request '{command}' refused: {error}")
+        error_mock.assert_not_called()
+    else:
+        error_mock.assert_called_once_with(f"Internal error processing request '{command}': {error}")
 
 
 def test_master_handler_get_health():
@@ -991,11 +1036,36 @@ async def test_manager_handler_send_agent_groups_information(asyncwazuhdbconnect
 
     await master_handler.send_agent_groups_information("test_info")
     master_handler.agent_groups.sync.assert_called_once_with(
-        start_time=master_handler.send_agent_groups_status["date_start"], chunks="test_info")
+        start_time=datetime.strptime(master_handler.send_agent_groups_status["date_start"],
+                                     DECIMALS_DATE_FORMAT).replace(tzinfo=timezone.utc).timestamp(),
+        chunks="test_info")
 
     assert master_handler.task_loggers["Agent-groups send"]._info == ['Starting.']
     assert master_handler.task_loggers["Agent-groups send"]._error == [
         "Error sending agent-groups information to worker_test: object MagicMock can't be used in 'await' expression"]
+    # A failed send records no end and no chunks.
+    assert master_handler.send_agent_groups_status["date_end"] == DEFAULT_DATE
+    assert master_handler.send_agent_groups_status["n_synced_chunks"] == 0
+
+
+@pytest.mark.asyncio
+@freeze_time("2026-10-29 10:00:00")
+async def test_manager_handler_send_agent_groups_information_records_status():
+    """Check that the incremental agent-groups send records its end time and chunk count for the health check."""
+    master_handler = get_master_handler()
+    master_handler.name = "worker_test"
+    master_handler.task_loggers["Agent-groups send"] = MagicMock()
+    master_handler.agent_groups = MagicMock()
+    master_handler.agent_groups.sync = AsyncMock()
+
+    await master_handler.send_agent_groups_information(["chunk1", "chunk2"])
+
+    master_handler.agent_groups.sync.assert_awaited_once_with(
+        start_time=datetime(2026, 10, 29, 10, tzinfo=timezone.utc).timestamp(), chunks=["chunk1", "chunk2"])
+    assert master_handler.send_agent_groups_status == {'date_start': '2026-10-29T10:00:00.000000Z',
+                                                       'date_end': '2026-10-29T10:00:00.000000Z',
+                                                       'n_synced_chunks': 2}
+    master_handler.task_loggers["Agent-groups send"].error.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1237,12 +1307,14 @@ async def test_master_handler_integrity_sync(set_date_end_mock, info_mock):
 
 
 @freeze_time("1970-01-01")
+@patch("wazuh.core.cluster.master.local_path", return_value="/some/path")
 @patch("wazuh.core.cluster.master.safe_join", return_value="/some/path")
 @patch('wazuh.core.cluster.master.utils.safe_move')
 @patch("os.path.basename", return_value="client.keys")
 @patch("wazuh.core.common.wazuh_uid", return_value="wazuh_uid")
 @patch("wazuh.core.common.wazuh_gid", return_value="wazuh_gid")
-def test_master_handler_process_files_from_worker_ok(gid_mock, uid_mock, basename_mock, safe_move_mock, path_join_mock):
+def test_master_handler_process_files_from_worker_ok(gid_mock, uid_mock, basename_mock, safe_move_mock, path_join_mock,
+                                                     local_path_mock):
     """Check if the local files are updated and the received iterated over."""
 
     master_handler = get_master_handler()
@@ -1260,7 +1332,7 @@ def test_master_handler_process_files_from_worker_ok(gid_mock, uid_mock, basenam
         for mock in data:
             mock.reset_mock()
 
-    all_mocks = [basename_mock, path_join_mock]
+    all_mocks = [basename_mock, path_join_mock, local_path_mock]
     decompressed_files_path = '/decompressed/files/path'
     worker_name = 'wazuh'
     timeout = 0
@@ -1273,7 +1345,8 @@ def test_master_handler_process_files_from_worker_ok(gid_mock, uid_mock, basenam
                                                       timeout=timeout)
 
     basename_mock.assert_called_with('/some/path')
-    path_join_mock.assert_called_once_with(common.WAZUH_PATH, "data")
+    local_path_mock.assert_called_once_with("data")
+    path_join_mock.assert_not_called()
     assert result == {'total_updated': 0, 'errors_per_folder': defaultdict(list), 'generic_errors':
                       ["Error updating worker files (extra valid): 'Error 3007 - Client.keys file received in master node'."]}
 
@@ -1292,10 +1365,8 @@ def test_master_handler_process_files_from_worker_ok(gid_mock, uid_mock, basenam
                                                                   timeout=timeout)
 
                 basename_mock.assert_has_calls([call('/some/path'), call('/file/path')])
-                path_join_mock.assert_has_calls([call(common.WAZUH_PATH, 'data'),
-                                                 call(common.WAZUH_PATH, '/file/path'),
-                                                 call(common.WAZUH_PATH, 'queue/testing/'),
-                                                 call(common.WAZUH_PATH, 'queue', 'cluster', 'wazuh',
+                local_path_mock.assert_has_calls([call('data'), call('/file/path'), call('queue/testing/')])
+                path_join_mock.assert_has_calls([call(common.WAZUH_PATH, 'queue', 'cluster', 'wazuh',
                                                       '/os/path/basename')])
                 unmerge_info_mock.assert_called_once_with('type', decompressed_files_path, 'name')
                 assert result == {'total_updated': 0, 'errors_per_folder': defaultdict(list), 'generic_errors': []}
@@ -1314,10 +1385,8 @@ def test_master_handler_process_files_from_worker_ok(gid_mock, uid_mock, basenam
                                                                   timeout=timeout)
 
                 basename_mock.assert_has_calls([call('/some/path'), call('/file/path')])
-                path_join_mock.assert_has_calls([call(common.WAZUH_PATH, 'data'),
-                                                 call(common.WAZUH_PATH, '/file/path'),
-                                                 call(common.WAZUH_PATH, 'queue/testing/'),
-                                                 call(common.WAZUH_PATH, 'queue', 'cluster', 'wazuh',
+                local_path_mock.assert_has_calls([call('data'), call('/file/path'), call('queue/testing/')])
+                path_join_mock.assert_has_calls([call(common.WAZUH_PATH, 'queue', 'cluster', 'wazuh',
                                                       '/os/path/basename')])
                 unmerge_info_mock.assert_called_once_with('type', decompressed_files_path, 'name')
                 assert result == {'total_updated': 0, 'errors_per_folder': defaultdict(list), 'generic_errors': []}
@@ -1341,10 +1410,8 @@ def test_master_handler_process_files_from_worker_ok(gid_mock, uid_mock, basenam
                 assert result == {'errors_per_folder': defaultdict(list),
                                   'generic_errors': [], 'total_updated': 1}
                 basename_mock.assert_has_calls([call('/some/path'), call('/file/path')])
-                path_join_mock.assert_has_calls([call(common.WAZUH_PATH, 'data'),
-                                                 call(common.WAZUH_PATH, '/file/path'),
-                                                 call(common.WAZUH_PATH, 'queue/testing/'),
-                                                 call(common.WAZUH_PATH, 'queue', 'cluster', 'wazuh',
+                local_path_mock.assert_has_calls([call('data'), call('/file/path'), call('queue/testing/')])
+                path_join_mock.assert_has_calls([call(common.WAZUH_PATH, 'queue', 'cluster', 'wazuh',
                                                       '/os/path/basename')])
                 unmerge_info_mock.assert_called_once_with('type', decompressed_files_path, 'name')
                 isfile_mock.assert_called_once_with(path_join_mock.return_value)
@@ -1389,9 +1456,8 @@ def test_master_handler_process_files_from_worker_ok(gid_mock, uid_mock, basenam
 
     assert result == {'errors_per_folder': defaultdict(list),
                       'generic_errors': [], 'total_updated': 0}
-    path_join_mock.assert_has_calls([call(common.WAZUH_PATH, 'data'),
-                                     call(common.WAZUH_PATH, 'queue/testing/'),
-                                     call(decompressed_files_path, 'data')])
+    local_path_mock.assert_has_calls([call('data'), call('queue/testing/')])
+    path_join_mock.assert_has_calls([call(decompressed_files_path, 'data')])
 
     safe_move_mock.side_effect = TimeoutError
     result = master_handler.process_files_from_worker(files_metadata=files_metadata,
@@ -1471,6 +1537,26 @@ def test_master_handler_connection_lost(clean_up_mock, connection_lost_mock, log
         clean_up_mock.assert_called_once_with(node_name=worker_name)
     else:
         clean_up_mock.assert_not_called()
+
+
+
+@pytest.mark.parametrize('conf, expected', [
+    ({'vulnerability-detection': {'enabled': True}}, b'yes'),
+    ({'vulnerability-detection': {'enabled': False}}, b'no'),
+])
+def test_read_vulnerability_detection_enabled(conf, expected):
+    """The master's setting, as the answer its workers get."""
+    with patch('wazuh.core.cluster.master.get_manager_conf', return_value=conf) as get_manager_conf_mock:
+        assert master.read_vulnerability_detection_enabled(logging.getLogger('wazuh')) == expected
+        get_manager_conf_mock.assert_called_once_with(section='vulnerability-detection', field='enabled')
+
+
+def test_read_vulnerability_detection_enabled_unreadable():
+    """A configuration that cannot be read is not an answer: workers keep their own setting."""
+    logger_mock = MagicMock()
+    with patch('wazuh.core.cluster.master.get_manager_conf', side_effect=Exception('unreadable')):
+        assert master.read_vulnerability_detection_enabled(logger_mock) == b'unknown'
+    logger_mock.error.assert_called_once()
 
 
 # Test Master class
@@ -1741,8 +1827,7 @@ async def test_master_file_status_update_ok(run_in_pool_mock, asyncio_sleep_mock
 
 
 @patch('asyncio.get_running_loop', return_value=loop)
-@patch("wazuh.core.agent.Agent.get_agents_overview", return_value={'totalItems': 5})
-def test_master_get_health(get_running_loop_mock, get_agent_overview_mock):
+def test_master_get_health(get_running_loop_mock):
     """Check if nodes and the synchronization information is properly obtained."""
 
     class MockDict(Dict):
@@ -1764,11 +1849,11 @@ def test_master_get_health(get_running_loop_mock, get_agent_overview_mock):
 
     assert master_class.get_health({'jey': 'value', 'hoy': 'value'}) == {'n_connected_nodes': 0, 'nodes': {}}
     assert master_class.get_health(None) == {'n_connected_nodes': 1,
-                                             'nodes': {'1': {'info': {'n_active_agents': 5, 'type': 'worker'},
+                                             'nodes': {'1': {'info': {'type': 'worker'},
                                                              'status':
                                                                  {'last_keep_alive': '1970-01-01T00:00:00.000000Z'}},
                                                        'master': {'testing': 'get_health',
-                                                                  'info': {'type': 'master', 'n_active_agents': 5}}}}
+                                                                  'info': {'type': 'master'}}}}
 
 
 @patch('asyncio.get_running_loop', return_value=loop)
@@ -1787,8 +1872,8 @@ def test_master_get_node(get_running_loop_mock):
 
 
 @pytest.mark.asyncio
-@patch('wazuh.core.indexer.disconnected_agents.get_ossec_conf', return_value={})
-async def test_disconnected_agent_group_sync_task_initialization(get_ossec_conf_mock):
+@patch('wazuh.core.indexer.disconnected_agents.get_manager_conf', return_value={})
+async def test_disconnected_agent_group_sync_task_initialization(get_manager_conf_mock):
     """Test DisconnectedAgentSyncTasks initialization."""
     
     cluster_items_with_sync = cluster_items.copy()
@@ -1810,8 +1895,8 @@ async def test_disconnected_agent_group_sync_task_initialization(get_ossec_conf_
 
 
 @pytest.mark.asyncio
-@patch('wazuh.core.indexer.disconnected_agents.get_ossec_conf', return_value={})
-async def test_disconnected_agent_group_sync_task_batch_agents(get_ossec_conf_mock):
+@patch('wazuh.core.indexer.disconnected_agents.get_manager_conf', return_value={})
+async def test_disconnected_agent_group_sync_task_batch_agents(get_manager_conf_mock):
     """Test DisconnectedAgentSyncTasks batch_agents method."""
     
     cluster_items_with_sync = cluster_items.copy()
@@ -1842,13 +1927,13 @@ async def test_disconnected_agent_group_sync_task_batch_agents(get_ossec_conf_mo
 
 
 @pytest.mark.asyncio
-@patch('wazuh.core.indexer.disconnected_agents.get_ossec_conf', return_value={})
+@patch('wazuh.core.indexer.disconnected_agents.get_manager_conf', return_value={})
 @patch('wazuh.core.cluster.master.AsyncWazuhDBConnection')
 @patch('wazuh.core.indexer.disconnected_agents.WazuhDBQueryAgents')
 async def test_disconnected_agent_group_sync_task_get_disconnected_agents_filter_by_time(
     mock_wazuh_db_query, 
     mock_async_conn,
-    mock_get_ossec_conf
+    mock_get_manager_conf
 ):
     """Test DisconnectedAgentSyncTasks _get_disconnected_agents_filter_by_time method."""
 
@@ -1889,11 +1974,11 @@ async def test_disconnected_agent_group_sync_task_get_disconnected_agents_filter
 
 
 @pytest.mark.asyncio
-@patch('wazuh.core.indexer.disconnected_agents.get_ossec_conf', return_value={})
+@patch('wazuh.core.indexer.disconnected_agents.get_manager_conf', return_value={})
 @patch('wazuh.core.cluster.master.DisconnectedAgentSyncTasks.check_indexer', new_callable=AsyncMock)
 @patch('wazuh.core.cluster.master.DisconnectedAgentSyncTasks._get_disconnected_agents_filter_by_time')
 @patch('wazuh.core.cluster.master.AsyncWazuhDBConnection')
-async def test_disconnected_agent_group_sync_task_run_with_disabled_task(mock_wdb_conn, mock_get_disconnected, mock_check_indexer, get_ossec_conf_mock):
+async def test_disconnected_agent_group_sync_task_run_with_disabled_task(mock_wdb_conn, mock_get_disconnected, mock_check_indexer, get_manager_conf_mock):
     """Test DisconnectedAgentSyncTasks run method when disabled."""
 
     cluster_items_with_sync = cluster_items.copy()
@@ -1941,7 +2026,7 @@ def test_master_handler_process_files_from_worker_validates_non_merged_path(safe
     )
     assert result['errors_per_folder'] == defaultdict(list)
 
-    files_metadata = {"etc/ossec.conf": {"merged": False, "cluster_item_key": "queue/testing/"}}
+    files_metadata = {f"etc/{MANAGER_CONF_FILENAME}": {"merged": False, "cluster_item_key": "queue/testing/"}}
     result = master_handler.process_files_from_worker(
         files_metadata=files_metadata,
         decompressed_files_path='/decompressed',
@@ -1950,7 +2035,7 @@ def test_master_handler_process_files_from_worker_validates_non_merged_path(safe
         timeout=0
     )
     assert len(result['errors_per_folder']['queue/testing/']) > 0
-    assert any('outside allowed directory' in str(e) or '3022' in str(e)
+    assert any('3062' in str(e) and 'outside allowed directory' in str(e)
               for e in result['errors_per_folder']['queue/testing/'])
 
     basename_mock.return_value = "excluded.txt"
@@ -1965,8 +2050,20 @@ def test_master_handler_process_files_from_worker_validates_non_merged_path(safe
         timeout=0
     )
     assert len(result['errors_per_folder']['queue/testing/']) > 0
-    assert any('excluded list' in str(e) or '3022' in str(e)
+    assert any('3062' in str(e) and 'excluded list' in str(e)
               for e in result['errors_per_folder']['queue/testing/'])
+
+    basename_mock.return_value = "file.swp"
+    cluster_items_with_excluded['files']['excluded_extensions'] = ['.swp']
+    files_metadata = {"queue/testing/file.swp": {"merged": False, "cluster_item_key": "queue/testing/"}}
+    result = master_handler.process_files_from_worker(
+        files_metadata=files_metadata,
+        decompressed_files_path='/decompressed',
+        cluster_items=cluster_items_with_excluded,
+        worker_name='worker1',
+        timeout=0
+    )
+    assert any('excluded list' in str(e) for e in result['errors_per_folder']['queue/testing/'])
 
 
 @patch("wazuh.core.common.wazuh_uid", return_value="wazuh_uid")
@@ -1995,7 +2092,7 @@ def test_master_handler_process_files_from_worker_rejects_non_extra_valid_item(s
     )
 
     safe_move_mock.assert_not_called()
-    assert any('not allowed to be synced' in str(e) or '3022' in str(e) for e in result['generic_errors'])
+    assert any('3062' in str(e) and 'not allowed to be synced' in str(e) for e in result['generic_errors'])
 
 
 @patch("wazuh.core.common.wazuh_uid", return_value="wazuh_uid")
@@ -2005,18 +2102,18 @@ def test_master_handler_process_files_from_worker_normalizes_path_before_exclude
                                                                                         uid_mock):
     """Test that the excluded_files/client.keys checks use the normalized path, not the raw worker-supplied key.
 
-    Regression test for GHSA-88p6-7cm8-xwj8: a raw key of "etc/ossec.conf/" has an empty
-    os.path.basename() ('' != 'ossec.conf'), bypassing the excluded_files guard, even though it
-    resolves (via safe_join/normpath, which strips the trailing slash) to the real ossec.conf.
+    Regression test for GHSA-88p6-7cm8-xwj8: a raw key with a trailing slash ("etc/<conf>/") has an
+    empty os.path.basename(), bypassing the excluded_files guard, even though it resolves (via
+    safe_join/normpath, which strips the trailing slash) to the manager configuration itself.
     """
     master_handler = get_master_handler()
     cluster_items_etc = dict(cluster_items)
     cluster_items_etc['files'] = {
         **cluster_items['files'],
         'etc/': {'remove_subdirs_if_empty': True, 'permissions': 'value', 'extra_valid': True},
-        'excluded_files': ['ossec.conf']
+        'excluded_files': EXCLUDED_FILES
     }
-    files_metadata = {"etc/ossec.conf/": {"merged": False, "cluster_item_key": "etc/"}}
+    files_metadata = {f"etc/{MANAGER_CONF_FILENAME}/": {"merged": False, "cluster_item_key": "etc/"}}
 
     result = master_handler.process_files_from_worker(
         files_metadata=files_metadata,
@@ -2028,4 +2125,4 @@ def test_master_handler_process_files_from_worker_normalizes_path_before_exclude
 
     safe_move_mock.assert_not_called()
     assert len(result['errors_per_folder']['etc/']) > 0
-    assert any('excluded list' in str(e) or '3022' in str(e) for e in result['errors_per_folder']['etc/'])
+    assert any('3062' in str(e) and 'excluded list' in str(e) for e in result['errors_per_folder']['etc/'])

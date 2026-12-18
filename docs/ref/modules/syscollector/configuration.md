@@ -10,9 +10,9 @@ Complete configuration reference for the Syscollector module that collects syste
 
 **Internal Options:** None
 
-For module overview and architecture, see [Syscollector Module](index.html).
+For module overview and architecture, see [Syscollector Module](README.md).
 
-> **Important:** Starting in version 5.0, vulnerability detection is handled by a separate Vulnerability Detector module. Syscollector focuses exclusively on inventory collection (packages, OS, hotfixes, etc.), while vulnerability detection and CVE correlation are performed independently.
+> **Important:** Syscollector only collects inventory. Vulnerability detection runs on the manager. Syscollector sends the OS, packages and hotfixes tables, which feed it, through a second sync protocol instance of its own (`syscollector_vd`), configured by the same `<synchronization>` block.
 
 ---
 
@@ -26,14 +26,14 @@ Enable or disable the Syscollector module.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** When disabled, no inventory scans are performed
+- **Note:** When disabled, no inventory scans are performed. If the Syscollector database already exists, the module notifies the manager to remove the agent's inventory indices and then deletes its local databases
 
 #### interval
 
 How frequently the module performs inventory scans.
 
 - **Default value:** `1h`
-- **Allowed values:** Time period (minimum `60s`)
+- **Allowed values:** Positive time period up to `4294967294` seconds; `0` and larger values are rejected
 - **Note:** Accepts time suffixes: `s` (seconds), `m` (minutes), `h` (hours), `d` (days)
 
 #### scan_on_start
@@ -50,7 +50,7 @@ Maximum events per second for stateless/real-time inventory events.
 
 - **Default value:** `50`
 - **Allowed values:** `0` to `1000000`
-- **Note:** Set to `0` for unlimited (not recommended). This limit applies only to stateless inventory events, not synchronization messages.
+- **Note:** `0` is accepted but has no effect: the module keeps the default of `50`, and there is no unlimited setting. This limit applies only to stateless inventory events, not synchronization messages.
 
 #### notify_first_scan
 
@@ -58,17 +58,17 @@ Generate events during the initial inventory scan.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** When `no`, suppresses events during first scan and only reports changes after baseline establishment
+- **Note:** When `no`, suppresses events during first scan and only reports changes after baseline establishment. Applies only to the agent's very first scan ever, since installation — it does not reoccur on later restarts.
 
 ### Inventory Categories
 
 #### hardware
 
-Collect CPU, memory, and storage information.
+Collect CPU, memory and serial number information.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** Includes processor details, RAM capacity, and disk information
+- **Note:** Includes the processor (name, cores, speed), memory (total, free, used) and the serial number
 
 #### os
 
@@ -100,7 +100,7 @@ Collect open network ports.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** Accepts optional `all` attribute: `<ports all="yes">` scans all ports, `<ports all="no">` scans only listening ports
+- **Note:** Accepts an optional `all` attribute (`yes` or `no`, default `no`). With `no`, only TCP ports in the listening state are collected; with `yes`, TCP ports in every state except `time_wait`, which only holds connections that already closed (for 60 s on Linux) and would be added and removed on every scan. UDP ports are always collected
 
 #### processes
 
@@ -108,7 +108,7 @@ Collect running processes.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** Includes process name, PID, user, and command line arguments
+- **Note:** Includes process name, PID, parent PID, state, CPU times, start time and command line arguments
 
 #### users
 
@@ -140,7 +140,10 @@ Collect browser add-ons and extensions.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** Supports major browsers: Chrome, Firefox, Edge, Safari
+- **Note:** Browsers and their `browser.name` values, per platform:
+  - Linux: Chrome (`chrome`, `chrome_beta`, `chrome_dev`), Brave (`brave`), Chromium (`chromium`), Yandex (`yandex`), Opera (`opera`), Vivaldi (`vivaldi`) and Firefox (`firefox`)
+  - macOS: the Linux list plus Chrome Canary (`chrome_canary`), Edge (`edge`, `edge_beta`), Arc (`arc`), Comet (`comet`) and Safari (`safari`)
+  - Windows: the Linux list plus Chrome Canary (`chrome_canary`), Edge (`edge`, `edge_beta`), Comet (`comet`) and Internet Explorer (`ie`)
 
 #### hotfixes
 
@@ -163,38 +166,23 @@ Enable or disable Syscollector synchronization persistence.
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
 - **Note:** When disabled, Syscollector only generates stateless events without persistence
+- **Note:** A `max_eps` element inside `<synchronization>` (accepted by 4.x) is ignored and reported at INFO level
 
 ### interval
 
 How often to trigger synchronization with the manager.
 
 - **Default value:** `300` (5 minutes)
-- **Allowed values:** `1` to unlimited (seconds)
+- **Allowed values:** `1` to `4294967295` seconds; time suffixes (`s`, `m`, `h`, `d`, `w`) are accepted
 - **Note:** Lower values provide faster synchronization but increase manager load. Higher values reduce network traffic but delay inventory delivery.
-
-### response_timeout
-
-Timeout for waiting manager responses during synchronization.
-
-- **Default value:** `60` (1 minute)
-- **Allowed values:** `1` to unlimited (seconds)
-- **Note:** Should be adjusted based on network latency. Inventory payloads can be larger than FIM events, may need higher timeouts than other modules.
-
-### max_eps
-
-Maximum events per second for synchronization messages.
-
-- **Default value:** `75`
-- **Allowed values:** `0` to `1000000`
-- **Note:** Prevents overwhelming the manager with inventory synchronization traffic. Separate from stateless inventory event rate limiting. Set to `0` for unlimited (not recommended).
 
 ### integrity_interval
 
 Time between integrity checks for each inventory table.
 
 - **Default value:** `86400` (24 hours)
-- **Allowed values:** `60` to unlimited (seconds)
-- **Note:** Each of the 13 inventory tables (osinfo, hwinfo, packages, processes, ports, network_iface, network_protocol, network_address, users, groups, services, browser_extensions, hotfixes) is checked independently. When the interval elapses for a table:
+- **Allowed values:** `0` to `4294967295` seconds; time suffixes (`s`, `m`, `h`, `d`, `w`) are accepted. There is no minimum, and `0` does not disable the check: each table is then validated after every successful synchronization
+- **Note:** Each enabled inventory table (osinfo, hwinfo, packages, processes, ports, network_iface, network_protocol, network_address, users, groups, services, browser_extensions and, on Windows, hotfixes) is checked independently. When the interval elapses for a table:
   1. Agent calculates checksum-of-checksums for the table
   2. Sends checksum to manager for validation
   3. If checksums match: integrity confirmed, `last_sync_time` updated
@@ -204,7 +192,7 @@ Time between integrity checks for each inventory table.
 
 ## Internal Options
 
-Syscollector does not have configurable internal options.
+Syscollector has no agent internal options. The per-index document limits are manager internal options (`syscollector.<type>_limit`) that the manager sends to the agent; see the [`startup` response](../remoted/https-events-api.md#startup) and [Document Limits](architecture.md#document-limits).
 
 ---
 
@@ -225,7 +213,7 @@ Standard configuration for most deployments:
     <os>yes</os>
     <network>yes</network>
     <packages>yes</packages>
-    <ports all="yes">yes</ports>
+    <ports all="no">yes</ports>
     <processes>yes</processes>
     <users>yes</users>
     <groups>yes</groups>
@@ -241,8 +229,6 @@ Standard configuration for most deployments:
     <synchronization>
         <enabled>yes</enabled>
         <interval>300</interval>
-        <response_timeout>60</response_timeout>
-        <max_eps>75</max_eps>
         <integrity_interval>86400</integrity_interval>
     </synchronization>
 </wodle>
@@ -341,7 +327,6 @@ For environments with frequent inventory changes:
     <synchronization>
         <enabled>yes</enabled>
         <interval>120</interval>         <!-- Sync every 2 minutes -->
-        <max_eps>150</max_eps>           <!-- Higher sync throughput -->
         <integrity_interval>3600</integrity_interval>  <!-- Check integrity every hour -->
     </synchronization>
 </wodle>
@@ -376,8 +361,6 @@ Optimized for large-scale deployments with fast networks:
     <synchronization>
         <enabled>yes</enabled>
         <interval>120</interval>
-        <response_timeout>90</response_timeout>
-        <max_eps>200</max_eps>
         <integrity_interval>43200</integrity_interval>  <!-- 12 hours -->
     </synchronization>
 </wodle>
@@ -398,48 +381,32 @@ Optimized for large-scale deployments with fast networks:
 
 - **packages:** Varies by distribution (RPM, DEB, APK, etc.)
 - **services:** Typically systemd units on modern distributions
-- **hotfixes:** Not applicable (category disabled)
+- **hotfixes:** Not applicable (the option is ignored with a warning)
 - **Configuration file:** `/var/ossec/etc/ossec.conf`
 
 ### macOS
 
 - **packages:** Includes .pkg files and Homebrew packages
 - **services:** launchd services and agents
-- **hotfixes:** Not applicable (category disabled)
+- **hotfixes:** Not applicable (the option is ignored with a warning)
 - **Configuration file:** `/Library/Ossec/etc/ossec.conf`
 
 ### All Platforms
 
-- **browser_extensions:** Supports Chrome, Firefox, Edge, Safari (platform-dependent availability)
+- **browser_extensions:** The browsers collected differ per platform; see [`browser_extensions`](#browser_extensions)
 - **network:** Includes IPv4 and IPv6 interfaces and addresses
 
 ---
 
 ## Event Rate Control
 
-Syscollector implements separate rate controls for different event types:
-
-### Stateless Inventory Events
-
-Configured at the module level:
+The module-level `max_eps` limits the stateless inventory change events:
 
 ```xml
-<max_eps>50</max_eps>  <!-- Outside synchronization block -->
+<max_eps>50</max_eps>
 ```
 
-Controls stateless immediate inventory change alerts with higher priority than sync messages.
-
-### Synchronization Events
-
-Configured within the synchronization block:
-
-```xml
-<synchronization>
-    <max_eps>75</max_eps>  <!-- Inside synchronization block -->
-</synchronization>
-```
-
-Controls stateful persistence messages sent during sync sessions for batch inventory state synchronization.
+Synchronization messages are not limited by this option.
 
 ---
 
@@ -447,15 +414,13 @@ Controls stateful persistence messages sent during sync sessions for batch inven
 
 ### Validate Configuration
 
-Test configuration syntax before applying:
+Test the configuration before applying it (Linux and macOS; use `/Library/Ossec` on macOS). `wazuh-modulesd` is the daemon that reads the `syscollector` wodle, so its `-t` is the one that checks it:
 
 ```bash
-# Linux/Unix
-/var/ossec/bin/wazuh-agentd -t
-
-# Windows
-"C:\Program Files (x86)\ossec-agent\wazuh-agent.exe" -t
+/var/ossec/bin/wazuh-modulesd -t
 ```
+
+The Windows agent runs the modules inside `wazuh-agent.exe`, which has no `-t` option.
 
 ### Monitor Syscollector Activity
 
@@ -471,7 +436,7 @@ Get-Content "C:\Program Files (x86)\ossec-agent\ossec.log" -Wait | Select-String
 
 ### Check Synchronization Status
 
-Monitor synchronization events in manager logs:
+Monitor synchronization events in the agent log:
 
 ```bash
 tail -f /var/ossec/logs/ossec.log | grep -E "syscollector|dbsync"
@@ -506,9 +471,9 @@ grep -A5 'wodle name="syscollector"' /var/ossec/etc/ossec.conf | grep interval
 grep -A10 '<synchronization>' /var/ossec/etc/ossec.conf
 ```
 
-**Verify agent-manager connectivity:**
+**Verify agent-manager connectivity** (`status='connected'` when the agent is connected):
 ```bash
-grep "Connected to the server" /var/ossec/logs/ossec.log
+grep "^status=" /var/ossec/var/run/wazuh-agentd.state
 ```
 
 **Check for sync errors:**
@@ -544,18 +509,11 @@ grep -i "sync.*error" /var/ossec/logs/ossec.log
 </synchronization>
 ```
 
-**Increase response timeout for slow networks:**
-```xml
-<synchronization>
-    <response_timeout>120</response_timeout>  <!-- 2 minutes -->
-</synchronization>
-```
-
 ---
 
 ## See Also
 
-- [Syscollector Module](index.html) - Module overview and features
+- [Syscollector Module](README.md) - Module overview and features
 - [Syscollector Architecture](architecture.md) - Technical architecture and design
 - [Syscollector Events](events.md) - Event format and structure
 - [Syscollector Database Schema](database-schema.md) - Database tables and fields

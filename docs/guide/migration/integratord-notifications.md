@@ -1,17 +1,17 @@
 # Migrating Integratord to Dashboard Notifications
 
-In Wazuh 4.x, third-party integrations were configured directly in `ossec.conf` on the manager using `<integration>` blocks, handled by the `integratord` daemon.
+In Wazuh 4.x, third-party integrations were configured directly in the manager's `ossec.conf` using `<integration>` blocks, handled by the `wazuh-integratord` daemon.
 
-Wazuh 5.x replaces this approach with two dashboard plugins:
+Wazuh 5.x has no integratord: the manager runs no integration daemon, and its configuration file, `wazuh-manager.conf`, has no `<integration>` section (a leftover block is rejected as an unknown option, and the manager does not start). It is replaced by two dashboard plugins:
 
 - **Notifications** — manages shared channels and connection settings for third-party services.
-- **Alerting** — creates monitors that scan data and send messages through those channels.
+- **Alerting** — creates monitors that query indexed data and send messages through those channels.
 
-All integration configuration is now done from the dashboard, with no changes required to `ossec.conf`.
+All integration configuration is now done from the dashboard; nothing is configured on the manager.
 
 ---
 
-> **⚠️ Warning:** The Notifications plugin does not support bi-directional integrations such as Maltiverse or Virustotal, which were previously supported by `integratord`. See [Security Analytics enrichments](#enrichment-integrations).
+> **⚠️ Warning:** The Notifications plugin does not support bi-directional integrations such as Maltiverse or Virustotal, which were previously supported by `wazuh-integratord`. See [Enrichment integrations](#enrichment-integrations) and the [VirusTotal migration](virustotal-migration.md) guide.
 
 > **Note:** This migration must be performed manually. There is no automatic tool to convert `<integration>` blocks from `ossec.conf` to the Wazuh 5.x dashboard configuration.
 
@@ -24,22 +24,23 @@ The following table maps each `<integration>` field from Wazuh 4.x to its equiva
 | `<name>`           | Notifications | Channel name             | Identifies the channel                                                                                                                   |
 | `<hook_url>`       | Notifications | Webhook URL              | Some 4.x built-in scripts (e.g. PagerDuty) had the endpoint hardcoded and did not require this field                                     |
 | `<api_key>`        | Notifications | Webhook URL / Headers    | Depending on the service, credentials may be placed in the URL, request headers, or not be needed at all                                 |
-| `<alert_format>`   | —             | No match                 | This depends on the configurated message in the channel.                                                                                 |
-| `<rule_id>`        | Alerting      | Monitor query            | Monitors use queries on index patterns instead of rule matching. The matching field is `wazuh.rule.id`.                                  |
+| `<alert_format>`   | —             | No match                 | The payload format is whatever message you configure in the monitor's action.                                                            |
+| `<rule_id>`        | Alerting      | Monitor query            | Monitors use queries on index patterns instead of rule matching. A finding's `wazuh.rule.id` is the 5.x detection rule's UUID, not the 4.x number: find the replacing rule by its `wazuh.rule.title` and match its `wazuh.rule.id` (see [Map rule identification](rules-4x-to-5x.md#step-2-map-rule-identification)). Many titles carry event data, so an exact title match misses most findings. |
 | `<level>`          | Alerting      | Monitor query            | In 4.x the field was `rule.level`; see the note below.                                                                                   |
-| `<group>`          | Alerting      | Monitor query            | The group tag referred to the internal Wazuh component that generated the data. Now, it's represented by `wazuh.integration.name`.       |
-| `<event_location>` | Alerting      | Monitor query            | The 4.x tag used a sregex expression to match Wazuh modules or log sources/files; In 5.x, there is no direct conversion. See note below. |
+| `<group>`          | Alerting      | Monitor query            | In 4.x it matched one of the alert's rule groups (`rule.groups`). In 5.x, filter on the integration that decoded the event (`wazuh.integration.name`) or on the finding's `wazuh.rule.tags`. |
+| `<event_location>` | Alerting      | Monitor query            | The 4.x tag was an `sregex` expression matched against the alert's `location` (the Wazuh module or log source/file). In 5.x there is no direct conversion. See note below. |
 | `<options>`        | Alerting      | Trigger → Action message | See below                                                                                                                                |
+| `<max_log>`, `<timeout>`, `<retries>` | — | No match           | Script execution settings of 4.x integratord; delivery is handled by the Notifications plugin.                                          |
 
-> **Note:** In 5.x, `rule.level` is now called `wazuh.rule.level` and uses categorical values (low, medium, high) instead of an integer from 0 to 16. Because there is no direct conversion, you must review your existing alert thresholds and determine how best to map your legacy numeric levels to these new categories based on your organization's specific routing needs.
+> **Note:** In 5.x, alerts are replaced by **findings**: the Wazuh Indexer's Security Analytics detectors evaluate indexed events against Sigma-based detection rules and index each match into `wazuh-findings-v5-*` (the manager's engine has no rules). The 4.x `rule.level` corresponds to the findings field `wazuh.rule.level`, which uses categorical values (`informational`, `low`, `medium`, `high`, `critical`) instead of a number; [Map severity levels](rules-4x-to-5x.md#step-3-map-severity-levels) suggests a correspondence. The 4.x `<level>` was a minimum (that level and above), while a query with the `is` operator matches one value, so a threshold becomes one query per level you keep. Because there is no direct conversion, you must review your existing alert thresholds and determine how best to map your legacy numeric levels to these new categories based on your organization's specific routing needs.
 
-> **Note:** The `<event_location>` tag has no direct 1-to-1 replacement in 5.x. Because 5.x parses alerts into highly structured documents, the legacy `location` field is split across multiple independent fields. You should review your current use cases to determine which specific 5.x fields ( e.g: `wazuh.protocol.location`, `file.path`, `wazuh.agent.name`, ... ) align best with your implementation.
+> **Note:** The `<event_location>` tag has no direct 1-to-1 replacement in 5.x. Because 5.x parses events into highly structured documents, the legacy `location` field is split across multiple independent fields. You should review your current use cases to determine which specific 5.x fields ( e.g: `wazuh.protocol.location`, `file.path`, `wazuh.agent.name`, ... ) align best with your implementation.
 
 ![Configuration mapping index pattern and queries](../../images/integratord-notifications/data_queries.png)
 
 ### From `<options>` to trigger actions
 
-In 4.x, the `<options>` block allowed to the users customize the behavior of the script. This was defined as a **JSON** string.The integration script would read the JSON provided in `<options>` and apply the custom behavior.
+In 4.x, the `<options>` block allowed users to customize the behavior of the script. This was defined as a **JSON** string. The integration script would read the JSON provided in `<options>` and apply the custom behavior.
 
 In 5.x, this concept is completely replaced by:
 
@@ -138,7 +139,7 @@ issue_data = {
 
 # Send the request
 response = requests.post(hook_url, data=json.dumps(issue_data), headers=headers, auth=(user, api_key))
-print(json.dumps(json.loads(response.text), sort_keys=True, indent=4, separators=(",", ": "))) # <--- Uncomment this line for debugging
+# print(json.dumps(json.loads(response.text), sort_keys=True, indent=4, separators=(",", ": "))) # <--- Uncomment this line for debugging
 
 sys.exit(0)
 ```
@@ -217,7 +218,7 @@ Navigate to **Explore > Notifications > Channels**.
 
 #### 1.1 Using default channels
 
-Wazuh ships a set of pre-configured channels that are muted by default. To use one, un-mute it and fill in the required credentials. Each channel includes a brief description with configuration instructions.
+The Wazuh dashboard ships a set of pre-configured channels that are muted by default. To use one, un-mute it and fill in the required credentials. Each channel includes a brief description with configuration instructions.
 
 In this example either use the default channel or create a new channel from scratch, see [Custom webhook channel](#122-custom-webhook-channel-type).
 
@@ -274,6 +275,10 @@ In this example, the channel will be used to trigger event creations on PagerDut
 7. Create a header with key: `X-Routing-Key` and for the value your integration key.
 8. Create the channel.
 
+###### Receivers on a private network
+
+The Notifications plugin on the Wazuh Indexer refuses webhook URLs whose host is on a private network by default. **Send test message** and later deliveries then fail with `Host of url is denied, based on plugin setting [notification.core.http.host_deny_list]`. If your receiver has a private address, allow it in the indexer's Notifications plugin settings (the host deny list, in the indexer's configuration) and restart the indexer node; this is an indexer-side setting, not a manager option.
+
 <!-- PagerDuty public docs define routing_key as a required field, but the X-Routing-Key header can be used instead (even if its not in the public documentation from PagerDuty). This makes it simpler because the user won't have to include the routing_key parameter in every monitor message to PagerDuty -->
 
 ---
@@ -303,18 +308,18 @@ A single monitor can have multiple queries. Create one query for each filter con
 
 **Example query for PagerDuty:**
 
-In the PagerDuty example, the original `<level>14</level>` doesn't have a direct matching, see [Configuration mapping 4x -> 5.x](#configuration-mapping-4x--5x), in this example we will use the value `high`.
+In the PagerDuty example, the original `<level>14</level>` has no direct match (see [Configuration mapping 4x -> 5.x](#configuration-mapping-4x--5x)). Levels 14 to 16 all map to `critical` in [Map severity levels](rules-4x-to-5x.md#step-3-map-severity-levels), so one query keeps the threshold.
 
-| Field      | Value                   |
-| ---------- | ----------------------- |
-| Query name | `high_security_finding` |
-| Field      | `wazuh.rule.level`      |
-| Operator   | `is`                    |
-| Value      | `high`                  |
+| Field      | Value                       |
+| ---------- | --------------------------- |
+| Query name | `critical_security_finding` |
+| Field      | `wazuh.rule.level`          |
+| Operator   | `is`                        |
+| Value      | `critical`                  |
 
 **Example queries for Jira:**
 
-In the Jira example, the original `<group>syscheck</group>` was a group for rules related to FIM (File integrity monitoring), so that maps to the `wazuh.integration.name` is `wazuh-fim` and for the `<level>9</level>` see [Configuration mapping 4x -> 5.x](#configuration-mapping-4x--5x), in this example we will use the value `medium`.
+In the Jira example, the original `<group>syscheck</group>` was a group for rules related to FIM (File integrity monitoring), so that maps to a condition on `wazuh.integration.name`, the integration that decodes FIM events (`wazuh-fim` in this example; confirm the value on one of your FIM findings), and for the `<level>9</level>` see [Configuration mapping 4x -> 5.x](#configuration-mapping-4x--5x). Level 9 and above maps to `medium`, `high` and `critical`; this example keeps only `medium`, so add a query for each further level you want to forward.
 
 | Field      | Value                     |
 | ---------- | ------------------------- |
@@ -338,11 +343,11 @@ A monitor can have multiple triggers, and each trigger can reference multiple qu
 
 **Example trigger for PagerDuty:**
 
-| Field              | Value                                    |
-| ------------------ | ---------------------------------------- |
-| Trigger name       | High level threat                        |
-| Severity level     | 1 (Highest)                              |
-| Trigger conditions | `high_security_finding` (query from 2.2) |
+| Field              | Value                                        |
+| ------------------ | -------------------------------------------- |
+| Trigger name       | Critical level threat                        |
+| Severity level     | 1 (Highest)                                  |
+| Trigger conditions | `critical_security_finding` (query from 2.2) |
 
 **Example trigger for Jira:**
 
@@ -368,13 +373,13 @@ Each trigger can have multiple actions, allowing a single trigger to notify more
 
 > **⚠️ Warning:** The message payload must match the format expected by the receiving integration. If the format is incorrect, no event will appear on the external side. Consult each integration's API documentation before sending.
 
-The following payload replicates what the default 4.x PagerDuty script sent:
+The following payload is modelled on what the default 4.x PagerDuty script sent (an `event_action` `trigger` whose `summary` was the rule description and whose `custom_details` carried the whole alert; the 4.x script also put the routing key in the body, which the channel's `X-Routing-Key` header replaces here):
 
 ```json
 {
   "event_action": "trigger",
   "payload": {
-    "summary": "Wazuh Alert: {{ctx.alerts.0.sample_documents.0._source.event.original}}",
+    "summary": "Wazuh Alert: {{ctx.alerts.0.sample_documents.0._source.wazuh.rule.title}}",
     "source": "{{ctx.alerts.0.sample_documents.0._source.wazuh.agent.name}}",
     "severity": "critical",
     "custom_details": {
@@ -444,7 +449,7 @@ For building message payloads with dynamic variables, refer to:
 
 In 4.x, `Maltiverse` and `Virustotal` worked as a bi-directional callback loop: the built-in script sent the alert to the external service, received an enriched response, and re-injected it into Wazuh as a new alert. **There is no equivalent mechanism in 5.x — these integrations cannot be migrated.**
 
-Enrichment is now handled inline by the [Engine](../../ref/modules/engine/#security-enrichment-process) during event processing, before events reach the indexer. The Engine provides exactly two built-in enrichment plugins (Geo/ASN and IOC), and they cannot be extended with custom third-party services. See [Security enrichment process](../../ref/modules/engine/#security-enrichment-process) for details.
+Enrichment is now handled inline by the Engine during event processing, before events reach the indexer. The Engine provides two built-in kinds of enrichment (Geo/ASN and IOC), and they cannot be extended with custom third-party services. See [Security enrichment process](../../ref/modules/engine/README.md#security-enrichment-process) for details.
 
 ---
 

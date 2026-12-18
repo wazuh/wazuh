@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,10 +14,6 @@
 #include <stdint.h>
 #include <cmocka.h>
 
-
-void __wrap_fim_rules_initial_load() {
-    function_called();
-}
 
 void __wrap_add_whodata_directory(const char *path) {
     check_expected_ptr(path);

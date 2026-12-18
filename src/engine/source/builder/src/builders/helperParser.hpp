@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _BUILDER_HELPER_PARSER_HPP
 #define _BUILDER_HELPER_PARSER_HPP
 
@@ -163,13 +164,13 @@ inline parsec::Parser<builders::OpArg> getHelperJsonArgParser()
         }
 
         // Try to parse as json value
-        rapidjson::Reader reader;
         const auto ssInput = std::string(sv.substr(pos));
         rapidjson::StringStream ss(ssInput.c_str());
-        rapidjson::Document doc;
-        doc.ParseStream<rapidjson::kParseStopWhenDoneFlag>(ss);
+        json::Document doc;
+        // Bounded parse: a literal nested deeper than json::Json::MAX_DEPTH never becomes a DOM
+        const auto result = json::Json::parseBounded<rapidjson::kParseStopWhenDoneFlag>(doc, ss);
 
-        if (doc.HasParseError())
+        if (!result)
         {
             return parsec::makeError<builders::OpArg>("Error parsing json", pos);
         }
@@ -669,11 +670,11 @@ inline parsec::Parser<HelperToken> OpToHelperTokenMonadic(const OperationToken& 
 
         switch (opToken.op)
         {
-            case Operator::GREATER_THAN: helperToken.name += "_greater"; break;
-            case Operator::GREATER_THAN_OR_EQUAL: helperToken.name += "_greater_or_equal"; break;
-            case Operator::LESS_THAN: helperToken.name += "_less"; break;
-            case Operator::LESS_THAN_OR_EQUAL: helperToken.name += "_less_or_equal"; break;
-            case Operator::NOT_EQUAL: helperToken.name += "_not_equal"; break;
+            case Operator::GREATER_THAN: helperToken.name += "_gt"; break;
+            case Operator::GREATER_THAN_OR_EQUAL: helperToken.name += "_gte"; break;
+            case Operator::LESS_THAN: helperToken.name += "_lt"; break;
+            case Operator::LESS_THAN_OR_EQUAL: helperToken.name += "_lte"; break;
+            case Operator::NOT_EQUAL: helperToken.name += "_ne"; break;
         }
 
         helperToken.args.emplace_back(opToken.value);

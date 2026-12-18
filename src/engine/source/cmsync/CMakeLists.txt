@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Defs
 set(IFACE_DIR ${CMAKE_CURRENT_LIST_DIR}/interface)
 set(SRC_DIR ${CMAKE_CURRENT_LIST_DIR}/src)
@@ -12,6 +13,7 @@ add_library(cmsync::icmsync ALIAS cmsync_icmsync)
 # Implementation
 add_library(cmsync_cmsync STATIC
     ${SRC_DIR}/cmsync.cpp
+    ${SRC_DIR}/routeStatusReporter.cpp
 )
 target_include_directories(cmsync_cmsync
     PUBLIC
@@ -24,7 +26,7 @@ target_link_libraries(cmsync_cmsync
     cmcrud::icmcrud
     store::istore
     router::irouter
-    wIndexerConnector::iwIndexerConnector
+    cmcontent::cmcontent
 )
 add_library(cmsync::cmsync ALIAS cmsync_cmsync)
 
@@ -44,6 +46,7 @@ add_library(cmsync::mocks ALIAS cmsync_mocks)
 
 add_executable(cmsync_utest
     ${UNIT_SRC_DIR}/cmsync_test.cpp
+    ${UNIT_SRC_DIR}/routeStatusReporter_test.cpp
 )
 target_link_libraries(cmsync_utest
     PRIVATE
@@ -52,25 +55,26 @@ target_link_libraries(cmsync_utest
     cmsync::cmsync
     router::mocks
     store::mocks
-    wIndexerConnector::mocks
     cmcrud::mocks
+    cmcontent::mocks
 )
 target_include_directories(cmsync_utest PRIVATE ${SRC_DIR})
 gtest_discover_tests(cmsync_utest)
 
-# add_executable(cmsync_ctest
-#     ${COMPONENT_SRC_DIR}/cmsync_test.cpp
-#     ${COMPONENT_SRC_DIR}/storecti_test.cpp
-# )
-# 
-# target_link_libraries(cmsync_ctest
-#     PRIVATE
-#     cmsync::cmsync
-#     GTest::gtest_main
-#     GTest::gmock
-#     ctistore::mocks
-# )
-# target_include_directories(cmsync_ctest PRIVATE ${SRC_DIR})
-# gtest_discover_tests(cmsync_ctest)
+add_executable(cmsync_ctest
+    ${COMPONENT_SRC_DIR}/cmsync_test.cpp
+)
+
+target_link_libraries(cmsync_ctest
+    PRIVATE
+    cmsync::cmsync
+    GTest::gtest_main
+    GTest::gmock
+    router::mocks
+    store::mocks
+    cmcrud::mocks
+)
+target_include_directories(cmsync_ctest PRIVATE ${SRC_DIR})
+gtest_discover_tests(cmsync_ctest)
 
 endif(ENGINE_BUILD_TEST)

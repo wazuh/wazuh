@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Minimum 3.14 required by googletest discover tests
 # Todo find wich component is not working properly until 3.22.1 version
 cmake_minimum_required(VERSION 3.22.1 FATAL_ERROR)
@@ -42,7 +43,6 @@ if(WAZUH_ENGINE_TEST)
 elseif(UNIT_TEST)
   set(ENGINE_BUILD_TEST ON CACHE BOOL "Generate tests" FORCE)
   set(ENGINE_ENABLE_ASAN ON CACHE BOOL "Enable AddressSanitizer for all targets" FORCE)
-  message(WARNING "When compiling with ASAN, you must specify in LD_LIBRARY_PATH the directory where it should look for libwazuhshared.so")
 endif()
 
 
@@ -195,11 +195,8 @@ endif()
 include_directories(${SHARED_MODULES}/utils)
 # Include external dependencies needed by shared modules and engine
 include_directories(${CMAKE_SOURCE_DIR}/external/cJSON)
-include_directories(${CMAKE_SOURCE_DIR}/external/cpp-httplib)
 include_directories(${CMAKE_SOURCE_DIR}/external/nlohmann)
 
-# Set the indexer connector build directory
-set(INDEXERCONNECTOR_LIB_BUILD_DIR "${CMAKE_SOURCE_DIR}/build/lib")
 
 ####################################################################################################
 # Rocksdb dynamic link
@@ -237,7 +234,6 @@ if(CMAKE_BUILD_TYPE STREQUAL "Debug" OR FSANITIZE)
   list(PREPEND _new_paths
     ${CMAKE_SOURCE_DIR}/build/lib
     ${ROCKSDB_LIB_BUILD_DIR}
-    ${INDEXERCONNECTOR_LIB_BUILD_DIR}
     ${CMAKE_SOURCE_DIR}/external/jemalloc/lib
   )
 endif()
@@ -269,6 +265,18 @@ endif()
 message("PATH: ${CMAKE_SOURCE_DIR}")
 register_external_library(fmt::fmt               "${CMAKE_SOURCE_DIR}/external/fmt/include" "${CMAKE_SOURCE_DIR}/external/fmt/build/libfmt.a")
 register_external_library(spdlog::spdlog         "${CMAKE_SOURCE_DIR}/external/spdlog/include" "${CMAKE_SOURCE_DIR}/external/spdlog/build/libspdlog.a")
+
+# spdlog ships its own bundled fmt (10.2.1) while the engine links external/fmt (8.1.1), and both use
+# the same include guards (FMT_CORE_H_, FMT_FORMAT_H_...): whichever is included first silently voids
+# the other. Since `namespace spdlog` is not versioned and the engine uses spdlog header-only, the same
+# spdlog class then gets defined over fmt::v8 in some translation units and over fmt::v10 in others,
+# with identical mangled names -- an ODR violation that UBSAN reports as a vptr error.
+# SPDLOG_FMT_EXTERNAL makes spdlog's headers include <fmt/core.h>, so every engine TU uses external/fmt.
+# It goes on the imported target (spdlog_spdlog), never on the spdlog::spdlog ALIAS:
+# target_compile_definitions() on an ALIAS is a CMake error.
+# NOTE: with this macro, <spdlog/fmt/std.h> would resolve to <fmt/std.h>, which does not exist in
+# fmt 8.1.1. No engine TU includes it today; one that did would fail to compile with a confusing error.
+target_compile_definitions(spdlog_spdlog INTERFACE SPDLOG_FMT_EXTERNAL)
 register_external_library(yaml-cpp::yaml-cpp     "${CMAKE_SOURCE_DIR}/external/yaml-cpp/include" "${CMAKE_SOURCE_DIR}/external/yaml-cpp/build/libyaml-cpp.a")
 register_external_library(RapidJSON::RapidJSON   "${CMAKE_SOURCE_DIR}/external/rapidjson/include" "")
 register_external_library(RxCpp::RxCpp           "${CMAKE_SOURCE_DIR}/external/RxCpp/Rx/v2/src/" "")
@@ -279,15 +287,38 @@ register_external_library(OpenSSL::SSL           "${CMAKE_SOURCE_DIR}/external/o
 register_external_library(OpenSSL::Crypto        "${CMAKE_SOURCE_DIR}/external/openssl/include" "${CMAKE_SOURCE_DIR}/external/openssl/libcrypto.a")
 register_external_library(ZLIB::ZLIB             "${CMAKE_SOURCE_DIR}/external/zlib" "${CMAKE_SOURCE_DIR}/external/zlib/libz.a")
 register_external_library(Minizip::Minizip       "${CMAKE_SOURCE_DIR}/external/zlib/contrib" "${CMAKE_SOURCE_DIR}/external/zlib/contrib/minizip/libminizip.a")
+register_external_library(zstd::libzstd_static   "${CMAKE_SOURCE_DIR}/external/zstd/lib" "${CMAKE_SOURCE_DIR}/external/zstd/build/cmake-build/lib/libzstd.a")
+register_external_library(brotli::brotlidec      "${CMAKE_SOURCE_DIR}/external/brotli/install/include" "${CMAKE_SOURCE_DIR}/external/brotli/install/lib/libbrotlidec.a")
+register_external_library(brotli::brotlicommon   "${CMAKE_SOURCE_DIR}/external/brotli/install/include" "${CMAKE_SOURCE_DIR}/external/brotli/install/lib/libbrotlicommon.a")
 register_external_library(CURL::libcurl          "${CMAKE_SOURCE_DIR}/external/curl/include" "${CMAKE_SOURCE_DIR}/external/curl/lib/.libs/libcurl.a")
-set_target_properties(CURL_libcurl PROPERTIES INTERFACE_LINK_LIBRARIES "ZLIB_ZLIB;OpenSSL_SSL;OpenSSL_Crypto")
+set_target_properties(CURL_libcurl PROPERTIES INTERFACE_LINK_LIBRARIES "ZLIB_ZLIB;OpenSSL_SSL;OpenSSL_Crypto;zstd_libzstd_static;brotli_brotlidec;brotli_brotlicommon")
 register_external_library(maxminddb::maxminddb   "${CMAKE_SOURCE_DIR}/external/libmaxminddb/include" "${CMAKE_SOURCE_DIR}/external/libmaxminddb/build/libmaxminddb.a")
 target_include_directories(maxminddb_maxminddb INTERFACE "$<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/external/libmaxminddb/build/generated>")
 register_external_library(benchmark::benchmark   "${CMAKE_SOURCE_DIR}/external/benchmark/include" "${CMAKE_SOURCE_DIR}/external/benchmark/build/src/libbenchmark.a")
 register_external_library(benchmark::benchmark_main "${CMAKE_SOURCE_DIR}/external/benchmark/src" "${CMAKE_SOURCE_DIR}/external/benchmark/build/src/libbenchmark_main.a")
 set_target_properties(benchmark_benchmark_main PROPERTIES INTERFACE_LINK_LIBRARIES "benchmark_benchmark")
 register_external_library(pugixml::pugixml       "${CMAKE_SOURCE_DIR}/external/pugixml/src" "${CMAKE_SOURCE_DIR}/external/pugixml/build/libpugixml.a")
-register_external_library(protobuf::libprotobuf  "${CMAKE_SOURCE_DIR}/external/protobuf/src" "${CMAKE_SOURCE_DIR}/external/protobuf/build/libprotobuf.a")
+# Under ThreadSanitizer the engine links a protobuf built with the sanitizer: the Map code it inlines and the
+# precompiled, uninstrumented library disagree on the table layout and crash. Built here, not in
+# external/CMakeLists.txt, whose text is an input of the dependency pool keys (packages/externals/deps.py).
+set(PROTOBUF_LIB_DIR "${CMAKE_SOURCE_DIR}/external/protobuf/build")
+if(ENGINE_ENABLE_TSAN)
+  set(PROTOBUF_LIB_DIR "${CMAKE_SOURCE_DIR}/external/protobuf/build-tsan")
+  include(ExternalProject)
+  ExternalProject_Add(
+    protobuf_tsan_external
+    SOURCE_DIR ${CMAKE_SOURCE_DIR}/external/protobuf
+    BINARY_DIR ${PROTOBUF_LIB_DIR}
+    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release -Dprotobuf_BUILD_TESTS=OFF
+               -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+               "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer"
+    INSTALL_COMMAND ""
+    BUILD_BYPRODUCTS ${PROTOBUF_LIB_DIR}/libprotobuf.a)
+endif()
+register_external_library(protobuf::libprotobuf  "${CMAKE_SOURCE_DIR}/external/protobuf/src" "${PROTOBUF_LIB_DIR}/libprotobuf.a")
+if(TARGET protobuf_tsan_external)
+  add_dependencies(protobuf_libprotobuf protobuf_tsan_external)
+endif()
 set(PROTOBUF_DIR "${CMAKE_SOURCE_DIR}/external/protobuf")
 register_external_library(date::date             "${CMAKE_SOURCE_DIR}/external/date/include" "")
 register_external_library(date::date-tz          "${CMAKE_SOURCE_DIR}/external/date/include" "${CMAKE_SOURCE_DIR}/external/date/build/libdate-tz.a")
@@ -322,6 +353,7 @@ add_subdirectory(${ENGINE_SOURCE_DIR}/fastqueue)
 add_subdirectory(${ENGINE_SOURCE_DIR}/httpsrv)
 add_subdirectory(${ENGINE_SOURCE_DIR}/dumper)
 add_subdirectory(${ENGINE_SOURCE_DIR}/wiconnector)
+add_subdirectory(${ENGINE_SOURCE_DIR}/cmcontent)
 add_subdirectory(${ENGINE_SOURCE_DIR}/cmstore)
 add_subdirectory(${ENGINE_SOURCE_DIR}/cmcrud)
 add_subdirectory(${ENGINE_SOURCE_DIR}/cmsync)
@@ -360,6 +392,7 @@ target_link_libraries(wazuh-engine
     cmstore::cmstore
     cmcrud::cmcrud
     cmsync::cmsync
+    cmcontent::cmcontent
     rawevtindexer::rawevtindexer
     confremote::confremote
 )
@@ -372,11 +405,41 @@ endif()
 # Link jemalloc for reduced memory fragmentation (unless explicitly disabled)
 wazuh_link_jemalloc(wazuh-engine PLAIN)
 
+# Engine-only jemalloc tuning: main.cpp turns on jemalloc's background purge threads once the process is
+# daemonized (WAZUH_ENGINE_JEMALLOC_TUNING). Only when jemalloc really is the engine's allocator:
+# - linked by wazuh_link_jemalloc() above. The link libraries decide, not JEMALLOC_LIB alone: that cache
+#   variable survives a reconfigure with DISABLE_JEMALLOC=ON, when nothing links it;
+# - no sanitizer that interposes malloc. FSANITIZE/TSANITIZE only instrument Debug builds (CMAKE_CXX_FLAGS_DEBUG),
+#   UBSan alone does not replace the allocator.
+get_target_property(_engineLinkLibs wazuh-engine LINK_LIBRARIES)
+set(_engineJemallocTuning OFF)
+if(JEMALLOC_LIB AND JEMALLOC_LIB IN_LIST _engineLinkLibs)
+  set(_engineJemallocTuning ON)
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _engineBuildType)
+  set(_engineFlags "${CMAKE_C_FLAGS} ${CMAKE_CXX_FLAGS} ${CMAKE_EXE_LINKER_FLAGS}")
+  if(_engineBuildType)
+    string(APPEND _engineFlags
+           " ${CMAKE_C_FLAGS_${_engineBuildType}} ${CMAKE_CXX_FLAGS_${_engineBuildType}}"
+           " ${CMAKE_EXE_LINKER_FLAGS_${_engineBuildType}}")
+  endif()
+  if(ENGINE_ENABLE_ASAN OR ENGINE_ENABLE_TSAN)
+    set(_engineJemallocTuning OFF)
+  elseif((FSANITIZE OR TSANITIZE) AND _engineBuildType STREQUAL "DEBUG")
+    set(_engineJemallocTuning OFF)
+  elseif(_engineFlags MATCHES "-fsanitize=[^ ]*(address|thread|memory|leak|hwaddress)")
+    set(_engineJemallocTuning OFF)
+  endif()
+endif()
+if(_engineJemallocTuning)
+  target_compile_definitions(wazuh-engine PRIVATE WAZUH_ENGINE_JEMALLOC_TUNING)
+endif()
+message(STATUS "wazuh-engine jemalloc tuning (background_thread): ${_engineJemallocTuning}")
+
 # Print LD anc CXX flags
 message(STATUS "engine CMAKE_CXX_FLAGS: ${CMAKE_CXX_FLAGS}")
 message(STATUS "engine CMAKE_EXE_LINKER_FLAGS: ${CMAKE_EXE_LINKER_FLAGS}")
 message(STATUS "engine CMAKE_SHARED_LINKER_FLAGS: ${CMAKE_SHARED_LINKER_FLAGS}")
-message(STATUS "engine CMAKE_MODULE_LINKER_FLAGS: ${CMAKE_MODULE_LINKER_FLAGS}") 
+message(STATUS "engine CMAKE_MODULE_LINKER_FLAGS: ${CMAKE_MODULE_LINKER_FLAGS}")
 
 # Create a custom test target
 function(get_all_targets _result _dir)
@@ -447,15 +510,3 @@ else (DOXYGEN_FOUND)
   message("Doxygen need to be installed to generate the doxygen documentation")
 endif (DOXYGEN_FOUND)
 endif(ENGINE_BUILD_DOCUMENTATION)
-
-# Custom clean targets
-add_custom_target( clean_insource
-    COMMAND rm -f "${CMAKE_SOURCE_DIR}/CMakeCache.txt"
-    COMMAND rm -rf "${CMAKE_SOURCE_DIR}/CMakeFiles"
-    COMMAND rm -f "${CMAKE_SOURCE_DIR}/cmake_install.cmake"
-    COMMAND rm -f "${CMAKE_SOURCE_DIR}/Makefile"
-    ERROR_QUIET )
-
-add_custom_target( clean_build
-    COMMAND rm -rf "${CMAKE_SOURCE_DIR}/build/*"
-    ERROR_QUIET )

@@ -1,7 +1,6 @@
 /*
  * Wazuh SysCollector
- * Copyright (C) 2015, Wazuh Inc.
- * October 8, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -10,19 +9,26 @@
  */
 #ifndef _SYSCOLLECTOR_HPP
 #define _SYSCOLLECTOR_HPP
+#include <atomic>
 #include <chrono>
 #include <thread>
 #include <condition_variable>
 #include <mutex>
+#include <shared_mutex>
 #include <memory>
 #include <optional>
 #include <atomic>
+#include <set>
+#include <string>
+#include <vector>
 
 #include "sysInfoInterface.h"
 #include "commonDefs.h"
 #include "dbsync.hpp"
 #include "syscollectorNormalizer.hpp"
 #include "syscollector.h"
+#include "syscollector_defs.hpp"
+#include "scanErrorLog.hpp"
 #include "asyncFlushController.hpp"
 #include "agent_sync_protocol_types.hpp"
 #include "iagent_sync_protocol.hpp"
@@ -100,9 +106,9 @@ class EXPORTED Syscollector final
         void destroy();
 
         // Sync protocol methods
-        void initSyncProtocol(const std::string& moduleName, const std::string& syncDbPath, const std::string& syncDbPathVD, MQ_Functions mqFuncs, std::chrono::seconds syncEndDelay,
-                              std::chrono::seconds timeout, unsigned int retries,
-                              size_t maxEps, uint32_t integrityInterval);
+        void initSyncProtocol(const std::string& moduleName, const std::string& syncDbPath, const std::string& syncDbPathVD,
+                              uint32_t integrityInterval);
+
         SyncModuleResult syncModule(Mode mode);
         void persistDifference(const std::string& id, Operation operation, const std::string& index, const std::string& data, uint64_t version, bool isDataContext = false);
         bool parseResponseBuffer(const uint8_t* data, size_t length);
@@ -125,6 +131,8 @@ class EXPORTED Syscollector final
         void runRecoveryProcess();
 
     private:
+        SYSCOLLECTOR_FRIEND_TEST_DECLARATIONS;
+
         Syscollector();
         ~Syscollector() = default;
         Syscollector(const Syscollector&) = delete;
@@ -168,7 +176,60 @@ class EXPORTED Syscollector final
          * @return true if first VD sync is done, false if this is the first scan (VDFIRST)
          */
         bool isVDFirstSyncDone();
+
+        /// @brief Holds the VD lane back until it can be resent as a first scan.
+        ///
+        /// Called at start-up while the VD lane is disabled (os, packages or, on Windows, hotfixes
+        /// switched off). Without the lane the manager keeps no vulnerabilities for this agent --
+        /// the disabled-collectors cleanup deletes them -- so whenever the lane comes back, the
+        /// manager has to rebuild them through the first-scan chain, which indexes them without an
+        /// alert each. Records that the lane must be re-armed and clears vd_first_sync_completed.
+        void holdVDLaneForRearm();
+
+        /// @brief Resends the VD inventory as one first-scan session once the lane is back.
+        ///
+        /// Runs from runRecoveryProcess() while the lane is enabled and a re-arm is pending, and
+        /// only after a scan has completed in this run: like the identity resync, it requeues the
+        /// whole VD inventory (OS, packages and, on Windows, hotfixes) and sends it in a single
+        /// session while vd_first_sync_completed is unset, so that session goes out as VDFIRST.
+        void rearmVDLaneIfPending();
+
+        /// @brief The VD lane re-arm state persisted in table_metadata (VD_REARM_* values).
+        /// @return The stored state; VD_REARM_NONE when unset or unreadable.
+        int64_t vdLaneRearmState();
+
+        /**
+         * @brief Whether a change in @p table is reported on the stateless (alert) path.
+         * @details A table that has not completed a scan since it was (re)enabled has no baseline:
+         *          what its next scan inserts is the inventory being rebuilt, not a change, so it is
+         *          reported only when notify_first_scan asks for first-scan events.
+         */
+        bool tableHasNotifiableBaseline(const std::string& table) const;
+
+        /// @brief Loads, at the start of a scan, the tables that have no scan baseline yet.
+        void loadTablesWithoutBaseline();
+
+        /// @brief Records that @p tables completed a scan, so their next changes are reported.
+        void recordScanBaseline(const std::vector<std::string>& tables);
+
+        /// @brief Body of deleteDatabase() without taking m_resourcesMutex.
+        /// @note The caller must already hold m_resourcesMutex. Exists so callers that
+        /// already hold it shared do not acquire it a second time on the same thread.
+        void deleteDatabaseUnlocked();
         void persistVDFirstSyncIfNeeded(const bool vdResult, const bool firstSyncDone);
+
+        /**
+         * @brief Synchronizes the VD tables (system, packages and hotfixes) and persists the
+         *        VDFirst marker when the session succeeds.
+         * @details Picks the sync option that fits the current state: SYNC when the agent's own
+         *          collectors rule VD scanning out, VDFIRST/VDSYNC otherwise. The session is
+         *          sent regardless of the VD feed offset the agent has heard about; what to do
+         *          with one built against an offset the node does not have is the manager's
+         *          decision.
+         * @param mode Synchronization mode to use for the session.
+         * @return The result of the session.
+         */
+        SyncModuleResult synchronizeVDTables(const Mode mode);
         /**
          * @brief Processes VD DataContext after scan completes
          * @details Queries the VD sync protocol database for pending DataValue items,
@@ -233,19 +294,30 @@ class EXPORTED Syscollector final
                                const std::string& destPath,
                                const std::string& sourceKey,
                                bool createFields);
+        void setJsonFieldArrayFromJsonString(nlohmann::json& target,
+                                             const nlohmann::json& source,
+                                             const std::string& destPath,
+                                             const std::string& sourceKey,
+                                             bool createFields);
 
         bool hasDataInTable(const std::string& tableName);
         void checkDisabledCollectorsIndicesWithData();
         void clearTablesForIndices(const std::vector<std::string>& indices);
         bool handleNotifyDataClean();
 
+        /**
+         * @brief Whether any disabled collector still has data the manager must be told to clean.
+         */
+        bool hasDisabledCollectorsData();
+
         // Recovery functions
         /**
          * @brief Checks if a full sync is required by calculating the checksum-of-checksums for a table and comparing it with the manager's
          * @param table_name The table to check
-         * @returns true if a full sync is required, false if a delta sync is sufficient
+         * @returns MISMATCH if a full sync is required, VALID if a delta sync is sufficient, NOT_CHECKED
+         *          (with the reason) if the check did not complete.
          */
-        bool checkIfFullSyncRequired(const std::string& tableName);
+        IntegrityCheckResult checkIfFullSyncRequired(const std::string& tableName);
 
         /**
          * @brief Get a metadata value from table_metadata.
@@ -289,6 +361,14 @@ class EXPORTED Syscollector final
          * @return true if interval has elapsed, false otherwise.
          */
         bool recoveryIntervalHasEllapsed(const std::string& tableName, int64_t integrityInterval);
+
+        /**
+         * @brief Get the configured document limit for a given index, thread-safely.
+         *
+         * @param index Index name to look up (e.g. "wazuh-states-inventory-packages").
+         * @return The configured limit, or 0 if unlimited/not configured.
+         */
+        size_t getDocumentLimit(const std::string& index);
 
         /**
          * @brief Validates a JSON message against schema and logs validation errors
@@ -409,6 +489,90 @@ class EXPORTED Syscollector final
          */
         void initializeDocumentCounts();
 
+        /// @brief Picks the sync protocol an index's data belongs on.
+        ///
+        /// The system, packages and hotfixes indices ride the VD protocol: the manager routes a
+        /// VD session through the scan lane, which both indexes the documents and feeds them to
+        /// the vulnerability scanner, so sending them on the plain protocol still populates
+        /// wazuh-states-inventory-* but silently leaves the scanner with nothing to evaluate.
+        /// Every path that hands rows to the manager has to make the same choice, hence one
+        /// place to make it.
+        ///
+        /// @param index Destination index name.
+        /// @return The VD protocol for a VD index when one exists, the plain protocol otherwise;
+        ///         nullptr if neither is initialized.
+        IAgentSyncProtocol* protocolForIndex(const std::string& index) const;
+
+        /// @brief Whether an index's data rides the VD protocol (system, packages, hotfixes).
+        static bool isVDIndex(const std::string& index);
+
+        /// @brief Replaces the manager's copy of one table with what this agent currently holds.
+        ///
+        /// Bumps every row's version, clears the manager's index, re-persists the whole table and
+        /// syncs it. Extracted from runRecoveryProcess() so the same work can be driven by more
+        /// than one trigger; it makes no decision about *whether* a resync is needed, only about
+        /// carrying one out.
+        ///
+        /// @param tableName Source dbsync table.
+        /// @param index Destination index name.
+        /// @return false when the table could not be resynced at all (version bump failed, rows
+        ///         could not be read, no protocol, or the manager refused the DataClean); when the
+        ///         caller tries again is the caller's decision, and @p retryNote says it. A failure
+        ///         of the final synchronization itself returns true: the data reached the queue
+        ///         and the ordinary sync cycle will drain it.
+        /// @param syncNow When false, the table is cleared and re-persisted but no session is
+        ///                opened, leaving the caller to send the queue. The identity resync uses
+        ///                that for the VD lane: its three indices have to reach the manager in
+        ///                one VDFirst session, which is the only one whose scan chain suppresses
+        ///                alerts, and each VDFirst session begins by deleting what the previous
+        ///                one indexed.
+        /// @param retryNote Appended to the message logged when the resync cannot be carried out,
+        ///                  saying when the caller will try again.
+        bool resyncTableToManager(const std::string& tableName,
+                                  const std::string& index,
+                                  bool syncNow,
+                                  const std::string& retryNote);
+
+        /// @brief Whether the collector that owns a table is enabled in the configuration.
+        /// @param tableName dbsync table to check.
+        /// @return false when its collector is switched off, so callers iterating INDEX_MAP skip it.
+        bool isCollectorEnabledForTable(const std::string& tableName) const;
+
+        /// @brief Re-sends every table when this agent's id has changed since the last sync.
+        ///
+        /// An agent deleted on the manager re-enrolls under a new id, but its local databases --
+        /// including first_sync_completed -- survive untouched, so every later cycle sends a
+        /// delta against a baseline the manager no longer has for this identity. Comparing the
+        /// id repairs that on the next cycle instead of waiting for integrity_interval to notice
+        /// it one table at a time.
+        ///
+        /// Reads the id from the shared-memory metadata provider, which is the same value, via
+        /// the same call, that stamps the outgoing session -- so a resync can never be sent
+        /// under an id different from the one it was compared against.
+        void checkAgentIdentity();
+
+        /// @brief Whether the agent id differs from the one Syscollector last synchronized as.
+        ///
+        /// Read-only twin of checkAgentIdentity()'s decision, for the sync thread to poll.
+        /// @return 1 when it changed; 0 when it did not, or was never recorded (adopted, not a
+        ///         change); -1 when it cannot tell: no id published yet, a failed read, or no sync
+        ///         protocol to resend with. The sync thread keeps its retry state on -1.
+        int agentIdentityChangeState();
+
+        /// @brief What checkAgentIdentity() and agentIdentityChangeState() both decide on.
+        enum class AgentIdentity
+        {
+            Unknown,    ///< No id published yet, or the marker could not be read.
+            Unrecorded, ///< No id recorded yet: adopted, never resynced.
+            Unchanged,  ///< Recorded and equal to the current one.
+            Changed     ///< Recorded and different: the manager has nothing under this id.
+        };
+
+        /// @brief Reads the current and the recorded agent id and classifies them.
+        /// @param currentId Set to the id the metadata provider publishes (0 when unknown).
+        /// @param syncedId Set to the id last recorded as synchronized (0 when none).
+        AgentIdentity readAgentIdentity(long& currentId, int64_t& syncedId);
+
         /**
          * @brief Checks if document limit has been reached for a given table/index
          *
@@ -423,10 +587,11 @@ class EXPORTED Syscollector final
         std::function<void(const std::string&)>                                  m_reportDiffFunction;
         std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> m_persistDiffFunction;
         std::function<void(const modules_log_level_t, const std::string&)>       m_logFunction;
+        ScanErrorLog                                                             m_scanErrors;
 
         AgentdQueryFunc                                                          m_agentdQuery;
         unsigned int                                                             m_intervalValue;
-        uint32_t                                                                 m_integrityIntervalValue;
+        std::atomic<uint32_t>                                                    m_integrityIntervalValue;
         bool                                                                     m_scanOnStart;
         bool                                                                     m_hardware;
         bool                                                                     m_os;
@@ -439,15 +604,54 @@ class EXPORTED Syscollector final
         std::atomic<bool>                                                        m_stopping;
         bool                                                                     m_initialized;
         bool                                                                     m_notify;
+        /// @brief notify_first_scan as configured. m_notify carries it only until the first scan
+        /// ends; the per-table baseline gate needs it for every later scan.
+        bool                                                                     m_notifyOnFirstScan {false};
+        /// @brief Tables with no scan baseline, loaded at the start of each scan and trimmed only
+        /// between scan tasks. Read from DBSync's dispatch threads while a task's transaction is
+        /// open, which is why it is never modified while one is: each task's transaction is
+        /// destroyed, and its dispatch drained, before the task returns.
+        std::set<std::string>                                                    m_tablesWithoutBaseline;
+        /// @brief Set once a scan completes in this run with the VD lane enabled: the re-arm waits
+        /// for it, so the first-scan session it sends carries the inventory that scan rebuilt.
+        std::atomic<bool>                                                        m_vdLaneScanCompleted {false};
+        /// @brief Set once the re-arm has requeued the VD inventory in this run: from then on the
+        /// lane is no longer held. Not persisted, so a run that ends before the first scan landed
+        /// leaves the re-arm pending and the next run requeues the inventory again.
+        std::atomic<bool>                                                        m_vdRearmRequeued {false};
+        /// @brief Set by notifyChange() when DBSync reports a row it could not write during the
+        /// running scan task, so that task's tables are not given a baseline. Written from DBSync's
+        /// dispatch threads, read and reset by the scan thread between tasks.
+        std::atomic<bool>                                                        m_scanTaskDbError {false};
+        /// @brief Serializes updateMetadataValue(): it rewrites the whole table_metadata from a
+        /// snapshot, and the scan and sync threads both call it, so two concurrent writers could
+        /// drop each other's key. A leaf lock: nothing that takes another lock runs while it is held.
+        std::mutex                                                               m_metadataMutex;
         std::atomic<bool>                                                        m_paused;
         std::atomic<bool>                                                        m_scanning;
         std::atomic<bool>                                                        m_syncing;
+        /// @brief Set while a flush sends. syncModule() and runRecoveryProcess() stand back from
+        /// it; pause() does not wait for it.
+        std::atomic<bool>                                                        m_flushInProgress {false};
+        /// @brief Set while runRecoveryProcess() or the start-up DataClean for disabled collectors
+        /// runs; each stands back from the other. A flush waits for it: the identity resync, the
+        /// integrity recovery and that DataClean clear the manager's indices, which would reset the
+        /// flush's session under it.
+        std::atomic<bool>                                                        m_recoveryInProgress {false};
+        /// @brief Set while the start-up DataClean for disabled collectors sends and deletes, on top
+        /// of m_recoveryInProgress. syncModule() stands back from it: it cannot use
+        /// m_recoveryInProgress for that, since runRecoveryProcess() calls it while holding the slot.
+        std::atomic<bool>                                                        m_startupDataCleanInProgress {false};
+        /// @brief Agent id change resends actually started, plus synchronizations that ran and failed
+        /// (the resend only follows a successful one). Reported by get_identity_changed so the sync
+        /// thread backs off only after a real attempt, not after a cycle that was skipped.
+        std::atomic<uint32_t>                                                    m_identityResyncAttempts {0};
         bool                                                                     m_groups;
         bool                                                                     m_users;
         bool                                                                     m_services;
         bool                                                                     m_browserExtensions;
-        unsigned int                                                             m_dataCleanRetries;
-        bool                                                                     m_allCollectorsDisabled;
+        std::atomic<unsigned int>                                                m_dataCleanRetries;
+        std::atomic<bool>                                                        m_allCollectorsDisabled;
         bool                                                                     m_vdSyncEnabled;
         std::unique_ptr<DBSync>                                                  m_spDBSync;
         std::condition_variable                                                  m_cv;
@@ -470,6 +674,17 @@ class EXPORTED Syscollector final
 
         // Mutex for thread-safe access to limits and counts
         std::mutex                                                               m_limitsMutex;
+
+        /// @brief Serializes releaseResources() against the entry points that other threads
+        /// keep driving while the module tears down: wcom's dispatcher is detached and never
+        /// joined, and agent-info's coordination polls call query() in-process from its own
+        /// module thread (e.g. the get_first_sync_completed guard, which reaches
+        /// getMetadataValue() and dereferences m_spDBSync). Those entry points take it shared
+        /// around each access; initSyncProtocol() publishes the protocols under the exclusive
+        /// lock and releaseResources() resets the members under it. The scan and sync workers
+        /// do not take it: they are joined before releaseResources() runs. Mirrors
+        /// SecurityConfigurationAssessment::m_resourcesMutex, added for the same defect.
+        mutable std::shared_mutex                                                m_resourcesMutex;
 };
 
 

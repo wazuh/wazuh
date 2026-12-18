@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -41,6 +41,10 @@ STATIC int w_logcollector_get_macos_log_type(const char * content);
  * @return Returns the variable associated with the specified regex type
  */
 w_exp_type_t w_check_regex_type(xml_node * node, const char * element);
+
+/* Reserved ("_"-prefixed) labels skipped by Read_Localfile() since the last Localfile_TakeReservedLabels().
+ * Only verify-agent-conf reads it, from its single thread. */
+static unsigned int reserved_labels_skipped = 0;
 
 int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
 {
@@ -114,6 +118,7 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
     logf[pl].ign = DEFAULT_FREQUENCY_SECS;
     logf[pl].exists = 1;
     logf[pl].future = 1;
+    logf[pl].diff_max_size = DIFF_DEFAULT_SIZE;
     logf[pl].reconnect_time = DEFAULT_EVENTCHANNEL_REC_TIME;
     logf[pl].regex_ignore = NULL;
     logf[pl].regex_restrict = NULL;
@@ -128,12 +133,12 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
             merror(XML_VALUENULL, node[i]->element);
             return (OS_INVALID);
         } else if (strcmp(node[i]->element, xml_localfile_future) == 0) {
-            logf[pl].diff_max_size = DIFF_DEFAULT_SIZE;
             if (node[i]->attributes) {
                 for (int j = 0; node[i]->attributes[j]; j++) {
                     if (strcmp(node[i]->attributes[j], xml_localfile_max_size_attr) == 0) {
                         long long value = w_validate_bytes(node[i]->values[j]);
-                        if (value == -1 || value > DIFF_MAX_SIZE) {
+                        // 0 would drop any backlog, and a value that does not fit in a long would wrap to negative
+                        if (value <= 0 || value > DIFF_MAX_SIZE || (long) value != value) {
                             mwarn(LOGCOLLECTOR_INV_VALUE_DEFAULT, node[i]->values[j], \
                                   xml_localfile_max_size_attr, xml_localfile_future);
 
@@ -249,6 +254,7 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
                         if (node[i]->values[j][0] == '_'){
                             mwarn("Labels starting with \"_\"  are reserved for internal use. Skipping label '%s'.", node[i]->values[j]);
                             flags.system = 1;
+                            reserved_labels_skipped++;
                         }
                         key_value = node[i]->values[j];
                     } else {
@@ -258,16 +264,15 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
                 }
             }
 
-            // Skip labels with "_"
-            if (flags.system == 1)
-                continue;
+            // Skip labels with "_": the warning above was logged; move on to the next element
+            if (flags.system != 1) {
+                if (!key_value) {
+                    merror("Expected 'key' attribute for label.");
+                    return (OS_INVALID);
+                }
 
-            if (!key_value) {
-                merror("Expected 'key' attribute for label.");
-                return (OS_INVALID);
+                logf[pl].labels = labels_add(logf[pl].labels, &labels_z, key_value, node[i]->content, flags, 1);
             }
-
-            logf[pl].labels = labels_add(logf[pl].labels, &labels_z, key_value, node[i]->content, flags, 1);
         } else if (strcmp(node[i]->element, xml_localfile_command) == 0) {
             /* We don't accept remote commands from the manager - just in case */
             if (log_config->agent_cfg == 1 && log_config->accept_remote == 0) {
@@ -591,6 +596,54 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
         }
     }
 
+    /* Targets from the manager may only name sockets defined in the local configuration */
+    if (log_config->agent_cfg == 1 && log_config->accept_remote == 0) {
+        int kept = 0;
+
+        for (int t = 0; logf[pl].target[t]; t++) {
+            int found = strcmp(logf[pl].target[t], "agent") == 0;
+
+            for (int s = 0; !found && log_config->socket_list && log_config->socket_list[s].name; s++) {
+                found = strcmp(log_config->socket_list[s].name, logf[pl].target[t]) == 0;
+            }
+
+            if (found) {
+                logf[pl].target[kept++] = logf[pl].target[t];
+                continue;
+            }
+
+            merror("Socket '%s' is not defined in the local configuration. "
+                   "Ignoring it as a target of localfile '%s' on the agent.conf",
+                   logf[pl].target[t], logf[pl].file);
+
+            /* Drop the output formats bound to the ignored target */
+            if (logf[pl].out_format) {
+                int f_kept = 0;
+
+                for (int f = 0; logf[pl].out_format[f]; f++) {
+                    if (logf[pl].out_format[f]->target && strcmp(logf[pl].out_format[f]->target, logf[pl].target[t]) == 0) {
+                        os_free(logf[pl].out_format[f]->target);
+                        os_free(logf[pl].out_format[f]->format);
+                        os_free(logf[pl].out_format[f]);
+                    } else {
+                        logf[pl].out_format[f_kept++] = logf[pl].out_format[f];
+                    }
+                }
+
+                logf[pl].out_format[f_kept] = NULL;
+            }
+
+            free(logf[pl].target[t]);
+        }
+
+        logf[pl].target[kept] = NULL;
+
+        if (kept == 0) {
+            w_clean_logreader(&logf[pl]);
+            return 0;
+        }
+    }
+
     /* Verify journald log config*/
     if (strcmp(logf[pl].logformat, JOURNALD_LOG) == 0) {
 
@@ -836,6 +889,12 @@ int Read_Localfile(XML_NODE node, void *d1, __attribute__((unused)) void *d2)
     }
 
     return (0);
+}
+
+unsigned int Localfile_TakeReservedLabels(void) {
+    unsigned int skipped = reserved_labels_skipped;
+    reserved_labels_skipped = 0;
+    return skipped;
 }
 
 int Test_Localfile(const char * path){

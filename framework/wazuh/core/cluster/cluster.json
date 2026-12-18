@@ -1,14 +1,14 @@
 {
     "files":{
         "etc/": {
-            "permissions": "0o640",
+            "permissions": "0o660",
             "source": "master",
-            "files": ["client.keys", "authd.pass"],
+            "files": ["client.keys", "authd.pass", "enrollment_tokens.json"],
             "recursive": false,
             "restart": false,
             "remove_subdirs_if_empty": false,
             "extra_valid": false,
-            "description": "client keys file database and enrollment shared password"
+            "description": "client keys file database, enrollment shared password and enrollment tokens"
         },
 
         "etc/shared/": {
@@ -49,7 +49,6 @@
         "worker": {
             "sync_integrity": 9,
             "sync_agent_info": 10,
-            "sync_agent_groups": 30,
             "timeout_agent_groups": 40,
             "keep_alive": 60,
             "connection_retry": 10,
@@ -76,11 +75,15 @@
         },
 
         "common":{
-            "active_response_polling": 30
+            "active_response_polling": 30,
+            "active_response_page_size": 1000,
+            "active_response_event_grace": 120,
+            "active_response_lookback": 120
         },
         "communication":{
             "timeout_cluster_request": 20,
             "timeout_dapi_request": 200,
+            "timeout_sendsync_request": 600,
             "timeout_receiving_file": 120,
             "max_zip_size": 1073741824,
             "min_zip_size": 31457280,

@@ -1,7 +1,8 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import logging
 import asyncio  # noqa
 import struct
 from unittest.mock import patch, AsyncMock, MagicMock, call
@@ -145,7 +146,7 @@ def test_wrong_character_encodings_wdb(send_mock, connect_mock):
     """
     Tests receiving a text with a bad character encoding from wazuh db
     """
-    def recv_mock(size_to_receive):
+    def recv_mock(size_to_receive, flags=0):
         bad_string = b' {"bad": "\x96bad"}'
         return format_msg(bad_string) if size_to_receive == 4 else bad_string
 
@@ -161,7 +162,7 @@ def test_null_values_are_removed(send_mock, connect_mock):
     """
     Tests '(null)' values are removed from the resulting dictionary
     """
-    def recv_mock(size_to_receive):
+    def recv_mock(size_to_receive, flags=0):
         nulls_string = b' [{"a": "a", "b": "(null)", "c": [1, 2, 3], "d": {"e": "(null)"}}]'
         return format_msg(nulls_string) if size_to_receive == 4 else nulls_string
 
@@ -177,14 +178,17 @@ def test_failed_send_private(send_mock, connect_mock):
     """
         Tests an exception is properly raised when it's not possible to send a msg to the wdb socket
     """
-    def recv_mock(size_to_receive):
+    def recv_mock(size_to_receive, flags=0):
         error_string = b'err {"agents": {"001": "Error"}}'
         return format_msg(error_string) if size_to_receive == 4 else error_string
 
     with patch('socket.socket.recv', side_effect=recv_mock):
         mywdb = WazuhDBConnection()
-        with pytest.raises(exception.WazuhException, match=".* 2003 .*"):
+        with pytest.raises(exception.WazuhException, match=".* 2003 .*") as exc_info:
             mywdb._send('test_msg')
+        # The raw backend error text must not leak into the exception message.
+        assert '{"agents": {"001": "Error"}}' not in str(exc_info.value)
+        assert exc_info.value.message == exception.WazuhException.ERRORS[2003]['message']
 
     with patch('socket.socket.recv', return_value=b'a' * (MAX_SOCKET_BUFFER_SIZE + 1)):
         mywdb = WazuhDBConnection()
@@ -192,10 +196,45 @@ def test_failed_send_private(send_mock, connect_mock):
             mywdb._send('test_msg')
 
 
+@pytest.mark.parametrize('kwargs, level', [({}, logging.ERROR), ({'error_log_level': logging.DEBUG}, logging.DEBUG)])
+@patch("socket.socket.connect")
+@patch("socket.socket.send")
+def test_failed_send_log_level(send_mock, connect_mock, kwargs, level):
+    """A refusal is an ERROR line unless the caller, who retries it, asks for a lower level."""
+    def recv_mock(size_to_receive, flags=0):
+        error_string = b'err An error occurred during the set of the groups'
+        return format_msg(error_string) if size_to_receive == 4 else error_string
+
+    with patch('socket.socket.recv', side_effect=recv_mock), patch('wazuh.core.wdb.logger') as logger_mock:
+        with pytest.raises(exception.WazuhException, match=".* 2003 .*"):
+            WazuhDBConnection().send('test_msg', **kwargs)
+
+    logger_mock.log.assert_called_once_with(
+        level, 'wazuh-db returned an error: An error occurred during the set of the groups')
+
+
+@patch("socket.socket.connect")
+@patch("socket.socket.send")
+def test_send_private_closed_connection(send_mock, connect_mock):
+    """Test that a closed/reset connection while reading the response header raises WazuhInternalError(2010)
+    instead of the unhandled struct.error/ConnectionResetError that used to escape `_send`."""
+    with patch('socket.socket.recv', return_value=b''):
+        mywdb = WazuhDBConnection()
+        with pytest.raises(exception.WazuhInternalError, match=r'\b2010\b'):
+            mywdb._send('test_msg')
+
+    with patch('socket.socket.recv', side_effect=ConnectionResetError):
+        mywdb = WazuhDBConnection()
+        with pytest.raises(exception.WazuhInternalError, match=r'\b2010\b'):
+            mywdb._send('test_msg')
+
+
 @pytest.mark.parametrize('error_query', [
     'Agent sql select test',
     'error sql select test',
-    'agent bad_digit sql select test',
+    # wazuh-db serves only the global and mitre databases: per-agent and task queries are refused
+    'agent 001 sql select test',
+    'task sql select test',
     'global sql delete test ;'
 ])
 @patch("socket.socket.connect")
@@ -222,12 +261,58 @@ def test_execute(send_mock, socket_send_mock, connect_mock):
         return ['ok', '{"total": 5}'] if raw else [{"total": 5}]
 
     mywdb = WazuhDBConnection()
-    mywdb.execute('agent 001 sql delete from test', delete=True)
-    mywdb.execute("agent 001 sql update test set value = 'test' where key = 'test'", update=True)
     with patch("wazuh.core.wdb.WazuhDBConnection._send", new=send_mock):
-        mywdb.execute("agent 001 sql select test from test offset 1 limit 1")
-        mywdb.execute("agent 001 sql select test from test offset 1 limit 1", count=True)
-        mywdb.execute("agent 001 sql select test from test offset 1 count")
+        mywdb.execute("global sql select test from test offset 1 limit 1")
+        mywdb.execute("global sql select test from test offset 1 limit 1", count=True)
+        mywdb.execute("global sql select test from test offset 1 count")
+
+
+@pytest.mark.parametrize('query, expected_count_query', [
+    # The query's own GROUP BY is removed from the count query
+    ("global sql select id from agent where (id > 0) group by id limit 10",
+     "global sql select count(*) from agent where (id > 0)  "),
+    # Literals that end in `group by <token>` keep every quote, so no value text turns into SQL
+    ("global sql select id from agent where (name = 'x group by a' or name = ' or (select 1) or ''group by a') "
+     "limit 10",
+     "global sql select count(*) from agent where (name = 'x group by a' or name = ' or (select 1) or ''group by a') "),
+    # The real clause is still removed when a literal holds the same text
+    ("global sql select id from agent where (name = 'group by id') group by id limit 10",
+     "global sql select count(*) from agent where (name = 'group by id')  "),
+])
+@patch("socket.socket.connect")
+def test_execute_count_query_keeps_literals(connect_mock, query, expected_count_query):
+    """The count query built by `execute` must strip only the GROUP BY clause outside string literals."""
+    sent = []
+
+    def send(msg, raw=False):
+        sent.append(msg)
+        return [{'count(*)': 0}]
+
+    mywdb = WazuhDBConnection()
+    with patch.object(mywdb, '_send', side_effect=send):
+        mywdb.execute(query)
+
+    assert sent[0] == expected_count_query
+    assert sent[0].count("'") % 2 == 0
+
+
+def test_strip_group_by_runs_on_sqlite():
+    """Two values ending in the same `group by <token>` must not flip the quoting of the count query."""
+    import sqlite3
+
+    from wazuh.core.wdb import _strip_group_by
+
+    db = sqlite3.connect(':memory:')
+    db.execute("create table agent (id integer, name text, internal_key text)")
+    db.executemany("insert into agent values (?, ?, ?)", [(1, 'a', 'secret1'), (2, 'b', 'secret2')])
+    injected = ("select count(*) from agent where (id = 1) and (name = 'x group by a' or name = "
+                "' or (select count(*) from agent where id = 2 and length(internal_key) > 3) > 0 "
+                "or ''group by a') group by id")
+    count_query = _strip_group_by(injected)
+
+    # With the strip running over the literals, the subquery became SQL and this count was 1
+    assert count_query.endswith("group by a') ")
+    assert db.execute(count_query).fetchone()[0] == 0
 
 
 @patch("socket.socket.connect")
@@ -239,33 +324,34 @@ def test_execute_pagination(socket_send_mock, connect_mock):
     with patch("wazuh.core.wdb.WazuhDBConnection._send",
                side_effect=[[{'total': 5}], exception.WazuhInternalError(2009), ['ok', '{"total": 5}'],
                             ['ok', '{"total": 5}']]):
-        mywdb.execute("agent 001 sql select test from test offset 1 limit 500")
+        mywdb.execute("global sql select test from test offset 1 limit 500")
 
     # Test pagination error
     with patch("wazuh.core.wdb.WazuhDBConnection._send",
                side_effect=[[{'total': 5}], exception.WazuhInternalError(2009)]):
         with pytest.raises(exception.WazuhInternalError, match=".* 2009 .*"):
-            mywdb.execute("agent 001 sql select test from test offset 1 limit 1")
+            mywdb.execute("global sql select test from test offset 1 limit 1")
 
 
-@pytest.mark.parametrize('error_query, error_type, expected_exception, delete, update', [
-    ('agent 001 sql delete test', None, 2004, True, False),
-    ('agent 001 sql update test', None, 2004, False, True),
-    ('agent 001 sql select test from test offset 1 limit 1', ValueError, 2006, False, False),
-    ('agent 001 sql select test from test offset 1 limit 1', Exception, 2007, False, False)
+@pytest.mark.parametrize('error_query, error_type, expected_exception', [
+    # Only select queries are sent to wazuh-db
+    ('global sql delete from test', None, 2004),
+    ("global sql update test set value = 'test' where key = 'test'", None, 2004),
+    ('global sql select test from test offset 1 limit 1', ValueError, 2006),
+    ('global sql select test from test offset 1 limit 1', Exception, 2007)
 ])
 @patch("socket.socket.connect")
 @patch("socket.socket.send")
-def test_failed_execute(send_mock, connect_mock, error_query, error_type, expected_exception, delete, update):
+def test_failed_execute(send_mock, connect_mock, error_query, error_type, expected_exception):
     mywdb = WazuhDBConnection()
     if not error_type:
         with pytest.raises(exception.WazuhException, match=f'.* {expected_exception} .*'):
-            mywdb.execute(error_query, delete=delete, update=update)
+            mywdb.execute(error_query)
     else:
         with patch("wazuh.core.wdb.WazuhDBConnection._send", return_value=[{'total': 5}]):
             with patch("wazuh.core.wdb.min", side_effect=error_type):
                 with pytest.raises(exception.WazuhException, match=f'.* {expected_exception} .*'):
-                    mywdb.execute(error_query, delete=delete, update=update)
+                    mywdb.execute(error_query)
 
 
 @pytest.mark.parametrize('string', [

@@ -1,6 +1,5 @@
 """
-Copyright (C) 2015, Wazuh Inc.
-March 28, 2022.
+Copyright (C) Wazuh Inc.
 
 This program is free software; you can redistribute it
 and/or modify it under the terms of the GNU General Public
@@ -8,13 +7,33 @@ License (version 2) as published by the FSF - Free Software
 Foundation.
 """
 
+import json
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from ci import utils
 from ci import build_tools
+
+
+def printWarningAnnotation(msg):
+    """
+    Emit a GitHub Actions warning annotation. The workflow command is only
+    recognized at the start of a line; outside GitHub Actions it is a plain
+    log line.
+
+    Args:
+        - msg(str): Single-line message to annotate the run with.
+
+    Returns:
+        - None
+
+    Raises:
+        - None
+    """
+    print("::warning::{}".format(" ".join(str(msg).split())), flush=True)
 
 
 def checkCoverage(output, linesThreshold=90.0, functionsThreshold=90.0):
@@ -266,7 +285,7 @@ def runCoverage(moduleName, target="agent"):
         errorString = "Error Running lcov: {}".format(out.returncode)
         raise ValueError(errorString)
     # Check if coverage info file has valid records before running genhtml.
-    # Cross-compiled targets (e.g. winagent) may produce empty coverage data.
+    # Without records there is nothing to compare against the thresholds.
     coverageInfoFile = "{}/code_coverage.info".format(reportFolder)
     has_coverage_data = False
     try:
@@ -279,10 +298,25 @@ def runCoverage(moduleName, target="agent"):
         pass
 
     if not has_coverage_data:
-        utils.printGreen(
-            msg="[genhtml: SKIPPED - no coverage data collected (cross-compiled target)]"
+        # The module/target pairs runReadyToReview exempts from coverage are
+        # the only ones where an empty capture is not an error.
+        if target == "winagent" and moduleName in ("data_provider",
+                                                   "shared_modules/file_helper"):
+            utils.printInfo(
+                msg="[Coverage: NOT CHECKED - no coverage data collected for {} in {} target]".format(
+                    moduleName, target)
+            )
+            printWarningAnnotation(
+                "Coverage thresholds were not checked for {} ({}): no coverage data collected".format(
+                    moduleName, target)
+            )
+            return
+        utils.printFail(
+            msg="[Coverage: FAILED - no coverage data collected ({} directories with .gcda files under {})]".format(
+                len(paths), centralizedBuildDir)
         )
-        return
+        raise ValueError("No coverage data collected for {} in {} target".format(
+            moduleName, target))
 
     genhtmlCommand = "genhtml {0}/code_coverage.info --branch-coverage \
                       --output-directory {0}".format(reportFolder)
@@ -401,14 +435,18 @@ def runReadyToReview(moduleName, clean=False, target="agent"):
     # We run the test tool for syscheckd in Windows
     if moduleName == "syscheckd" and target == "winagent":
         runTestToolForWindows(moduleName=moduleName, testToolConfig=smokeTestConfig)
-        runTestToolCheck(moduleName=moduleName)
+        # The Windows test tool run only writes the registry outputs
+        runTestToolCheck(moduleName=moduleName, testCases="Registry")
 
     # The ASAN check is in the end. It builds again the module but with the ASAN flag
     # and runs the test tool.
     # Running this type of check in Windows will be analyzed in #17019
-    if target != "winagent" and moduleName != "shared_modules/agent_metadata" and moduleName != "shared_modules/file_helper" and moduleName != "wazuh_modules/agent_info" and moduleName != "wazuh_modules/sca":
+    if target != "winagent" and moduleName != "shared_modules/agent_metadata" and moduleName != "shared_modules/file_helper" and moduleName != "wazuh_modules/agent_info" and moduleName != "wazuh_modules/sca" and moduleName != "client-agent/https_client":
         runASAN(moduleName=moduleName,
                 testToolConfig=smokeTestConfig)
+        # The test tool run under ASAN only writes the file outputs
+        if moduleName == "syscheckd":
+            runTestToolCheck(moduleName=moduleName, testCases="AtomicActions or FileTransactions")
     if clean:
         os.chdir(os.path.join(utils.rootPath(), moduleName))
         utils.deleteLogs(moduleName=moduleName)
@@ -546,6 +584,11 @@ def runTestToolForWindows(moduleName, testToolConfig):
     # Setup WINEPATH for Wine
     winepath_str = setup_winepath()
 
+    # Outputs of an earlier run would let the check pass on stale files
+    build_tools.cleanFolder(
+        moduleName=moduleName,
+        additionalFolder=os.path.join(module[0]["smoke_tests_path"], "output")
+    )
     for element in module:
         path = os.path.join(binDir, element['test_tool_name'])
         args = " ".join(element['args'])
@@ -705,8 +748,9 @@ def runTests(moduleName):
             subprocess.run('wine reg add "HKCU\\Software\\Wine\\WineDbg" /v ShowCrashDialog /t REG_DWORD /d 0 /f',
                           shell=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    # Run ctest with the module label
-    command = f'ctest -L {moduleLabel} -V'
+    # Run ctest with the module label. A label that selects no test is an
+    # error: without it ctest exits 0 having run nothing.
+    command = f'ctest -L {moduleLabel} -V --no-tests=error'
     out = subprocess.run(command,
                          stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE,
@@ -726,51 +770,101 @@ def runTests(moduleName):
         raise ValueError(errorString)
 
 
-def runTestToolCheck(moduleName):
+def runTestToolCheck(moduleName, testCases):
     """
     Results are taken in JSON format after running the test tool
     and validated using pytest.
 
     Args:
         - moduleName: Library to analyze test tool results using pytest tool.
+        - testCases: pytest -k expression that selects the cases whose
+                     output the preceding test tool run produced.
 
     Returns:
         - None
 
     Raises:
-        - CalledProcessError: Raises an exception when fails some test.
+        - ValueError: Raises an exception when pytest fails, can't collect
+                      the selected cases or isn't installed.
     """
     path = os.path.join(utils.currentPath(), "tests")
-    pathResult = os.path.join(path, "results")
-    if not os.path.exists(pathResult):
-        os.makedirs(pathResult)
 
-    cmd = "pytest -svx {} --moduleName={} \
-           --html=ci/tests/results/results.html \
-           --capture=tee-sys"
+    # Same interpreter as build.py: the workflow installs pytest into it.
+    cmd = [sys.executable, "-m", "pytest", "-svx", path,
+           "--moduleName={}".format(moduleName), "-k", testCases,
+           "--capture=tee-sys"]
+    out = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    if out.returncode == 0:
+        utils.printGreen(msg="[TestTool check: PASSED]")
+        return
+
+    tailLines = 40
+    for stream in (out.stdout, out.stderr):
+        lines = stream.decode("utf-8", "replace").splitlines()
+        if lines:
+            print("\n".join(lines[-tailLines:]), flush=True)
+    utils.printFail(msg="[TestTool check: FAILED]")
+    raise ValueError("TestTool check for {} failed: pytest exit code {}".format(
+        moduleName, out.returncode))
+
+
+def getLabelTests(buildDir, label):
+    """
+    List the tests registered in CTest under a label, without running
+    anything.
+
+    Args:
+        - buildDir(str): Configured build directory.
+        - label(str): CTest label.
+
+    Returns:
+        - tests(list): One dict per test, sorted by name, with the keys
+                       "name", "command" (the argument list CTest runs),
+                       "workingDirectory" (CTest reports the test's binary
+                       directory when the test sets none), "environment"
+                       (its ENVIRONMENT entries, "NAME=value") and
+                       "disabled", or None when CTest could not be queried.
+
+    Raises:
+        - None
+    """
     try:
         out = subprocess.run(
-            cmd.format(path, moduleName),
+            ["ctest", "--show-only=json-v1"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            shell=True,
+            cwd=buildDir,
             check=False,
         )
-        if out.returncode == 0:
-            utils.printGreen(msg="[TestTool check: PASSED]")
-    except Exception as e:
-        errorString = "Error checking test tool results. See more details {}".format(
-            os.path.join(pathResult, "results.html")
-        )
-        utils.printFail(msg="[TestTool check: FAILED]")
-        print(errorString)
-        raise e
+        if out.returncode != 0:
+            return None
+        ctestInfo = json.loads(out.stdout.decode("utf-8", "replace"))
+        tests = []
+        for test in ctestInfo["tests"]:
+            properties = {prop.get("name"): prop.get("value")
+                          for prop in test.get("properties", [])}
+            if label in properties.get("LABELS", []) and test.get("command"):
+                tests.append({
+                    "name": test["name"],
+                    "command": test["command"],
+                    "workingDirectory": properties.get("WORKING_DIRECTORY"),
+                    "environment": properties.get("ENVIRONMENT", []),
+                    "disabled": bool(properties.get("DISABLED", False)),
+                })
+        return sorted(tests, key=lambda test: test["name"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def runValgrind(moduleName):
     """
-    Execute all tests with valgrind tool in order to check memory leaks
-    in the library code.
+    Run every test of the module's CTest label under valgrind, to check
+    memory errors and leaks in the library code.
 
     Args:
         - moduleName: Library to be analyzed using valgrind tool.
@@ -779,7 +873,8 @@ def runValgrind(moduleName):
         - None
 
     Raises:
-        - ValueError: Raises an exception when fails for some reason.
+        - ValueError: Raises an exception when the tests can't be listed or
+                      any of them fails under valgrind.
     """
     utils.printHeader(moduleName=moduleName,
                       headerKey="valgrind")
@@ -792,39 +887,64 @@ def runValgrind(moduleName):
                            fsanitize=False,
                            valgrind=True)
 
-    tests = []
-    reg = re.compile(r".*(?:unit_test|integration_test|interface_test|_test|_tests)(?:\.exe)?$")
+    # Same label runTests passes to ctest -L
+    moduleLabel = os.path.basename(moduleName)
+    buildDir = os.path.join(utils.rootPath(), "build")
+    tests = getLabelTests(buildDir=buildDir, label=moduleLabel)
+    if not tests:
+        utils.printFail(msg="[Memory leak check: FAILED]")
+        errorString = "No test of label '{}' to run under valgrind{}".format(
+            moduleLabel, " (CTest could not be queried)" if tests is None else "")
+        raise ValueError(errorString)
 
-    # Centralized build: tests are in build/bin/
-    currentDir = os.path.join(utils.rootPath(), "build", "bin")
-    moduleBaseName = os.path.basename(moduleName)
-
-    objects = os.scandir(currentDir)
-    for entry in objects:
-        if entry.is_file() and bool(re.match(reg, entry.name)):
-            # Filter by module name prefix
-            if not entry.name.startswith(moduleBaseName):
-                continue
-            tests.append(entry.name)
-    valgrindCommand = "valgrind --leak-check=full --show-leak-kinds=all \
-                       -q --error-exitcode=1 {}".format("./")
-    oldPath = os.getcwd()
-    os.chdir(currentDir)
+    valgrindCommand = ["valgrind", "--leak-check=full", "--show-leak-kinds=all",
+                       "-q", "--error-exitcode=1"]
+    # A test that hangs under valgrind fails here naming the test, when the
+    # job timeout leaves room for it
+    timeoutSeconds = 1800
+    failed = []
+    checked = []
     for test in tests:
-        out = subprocess.run(
-            os.path.join(valgrindCommand, test),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            shell=True,
-            check=False,
-        )
-        if out.returncode == 0:
-            utils.printGreen(msg="[{} : PASSED]".format(test))
+        if test["disabled"]:
+            utils.printInfo(msg="[{} : SKIPPED - disabled in CTest]".format(test["name"]))
+            continue
+        env = dict(os.environ)
+        env.update(entry.split("=", 1) for entry in test["environment"] if "=" in entry)
+        try:
+            out = subprocess.run(
+                valgrindCommand + test["command"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                cwd=test["workingDirectory"] or os.path.join(buildDir, "bin"),
+                env=env,
+                timeout=timeoutSeconds,
+                check=False,
+            )
+            returnCode, stdout, stderr = out.returncode, out.stdout, out.stderr
+        except subprocess.TimeoutExpired as e:
+            returnCode, stdout, stderr = None, e.stdout or b"", e.stderr or b""
+        if returnCode == 0:
+            utils.printGreen(msg="[{} : PASSED]".format(test["name"]))
         else:
-            print(out.stdout.decode('utf-8', 'replace'))
-            print(out.stderr.decode('utf-8', 'replace'))
-            utils.printFail(msg="[{} : FAILED]".format(test))
-            errorString = "Error Running valgrind: {}".format(out.returncode)
-            raise ValueError(errorString)
-    os.chdir(oldPath)
+            print(stdout.decode('utf-8', 'replace'))
+            print(stderr.decode('utf-8', 'replace'))
+            utils.printFail(msg="[{} : {}]".format(
+                test["name"], "FAILED" if returnCode is not None
+                else "TIMED OUT after {} s".format(timeoutSeconds)))
+            failed.append(test["name"])
+        checked.append(test["name"])
+
+    if not checked:
+        utils.printFail(msg="[Memory leak check: FAILED]")
+        raise ValueError("Error Running valgrind: every test of label '{}' is disabled in CTest".format(moduleLabel))
+    if failed:
+        utils.printFail(msg="[Memory leak check: FAILED]")
+        errorString = "Error Running valgrind: {} of {} tests of label '{}' failed: {}".format(
+            len(failed), len(checked), moduleLabel, ", ".join(failed))
+        raise ValueError(errorString)
+
+    utils.printInfo(
+        msg="Checked with valgrind ({}): {}".format(
+            len(checked), ", ".join(checked))
+    )
     utils.printGreen(msg="[Memory leak check: PASSED]", module=moduleName)

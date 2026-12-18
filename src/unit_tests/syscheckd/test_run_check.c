@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -15,6 +15,7 @@
 #include <string.h>
 
 #include "../wrappers/common.h"
+#include "../wrappers/posix/pthread_wrappers.h"
 #include "../wrappers/posix/stat_wrappers.h"
 #include "../wrappers/linux/inotify_wrappers.h"
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
@@ -25,12 +26,16 @@
 #include "../wrappers/wazuh/shared_modules/agent_sync_protocol_wrappers.h"
 #include "../wrappers/wazuh/syscheckd/create_db_wrappers.h"
 #include "../wrappers/wazuh/syscheckd/fim_db_wrappers.h"
+#include "../wrappers/wazuh/syscheckd/fim_recovery_wrappers.h"
 #include "../wrappers/wazuh/syscheckd/run_realtime_wrappers.h"
 #include "../wrappers/wazuh/syscheckd/win_whodata_wrappers.h"
 
 #include "syscheck.h"
 #include "../syscheckd/src/db/include/db.h"
 #include "syscheck-config.h"
+#ifndef TEST_WINAGENT
+#include "rootcheck.h"
+#endif
 
 #ifdef TEST_WINAGENT
 #include "../wrappers/windows/processthreadsapi_wrappers.h"
@@ -49,7 +54,6 @@ DWORD WINAPI __real_fim_run_integrity(__attribute__((unused)) void * args);
 void * fim_run_integrity(__attribute__((unused)) void * args);
 void * __real_fim_run_integrity(__attribute__((unused)) void * args);
 #endif
-bool __wrap_fim_recovery_integrity_interval_has_elapsed(char* table_name, int64_t integrity_interval);
 
 /* DataClean helper function prototypes */
 bool fim_has_configured_directories(void);
@@ -95,7 +99,18 @@ static void call_real_fim_run_integrity(void) {
 #endif
 }
 
+/* Unlocks of the watched mutex (mutex_unlock_watched_ptr) counted when each asp_sync_module call
+ * ran, in call order, for the cases that check a send happens after a release. */
+#define MAX_RECORDED_SYNCS 4
+static unsigned int unlocks_at_sync[MAX_RECORDED_SYNCS];
+static size_t recorded_syncs = 0;
+
 void __wrap_asp_sync_module_hook(void) {
+    if (recorded_syncs < MAX_RECORDED_SYNCS) {
+        unlocks_at_sync[recorded_syncs] = mutex_unlock_call_count;
+    }
+    recorded_syncs++;
+
     if (stop_fim_integrity_on_sync) {
         fim_sync_module_running = 0;
     }
@@ -343,6 +358,20 @@ static int teardown_max_fps(void **state) {
     return 0;
 }
 
+// Unconditional counterpart to __wrap_asp_sync_module_use_full_result(true): a cmocka
+// expectation failure inside call_real_fim_run_integrity() longjmps out of the test body via
+// fail(), skipping any manual reset placed after that call. Without this teardown the toggle
+// would stay true, and the next test using the plain will_return(__wrap_asp_sync_module, <bool>)
+// API would have that bool reinterpreted as a SyncModuleResult_t* and dereferenced.
+static int teardown_asp_sync_module_full_result(void **state) {
+    __wrap_asp_sync_module_use_full_result(false);
+    // Same reason: a case that fails before its own reset would leave the next integrity pass
+    // marking a table as recovered, and the watched mutex would narrow every later unlock count.
+    __wrap_fim_recovery_run_integrity_checks_recover_first_table(false);
+    mutex_unlock_watched_ptr = NULL;
+    return 0;
+}
+
 #ifdef TEST_WINAGENT
 
 static int setup_hash(void **state) {
@@ -402,13 +431,31 @@ static void expect_fim_startup_log(bool first_sync_completed) {
 }
 
 static void expect_fim_run_integrity_sync_body(AgentSyncProtocolHandle* handle, uint32_t sync_interval, bool persist_first_sync_marker, bool expect_recovery_pass) {
+    static SyncModuleResult_t sync_result;
+
     expect_string(__wrap__minfo, formatted_msg, "Starting FIM synchronization.");
 
     expect_value(__wrap_asp_sync_module, handle, handle);
     expect_value(__wrap_asp_sync_module, mode, MODE_DELTA);
-    will_return(__wrap_asp_sync_module, true);
 
-    expect_string(__wrap__minfo, formatted_msg, "FIM synchronization finished successfully.");
+    if (persist_first_sync_marker) {
+        /* #38899: the marker may only be persisted once a sync has proven it actually reached
+         * the manager, so this case must mock a cycle that did -- an empty-queue "success" with
+         * sent_anything left false must never be enough (that's exactly the bug being tested
+         * against elsewhere; see the sent_anything doc comment in agent_sync_protocol_types.hpp). */
+        sync_result = (SyncModuleResult_t){0};
+        sync_result.success = true;
+        sync_result.sent_anything = true;
+        __wrap_asp_sync_module_use_full_result(true);
+        will_return(__wrap_asp_sync_module, &sync_result);
+        expect_string(__wrap__minfo, formatted_msg, "FIM synchronization finished successfully.");
+    } else {
+        /* The shared asp_sync_module wrapper zero-fills its result, so sent_anything is false and
+         * run_check reports the empty-cycle wording. That distinction is the point of the field:
+         * "successfully" would claim the manager took data it never received. */
+        will_return(__wrap_asp_sync_module, true);
+        expect_string(__wrap__minfo, formatted_msg, "FIM synchronization finished: nothing to send.");
+    }
 
     if (persist_first_sync_marker) {
 #ifndef TEST_WINAGENT
@@ -422,15 +469,13 @@ static void expect_fim_run_integrity_sync_body(AgentSyncProtocolHandle* handle, 
     // synchronization (fim_sync_module_running already cleared), so tests that stop the
     // loop through the sync wrapper must not expect it.
     if (expect_recovery_pass) {
-#ifdef TEST_WINAGENT
-        /* On Windows, fim_run_integrity checks 3 tables: file, registry key, and registry value */
-        expect_function_call(__wrap_fim_recovery_integrity_interval_has_elapsed);
-        will_return(__wrap_fim_recovery_integrity_interval_has_elapsed, false);
-        expect_function_call(__wrap_fim_recovery_integrity_interval_has_elapsed);
-        will_return(__wrap_fim_recovery_integrity_interval_has_elapsed, false);
-#endif
-        expect_function_call(__wrap_fim_recovery_integrity_interval_has_elapsed);
-        will_return(__wrap_fim_recovery_integrity_interval_has_elapsed, false);
+        /* #38601: the identity check runs before the per-table loop. Zero means the metadata
+         * provider has published nothing, which is the "unknown id, do nothing" path -- these
+         * cases are about the integrity loop, not about a re-enrollment. */
+        will_return(__wrap_asp_get_agent_id, 0);
+
+        /* The per-table pass itself is covered by test_recovery. */
+        expect_function_call(__wrap_fim_recovery_run_integrity_checks);
     }
 
     expect_string(__wrap__mdebug1,
@@ -441,21 +486,76 @@ static void expect_fim_run_integrity_sync_body(AgentSyncProtocolHandle* handle, 
 }
 
 static void expect_fim_flush_sync_body(AgentSyncProtocolHandle* handle, bool persist_first_sync_marker) {
+    static SyncModuleResult_t sync_result;
+
     expect_string(__wrap__minfo, formatted_msg, "Starting FIM synchronization requested by agent-info.");
 
     expect_value(__wrap_asp_sync_module, handle, handle);
     expect_value(__wrap_asp_sync_module, mode, MODE_DELTA);
-    will_return(__wrap_asp_sync_module, true);
-
-    expect_string(__wrap__minfo, formatted_msg, "FIM synchronization requested by agent-info finished successfully.");
 
     if (persist_first_sync_marker) {
+        // #38899: same reasoning as expect_fim_run_integrity_sync_body -- the marker may only be
+        // persisted once a sync has proven it actually reached the manager, so this case must
+        // mock a cycle that did.
+        sync_result = (SyncModuleResult_t){0};
+        sync_result.success = true;
+        sync_result.sent_anything = true;
+        __wrap_asp_sync_module_use_full_result(true);
+        will_return(__wrap_asp_sync_module, &sync_result);
+        expect_string(__wrap__minfo, formatted_msg, "FIM synchronization requested by agent-info finished successfully.");
+
 #ifndef TEST_WINAGENT
         will_return(__wrap_time, 123456);
 #endif
         expect_string(__wrap_fim_db_update_last_sync_time_value, table_name, TEST_FIM_FIRST_SYNC_COMPLETED_METADATA_KEY);
         expect_any(__wrap_fim_db_update_last_sync_time_value, timestamp);
+    } else {
+        will_return(__wrap_asp_sync_module, true);
+
+        // The shared __wrap_asp_sync_module zero-fills its result, so sent_anything is false and
+        // this is the empty-cycle wording.
+        expect_string(__wrap__minfo, formatted_msg, "FIM synchronization requested by agent-info finished: nothing to send.");
     }
+}
+
+// Drives asp_sync_module() through __wrap_asp_sync_module_use_full_result(true) so the failure can
+// carry local_transport_unavailable and consecutive_failures, then expects the INFO/WARNING log the
+// classification logic in run_check.c should produce for that failure streak.
+static void expect_fim_run_integrity_sync_body_local_transport_unavailable(AgentSyncProtocolHandle* handle,
+                                                                            uint32_t sync_interval,
+                                                                            unsigned int consecutive_failures) {
+    static SyncModuleResult_t sync_result;
+    // expect_string() stores the pointer, not a copy, so this must outlive the function
+    // (the comparison happens later, when __wrap__minfo/__wrap__mwarn are actually invoked).
+    static char expected_msg[SYNC_FAILURE_REASON_MAX_LEN + 64];
+
+    sync_result = (SyncModuleResult_t){0};
+    sync_result.local_transport_unavailable = true;
+    sync_result.consecutive_failures = consecutive_failures;
+    snprintf(sync_result.failure_reason, sizeof(sync_result.failure_reason), "Local sync intake is unreachable.");
+
+    expect_string(__wrap__minfo, formatted_msg, "Starting FIM synchronization.");
+
+    __wrap_asp_sync_module_use_full_result(true);
+    expect_value(__wrap_asp_sync_module, handle, handle);
+    expect_value(__wrap_asp_sync_module, mode, MODE_DELTA);
+    will_return(__wrap_asp_sync_module, &sync_result);
+
+    if (consecutive_failures <= SYNC_MANAGER_NOT_READY_TOLERANCE) {
+        snprintf(expected_msg, sizeof(expected_msg), "FIM synchronization deferred: %s Will retry next cycle.",
+                 sync_result.failure_reason);
+        expect_string(__wrap__minfo, formatted_msg, expected_msg);
+    } else {
+        snprintf(expected_msg, sizeof(expected_msg), "FIM synchronization failed %u times in a row: %s",
+                 consecutive_failures, sync_result.failure_reason);
+        expect_string(__wrap__mwarn, formatted_msg, expected_msg);
+    }
+
+    expect_string(__wrap__mdebug1,
+                  formatted_msg,
+                  sync_interval == 1
+                      ? "FIM synchronization finished, waiting for 1 seconds before next run."
+                      : "FIM synchronization finished, waiting for 0 seconds before next run.");
 }
 /* tests */
 
@@ -1295,6 +1395,103 @@ void test_fim_run_integrity_pause_still_waits_after_skip_is_consumed(void **stat
     syscheck.fim_pause_requested.data = 0;
 }
 
+/* A recovery queued in the integrity pass is sent after the scan and realtime mutexes are released,
+ * in one regular cycle, and a cycle that stops at its block limit says entries are still queued. */
+void test_fim_run_integrity_sends_recovered_tables_after_unlock(void **state) {
+    AgentSyncProtocolHandle* original_handle = syscheck.sync_handle;
+    uint32_t original_sync_interval = syscheck.sync_interval;
+    AgentSyncProtocolHandle* handle = (AgentSyncProtocolHandle*)0x1234;
+    static SyncModuleResult_t regular_result;
+    static SyncModuleResult_t recovery_result;
+
+    (void)state;
+
+    syscheck.sync_handle = handle;
+    syscheck.sync_interval = 1;
+    syscheck.fim_pause_requested.data = 0;
+    fim_flush_in_progress.data = 0;
+    fim_sync_module_running = 1;
+    /* fim_sync_lock_scan_mutex() takes these with the real pthread_mutex_trylock(), while the
+     * unlocks go through the ignored wrapper, so an earlier case that ran the recovery pass leaves
+     * them held. Start from released mutexes so this case reaches the pass. */
+    pthread_mutex_init(&syscheck.fim_scan_mutex, NULL);
+    pthread_mutex_init(&syscheck.fim_realtime_mutex, NULL);
+#ifdef TEST_WINAGENT
+    pthread_mutex_init(&syscheck.fim_registry_scan_mutex, NULL);
+#endif
+    stop_fim_integrity_on_sleep = true;
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+#ifdef TEST_WINAGENT
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+#endif
+
+    // No first sync yet, so the cycle runs without the initial wait; the regular sync sends
+    // nothing, so no marker is written. The loop stops on the wait that follows the cycle.
+    expect_string(__wrap_fim_db_get_last_sync_time, table_name, TEST_FIM_FIRST_SYNC_COMPLETED_METADATA_KEY);
+    will_return(__wrap_fim_db_get_last_sync_time, 0);
+    expect_fim_startup_log(false);
+#ifdef TEST_WINAGENT
+    expect_value(wrap_Sleep, dwMilliseconds, 1000);
+#else
+    expect_value(__wrap_sleep, seconds, 1);
+#endif
+
+    __wrap_asp_sync_module_use_full_result(true);
+
+    // The regular sync of the cycle: nothing queued.
+    regular_result = (SyncModuleResult_t){0};
+    regular_result.success = true;
+    expect_string(__wrap__minfo, formatted_msg, "Starting FIM synchronization.");
+    expect_value(__wrap_asp_sync_module, handle, handle);
+    expect_value(__wrap_asp_sync_module, mode, MODE_DELTA);
+    will_return(__wrap_asp_sync_module, &regular_result);
+    expect_string(__wrap__minfo, formatted_msg, "FIM synchronization finished: nothing to send.");
+
+    // Identity unchanged; the integrity pass queues a recovery of the file table.
+    will_return(__wrap_asp_get_agent_id, 0);
+    expect_function_call(__wrap_fim_recovery_run_integrity_checks);
+    __wrap_fim_recovery_run_integrity_checks_recover_first_table(true);
+
+    // After the unlock: one regular cycle, stopped at its block limit.
+    recovery_result = (SyncModuleResult_t){0};
+    recovery_result.success = true;
+    recovery_result.sent_anything = true;
+    recovery_result.reached_block_limit = true;
+    expect_string(__wrap__mdebug1, formatted_msg, "Starting recovery synchronization...");
+    expect_value(__wrap_asp_sync_module, handle, handle);
+    expect_value(__wrap_asp_sync_module, mode, MODE_DELTA);
+    will_return(__wrap_asp_sync_module, &recovery_result);
+    expect_string(__wrap__minfo, formatted_msg,
+                  "Recovery of index '" FIM_FILES_SYNC_INDEX "' completed; some entries are still queued and will be "
+                  "sent in the next synchronization.");
+
+    expect_string(__wrap__mdebug1, formatted_msg, "FIM synchronization finished, waiting for 1 seconds before next run.");
+
+    // fim_scan_mutex is the last of the pass's mutexes to be released, so a send that runs after
+    // its unlock runs after all of them.
+    mutex_unlock_watched_ptr = &syscheck.fim_scan_mutex;
+    mutex_unlock_call_count = 0;
+    recorded_syncs = 0;
+
+    call_real_fim_run_integrity();
+
+    // The regular sync runs before the pass takes the mutexes, and the recovery send after it
+    // releases them.
+    assert_int_equal(recorded_syncs, 2);
+    assert_int_equal(unlocks_at_sync[0], 0);
+    assert_int_equal(unlocks_at_sync[1], 1);
+
+    mutex_unlock_watched_ptr = NULL;
+    __wrap_fim_recovery_run_integrity_checks_recover_first_table(false);
+    stop_fim_integrity_on_sleep = false;
+    syscheck.sync_handle = original_handle;
+    syscheck.sync_interval = original_sync_interval;
+    syscheck.fim_pause_requested.data = 0;
+}
+
 void test_fim_run_integrity_pause_and_flush_syncs_without_wait_and_marks_completion(void **state) {
     AgentSyncProtocolHandle* original_handle = syscheck.sync_handle;
     AgentSyncProtocolHandle* handle = (AgentSyncProtocolHandle*)0x1234;
@@ -1312,12 +1509,7 @@ void test_fim_run_integrity_pause_and_flush_syncs_without_wait_and_marks_complet
     expect_string(__wrap_fim_db_get_last_sync_time, table_name, TEST_FIM_FIRST_SYNC_COMPLETED_METADATA_KEY);
     will_return(__wrap_fim_db_get_last_sync_time, 0);
     expect_fim_startup_log(false);
-    expect_fim_flush_sync_body(handle, false);
-#ifndef TEST_WINAGENT
-    will_return(__wrap_time, 123456);
-#endif
-    expect_string(__wrap_fim_db_update_last_sync_time_value, table_name, TEST_FIM_FIRST_SYNC_COMPLETED_METADATA_KEY);
-    expect_any(__wrap_fim_db_update_last_sync_time_value, timestamp);
+    expect_fim_flush_sync_body(handle, true);
 
     call_real_fim_run_integrity();
 
@@ -1328,6 +1520,105 @@ void test_fim_run_integrity_pause_and_flush_syncs_without_wait_and_marks_complet
     syscheck.fim_pause_requested.data = 0;
     fim_flush_in_progress.data = 0;
     fim_flush_result.data = 0;
+}
+
+void test_fim_run_integrity_local_transport_unavailable_without_streak_is_not_reported_as_hard_failure(void **state) {
+    AgentSyncProtocolHandle* original_handle = syscheck.sync_handle;
+    uint32_t original_sync_interval = syscheck.sync_interval;
+    AgentSyncProtocolHandle* handle = (AgentSyncProtocolHandle*)0x1234;
+
+    (void)state;
+
+    syscheck.sync_handle = handle;
+    syscheck.sync_interval = 1;
+    fim_sync_module_running = 1;
+    stop_fim_integrity_on_sync = true;
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+#ifdef TEST_WINAGENT
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+#endif
+
+    expect_string(__wrap_fim_db_get_last_sync_time, table_name, TEST_FIM_FIRST_SYNC_COMPLETED_METADATA_KEY);
+    will_return(__wrap_fim_db_get_last_sync_time, 0);
+    expect_fim_startup_log(false);
+    // Reproduces the pre-fix bug: a lone local-transport-unavailable failure must stay at INFO,
+    // not escalate to WARNING immediately.
+    expect_fim_run_integrity_sync_body_local_transport_unavailable(handle, syscheck.sync_interval, 1);
+
+    call_real_fim_run_integrity();
+
+    stop_fim_integrity_on_sync = false;
+    syscheck.sync_handle = original_handle;
+    syscheck.sync_interval = original_sync_interval;
+}
+
+void test_fim_run_integrity_local_transport_unavailable_within_tolerance_stays_deferred(void **state) {
+    AgentSyncProtocolHandle* original_handle = syscheck.sync_handle;
+    uint32_t original_sync_interval = syscheck.sync_interval;
+    AgentSyncProtocolHandle* handle = (AgentSyncProtocolHandle*)0x1234;
+
+    (void)state;
+
+    syscheck.sync_handle = handle;
+    syscheck.sync_interval = 1;
+    fim_sync_module_running = 1;
+    stop_fim_integrity_on_sync = true;
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+#ifdef TEST_WINAGENT
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+#endif
+
+    expect_string(__wrap_fim_db_get_last_sync_time, table_name, TEST_FIM_FIRST_SYNC_COMPLETED_METADATA_KEY);
+    will_return(__wrap_fim_db_get_last_sync_time, 0);
+    expect_fim_startup_log(false);
+    // SYNC_MANAGER_NOT_READY_TOLERANCE is 3: right at the limit, still deferred at INFO.
+    expect_fim_run_integrity_sync_body_local_transport_unavailable(handle, syscheck.sync_interval,
+                                                                    SYNC_MANAGER_NOT_READY_TOLERANCE);
+
+    call_real_fim_run_integrity();
+
+    stop_fim_integrity_on_sync = false;
+    syscheck.sync_handle = original_handle;
+    syscheck.sync_interval = original_sync_interval;
+}
+
+void test_fim_run_integrity_local_transport_unavailable_past_tolerance_escalates_to_warning(void **state) {
+    AgentSyncProtocolHandle* original_handle = syscheck.sync_handle;
+    uint32_t original_sync_interval = syscheck.sync_interval;
+    AgentSyncProtocolHandle* handle = (AgentSyncProtocolHandle*)0x1234;
+
+    (void)state;
+
+    syscheck.sync_handle = handle;
+    syscheck.sync_interval = 1;
+    fim_sync_module_running = 1;
+    stop_fim_integrity_on_sync = true;
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+#ifdef TEST_WINAGENT
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+#endif
+
+    expect_string(__wrap_fim_db_get_last_sync_time, table_name, TEST_FIM_FIRST_SYNC_COMPLETED_METADATA_KEY);
+    will_return(__wrap_fim_db_get_last_sync_time, 0);
+    expect_fim_startup_log(false);
+    // One past the tolerance: the streak is no longer a restart hiccup, so it must escalate.
+    expect_fim_run_integrity_sync_body_local_transport_unavailable(handle, syscheck.sync_interval,
+                                                                    SYNC_MANAGER_NOT_READY_TOLERANCE + 1);
+
+    call_real_fim_run_integrity();
+
+    stop_fim_integrity_on_sync = false;
+    syscheck.sync_handle = original_handle;
+    syscheck.sync_interval = original_sync_interval;
 }
 
 /* ---------------------------------- DataClean Tests ---------------------------------- */
@@ -1372,6 +1663,42 @@ void test_fim_has_configured_paths_with_directories(void **state) {
 
     assert_true(result);
 }
+
+#ifdef TEST_WINAGENT
+void test_fim_has_configured_registries_only_wildcards(void **state) {
+    registry_t *original_registry = syscheck.registry;
+    registry_t *original_wildcards = syscheck.registry_wildcards;
+    registry_t empty_registry[] = { { .entry = NULL } };
+    registry_t wildcards[] = { { .entry = "HKEY_LOCAL_MACHINE\\Software\\test-w?ld\\*" }, { .entry = NULL } };
+
+    // A pattern that matches no key yet still counts: the scans expand it
+    syscheck.registry = empty_registry;
+    syscheck.registry_wildcards = wildcards;
+
+    assert_true(fim_has_configured_registries());
+
+    syscheck.registry = original_registry;
+    syscheck.registry_wildcards = original_wildcards;
+}
+
+void test_fim_has_configured_registries_none(void **state) {
+    registry_t *original_registry = syscheck.registry;
+    registry_t *original_wildcards = syscheck.registry_wildcards;
+    registry_t empty_registry[] = { { .entry = NULL } };
+
+    syscheck.registry = empty_registry;
+    syscheck.registry_wildcards = NULL;
+
+    assert_false(fim_has_configured_registries());
+
+    syscheck.registry = NULL;
+
+    assert_false(fim_has_configured_registries());
+
+    syscheck.registry = original_registry;
+    syscheck.registry_wildcards = original_wildcards;
+}
+#endif
 
 // When the persisted marker indicates the first sync already completed in a previous run,
 // start_daemon must prime fim_first_sync_completed to 1 before fim_scan() so agent-info does
@@ -1492,6 +1819,54 @@ void test_persist_syscheck_msg_destroyed_sync_handle(void **state) {
     syscheck.enable_synchronization = original_enable_synchronization;
 }
 
+#ifndef TEST_WINAGENT
+/* notify_rk: a queue lost because the agent is stopping is not a fatal error (1211) */
+
+static int setup_notify_rk(void **state) {
+    (void) state;
+    rootcheck.notify = QUEUE;
+    rootcheck.queue = 3;
+    return 0;
+}
+
+static int teardown_notify_rk(void **state) {
+    (void) state;
+    is_fim_shutdown = false;
+    return 0;
+}
+
+void test_notify_rk_reconnect_aborted_on_shutdown(void **state) {
+    (void) state;
+    is_fim_shutdown = true;
+
+    expect_SendMSG_call("rootkit found", ROOTCHECK, ROOTCHECK_MQ, -1);
+    expect_string(__wrap__mtdebug1, tag, "wazuh-rootcheck");
+    expect_string(__wrap__mtdebug1, formatted_msg, QUEUE_SEND);
+    expect_StartMQPredicated_call(DEFAULTQUEUE, WRITE, fim_shutdown_process_on, -1);
+    expect_string(__wrap__mtdebug1, tag, "wazuh-rootcheck");
+    expect_string(__wrap__mtdebug1, formatted_msg, "Rootcheck queue unavailable during shutdown. Skipping notification.");
+
+    assert_int_equal(notify_rk(ALERT_ROOTKIT_FOUND, "rootkit found"), 0);
+}
+
+void test_notify_rk_resend_fails_on_shutdown(void **state) {
+    (void) state;
+    is_fim_shutdown = true;
+
+    expect_SendMSG_call("rootkit found", ROOTCHECK, ROOTCHECK_MQ, -1);
+    expect_string(__wrap__mtdebug1, tag, "wazuh-rootcheck");
+    expect_string(__wrap__mtdebug1, formatted_msg, QUEUE_SEND);
+    expect_StartMQPredicated_call(DEFAULTQUEUE, WRITE, fim_shutdown_process_on, 4);
+    expect_SendMSG_call("rootkit found", ROOTCHECK, ROOTCHECK_MQ, -1);
+    expect_string(__wrap__mtdebug1, tag, "wazuh-rootcheck");
+    expect_string(__wrap__mtdebug1, formatted_msg, "Rootcheck queue unavailable during shutdown. Skipping notification.");
+
+    assert_int_equal(notify_rk(ALERT_ROOTKIT_FOUND, "rootkit found"), 0);
+    /* The failed send closed the descriptor: it must not be reused */
+    assert_int_equal(rootcheck.queue, -1);
+}
+#endif
+
 int main(void) {
 #ifndef WIN_WHODATA
     const struct CMUnitTest tests[] = {
@@ -1508,14 +1883,29 @@ int main(void) {
         cmocka_unit_test(test_log_realtime_status),
         cmocka_unit_test_setup_teardown(test_check_max_fps_no_sleep, setup_max_fps, teardown_max_fps),
         cmocka_unit_test_setup_teardown(test_check_max_fps_sleep, setup_max_fps, teardown_max_fps),
-        cmocka_unit_test(test_fim_run_integrity_skips_initial_wait_for_pending_first_sync),
+        cmocka_unit_test_teardown(test_fim_run_integrity_skips_initial_wait_for_pending_first_sync,
+                                   teardown_asp_sync_module_full_result),
         cmocka_unit_test(test_fim_run_integrity_keeps_initial_wait_after_first_sync),
-        cmocka_unit_test(test_fim_run_integrity_pause_still_waits_after_skip_is_consumed),
-        cmocka_unit_test(test_fim_run_integrity_pause_and_flush_syncs_without_wait_and_marks_completion),
+        cmocka_unit_test_teardown(test_fim_run_integrity_pause_still_waits_after_skip_is_consumed,
+                                   teardown_asp_sync_module_full_result),
+        cmocka_unit_test_teardown(test_fim_run_integrity_sends_recovered_tables_after_unlock,
+                                   teardown_asp_sync_module_full_result),
+        cmocka_unit_test_teardown(test_fim_run_integrity_pause_and_flush_syncs_without_wait_and_marks_completion,
+                                   teardown_asp_sync_module_full_result),
+        cmocka_unit_test_setup_teardown(test_fim_run_integrity_local_transport_unavailable_without_streak_is_not_reported_as_hard_failure,
+                                        NULL, teardown_asp_sync_module_full_result),
+        cmocka_unit_test_setup_teardown(test_fim_run_integrity_local_transport_unavailable_within_tolerance_stays_deferred,
+                                        NULL, teardown_asp_sync_module_full_result),
+        cmocka_unit_test_setup_teardown(test_fim_run_integrity_local_transport_unavailable_past_tolerance_escalates_to_warning,
+                                        NULL, teardown_asp_sync_module_full_result),
         /* DataClean tests */
         cmocka_unit_test(test_fim_has_configured_directories_null_list),
         cmocka_unit_test(test_fim_has_configured_directories_with_directories),
         cmocka_unit_test(test_fim_has_configured_paths_with_directories),
+#ifdef TEST_WINAGENT
+        cmocka_unit_test(test_fim_has_configured_registries_only_wildcards),
+        cmocka_unit_test(test_fim_has_configured_registries_none),
+#endif
         cmocka_unit_test(test_prime_fim_first_sync_from_marker_sets_flag_when_present),
         cmocka_unit_test(test_prime_fim_first_sync_from_marker_keeps_flag_clear_when_absent),
         cmocka_unit_test(test_fim_has_data_in_database_no_entries),
@@ -1539,6 +1929,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_link_silent_scan, setup_symbolic_links, teardown_symbolic_links),
         cmocka_unit_test_setup_teardown(test_fim_link_reload_broken_link_already_monitored, setup_symbolic_links, teardown_symbolic_links),
         cmocka_unit_test_setup_teardown(test_fim_link_reload_broken_link_reload_broken, setup_symbolic_links, teardown_symbolic_links),
+        cmocka_unit_test_setup_teardown(test_notify_rk_reconnect_aborted_on_shutdown, setup_notify_rk, teardown_notify_rk),
+        cmocka_unit_test_setup_teardown(test_notify_rk_resend_fails_on_shutdown, setup_notify_rk, teardown_notify_rk),
 #else
         cmocka_unit_test_setup_teardown(test_fim_run_realtime_w_first_timeout, setup_hash, teardown_hash),
         cmocka_unit_test_setup_teardown(test_fim_run_realtime_w_wait_success, setup_hash, teardown_hash),

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <iockvdb/dbInstance.hpp>
 
 #include <stdexcept>
@@ -12,8 +13,20 @@ namespace ioc::kvdb
 
 std::optional<json::Json> DbInstance::get(std::string_view key) const
 {
+    return read(rocksdb::ReadOptions {}, key);
+}
+
+std::optional<json::Json> DbInstance::getForLoad(std::string_view key) const
+{
+    rocksdb::ReadOptions options;
+    options.fill_cache = false;
+    return read(options, key);
+}
+
+std::optional<json::Json> DbInstance::read(const rocksdb::ReadOptions& options, std::string_view key) const
+{
     std::string value;
-    auto status = m_db->Get(rocksdb::ReadOptions {}, rocksdb::Slice(key.data(), key.size()), &value);
+    auto status = m_db->Get(options, rocksdb::Slice(key.data(), key.size()), &value);
     if (status.IsNotFound())
         return std::nullopt;
     if (!status.ok())
@@ -72,4 +85,4 @@ void DbInstance::put(std::string_view key, std::string_view value)
     }
 }
 
-} // namespace kvdbioc
+} // namespace ioc::kvdb

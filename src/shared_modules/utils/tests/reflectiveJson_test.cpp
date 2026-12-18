@@ -1,12 +1,13 @@
 /*
  * Wazuh shared modules utils
- * Copyright (C) 2015, Wazuh Inc.
- * March 18, 2025.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #include "reflectiveJson_test.hpp"
@@ -94,6 +95,47 @@ TEST_F(ReflectiveJsonTest, EscapedStringValue)
     std::string result = jsonFieldToString(map);
 
     EXPECT_NE(result.find(R"("key":"He said \"Hello\"")"), std::string::npos);
+}
+
+TEST_F(ReflectiveJsonTest, EscapedMapKeys)
+{
+    std::unordered_map<std::string, int> map {{R"(x":1,"ubuntu":0,"y)", 1},
+                                              {"back\\slash", 2},
+                                              {"ctrl\n\t\x01", 3},
+                                              {"ubuntu", 4},
+                                              {std::string("nul\0key", 7), 5},
+                                              {"caf\xc3\xa9 \xe2\x82\xac", 6},
+                                              {"", 7}};
+
+    std::string result = jsonFieldToString(map);
+
+    nlohmann::json parsedJson;
+    ASSERT_NO_THROW(parsedJson = nlohmann::json::parse(result)) << "Invalid JSON output: " << result;
+    EXPECT_EQ(parsedJson, nlohmann::json(map)) << result;
+}
+
+TEST_F(ReflectiveJsonTest, EscapedMapKeysInStruct)
+{
+    TestData<std::map<std::string, int64_t, std::less<>>> obj;
+    obj.fieldOne = "one";
+    obj.fieldTwo = 2;
+    obj.fieldThree = {{R"(x":1,"ubuntu":0,"y)", 1}, {"back\\slash", 2}, {"ctrl\n\t\x01", 3}, {"ubuntu", 4}};
+
+    nlohmann::json expectedMap = nlohmann::json::object();
+    for (const auto& [key, value] : obj.fieldThree)
+    {
+        expectedMap[key] = value;
+    }
+
+    std::string json;
+    serializeToJSON(obj, json);
+
+    for (const auto& result : {json, serializeToJSON(obj)})
+    {
+        nlohmann::json parsedJson;
+        ASSERT_NO_THROW(parsedJson = nlohmann::json::parse(result)) << "Invalid JSON output: " << result;
+        EXPECT_EQ(parsedJson.at("fieldThree"), expectedMap) << result;
+    }
 }
 
 TEST_F(ReflectiveJsonTest, BasicStructSerialization)

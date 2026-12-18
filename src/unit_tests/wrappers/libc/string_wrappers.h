@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -15,5 +15,4 @@
 
 char *__wrap_strerror (int __errnum);
 
-size_t __wrap_strlen(const char *s);
 #endif

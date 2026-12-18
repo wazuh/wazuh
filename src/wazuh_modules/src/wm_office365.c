@@ -1,7 +1,6 @@
 /*
  * Wazuh Module for Office365 events
- * Copyright (C) 2015, Wazuh Inc.
- * May 18, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -21,6 +20,7 @@
 #endif
 
 #include "wmodules.h"
+#include "module_report.h"
 
 #ifdef WIN32
 #ifdef WAZUH_UNIT_TESTING
@@ -108,9 +108,9 @@ STATIC wm_office365_fail* wm_office365_get_fail_by_tenant_and_subscription(wm_of
  * @param tenant_id Tenant ID to search
  * @param subscription_name Subscription name to search
  * @param error_msg Error message to send
- * @param queue_fd Socket ID
+ * @param queue_fd Socket ID, replaced if the queue has to be reopened
  */
-STATIC void wm_office365_scan_failure_action(wm_office365_fail** current_fails, char* tenant_id, char* subscription_name, char *error_msg, int queue_fd);
+STATIC void wm_office365_scan_failure_action(wm_office365_fail** current_fails, char* tenant_id, char* subscription_name, char *error_msg, int *queue_fd);
 
 /* Context definition */
 const wm_context WM_OFFICE365_CONTEXT = {
@@ -251,9 +251,7 @@ cJSON *wm_office365_dump(const wm_office365* office365_config) {
             if (iter->client_secret_path) {
                 cJSON_AddStringToObject(api_auth, "client_secret_path", iter->client_secret_path);
             }
-            if (iter->client_secret) {
-                cJSON_AddStringToObject(api_auth, "client_secret", iter->client_secret);
-            }
+            module_report_add_secret(api_auth, "client_secret", iter->client_secret, wm_unmask_credentials);
             // The management API FQDN is unique between API types, so the login FQDN can be safely ignored
             if (iter->management_fqdn) {
                 if (!strncmp(iter->management_fqdn, WM_OFFICE365_DEFAULT_API_MANAGEMENT_FQDN, 17)) {
@@ -315,7 +313,8 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
     char end_time_str[80];
     struct tm tm_aux = { .tm_sec = 0 };
 
-    while (current_auth != NULL)
+    // A stopping modulesd sends nothing more: start no other window, whose bookmark would stay anyway.
+    while (current_auth != NULL && !wm_shutdown_requested)
     {
         next_auth = current_auth->next;
 
@@ -324,7 +323,7 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
         // Get access token
         if (!initial_scan || !office365_config->only_future_events) {
             if (access_token = wm_office365_get_access_token(current_auth, office365_config->curl_max_size, &error_msg), !access_token) {
-                wm_office365_scan_failure_action(&office365_config->fails, current_auth->tenant_id, NULL, error_msg, office365_config->queue_fd);
+                wm_office365_scan_failure_action(&office365_config->fails, current_auth->tenant_id, NULL, error_msg, &office365_config->queue_fd);
                 current_auth = next_auth;
                 os_free(error_msg);
                 continue;
@@ -340,7 +339,7 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
         next_subscription = NULL;
         current_subscription = office365_config->subscription;
 
-        while (current_subscription != NULL)
+        while (current_subscription != NULL && !wm_shutdown_requested)
         {
             next_subscription = current_subscription->next;
 
@@ -377,7 +376,7 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
             // Start subscription
             if (wm_office365_manage_subscription(current_subscription, current_auth->management_fqdn, current_auth->client_id, access_token, 1, office365_config->curl_max_size, &error_msg)) {
                 wm_office365_scan_failure_action(&office365_config->fails, current_auth->tenant_id,
-                    current_subscription->subscription_name, error_msg, office365_config->queue_fd);
+                    current_subscription->subscription_name, error_msg, &office365_config->queue_fd);
                 current_subscription = next_subscription;
                 os_free(error_msg);
                 continue;
@@ -397,7 +396,7 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
             }
             end_time = now;
 
-            while ((end_time - start_time) > 0) {
+            while ((end_time - start_time) > 0 && !wm_shutdown_requested) {
                 memset(start_time_str, '\0', 80);
                 gmtime_r(&start_time, &tm_aux);
                 strftime(start_time_str, sizeof(start_time_str), "%Y-%m-%dT%H:%M:%SZ", &tm_aux);
@@ -416,6 +415,7 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
 
                 scan_finished = 0;
                 fail = 0;
+                bool unsent = false;
 
                 while (!scan_finished) {
                     cJSON *blobs_array = NULL;
@@ -428,13 +428,18 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
                             cJSON *blob = cJSON_GetArrayItem(blobs_array, i);
                             cJSON *content = cJSON_GetObjectItem(blob, "contentUri");
 
-                            if (content && (content->type == cJSON_String)) {
+                            if (content && (content->type == cJSON_String) && !wm_url_is_allowed(content->valuestring, current_auth->management_fqdn)) {
+                                mtwarn(WM_OFFICE365_LOGTAG, "Ignoring content URI out of '%s'.", current_auth->management_fqdn);
+                                fail = 1;
+                            } else if (content && (content->type == cJSON_String)) {
                                 cJSON *logs_array = NULL;
+
+                                buffer_size_reached = false;
 
                                 if (logs_array = wm_office365_get_logs_from_blob(content->valuestring, access_token, office365_config->curl_max_size, &buffer_size_reached, &error_msg), logs_array) {
                                     int size_logs = cJSON_GetArraySize(logs_array);
 
-                                    for (int i = 0 ; i < size_logs ; i++) {
+                                    for (int i = 0 ; i < size_logs && !unsent ; i++) {
                                         cJSON *log = cJSON_GetArrayItem(logs_array, i);
 
                                         if (log) {
@@ -449,9 +454,18 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
 
                                             mtdebug2(WM_OFFICE365_LOGTAG, "Sending Office365 log: '%s'", payload);
 
-                                            if (wm_sendmsg(WM_OFFICE365_MSG_DELAY, office365_config->queue_fd,
-                                                payload, WM_OFFICE365_CONTEXT.name, LOCALFILE_MQ) < 0) {
-                                                mterror(WM_OFFICE365_LOGTAG, QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
+                                            if (wm_sendmsg_with_reconnect(WM_OFFICE365_MSG_DELAY, &office365_config->queue_fd,
+                                                payload, WM_OFFICE365_CONTEXT.name, LOCALFILE_MQ, WM_OFFICE365_LOGTAG) < 0) {
+                                                // modulesd stopping while the agent can't reach the manager
+                                                // is not an error: the helper says so at debug.
+                                                if (!wm_shutdown_requested) {
+                                                    mterror(WM_OFFICE365_LOGTAG, QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
+                                                }
+                                                // End the window and keep its bookmark, so a later scan
+                                                // fetches it again; not after a restart with
+                                                // only_future_events, which starts from the current time.
+                                                unsent = true;
+                                                scan_finished = 1;
                                             }
 
                                             os_free(payload);
@@ -460,36 +474,49 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
                                     }
 
                                     cJSON_Delete(logs_array);
+                                } else if (buffer_size_reached) {
+                                    // Skip only this blob: the rest of the window is still collected, and
+                                    // retrying would fail the same way on every scan.
+                                    mtwarn(WM_OFFICE365_LOGTAG, "Skipped a content blob of tenant '%s' and subscription '%s' between '%s' and '%s': "
+                                        "it is larger than curl_max_size (%ld bytes).", current_auth->tenant_id,
+                                        current_subscription->subscription_name, start_time_str, end_time_str, (long)office365_config->curl_max_size);
                                 } else {
                                     scan_finished = 1;
-                                    if (!buffer_size_reached) {
-                                        fail = 1;
-                                    }
+                                    fail = 1;
                                 }
                             }
                         }
 
-                        if (!scan_finished) {
-                            if ((next_page == NULL) || (strlen(next_page) >= OS_SIZE_8192)) {
-                                scan_finished = 1;
-                            } else {
-                                snprintf(url, sizeof(url), "%s", next_page);
-                                os_free(next_page);
-                            }
-                        }
-
                         cJSON_Delete(blobs_array);
+                    } else if (buffer_size_reached) {
+                        mtwarn(WM_OFFICE365_LOGTAG, "Skipped a page of content blobs of tenant '%s' and subscription '%s' between '%s' and '%s': "
+                            "it is larger than curl_max_size (%ld bytes).", current_auth->tenant_id,
+                            current_subscription->subscription_name, start_time_str, end_time_str, (long)office365_config->curl_max_size);
                     } else {
                         scan_finished = 1;
-                        if (!buffer_size_reached) {
+                        fail = 1;
+                    }
+
+                    if (!scan_finished) {
+                        if ((next_page == NULL) || (strlen(next_page) >= OS_SIZE_8192)) {
+                            scan_finished = 1;
+                        } else if (!wm_url_is_allowed(next_page, current_auth->management_fqdn)) {
+                            mtwarn(WM_OFFICE365_LOGTAG, "Ignoring next page URL out of '%s'.", current_auth->management_fqdn);
+                            scan_finished = 1;
                             fail = 1;
+                        } else {
+                            snprintf(url, sizeof(url), "%s", next_page);
                         }
                     }
+
+                    os_free(next_page);
                 }
 
-                if (fail) {
+                if (unsent) {
+                    break;
+                } else if (fail) {
                     wm_office365_scan_failure_action(&office365_config->fails, current_auth->tenant_id,
-                        current_subscription->subscription_name, error_msg, office365_config->queue_fd);
+                        current_subscription->subscription_name, error_msg, &office365_config->queue_fd);
                     os_free(error_msg);
                     break;
                 } else {
@@ -673,9 +700,14 @@ STATIC cJSON* wm_office365_get_content_blobs(const char* url, const char* token,
     if (response) {
         cJSON *response_json = NULL;
 
-        if (response->max_size_reached) {
+        if (response->max_size_reached && response->status_code == 200) {
+            // Only a successful answer is skipped; an error answer of any size is a failure,
+            // retried on the next scan.
             *buffer_size_reached = true;
             mtdebug1(WM_OFFICE365_LOGTAG, "Libcurl error, reached maximum response size.");
+            // The next page link is read from the headers, which count against the same limit:
+            // if they alone exceed it, the link is lost and the window ends with this page.
+            *next_page = wm_read_http_header_element(response->header, WM_OFFICE365_NEXT_PAGE_REGEX);
         } else if (response_json = cJSON_Parse(response->body), response_json) {
             cJSON *code_json = cJSON_GetObjectItem(cJSON_GetObjectItem(response_json, "error"), "code");
 
@@ -730,7 +762,8 @@ STATIC cJSON* wm_office365_get_logs_from_blob(const char* url, const char* token
     if (response) {
         cJSON *response_json = NULL;
 
-        if (response->max_size_reached) {
+        if (response->max_size_reached && response->status_code == 200) {
+            // Only a successful answer is skipped; an error answer of any size is a failure.
             *buffer_size_reached = true;
             mtdebug1(WM_OFFICE365_LOGTAG, "Libcurl error, reached maximum response size.");
         } else if (response_json = cJSON_Parse(response->body), response_json) {
@@ -777,7 +810,7 @@ STATIC wm_office365_fail* wm_office365_get_fail_by_tenant_and_subscription(wm_of
     return current;
 }
 
-STATIC void wm_office365_scan_failure_action(wm_office365_fail** current_fails, char* tenant_id, char* subscription_name, char *error_msg, int queue_fd) {
+STATIC void wm_office365_scan_failure_action(wm_office365_fail** current_fails, char* tenant_id, char* subscription_name, char *error_msg, int *queue_fd) {
     char *payload;
     wm_office365_fail *tenant_fail = NULL;
 
@@ -832,7 +865,9 @@ STATIC void wm_office365_scan_failure_action(wm_office365_fail** current_fails, 
 
             mtwarn(WM_OFFICE365_LOGTAG, "Sending Office365 internal message: '%s'", payload);
 
-            if (wm_sendmsg(WM_OFFICE365_MSG_DELAY, queue_fd, payload, WM_OFFICE365_CONTEXT.name, LOCALFILE_MQ) < 0) {
+            // modulesd stopping while the agent can't reach the manager is not an error.
+            if (wm_sendmsg_with_reconnect(WM_OFFICE365_MSG_DELAY, queue_fd, payload, WM_OFFICE365_CONTEXT.name, LOCALFILE_MQ, WM_OFFICE365_LOGTAG) < 0
+                && !wm_shutdown_requested) {
                 mterror(WM_OFFICE365_LOGTAG, QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
             }
 

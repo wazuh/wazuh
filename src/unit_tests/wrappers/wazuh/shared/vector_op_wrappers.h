@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,7 +14,5 @@
 #include "vector_op.h"
 
 int __wrap_W_Vector_insert_unique(W_Vector *v, const char *element);
-
-int __wrap_W_Vector_length(W_Vector *v);
 
 #endif

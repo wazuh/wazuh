@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -16,8 +16,6 @@ wdb_t* __wrap_wdb_open_global();
 
 int __wrap_wdb_begin2(wdb_t* aux);
 
-int __wrap_wdb_finalize();
-
 int __wrap_wdb_step(sqlite3_stmt* stmt);
 
 int __wrap_wdb_stmt_cache(wdb_t wdb, int index);
@@ -32,7 +30,9 @@ int __wrap_wdbc_parse_result(char* result, char** payload);
 
 int __wrap_wdbc_query_ex(int* sock, const char* query, char* response, const int len);
 
-int __wrap_wdbc_connect_with_attempts(int max_attempts);
+int __wrap_wdbc_query_ex_timeout(int* sock, const char* query, char* response, const int len, int timeout);
+
+int __wrap_wdbc_close(int* sock);
 
 cJSON* __wrap_wdbc_query_parse_json(int* sock, const char* query, char* response, const int len);
 
@@ -40,21 +40,19 @@ wdbc_result __wrap_wdbc_query_parse(int* sock, const char* query, char* response
 
 cJSON* __wrap_wdb_exec(sqlite3* db, const char* sql);
 
+cJSON* __wrap_wdb_exec_restricted(sqlite3* db, const char* sql);
+
+bool __wrap_wdb_is_global_database(const char *path);
+
 void __wrap_wdb_leave(wdb_t* wdb);
 
 int __wrap_wdb_sql_exec(wdb_t* wdb, const char* sql_exec);
 
-wdb_t* __wrap_wdb_init(sqlite3* db, const char* id);
-
 int __wrap_wdb_close(wdb_t* wdb, bool commit);
-
-int __wrap_wdb_create_global(const char* path);
 
 sqlite3_stmt* __wrap_wdb_init_stmt_in_cache(wdb_t* wdb, wdb_stmt statement_index);
 
 int __wrap_wdb_exec_stmt_silent(sqlite3_stmt* stmt);
-
-sqlite3_stmt* __wrap_wdb_get_cache_stmt(wdb_t* wdb, char const* query);
 
 cJSON* __wrap_wdb_get_internal_config();
 
@@ -75,7 +73,5 @@ int __wrap_wdb_update_last_vacuum_data(__attribute__((unused)) wdb_t* wdb,
                                        const char* last_vacuum_value);
 
 int __wrap_wdb_get_db_free_pages_percentage(__attribute__((unused)) wdb_t* wdb);
-
-int __wrap_wdb_exec_stmt_send(__attribute__((unused)) sqlite3_stmt* stmt, int peer);
 
 #endif

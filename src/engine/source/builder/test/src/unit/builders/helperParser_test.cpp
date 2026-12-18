@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <gtest/gtest.h>
 
 #include "builders/helperParser.hpp"
@@ -22,6 +23,14 @@ std::shared_ptr<Argument> val(const std::string& jsonStr = "")
 std::shared_ptr<Argument> ref(const std::string& dotPath)
 {
     return std::make_shared<Reference>(dotPath);
+}
+
+/**
+ * @brief Build a JSON literal of @p depth nested arrays around a scalar: "[[...1...]]"
+ */
+std::string deepArrayLiteral(std::size_t depth)
+{
+    return std::string(depth, '[') + "1" + std::string(depth, ']');
 }
 
 /******************************************************************************/
@@ -383,7 +392,29 @@ INSTANTIATE_TEST_SUITE_P(
                     JsonArgT(R"({"key":"value"})", makeSuccess<OpArg>(val(R"({"key":"value"})"), 15)),
                     JsonArgT(R"({"key":"value"}leftover)", makeSuccess<OpArg>(val(R"({"key":"value"})"), 15)),
                     JsonArgT(R"(")", makeError<OpArg>("", 0)),
-                    JsonArgT(R"({"key":"value")", makeError<OpArg>("", 0))));
+                    JsonArgT(R"({"key":"value")", makeError<OpArg>("", 0)),
+                    // Depth cap (json::Json::MAX_DEPTH = 256): 256 nested levels parse, 257 are rejected
+                    JsonArgT(deepArrayLiteral(256) + ",",
+                             makeSuccess<OpArg>(val(deepArrayLiteral(256)), deepArrayLiteral(256).size())),
+                    JsonArgT(deepArrayLiteral(257) + ",", makeError<OpArg>("", 0))));
+
+TEST(HelperArgParser, DeepLiteralDoesNotCrash)
+{
+    // A literal deeper than json::Json::MAX_DEPTH makes the json alternative fail without building a DOM; the chain
+    // quoted | ref | json | raw then falls back to the raw argument, which takes the text as a string up to the first
+    // end character (',', ')' or ' '). Only "returns a result (raw or error) without throwing or crashing" is asserted.
+    const auto literal = deepArrayLiteral(257);
+    const auto input = literal + ",";
+    Result<OpArg> result;
+    ASSERT_NO_THROW(result = getHelperArgParser()(input, 0));
+    // Today the raw alternative is taken: success, a string value spanning the whole literal (index == literal.size()).
+    ASSERT_TRUE(result.success());
+    ASSERT_EQ(result.index(), literal.size());
+    ASSERT_TRUE(result.value()->isValue());
+    std::string_view rawValue;
+    ASSERT_EQ(std::static_pointer_cast<Value>(result.value())->getString(rawValue), json::RetGet::Success);
+    ASSERT_EQ(rawValue, literal);
+}
 
 INSTANTIATE_TEST_SUITE_P(
     Builder,
@@ -498,10 +529,10 @@ INSTANTIATE_TEST_SUITE_P(
         HelperT("test(arg1, $ref, ' , ( ) ' , 123)",
                 makeSuccess<HelperToken>(
                     {.name = "test", .args {val(R"("arg1")"), ref("ref"), val(R"(" , ( ) ")"), val("123")}}, 33)),
-        HelperT("binary_and(0x10000000000000)",
-                makeSuccess<HelperToken>({.name = "binary_and", .args = {val(R"("0x10000000000000")")}}, 28)),
-        HelperT("binary_and('0x10000000000000')",
-                makeSuccess<HelperToken>({.name = "binary_and", .args = {val(R"("0x10000000000000")")}}, 30)),
+        HelperT("has_any_bit(0x10000000000000)",
+                makeSuccess<HelperToken>({.name = "has_any_bit", .args = {val(R"("0x10000000000000")")}}, 29)),
+        HelperT("has_any_bit('0x10000000000000')",
+                makeSuccess<HelperToken>({.name = "has_any_bit", .args = {val(R"("0x10000000000000")")}}, 31)),
         HelperT(R"(regex_extract($windows.EventData.Details, 'DWORD \\((0x[0-9A-F]{8})\\)'))",
                 makeSuccess<HelperToken>({.name = "regex_extract",
                                           .args = {ref("windows.EventData.Details"),
@@ -743,15 +774,25 @@ INSTANTIATE_TEST_SUITE_P(
         TermT(R"($field==true)",
               makeSuccess<HelperToken>(HelperToken {"filter", Reference("field"), {val(R"(true)")}}, 12)),
         TermT(R"($field>=123.32)",
-              makeSuccess<HelperToken>(HelperToken {"number_greater_or_equal", Reference("field"), {val(R"(123.32)")}},
-                                       14)),
+              makeSuccess<HelperToken>(HelperToken {"number_gte", Reference("field"), {val(R"(123.32)")}}, 14)),
         TermT(R"($field>123)",
-              makeSuccess<HelperToken>(HelperToken {"number_greater", Reference("field"), {val(R"(123)")}}, 10)),
+              makeSuccess<HelperToken>(HelperToken {"number_gt", Reference("field"), {val(R"(123)")}}, 10)),
         TermT(R"($field<="123")",
-              makeSuccess<HelperToken>(HelperToken {"string_less_or_equal", Reference("field"), {val(R"("123")")}},
-                                       13)),
+              makeSuccess<HelperToken>(HelperToken {"string_lte", Reference("field"), {val(R"("123")")}}, 13)),
         TermT(R"($field<"123")",
-              makeSuccess<HelperToken>(HelperToken {"string_less", Reference("field"), {val(R"("123")")}}, 12)),
+              makeSuccess<HelperToken>(HelperToken {"string_lt", Reference("field"), {val(R"("123")")}}, 12)),
+        TermT(R"($field!=123)",
+              makeSuccess<HelperToken>(HelperToken {"number_ne", Reference("field"), {val(R"(123)")}}, 11)),
+        TermT(R"($field!="123")",
+              makeSuccess<HelperToken>(HelperToken {"string_ne", Reference("field"), {val(R"("123")")}}, 13)),
+        TermT(R"($field>="123")",
+              makeSuccess<HelperToken>(HelperToken {"string_gte", Reference("field"), {val(R"("123")")}}, 13)),
+        TermT(R"($field>"123")",
+              makeSuccess<HelperToken>(HelperToken {"string_gt", Reference("field"), {val(R"("123")")}}, 12)),
+        TermT(R"($field<=123)",
+              makeSuccess<HelperToken>(HelperToken {"number_lte", Reference("field"), {val(R"(123)")}}, 11)),
+        TermT(R"($field<123)",
+              makeSuccess<HelperToken>(HelperToken {"number_lt", Reference("field"), {val(R"(123)")}}, 10)),
         TermT(R"($field!=$field2)", makeError<HelperToken>("", 0)),
         TermT(R"($field<$field2)", makeError<HelperToken>("", 0)),
         TermT(R"($field=={"key_str":"asd","key_num":123,"key_obj":{"custom_key":true}})",
@@ -767,12 +808,11 @@ INSTANTIATE_TEST_SUITE_P(
         TermT(R"($field == null)", makeSuccess<HelperToken>({"filter", Reference("field"), {val(R"(null)")}}, 14)),
         TermT(R"($field == true)", makeSuccess<HelperToken>({"filter", Reference("field"), {val(R"(true)")}}, 14)),
         TermT(R"($field >= 123.32)",
-              makeSuccess<HelperToken>({"number_greater_or_equal", Reference("field"), {val(R"(123.32)")}}, 16)),
-        TermT(R"($field > 123)", makeSuccess<HelperToken>({"number_greater", Reference("field"), {val(R"(123)")}}, 12)),
+              makeSuccess<HelperToken>({"number_gte", Reference("field"), {val(R"(123.32)")}}, 16)),
+        TermT(R"($field > 123)", makeSuccess<HelperToken>({"number_gt", Reference("field"), {val(R"(123)")}}, 12)),
         TermT(R"($field <= "123")",
-              makeSuccess<HelperToken>({"string_less_or_equal", Reference("field"), {val(R"("123")")}}, 15)),
-        TermT(R"($field < "123")",
-              makeSuccess<HelperToken>({"string_less", Reference("field"), {val(R"("123")")}}, 14)),
+              makeSuccess<HelperToken>({"string_lte", Reference("field"), {val(R"("123")")}}, 15)),
+        TermT(R"($field < "123")", makeSuccess<HelperToken>({"string_lt", Reference("field"), {val(R"("123")")}}, 14)),
         TermT(R"($field != $field2)", makeError<HelperToken>("", 0)),
         TermT(R"($field < $field2)", makeError<HelperToken>("", 0)),
         TermT(R"($field == {"key_str":"asd","key_num":123,"key_obj":{"custom_key":true}})",
@@ -788,13 +828,11 @@ INSTANTIATE_TEST_SUITE_P(
         TermT(R"($field   ==null)", makeSuccess<HelperToken>({"filter", Reference("field"), {val(R"(null)")}}, 15)),
         TermT(R"($field   ==true)", makeSuccess<HelperToken>({"filter", Reference("field"), {val(R"(true)")}}, 15)),
         TermT(R"($field   >=123.32)",
-              makeSuccess<HelperToken>({"number_greater_or_equal", Reference("field"), {val(R"(123.32)")}}, 17)),
-        TermT(R"($field   >123)",
-              makeSuccess<HelperToken>({"number_greater", Reference("field"), {val(R"(123)")}}, 13)),
+              makeSuccess<HelperToken>({"number_gte", Reference("field"), {val(R"(123.32)")}}, 17)),
+        TermT(R"($field   >123)", makeSuccess<HelperToken>({"number_gt", Reference("field"), {val(R"(123)")}}, 13)),
         TermT(R"($field   <="123")",
-              makeSuccess<HelperToken>({"string_less_or_equal", Reference("field"), {val(R"("123")")}}, 16)),
-        TermT(R"($field   <"123")",
-              makeSuccess<HelperToken>({"string_less", Reference("field"), {val(R"("123")")}}, 15)),
+              makeSuccess<HelperToken>({"string_lte", Reference("field"), {val(R"("123")")}}, 16)),
+        TermT(R"($field   <"123")", makeSuccess<HelperToken>({"string_lt", Reference("field"), {val(R"("123")")}}, 15)),
         TermT(R"($field   !=$field2)", makeError<HelperToken>("", 0)),
         TermT(R"($field   <$field2)", makeError<HelperToken>("", 0)),
         TermT(R"($field =={"key_str":"asd","key_num":123,"key_obj":{"custom_key":true}})",
@@ -809,14 +847,12 @@ INSTANTIATE_TEST_SUITE_P(
         TermT(R"($field==   {})", makeSuccess<HelperToken>({"filter", Reference("field"), {val(R"({})")}}, 13)),
         TermT(R"($field==   null)", makeSuccess<HelperToken>({"filter", Reference("field"), {val(R"(null)")}}, 15)),
         TermT(R"($field==   true)", makeSuccess<HelperToken>({"filter", Reference("field"), {val(R"(true)")}}, 15)),
-        TermT(R"($field>=   123)",
-              makeSuccess<HelperToken>({"number_greater_or_equal", Reference("field"), {val(R"(123)")}}, 14)),
+        TermT(R"($field>=   123)", makeSuccess<HelperToken>({"number_gte", Reference("field"), {val(R"(123)")}}, 14)),
         TermT(R"($field>    123.32)",
-              makeSuccess<HelperToken>({"number_greater", Reference("field"), {val(R"(123.32)")}}, 17)),
+              makeSuccess<HelperToken>({"number_gt", Reference("field"), {val(R"(123.32)")}}, 17)),
         TermT(R"($field<=   "123")",
-              makeSuccess<HelperToken>({"string_less_or_equal", Reference("field"), {val(R"("123")")}}, 16)),
-        TermT(R"($field<   "123")",
-              makeSuccess<HelperToken>({"string_less", Reference("field"), {val(R"("123")")}}, 15)),
+              makeSuccess<HelperToken>({"string_lte", Reference("field"), {val(R"("123")")}}, 16)),
+        TermT(R"($field<   "123")", makeSuccess<HelperToken>({"string_lt", Reference("field"), {val(R"("123")")}}, 15)),
         TermT(R"($field!=   $field2)", makeError<HelperToken>("", 0)),
         TermT(R"($field<   $field2)", makeError<HelperToken>("", 0)),
         TermT(R"($field==    {"key_str":"asd","key_num":123,"key_obj":{"custom_key":true}})",
@@ -824,7 +860,7 @@ INSTANTIATE_TEST_SUITE_P(
                                         Reference("field"),
                                         {val(R"({"key_str":"asd","key_num":123,"key_obj":{"custom_key":true}})")}},
                                        73)),
-        TermT(R"($field->123)", makeSuccess<HelperToken>({"number_greater", Reference("field-"), {val(R"(123)")}}, 11)),
+        TermT(R"($field->123)", makeSuccess<HelperToken>({"number_gt", Reference("field-"), {val(R"(123)")}}, 11)),
         // Expression fail - bad operator
         TermT(R"($field=!123)", makeError<HelperToken>("", 0)),
         TermT(R"($field=123)", makeError<HelperToken>("", 0)),
@@ -915,11 +951,16 @@ INSTANTIATE_TEST_SUITE_P(
         TermT(R"(helper_name123())", makeError<HelperToken>("", 0)),
         TermT(R"(helper_name123(rawvalue))", makeError<HelperToken>("", 0)),
         TermT(R"(hp($wazuh.protocol.queue) )", makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
-        TermT(R"(hp($wazuh.protocol.queue) ())", makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
-        TermT(R"(hp($wazuh.protocol.queue)==())", makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
-        TermT(R"(hp($wazuh.protocol.queue) AND)", makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
-        TermT(R"(hp($wazuh.protocol.queue)==)", makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
-        TermT(R"(hp($wazuh.protocol.queue)!!)", makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
+        TermT(R"(hp($wazuh.protocol.queue) ())",
+              makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
+        TermT(R"(hp($wazuh.protocol.queue)==())",
+              makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
+        TermT(R"(hp($wazuh.protocol.queue) AND)",
+              makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
+        TermT(R"(hp($wazuh.protocol.queue)==)",
+              makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
+        TermT(R"(hp($wazuh.protocol.queue)!!)",
+              makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
         TermT(R"(hp($wazuh.protocol.queue)>)", makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue")}, 25)),
         TermT(R"(hp($wazuh.protocol.queue, ,\ \,) )",
               makeSuccess<HelperToken>({"hp", Reference("wazuh.protocol.queue"), {val(), val(R"(" ,")")}}, 32)),

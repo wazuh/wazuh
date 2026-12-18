@@ -1,12 +1,13 @@
 /*
  * Wazuh Vulnerability scanner - Scan Orchestrator
- * Copyright (C) 2015, Wazuh Inc.
- * Nov 23, 2023.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef _CERT_HELPER_HPP
@@ -14,13 +15,9 @@
 
 #include <filesystem>
 #include <fstream>
-#include <grp.h>
-#include <pwd.h>
 #include <string>
 #include <unistd.h>
 #include <vector>
-
-constexpr auto USER_GROUP {"wazuh"};
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -67,17 +64,13 @@ namespace Utils::CertHelper
         outputFile << caRootCertificateContentMerged;
         outputFile.close();
 
-        struct passwd const* pwd = getpwnam(USER_GROUP);
-        struct group const* grp = getgrnam(USER_GROUP);
-
-        if (pwd == nullptr || grp == nullptr)
+        // The account running this process, not a fixed name: the 5.x manager package creates
+        // 'wazuh-manager' and removes 'wazuh', which the agent package creates. Either literal is
+        // wrong on the other side, loudly on a manager and silently on a host with both.
+        if (chown(caRootCertificate.c_str(), geteuid(), getegid()) != 0)
         {
-            throw std::runtime_error("Could not get the user and group information.");
-        }
-
-        if (chown(caRootCertificate.c_str(), pwd->pw_uid, grp->gr_gid) != 0)
-        {
-            throw std::runtime_error("Could not change the ownership of the CA root merged file");
+            throw std::runtime_error("Could not change the ownership of the CA root merged file to " +
+                                     std::to_string(geteuid()) + ":" + std::to_string(getegid()));
         }
     }
 } // namespace Utils::CertHelper

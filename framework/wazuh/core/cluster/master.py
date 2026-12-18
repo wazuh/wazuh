@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -17,13 +17,12 @@ from typing import Tuple, Dict, Callable
 from uuid import uuid4
 
 from wazuh.core import cluster as metadata, common, exception, utils
-from wazuh.core.agent import Agent
 from wazuh.core.cluster import server, cluster, common as c_common
 from wazuh.core.cluster.common import IndexerTaskManager
 from wazuh.core.cluster.dapi import dapi
-from wazuh.core.cluster.utils import context_tag, log_subprocess_execution, safe_join
+from wazuh.core.cluster.utils import context_tag, local_path, log_subprocess_execution, safe_join
 from wazuh.core.common import DECIMALS_DATE_FORMAT
-from wazuh.core.configuration import get_ossec_conf
+from wazuh.core.configuration import get_manager_conf
 from wazuh.core.indexer.metrics_snapshot import MetricsSnapshotTasks
 from wazuh.core.utils import get_utc_now
 from wazuh.core.wdb import AsyncWazuhDBConnection
@@ -32,6 +31,36 @@ from wazuh.core.indexer.disconnected_agents import DisconnectedAgentSyncTasks
 
 
 DEFAULT_DATE: str = 'n/a'
+# Log tag of an incoming cluster connection until its hello identifies it as a worker.
+UNIDENTIFIED_PEER_TAG = "Incoming connection"
+
+
+def read_vulnerability_detection_enabled(logger) -> bytes:
+    """Read this node's `vulnerability-detection.enabled` as the answer a worker gets to `vd_enabled`.
+
+    Vulnerability detection is on or off for the whole cluster and the master decides, so every worker asks for
+    this after connecting. Read once, when the cluster daemon starts: the vulnerability scanner reads the same
+    file at the same (re)start, so this is the value the master's own scanner runs with.
+
+    Parameters
+    ----------
+    logger : logging.Logger
+        Logger to report an unreadable configuration with.
+
+    Returns
+    -------
+    bytes
+        `b'yes'` or `b'no'`; `b'unknown'` when the configuration could not be read, which a worker ignores.
+    """
+    try:
+        enabled = get_manager_conf(section='vulnerability-detection',
+                                   field='enabled')['vulnerability-detection']['enabled']
+    except Exception as e:
+        logger.error(f"Could not read the vulnerability detection configuration: {e}. "
+                     "Worker nodes will keep their own setting.")
+        return b'unknown'
+
+    return b'yes' if enabled else b'no'
 
 
 class ReceiveIntegrityTask(c_common.ReceiveFileTask):
@@ -186,6 +215,9 @@ class MasterHandler(server.AbstractServerHandler, c_common.WazuhCommon):
             Arguments for the parent class constructor.
         """
         super().__init__(**kwargs, tag="Worker")
+        # A connection is a worker only once its hello says so (and passes the checks): until then nothing tells it
+        # apart from any other peer that reached the cluster port.
+        self.tag = UNIDENTIFIED_PEER_TAG
         # Sync availability variables. Used to prevent sync process from overlapping.
         self.sync_agent_info_free = True
         self.sync_integrity_free = [True, utils.get_utc_now()]
@@ -241,6 +273,27 @@ class MasterHandler(server.AbstractServerHandler, c_common.WazuhCommon):
                            'last_sync_full_agentgroup': self.send_full_agent_groups_status,
                            'last_keep_alive': self.last_keepalive}
                 }
+
+    # Queries a worker relays on behalf of one of its local clients (the API, cluster_control).
+    RELAYED_CLIENT_QUERIES = frozenset({b'get_nodes', b'get_health'})
+
+    def log_request_error(self, command: bytes, error: exception.WazuhException) -> None:
+        """Log an error raised while processing a worker's request.
+
+        A `WazuhError` in a query relayed for a local client (an unknown node name) is the caller's own mistake and
+        is reported by it, so it is only logged at debug level.
+
+        Parameters
+        ----------
+        command : bytes
+            Command being processed.
+        error : WazuhException
+            Error raised.
+        """
+        if command in self.RELAYED_CLIENT_QUERIES and isinstance(error, exception.WazuhError):
+            self.logger.debug(f"Request '{command}' refused: {error}")
+        else:
+            super().log_request_error(command, error)
 
     def process_request(self, command: bytes, data: bytes) -> Tuple[bytes, bytes]:
         """Define all available commands that can be received from a worker node.
@@ -298,6 +351,8 @@ class MasterHandler(server.AbstractServerHandler, c_common.WazuhCommon):
         elif command == b'sendsync':
             self.server.sendsync.add_request(self.name.encode() + b'*' + data)
             return b'ok', b'Added request to SendSync requests queue'
+        elif command == b'vd_enabled':
+            return b'ok', self.server.vulnerability_detection_enabled
         else:
             return super().process_request(command, data)
 
@@ -375,8 +430,32 @@ class MasterHandler(server.AbstractServerHandler, c_common.WazuhCommon):
             Result.
         payload : bytes
             Response message.
+
+        Raises
+        ------
+        WazuhClusterError(3063)
+            The request does not carry exactly the four fields.
+        WazuhClusterError(3030)
+            The worker belongs to another cluster.
+        WazuhClusterError(3031)
+            The worker runs another Wazuh version.
+
+        A refused worker is not registered. Its connection is not closed here: a real worker closes it itself once it
+        reads the refusal (and logs the reason), and any other peer is closed by the handshake deadline, which stays
+        armed until a hello is accepted.
         """
-        name, cluster_name, node_type, version = data.split(b' ')
+        fields = data.split(b' ')
+        if len(fields) != 4:
+            raise exception.WazuhClusterError(3063, extra_message='malformed hello request')
+        name, cluster_name, node_type, version = fields
+
+        # Check the cluster name and version before the worker is registered: a refused peer must never be listed
+        # as a node, served, or synchronized.
+        if cluster_name.decode(errors='replace') != self.server.configuration['name']:
+            raise exception.WazuhClusterError(3030)
+        elif version.decode(errors='replace') != metadata.__version__:
+            raise exception.WazuhClusterError(3031)
+
         # Add client to global clients dictionary.
         cmd, payload = super().hello(name)
 
@@ -386,13 +465,8 @@ class MasterHandler(server.AbstractServerHandler, c_common.WazuhCommon):
                              'Agent-groups send': self.setup_task_logger('Agent-groups send'),
                              'Agent-groups send full': self.setup_task_logger('Agent-groups send full')}
 
-        # Fill more information and check both name and version are correct.
+        # Fill more information.
         self.version, self.cluster_name, self.node_type = version.decode(), cluster_name.decode(), node_type.decode()
-
-        if self.cluster_name != self.server.configuration['name']:
-            raise exception.WazuhClusterError(3030)
-        elif self.version != metadata.__version__:
-            raise exception.WazuhClusterError(3031)
 
         # Create directory where zips and other files coming from or going to the worker will be managed.
         worker_dir = os.path.join(common.WAZUH_PATH, 'queue', 'cluster', self.name)
@@ -701,8 +775,13 @@ class MasterHandler(server.AbstractServerHandler, c_common.WazuhCommon):
         logger = self.task_loggers['Agent-groups send']
         try:
             logger.info("Starting.")
-            self.send_agent_groups_status['date_start'] = get_utc_now().strftime(DECIMALS_DATE_FORMAT)
-            await self.agent_groups.sync(start_time=self.send_agent_groups_status['date_start'], chunks=groups_info)
+            start_time = get_utc_now()
+            self.send_agent_groups_status['date_start'] = start_time.strftime(DECIMALS_DATE_FORMAT)
+            await self.agent_groups.sync(start_time=start_time.timestamp(), chunks=groups_info)
+            # Record the end of the send and its size the same way the full variant does, so the health check
+            # reports the incremental synchronization too.
+            self.send_agent_groups_status['date_end'] = get_utc_now().strftime(DECIMALS_DATE_FORMAT)
+            self.send_agent_groups_status['n_synced_chunks'] = len(groups_info)
         except Exception as e:
             logger.error(f'Error sending agent-groups information to {self.name}: {e}')
 
@@ -890,15 +969,15 @@ class MasterHandler(server.AbstractServerHandler, c_common.WazuhCommon):
         try:
             with utils.Timeout(timeout):
                 for file_path, data in files_metadata.items():
-                    full_path = safe_join(common.WAZUH_PATH, file_path)
+                    full_path = local_path(file_path)
                     item_key = data['cluster_item_key']
 
                     if item_key not in cluster_items['files']:
-                        raise exception.WazuhClusterError(3022, extra_message=f"Invalid cluster_item_key: {item_key}")
+                        raise exception.WazuhClusterError(3061, extra_message=item_key)
 
                     # Workers may only send files whose cluster item is explicitly marked as extra valid.
                     if not cluster_items['files'][item_key].get('extra_valid', False):
-                        raise exception.WazuhClusterError(3022,
+                        raise exception.WazuhClusterError(3062,
                             extra_message=f"File not allowed to be synced from worker: {file_path}")
 
                     # Only valid client.keys is the local one (master).
@@ -912,10 +991,10 @@ class MasterHandler(server.AbstractServerHandler, c_common.WazuhCommon):
                         ):
                             try:
                                 # Destination path.
-                                full_unmerged_name = safe_join(common.WAZUH_PATH, unmerged_file_path)
-                                expected_base = safe_join(common.WAZUH_PATH, item_key)
+                                full_unmerged_name = local_path(unmerged_file_path)
+                                expected_base = local_path(item_key)
                                 if not os.path.commonpath([full_unmerged_name, expected_base]).startswith(expected_base):
-                                    raise exception.WazuhClusterError(3022,
+                                    raise exception.WazuhClusterError(3062,
                                         extra_message=f"File path outside allowed directory: {unmerged_file_path}")
                                 # Path where to create the file before moving it to the destination path.
                                 tmp_unmerged_path = safe_join(common.WAZUH_PATH, 'queue', 'cluster', worker_name,
@@ -952,14 +1031,15 @@ class MasterHandler(server.AbstractServerHandler, c_common.WazuhCommon):
                     # If the file is not 'merged' type, move it directly to the destination path.
                     else:
                         try:
-                            expected_base = safe_join(common.WAZUH_PATH, item_key)
+                            expected_base = local_path(item_key)
                             if not os.path.commonpath([full_path, expected_base]).startswith(expected_base):
-                                raise exception.WazuhClusterError(3022,
+                                raise exception.WazuhClusterError(3062,
                                     extra_message=f"File path outside allowed directory: {file_path}")
 
                             file_basename = os.path.basename(full_path)
-                            if file_basename in cluster_items['files'].get('excluded_files', []):
-                                raise exception.WazuhClusterError(3022,
+                            if cluster.is_excluded(file_basename, cluster_items['files'].get('excluded_files', []),
+                                                   cluster_items['files'].get('excluded_extensions', [])):
+                                raise exception.WazuhClusterError(3062,
                                     extra_message=f"File is in excluded list: {file_path}")
 
                             zip_path = safe_join(decompressed_files_path, file_path)
@@ -1046,13 +1126,14 @@ class Master(server.AbstractServer):
                 "The Wazuh cluster will be run without the improvements added in Wazuh 4.3.0 and higher versions.")
             self.task_pool = None
         self.integrity_already_executed = []
+        self.vulnerability_detection_enabled = read_vulnerability_detection_enabled(self.logger)
         self.dapi = dapi.APIRequestQueue(server=self)
         self.sendsync = dapi.SendSyncRequestQueue(server=self)
         self.indexer_task_manager = IndexerTaskManager()
         self.tasks.extend([self.dapi.run, self.sendsync.run, self.file_status_update, self.agent_groups_update])
 
         try:
-            _indexer_conf = get_ossec_conf(section="indexer")
+            _indexer_conf = get_manager_conf(section="indexer")["indexer"].get("hosts")
             self.disconnected_agent_sync = DisconnectedAgentSyncTasks(server=self,
                                                                       cluster_items=self.cluster_items)
             self.active_response_task = ActiveResponseFetchTask(self)
@@ -1068,10 +1149,7 @@ class Master(server.AbstractServer):
         if _indexer_conf:
             self.tasks.append(lambda: self.indexer_task_manager.manage_indexer_tasks(indexer_tasks))
         else:
-            self.logger.warning(
-                "Indexer is not configured in wazuh-manager.conf or it is unavailable; "
-                "Indexer tasks will not be started."
-            )
+            self.logger.warning("Indexer configuration is unavailable; Indexer tasks will not be started.")
 
         # pending API requests waiting for a response
         self.pending_api_requests = {}
@@ -1176,11 +1254,8 @@ class Master(server.AbstractServer):
         if filter_node is None or self.configuration['node_name'] in filter_node:
             workers_info.update({self.configuration['node_name']: self.to_dict()})
 
-        # Get active agents by node and format last keep alive date format
+        # Format last keep alive date format
         for node_name in workers_info.keys():
-            active_agents = Agent.get_agents_overview(filters={'status': 'active', 'node_name': node_name}, limit=None,
-                                                      count=True).get('totalItems', 0)
-            workers_info[node_name]["info"]["n_active_agents"] = active_agents
             if workers_info[node_name]['info']['type'] != 'master':
                 workers_info[node_name]['status']['last_keep_alive'] = str(
                     utils.get_date_from_timestamp(workers_info[node_name]['status']['last_keep_alive']

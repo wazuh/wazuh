@@ -28,8 +28,6 @@ include_directories(
   ${SRC_FOLDER}/wazuh_modules/src
   ${SRC_FOLDER}/wazuh_modules/src/agent_upgrade
   ${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/agent
-  ${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/manager
-  ${SRC_FOLDER}/wazuh_modules/src/task_manager
   ${SRC_FOLDER}/wazuh_db/include
   ${CMAKE_CURRENT_SOURCE_DIR}/include
   ${CMAKE_CURRENT_SOURCE_DIR}/include/error_messages
@@ -155,8 +153,6 @@ if(UNIT_TEST)
       "${SRC_FOLDER}/unit_tests/wrappers/wazuh/wazuh_modules/wm_task_manager_wrappers.c"
     )
   endif()
-  file(GLOB WRAPPERS_WAZUH_MONITORD_SRC
-       "${SRC_FOLDER}/unit_tests/wrappers/wazuh/monitord/*.c")
   file(GLOB WRAPPERS_WAZUH_OS_AUTH_SRC
        "${SRC_FOLDER}/unit_tests/wrappers/wazuh/os_auth/*.c")
   file(GLOB WRAPPERS_WAZUH_ADDAGENT_SRC
@@ -205,7 +201,6 @@ if(UNIT_TEST)
         ${WRAPPERS_WAZUH_SYSCHECKD_SRC}
         ${WRAPPERS_WAZUH_WAZUH_DB_SRC}
         ${WRAPPERS_WAZUH_WAZUH_MODULES_SRC}
-        ${WRAPPERS_WAZUH_MONITORD_SRC}
         ${WRAPPERS_WAZUH_OS_AUTH_SRC}
         ${WRAPPERS_WAZUH_ADDAGENT_SRC}
         ${WRAPPERS_WAZUH_CONFIG_SRC}
@@ -247,7 +242,6 @@ if(UNIT_TEST)
         ${WRAPPERS_WAZUH_SYSCHECKD_SRC}
         ${WRAPPERS_WAZUH_WAZUH_DB_SRC}
         ${WRAPPERS_WAZUH_WAZUH_MODULES_SRC}
-        ${WRAPPERS_WAZUH_MONITORD_SRC}
         ${WRAPPERS_WAZUH_OS_AUTH_SRC}
         ${WRAPPERS_WAZUH_ADDAGENT_SRC}
         ${WRAPPERS_WAZUH_CONFIG_SRC}
@@ -289,7 +283,6 @@ if(UNIT_TEST)
         ${WRAPPERS_WAZUH_SYSCHECKD_SRC}
         ${WRAPPERS_WAZUH_WAZUH_DB_SRC}
         ${WRAPPERS_WAZUH_WAZUH_MODULES_SRC}
-        ${WRAPPERS_WAZUH_MONITORD_SRC}
         ${WRAPPERS_WAZUH_OS_AUTH_SRC}
         ${WRAPPERS_WAZUH_ADDAGENT_SRC}
         ${WRAPPERS_WAZUH_CONFIG_SRC}
@@ -324,6 +317,13 @@ set_target_properties(
 
 # Add compile definitions
 target_compile_definitions(wazuh PRIVATE ARGV0="wazuh")
+# debug_op.c gives a log file it creates as root to GROUPGLOBAL: the service group of the product this
+# tree builds (the defs.h fallback picks the same one from CLIENT). Same variable and condition as the daemons' own CMake files.
+set(WAZUH_RUNTIME_GROUP "wazuh")
+if(NOT "${TARGET}" STREQUAL "winagent" AND NOT "${TARGET}" STREQUAL "agent")
+  set(WAZUH_RUNTIME_GROUP "wazuh-manager")
+endif()
+target_compile_definitions(wazuh PRIVATE GROUPGLOBAL="${WAZUH_RUNTIME_GROUP}")
 
 if(OS_BIG_ENDIAN)
   add_definitions(-DOS_BIG_ENDIAN)
@@ -357,6 +357,7 @@ if(UNIT_TEST)
 
   # Add same compile definitions as production library
   target_compile_definitions(wazuh_test PRIVATE ARGV0="wazuh")
+  target_compile_definitions(wazuh_test PRIVATE GROUPGLOBAL="${WAZUH_RUNTIME_GROUP}")
   target_compile_definitions(wazuh_test PRIVATE WAZUH_UNIT_TESTING)
 
   if(CA_NAME)
@@ -380,37 +381,4 @@ if(UNIT_TEST)
 
   # Link with wazuhext
   target_link_libraries(wazuh_test PUBLIC wazuhext)
-endif()
-
-# Create shared library (Linux/server only — used by the engine)
-if(NOT IS_AGENT AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  # Linux: libwazuhshared.so
-  add_library(wazuhshared SHARED ${LIBWAZUH_SRC})
-
-  set_target_properties(
-    wazuhshared
-    PROPERTIES OUTPUT_NAME "wazuhshared"
-               LIBRARY_OUTPUT_DIRECTORY ${SRC_FOLDER}/build/lib
-               BUILD_WITH_INSTALL_RPATH TRUE
-               INSTALL_RPATH "$ORIGIN"
-               POSITION_INDEPENDENT_CODE ON)
-
-  target_compile_definitions(wazuhshared PRIVATE ARGV0="wazuh")
-  # Link with wazuhext using -Wl,--whole-archive (Linux linker flag)
-  target_link_libraries(wazuhshared PUBLIC -Wl,--whole-archive wazuhext
-                                           -Wl,--no-whole-archive)
-
-  # Apply common compile definitions to shared library
-  if(CA_NAME)
-    target_compile_definitions(wazuhshared PRIVATE CA_NAME="${CA_NAME}")
-  endif()
-
-  if(IMAGE_TRUST_CHECKS)
-    target_compile_definitions(wazuhshared
-                               PRIVATE IMAGE_TRUST_CHECKS=${IMAGE_TRUST_CHECKS})
-  endif()
-
-  if(ENABLE_AUDIT)
-    target_compile_definitions(wazuhshared PRIVATE ENABLE_AUDIT)
-  endif()
 endif()

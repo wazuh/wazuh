@@ -2,13 +2,10 @@ run-name: Package - Upload pkg_${{ inputs.system }}_manager_builder_${{ inputs.a
 name: 5.X - Package - Upload manager images
 
 on:
-  push:
-    branches:
-      - '5.[0-9]+.[0-9]+'
-      - 'main'
-    paths:
-      - 'packages/**'
-
+  # Dispatch-only. architecture, system and source_reference are required, and a push carries none (the job built
+  # `pkg__manager_builder_` with an empty tag and failed on every push touching packages/**).
+  # 5_builderprecompiled_docker-images-upload.yml is the push entry point: it dispatches this
+  # workflow once per (system, architecture) whose image inputs changed.
   workflow_dispatch:
     inputs:
       docker_image_tag:
@@ -48,7 +45,7 @@ jobs:
       packages: write
       actions: write
 
-    runs-on: ${{ inputs.architecture == 'arm64' && format('codebuild-github-actions-codebuild-runner-server-arm-{0}-{1}', github.run_id, github.run_attempt) || 'ubuntu-24.04' }}
+    runs-on: ${{ inputs.architecture == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     timeout-minutes: 180
     name: Package - Upload pkg_${{ inputs.system }}_manager_builder_${{ inputs.architecture }} with tag ${{ inputs.docker_image_tag }}
 

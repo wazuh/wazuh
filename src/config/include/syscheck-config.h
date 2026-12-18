@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -264,6 +264,9 @@ typedef struct _registry_s {
     OSMatch *restrict_key;
     OSMatch *restrict_value;
     char *tag;
+    unsigned int wildcard;          // 1-based position in registry_wildcards of the pattern that added it, 0 if explicit
+    unsigned int is_expanded:1;     // Indicates if the entry has been expanded in this scan
+    unsigned int expand_status:2;   // Patterns only: FIM_REG_EXPAND_* flags of their last expansion
 } registry_t;
 
 typedef struct registry_ignore {
@@ -420,9 +423,10 @@ typedef struct _config {
     OSMatch **nodiff_regex;                            /* regex of files/dirs to never output diff */
 
     uint32_t sync_interval;                            /* Synchronization interval */
-    uint32_t sync_end_delay;                           /* Delay for synchronization end message in seconds */
-    uint32_t sync_response_timeout;                    /* Minimum interval for the synchronization process */
-    long sync_max_eps;                                 /* Maximum events per second for synchronization messages. */
+    int sync_flush_batch_size;                         /* Persistent sync queue: max buffered events before an immediate flush */
+    int sync_flush_interval_ms;                        /* Persistent sync queue: max time to wait before flushing a non-full buffer (ms) */
+    int sync_wal_autocheckpoint_pages;                 /* Persistent sync queue: WAL auto-checkpoint threshold (SQLite pages) */
+    int sync_cache_size_kib;                           /* Persistent sync queue: SQLite page cache size (KiB) */
     uint32_t integrity_interval;                       /* Integrity check interval */
     int max_eps;                                       /* Maximum events per second. */
     unsigned int notify_first_scan;                    /* Notify the first scan */
@@ -436,6 +440,8 @@ typedef struct _config {
     registry_ignore *value_ignore;                     /* List of registry values to ignore*/
     registry_ignore_regex *value_ignore_regex;         /* Regex of registry values to ignore */
     registry_t *registry;                              /* array of registry entries to be scanned */
+    registry_t *registry_wildcards;                    /* array of registry wildcard patterns */
+    pthread_rwlock_t registry_lock;                    /* Protects the registry array while wildcards are expanded */
     unsigned int max_fd_win_rt;                        /* Maximum number of descriptors in realtime */
     whodata wdata;                                     /* Whodata struct */
     registry_t *registry_nodiff;                       /* list of values/registries to never output diff */
@@ -468,6 +474,51 @@ typedef struct _config {
     int registry_key_limit;
     int registry_value_limit;
 } syscheck_config;
+
+/**
+ * @brief Whether directories_lock has been pthread_rwlock_init'd yet.
+ *
+ * Deliberately NOT a syscheck_config member. Windows dispatches the /config
+ * report in-process (agent_report.c), so getSyscheckConfig() can be reached
+ * from another thread before fim_initialize() has run at all -- and the whole
+ * `syscheck` struct is zero-initialized until then. On winpthreads
+ * PTHREAD_MUTEX_INITIALIZER is a non-zero sentinel, so an atomic_int_t here
+ * would need its OWN mutex initialized to be read -- trading the uninitialized
+ * rwlock for an uninitialized mutex. A bare int needs nothing initialized,
+ * which is the only property that holds this early.
+ *
+ * Access it only through the two accessors below, never directly: the flag
+ * carries the rwlock's initialization to the reader, so it needs real
+ * release/acquire ordering and not just `volatile`, which orders nothing
+ * between threads. Without the pairing a weakly-ordered CPU may show a reader
+ * the flag set while pthread_rwlock_init()'s own writes are still invisible,
+ * which is the exact crash this flag exists to prevent. The __atomic builtins
+ * are lock-free for an int on every toolchain that builds the agent, need no
+ * initialization, and are not the <stdatomic.h> generics mingw lacks.
+ */
+extern int syscheck_directories_lock_ready;
+
+/**
+ * @brief Publish that directories_lock is initialized and safe to take.
+ *
+ * Release: everything fim_initialize() wrote beforehand, the rwlock included,
+ * is visible to any thread that then observes the flag set.
+ */
+static inline void syscheck_set_directories_lock_ready(void)
+{
+    __atomic_store_n(&syscheck_directories_lock_ready, 1, __ATOMIC_RELEASE);
+}
+
+/**
+ * @brief Whether directories_lock may be taken yet.
+ *
+ * Acquire: pairs with the release above, so a true answer means the rwlock's
+ * initialization is visible to this thread too.
+ */
+static inline int syscheck_directories_lock_is_ready(void)
+{
+    return __atomic_load_n(&syscheck_directories_lock_ready, __ATOMIC_ACQUIRE);
+}
 
 
 /**
@@ -572,16 +623,44 @@ char **expand_wildcards(const char *path);
  * @param tag The tag to be set
  * @param arch Indicates whether to monitor the 64 or 32 version of the registry
  * @param diff_size Maximum size to calculate diff for files in the directory
+ * @return Pointer to the added entry, valid until the registry array is modified again
  */
-void dump_syscheck_registry(syscheck_config *syscheck,
-                            char *entry,
-                            int opts,
-                            const char *restrict_key,
-                            const char *restrict_value,
-                            int recursion_level,
-                            const char *tag,
-                            int arch,
-                            int diff_size);
+registry_t *dump_syscheck_registry(syscheck_config *syscheck,
+                                   char *entry,
+                                   int opts,
+                                   const char *restrict_key,
+                                   const char *restrict_value,
+                                   int recursion_level,
+                                   const char *tag,
+                                   int arch,
+                                   int diff_size);
+
+/**
+ * @brief Appends the keys matched by a registry wildcard to the syscheck configuration, with the pattern's options
+ *
+ * The caller checks that none of the keys is already configured.
+ *
+ * @param syscheck Syscheck configuration structure
+ * @param pattern The wildcard pattern the keys come from
+ * @param keys Full paths of the keys
+ * @param count Number of keys
+ * @return Pointer to the first added entry, valid until the registry array is modified again
+ */
+registry_t *append_syscheck_registry(syscheck_config *syscheck, const registry_t *pattern, char **keys, int count);
+
+/**
+ * @brief Frees the members of a registry_t structure
+ *
+ * @param entry The registry entry whose members will be free'd
+ */
+void free_registry_entry(registry_t *entry);
+
+/**
+ * @brief Frees a NULL-entry terminated array of registry_t structures
+ *
+ * @param registry The array to be free'd, it can be NULL
+ */
+void free_registry_array(registry_t *registry);
 #endif
 
 /**

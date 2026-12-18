@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <base/logging.hpp>
 
+#include <cmstore/cmstore.hpp>
 #include <cmstore/types.hpp>
 
 #include "fileutils.hpp"
@@ -162,9 +164,10 @@ std::string CMStoreNS::upsertUUID(json::Json& content)
     std::string uuid;
     if (auto ret = content.getString(uuid, pathns::JSON_ID_PATH); ret == json::RetGet::Success)
     {
-        if (!base::utils::generators::isValidUUIDv4(uuid))
+        if (!base::utils::generators::isValidResourceId(uuid))
         {
-            throw std::runtime_error("Existing UUIDv4 is not valid: " + uuid);
+            throw std::runtime_error(fmt::format("Resource UUID at '/id' is not a valid identifier: {}",
+                                                 base::utils::generators::RESOURCE_ID_RULES));
         }
         return uuid;
     }
@@ -263,7 +266,8 @@ bool CMStoreNS::assetExistsByUUID(const std::string& uuid) const
     }
 
     const auto& [name, rType] = opt.value();
-    if (rType == ResourceType::KVDB)
+    // KVDBs and integrations are stored under a single-part name (no type prefix to cross-check)
+    if (rType == ResourceType::KVDB || rType == ResourceType::INTEGRATION)
     {
         return true;
     }
@@ -306,6 +310,18 @@ std::string CMStoreNS::createResource(const std::string& name, ResourceType type
     {
         throw std::runtime_error(
             fmt::format("Resource with name '{}' and type '{}' already exists", name, resourceTypeToString(type)));
+    }
+
+    // '/' is folded to '_' in file names, so different names can map to the same file (decoder/a_b/0 and
+    // decoder/a/b_0): never overwrite a file another resource owns
+    std::error_code ec;
+    if (std::filesystem::exists(resourcePath, ec) || ec)
+    {
+        throw std::runtime_error(
+            fmt::format("Resource name '{}' of type '{}' collides with an existing resource file '{}'",
+                        name,
+                        resourceTypeToString(type),
+                        resourcePath.filename().string()));
     }
 
     // Store resource to disk
@@ -565,42 +581,7 @@ const std::vector<json::Json> CMStoreNS::getOutputsForSpace(std::string_view spa
         }
     }
 
-    std::vector<json::Json> outputs;
-
-    for (const auto& entry : std::filesystem::directory_iterator(outputsPath))
-    {
-        if (!entry.is_regular_file())
-        {
-            continue;
-        }
-
-        const auto ext = entry.path().extension();
-        if (ext != ".yml" && ext != ".yaml")
-        {
-            continue;
-        }
-
-        std::ifstream in(entry.path());
-        if (!in)
-        {
-            throw std::runtime_error(fmt::format("Failed to open output file '{}'", entry.path().string()));
-        }
-
-        std::string ymlContent((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-
-        try
-        {
-            auto jsonContent = json::Json(yml::Converter::loadYMLfromString(ymlContent));
-            outputs.emplace_back(std::move(jsonContent));
-        }
-        catch (const std::exception& e)
-        {
-            throw std::runtime_error(
-                fmt::format("Failed to parse output file '{}': {}", entry.path().string(), e.what()));
-        }
-    }
-
-    return outputs;
+    return readLocalOutputs(outputsPath);
 }
 
 /**************************************** KVDB ******************************************/

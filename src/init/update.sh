@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Shell script update functions for Wazuh
 # Author: Daniel B. Cid <daniel.cid@gmail.com>
 
@@ -138,15 +138,18 @@ getPreinstalledDirByType()
     fi
     # Checking for Darwin
     if [ "X${NUNAME}" = "XDarwin" ]; then
-        if [ -f /Library/StartupItems/WAZUH/WAZUH ]; then
-            PREINSTALLEDDIR=`sed -n 's/^ *//; s|^\\s*\\(.*\\)/bin/[^[:space:]]*control start$|\\1|p' /Library/StartupItems/WAZUH/WAZUH`
-            if [ -d "$PREINSTALLEDDIR" ]; then
-                return 0;
-            else
-                return 1;
-            fi
-        else
+        if [ ! -f /Library/LaunchDaemons/com.wazuh.agent.plist ]; then
             return 1;
+        fi
+        PREINSTALLEDDIR=$(ReadServiceInstallDir /Library/LaunchDaemons/com.wazuh.agent.plist)
+        if [ -d "${PREINSTALLEDDIR}" ]; then
+            return 0;
+        elif [ -n "${PREINSTALLEDDIR}" ]; then
+            PREINSTALL_DETECTION_ERROR="Detected /Library/LaunchDaemons/com.wazuh.agent.plist pointing to '${PREINSTALLEDDIR}', but that directory does not exist."
+            return 2;
+        else
+            PREINSTALL_DETECTION_ERROR="Detected /Library/LaunchDaemons/com.wazuh.agent.plist, but no installation directory could be extracted from it or from /Library/StartupItems/WAZUH/WAZUH."
+            return 2;
         fi
     fi
     # Checking for BSD
@@ -356,16 +359,12 @@ UpdateStopWAZUH()
    # We also need to remove all syscheck queue file (format changed)
     if [ "X$VERSION" = "X0.9-3" ]; then
         rm -f $PREINSTALLEDDIR/queue/syscheck/* > /dev/null 2>&1
-        rm -f $PREINSTALLEDDIR/queue/agent-info/* > /dev/null 2>&1
     fi
     rm -rf $PREINSTALLEDDIR/framework/* > /dev/null 2>&1
     rm -f $PREINSTALLEDDIR/wodles/aws/aws > /dev/null 2>&1 # this script has been renamed
     rm -f $PREINSTALLEDDIR/wodles/aws/aws.py > /dev/null 2>&1 # this script has been renamed
-
-    # Deleting plain-text agent information if exists (it was migrated to Wazuh DB in v4.1)
-    if [ -d "$PREINSTALLEDDIR/queue/agent-info" ]; then
-        rm -rf $PREINSTALLEDDIR/queue/agent-info > /dev/null 2>&1
-    fi
+    # The indexer connector library was replaced by libindexer_client.so; no daemon loads it any more
+    rm -f $PREINSTALLEDDIR/lib/libindexer_connector.so > /dev/null 2>&1
 
     # Deleting plain-text rootcheck information if exists (it was migrated to Wazuh DB in v4.1)
     if [ -d "$PREINSTALLEDDIR/queue/rootcheck" ]; then
@@ -402,8 +401,13 @@ UpdateOldVersions()
     else
         # New agent config by default
         ./src/init/gen_wazuh.sh conf "agent" $DIST_NAME $DIST_VER > $WAZUH_CONF_FILE
-        # Replace IP
-        ./src/init/replace_manager_ip.sh $WAZUH_CONF_FILE_ORIG $WAZUH_CONF_FILE
+        # Carry the manager target over from the previous configuration. Checked: on
+        # failure the generated file still holds the template's IP placeholder, and an
+        # agent that starts with it resolves nothing.
+        if ! ./src/init/replace_manager_ip.sh $WAZUH_CONF_FILE_ORIG $WAZUH_CONF_FILE; then
+            echo "Error: could not carry the manager address into the new configuration."
+            exit 1
+        fi
         ./src/init/add_localfiles.sh $PREINSTALLEDDIR >> $WAZUH_CONF_FILE
     fi
 }

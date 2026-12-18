@@ -1,7 +1,6 @@
 /*
  * Queue (abstract data type)
- * Copyright (C) 2015, Wazuh Inc.
- * October 2, 2017
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,6 +12,13 @@
 
 w_queue_t * queue_init(size_t size) {
     w_queue_t * queue;
+
+    /* A zero size would divide by zero in queue_full(), and a size whose byte count overflows
+     * size_t would allocate a short buffer that queue_push() then writes past. */
+    if (size == 0 || size > SIZE_MAX / sizeof(void *)) {
+        merror_exit("Invalid queue size %zu: it must be between 1 and %zu.", size, SIZE_MAX / sizeof(void *));
+    }
+
     os_calloc(1, sizeof(w_queue_t), queue);
     os_malloc(size * sizeof(void *), queue->data);
     queue->size = size;
@@ -39,7 +45,7 @@ int queue_full(const w_queue_t * queue) {
     return (queue->begin + 1) % queue->size == queue->end;
 }
 
-int queue_full_ex(const w_queue_t * queue) {
+int queue_full_ex(w_queue_t * queue) {
     int is_full;
 
     w_mutex_lock(&queue->mutex);
@@ -60,7 +66,7 @@ int queue_empty_ex(w_queue_t * queue) {
     return empty;
 }
 
-float queue_get_percentage_ex(const w_queue_t * queue) {
+float queue_get_percentage_ex(w_queue_t * queue) {
 
     if (queue == NULL) {
         return -1;

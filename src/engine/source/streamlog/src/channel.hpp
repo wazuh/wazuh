@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _STREAMLOG_LOGGER_CHANNEL_HPP
 #define _STREAMLOG_LOGGER_CHANNEL_HPP
 
@@ -54,7 +55,7 @@ class ChannelHandler;
  * @brief Concrete `WriterEvent` implementation for log channels.
  *
  * A `ChannelWriter` is the user-facing write handle. It pushes messages into the
- * channel's `FastQueueType` (a lock-free queue), where the `ChannelHandler` worker
+ * channel's `FastQueueType` (a mutex-based `fastqueue::StdQueue`), where the `ChannelHandler` worker
  * thread picks them up for file I/O.
  *
  * ### Ownership & Lifetime
@@ -119,7 +120,7 @@ public:
  *
  * Each `ChannelHandler` owns:
  * - A **rotation configuration** (`RotationConfig`) – immutable after construction.
- * - A **lock-free queue** (`FastQueueType`) – shared with all its `ChannelWriter`s.
+ * - A **mutex-based queue** (`FastQueueType`, a `fastqueue::StdQueue`) – shared with all its `ChannelWriter`s.
  * - A **worker thread** – started on the first `createWriter()` call, joined when
  *   the last writer is destroyed.
  * - State for **file rotation**: current output file, hard-link to "latest", file
@@ -228,8 +229,9 @@ private:
             std::make_shared<std::atomic<ChannelState>>(ChannelState::Running)};
 
         // File path
-        std::filesystem::path currentFile; ///< Current log file being written to.
-        std::filesystem::path latestLink;  ///< Path to the latest log file link. (Hard link to currentFile)
+        mutable std::mutex currentFileMutex; ///< Guards currentFile between the worker thread and the readers.
+        std::filesystem::path currentFile;   ///< Current log file being written to.
+        std::filesystem::path latestLink;    ///< Path to the latest log file link. (Hard link to currentFile)
 
         // State and performance optimization
         std::chrono::system_clock::time_point lastRotation;              ///< The last time the log file was rotated.
@@ -445,7 +447,11 @@ public:
      * @brief Get the current file path being written to
      * @return The current log file path
      */
-    std::filesystem::path getCurrentFilePath() const { return m_stateData.currentFile; }
+    std::filesystem::path getCurrentFilePath() const
+    {
+        std::lock_guard<std::mutex> lock(m_stateData.currentFileMutex);
+        return m_stateData.currentFile;
+    }
 
     /**
      * @brief Gets the number of active writers for this channel

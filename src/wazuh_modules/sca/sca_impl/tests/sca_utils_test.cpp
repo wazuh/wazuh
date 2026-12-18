@@ -115,6 +115,44 @@ TEST(PatternMatchesTest, SimpleMatch)
     EXPECT_FALSE(*patternMatch);
 }
 
+TEST(PatternMatchesTest, PlainTermsAreCaseSensitiveByDefault)
+{
+    auto patternMatch = PatternMatches("PermitRootLogin no", "r:^PermitRootLogin && permitrootlogin no");
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_FALSE(patternMatch.value());
+
+    patternMatch = PatternMatches("PermitRootLogin no", "r:^PermitRootLogin && PermitRootLogin no");
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_TRUE(patternMatch.value());
+}
+
+TEST(PatternMatchesTest, PlainTermsIgnoreCaseWhenRequested)
+{
+    auto patternMatch = PatternMatches("sshd", "SSHD && !r:worker", RegexEngineType::PCRE2, true);
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_TRUE(patternMatch.value());
+
+    patternMatch = PatternMatches("sshd", "!SSHD", RegexEngineType::PCRE2, true);
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_FALSE(patternMatch.value());
+
+    // Bytes with the high bit set are compared as they are
+    patternMatch = PatternMatches("caf\xC3\xA9", "CAF\xC3\xA9", RegexEngineType::PCRE2, true);
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_TRUE(patternMatch.value());
+
+    patternMatch = PatternMatches("caf\xC3\xA9", "CAF\xC3\xA8", RegexEngineType::PCRE2, true);
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_FALSE(patternMatch.value());
+}
+
+TEST(PatternMatchesTest, CaseSensitiveRegexIsKeptWhenValuesIgnoreCase)
+{
+    const auto patternMatch = PatternMatches("nginx", "r:(?-i)^NGINX$", RegexEngineType::PCRE2, true);
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_FALSE(patternMatch.value());
+}
+
 TEST(PatternMatchesTest, RegexMatch)
 {
     auto patternMatch = PatternMatches("123", "r:\\d+");
@@ -133,6 +171,38 @@ TEST(PatternMatchesTest, NumericComparison)
     patternMatch = PatternMatches("123", "n:\\d+ compare < 100");
     ASSERT_TRUE(patternMatch.has_value());
     EXPECT_FALSE(*patternMatch);
+}
+
+TEST(PatternMatchesTest, NumericComparisonAboveIntMax)
+{
+    // A registry DWORD of 0xFFFFFFFF is read as its unsigned value
+    auto patternMatch = PatternMatches("4294967295", "n:^(\\d+) compare > 15");
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_TRUE(*patternMatch);
+    patternMatch = PatternMatches("4294967295", "n:^(\\d+) compare <= 15");
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_FALSE(*patternMatch);
+}
+
+TEST(PatternMatchesTest, NumericComparisonExpectedValueAboveIntMax)
+{
+    const std::string pattern = "n:^expire-after:(\\d+)B compare >= 5368709120";
+    auto patternMatch = PatternMatches("expire-after:6000000000B", pattern);
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_TRUE(*patternMatch);
+    patternMatch = PatternMatches("expire-after:1000B", pattern);
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_FALSE(*patternMatch);
+    // A line the regex does not capture from is not a match, whatever the expected value
+    patternMatch = PatternMatches("expire-after:30d", pattern);
+    ASSERT_TRUE(patternMatch.has_value());
+    EXPECT_FALSE(*patternMatch);
+}
+
+TEST(PatternMatchesTest, NumericComparisonOutOfRangeReturnsNullopt)
+{
+    const auto patternMatch = PatternMatches("99999999999999999999", "n:^(\\d+) compare > 15");
+    ASSERT_FALSE(patternMatch.has_value());
 }
 
 TEST(PatternMatchesTest, Negated)

@@ -4,7 +4,7 @@ Complete configuration reference for the Logcollector module.
 
 The Logcollector module collects logs from monitored endpoints and forwards them to the Wazuh server for analysis. It supports multiple log sources including plain text files, JSON logs, Windows Event Logs, macOS Unified Logging System, and systemd journal.
 
-For module overview and architecture, see [Logcollector Module](index.html).
+For module overview and architecture, see [Logcollector Module](README.md).
 
 ---
 
@@ -23,7 +23,7 @@ For module overview and architecture, see [Logcollector Module](index.html).
 The Logcollector module uses two main XML sections:
 
 - **`<localfile>`** - Configures file-based log collection
-- **`<socket>`** - Configures socket-based log reception
+- **`<socket>`** - Defines a Unix socket that `<localfile>` entries can forward their events to
 
 ---
 
@@ -57,15 +57,20 @@ Defines the format of the log source to determine how logs are read and parsed.
   - `eventlog` - Windows Event Log (all Windows versions)
   - `macos` - macOS Unified Logging System
   - `journald` - Linux systemd journal
-  - `command` - Output from a command
-  - `full_command` - Full output from a command including empty lines
+  - `command` - Output from a command, one event per output line. An empty line still produces an event that carries only the `wazuh: output: '<alias>': ` header
+  - `full_command` - Output from a command as a single event, read in one block of up to the maximum event size. It does not keep empty lines: carriage returns are removed and line breaks are collapsed in pairs, so a single blank line is dropped and a run of several leaves some behind. A last line with no trailing newline is dropped
   - `audit` - Linux audit logs
   - `nmapg` - NMAP grepable output
   - `mysql_log` - MySQL logs
   - `postgresql_log` - PostgreSQL logs
   - `djb-multilog` - DJB multilog format
-  - `multi-line` - Multi-line log entries
-- **Note:** The format determines which collector is used to read the log source
+  - `multi-line: N` - Multi-line log entries of exactly `N` lines (for example, `multi-line: 3`)
+  - `multi-line-regex` - Multi-line log entries delimited by `multiline_regex`
+  - `generic`, `snort-fast`, `apache`, `iis`, `squid`, `syslog-pipe` - Read exactly like `syslog`, one event per line. They are kept for compatibility and select no other parsing
+  - `snort-full` - Snort full alert files: the lines of each alert (header, classification, optional AppID line and date line) are joined into one event
+  - `mssql_log` - Microsoft SQL Server error logs: a line starting with a `YYYY-MM-DD hh:mm:ss` timestamp starts a new event, and the following lines without one are appended to it
+  - `wazuhalert` - Wazuh alert logs in the plain-text `alerts.log` format: each alert is rewritten as a single `wazuh: Alert Level: ...; Rule: ...` event. Linux and macOS only; on Windows it is read like `syslog`
+- **Note:** The format determines which collector is used to read the log source. Any other value is a configuration error
 
 ### query
 
@@ -74,7 +79,7 @@ XPath or predicate query to filter events (Windows Event Channel and macOS ULS o
 - **Default value:** None (optional)
 - **Allowed values:**
   - **Windows Event Channel:** XPath query or simple Event ID filter (e.g., `Event/System[EventID=7040]`)
-  - **macOS ULS:** Predicate expression using process, subsystem, category, message fields
+  - **macOS ULS:** Predicate expression using `process`, `sender`, `subsystem`, `category` and `eventMessage` fields
 - **Note:** For Windows, supports both simple queries and full QueryList XML format. For macOS, accepts `type` and `level` attributes
 
 #### Windows Event Channel Query Attributes
@@ -103,114 +108,192 @@ Filter journal entries by field (journald only).
 
 ### only-future-events
 
-Collect only events generated after the agent starts (Windows Event Channel only).
+Collect only events generated after the agent starts.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** When set to `yes`, ignores historical events. When set to `no`, processes all available events from the channel
+- **Attributes:** `max-size` (files only) - largest backlog read when a file resumes from its saved bookmark: after a restart when set to `no`, and when a file this run already opened is reopened (for example after [`age`](#age)) or a file is first opened while the agent runs (with `yes` or absent, counting only what was written since the agent started), with or without the element, on Linux and macOS. Default `10M`, also when the element is absent; maximum `2G` (just under `2G` on Windows and 32-bit agents); takes bytes or a `K`, `M` or `G` suffix. `0` or an invalid value logs a warning and keeps the default
+- **Note:** When set to `yes`, ignores historical events. When set to `no`, a file resumes from its saved bookmark, or skips to its end if it grew by more than `max-size` meanwhile; a file whose content changed (for example, rotated) is read from the start, and a file with no bookmark starts at its end; a Windows Event Channel processes all available events from the channel. A file whose reader was delayed by a full output queue when the agent stopped (see [`logcollector.queue_size`](#logcollectorqueue_size)) also resumes from its saved bookmark when set to `yes`, under the same rules as `no`, so the lines it had not read yet are not skipped. If more than `max-size` of them are waiting, the file skips to its end and `ossec.log` reports `File '<file>' still had <n> byte(s) waiting from the last run, more than the <limit> (<size> byte(s)). They will not be collected.`, where `<limit>` is `default limit` when the limit is the 10M default and `only-future-events max-size` otherwise. A file that grew by more than `max-size` since it was last read, when it resumes after a restart with `no` or is reopened while the agent runs, also skips to its end, and reports `File '<file>' grew <n> byte(s) since it was last read, more than the <limit> (<size> byte(s)). They will not be collected.` On Linux and macOS, when set to `yes` (or absent), a file first opened while the agent runs whose bookmark comes from the last run, for example one that got no [`logcollector.max_files`](#logcollectormax_files) slot at startup, skips what was written to it while the agent was stopped, as it would have at startup, and reads what was written to it since the agent started, up to `max-size`. The skip reports `File '<file>' was first opened after startup: <n> byte(s) written to it while the agent was stopped will not be collected.` If its content no longer matches that bookmark (for example, it was rotated), it is read from its start instead. On Windows, a file reopened while the agent runs does not resume from its bookmark and is read from its start. A file that was replaced while the agent was stopped is read from its start, and reports `File '<file>' was replaced while the agent was stopped, with lines from the last run still waiting in it. They will not be collected.` A file that is now shorter than the position saved reports `File '<file>' could not be read up to the position saved by the last run (it was truncated or replaced while the agent was stopped), and lines were still waiting in it. They will not be collected.`
+- **Example:** `<only-future-events max-size="50M">no</only-future-events>`
 
 ### target
 
-Specifies a target socket or file for routing logs.
+Sends the events of this `<localfile>` to one or more outputs instead of the manager.
 
-- **Default value:** None (logs sent to standard analysis queue)
-- **Allowed values:** Socket name or file path
-- **Note:** Used for custom log routing and processing pipelines
+- **Default value:** `agent` (events are sent to the manager)
+- **Allowed values:** Comma-separated list of `agent` and the `name` of `<socket>` sections defined in the same configuration
+- **Note:** A file path is not accepted. A name that matches no `<socket>` makes `wazuh-logcollector` exit right after it starts (`CRITICAL: Socket '<name>' for '<location>' is not defined.`), so no log is collected. In a centralized `agent.conf` (with `logcollector.remote_commands=0`, the default), an undefined name is logged and removed from the list instead, and a `<localfile>` left with no target is ignored. On Windows there is no socket output: every target delivers to the manager, so `agent` together with a socket name sends each event twice
 
 ### out_format
 
-Custom output format template for logs.
+Rewrites each event before it is sent to a target.
 
-- **Default value:** None (uses default format based on log_format)
-- **Allowed values:** Format string with field placeholders
-- **Note:** Allows customization of how log events are formatted before forwarding
+- **Default value:** None (the event is sent as read)
+- **Allowed values:** Text with these placeholders: `$(log)` (or `$(output)`) the event, `$(json_escaped_log)` the
+  event escaped for a JSON string, `$(base64_log)` the event in Base64, `$(location)` (or `$(command)`) the source,
+  `$(hostname)` the host name, `$(host_ip)` the host address (see
+  [`logcollector.ip_update_interval`](#logcollectorip_update_interval)), and `$(timestamp)` the current local time as
+  `%b %e %T`, or `$(timestamp <strftime format>)`. An unknown placeholder is dropped and logged at debug level
+- **Attributes:** `target` (optional) - the [`target`](#target) this format applies to. Without it, the format
+  applies to every target of the block that has no format of its own. A `target` that names none of the block's
+  targets is logged as a warning (`Log target '<target>' not found for the output format of localfile '<location>'.`)
+- **Example:** `<out_format target="custom">$(timestamp) $(hostname) app: $(log)</out_format>`
 
 ### ignore_binaries
 
-Ignore binary files when using wildcard patterns.
+Ignore files whose content is not text.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** When enabled, skips files that appear to be binary when expanding wildcards
+- **Note:** When `yes`, a file whose content is not text (ASCII or UTF-8) is left out of the collection. A static
+  path stays out until logcollector restarts; a file a wildcard matches is examined again at every file check
+  ([`logcollector.vcheck_files`](#logcollectorvcheck_files)). On Windows a UCS-2 file is read as UCS-2 instead.
+  Ignored with a warning for `journald` and `macos`
 
-### labels
+### label
 
-Adds custom labels to collected log events.
+Adds a custom field to each event read from a `json` log.
 
 - **Default value:** None (optional)
-- **Allowed values:** Contains one or more `<label>` elements
-- **Format:** `<label key="key_name">value</label>`
-- **Note:** Labels are injected into JSON logs and added as metadata to other log formats
+- **Allowed values:** A string. A value that is a JSON array, starting with `[` and with nothing after the closing `]` (no surrounding whitespace), is added as an array instead
+- **Attributes:** `key` (required) - name of the field to add. A `<label>` with no `key`, or an empty one, is a configuration error. Do not use a key starting with `_`: it is reserved (see **Errors**)
+- **Format:** `<label key="key_name">value</label>`, directly under `<localfile>`. Repeat the element to add more fields
+- **Note:**
+  - **Errors:** There is no `<labels>` wrapper. One is rejected with `(1230): Invalid element in the configuration: 'labels'.`: in `ossec.conf` the agent does not start; in a group's `agent.conf` the agent rejects the whole downloaded configuration and keeps the one it had, so none of that update applies, including unrelated sections, and an agent still waiting for its first configuration from the manager keeps its modules on hold. Run `verify-agent-conf` on the manager before distributing a group's `agent.conf` to catch it. A key starting with `_` is skipped by the agent with `WARNING: Labels starting with "_"  are reserved for internal use. Skipping label '<key>'.`, logged once per such label each time the configuration is read, and the rest of the `<localfile>` block loads as usual. In a group's `agent.conf` the manager refuses it instead: `verify-agent-conf` logs the same warning and fails with `(1235): Invalid value for element 'label': keys starting with _ are reserved for internal use.`, and uploading the group configuration through the API answers `1114` and stores nothing. Do not place such a file in a group directory by hand either: agents older than this release never finish reading it and fill `ossec.log` with that warning
+  - **Formats:** Labels are only added to `json` events. Other formats keep them in the configuration (the agent's reported localfile configuration lists them, always as strings) but add nothing to the events, and only `journald` and `macos` log a warning
+  - **Merging:** A label never overwrites a field that is already in the event, whether the event carried it or an earlier label added it. Field names are compared without regard to case: `Host` is dropped when the event has `host`, and `App.env` goes into an existing `app` object. A key with a dot (`app.env`) is added as a nested object inside `app`, and dropped when `app` already exists and is not an object. Empty parts in a dotted key are not validated: `app.` or `.env` load without error and add a field with an empty name, so avoid them
+  - **Repeated and overlapping keys:** A repeated key keeps its last value, at the position of its first occurrence, and labels are added in that order. Keys are only treated as repeated when they match exactly, including case: `Env` followed by `env` are kept as two labels, and since the event compares field names without regard to case, the first one (`Env`) is added and the second is dropped. Do not combine a key with dotted keys under it (`app` and `app.env`): whichever is added first wins and the other is dropped
+- **Example:** `<label key="environment">production</label>`
 
 ### age
 
-Specifies the maximum age for log files to read (for wildcard patterns).
+Skips files that have not been modified for longer than this.
 
 - **Default value:** None (reads all files)
 - **Allowed values:** Time interval (e.g., `1d`, `12h`, `30m`)
-- **Note:** Files older than the specified age are ignored when using wildcards
+- **Note:** Checked on every read pass against the file's modification time, for a static path as well as for the
+  files a wildcard matches: a file older than `age` is not read (logged at debug level as `Ignoring file '<file>' due
+  to modification time`) while it stays that old. Ignored with a warning for `journald` and `macos`. With
+  `multi-line-regex`, an `age` not longer than the `multiline_regex` timeout is discarded with a warning
 
 ### exclude
 
 Excludes files matching a pattern when using wildcards.
 
 - **Default value:** None (optional)
-- **Allowed values:** Regex pattern
-- **Note:** Files matching this pattern are excluded from monitoring
+- **Allowed values:** Wildcard pattern (`*`, `?`, `[...]`) matched against the full path of each file, for example `/var/log/app/*.old`. `strftime` tokens such as `%Y` are expanded once, when the configuration is loaded
+- **Note:** This is not a regular expression: `\.old$` matches no file. Applies only to a `location` with wildcards. On Windows, only `*` is a wildcard, and only in the file name; the path must use `\` as separator, a pattern written with `/` excludes nothing
+
+### alias
+
+Name shown instead of the command in events from `command` and `full_command` sources.
+
+- **Default value:** The command itself
+- **Allowed values:** Any string
+- **Note:** Replaces the command in the `wazuh: output: '<alias>':` header of each event and in the event location
+- **Example:** `<alias>disk usage</alias>`
+
+### ignore
+
+Drops events that match an expression.
+
+- **Default value:** None (optional)
+- **Allowed values:** Regular expression. The `type` attribute selects its syntax: `pcre2` (default), `osregex` or `osmatch`
+- **Note:** Repeat the tag to add expressions; an event that matches any of them is dropped. The expression is tested against the text as read, before labels or reformatting: each line for files (the raw JSON line for `json`, the `@`-timestamped line for `djb-multilog`), the whole event for `multi-line: N` and `multi-line-regex`, each output line with its `wazuh: output: '<alias>':` header in front for `command`, and the whole output with that header for `full_command`. Not applied to `eventchannel` or `eventlog`; ignored with a warning for `journald`
+- **Example:** `<ignore type="osmatch">DEBUG</ignore>`
+
+### restrict
+
+Keeps only events that match an expression.
+
+- **Default value:** None (optional)
+- **Allowed values:** Regular expression. The `type` attribute selects its syntax: `pcre2` (default), `osregex` or `osmatch`
+- **Note:** Repeat the tag to add expressions; an event must match all of them to be kept. Tested against the same text as `ignore`, with the same format limits
+- **Example:** `<restrict>sshd|sudo</restrict>`
+
+### multiline_regex
+
+PCRE2 expression that splits a `multi-line-regex` source into events.
+
+- **Default value:** None (required with `multi-line-regex`, ignored with a warning for any other `log_format`)
+- **Allowed values:** PCRE2 regular expression
+- **Attributes:**
+  - `match` - `start` (default): a matching line starts a new event; `end`: a matching line ends the current event; `all`: the event ends once the lines read so far match
+  - `replace` - what replaces the line breaks inside an event: `no-replace` (default, keeps them), `none` (removes them), `wspace` (a space) or `tab` (a tab)
+  - `timeout` - seconds to wait for more lines before sending an incomplete event. Default `5`, allowed `1` to `120`
+- **Example:** `<multiline_regex replace="wspace">^\d{4}-\d{2}-\d{2} </multiline_regex>`
+
+### command
+
+Command whose output is collected (`command` and `full_command` only).
+
+- **Default value:** None (required with `command` and `full_command`)
+- **Allowed values:** A command line, run by the agent with the agent's privileges
+- **Note:** Used instead of `location`. A `command` or `full_command` source without it is ignored with an error. Not accepted from a centralized `agent.conf` unless `logcollector.remote_commands=1`: the whole `<localfile>` is then ignored with an error. On Windows, a network path is ignored with a warning
+- **Example:** `<command>df -h</command>`
+
+### frequency
+
+Minimum time between two runs of the `command` (`command` and `full_command` only).
+
+- **Default value:** `360` (seconds)
+- **Allowed values:** A number of seconds (digits only, no unit suffix), `hourly` (3600) or `daily` (86400). Any other value is a configuration error
+- **Note:** The command runs once when logcollector starts and then again when at least `frequency` seconds have passed since the previous run. Ignored with a warning for `journald` and `macos`; has no effect on other formats
+- **Example:** `<frequency>hourly</frequency>`
 
 ### reconnect_time
 
-Time to wait before reconnecting to a log source after failure.
+Time to wait before trying again to subscribe to a Windows Event Channel that could not be opened (`eventchannel` on Windows only).
 
-- **Default value:** `5s`
-- **Allowed values:** Time interval in seconds
-- **Note:** Applies to log sources that can disconnect and reconnect (e.g., sockets, commands)
+- **Default value:** `5` (seconds)
+- **Allowed values:** A number followed by a unit: `s`, `m`, `h`, `d` or `w` (for example, `30s`, `5m`). The unit is required: a bare number such as `30` is a configuration error, as is any other suffix. `0` (with or without a unit) is replaced by the default with a warning
+- **Note:** Only `eventchannel` uses it. It has no effect on other formats (files, commands, sockets), and is ignored with a warning for `journald` and `macos`
 
 ---
 
 ## `<socket>` Section
 
-The `<socket>` section configures socket-based log reception. The agent listens on the specified socket for incoming log messages.
+The `<socket>` section defines an output: a Unix socket, created and listened on by another program, that `wazuh-logcollector` connects to and writes events into. It receives nothing by itself; a `<localfile>` sends its events there by naming the socket in its [`target`](#target). Not accepted from a centralized `agent.conf` unless `logcollector.remote_commands=1`. Linux and macOS only: on Windows the events of a localfile that targets a socket still go to the manager.
 
 ### name
 
-Path to the Unix socket or name of the Windows named pipe.
+Identifier of the socket, referenced by `<target>` in `<localfile>`.
 
 - **Default value:** None (required)
-- **Allowed values:**
-  - **Linux/Unix:** Socket path (e.g., `/var/run/custom.sock`)
-  - **Windows:** Named pipe name (e.g., `custom-pipe`)
-- **Note:** The agent must have permissions to create and read from the socket
+- **Allowed values:** Any string except `agent`, which is reserved for the manager output
+- **Note:** A `<socket>` without `name` is a configuration error
 
 ### location
 
-Alias for the socket name (alternative to `name`).
+Path of the Unix socket to connect to.
 
-- **Default value:** None (mutually exclusive with `name`)
-- **Allowed values:** Same as `name`
-- **Note:** Either `name` or `location` must be specified
+- **Default value:** None (required)
+- **Allowed values:** Socket path (e.g., `/var/run/custom.sock`)
+- **Note:** Required together with `name`, not an alternative to it. The socket must already exist, created by the program that reads from it; while it cannot be reached, events for it are lost and the agent retries the connection every `logcollector.sock_fail_time` seconds
 
 ### mode
 
-Socket connection mode.
+Socket type.
 
-- **Default value:** `tcp`
-- **Allowed values:** `tcp`, `udp`
-- **Note:** Determines the protocol used for socket communication
+- **Default value:** `udp`
+- **Allowed values:** `udp` (datagram socket), `tcp` (stream socket)
+- **Note:** Must match the socket the other program created
 
 ### prefix
 
-Prefix to add to messages received from the socket.
+Text written in front of every event sent to the socket.
 
 - **Default value:** None (optional)
 - **Allowed values:** Any string
-- **Note:** Useful for identifying the source of socket messages
+- **Note:** Written as is, with no separator between it and the event. A backslash escapes the next character and is removed
 
 ---
 
 ## Internal Options
 
-**Configuration file:** `/var/ossec/etc/internal_options.conf` (Linux/Unix) or `C:\Program Files (x86)\ossec-agent\internal_options.conf` (Windows)
+**Configuration file:** set them in `/var/ossec/etc/local_internal_options.conf` (Linux/Unix) or
+`C:\Program Files (x86)\ossec-agent\local_internal_options.conf` (Windows); `internal_options.conf` holds the
+defaults and is replaced on upgrade.
 
 Internal options provide advanced tuning for the Logcollector module. These options are global and apply to all log collection operations.
 
@@ -219,27 +302,42 @@ Internal options provide advanced tuning for the Logcollector module. These opti
 File check interval for detecting log file changes.
 
 - **Default value:** `2` (seconds)
-- **Allowed values:** Positive integer
+- **Allowed values:** Integer from `1` to `120`
 - **Format:** `logcollector.loop_timeout=2`
-- **Note:** Controls how frequently Logcollector checks monitored files for changes
+- **Note:** Controls how frequently Logcollector checks monitored files for changes. Each check reads everything new, so a lower value makes smaller bursts into the output queue of the inputs that cannot wait for it (see [`logcollector.queue_size`](#logcollectorqueue_size)). Files read as `syslog`, `json`, `multi-line` or `snort-full` wait for room in the `agent` queue instead, and are checked again as soon as the sender frees it
+
+### logcollector.ip_update_interval
+
+How often Logcollector refreshes the host IP address that the `$(host_ip)` placeholder of
+`<out_format>` prints (`src/shared/src/log_builder.c`).
+
+- **Default value:** `60` (seconds)
+- **Allowed values:** Integer from `0` to `3600`; `0` never resolves the address, so `$(host_ip)` is always `0.0.0.0`
+- **Format:** `logcollector.ip_update_interval=60`
+- **Note:** Agent only; the manager reads no `logcollector.*` key. The address is only resolved when some `<out_format>` uses `$(host_ip)`; it is checked on each `logcollector.vcheck_files` cycle, so a change can take up to that long more to show. The address is the source address the host would use to reach the Internet (a route lookup toward `1.1.1.1` and `2606:4700::1111`; no packet is sent), IPv4 first and IPv6 if there is no IPv4 route. On Linux the IPv6 address is the stable one, not a temporary (privacy) address; on Windows and macOS the system may pick a temporary one, which rotates. Without any route it is `0.0.0.0`
 
 ### logcollector.open_attempts
 
 Number of attempts to open a log file before giving up.
 
 - **Default value:** `0` (infinite retries)
-- **Allowed values:** Integer from `2` to `998`, or `0` for infinite
+- **Allowed values:** Integer from `0` to `998` (`0` means infinite retries)
 - **Format:** `logcollector.open_attempts=0`
 - **Note:** Set to `0` for continuous retry on file open failures
 
 ### logcollector.remote_commands
 
-Accept remote commands from the manager to modify log collection.
+Accepts, from a group's centralized `agent.conf`, the `<localfile>` options that make the agent run a command or
+write to a local socket.
 
 - **Default value:** `0` (disabled)
 - **Allowed values:** `0` (disabled), `1` (enabled)
 - **Format:** `logcollector.remote_commands=0`
-- **Note:** Enables or disables remote configuration of Logcollector via manager commands
+- **Note:** With `0`, a `<localfile>` from `agent.conf` that has a [`command`](#command) is ignored with
+  `Remote commands are not accepted from the manager. Ignoring it on the agent.conf`, a `<socket>` from `agent.conf`
+  is ignored with an error, and a [`target`](#target) naming a socket that the local `ossec.conf` does not define
+  is removed. The local `ossec.conf` is not affected. The command wodle has its own switch,
+  [`wazuh_command.remote_commands`](../command/configuration.md#internal-options)
 
 ### logcollector.vcheck_files
 
@@ -266,7 +364,9 @@ Maximum number of files that can be monitored simultaneously.
 - **Default value:** `1000`
 - **Allowed values:** Integer from `1` to `100000`
 - **Format:** `logcollector.max_files=1000`
-- **Note:** Limits total number of monitored files to prevent resource exhaustion
+- **Note:** Limits total number of monitored files to prevent resource exhaustion. On Linux and macOS it must be
+  at most `logcollector.rlimit_nofile` minus 100, or `wazuh-logcollector` does not start. On Windows it is capped
+  at `200`
 
 ### logcollector.sock_fail_time
 
@@ -282,7 +382,7 @@ Wait time before reattempting a socket connection after failure.
 Number of threads for reading log files.
 
 - **Default value:** `4`
-- **Allowed values:** Positive integer
+- **Allowed values:** Integer from 1 to 128
 - **Format:** `logcollector.input_threads=4`
 - **Note:** Higher values improve throughput for high-volume log collection
 
@@ -293,7 +393,13 @@ Size of the internal output queue for log events.
 - **Default value:** `1024`
 - **Allowed values:** Integer from `128` to `220000`
 - **Format:** `logcollector.queue_size=1024`
-- **Note:** Larger queue sizes improve burst handling but increase memory usage
+- **Note:** Larger queue sizes improve burst handling but increase memory usage. A full queue holds a copy of each queued line, so it costs roughly the size of those lines
+- **When the queue is full:** There is one queue per target (`agent` or a `<socket>` target), drained by one sender thread. What happens to a line depends on where it comes from:
+  - **Files read as `syslog`, `json`, `multi-line` or `snort-full`** (this includes `generic`, `snort-fast`, `apache`, `iis`, `squid` and `syslog-pipe`, which are read like `syslog`) wait for the `agent` queue. A file is not read while the queue has no room for its next line: the line stays in the file and is read once the sender has drained the queue to half of what files may use, or at the next check at the latest. Nothing is dropped or counted in `drops`. The same happens while the agent is not connected to the manager and the sender cannot deliver. A file with `age` is not closed for its modification time while it is delayed, only once its lines are read. While files are refused, `ossec.log` reports it, repeated at most once a minute per target: `Reading log files for target 'agent' is delayed: its message queue (<size>) has no room left for file readers. The lines stay in the files until it has room.`, and, when the queue falls to half of what files may use, `Target 'agent' message queue fell to half of what file readers may use. Delayed log files are read again.` This warning means the file lines are delayed, not lost. If the agent stops while a file is delayed, the file resumes from its saved position after the restart, even with `only-future-events` set to `yes` (see [`only-future-events`](#only-future-events)); a file that was not delayed starts at its end as usual. The saved position counts a line once it is read, not once it is sent, so the lines already in the queue when the agent stops are lost with it and are not read again after the restart: up to just under seven eighths of `queue_size` (895 lines with the default size) while files are delayed. Every input loses its queued lines this way at a stop, as before
+  - **Every other input** (commands, `journald`, macOS unified logging, files read by another format such as `audit`, `multi-line_regex`, `djb-multilog`, `nmapg`, `mysql_log`, `postgresql_log`, `mssql_log` or `wazuhalert`, Windows files in UTF-16, and the `<socket>` targets of any input) drops a line that does not fit. The drop is counted in the `drops` of that target in `wazuh-logcollector.state` and reported in `ossec.log` as `Target '<target>' message queue is full (<size>). <n> log line(s) lost since the last warning.`, at most once a minute per target
+  - **Room kept for inputs that cannot wait:** files that wait use at most seven eighths of the queue, and the last eighth is left to the inputs that cannot wait. While file readers are delayed, the queue stays between half and seven eighths full, so those inputs (commands, `journald`, macOS unified logging, the file formats listed above, and files without the `agent` target) have only that eighth, 128 lines with the default size, instead of the whole queue. A burst of such an input larger than that eighth is dropped and counted in `drops`, where it would have fitted before. Without delayed files the whole queue is free for them again
+  - **Rotation, truncation and removal:** a file that is rotated, truncated, removed or closed while it still has unread lines loses them, because they are no longer reachable. When its reader was delayed by a full queue, `ossec.log` reports it. A rotation gives `File '<file>' was rotated before <n> byte(s) of it were read. They will not be collected.`, and a truncation gives `File '<file>' was truncated before at least <n> byte(s) of it were read. They will not be collected.`, or `File '<file>' was truncated with unread lines still in it. They will not be collected.` when the last size seen does not show how much was left. A file that is sent to its end by a read error gives `File '<file>' was skipped to its end after a read error with unread lines still in it. They will not be collected.` A file that was removed or can no longer be opened gives `File '<file>' was removed or can no longer be opened with unread lines still in it. They will not be collected.`, and a `<location>` with a date that moves to the next day gives `File '<file>' was replaced by the file of the next date with unread lines still in it. They will not be collected.` A file whose reader was not delayed loses its unread lines without that warning, as before. The loss is not counted in `wazuh-logcollector.state`
+- **Sizing for read bursts:** A larger queue absorbs bursts of the inputs that drop. For an input that cannot wait, every `logcollector.loop_timeout` seconds an input thread reads everything new in it, up to `logcollector.max_lines` lines, and queues it at once. A pass therefore adds about `lines per second for the target × loop_timeout` lines. With the defaults, a target that receives more than about 500 lines per second from such inputs can overflow on every pass. The sender drains the queue during the pass, so the real limit is somewhat higher, and a sender that is held up lowers it. Set `queue_size` to at least the peak lines per second for the target times `loop_timeout`, with margin. A larger queue moves the limit, it does not remove it. Files that wait need no such sizing for their lines: a backlog read at startup (`only-future-events` set to `no`) is read in as many passes as the sender needs. If the host also has inputs that cannot wait and files that can be delayed, size `queue_size` so that one eighth of it covers the largest burst of those inputs in one pass (`lines per second × loop_timeout`, or the lines of a command run), that is `queue_size` of at least eight times that burst, rounded up to a margin
 
 ### logcollector.sample_log_length
 
@@ -311,7 +417,12 @@ Maximum number of file descriptors Logcollector can open.
 - **Default value:** `1100`
 - **Allowed values:** Integer from `1024` to `1048576`
 - **Format:** `logcollector.rlimit_nofile=1100`
-- **Note:** Must be higher than `logcollector.max_files`. Adjust system limits if necessary
+- **Note:** Linux and macOS only. Must be at least `logcollector.max_files` plus 100. The daemon raises only its own soft limit
+  and never the hard limit, which belongs to whatever starts the agent (`LimitNOFILE=65536` in
+  `wazuh-agent.service`, the init script, or the container's `ulimits.nofile`); a value above that
+  ceiling is kept at the ceiling and logged as a warning. The agent's configuration report shows the
+  configured value, not the limit in force. See
+  [File descriptor limits](../../configuration/agent/README.md#file-descriptor-limits).
 
 ### logcollector.force_reload
 
@@ -329,7 +440,9 @@ Interval for forced file handler reload when `force_reload` is enabled.
 - **Default value:** `64` (seconds)
 - **Allowed values:** Integer from `1` to `86400`
 - **Format:** `logcollector.reload_interval=64`
-- **Note:** Must be greater than or equal to `vcheck_files`. Only applies when `force_reload=1`
+- **Note:** Should be greater than or equal to `vcheck_files`; a lower value is logged as a warning
+  (`Reload interval (<n>) must be greater or equal than the checking interval (<n>).`). Only applies when
+  `force_reload=1`
 
 ### logcollector.reload_delay
 
@@ -347,7 +460,9 @@ Interval for refreshing the list of excluded files.
 - **Default value:** `86400` (seconds / 24 hours)
 - **Allowed values:** Integer from `1` to `172800`
 - **Format:** `logcollector.exclude_files_interval=86400`
-- **Note:** Controls how often exclusion patterns are re-evaluated
+- **Note:** Every this many seconds logcollector forgets which files it left out (those matched by
+  [`exclude`](#exclude) and the binary files skipped by [`ignore_binaries`](#ignore_binaries)), so the files a
+  wildcard matches are examined again
 
 ### logcollector.state_interval
 
@@ -393,10 +508,8 @@ Collect JSON-formatted application logs:
 <localfile>
   <location>/var/log/app.json</location>
   <log_format>json</log_format>
-  <labels>
-    <label key="app">myapp</label>
-    <label key="environment">production</label>
-  </labels>
+  <label key="app">myapp</label>
+  <label key="environment">production</label>
 </localfile>
 ```
 
@@ -419,14 +532,14 @@ Monitor all log files matching a wildcard pattern:
 
 ```xml
 <localfile>
-  <location>/var/log/app*.log</location>
+  <location>/var/log/app/*</location>
   <log_format>syslog</log_format>
-  <exclude>\.old$</exclude>
+  <exclude>/var/log/app/*.old</exclude>
   <age>7d</age>
 </localfile>
 ```
 
-This configuration monitors all files starting with `app` and ending with `.log`, excluding files with `.old` extension and files older than 7 days.
+This configuration monitors the files in `/var/log/app`, excluding the ones that end in `.old` and files older than 7 days. `exclude` is a wildcard pattern for the full path, like `location`, not a regular expression.
 
 ### Windows Event Channel
 
@@ -498,9 +611,10 @@ Collect macOS authentication logs:
   <location>macos</location>
   <log_format>macos</log_format>
   <query type="trace,log,activity" level="info">
-    (process == "sudo") or
-    (process == "sessionlogoutd" and message contains "logout is complete.") or
-    (process == "sshd")
+    (process == "sudo" and sender == "sudo") or
+    (process == "sessionlogoutd" and (eventMessage contains "logout is complete." or eventMessage contains "lastUserName")) or
+    ((process == "sshd" or process == "sshd-session") and (sender == "sshd" or sender == "sshd-session")) or
+    ((process == "sudo" or process == "sshd" or process == "sshd-session") and sender == "libpam.2.dylib" and not (eventMessage contains "doesn't have a" or eventMessage contains "Unable to retrieve"))
   </query>
 </localfile>
 ```
@@ -552,26 +666,36 @@ Monitor all Docker containers:
 </localfile>
 ```
 
-### Socket-Based Log Collection
+### Forwarding Events to a Socket
 
-Create a Unix socket for receiving syslog messages:
+Forward the events of a log file to a Unix socket that another program listens on, instead of the manager:
 
 ```xml
 <socket>
-  <name>/var/run/custom.sock</name>
+  <name>custom</name>
+  <location>/var/run/custom.sock</location>
   <mode>tcp</mode>
   <prefix>custom-app</prefix>
 </socket>
+
+<localfile>
+  <location>/var/log/app.log</location>
+  <log_format>syslog</log_format>
+  <target>custom</target>
+</localfile>
 ```
+
+Use `<target>agent,custom</target>` to send the events to the manager as well.
 
 ### Multi-Line Log Collection
 
-Collect multi-line log entries (e.g., Java stack traces):
+Collect multi-line log entries (e.g., Java stack traces) where each entry starts with a date:
 
 ```xml
 <localfile>
   <location>/var/log/app.log</location>
-  <log_format>multi-line</log_format>
+  <log_format>multi-line-regex</log_format>
+  <multiline_regex match="start" replace="wspace">^\d{4}-\d{2}-\d{2} </multiline_regex>
 </localfile>
 ```
 
@@ -671,7 +795,8 @@ systemctl restart wazuh-agent
 ls -la /var/log/application.log
 ```
 
-Ensure the Wazuh agent user (`wazuh` or `ossec`) has read permissions.
+On Linux and macOS `wazuh-logcollector` runs as `root` with group `wazuh`, so file permissions seldom block it;
+check that the path exists and matches `location`.
 
 **Verify configuration:**
 
@@ -717,12 +842,20 @@ logcollector.queue_size=2048
 **Verify agent connectivity:**
 
 ```bash
-/var/ossec/bin/agent_control -ls
+grep "^status=" /var/ossec/var/run/wazuh-agentd.state
 ```
 
-**Check for rate limiting:**
+It reads `status='connected'` when the agent is connected to the manager.
 
-Review `agent.conf` for EPS (events per second) limits.
+**Check for dropped lines:**
+
+```bash
+grep -B1 '"drops"' /var/ossec/var/run/wazuh-logcollector.state
+```
+
+A growing `drops` count for a target means lines are lost on the way to it: its queue overflowed (see
+[`logcollector.queue_size`](#logcollectorqueue_size)) or the line could not be delivered to it. Lines of `syslog`, `json`, `multi-line` and `snort-full` files are not lost this way: a full queue delays them, which shows as `Reading log files for target 'agent' is delayed` in `ossec.log` with no growth in `drops`. Past logcollector, the agent's own buffer reports
+`Agent buffer is full: Events may be lost.` in `ossec.log` (see [Buffer Overflow](../client/README.md#buffer-overflow)).
 
 ### Windows Event Channel Issues
 
@@ -769,14 +902,10 @@ Ensure only one `<localfile>` block with `log_format=macos` exists.
 ls -la /var/run/custom.sock
 ```
 
-**Check socket permissions:**
+The socket must be created by the program that reads it, and that program must be listening before events
+arrive: until then they are lost.
 
-```bash
-chmod 660 /var/run/custom.sock
-chown wazuh:wazuh /var/run/custom.sock
-```
-
-**Increase retry time:**
+**Retry sooner:**
 
 ```
 logcollector.sock_fail_time=60
@@ -786,7 +915,7 @@ logcollector.sock_fail_time=60
 
 ## See Also
 
-- [Logcollector Module](index.html) - Module overview and architecture
+- [Logcollector Module](README.md) - Module overview and architecture
 - [Log Collectors](collectors.md) - Detailed collector documentation
 - [Client Configuration](../client/configuration.md) - Agent connectivity settings
 - [Agent Configuration Reference](../../configuration/agent/README.md) - All agent configuration options

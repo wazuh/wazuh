@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2023, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -24,12 +24,33 @@
 
 
 extern OSList * wm_children_list;
+#ifndef WIN32
+#include <signal.h>
+#include <sys/wait.h>
+int wm_exec_exit_code(int status);
+pid_t __real_fork(void); // The real fork(), reachable despite this binary wrapping it globally
+#endif
 
 int __wrap_sleep (unsigned int __seconds) {
     return mock();
 }
 
+#ifndef WIN32
+int __real_kill(pid_t pid, int sig);
+static bool fork_spawns_holder; // Start a long-lived process right before the real fork, as another module thread could
+static pid_t holder_pid;
+#endif
+
 pid_t __wrap_fork(void) {
+#ifndef WIN32
+    if (fork_spawns_holder) {
+        if ((holder_pid = __real_fork()) == 0) {
+            execlp("sleep", "sleep", "5", (char *)NULL);
+            _exit(1);
+        }
+        return __real_fork();
+    }
+#endif
     return mock_type(pid_t);
 }
 
@@ -319,6 +340,70 @@ static void test_wm_kill_children_parent(void ** state) {
     wm_children_list = NULL;
 }
 
+#ifndef WIN32
+static void test_wm_exec_exit_code_normal_exit(void ** state) {
+    pid_t pid = __real_fork();
+
+    if (pid == 0) {
+        _exit(3);
+    }
+
+    int status;
+    waitpid(pid, &status, 0);
+
+    assert_int_equal(wm_exec_exit_code(status), 3);
+}
+
+static void test_wm_exec_exit_code_signal(void ** state) {
+    pid_t pid = __real_fork();
+
+    if (pid == 0) {
+        // SIGKILL specifically: it cannot be caught, so no handler this test binary may have
+        // installed (e.g. cmocka's own crash reporting) runs in the child after the fork().
+        // raise(), not kill(): this binary wraps the kill symbol for its own tests.
+        raise(SIGKILL);
+        _exit(123); // Should never be reached
+    }
+
+    int status;
+    waitpid(pid, &status, 0);
+
+    // A crash must be reported as a real failure (128 + signal number, the shell
+    // convention), never as exit code 0 -- WEXITSTATUS() alone is unspecified on
+    // a signalled process and reads as 0 on Linux, which is what this guards against.
+    assert_int_equal(wm_exec_exit_code(status), 128 + SIGKILL);
+}
+
+static void test_wm_exec_output_not_held_by_concurrent_child(void ** state) {
+    char command[] = "echo done";
+    char * output = NULL;
+    int status = -1;
+    const time_t start = time(NULL);
+
+    fork_spawns_holder = true;
+    const int ret = wm_exec(command, &output, &status, 0, NULL);
+    fork_spawns_holder = false;
+    const time_t elapsed = time(NULL) - start;
+
+    assert_true(holder_pid > 0);
+    // A holder that already exited would not hold the pipe, and the test would prove nothing
+    const bool holder_alive = waitpid(holder_pid, NULL, WNOHANG) == 0;
+
+    if (holder_alive) {
+        __real_kill(holder_pid, SIGKILL);
+        waitpid(holder_pid, NULL, 0);
+    }
+
+    assert_true(holder_alive);
+    assert_int_equal(ret, 0);
+    assert_int_equal(status, 0);
+    assert_non_null(output);
+    assert_true(elapsed < 3);
+
+    os_free(output);
+}
+#endif
+
 #else
 static void test_wm_append_handle_null_list(void ** state) {
     HANDLE hProcess = (HANDLE)0x00112233;
@@ -466,7 +551,12 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_wm_remove_sid_not_found, setup_modules, teardown_modules),
         cmocka_unit_test_setup_teardown(test_wm_remove_sid_success, setup_modules, teardown_modules),
         cmocka_unit_test_setup_teardown(test_wm_kill_children_fork_failed, setup_modules, NULL),
-        cmocka_unit_test_setup_teardown(test_wm_kill_children_parent, setup_modules, NULL)
+        cmocka_unit_test_setup_teardown(test_wm_kill_children_parent, setup_modules, NULL),
+#ifndef WIN32
+        cmocka_unit_test(test_wm_exec_exit_code_normal_exit),
+        cmocka_unit_test(test_wm_exec_exit_code_signal),
+        cmocka_unit_test_setup_teardown(test_wm_exec_output_not_held_by_concurrent_child, setup_modules, teardown_modules)
+#endif
 #else
         cmocka_unit_test_setup_teardown(test_wm_append_handle_null_list, NULL, NULL),
         cmocka_unit_test_setup_teardown(test_wm_append_handle_fail, setup_modules, teardown_modules),

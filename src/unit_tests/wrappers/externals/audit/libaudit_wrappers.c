@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -82,10 +82,6 @@ int __wrap_audit_update_watch_perms(__attribute__((unused)) struct audit_rule_da
                                     int perms) {
     check_expected(perms);
 
-    return mock();
-}
-
-int __wrap_audit_request_status(__attribute__((unused)) int fd) {
     return mock();
 }
 

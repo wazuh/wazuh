@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -246,7 +247,7 @@ TEST(LoggerTestLevels, ChengeInRuntime)
     std::filesystem::remove(tmpPath); // Remove temporary log file
 }
 
-class LoggerTestExtraInfo : public ::testing::TestWithParam<std::tuple<logging::Level, std::regex>>
+class LoggerTestExtraInfo : public ::testing::TestWithParam<std::tuple<logging::Level, std::regex, std::size_t>>
 {
 public:
     std::string m_tmpPath;
@@ -256,10 +257,15 @@ public:
         auto tempFileDescriptor = mkstemp(tempFileName);
         m_tmpPath = tempFileName;
         ASSERT_NE(tempFileDescriptor, -1);
+        // Only standalone mode reaches the spdlog sinks; without this the lines go to the manager
+        // sink, the file stays empty and the pattern loop below runs zero times.
+        setenv(base::process::ENV_ENGINE_STANDALONE, "true", 1);
     }
 
     void TearDown() override
     {
+        // Unset the environment variable
+        unsetenv(base::process::ENV_ENGINE_STANDALONE);
         logging::stop();
         std::filesystem::remove(m_tmpPath); // Remove temporary log file
     }
@@ -267,7 +273,7 @@ public:
 
 TEST_P(LoggerTestExtraInfo, LogPatternMatching)
 {
-    auto [level, pattern] = GetParam();
+    auto [level, pattern, expectedLines] = GetParam();
 
     ASSERT_NO_THROW(logging::start(logging::LoggingConfig {.filePath = m_tmpPath, .level = level}));
 
@@ -289,29 +295,44 @@ TEST_P(LoggerTestExtraInfo, LogPatternMatching)
     LOG_CRITICAL("CRITICAL message");
     LOG_CRITICAL_L(l().c_str(), "L_CRITICAL message");
 
-    std::istringstream iss(readFileContents(m_tmpPath));
+    const auto contents = readFileContents(m_tmpPath);
+    ASSERT_FALSE(contents.empty()) << "nothing was logged to " << m_tmpPath
+                                   << ": the pattern loop would assert nothing";
+
+    std::istringstream iss(contents);
     std::string line;
+    std::size_t lines = 0;
     while (std::getline(iss, line))
     {
-        EXPECT_TRUE(std::regex_match(line, pattern));
+        EXPECT_TRUE(std::regex_match(line, pattern)) << line;
+        ++lines;
     }
+
+    // Two macros per level (LOG_X and LOG_X_L), from the configured level up.
+    EXPECT_EQ(lines, expectedLines);
 }
 
 INSTANTIATE_TEST_CASE_P(
     LevelsWithRegex,
     LoggerTestExtraInfo,
     ::testing::Values(std::make_tuple(logging::Level::Trace,
-                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ .*: (\w+): .*)")),
+                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ .*: (\w+): .*)"),
+                                      12U),
                       std::make_tuple(logging::Level::Debug,
-                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ .*: (\w+): .*)")),
+                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ .*: (\w+): .*)"),
+                                      10U),
                       std::make_tuple(logging::Level::Info,
-                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ (\w+): .*)")),
+                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ (\w+): .*)"),
+                                      8U),
                       std::make_tuple(logging::Level::Warn,
-                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ (\w+): .*)")),
+                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ (\w+): .*)"),
+                                      6U),
                       std::make_tuple(logging::Level::Err,
-                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ (\w+): .*)")),
+                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ (\w+): .*)"),
+                                      4U),
                       std::make_tuple(logging::Level::Critical,
-                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ (\w+): .*)"))));
+                                      std::regex(R"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+ \d+:\d+ (\w+): .*)"),
+                                      2U)));
 
 class LoggerTestLevelsParam
     : public ::testing::TestWithParam<std::tuple<logging::Level, std::vector<std::string>, std::vector<std::string>>>
@@ -540,10 +561,9 @@ TEST_F(DailyRotatingFileSinkTest, SingleRotationWhenTimeAndSizeCoincide)
 {
     auto sink = std::make_shared<logging::daily_rotating_file_sink>(logging::daily_rotating_file_sink::Config {
         .filePath = m_logFile,
-        .maxFileSize = 5 * 1024,     // 5KB
+        .maxFileSize = 5 * 1024,      // 5KB
         .rotationIntervalSeconds = 1, // Deterministic test-only time rotation
-        .compressionEnabled = false
-    });
+        .compressionEnabled = false});
 
     auto logger = std::make_shared<spdlog::logger>("test", sink);
 
@@ -1273,8 +1293,7 @@ TEST_F(DailyRotatingFileSinkTest, RequestShutdownSkipsPendingCompressions)
     // takes measurable time and the queue is not drained before requestShutdown().
     constexpr std::size_t ROT_SIZE = 128 * 1024; // 128 KB per rotated file
     std::string payload(ROT_SIZE - 1024, '\0');
-    for (std::size_t i = 0; i < payload.size(); ++i)
-        payload[i] = static_cast<char>((i * 6364136223846793005ULL) >> 56);
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>((i * 6364136223846793005ULL) >> 56);
 
     auto sink = std::make_shared<logging::daily_rotating_file_sink>(
         logging::daily_rotating_file_sink::Config {.filePath = m_logFile, .maxFileSize = ROT_SIZE});
@@ -1319,8 +1338,7 @@ TEST_F(DailyRotatingFileSinkTest, RequestShutdownPreservesAllRotatedData)
 
     constexpr std::size_t ROT_SIZE = 64 * 1024;
     std::string payload(ROT_SIZE - 512, '\0');
-    for (std::size_t i = 0; i < payload.size(); ++i)
-        payload[i] = static_cast<char>((i * 6364136223846793005ULL) >> 56);
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>((i * 6364136223846793005ULL) >> 56);
 
     auto sink = std::make_shared<logging::daily_rotating_file_sink>(
         logging::daily_rotating_file_sink::Config {.filePath = m_logFile, .maxFileSize = ROT_SIZE});
@@ -1363,8 +1381,7 @@ TEST_F(DailyRotatingFileSinkTest, RequestShutdownMakesDestructorFast)
 
     constexpr std::size_t ROT_SIZE = 256 * 1024;
     std::string payload(ROT_SIZE - 1024, '\0');
-    for (std::size_t i = 0; i < payload.size(); ++i)
-        payload[i] = static_cast<char>((i * 6364136223846793005ULL) >> 56);
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>((i * 6364136223846793005ULL) >> 56);
 
     auto sink = std::make_shared<logging::daily_rotating_file_sink>(
         logging::daily_rotating_file_sink::Config {.filePath = m_logFile, .maxFileSize = ROT_SIZE});
@@ -1390,6 +1407,6 @@ TEST_F(DailyRotatingFileSinkTest, RequestShutdownMakesDestructorFast)
     // Without requestShutdown(), compressing 8 × 256 KB of incompressible data
     // would take hundreds of ms.  With requestShutdown(), the destructor should
     // return in well under 2 seconds (the in-progress chunk finishes, then exit).
-    EXPECT_LT(dt.count(), 2000)
-        << "Destructor took " << dt.count() << " ms after requestShutdown(); expected < 2000 ms";
+    EXPECT_LT(dt.count(), 2000) << "Destructor took " << dt.count()
+                                << " ms after requestShutdown(); expected < 2000 ms";
 }

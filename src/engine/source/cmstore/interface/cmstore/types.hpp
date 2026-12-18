@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _CMSTORE_ITYPES
 #define _CMSTORE_ITYPES
 
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include <base/name.hpp>
+#include <base/utils/stringUtils.hpp>
 
 #include <cmstore/dataintegration.hpp>
 #include <cmstore/datakvdb.hpp>
@@ -135,7 +137,8 @@ public:
     {
         if (!isValidName(m_namespace))
         {
-            throw std::runtime_error(fmt::format("Invalid namespace ID: {}", m_namespace));
+            throw std::runtime_error(
+                fmt::format("Invalid namespace ID: {}", base::utils::string::truncateForMessage(m_namespace)));
         }
     }
 
@@ -148,9 +151,12 @@ public:
     bool operator==(const NamespaceId& other) const { return m_namespace == other.m_namespace; }
     bool operator!=(const NamespaceId& other) const { return m_namespace != other.m_namespace; }
 
+    /// A namespace is a directory of the store, so its name is bounded by the longest file name.
+    static constexpr std::size_t MAX_NAME_LENGTH {255};
+
     static inline bool isValidName(std::string_view ns)
     {
-        if (ns.empty())
+        if (ns.empty() || ns.size() > MAX_NAME_LENGTH)
         {
             return false;
         }

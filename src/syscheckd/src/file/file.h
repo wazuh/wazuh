@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -13,7 +13,14 @@
 #include "syscheck.h"
 
 #ifdef WIN32
-#define check_removed_file(x) ({ strstr(x, ":\\$recycle.bin") ? 1 : 0; })
+#define RECYCLE_BIN_ROOT ":\\$recycle.bin"
+// Match the recycle bin folder, its contents or its streams, not a folder name that starts with it.
+#define check_removed_file(x) ({                                                        \
+    const char *recycle_bin_pos = strstr(x, RECYCLE_BIN_ROOT);                          \
+    recycle_bin_pos != NULL && (recycle_bin_pos[sizeof(RECYCLE_BIN_ROOT) - 1] == '\\' || \
+                                recycle_bin_pos[sizeof(RECYCLE_BIN_ROOT) - 1] == ':' ||  \
+                                recycle_bin_pos[sizeof(RECYCLE_BIN_ROOT) - 1] == '\0');  \
+})
 #endif
 
 typedef struct callback_ctx
@@ -25,6 +32,8 @@ typedef struct callback_ctx
 
     // Pending sync flag updates (applied after transaction commit)
     OSList* pending_sync_updates;  // List of pending_sync_item_t items for sync flag updates
+
+    const char* path;  // Path the callback was started for (event path, or the link a search runs below)
 } callback_ctx;
 
 /**
@@ -208,6 +217,28 @@ void fim_file_scan();
  * @return true on success, false if the conversion fails.
  */
 bool fim_epoch_to_iso8601(time_t timestamp, char* buffer, size_t buffer_size);
+
+/**
+ * @brief Add "mtime" to a JSON object as an ISO 8601 date.
+ *
+ * The index maps mtime as a date and reads a bare number as milliseconds, so a value that cannot be
+ * converted is left out instead of being sent as a number. On the Windows agent time_t is 32 bits and
+ * gmtime_s() rejects negative values, so times before 1970 or after 2038-01-19 are left out.
+ *
+ * @param object JSON object to add the field to.
+ * @param mtime Unix epoch timestamp (seconds).
+ * @return true if the field was added, false otherwise.
+ */
+bool fim_add_mtime_json(cJSON* object, time_t mtime);
+
+/**
+ * @brief Add "mtime" to a JSON object from a stored value: a string is copied, a number is converted.
+ *
+ * @param object JSON object to add the field to.
+ * @param mtime Stored value, as read from the database.
+ * @return true if the field was added, false otherwise.
+ */
+bool fim_add_mtime_json_item(cJSON* object, const cJSON* mtime);
 
 /**
  * @brief Create file attribute set JSON from a FIM entry structure

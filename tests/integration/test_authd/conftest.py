@@ -1,5 +1,5 @@
 """
-Copyright (C) 2015-2024, Wazuh Inc.
+Copyright (C) Wazuh Inc.
 Created by Wazuh, Inc. <info@wazuh.com>.
 This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 """
@@ -65,7 +65,7 @@ def insert_pre_existent_agents(test_metadata, stop_authd):
 
             mocking.create_mocked_agent(id=id, name=name, ip=ip, date_add=registration_time,
                                         connection_status=connection_status, disconnection_time=disconnection_time,
-                                        client_key_secret=key)
+                                        client_key_secret=key, group='default')
 
     yield
 

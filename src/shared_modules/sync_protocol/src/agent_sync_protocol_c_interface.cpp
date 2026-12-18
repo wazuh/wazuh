@@ -2,20 +2,121 @@
 #include "agent_sync_protocol.hpp"
 #include "agent_sync_protocol_types.hpp"
 #include "agent_sync_protocol_c_wrapper.hpp"
+#include "sync_socket_transport.hpp"
+#include <chrono>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 
 // Excluding from coverage since these are simple wrappers for their C++ counterparts, which are already included in the coverage.
 // LCOV_EXCL_START
+namespace
+{
+    SyncModuleResult_t toCSyncModuleResult(const SyncModuleResult& cppResult)
+    {
+        SyncModuleResult_t cResult {};
+
+        cResult.success = cppResult.success;
+
+        strncpy(cResult.failure_reason, cppResult.failureReason.c_str(), SYNC_FAILURE_REASON_MAX_LEN - 1);
+
+        cResult.failure_reason[SYNC_FAILURE_REASON_MAX_LEN - 1] = '\0';
+
+        cResult.stopped = cppResult.stopped;
+
+        cResult.manager_not_ready = cppResult.managerNotReady;
+
+        cResult.consecutive_failures = cppResult.consecutiveFailures;
+
+        cResult.awaiting_prerequisite = cppResult.awaitingPrerequisite;
+
+        cResult.local_transport_unavailable = cppResult.localTransportUnavailable;
+
+        cResult.sent_anything = cppResult.sentAnything;
+
+        cResult.reached_block_limit = cppResult.reachedBlockLimit;
+
+        return cResult;
+    }
+
+    IntegrityCheckResult_t toCIntegrityCheckResult(const IntegrityCheckResult& cppResult)
+    {
+        IntegrityCheckResult_t cResult;
+
+        switch (cppResult.status)
+        {
+            case IntegrityCheckStatus::VALID:
+                cResult.status = INTEGRITY_CHECK_VALID;
+                break;
+
+            case IntegrityCheckStatus::MISMATCH:
+                cResult.status = INTEGRITY_CHECK_MISMATCH;
+                break;
+
+            default:
+                cResult.status = INTEGRITY_CHECK_NOT_CHECKED;
+                break;
+        }
+
+        strncpy(cResult.failure_reason, cppResult.failureReason.c_str(), SYNC_FAILURE_REASON_MAX_LEN - 1);
+
+        cResult.failure_reason[SYNC_FAILURE_REASON_MAX_LEN - 1] = '\0';
+
+        cResult.stopped = cppResult.stopped;
+
+        cResult.manager_not_ready = cppResult.managerNotReady;
+
+        cResult.local_transport_unavailable = cppResult.localTransportUnavailable;
+
+        cResult.mismatch_unconfirmed = cppResult.mismatchUnconfirmed;
+
+        return cResult;
+    }
+
+    // Above this the value would wrap negative as int32_t (a negative WAL autocheckpoint disables
+    // checkpointing) or overflow the interval arithmetic of the flush wait.
+    constexpr uint64_t MAX_QUEUE_OPTION = std::numeric_limits<int32_t>::max();
+
+    // Out-of-range values are also reported.
+    std::optional<uint64_t> validQueueOption(uint64_t value, const char* name, const LoggerFunc& logger)
+    {
+        if (value > MAX_QUEUE_OPTION)
+        {
+            logger(LOG_WARNING, std::string("Value of ") + name + " (" + std::to_string(value) +
+                   ") exceeds the maximum of " + std::to_string(MAX_QUEUE_OPTION) + ". Using the default.");
+            return std::nullopt;
+        }
+
+        return value > 0 ? std::make_optional(value) : std::nullopt;
+    }
+} // namespace
+
 extern "C" {
 
-    AgentSyncProtocolHandle* asp_create(const char* module, const char* db_path, const MQ_Functions* mq_funcs, asp_logger_t logger, unsigned int syncEndDelay, unsigned int timeout, unsigned int retries,
-                                        size_t maxEps)
+    void asp_set_session_max_bytes(uint64_t max_session_bytes)
+    {
+        AgentSyncProtocol::setSessionMaxBytes(static_cast<size_t>(max_session_bytes));
+    }
+
+    void asp_set_max_blocks_per_sync(uint32_t max_blocks)
+    {
+        AgentSyncProtocol::setMaxBlocksPerSync(static_cast<size_t>(max_blocks));
+    }
+
+    long asp_get_agent_id(void)
+    {
+        return AgentSyncProtocol::currentAgentId();
+    }
+
+    AgentSyncProtocolHandle* asp_create(const char* module, const char* db_path, asp_logger_t logger,
+                                        uint64_t flush_batch_size, uint64_t flush_interval_ms,
+                                        uint64_t wal_autocheckpoint_pages, uint64_t cache_size_kib)
     {
         try
         {
-            if (!mq_funcs || !module || !logger) return nullptr;
+            if (!module || !logger) return nullptr;
 
             LoggerFunc logger_wrapper =
                 [logger](modules_log_level_t level, const std::string & msg)
@@ -25,9 +126,22 @@ extern "C" {
 
             std::optional<std::string> dbPathOpt = db_path ? std::make_optional(std::string(db_path)) : std::nullopt;
 
-            return reinterpret_cast<AgentSyncProtocolHandle*>(new AgentSyncProtocolWrapper(module, std::move(dbPathOpt), *mq_funcs, std::move(logger_wrapper), std::chrono::seconds(syncEndDelay),
-                                                                                           std::chrono::seconds(timeout), retries,
-                                                                                           maxEps));
+            const auto flushBatchSize = validQueueOption(flush_batch_size, "flush_batch_size", logger_wrapper);
+            const auto flushInterval = validQueueOption(flush_interval_ms, "flush_interval_ms", logger_wrapper);
+            const auto walAutocheckpointPages = validQueueOption(wal_autocheckpoint_pages, "wal_autocheckpoint_pages", logger_wrapper);
+            const auto cacheSizeKiB = validQueueOption(cache_size_kib, "cache_size_kib", logger_wrapper);
+
+            std::optional<std::size_t> flushBatchSizeOpt =
+                flushBatchSize ? std::make_optional(static_cast<std::size_t>(*flushBatchSize)) : std::nullopt;
+            std::optional<std::chrono::milliseconds> flushIntervalOpt =
+                flushInterval ? std::make_optional(std::chrono::milliseconds(*flushInterval)) : std::nullopt;
+            std::optional<int32_t> walAutocheckpointPagesOpt =
+                walAutocheckpointPages ? std::make_optional(static_cast<int32_t>(*walAutocheckpointPages)) : std::nullopt;
+            std::optional<int32_t> cacheSizeKiBOpt =
+                cacheSizeKiB ? std::make_optional(static_cast<int32_t>(*cacheSizeKiB)) : std::nullopt;
+
+            return reinterpret_cast<AgentSyncProtocolHandle*>(new AgentSyncProtocolWrapper(module, std::move(dbPathOpt), std::move(logger_wrapper), flushBatchSizeOpt, flushIntervalOpt,
+                                                                                           walAutocheckpointPagesOpt, cacheSizeKiBOpt));
         }
         catch (const std::exception& ex)
         {
@@ -81,88 +195,57 @@ extern "C" {
         }
     }
 
-    void asp_persist_diff_in_memory(AgentSyncProtocolHandle* handle,
-                                    const char* id,
-                                    Operation_t operation,
-                                    const char* index,
-                                    const char* data,
-                                    uint64_t version)
-    {
-        try
-        {
-            if (!handle || !id || !index || !data) return;
-
-            auto* wrapper = reinterpret_cast<AgentSyncProtocolWrapper*>(handle);
-            wrapper->impl->persistDifferenceInMemory(id,
-                                                     static_cast<Operation>(operation),
-                                                     index, data, version);
-        }
-        catch (const std::exception& ex)
-        {
-            return;
-        }
-        catch (...)
-        {
-            return;
-        }
-    }
-
     SyncModuleResult_t asp_sync_module(AgentSyncProtocolHandle* handle,
                                        Mode_t mode)
     {
         try
         {
-            if (!handle) return {false, {}, false, false, 0};
+            if (!handle) return {};
 
             auto* wrapper = reinterpret_cast<AgentSyncProtocolWrapper*>(handle);
 
-            SyncModuleResult cppResult = wrapper->impl->synchronizeModule(static_cast<Mode>(mode));
-
-            SyncModuleResult_t cResult;
-
-            cResult.success = cppResult.success;
-
-            strncpy(cResult.failure_reason, cppResult.failureReason.c_str(), SYNC_FAILURE_REASON_MAX_LEN - 1);
-
-            cResult.failure_reason[SYNC_FAILURE_REASON_MAX_LEN - 1] = '\0';
-
-            cResult.stopped = cppResult.stopped;
-
-            cResult.manager_not_ready = cppResult.managerNotReady;
-
-            cResult.consecutive_failures = cppResult.consecutiveFailures;
-
-            return cResult;
+            return toCSyncModuleResult(wrapper->impl->synchronizeModule(static_cast<Mode>(mode)));
         }
         catch (const std::exception& ex)
         {
-            return {false, {}, false, false, 0};
+            return {};
         }
         catch (...)
         {
-            return {false, {}, false, false, 0};
+            return {};
         }
     }
 
-    bool asp_requires_full_sync(AgentSyncProtocolHandle* handle,
-                                const char* index,
-                                const char* checksum)
+    IntegrityCheckResult_t asp_requires_full_sync(AgentSyncProtocolHandle* handle,
+                                                  const char* index,
+                                                  const char* checksum)
     {
+        IntegrityCheckResult cppResult;
+
         try
         {
-            if (!handle || !index || !checksum) return false;
-
-            auto* wrapper = reinterpret_cast<AgentSyncProtocolWrapper*>(handle);
-            return wrapper->impl->requiresFullSync(index, checksum);
+            if (!handle || !index || !checksum)
+            {
+                cppResult.failureReason = "Invalid integrity check arguments.";
+            }
+            else
+            {
+                auto* wrapper = reinterpret_cast<AgentSyncProtocolWrapper*>(handle);
+                cppResult = wrapper->impl->requiresFullSync(index, checksum);
+            }
         }
         catch (const std::exception& ex)
         {
-            return false;
+            cppResult = {};
+            cppResult.failureReason = std::string("Integrity check error: ") + ex.what();
         }
         catch (...)
         {
-            return false;
+            cppResult = {};
+            cppResult.failureReason = "Integrity check error.";
         }
+
+        return toCIntegrityCheckResult(cppResult);
     }
 
     bool asp_parse_response_buffer(AgentSyncProtocolHandle* handle, const uint8_t* data, size_t length)
@@ -184,25 +267,6 @@ extern "C" {
         }
     }
 
-    void asp_clear_in_memory_data(AgentSyncProtocolHandle* handle)
-    {
-        try
-        {
-            if (!handle) return;
-
-            auto* wrapper = reinterpret_cast<AgentSyncProtocolWrapper*>(handle);
-            wrapper->impl->clearInMemoryData();
-        }
-        catch (const std::exception& ex)
-        {
-            return;
-        }
-        catch (...)
-        {
-            return;
-        }
-    }
-
     SyncModuleResult_t asp_sync_metadata_or_groups(AgentSyncProtocolHandle* handle,
                                                    Mode_t mode,
                                                    const char** indices,
@@ -211,7 +275,7 @@ extern "C" {
     {
         try
         {
-            if (!handle || !indices || indices_count == 0) return {false, {}, false, false, 0};
+            if (!handle || !indices || indices_count == 0) return {};
 
             // Convert C array of strings to C++ vector
             std::vector<std::string> indices_vec;
@@ -226,37 +290,21 @@ extern "C" {
                 }
             }
 
-            if (indices_vec.empty()) return {false, {}, false, false, 0};
+            if (indices_vec.empty()) return {};
 
             auto* wrapper = reinterpret_cast<AgentSyncProtocolWrapper*>(handle);
 
-            SyncModuleResult cppResult = wrapper->impl->synchronizeMetadataOrGroups(static_cast<Mode>(mode),
-                                                                                    indices_vec,
-                                                                                    global_version);
-
-            SyncModuleResult_t cResult;
-
-            cResult.success = cppResult.success;
-
-            strncpy(cResult.failure_reason, cppResult.failureReason.c_str(), SYNC_FAILURE_REASON_MAX_LEN - 1);
-
-            cResult.failure_reason[SYNC_FAILURE_REASON_MAX_LEN - 1] = '\0';
-
-            cResult.stopped = cppResult.stopped;
-
-            cResult.manager_not_ready = cppResult.managerNotReady;
-
-            cResult.consecutive_failures = cppResult.consecutiveFailures;
-
-            return cResult;
+            return toCSyncModuleResult(wrapper->impl->synchronizeMetadataOrGroups(static_cast<Mode>(mode),
+                                                                                  indices_vec,
+                                                                                  global_version));
         }
         catch (const std::exception& ex)
         {
-            return {false, {}, false, false, 0};
+            return {};
         }
         catch (...)
         {
-            return {false, {}, false, false, 0};
+            return {};
         }
     }
 
@@ -264,12 +312,20 @@ extern "C" {
                                const char** indices,
                                size_t indices_count)
     {
+        return asp_notify_data_clean_result(handle, indices, indices_count).success;
+    }
+
+    SyncModuleResult_t asp_notify_data_clean_result(AgentSyncProtocolHandle* handle,
+                                                    const char** indices,
+                                                    size_t indices_count)
+    {
         try
         {
-            if (!handle || !indices || indices_count == 0) return false;
+            if (!handle || !indices || indices_count == 0) return {};
 
             // Convert C array of strings to C++ vector
             std::vector<std::string> indices_vec;
+
             indices_vec.reserve(indices_count);
 
             for (size_t i = 0; i < indices_count; ++i)
@@ -280,18 +336,25 @@ extern "C" {
                 }
             }
 
-            if (indices_vec.empty()) return false;
+            if (indices_vec.empty()) return {};
 
             auto* wrapper = reinterpret_cast<AgentSyncProtocolWrapper*>(handle);
-            return wrapper->impl->notifyDataClean(indices_vec);
+
+            return toCSyncModuleResult(wrapper->impl->notifyDataClean(indices_vec));
         }
         catch (const std::exception& ex)
         {
-            return false;
+            // The reason is what this function exists to return: without it the caller can only
+            // log that the clear failed, not why.
+            SyncModuleResult failure;
+            failure.failureReason = std::string("Data clean error: ") + ex.what();
+            return toCSyncModuleResult(failure);
         }
         catch (...)
         {
-            return false;
+            SyncModuleResult failure;
+            failure.failureReason = "Data clean error.";
+            return toCSyncModuleResult(failure);
         }
     }
 
@@ -369,6 +432,11 @@ extern "C" {
         {
             return false;
         }
+    }
+
+    void asp_set_session_sender(asp_sync_session_sender_fn sender)
+    {
+        setInProcessSyncSessionSender(sender);
     }
 
 } // extern "C"

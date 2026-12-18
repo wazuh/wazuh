@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -49,8 +49,6 @@ void *__wrap_OSHash_Get_ex(const OSHash *self, const char *key);
 
 void *__wrap_OSHash_Get_ex_dup(const OSHash *self, const char *key, void*(*duplicator)(void*));
 
-void *__real_OSHash_Numeric_Get_ex(const OSHash *self, int key);
-void *__wrap_OSHash_Numeric_Get_ex(const OSHash *self, int key);
 
 void *__wrap_OSHash_Next(const OSHash *self, unsigned int *i, OSHashNode *current);
 

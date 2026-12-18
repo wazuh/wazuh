@@ -6,7 +6,46 @@ on:
     paths:
       - '.github/workflows/5_testunit_framework.yml'
       - 'framework/**'
+      # The framework imports the API (rbac/orm.py, cluster/dapi/dapi.py, core/manager_conf_policy.py)
+      - 'api/api/**'
+      # The job builds wazuh-manager-conf, which core/manager_conf.py shells out to
+      - 'src/shared_modules/manager_config/**'
+      # ...with the two headers outside the module that the library and the CLI compile
+      # (managerConfDir.hpp, and systemCaBundle.hpp from src/semantics.cpp). error_messages.h is not
+      # listed on purpose: the CLI defines its own 1244 strings (NO_CONFIG/CONFIG_INVALID in
+      # cli/manager-conf.cpp) and includes no other header of src/shared
+      - 'src/shared_modules/utils/managerConfDir.hpp'
+      - 'src/shared_modules/utils/systemCaBundle.hpp'
+      # Configure (src/CMakeLists.txt includes src/cmake (WazuhRpath, WazuhJemalloc), reads VERSION.json and fails
+      # when it is empty; ext_pugixml/ext_rapidjson are defined in src/external/CMakeLists.txt) and
+      # `make deps` (`GIT_REFS_LIST` in src/Makefile runs get_git_refs.sh; the http-request sources come from the
+      # ref pinned in src/Makefile, not from the gitlink: the checkout below has no submodules)
+      - 'src/CMakeLists.txt'
+      - 'src/cmake/**'
+      - 'src/external/CMakeLists.txt'
+      - 'VERSION.json'
       - 'src/Makefile'
+      - 'tools/get_git_refs.sh'
+      - 'src/deps.lock.mk'
+      # cluster/tests/test_utils.py checks the start-script lock and restart marker paths against it
+      - 'src/init/wazuh-server.sh'
+      # API unit tests (5_testunit_api.yml) and manager_config's C++ suites (5_testunit_managerconfig.yml)
+      - '!api/api/**/test/**'
+      - '!src/shared_modules/manager_config/tests/**'
+      # Neither collected nor imported by `pytest framework`: the embedded-Python build
+      # (the cpython job of 5_builderpackage_externals.yml), the example, the installer's wrapper, Makefile and
+      # setup.py, and the wodles' requirements (5_testunit_wodles.yml)
+      - '!framework/cpython/**'
+      - '!framework/examples/**'
+      - '!framework/wrappers/**'
+      - '!framework/Makefile'
+      - '!framework/setup.py'
+      - '!framework/requirements-wodles*.txt'
+      # The job pins its interpreter in the matrix; it does not read framework/.python-version
+      - '!framework/.python-version'
+      # Prose: no build or test reads it
+      - '!src/shared_modules/manager_config/COPYING'
+      - '!**/*.md'
   workflow_dispatch:
     inputs:
       generate_report:
@@ -50,10 +89,23 @@ jobs:
           python -m pip install --upgrade pip wheel setuptools
           pip install -r framework/requirements-dev.txt --no-build-isolation
 
+      - name: Build the manager configuration CLI
+        # wazuh.core.manager_conf consumes bin/wazuh-manager-conf (the daemons' loader); in a
+        # repository checkout it falls back to src/build/bin, so the suites need it built.
+        run: |
+          make -C src deps TARGET=manager -j$(nproc)
+          cmake -S src -B src/build -DTARGET=manager
+          cmake --build src/build --target wazuh-manager-conf -j$(nproc)
+
       - name: Run Framework tests
         run: |
           set -o pipefail
           python -m pytest framework -vv --ignore=tests --cov=framework | tee ${TEST_REPORT_PATH}
+          # test_manager_conf.py::test_parity_with_the_real_cli is skipif(the CLI built above is not
+          # at src/build/bin): a skip would mean the wrapper was never compared with the real loader
+          if grep -q 'wazuh-manager-conf not built' "${TEST_REPORT_PATH}"; then
+            echo "::error::the CLI parity test was skipped: src/build/bin/wazuh-manager-conf is missing"; exit 1
+          fi
 
       - name: Generate test report
         if: inputs.generate_report

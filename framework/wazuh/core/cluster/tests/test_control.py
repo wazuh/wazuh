@@ -1,9 +1,10 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import json
 import sys
+import threading
 from unittest.mock import patch, MagicMock
 
 import pytest
@@ -47,6 +48,23 @@ async def test_get_nodes():
 
         with pytest.raises(json.JSONDecodeError):
             await control.get_nodes(lc=local_client)
+
+
+@pytest.mark.asyncio
+async def test_get_nodes_filters_q_outside_the_event_loop():
+    """Verify that the q filter of get_nodes does not run in the thread of the event loop."""
+    filter_threads = []
+
+    def filter_spy(q, items):
+        filter_threads.append(threading.get_ident())
+        return items
+
+    with patch('wazuh.core.cluster.local_client.LocalClient.execute', side_effect=async_local_client):
+        with patch('json.loads', return_value={'items': [{'name': 'master'}], 'totalItems': 1}):
+            with patch('wazuh.core.cluster.control.filter_array_by_query', side_effect=filter_spy):
+                await control.get_nodes(lc=LocalClient(), q='name=master')
+
+    assert filter_threads and filter_threads[0] != threading.get_ident()
 
 
 @pytest.mark.asyncio
@@ -113,6 +131,13 @@ async def test_get_agents():
             with pytest.raises(KeyError):
                 await control.get_agents(lc=local_client)
 
+    # Several statuses must reach the DAPI request as a list (OR), never as one comma-joined string (AND).
+    with patch('wazuh.core.cluster.local_client.LocalClient.execute', side_effect=async_local_client) as execute:
+        with patch('json.loads', return_value={'items': []}):
+            await control.get_agents(lc=local_client, filter_status=['active', 'never_connected'])
+        sent = json.loads(execute.call_args.kwargs['data'])
+        assert sent['f_kwargs']['filters']['status'] == ['active', 'never_connected']
+
     with patch('wazuh.core.cluster.local_client.LocalClient.execute', side_effect=[WazuhClusterError(3020), 'error']):
         with pytest.raises(WazuhClusterError):
             await control.get_agents(lc=local_client)
@@ -137,14 +162,3 @@ async def test_get_system_nodes():
 
         with pytest.raises(json.JSONDecodeError):
             await control.get_system_nodes()
-
-
-@pytest.mark.asyncio
-async def test_get_system_nodes_or_none():
-    """Verify that get_system_nodes_or_none function returns the name of all cluster nodes."""
-    with patch('wazuh.core.cluster.local_client.LocalClient.execute', side_effect=async_local_client):
-        expected_result = [{'items': [{'name': 'master'}]}]
-        for expected in expected_result:
-            with patch('wazuh.core.cluster.control.get_nodes', return_value=expected):
-                result = await control.get_system_nodes_or_none()
-                assert result == [expected['items'][0]['name']]

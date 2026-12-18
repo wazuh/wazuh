@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -95,8 +95,12 @@ class LocalClientHandler(client.AbstractClient):
             self.response = data
             self.response_available.set()
             return b'ok', b'Error response received'
-        else:
+        elif command in (b'new_str', b'str_upd', b'err_str'):
+            # The strings DAPI responses travel in. Everything else the base handlers know only a peer node
+            # sends, so here it would come from whoever else serves the local socket.
             return super().process_request(command, data)
+        else:
+            return self.process_unknown_cmd(command)
 
     def process_error_from_peer(self, data: bytes):
         """Handle "err" response.
@@ -120,6 +124,7 @@ class LocalClientHandler(client.AbstractClient):
     def connection_lost(self, exc):
         """Mark the Future as done."""
         self.on_con_lost.set_result(True)
+        self.discard_incoming_transfers()
 
 
 class LocalClient(client.AbstractClientManager):

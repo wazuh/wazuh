@@ -1,11 +1,20 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+#include <algorithm>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <utility>
 
 #include <fmt/format.h>
+#include <rocksdb/cache.h>
 #include <rocksdb/convenience.h>
 #include <rocksdb/db.h>
+#include <rocksdb/filter_policy.h>
 #include <rocksdb/options.h>
+#include <rocksdb/table.h>
+#include <rocksdb/table_properties.h>
 
 #include <base/error.hpp>
 #include <base/json.hpp>
@@ -23,6 +32,121 @@ namespace
 
 const base::Name KVDB_STORE_NAME {"kvdb-ioc/status/0"};   ///< Store document name for KVDB state
 constexpr std::string_view LOG_MODULE_NAME = "IOC::KVDB"; ///< Log module name for KVDBManager
+
+/**
+ * @brief Size the preallocated files RocksDB creates per store and give its tables a bloom filter.
+ *
+ * Both defaults are charged per store regardless of how much data it holds: the WAL is
+ * preallocated at 1.1 * write_buffer_size (DBImpl::GetWalPreallocateBlockSize), so the 64 MiB
+ * default reserves ~70 MB, and the manifest reserves a further 4 MiB to hold a few dozen bytes.
+ * IOC stores range from ~3 MB to ~95 MB and are bulk-loaded then served read-only.
+ *
+ * Enrichment reads are whole-key Get/MultiGet lookups and most of them miss, so every table gets a
+ * whole-key bloom filter at 10 bits per key (~1% false positives, ~1.25 bytes per key held with the
+ * open table): a miss is answered by the filter instead of reading a data block. Only tables written
+ * with these options carry a filter; tables already on disk get one from addBloomFilterToExistingTables().
+ *
+ * Every store of a manager reads its data blocks through the same block cache. Left unset, RocksDB gives
+ * each table factory its own 32 MiB LRU, so N stores (live ones, the temporary ones a load writes before a
+ * hot swap, and the ones reopened at start-up) could pin N x 32 MiB. A null cache disables block caching
+ * explicitly: an unset block_cache would make RocksDB create the per-store default again.
+ */
+void applyIocStoreTuning(rocksdb::Options& options, const std::shared_ptr<rocksdb::Cache>& blockCache)
+{
+    options.write_buffer_size = 8ULL * 1024 * 1024;
+    options.manifest_preallocation_size = 64ULL * 1024;
+
+    rocksdb::BlockBasedTableOptions table;
+    table.filter_policy.reset(rocksdb::NewBloomFilterPolicy(10));
+    table.block_cache = blockCache;
+    if (!blockCache)
+    {
+        table.no_block_cache = true;
+    }
+    options.table_factory.reset(rocksdb::NewBlockBasedTableFactory(table));
+}
+
+/**
+ * @brief Count the tables of a store that carry no filter policy.
+ *
+ * @return The number of unfiltered tables and the total, or nullopt if the table properties cannot be read.
+ */
+std::optional<std::pair<std::size_t, std::size_t>> countUnfilteredTables(rocksdb::DB& db, std::string_view name)
+{
+    rocksdb::TablePropertiesCollection tables;
+    const auto status = db.GetPropertiesOfAllTables(&tables);
+    if (!status.ok())
+    {
+        LOG_WARNING("[{}] DB '{}': cannot read table properties: {}", LOG_MODULE_NAME, name, status.ToString());
+        return std::nullopt;
+    }
+
+    const auto unfiltered = std::count_if(
+        tables.begin(), tables.end(), [](const auto& entry) { return entry.second->filter_policy_name.empty(); });
+    return std::make_pair(static_cast<std::size_t>(unfiltered), tables.size());
+}
+
+/**
+ * @brief Rewrite the tables of a reopened store that were written without a filter.
+ *
+ * Whether a table carries a filter is recorded in the table itself (its filter_policy_name property), so
+ * that is what decides whether a store needs the rewrite: no separate version is kept. The filter policy
+ * only reaches tables written with it, a store that is only read is never compacted by RocksDB on its own,
+ * and IOC synchronization only rebuilds a store whose remote data changed, so a store written without the
+ * filter would otherwise keep its unfiltered tables. A forced full compaction (kForce, so a single table
+ * already at the bottommost level is rewritten too) rewrites every table with the current options.
+ *
+ * It runs before the instance is published, so no lookup or hot swap can race it, and once every table
+ * carries a filter it only reads the table properties. If it fails the store is still served: unfiltered
+ * tables answer correctly, only slower, and the rewrite is retried on the next start.
+ */
+void addBloomFilterToExistingTables(rocksdb::DB& db, std::string_view name)
+{
+    const auto before = countUnfilteredTables(db, name);
+    if (!before.has_value() || before->first == 0)
+    {
+        return;
+    }
+
+    LOG_INFO("[{}] DB '{}': rewriting the tables to add a bloom filter, {} of {} have none",
+             LOG_MODULE_NAME,
+             name,
+             before->first,
+             before->second);
+
+    const auto start = std::chrono::steady_clock::now();
+    rocksdb::CompactRangeOptions compact;
+    compact.bottommost_level_compaction = rocksdb::BottommostLevelCompaction::kForce;
+    const auto status = db.CompactRange(compact, nullptr, nullptr);
+    const auto elapsedMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+
+    if (!status.ok())
+    {
+        LOG_WARNING("[{}] DB '{}': table rewrite failed after {} ms, serving the unfiltered tables: {}",
+                    LOG_MODULE_NAME,
+                    name,
+                    elapsedMs,
+                    status.ToString());
+        return;
+    }
+
+    // A compaction that reports success is only trusted once the tables say so
+    const auto after = countUnfilteredTables(db, name);
+    if (!after.has_value() || after->first != 0)
+    {
+        LOG_WARNING("[{}] DB '{}': {} of {} tables still have no bloom filter after the rewrite ({} ms); it is "
+                    "retried on the next start",
+                    LOG_MODULE_NAME,
+                    name,
+                    after.has_value() ? std::to_string(after->first) : std::string {"unknown"},
+                    after.has_value() ? std::to_string(after->second) : std::string {"unknown"},
+                    elapsedMs);
+        return;
+    }
+
+    LOG_INFO("[{}] DB '{}': tables rewritten with a bloom filter in {} ms", LOG_MODULE_NAME, name, elapsedMs);
+}
 
 /**
  * @brief Represents the persisted state of a KVDB instance
@@ -123,13 +247,26 @@ public:
 namespace ioc::kvdb
 {
 
-KVDBManager::KVDBManager(std::filesystem::path rootDir, std::shared_ptr<store::IStore> storePtr)
+KVDBManager::KVDBManager(std::filesystem::path rootDir,
+                         std::shared_ptr<store::IStore> storePtr,
+                         std::size_t blockCacheBytes)
     : m_root(std::move(rootDir))
     , m_store(std::move(storePtr))
+    , m_blockCache(blockCacheBytes == 0 ? nullptr : rocksdb::NewLRUCache(blockCacheBytes))
 {
     if (!m_store)
     {
         throw std::runtime_error("KVDBManager: store pointer cannot be null");
+    }
+
+    // Logged before any early return so a first start, with no persisted state, reports it too.
+    if (m_blockCache)
+    {
+        LOG_INFO("[{}] block cache: {} bytes shared by all IoC stores", LOG_MODULE_NAME, blockCacheBytes);
+    }
+    else
+    {
+        LOG_INFO("[{}] block cache: disabled (capacity 0)", LOG_MODULE_NAME);
     }
 
     // Create root directory if it doesn't exist
@@ -225,6 +362,8 @@ void KVDBManager::add(std::string_view name)
     options.create_if_missing = true;
     options.error_if_exists = true;
 
+    applyIocStoreTuning(options, m_blockCache);
+
     rocksdb::DB* rawDb = nullptr;
     auto status = rocksdb::DB::Open(options, instancePath.string(), &rawDb);
     if (!status.ok())
@@ -254,6 +393,39 @@ void KVDBManager::add(std::string_view name)
     tryCleanRetired();
 }
 
+std::shared_ptr<DbInstance> KVDBManager::liveInstance(std::string_view dbName) const
+{
+    const std::string db(dbName);
+
+    std::shared_ptr<DbHandle> handle;
+    {
+        std::shared_lock<std::shared_mutex> lk(m_registryMutex);
+        auto it = m_handles.find(db);
+        if (it == m_handles.end())
+        {
+            throw std::runtime_error(fmt::format("KVDB '{}': not found", db));
+        }
+        handle = it->second;
+    }
+
+    auto instance = handle->load();
+    if (!instance)
+    {
+        throw std::runtime_error(fmt::format("KVDB '{}': has no instance", db));
+    }
+    return instance;
+}
+
+std::shared_ptr<rocksdb::Cache> KVDBManager::blockCacheOf(std::string_view dbName) const
+{
+    return liveInstance(dbName)->blockCache();
+}
+
+std::optional<std::uint64_t> KVDBManager::blockCacheCapacityOf(std::string_view dbName) const
+{
+    return liveInstance(dbName)->blockCacheCapacity();
+}
+
 bool KVDBManager::exists(std::string_view dbName) const noexcept
 {
     std::shared_lock<std::shared_mutex> lk(m_registryMutex);
@@ -265,7 +437,14 @@ bool KVDBManager::exists(std::string_view dbName) const noexcept
     return it->second->hasInstance();
 }
 
-std::optional<json::Json> KVDBManager::get(std::string_view dbName, std::string_view key) const
+bool KVDBManager::isRegistered(std::string_view dbName) const noexcept
+{
+    std::shared_lock<std::shared_mutex> lk(m_registryMutex);
+    return m_handles.find(std::string(dbName)) != m_handles.end();
+}
+
+template<typename ReadFn>
+std::optional<json::Json> KVDBManager::readKey(std::string_view dbName, ReadFn&& read) const
 {
     const std::string db(dbName);
 
@@ -285,12 +464,22 @@ std::optional<json::Json> KVDBManager::get(std::string_view dbName, std::string_
     // Delegate to handle (lock-free read via atomic load)
     try
     {
-        return handle->get(key);
+        return read(*handle);
     }
     catch (const std::exception& e)
     {
         throw std::runtime_error(fmt::format("KVDB '{}': {}", db, e.what()));
     }
+}
+
+std::optional<json::Json> KVDBManager::get(std::string_view dbName, std::string_view key) const
+{
+    return readKey(dbName, [key](const DbHandle& handle) { return handle.get(key); });
+}
+
+std::optional<json::Json> KVDBManager::getForLoad(std::string_view dbName, std::string_view key) const
+{
+    return readKey(dbName, [key](const DbHandle& handle) { return handle.getForLoad(key); });
 }
 
 std::vector<std::optional<json::Json>> KVDBManager::multiGet(std::string_view dbName,
@@ -585,10 +774,14 @@ void KVDBManager::loadStateFromStore()
                 if (dbState.hasInstance() && std::filesystem::exists(absPath))
                 {
                     // Open DB in READ/WRITE mode
+                    rocksdb::Options loadOptions;
+                    applyIocStoreTuning(loadOptions, m_blockCache);
+
                     rocksdb::DB* rawDb = nullptr;
-                    auto status = rocksdb::DB::Open(rocksdb::Options {}, absPath.string(), &rawDb);
+                    auto status = rocksdb::DB::Open(loadOptions, absPath.string(), &rawDb);
                     if (status.ok())
                     {
+                        addBloomFilterToExistingTables(*rawDb, dbState.getName());
                         auto instance = std::make_shared<DbInstance>(absPath.string(), rawDb);
                         handle->exchange(instance);
                     }

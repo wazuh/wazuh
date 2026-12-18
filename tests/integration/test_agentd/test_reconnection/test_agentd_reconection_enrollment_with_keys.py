@@ -1,5 +1,5 @@
 '''
-copyright: Copyright (C) 2015-2024, Wazuh Inc.
+copyright: Copyright (C) Wazuh Inc.
 
            Created by Wazuh, Inc. <info@wazuh.com>.
 
@@ -53,12 +53,11 @@ import sys
 
 from wazuh_testing.constants.platforms import WINDOWS
 from wazuh_testing.modules.agentd.configuration import AGENTD_DEBUG, AGENTD_WINDOWS_DEBUG, AGENTD_TIMEOUT
-from wazuh_testing.tools.simulators.authd_simulator import AuthdSimulator
-from wazuh_testing.tools.simulators.remoted_simulator import RemotedSimulator
+from wazuh_testing.tools.simulators.remoted_simulator import DEFAULT_MANAGER_ENDPOINT_PREFIX, RemotedSimulator
 from wazuh_testing.utils.configuration import get_test_cases_data, load_configuration_template
 
 from . import CONFIGS_PATH, TEST_CASES_PATH
-from utils import wait_connect, wait_enrollment_try
+from utils import log_position, wait_connect, wait_enroll_request
 
 # Marks
 pytestmark = [pytest.mark.agent, pytest.mark.linux, pytest.mark.win32, pytest.mark.tier(level=0)]
@@ -72,10 +71,11 @@ config_parameters, test_metadata, test_cases_ids = get_test_cases_data(cases_pat
 test_configuration = load_configuration_template(configs_path, config_parameters, test_metadata)
 
 if sys.platform == WINDOWS:
-    local_internal_options = {AGENTD_WINDOWS_DEBUG: '0'}
+    local_internal_options = {AGENTD_WINDOWS_DEBUG: '2'}
 else:
     local_internal_options = {AGENTD_DEBUG: '2'}
-local_internal_options.update({AGENTD_TIMEOUT: '5'})
+# The simulator always answers unknown_agent; a 1 s retry window keeps re-enrollment prompt.
+local_internal_options.update({AGENTD_TIMEOUT: '5', 'agent.https_unknown_agent_retry': '1000'})
 
 daemons_handler_configuration = {'all_daemons': True}
 
@@ -125,7 +125,7 @@ def test_agentd_reconection_enrollment_with_keys(test_metadata, set_wazuh_config
 
     expected_output:
         - r'Valid key received'
-        - r'Sending keep alive'
+        - r'https_client startup accepted'
 
     tags:
         - simulator
@@ -133,38 +133,47 @@ def test_agentd_reconection_enrollment_with_keys(test_metadata, set_wazuh_config
         - keys
     '''
 
+    remoted_server = None
     try:
         # Start RemotedSimulator
-        remoted_server = RemotedSimulator(protocol = 'tcp')
+        # Anchored before the listener exists: the agent's retry loop can connect and log its
+        # once-only acceptance line before the wait below is entered, and a self-anchored wait
+        # would then start reading past it (utils.py's log_position()).
+        since = log_position()
+        remoted_server = RemotedSimulator(prefix=DEFAULT_MANAGER_ENDPOINT_PREFIX)
         remoted_server.start()
 
         # Wait until Agent is connected
-        wait_connect()
+        wait_connect(since=since)
 
         # Reset simulator
         remoted_server.destroy()
 
-        # Start rejecting Agent
-        remoted_server = RemotedSimulator(protocol = 'tcp', mode = 'WRONG_KEY')
+        # Start rejecting Agent: a 401 on every /control request is what actually
+        # drives re-enrollment (AuthGate.reportAuthFailure(), armed only by a
+        # rejected credential -- a dropped connection alone is just retried with
+        # backoff and never triggers it). The same instance still serves /enroll
+        # normally, so the agent's re-enrollment attempt below succeeds.
+        remoted_server = RemotedSimulator(mode='REJECT_AUTH', prefix=DEFAULT_MANAGER_ENDPOINT_PREFIX)
         remoted_server.start()
 
-        # Start AuthdSimulator
-        authd_server = AuthdSimulator()
-        authd_server.start()
-
         # Wait until Agent asks a new key to enrollment
-        wait_enrollment_try()
+        wait_enroll_request(remoted_server)
 
         # Reset simulator
         remoted_server.destroy()
 
         # Start responding Agent
-        remoted_server = RemotedSimulator(protocol = 'tcp')
+        # Anchored before the listener exists: the agent's retry loop can connect and log its
+        # once-only acceptance line before the wait below is entered, and a self-anchored wait
+        # would then start reading past it (utils.py's log_position()).
+        since = log_position()
+        remoted_server = RemotedSimulator(prefix=DEFAULT_MANAGER_ENDPOINT_PREFIX)
         remoted_server.start()
 
         # Wait until Agent is connected
-        wait_connect()
+        wait_connect(since=since)
     finally:
         # Reset simulator
-        remoted_server.destroy()
-        authd_server.destroy()
+        if remoted_server:
+            remoted_server.destroy()

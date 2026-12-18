@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -7,36 +7,59 @@
  * Foundation.
  */
 
+#include <algorithm>
 #include <bounded_queue.hpp>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <memory>
 #include <pwd.h>
+#include <set>
 
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
+#include <vector>
 
 // clang-format off
 #include "ebpf_whodata.hpp"
 #include "bpf_helpers.h"
 // clang-format on
 
-#define KERNEL_VERSION_FILE  "/proc/sys/kernel/osrelease"
 #define EBPF_HC_FILE         "tmp/ebpf_hc"
 #define LIB_INSTALL_PATH     "bpf"
 #define BPF_OBJ_INSTALL_PATH "lib/modern.bpf.o"
 #define WAIT_MS              500
 #define HC_ACTION_TIMEOUT_S  10
 #define LSM_LIST_FILE        "/sys/kernel/security/lsm"
+#define LIBBPF_DEBUG         2 // enum libbpf_print_level
+#define LIBBPF_LOG_MAX       4096
+#define MAX_DIR_PREFIX_LEN   256
 
 // Global
+volatile bool event_received = false;
 static bpf_object* global_obj = nullptr;
 static bool g_bpf_lsm_active = false;
+static std::vector<struct bpf_link*> global_links;
+
+/* Directories in the monitored_dirs map */
+static std::mutex g_dirs_mutex;
+static std::set<std::string> g_dirs_map;
+
+struct dir_prefix
+{
+    uint32_t prefixlen;
+    char path[MAX_DIR_PREFIX_LEN];
+};
 
 /*
  * Returns true if the running kernel has "bpf" in its active LSM list.
@@ -72,10 +95,160 @@ time_t (*w_time)(time_t*) = time;
 int ebpf_kernel_queue_full_reported = 0;
 fim::BoundedQueue<std::unique_ptr<dynamic_file_event>> kernelEventQueue;
 
+static void destroy_global_links()
+{
+    if (bpf_helpers && bpf_helpers->bpf_link_destroy)
+    {
+        for (auto* l : global_links)
+        {
+            bpf_helpers->bpf_link_destroy(l);
+        }
+    }
+    global_links.clear();
+}
+
+static int update_dir_prefix(int fd, const std::string& path, bool add)
+{
+    dir_prefix key {};
+    const uint8_t value = 1;
+
+    key.prefixlen = path.size() * 8;
+    memcpy(key.path, path.data(), path.size());
+    return add ? bpf_helpers->bpf_map_update_elem(fd, &key, &value, 0) : bpf_helpers->bpf_map_delete_elem(fd, &key);
+}
+
+static void sync_monitored_dirs(const std::set<std::string>& dirs)
+{
+    const std::lock_guard<std::mutex> lock(g_dirs_mutex);
+    const int fd = global_obj ? bpf_helpers->bpf_object_find_map_fd_by_name(global_obj, "monitored_dirs") : -1;
+    if (fd < 0)
+    {
+        return;
+    }
+
+    for (const auto& dir : dirs)
+    {
+        if (!g_dirs_map.count(dir) && update_dir_prefix(fd, dir, true) != 0)
+        {
+            fimebpf::instance().m_loggingFunction(LOG_WARNING, FIM_WARN_EBPF_DIRS_MAP_FULL);
+            break;
+        }
+    }
+
+    for (const auto& dir : g_dirs_map)
+    {
+        if (!dirs.count(dir))
+        {
+            update_dir_prefix(fd, dir, false);
+        }
+    }
+
+    g_dirs_map = dirs;
+}
+
+static void release_bpf()
+{
+    const std::lock_guard<std::mutex> lock(g_dirs_mutex);
+    destroy_global_links();
+    bpf_helpers->bpf_object_close(global_obj);
+    global_obj = nullptr;
+    w_bpf_deinit(bpf_helpers);
+}
+
+/* Forward libbpf diagnostics (load, BTF and verifier errors) to the FIM log */
+static int libbpf_print(int level, const char* format, va_list args)
+{
+    va_list args_len;
+    va_copy(args_len, args);
+    std::string msg(std::max(vsnprintf(nullptr, 0, format, args_len), 0), '\0');
+    va_end(args_len);
+    vsnprintf(msg.data(), msg.size() + 1, format, args);
+
+    if (!msg.empty() && msg.back() == '\n')
+    {
+        msg.pop_back();
+    }
+    // Verifier logs can be megabytes long and end with the rejection reason: keep the tail
+    if (msg.size() > LIBBPF_LOG_MAX)
+    {
+        msg.erase(0, msg.size() - LIBBPF_LOG_MAX);
+    }
+    fimebpf::instance().m_loggingFunction(level == LIBBPF_DEBUG ? LOG_DEBUG_VERBOSE : LOG_DEBUG, msg.c_str());
+    return 0;
+}
+
 template<typename T>
 static char* num_to_str(T num)
 {
     return strdup(std::to_string(num).c_str());
+}
+
+static dev_t get_st_dev(std::string_view path, uint64_t kernel_dev)
+{
+    struct stat dir_stat;
+    if (stat(std::filesystem::path(path).parent_path().c_str(), &dir_stat) == 0)
+    {
+        return dir_stat.st_dev;
+    }
+    return makedev(kernel_dev >> 20, kernel_dev & 0xfffff);
+}
+
+constexpr auto ID_CACHE_TTL = std::chrono::seconds(1);
+constexpr size_t ID_CACHE_MAX_ENTRIES = 1024;
+
+template<typename T>
+using id_cache_t = std::unordered_map<uint32_t, std::pair<T, std::chrono::steady_clock::time_point>>;
+
+template<typename T, typename Resolver>
+static T resolve_cached(id_cache_t<T>& cache, uint32_t id, Resolver resolve)
+{
+    static std::mutex mutex;
+    const std::lock_guard<std::mutex> lock(mutex);
+
+    if (cache.size() > ID_CACHE_MAX_ENTRIES)
+    {
+        cache.clear();
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    auto& [value, resolved_at] = cache[id];
+
+    if (now - resolved_at >= ID_CACHE_TTL)
+    {
+        value = resolve(id);
+        resolved_at = now;
+    }
+
+    return value;
+}
+
+static char* get_cached_name(id_cache_t<std::string>& cache, uint32_t id, char* (*resolve)(int))
+{
+    const auto name = resolve_cached(cache,
+                                     id,
+                                     [resolve](uint32_t value) -> std::string
+                                     {
+                                         const std::unique_ptr<char, decltype(&free)> resolved(
+                                             resolve(static_cast<int>(value)), free);
+                                         if (!resolved)
+                                         {
+                                             return {};
+                                         }
+                                         return resolved.get();
+                                     });
+    return name.empty() ? nullptr : strdup(name.c_str());
+}
+
+static char* get_user_cached(uint32_t uid)
+{
+    static id_cache_t<std::string> cache;
+    return get_cached_name(cache, uid, fimebpf::instance().m_get_user);
+}
+
+static char* get_group_cached(uint32_t gid)
+{
+    static id_cache_t<std::string> cache;
+    return get_cached_name(cache, gid, fimebpf::instance().m_get_group);
 }
 
 /* Resolves the primary GID for a given UID by looking up its passwd entry.
@@ -83,14 +256,55 @@ static char* num_to_str(T num)
  * audit subsystem only tracks loginuid (auid) and has no equivalent GID. */
 static int get_login_gid(unsigned int uid)
 {
-    struct passwd pwd {};
-    struct passwd* result = nullptr;
-    char buf[16384];
-    if (getpwuid_r(uid, &pwd, buf, sizeof(buf), &result) != 0 || result == nullptr)
+    static id_cache_t<int> cache;
+    return resolve_cached(cache,
+                          uid,
+                          [](uint32_t id)
+                          {
+                              struct passwd pwd {};
+                              struct passwd* result = nullptr;
+                              char buf[16384];
+                              if (getpwuid_r(id, &pwd, buf, sizeof(buf), &result) != 0 || result == nullptr)
+                              {
+                                  return -1;
+                              }
+                              return static_cast<int>(pwd.pw_gid);
+                          });
+}
+
+static void queue_event(std::unique_ptr<dynamic_file_event> event)
+{
+    if (!kernelEventQueue.push(std::move(event)) && !ebpf_kernel_queue_full_reported)
     {
-        return -1;
+        fimebpf::instance().m_loggingFunction(LOG_WARNING, FIM_FULL_EBPF_KERNEL_QUEUE);
+        ebpf_kernel_queue_full_reported = 1;
     }
-    return (int)pwd.pw_gid;
+}
+
+/*
+ * Events of setattr, unlink and rename are sent before the operation runs. They wait here, by thread, for the
+ * OP_DONE record sent when it returns, so FIM sees the final state, and are dropped if it failed. Events whose
+ * OP_DONE never arrives (missed exit probe) are processed when the ring buffer goes idle, as if they had no wait.
+ */
+static std::unordered_multimap<uint32_t, std::unique_ptr<dynamic_file_event>> g_pending;
+
+static void flush_pending()
+{
+    for (auto& [tid, event] : g_pending)
+    {
+        queue_event(std::move(event));
+    }
+    g_pending.clear();
+}
+
+static void complete_pending(const op_done* done)
+{
+    const auto range = g_pending.equal_range(done->tid);
+    for (auto it = range.first; done->ret == 0 && it != range.second; ++it)
+    {
+        queue_event(std::move(it->second));
+    }
+    g_pending.erase(range.first, range.second);
 }
 
 /* Callback for normal whodata events */
@@ -107,13 +321,22 @@ int handle_event(void* ctx, void* data, size_t data_sz)
         return 0;
     }
 
-    directory_t* config = confFn(e->filename, false);
-    if (config && (config->options & WHODATA_ACTIVE))
+    if (e->op == OP_DONE)
+    {
+        complete_pending(static_cast<op_done*>(data));
+        return 0;
+    }
+
+    const char* filename = e->paths;
+    const char* cwd = filename + strlen(filename) + 1;
+    const char* parent_cwd = cwd + strlen(cwd) + 1;
+
+    if (confFn(filename))
     {
         auto event =
-            std::make_unique<dynamic_file_event>(dynamic_file_event {.filename = std::string(e->filename),
-                                                                     .cwd = std::string(e->cwd),
-                                                                     .parent_cwd = std::string(e->parent_cwd),
+            std::make_unique<dynamic_file_event>(dynamic_file_event {.filename = std::string(filename),
+                                                                     .cwd = std::string(cwd),
+                                                                     .parent_cwd = std::string(parent_cwd),
                                                                      .comm = std::string(e->comm),
                                                                      .parent_comm = std::string(e->parent_comm),
                                                                      .pid = e->pid,
@@ -124,13 +347,13 @@ int handle_event(void* ctx, void* data, size_t data_sz)
                                                                      .login_uid = e->login_uid,
                                                                      .inode = e->inode,
                                                                      .dev = e->dev});
-        if (!kernelEventQueue.push(std::move(event)))
+        if (e->op == OP_OPEN)
         {
-            if (!ebpf_kernel_queue_full_reported)
-            {
-                logFn(LOG_WARNING, FIM_FULL_EBPF_KERNEL_QUEUE);
-                ebpf_kernel_queue_full_reported = 1;
-            }
+            queue_event(std::move(event));
+        }
+        else
+        {
+            g_pending.emplace(e->tid, std::move(event));
         }
     }
 
@@ -144,7 +367,7 @@ int healthcheck_event(void* ctx, void* data, size_t data_sz)
     (void)data_sz;
     auto e = static_cast<file_event*>(data);
 
-    if (strstr(e->filename, EBPF_HC_FILE))
+    if (e->op != OP_DONE && strstr(e->paths, EBPF_HC_FILE))
     {
         event_received = true;
     }
@@ -317,33 +540,6 @@ static bool run_healthcheck_action(
     return true;
 }
 
-int check_invalid_kernel_version()
-{
-    auto logFn = fimebpf::instance().m_loggingFunction;
-    std::ifstream file(KERNEL_VERSION_FILE);
-
-    if (!file)
-    {
-        return 1;
-    }
-
-    std::string version;
-    file >> version;
-
-    int major = 0, minor = 0;
-    if (sscanf(version.c_str(), "%d.%d", &major, &minor) < 2)
-    {
-        return 1;
-    }
-
-    if ((major < 5) || (major == 5 && minor < 8))
-    {
-        logFn(LOG_ERROR, FIM_ERROR_EBPF_INVALID_KERNEL);
-        return 1;
-    }
-    return 0;
-}
-
 int init_libbpf(std::unique_ptr<DynamicLibraryWrapper> local_sym_load)
 {
     auto logFn = fimebpf::instance().m_loggingFunction;
@@ -394,6 +590,8 @@ int init_libbpf(std::unique_ptr<DynamicLibraryWrapper> local_sym_load)
         (bpf_object__next_program_t)local_sym_load->getFunctionSymbol(bpf_helpers->module, "bpf_object__next_program");
     bpf_helpers->bpf_program_attach =
         (bpf_program__attach_t)local_sym_load->getFunctionSymbol(bpf_helpers->module, "bpf_program__attach");
+    bpf_helpers->bpf_link_destroy =
+        (bpf_link__destroy_t)local_sym_load->getFunctionSymbol(bpf_helpers->module, "bpf_link__destroy");
     bpf_helpers->bpf_object_find_map_fd_by_name = (bpf_object__find_map_fd_by_name_t)local_sym_load->getFunctionSymbol(
         bpf_helpers->module, "bpf_object__find_map_fd_by_name");
     bpf_helpers->bpf_program_set_autoload = (bpf_program__set_autoload_t)local_sym_load->getFunctionSymbol(
@@ -404,9 +602,18 @@ int init_libbpf(std::unique_ptr<DynamicLibraryWrapper> local_sym_load)
         bpf_helpers->module, "bpf_program__section_name");
     bpf_helpers->bpf_program_name =
         (bpf_program__name_t)local_sym_load->getFunctionSymbol(bpf_helpers->module, "bpf_program__name");
+    bpf_helpers->libbpf_set_print =
+        (libbpf_set_print_t)local_sym_load->getFunctionSymbol(bpf_helpers->module, "libbpf_set_print");
+    bpf_helpers->bpf_map_update_elem =
+        (bpf_map_update_elem_t)local_sym_load->getFunctionSymbol(bpf_helpers->module, "bpf_map_update_elem");
+    bpf_helpers->bpf_map_delete_elem =
+        (bpf_map_delete_elem_t)local_sym_load->getFunctionSymbol(bpf_helpers->module, "bpf_map_delete_elem");
 
     /* Load all required symbols (C++17 fold expression) */
-    const auto all_loaded = [](auto... ptrs) { return (... && (ptrs != nullptr)); };
+    const auto all_loaded = [](auto... ptrs)
+    {
+        return (... && (ptrs != nullptr));
+    };
     if (!all_loaded(bpf_helpers->init_ring_buffer,
                     bpf_helpers->ebpf_pop_events,
                     bpf_helpers->init_bpfobj,
@@ -427,13 +634,21 @@ int init_libbpf(std::unique_ptr<DynamicLibraryWrapper> local_sym_load)
                     bpf_helpers->bpf_object_destroy_skeleton,
                     bpf_helpers->bpf_object_load_skeleton,
                     bpf_helpers->bpf_object_attach_skeleton,
-                    bpf_helpers->bpf_object_detach_skeleton))
+                    bpf_helpers->bpf_object_detach_skeleton,
+                    bpf_helpers->libbpf_set_print,
+                    bpf_helpers->bpf_map_update_elem,
+                    bpf_helpers->bpf_map_delete_elem))
     {
         logFn(LOG_ERROR, FIM_ERROR_EBPF_LIB_LOAD);
-        local_sym_load->freeLibrary(bpf_helpers->module);
+        if (bpf_helpers->module)
+        {
+            local_sym_load->freeLibrary(bpf_helpers->module);
+        }
         bpf_helpers.reset();
         return 1;
     }
+
+    bpf_helpers->libbpf_set_print(libbpf_print);
 
     // Successfully loaded libbpf
     logFn(LOG_DEBUG_VERBOSE, FIM_EBPF_LIB_LOADED);
@@ -442,6 +657,8 @@ int init_libbpf(std::unique_ptr<DynamicLibraryWrapper> local_sym_load)
 
 void close_libbpf(std::unique_ptr<DynamicLibraryWrapper> local_sym_load)
 {
+    destroy_global_links();
+
     if (bpf_helpers)
     {
         if (bpf_helpers->module)
@@ -466,13 +683,13 @@ static inline bool bpf_link_is_error(const struct bpf_link* link)
  * Decide which programs in the loaded object should autoload.
  *
  * Three knobs:
- *   - use_lsm:       true  -> keep lsm/* programs, drop the create/delete kprobes
- *                    false -> keep kprobes, drop lsm/*
- *   - prefer_dpath:  among the lsm/* variants, true keeps *_dpath and drops
+ *   - use_lsm:       true  -> keep lsm/... programs, drop the create/delete kprobes
+ *                    false -> keep kprobes, drop lsm/...
+ *   - prefer_dpath:  among the lsm/... variants, true keeps *_dpath and drops
  *                    *_walk; false keeps *_walk and drops *_dpath.
  *
- * security_inode_setattr is always enabled (it works regardless of the
- * active LSM list and is independent of bpf_d_path).
+ * security_inode_setattr and mnt_want_write are always enabled (they work
+ * regardless of the active LSM list and are independent of bpf_d_path).
  */
 static void select_programs(bpf_object* obj, bool use_lsm, bool prefer_dpath)
 {
@@ -495,10 +712,8 @@ static void select_programs(bpf_object* obj, bool use_lsm, bool prefer_dpath)
         const bool is_walk_variant = name && strstr(name, "_walk") != nullptr;
 
         const bool keep =
-            !(use_lsm
-                ? (is_create_or_unlink_kprobe ||
-                   (is_lsm && (prefer_dpath ? is_walk_variant : is_dpath_variant)))
-                : is_lsm);
+            !(use_lsm ? (is_create_or_unlink_kprobe || (is_lsm && (prefer_dpath ? is_walk_variant : is_dpath_variant)))
+                      : is_lsm);
 
         bpf_helpers->bpf_program_set_autoload(prog, keep);
 
@@ -516,31 +731,17 @@ static void select_programs(bpf_object* obj, bool use_lsm, bool prefer_dpath)
     }
 }
 
-int init_bpfobj()
+static int load_and_attach(const char* bpfobj_path, bool use_lsm, bool final_attempt)
 {
     auto logFn = fimebpf::instance().m_loggingFunction;
-    auto abspathFn = fimebpf::instance().m_abspath;
-    char bpfobj_path[PATH_MAX] = {0};
-
-    if (!logFn || !abspathFn)
+    if (!logFn || !bpf_helpers)
     {
         return 1;
     }
-    abspathFn(BPF_OBJ_INSTALL_PATH, bpfobj_path, sizeof(bpfobj_path));
 
-    g_bpf_lsm_active = is_bpf_lsm_active();
-    logFn(LOG_INFO, g_bpf_lsm_active ? FIM_EBPF_LSM_ACTIVE : FIM_EBPF_LSM_INACTIVE);
-
-    /*
-     * Prefer the bpf_d_path-based LSM variants (they give namespace-aware
-     * paths). If load fails — typically because bpf_d_path is not allowed
-     * for the target LSM hook on this kernel (e.g. Amazon Linux 2 / 2023
-     * reject it for bpf_lsm_path_unlink) — close, reopen, and retry with
-     * the manual-walker variants. We only fall back once.
-     */
+    const modules_log_level_t fail_level = final_attempt ? LOG_ERROR : LOG_INFO;
     bpf_object* obj = nullptr;
-    bool prefer_dpath = g_bpf_lsm_active; /* only meaningful when LSM is active */
-    int err = 0;
+    bool prefer_dpath = use_lsm;
 
     while (true)
     {
@@ -549,39 +750,36 @@ int init_bpfobj()
         {
             char error_message[4200];
             snprintf(error_message, sizeof(error_message), FIM_ERROR_EBPF_OBJ_OPEN, bpfobj_path, strerror(errno));
-            logFn(LOG_ERROR, error_message);
+            logFn(fail_level, error_message);
             return 1;
         }
 
-        select_programs(obj, g_bpf_lsm_active, prefer_dpath);
+        select_programs(obj, use_lsm, prefer_dpath);
 
-        err = bpf_helpers->bpf_object_load(obj);
-        if (!err)
+        if (!bpf_helpers->bpf_object_load(obj))
         {
             break;
         }
 
         bpf_helpers->bpf_object_close(obj);
 
-        if (g_bpf_lsm_active && prefer_dpath)
+        if (use_lsm && prefer_dpath)
         {
             logFn(LOG_INFO, FIM_EBPF_LSM_DPATH_FALLBACK);
             prefer_dpath = false;
             continue;
         }
 
-        logFn(LOG_ERROR, FIM_ERROR_EBPF_OBJ_LOAD);
+        logFn(fail_level, FIM_ERROR_EBPF_OBJ_LOAD);
         return 1;
     }
 
     global_obj = obj;
 
+    std::vector<struct bpf_link*> links;
     bpf_program* prog;
     bpf_object__for_each_program(bpf_helpers, prog, obj)
     {
-        /* Skip programs we explicitly disabled in select_programs;
-         * libbpf would otherwise return -EINVAL because they were
-         * never JIT'd. */
         if (!bpf_helpers->bpf_program_autoload(prog))
         {
             continue;
@@ -599,15 +797,57 @@ int init_bpfobj()
                      name ? name : "?",
                      saved_errno,
                      strerror(saved_errno));
-            logFn(LOG_ERROR, error_message);
-            logFn(LOG_ERROR, FIM_ERROR_EBPF_OBJ_ATTACH);
+            logFn(fail_level, error_message);
+            logFn(fail_level, FIM_ERROR_EBPF_OBJ_ATTACH);
+            for (struct bpf_link* installed : links)
+            {
+                if (bpf_helpers->bpf_link_destroy)
+                {
+                    bpf_helpers->bpf_link_destroy(installed);
+                }
+            }
             bpf_helpers->bpf_object_close(obj);
             global_obj = nullptr;
             return 1;
         }
+        links.push_back(link);
     }
 
+    global_links = std::move(links);
     return 0;
+}
+
+int init_bpfobj()
+{
+    auto logFn = fimebpf::instance().m_loggingFunction;
+    auto abspathFn = fimebpf::instance().m_abspath;
+    char bpfobj_path[PATH_MAX] = {0};
+
+    if (!logFn || !abspathFn || !bpf_helpers)
+    {
+        return 1;
+    }
+    abspathFn(BPF_OBJ_INSTALL_PATH, bpfobj_path, sizeof(bpfobj_path));
+
+    g_bpf_lsm_active = bpf_helpers->is_bpf_lsm_active ? bpf_helpers->is_bpf_lsm_active() : is_bpf_lsm_active();
+    logFn(LOG_INFO, g_bpf_lsm_active ? FIM_EBPF_LSM_ACTIVE : FIM_EBPF_LSM_INACTIVE);
+
+    if (load_and_attach(bpfobj_path, g_bpf_lsm_active, !g_bpf_lsm_active) == 0)
+    {
+        return 0;
+    }
+
+    if (g_bpf_lsm_active)
+    {
+        logFn(LOG_INFO, FIM_EBPF_LSM_KPROBE_FALLBACK);
+        if (load_and_attach(bpfobj_path, false, true) == 0)
+        {
+            g_bpf_lsm_active = false;
+            return 0;
+        }
+    }
+
+    return 1;
 }
 
 int init_ring_buffer(ring_buffer** rb, ring_buffer_sample_fn sample_cb)
@@ -622,6 +862,7 @@ int init_ring_buffer(ring_buffer** rb, ring_buffer_sample_fn sample_cb)
     if (rb_fd < 0)
     {
         logFn(LOG_ERROR, FIM_ERROR_EBPF_RINGBUFF_MAP);
+        destroy_global_links();
         bpf_helpers->bpf_object_close(global_obj);
         global_obj = nullptr;
         return 1;
@@ -631,6 +872,7 @@ int init_ring_buffer(ring_buffer** rb, ring_buffer_sample_fn sample_cb)
     if (!*rb)
     {
         logFn(LOG_ERROR, FIM_ERROR_EBPF_RINGBUFF_NEW);
+        destroy_global_links();
         bpf_helpers->bpf_object_close(global_obj);
         global_obj = nullptr;
         return 1;
@@ -670,21 +912,24 @@ void ebpf_pop_events(fim::BoundedQueue<std::unique_ptr<dynamic_file_event>>& loc
             w_evt->path = strdup(event->filename.c_str());
             w_evt->process_name = strdup(event->comm.c_str());
             w_evt->user_id = num_to_str(event->uid);
-            w_evt->user_name = fimebpf::instance().m_get_user(event->uid);
+            w_evt->user_name = get_user_cached(event->uid);
             w_evt->group_id = num_to_str(event->gid);
-            w_evt->group_name = fimebpf::instance().m_get_group(event->gid);
+            w_evt->group_name = get_group_cached(event->gid);
             w_evt->effective_uid = num_to_str(event->euid);
-            w_evt->effective_name = fimebpf::instance().m_get_user(event->euid);
-            w_evt->audit_uid = num_to_str(event->login_uid);
-            w_evt->audit_name = fimebpf::instance().m_get_user(event->login_uid);
-            int audit_gid_val = get_login_gid(event->login_uid);
-            if (audit_gid_val >= 0)
+            w_evt->effective_name = get_user_cached(event->euid);
+            if (event->login_uid != (uint32_t)-1)
             {
-                w_evt->audit_gid = num_to_str((unsigned int)audit_gid_val);
-                w_evt->audit_group_name = fimebpf::instance().m_get_group(audit_gid_val);
+                w_evt->audit_uid = num_to_str(event->login_uid);
+                w_evt->audit_name = get_user_cached(event->login_uid);
+                int audit_gid_val = get_login_gid(event->login_uid);
+                if (audit_gid_val >= 0)
+                {
+                    w_evt->audit_gid = num_to_str((unsigned int)audit_gid_val);
+                    w_evt->audit_group_name = get_group_cached(static_cast<uint32_t>(audit_gid_val));
+                }
             }
             w_evt->inode = num_to_str(event->inode);
-            w_evt->dev = num_to_str(event->dev);
+            w_evt->dev = num_to_str(get_st_dev(event->filename, event->dev));
             w_evt->process_id = event->pid;
             w_evt->ppid = event->ppid;
             w_evt->cwd = strdup(event->cwd.c_str());
@@ -702,7 +947,7 @@ extern "C"
 {
 #endif
 
-    void fimebpf_initialize(directory_t* (*fim_conf)(const char*, bool),
+    void fimebpf_initialize(bool (*fim_conf)(const char*),
                             char* (*getUser)(int),
                             char* (*getGroup)(int),
                             void (*fimWhodataEvent)(whodata_evt*),
@@ -721,6 +966,21 @@ extern "C"
                                        abspathFn,
                                        fimShutdownProcessOn,
                                        syscheckQueueSize);
+    }
+
+    void fimebpf_set_monitored_dirs(char** paths)
+    {
+        std::set<std::string> dirs;
+        for (size_t i = 0; paths && paths[i]; i++)
+        {
+            const std::string dir(paths[i], strnlen(paths[i], MAX_DIR_PREFIX_LEN - 1));
+            if (!dir.empty())
+            {
+                dirs.insert(dir);
+            }
+        }
+
+        sync_monitored_dirs(dirs);
     }
 
     int ebpf_whodata_healthcheck()
@@ -746,21 +1006,23 @@ extern "C"
             bpf_helpers->init_libbpf = (init_libbpf_t)init_libbpf;
         }
 
-        if (!bpf_helpers->check_invalid_kernel_version)
-        {
-            bpf_helpers->check_invalid_kernel_version = (check_invalid_kernel_version_t)check_invalid_kernel_version;
-        }
-
         kernelEventQueue.setMaxSize(fimebpf::instance().m_queue_size);
 
-        if (!logFn || bpf_helpers->check_invalid_kernel_version() || bpf_helpers->init_libbpf(std::move(sym_load)) ||
-            bpf_helpers->init_bpfobj() || bpf_helpers->init_ring_buffer(&rb, healthcheck_event))
+        if (!logFn || bpf_helpers->init_libbpf(std::move(sym_load)))
         {
+            return 1;
+        }
+
+        if (bpf_helpers->init_bpfobj() || bpf_helpers->init_ring_buffer(&rb, healthcheck_event))
+        {
+            release_bpf();
             return 1;
         }
 
         event_received = false;
         abspathFn(EBPF_HC_FILE, ebpf_hc_abs_path, sizeof(ebpf_hc_abs_path));
+
+        sync_monitored_dirs({ebpf_hc_abs_path});
 
         if (std::remove(ebpf_hc_abs_path) == 0)
         {
@@ -792,6 +1054,7 @@ extern "C"
 
         if (healthcheck_failed)
         {
+            release_bpf();
             return 1;
         }
 
@@ -821,12 +1084,14 @@ extern "C"
                 logFn(LOG_ERROR, FIM_ERROR_EBPF_RINGBUFF_CONSUME);
                 break;
             }
+            if (ret == 0)
+            {
+                flush_pending();
+            }
         }
 
         bpf_helpers->ring_buffer_free(rb);
-        bpf_helpers->bpf_object_close(global_obj);
-        global_obj = nullptr;
-        w_bpf_deinit(bpf_helpers);
+        release_bpf();
         close_libbpf(std::move(sym_load));
 
         return 0;

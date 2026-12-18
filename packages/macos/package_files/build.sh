@@ -1,7 +1,7 @@
 #!/bin/bash
 # Program to build OSX wazuh-agent
 # Wazuh package generator
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 #
 # This program is a free software; you can redistribute it
 # and/or modify it under the terms of the GNU General Public
@@ -54,6 +54,12 @@ function build() {
 
     find "${DESTINATION_PATH}/ruleset/sca/" -type f -exec rm -f {} \;
 
+    # Don't ship the empty JSON log placeholder; the agent creates it when JSON logging is enabled.
+    rm -f "${DESTINATION_PATH}/logs/ossec.json"
+
+    # Don't ship the empty JSON log placeholder; the agent creates it when JSON logging is enabled.
+    rm -f ${DESTINATION_PATH}/logs/ossec.json
+
     # Add the auxiliar script used while installing the package
     mkdir -p ${INSTALLATION_SCRIPTS_DIR}/
     cp ${SOURCES_PATH}/VERSION.json ${INSTALLATION_SCRIPTS_DIR}/
@@ -72,6 +78,7 @@ function build() {
     cp -r ${SOURCES_PATH}/ruleset/sca/darwin ${INSTALLATION_SCRIPTS_DIR}/sca
     cp -r ${SOURCES_PATH}/ruleset/sca/generic ${INSTALLATION_SCRIPTS_DIR}/sca
     cp ${SOURCES_PATH}/etc/templates/config/generic/sca.files ${INSTALLATION_SCRIPTS_DIR}/sca/generic/
+    cp ${SOURCES_PATH}/etc/templates/config/darwin/sca.files ${INSTALLATION_SCRIPTS_DIR}/sca/darwin/
 
     for n in $(seq 15 25); do
         cp ${SOURCES_PATH}/etc/templates/config/darwin/$n/sca.files ${INSTALLATION_SCRIPTS_DIR}/sca/darwin/$n/

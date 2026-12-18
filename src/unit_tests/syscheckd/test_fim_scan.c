@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -34,6 +34,10 @@
 #include "../wrappers/wazuh/shared/file_op_wrappers.h"
 #include "../wrappers/wazuh/shared_modules/schema_validator_wrappers.h"
 #include "../wrappers/wazuh/shared_modules/agent_sync_protocol_wrappers.h"
+#ifdef TEST_WINAGENT
+#include "../wrappers/windows/fileapi_wrappers.h"
+#include "../wrappers/wazuh/syscheckd/win_whodata_wrappers.h"
+#endif
 
 #include "syscheck.h"
 #include "file/file.h"
@@ -45,8 +49,12 @@
 fim_state_db _files_db_state = FIM_STATE_DB_NORMAL;
 
 void transaction_callback(ReturnTypeCallback resultType, const cJSON* result_json, void* user_data);
+void reconcile_failed_paths_with_pending_sync(OSList *failed_paths, OSList *pending_sync_updates);
 void create_unix_who_data_events(void * data, void * ctx);
 void fim_db_remove_entry(void * data, void * ctx);
+#ifdef TEST_WINAGENT
+void fim_db_remove_link_entry(void * data, void * ctx);
+#endif
 void fim_db_process_missing_entry(void * data, void * ctx);
 
 /* auxiliary structs */
@@ -117,17 +125,17 @@ void __wrap_decode_win_attributes(char *str, unsigned int attrs) {
 }
 #endif
 
-extern void __real_process_pending_sync_updates(char* table_name, OSList *pending_items);
+extern int __real_process_pending_sync_updates(char* table_name, OSList *pending_items);
 
 /* Snapshot of mutex_unlock_call_count taken inside the wrap below, used by the
  * regression test for issue #37824 (fim_scan_mutex must stay held through
  * process_pending_sync_updates(), not just through the db transaction). */
 static unsigned int unlock_count_at_pending_sync_updates = 0;
 
-void __wrap_process_pending_sync_updates(char* table_name, OSList *pending_items) {
+int __wrap_process_pending_sync_updates(char* table_name, OSList *pending_items) {
     function_called();
     unlock_count_at_pending_sync_updates = mutex_unlock_call_count;
-    __real_process_pending_sync_updates(table_name, pending_items);
+    return __real_process_pending_sync_updates(table_name, pending_items);
 }
 
 static int setup_fim_data(void **state) {
@@ -697,6 +705,76 @@ static void test_fim_epoch_to_iso8601_buffer_too_small(void **state) {
     assert_false(fim_epoch_to_iso8601(1570184223, buffer, sizeof(buffer)));
 }
 
+/* fim_add_mtime_json / fim_add_mtime_json_item */
+#ifdef WIN32
+// time_t is 32 bits in the Windows agent and gmtime_s() rejects negative values.
+#define UNCONVERTIBLE_MTIME     ((time_t)-1)
+#define UNCONVERTIBLE_MTIME_STR "-1"
+#else
+// The year does not fit in struct tm, so gmtime_r() fails. Exact as a double, like a cJSON number.
+#define UNCONVERTIBLE_MTIME     ((time_t)100000000000000000LL)
+#define UNCONVERTIBLE_MTIME_STR "100000000000000000"
+#endif
+
+static void test_fim_add_mtime_json_converted(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+
+    assert_true(fim_add_mtime_json(object, 1570184223));
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(object, "mtime")), "2019-10-04T10:17:03.000Z");
+
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_not_converted(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6385): The modification time '" UNCONVERTIBLE_MTIME_STR "' cannot be written as a date, so it is not sent.");
+
+    assert_false(fim_add_mtime_json(object, UNCONVERTIBLE_MTIME));
+    assert_null(cJSON_GetObjectItem(object, "mtime"));
+
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_item_number(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+    cJSON *mtime = cJSON_CreateNumber(123456789);
+
+    assert_true(fim_add_mtime_json_item(object, mtime));
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(object, "mtime")), "1973-11-29T21:33:09.000Z");
+
+    cJSON_Delete(mtime);
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_item_string(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+    cJSON *mtime = cJSON_CreateString("2019-10-04T10:17:03.000Z");
+
+    assert_true(fim_add_mtime_json_item(object, mtime));
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(object, "mtime")), "2019-10-04T10:17:03.000Z");
+
+    cJSON_Delete(mtime);
+    cJSON_Delete(object);
+}
+
+static void test_fim_add_mtime_json_item_null(void **state) {
+    (void)state;
+    cJSON *object = cJSON_CreateObject();
+    cJSON *mtime = cJSON_CreateNull();
+
+    assert_false(fim_add_mtime_json_item(object, mtime));
+    assert_null(cJSON_GetObjectItem(object, "mtime"));
+
+    cJSON_Delete(mtime);
+    cJSON_Delete(object);
+}
+
 static void test_fim_attributes_json(void **state) {
     fim_data_t *fim_data = *state;
     directory_t configuration = { .options = -1 };
@@ -1146,7 +1224,7 @@ static void test_fim_file_add(void **state) {
 #ifdef TEST_WINAGENT
     char file_path[OS_SIZE_256] = "c:\\windows\\system32\\cmd.exe";
 #else
-    char file_path[OS_SIZE_256] = "/bin/ls";
+    char file_path[OS_SIZE_256] = "/etc/a_test_file_38522.txt";
 #endif
 
     // Ignore trying to match the exact pthread calls since OSList operations make this hard and these tests verify FIM file handling behavior, not locking implementation.
@@ -1163,6 +1241,121 @@ static void test_fim_file_add(void **state) {
     fim_file(file_path, &configuration, &evt_data, NULL, NULL);
 }
 
+// Regression test for #38522, end-to-end through fim_file()'s non-transactional (realtime/
+// whodata) path itself — not through transaction_callback() called directly. The other tests in
+// this file only prove process_pending_sync_updates() gets called with whatever list fim_file()
+// built; since __wrap_fim_db_file_update() never drives its callback, that list is always empty,
+// so they can't tell a correctly-wired callback_ctx.pending_sync_updates apart from a NULL one
+// silently dropped by transaction_callback's own NULL guard — the exact regression this issue was
+// about. This test drives the mocked callback for real, so fim_file()'s own local
+// pending_sync_updates list gets genuinely populated by the same code fim_file() constructs,
+// and asserts process_pending_sync_updates() reports 1 processed item, not 0.
+// Saved/restored around test_fim_file_add_queues_sync_flag_update_end_to_end via cmocka
+// setup/teardown (not inline in the test body) so a failed assert/expectation mid-test still
+// restores global state instead of leaking it into the next test.
+typedef struct {
+    int original_notify_scan;
+    int original_synced_docs_files;
+} end_to_end_saved_state_t;
+
+static int setup_fim_file_add_queues_sync_flag_update_end_to_end(void **state) {
+    end_to_end_saved_state_t *saved = calloc(1, sizeof(end_to_end_saved_state_t));
+    if (saved == NULL) {
+        return -1;
+    }
+    saved->original_notify_scan = notify_scan;
+    saved->original_synced_docs_files = synced_docs_files;
+    *state = saved;
+    return 0;
+}
+
+static int teardown_fim_file_add_queues_sync_flag_update_end_to_end(void **state) {
+    end_to_end_saved_state_t *saved = *state;
+    if (saved != NULL) {
+        notify_scan = saved->original_notify_scan;
+        synced_docs_files = saved->original_synced_docs_files;
+        free(saved);
+    }
+    // Guards against a leftover one-shot flag if this test aborted before
+    // __wrap_fim_db_file_update() consumed it.
+    reset_fim_db_file_update_invoking_callback();
+    return 0;
+}
+
+static void test_fim_file_add_queues_sync_flag_update_end_to_end(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true, .statbuf = DEFAULT_STATBUF };
+    directory_t configuration = { .options = CHECK_SIZE | CHECK_PERM | CHECK_OWNER | CHECK_GROUP | CHECK_MD5SUM |
+                                             CHECK_SHA1SUM | CHECK_MTIME | CHECK_SHA256SUM };
+#ifdef TEST_WINAGENT
+    char file_path[OS_SIZE_256] = "c:\\windows\\system32\\cmd.exe";
+#else
+    char file_path[OS_SIZE_256] = "/etc/a_test_file_38522.txt";
+#endif
+
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+
+    // send_syscheck_msg() only fires when notify_scan is set — true on a live agent past its
+    // first scan (this file's OTHER tests never reach this check, so nothing else in this group
+    // sets it; only the separate test_transaction_callback_* fixture does, for its own tests).
+    notify_scan = 1;
+
+    expect_get_data(strdup("user"), strdup("group"), file_path, 1);
+
+#ifdef TEST_WINAGENT
+    cJSON *result = cJSON_Parse(
+        "{\"attributes\":\"\",\"checksum\":\"d0e2e27875639745261c5d1365eb6c9fb7319247\",\"device\":64768,"
+        "\"gid\":0,\"group_\":\"root\",\"hash_md5\":\"d41d8cd98f00b204e9800998ecf8427e\","
+        "\"hash_sha1\":\"da39a3ee5e6b4b0d3255bfef95601890afd80709\","
+        "\"hash_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\","
+        "\"inode\":\"801978\",\"mtime\":1645001030,\"path\":\"c:\\\\windows\\\\system32\\\\cmd.exe\","
+        "\"permissions\":\"rw-r--r--\",\"size\":0,\"uid\":0,\"owner\":\"root\",\"version\":1}");
+#else
+    cJSON *result = cJSON_Parse(
+        "{\"attributes\":\"\",\"checksum\":\"d0e2e27875639745261c5d1365eb6c9fb7319247\",\"device\":64768,"
+        "\"gid\":0,\"group_\":\"root\",\"hash_md5\":\"d41d8cd98f00b204e9800998ecf8427e\","
+        "\"hash_sha1\":\"da39a3ee5e6b4b0d3255bfef95601890afd80709\","
+        "\"hash_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\","
+        "\"inode\":\"801978\",\"mtime\":1645001030,\"path\":\"/etc/a_test_file_38522.txt\","
+        "\"permissions\":\"rw-r--r--\",\"size\":0,\"uid\":0,\"owner\":\"root\",\"version\":1}");
+#endif
+    assert_non_null(result);
+
+    expect_fim_db_file_update_invoking_callback();
+    will_return(__wrap_fim_db_file_update, FIMDB_OK);
+    will_return(__wrap_fim_db_file_update, INSERTED);
+    will_return(__wrap_fim_db_file_update, result);
+
+    // Inside transaction_callback's INSERTED branch (file_limit=0/unlimited in this test group).
+    expect_function_call(__wrap_send_syscheck_msg);
+    will_return(__wrap_validate_and_persist_fim_event, true);
+#ifdef TEST_WINAGENT
+    expect_string(__wrap__mdebug2, formatted_msg, "INSERTED: file_limit=0 (unlimited), sync_flag=1, path=c:\\windows\\system32\\cmd.exe");
+    expect_string(__wrap__mdebug2, formatted_msg, "Added item to pending sync list: c:\\windows\\system32\\cmd.exe (version: 1, sync: 1)");
+#else
+    expect_string(__wrap__mdebug2, formatted_msg, "INSERTED: file_limit=0 (unlimited), sync_flag=1, path=/etc/a_test_file_38522.txt");
+    expect_string(__wrap__mdebug2, formatted_msg, "Added item to pending sync list: /etc/a_test_file_38522.txt (version: 1, sync: 1)");
+#endif
+
+    // process_pending_sync_updates() now genuinely has 1 item to process. No "Processed N
+    // pending sync flag updates" log is expected here: that summary is only logged by callers
+    // that run once per full scan (fim_file_scan(), fim_registry_scan()) — logging it from this
+    // realtime/whodata call site too would flood debug=1 on a mass create/modify (#38537 review).
+    expect_function_call(__wrap_process_pending_sync_updates);
+#ifdef TEST_WINAGENT
+    expect_string(__wrap__mdebug2, formatted_msg, "Setting sync=1 for path: c:\\windows\\system32\\cmd.exe");
+#else
+    expect_string(__wrap__mdebug2, formatted_msg, "Setting sync=1 for path: /etc/a_test_file_38522.txt");
+#endif
+
+    fim_file(file_path, &configuration, &evt_data, NULL, NULL);
+
+    cJSON_Delete(result);
+}
+
 static void test_fim_file_modify_transaction(void **state) {
     fim_data_t *fim_data = *state;
     event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .statbuf = DEFAULT_STATBUF };
@@ -1176,7 +1369,7 @@ static void test_fim_file_modify_transaction(void **state) {
     char file_path[OS_SIZE_256] = "c:\\windows\\system32\\cmd.exe";
     cJSON *permissions = create_win_permissions_object();
 #else
-    char file_path[OS_SIZE_256] = "/bin/ls";
+    char file_path[OS_SIZE_256] = "/etc/a_test_file_38522.txt";
 #endif
 
     fim_data->fentry->file_entry.path = strdup("file");
@@ -1237,7 +1430,7 @@ static void test_fim_file_modify(void **state) {
     char file_path[OS_SIZE_256] = "c:\\windows\\system32\\cmd.exe";
     cJSON *permissions = create_win_permissions_object();
 #else
-    char file_path[OS_SIZE_256] = "/bin/ls";
+    char file_path[OS_SIZE_256] = "/etc/a_test_file_38522.txt";
 #endif
 
     fim_data->fentry->file_entry.path = strdup("file");
@@ -1281,6 +1474,208 @@ static void test_fim_file_modify(void **state) {
     fim_file(file_path, &configuration, &evt_data, NULL, NULL);
 }
 
+// Regression tests for #38608: reconcile_failed_paths_with_pending_sync() must remove, from
+// pending_sync_updates, only the items whose path also failed schema validation this scan
+// (failed_paths), compensating synced_docs_files for any that had sync_value == 1 — and must
+// leave every other pending item (and the counter, when nothing matches) untouched.
+
+static void test_reconcile_failed_paths_with_pending_sync_no_overlap(void **state) {
+    expect_any_always(__wrap__mdebug2, formatted_msg);
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+
+    OSList *failed_paths = OSList_Create();
+    OSList_SetFreeDataPointer(failed_paths, (void (*)(void *))free);
+    OSList_AddData(failed_paths, strdup("/etc/unrelated_failed.txt"));
+
+    OSList *pending_sync_updates = OSList_Create();
+    OSList_SetFreeDataPointer(pending_sync_updates, free_pending_sync_item);
+    cJSON *item_json = cJSON_CreateObject();
+    cJSON_AddStringToObject(item_json, "path", "/etc/a_test_file.txt");
+    cJSON_AddNumberToObject(item_json, "version", 1);
+    add_pending_sync_item(pending_sync_updates, item_json, 1);
+    cJSON_Delete(item_json);
+
+    int original_synced_docs_files = synced_docs_files;
+    synced_docs_files = 5;
+
+    reconcile_failed_paths_with_pending_sync(failed_paths, pending_sync_updates);
+
+    assert_int_equal(synced_docs_files, 5);
+    assert_int_equal(pending_sync_updates->currently_size, 1);
+    pending_sync_item_t *item = (pending_sync_item_t *)OSList_GetFirstNode(pending_sync_updates)->data;
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(item->json, "path")), "/etc/a_test_file.txt");
+
+    synced_docs_files = original_synced_docs_files;
+    OSList_Destroy(failed_paths);
+    OSList_Destroy(pending_sync_updates);
+}
+
+static void test_reconcile_failed_paths_with_pending_sync_removes_match_and_compensates(void **state) {
+    expect_any_always(__wrap__mdebug2, formatted_msg);
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+
+    OSList *failed_paths = OSList_Create();
+    OSList_SetFreeDataPointer(failed_paths, (void (*)(void *))free);
+    OSList_AddData(failed_paths, strdup("/etc/a_test_file.txt"));
+
+    OSList *pending_sync_updates = OSList_Create();
+    OSList_SetFreeDataPointer(pending_sync_updates, free_pending_sync_item);
+    cJSON *item_json = cJSON_CreateObject();
+    cJSON_AddStringToObject(item_json, "path", "/etc/a_test_file.txt");
+    cJSON_AddNumberToObject(item_json, "version", 1);
+    add_pending_sync_item(pending_sync_updates, item_json, 1);
+    cJSON_Delete(item_json);
+
+    int original_synced_docs_files = synced_docs_files;
+    synced_docs_files = 5;
+
+    reconcile_failed_paths_with_pending_sync(failed_paths, pending_sync_updates);
+
+    // The matching item (and the count it had already added to synced_docs_files) is gone.
+    assert_int_equal(synced_docs_files, 4);
+    assert_int_equal(pending_sync_updates->currently_size, 0);
+
+    synced_docs_files = original_synced_docs_files;
+    OSList_Destroy(failed_paths);
+    OSList_Destroy(pending_sync_updates);
+}
+
+static void test_reconcile_failed_paths_with_pending_sync_match_with_sync_value_zero(void **state) {
+    expect_any_always(__wrap__mdebug2, formatted_msg);
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+
+    OSList *failed_paths = OSList_Create();
+    OSList_SetFreeDataPointer(failed_paths, (void (*)(void *))free);
+    OSList_AddData(failed_paths, strdup("/etc/a_test_file.txt"));
+
+    OSList *pending_sync_updates = OSList_Create();
+    OSList_SetFreeDataPointer(pending_sync_updates, free_pending_sync_item);
+    cJSON *item_json = cJSON_CreateObject();
+    cJSON_AddStringToObject(item_json, "path", "/etc/a_test_file.txt");
+    cJSON_AddNumberToObject(item_json, "version", 1);
+    add_pending_sync_item(pending_sync_updates, item_json, 0);
+    cJSON_Delete(item_json);
+
+    int original_synced_docs_files = synced_docs_files;
+    synced_docs_files = 5;
+
+    reconcile_failed_paths_with_pending_sync(failed_paths, pending_sync_updates);
+
+    // Removed from the pending list either way (its row is about to be deleted), but nothing
+    // to compensate: transaction_callback() never counted a sync_value == 0 item in the first
+    // place.
+    assert_int_equal(synced_docs_files, 5);
+    assert_int_equal(pending_sync_updates->currently_size, 0);
+
+    synced_docs_files = original_synced_docs_files;
+    OSList_Destroy(failed_paths);
+    OSList_Destroy(pending_sync_updates);
+}
+
+static void test_reconcile_failed_paths_with_pending_sync_multiple_items_partial_match(void **state) {
+    expect_any_always(__wrap__mdebug2, formatted_msg);
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+
+    OSList *failed_paths = OSList_Create();
+    OSList_SetFreeDataPointer(failed_paths, (void (*)(void *))free);
+    OSList_AddData(failed_paths, strdup("/etc/b_failed.txt"));
+
+    OSList *pending_sync_updates = OSList_Create();
+    OSList_SetFreeDataPointer(pending_sync_updates, free_pending_sync_item);
+
+    const char *paths[3] = {"/etc/a_ok.txt", "/etc/b_failed.txt", "/etc/c_ok.txt"};
+    for (int i = 0; i < 3; i++) {
+        cJSON *item_json = cJSON_CreateObject();
+        cJSON_AddStringToObject(item_json, "path", paths[i]);
+        cJSON_AddNumberToObject(item_json, "version", 1);
+        add_pending_sync_item(pending_sync_updates, item_json, 1);
+        cJSON_Delete(item_json);
+    }
+
+    int original_synced_docs_files = synced_docs_files;
+    synced_docs_files = 5;
+
+    reconcile_failed_paths_with_pending_sync(failed_paths, pending_sync_updates);
+
+    assert_int_equal(synced_docs_files, 4);
+    assert_int_equal(pending_sync_updates->currently_size, 2);
+
+    // Both surviving items keep their own data intact, in original relative order — proves
+    // OSList_DeleteThisNode() on the middle node didn't corrupt the remaining links.
+    OSListNode *node_it;
+    int found_a = 0, found_c = 0;
+    OSList_foreach(node_it, pending_sync_updates) {
+        pending_sync_item_t *item = (pending_sync_item_t *)node_it->data;
+        const char *path = cJSON_GetStringValue(cJSON_GetObjectItem(item->json, "path"));
+        if (strcmp(path, "/etc/a_ok.txt") == 0) {
+            found_a = 1;
+        } else if (strcmp(path, "/etc/c_ok.txt") == 0) {
+            found_c = 1;
+        } else {
+            fail_msg("Unexpected surviving item: %s", path);
+        }
+    }
+    assert_int_equal(found_a, 1);
+    assert_int_equal(found_c, 1);
+
+    synced_docs_files = original_synced_docs_files;
+    OSList_Destroy(failed_paths);
+    OSList_Destroy(pending_sync_updates);
+}
+
+static void test_reconcile_failed_paths_with_pending_sync_empty_lists_are_noop(void **state) {
+    expect_any_always(__wrap__mdebug2, formatted_msg);
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+
+    OSList *failed_paths = OSList_Create();
+    OSList_SetFreeDataPointer(failed_paths, (void (*)(void *))free);
+
+    OSList *pending_sync_updates = OSList_Create();
+    OSList_SetFreeDataPointer(pending_sync_updates, free_pending_sync_item);
+
+    int original_synced_docs_files = synced_docs_files;
+    synced_docs_files = 5;
+
+    // Both lists empty.
+    reconcile_failed_paths_with_pending_sync(failed_paths, pending_sync_updates);
+    assert_int_equal(synced_docs_files, 5);
+
+    // failed_paths empty, pending_sync_updates non-empty: nothing to reconcile against.
+    cJSON *item_json = cJSON_CreateObject();
+    cJSON_AddStringToObject(item_json, "path", "/etc/a_test_file.txt");
+    cJSON_AddNumberToObject(item_json, "version", 1);
+    add_pending_sync_item(pending_sync_updates, item_json, 1);
+    cJSON_Delete(item_json);
+
+    reconcile_failed_paths_with_pending_sync(failed_paths, pending_sync_updates);
+    assert_int_equal(synced_docs_files, 5);
+    assert_int_equal(pending_sync_updates->currently_size, 1);
+
+    synced_docs_files = original_synced_docs_files;
+    OSList_Destroy(failed_paths);
+    OSList_Destroy(pending_sync_updates);
+}
+
 static void test_fim_file_no_attributes(void **state) {
     char buffer1[OS_SIZE_256];
     char buffer2[OS_SIZE_256];
@@ -1291,7 +1686,7 @@ static void test_fim_file_no_attributes(void **state) {
     char file_path[] = "c:\\windows\\system32\\cmd.exe";
     cJSON *permissions = create_win_permissions_object();
 #else
-    char file_path[] = "/bin/ls";
+    char file_path[] = "/etc/a_test_file_38522.txt";
 #endif
 
     // Inside fim_get_data
@@ -1341,7 +1736,7 @@ static void test_fim_file_error_on_insert(void **state) {
     char file_path[OS_SIZE_256] = "c:\\windows\\system32\\cmd.exe";
     cJSON *permissions = create_win_permissions_object();
 #else
-    char file_path[OS_SIZE_256] = "/bin/ls";
+    char file_path[OS_SIZE_256] = "/etc/a_test_file_38522.txt";
 #endif
 
     fim_data->fentry->file_entry.path = strdup(file_path);
@@ -1425,6 +1820,31 @@ static void test_fim_checker_not_scheduled_configuration_directory_error(void **
 
     fim_checker(path, &evt_data, NULL, NULL, NULL);
 }
+
+#ifdef TEST_WINAGENT
+static void test_fim_checker_recycle_bin(void **state) {
+    event_data_t scheduled_evt = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true };
+    event_data_t realtime_evt = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+
+    // Discarded before the configuration lookup, so no lock or log call is expected.
+    fim_checker("c:\\$recycle.bin\\s-1-5-21\\$r123456.txt", &scheduled_evt, NULL, NULL, NULL);
+    fim_checker("c:\\$recycle.bin\\s-1-5-21\\$r123456.txt", &realtime_evt, NULL, NULL, NULL);
+}
+
+static void test_fim_checker_recycle_bin_prefix_folder(void **state) {
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true };
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    expect_string(__wrap__mdebug2, formatted_msg, "(6319): No configuration found for (file):'c:\\$recycle.bin2\\test.file'");
+
+    fim_checker("c:\\$recycle.bin2\\test.file", &evt_data, NULL, NULL, NULL);
+}
+#endif
 
 #ifndef TEST_WINAGENT
 static void test_fim_checker_over_max_recursion_level(void **state) {
@@ -2290,6 +2710,17 @@ static void test_fim_file_scan_holds_mutex_through_pending_sync_updates(void **s
 }
 
 #else
+// An event path is checked for links below its monitored directory, expanded as the configuration expands it.
+static void expect_win_path_no_link(const char *path, const char *root) {
+    char expanded_root[OS_MAXSTR];
+
+    if (!ExpandEnvironmentStrings(root, expanded_root, OS_MAXSTR)) {
+        fail();
+    }
+
+    expect_w_win_path_has_link(path, strlen(expanded_root), 0);
+}
+
 static void test_fim_checker_over_max_recursion_level(void **state) {
     event_data_t evt_data = { .mode = FIM_REALTIME, .report_event = true, .w_evt = NULL };
     char *path = "%WINDIR%\\System32\\drivers\\etc\\random\\test.exe";
@@ -2334,6 +2765,7 @@ static void test_fim_checker_deleted_file(void **state) {
 
     str_lowercase(expanded_path);
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\drivers\\etc");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, -1);
@@ -2381,6 +2813,7 @@ static void test_fim_checker_deleted_file_enoent(void **state) {
     fim_data->local_data->device = 12345678;
     strcpy(fim_data->local_data->checksum, "");
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\drivers\\etc");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, -1);
@@ -2411,6 +2844,7 @@ static void test_fim_checker_fim_regular(void **state) {
         fail();
     }
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\WindowsPowerShell\\v1.0");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, 0);
@@ -2445,6 +2879,7 @@ static void test_fim_checker_fim_regular_ignore(void **state) {
 
     str_lowercase(expanded_path);
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\drivers\\etc");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, 0);
@@ -2475,6 +2910,7 @@ static void test_fim_checker_fim_regular_restrict(void **state) {
 
     str_lowercase(expanded_path);
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\wbem");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, 0);
@@ -2504,6 +2940,7 @@ static void test_fim_checker_fim_regular_warning(void **state) {
 
     str_lowercase(expanded_path);
 
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\drivers\\etc");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     will_return(__wrap_utf8_stat64, &stat_s);
     will_return(__wrap_utf8_stat64, 0);
@@ -2543,6 +2980,8 @@ static void test_fim_checker_fim_directory(void **state) {
 
     snprintf(expanded_path_test, OS_MAXSTR, "%s\\test", expanded_path);
 
+    // Only the event path is checked: its entries come from the walk, which skips links itself.
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\drivers\\etc");
     expect_string(__wrap_utf8_stat64, pathname, expanded_path);
     expect_string(__wrap_utf8_stat64, pathname, expanded_path_test);
     will_return(__wrap_utf8_stat64, &stat_s);
@@ -2556,10 +2995,19 @@ static void test_fim_checker_fim_directory(void **state) {
 
     strcpy(fim_data->entry->d_name, "test");
 
-    will_return_always(__wrap_opendir, 1);
-    will_return(__wrap_readdir, fim_data->entry);
-    will_return(__wrap_readdir, NULL);
-    will_return(__wrap_closedir, 0);
+    wchar_t w_pattern[OS_MAXSTR];
+    char pattern[OS_MAXSTR];
+    snprintf(pattern, OS_MAXSTR, "%s\\*", expanded_path);
+    MultiByteToWideChar(CP_UTF8, 0, pattern, -1, w_pattern, OS_MAXSTR);
+
+    expect_memory(wrap_FindFirstFile, lpFileName, w_pattern, (wcslen(w_pattern) + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, "test");
+    will_return(wrap_FindFirstFile, FILE_ATTRIBUTE_NORMAL);
+    will_return(wrap_FindFirstFile, (HANDLE)1);
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, NULL);
+    will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
 
     snprintf(skip_directory_message, OS_MAXSTR,
         "(6347): Directory '%s' is already on the max recursion_level (0), it will not be scanned.", expanded_path_test);
@@ -2568,6 +3016,114 @@ static void test_fim_checker_fim_directory(void **state) {
     fim_checker(expanded_path, &evt_data, NULL, NULL, NULL);
 }
 
+static void test_fim_checker_whodata_scan_sacl_file(void **state) {
+    fim_data_t *fim_data = *state;
+    struct stat stat_s = { .st_mode = S_IFREG };
+    char *path = "%WINDIR%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+    char expanded_path[OS_SIZE_128];
+    whodata_evt w_evt = *fim_data->w_evt;
+    event_data_t evt_data = { .mode = FIM_WHODATA, .w_evt = &w_evt, .report_event = true };
+
+    w_evt.scan_directory = 1;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    if (!ExpandEnvironmentStrings(path, expanded_path, OS_SIZE_128)) {
+        fail();
+    }
+
+    expect_win_path_no_link(expanded_path, "%WINDIR%\\System32\\WindowsPowerShell\\v1.0");
+    expect_string(__wrap_utf8_stat64, pathname, expanded_path);
+    will_return(__wrap_utf8_stat64, &stat_s);
+    will_return(__wrap_utf8_stat64, 0);
+
+    str_lowercase(expanded_path);
+
+    expect_string(__wrap_w_update_sacl, obj_path, expanded_path);
+    expect_value(__wrap_w_update_sacl, is_file, 1);
+    will_return(__wrap_w_update_sacl, 0);
+
+    expect_string(__wrap_HasFilesystem, path, expanded_path);
+    will_return(__wrap_HasFilesystem, 0);
+    // Inside fim_file
+    expect_get_data(strdup("user"), "group", expanded_path, 0);
+    will_return(__wrap_fim_db_file_update, FIMDB_OK);
+    expect_string(__wrap_w_get_file_attrs, file_path, expanded_path);
+    will_return(__wrap_w_get_file_attrs, 123456);
+    fim_checker(expanded_path, &evt_data, NULL, NULL, NULL);
+}
+
+static void test_fim_checker_whodata_scan_sacl_directory(void **state) {
+    fim_data_t *fim_data = *state;
+    struct stat stat_s = { .st_mode = S_IFDIR };
+    char *path = "%WINDIR%\\System32\\WindowsPowerShell\\v1.0";
+    char skip_directory_message[OS_MAXSTR];
+    char expanded_path[OS_MAXSTR];
+    char expanded_path_test[OS_MAXSTR];
+    whodata_evt w_evt = *fim_data->w_evt;
+    event_data_t evt_data = { .mode = FIM_WHODATA, .w_evt = &w_evt, .report_event = true };
+
+    w_evt.scan_directory = 1;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    if (!ExpandEnvironmentStrings(path, expanded_path, OS_MAXSTR)) {
+        fail();
+    }
+
+    str_lowercase(expanded_path);
+
+    snprintf(expanded_path_test, OS_MAXSTR, "%s\\test", expanded_path);
+
+    // The event path is checked for links; the subdirectory comes from the walk.
+    expect_win_path_no_link(expanded_path, path);
+
+    expect_string(__wrap_utf8_stat64, pathname, expanded_path);
+    expect_string(__wrap_utf8_stat64, pathname, expanded_path_test);
+    will_return(__wrap_utf8_stat64, &stat_s);
+    will_return(__wrap_utf8_stat64, 0);
+    will_return(__wrap_utf8_stat64, &stat_s);
+    will_return(__wrap_utf8_stat64, 0);
+
+    // The rescan checks the directory and then each subdirectory, both as directories
+    expect_string(__wrap_w_update_sacl, obj_path, expanded_path);
+    expect_value(__wrap_w_update_sacl, is_file, 0);
+    will_return(__wrap_w_update_sacl, 0);
+    expect_string(__wrap_w_update_sacl, obj_path, expanded_path_test);
+    expect_value(__wrap_w_update_sacl, is_file, 0);
+    will_return(__wrap_w_update_sacl, 0);
+
+    expect_string(__wrap_HasFilesystem, path, expanded_path);
+    expect_string(__wrap_HasFilesystem, path, expanded_path_test);
+    will_return_always(__wrap_HasFilesystem, 0);
+
+    wchar_t w_pattern[OS_MAXSTR];
+    char pattern[OS_MAXSTR];
+    snprintf(pattern, OS_MAXSTR, "%s\\*", expanded_path);
+    MultiByteToWideChar(CP_UTF8, 0, pattern, -1, w_pattern, OS_MAXSTR);
+
+    expect_memory(wrap_FindFirstFile, lpFileName, w_pattern, (wcslen(w_pattern) + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, "test");
+    will_return(wrap_FindFirstFile, FILE_ATTRIBUTE_NORMAL);
+    will_return(wrap_FindFirstFile, (HANDLE)1);
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, NULL);
+    will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
+
+    snprintf(skip_directory_message, OS_MAXSTR,
+        "(6347): Directory '%s' is already on the max recursion_level (0), it will not be scanned.", expanded_path_test);
+    expect_string(__wrap__mdebug2, formatted_msg, skip_directory_message);
+
+    fim_checker(expanded_path, &evt_data, NULL, NULL, NULL);
+}
 
 static void test_fim_checker_root_ignore_file_under_recursion_level(void **state) {
     char * path = "c:\\windows\\test.file";
@@ -2604,6 +3160,7 @@ static void test_fim_checker_root_file_within_recursion_level(void **state) {
     expect_string(__wrap_w_get_file_attrs, file_path, "c:\\test.file");
     will_return(__wrap_w_get_file_attrs, 123456);
 
+    expect_w_win_path_has_link(path, strlen("c:\\"), 0);
     expect_string(__wrap_utf8_stat64, pathname, "c:\\test.file");
     will_return(__wrap_utf8_stat64, &statbuf);
     will_return(__wrap_utf8_stat64, 0);
@@ -2615,8 +3172,26 @@ static void test_fim_checker_root_file_within_recursion_level(void **state) {
     fim_checker(path, &evt_data, NULL, &txn_handle, &mock_context);
 }
 
+// fim_directory enumerates via FindFirstFileW on Windows; queue an enumeration
+// that yields no scannable entry ("." then end), equivalent to the previous
+// opendir()+readdir()==NULL setup. wpat must outlive the checked call.
+static void expect_win_empty_dir(const char *dir, wchar_t *wpat, size_t wpat_len) {
+    char pattern[OS_SIZE_1024];
+    snprintf(pattern, sizeof(pattern), "%s\\*", dir);
+    MultiByteToWideChar(CP_UTF8, 0, pattern, -1, wpat, wpat_len);
+    expect_memory(wrap_FindFirstFile, lpFileName, wpat, (wcslen(wpat) + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, ".");
+    will_return(wrap_FindFirstFile, FILE_ATTRIBUTE_DIRECTORY);
+    will_return(wrap_FindFirstFile, (HANDLE)1);
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, NULL);
+    will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
+}
+
 static void test_fim_scan_db_full_double_scan(void **state) {
     char test_file_path[OS_SIZE_256];
+    wchar_t w_pat[6][OS_SIZE_1024];
     struct stat directory_stat = { .st_mode = S_IFDIR };
     TXN_HANDLE mock_handle;
     char expanded_dirs[10][OS_SIZE_1024];
@@ -2635,7 +3210,7 @@ static void test_fim_scan_db_full_double_scan(void **state) {
     expect_function_call_any(__wrap_pthread_mutex_lock);
     expect_function_call_any(__wrap_pthread_rwlock_rdlock);
     expect_function_call_any(__wrap_pthread_mutex_unlock);
-    will_return(__wrap_fim_db_transaction_start, mock_handle);
+    will_return(__wrap_fim_db_transaction_start, &mock_handle);
     expect_string(__wrap__minfo, formatted_msg, FIM_FREQUENCY_STARTED);
 
     // fim_diff_folder_size
@@ -2660,9 +3235,7 @@ static void test_fim_scan_db_full_double_scan(void **state) {
         expect_string(__wrap_HasFilesystem, path, expanded_dirs[i]);
         will_return(__wrap_HasFilesystem, 0);
 
-        will_return(__wrap_readdir, NULL);
-        will_return(__wrap_opendir, 1);
-        will_return(__wrap_closedir, 0);
+        expect_win_empty_dir(expanded_dirs[i], w_pat[i], OS_SIZE_1024);
     }
     expect_string_count(__wrap_realtime_adddir, dir, "c:\\windows\\system32\\windowspowershell\\v1.0",1);
     will_return_maybe(__wrap_realtime_adddir, 0);
@@ -2684,6 +3257,7 @@ static void test_fim_scan_db_full_double_scan(void **state) {
 
 static void test_fim_scan_db_full_not_double_scan(void **state) {
     char expanded_dirs[10][OS_SIZE_1024];
+    wchar_t w_pat[6][OS_SIZE_1024];
     char directories[6][OS_SIZE_256] = {
         "%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
         "%WINDIR%",
@@ -2726,9 +3300,7 @@ static void test_fim_scan_db_full_not_double_scan(void **state) {
         expect_string(__wrap_HasFilesystem, path, expanded_dirs[i]);
         will_return(__wrap_HasFilesystem, 0);
 
-        will_return(__wrap_opendir, 1);
-        will_return(__wrap_readdir, NULL);
-        will_return(__wrap_closedir, 0);
+        expect_win_empty_dir(expanded_dirs[i], w_pat[i], OS_SIZE_1024);
     }
 
     expect_string_count(__wrap_realtime_adddir, dir, "c:\\windows\\system32\\windowspowershell\\v1.0",1);
@@ -2749,6 +3321,7 @@ static void test_fim_scan_db_full_not_double_scan(void **state) {
 
 static void test_fim_scan_no_limit(void **state) {
     char expanded_dirs[10][OS_SIZE_1024];
+    wchar_t w_pat[6][OS_SIZE_1024];
     char directories[6][OS_SIZE_256] = {
         "%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup",
         "%WINDIR%",
@@ -2790,9 +3363,7 @@ static void test_fim_scan_no_limit(void **state) {
         expect_string(__wrap_HasFilesystem, path, expanded_dirs[i]);
         will_return(__wrap_HasFilesystem, 0);
 
-        will_return(__wrap_opendir, 1);
-        will_return(__wrap_readdir, NULL);
-        will_return(__wrap_closedir, 0);
+        expect_win_empty_dir(expanded_dirs[i], w_pat[i], OS_SIZE_1024);
     }
     expect_string_count(__wrap_realtime_adddir, dir, "c:\\windows\\system32\\windowspowershell\\v1.0",1);
     will_return_maybe(__wrap_realtime_adddir, 0);
@@ -2805,6 +3376,194 @@ static void test_fim_scan_no_limit(void **state) {
     fim_scan();
 }
 
+static void test_fim_checker_event_through_link(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+    char root[OS_SIZE_256];
+    char path[OS_SIZE_256];
+    char pattern[OS_SIZE_256];
+    char debug_msg[OS_SIZE_512];
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    if (!ExpandEnvironmentStrings("%WINDIR%\\System32\\drivers\\etc", root, sizeof(root))) {
+        fail();
+    }
+
+    str_lowercase(root);
+    snprintf(path, sizeof(path), "%s\\lnk", root);
+    snprintf(debug_msg, sizeof(debug_msg),
+             "(6383): Skipping '%s': junctions and symbolic links are not followed.", path);
+
+    // A junction made in a monitored directory is reported by realtime: it is checked, and not followed.
+    expect_w_win_path_has_link(path, strlen(root), 1);
+    expect_string(__wrap__mdebug2, formatted_msg, debug_msg);
+
+    // What was stored for the path, or below it, before it became a link is reported as deleted.
+    expect_string(__wrap_fim_db_get_path, file_path, path);
+    will_return(__wrap_fim_db_get_path, FIMDB_ERR);
+    snprintf(pattern, sizeof(pattern), "%s\\%%", path);
+    expect_fim_db_file_pattern_search(pattern, FIMDB_OK);
+
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+
+    assert_int_equal(evt_data.type, FIM_DELETE);
+}
+
+static void test_fim_checker_event_through_link_report_changes(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+    char root[OS_SIZE_256];
+    char path[OS_SIZE_256];
+    char pattern[OS_SIZE_256];
+    char debug_msg[OS_SIZE_512];
+
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+
+    ((directory_t *)OSList_GetDataFromIndex(syscheck.directories, 3))->options |= CHECK_SEECHANGES;
+
+    if (!ExpandEnvironmentStrings("%WINDIR%\\System32\\drivers\\etc", root, sizeof(root))) {
+        fail();
+    }
+
+    str_lowercase(root);
+    snprintf(path, sizeof(path), "%s\\data", root);
+    snprintf(debug_msg, sizeof(debug_msg),
+             "(6383): Skipping '%s': junctions and symbolic links are not followed.", path);
+
+    // A directory replaced by a junction: it and what was stored below it are reported as deleted.
+    expect_w_win_path_has_link(path, strlen(root), 1);
+    expect_string(__wrap__mdebug2, formatted_msg, debug_msg);
+    expect_string(__wrap_fim_db_get_path, file_path, path);
+    will_return(__wrap_fim_db_get_path, FIMDB_OK);
+    snprintf(pattern, sizeof(pattern), "%s\\%%", path);
+    expect_fim_db_file_pattern_search(pattern, FIMDB_OK);
+
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+
+    ((directory_t *)OSList_GetDataFromIndex(syscheck.directories, 3))->options &= ~CHECK_SEECHANGES;
+}
+
+static void test_fim_checker_event_through_link_mode_inactive(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+    char root[OS_SIZE_256];
+    char path[OS_SIZE_256];
+
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+
+    directory_t *configuration = OSList_GetDataFromIndex(syscheck.directories, 3);
+    const int saved_options = configuration->options;
+
+    // Realtime is configured but not active, as when it fell back to scheduled scans.
+    configuration->options &= ~REALTIME_ACTIVE;
+
+    if (!ExpandEnvironmentStrings("%WINDIR%\\System32\\drivers\\etc", root, sizeof(root))) {
+        fail();
+    }
+
+    str_lowercase(root);
+    snprintf(path, sizeof(path), "%s\\data", root);
+
+    // The event no longer matches the active mode, so it is dropped before the link check: no delete alerts.
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+
+    configuration->options = saved_options;
+}
+
+static void test_fim_checker_event_link_check_failed(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+    char root[OS_SIZE_256];
+    char path[OS_SIZE_256];
+    char warn_msg[OS_SIZE_512];
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    if (!ExpandEnvironmentStrings("%WINDIR%\\System32\\drivers\\etc", root, sizeof(root))) {
+        fail();
+    }
+
+    str_lowercase(root);
+    snprintf(path, sizeof(path), "%s\\private", root);
+    snprintf(warn_msg, sizeof(warn_msg),
+             "(6988): The change to '%s' was not processed: it could not be checked for junctions or symbolic links "
+             "(13): 'Permission denied'. The next scheduled scan checks it.",
+             path);
+
+    // A path that cannot be checked is skipped, with a warning, without touching what is stored for it.
+    time_t saved_time = time_mock_value;
+    expect_w_win_path_has_link_error(path, strlen(root), EACCES);
+    time_mock_value = 100000;
+    expect_string(__wrap__mwarn, formatted_msg, warn_msg);
+
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+
+    // Within a minute, the same warning goes to debug level.
+    expect_w_win_path_has_link_error(path, strlen(root), EACCES);
+    time_mock_value = 100030;
+    expect_string(__wrap__mdebug1, formatted_msg, warn_msg);
+
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+    time_mock_value = saved_time;
+    errno = 0;
+}
+
+static void test_fim_checker_event_missing_dir(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+    char root[OS_SIZE_256];
+    char path[OS_SIZE_256];
+
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+
+    directory_t *configuration = OSList_GetDataFromIndex(syscheck.directories, 3);
+    const int saved_recursion_level = configuration->recursion_level;
+
+    if (!ExpandEnvironmentStrings("%WINDIR%\\System32\\drivers\\etc", root, sizeof(root))) {
+        fail();
+    }
+
+    str_lowercase(root);
+    snprintf(path, sizeof(path), "%s\\gone\\file.txt", root);
+
+    // A directory on the way is missing: the stored entry is reported as deleted without looking the path up, as
+    // the directory could be created as a link meanwhile.
+    expect_w_win_path_has_link(path, strlen(root), 2);
+    expect_string(__wrap_fim_db_get_path, file_path, path);
+    will_return(__wrap_fim_db_get_path, FIMDB_OK);
+
+    configuration->recursion_level = 2;
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+    configuration->recursion_level = saved_recursion_level;
+
+    assert_int_equal(evt_data.type, FIM_DELETE);
+}
+
+#endif
+
+#ifndef TEST_WINAGENT
+static void test_fim_checker_unsupported_path(void **state) {
+    const char * PATH = "Unsupported\xFF\x02";
+    expect_string(__wrap__mwarn, formatted_msg, "(6955): Ignoring file 'Unsupported\xFF\x02' due to unsupported name (non-UTF8).");
+
+    fim_checker(PATH, NULL, NULL, NULL, NULL);
+}
 #endif
 
 /* fim_check_db_state */
@@ -3114,10 +3873,21 @@ static void test_fim_directory(void **state) {
 
     strcpy(fim_data->entry->d_name, "test");
 
+#ifdef TEST_WINAGENT
+    expect_memory(wrap_FindFirstFile, lpFileName, L"test\\*", (wcslen(L"test\\*") + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, "test");
+    will_return(wrap_FindFirstFile, FILE_ATTRIBUTE_NORMAL);
+    will_return(wrap_FindFirstFile, (HANDLE)1);
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, NULL);
+    will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
+#else
     will_return(__wrap_opendir, 1);
     will_return(__wrap_readdir, fim_data->entry);
     will_return(__wrap_readdir, NULL);
     will_return(__wrap_closedir, 0);
+#endif
 
 #ifndef TEST_WINAGENT
     expect_string(__wrap__mdebug2, formatted_msg, "(6319): No configuration found for (file):'test/test'");
@@ -3130,6 +3900,322 @@ static void test_fim_directory(void **state) {
     assert_int_equal(ret, 0);
 }
 
+#ifdef TEST_WINAGENT
+// Regression test for issue #34878: an entry whose name has characters outside
+// the process ANSI code page (Turkish) must be enumerated wide and reported as
+// UTF-8, lowercasing ASCII only and preserving the non-ASCII bytes.
+static void test_fim_directory_non_ascii_name(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    int ret;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    expect_memory(wrap_FindFirstFile, lpFileName, L"test\\*", (wcslen(L"test\\*") + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, "A" "\xc4\x9e" ".txt");   // "AĞ.txt" in UTF-8 (Ğ = U+011E, uppercase)
+    will_return(wrap_FindFirstFile, FILE_ATTRIBUTE_NORMAL);
+    will_return(wrap_FindFirstFile, (HANDLE)1);
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, NULL);
+    will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
+
+    // 'A' is lowercased to 'a' (ASCII); the non-ASCII uppercase 'Ğ' (0xc4 0x9e) is
+    // preserved byte for byte. A Unicode case fold (the removed LCMapStringW) would
+    // lowercase it to 'ğ', so this assertion fails if that regression returns.
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6319): No configuration found for (file):'test\\a" "\xc4\x9e" ".txt'");
+
+    ret = fim_directory("test", &evt_data, NULL, NULL, NULL);
+    assert_int_equal(ret, 0);
+}
+
+#ifndef IO_REPARSE_TAG_MOUNT_POINT
+#define IO_REPARSE_TAG_MOUNT_POINT 0xA0000003L
+#endif
+#ifndef IO_REPARSE_TAG_SYMLINK
+#define IO_REPARSE_TAG_SYMLINK 0xA000000CL
+#endif
+#ifndef IO_REPARSE_TAG_CLOUD
+#define IO_REPARSE_TAG_CLOUD 0x9000001AL
+#endif
+
+static void expect_find_next_entry(const char *name, DWORD attrs, DWORD tag) {
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, name);
+    will_return(wrap_FindNextFile, attrs);
+    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) {
+        will_return(wrap_FindNextFile, tag);
+    }
+    will_return(wrap_FindNextFile, (BOOL)1);
+}
+
+static void test_fim_directory_link_not_followed(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    int ret;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    expect_memory(wrap_FindFirstFile, lpFileName, L"test\\*", (wcslen(L"test\\*") + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, "LNK");
+    will_return(wrap_FindFirstFile, FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+    will_return(wrap_FindFirstFile, IO_REPARSE_TAG_MOUNT_POINT);
+    will_return(wrap_FindFirstFile, (HANDLE)1);
+    expect_find_next_entry("link.txt", FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK);
+    expect_find_next_entry("cloud.txt", FILE_ATTRIBUTE_ARCHIVE | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_CLOUD);
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, NULL);
+    will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
+
+    // The junction and the symbolic link are not walked into; the cloud placeholder is.
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6383): Skipping 'test\\lnk': junctions and symbolic links are not followed.");
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6383): Skipping 'test\\link.txt': junctions and symbolic links are not followed.");
+    expect_string(__wrap__mdebug2, formatted_msg, "(6319): No configuration found for (file):'test\\cloud.txt'");
+
+    ret = fim_directory("test", &evt_data, NULL, NULL, NULL);
+    assert_int_equal(ret, 0);
+}
+
+static void expect_listing(const wchar_t *pattern, const char *first, DWORD attributes) {
+    expect_memory(wrap_FindFirstFile, lpFileName, pattern, (wcslen(pattern) + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, first);
+    will_return(wrap_FindFirstFile, attributes);
+    will_return(wrap_FindFirstFile, (HANDLE)1);
+}
+
+static void expect_listing_end(void) {
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, NULL);
+    will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
+}
+
+static void test_fim_directory_checked(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Once the listing is open, the path below the monitored directory is checked again and the identity of the
+    // directory itself is taken, then it is listed. "." and ".." are not checked against it.
+    expect_listing(L"c:\\mon\\a\\sub\\*", ".", FILE_ATTRIBUTE_DIRECTORY);
+    expect_w_win_path_has_link("c:\\mon\\a\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id("c:\\mon\\a\\sub", 7, false);
+    expect_find_next_entry("..", FILE_ATTRIBUTE_DIRECTORY, 0);
+    expect_listing_end();
+
+    ret = fim_directory("c:\\mon\\a\\sub", &evt_data, &configuration, NULL, NULL);
+    assert_int_equal(ret, 0);
+}
+
+static void test_fim_directory_became_link(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Replaced by a junction, or turned into one in place, after its parent was listed: the listing may be the
+    // junction's target, so it is dropped before any entry is read.
+    expect_listing(L"c:\\mon\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 1);
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6383): Skipping 'c:\\mon\\sub': junctions and symbolic links are not followed.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, 0);
+}
+
+static void test_fim_directory_moved(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // A directory above it is gone, and could be created again as a link: the listing is dropped before any entry
+    // is read.
+    expect_listing(L"c:\\mon\\a\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\a\\sub", strlen("c:\\mon"), 2);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6384): Directory 'c:\\mon\\a\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
+
+    ret = fim_directory("c:\\mon\\a\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, OS_INVALID);
+}
+
+static void test_fim_directory_moved_before_id(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Gone between the check and the lookup of its identity.
+    expect_listing(L"c:\\mon\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id_error("c:\\mon\\sub", ENOENT);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6384): Directory 'c:\\mon\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, OS_INVALID);
+
+    // Replaced by a file.
+    expect_listing(L"c:\\mon\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id_error("c:\\mon\\sub", ENOTDIR);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6384): Directory 'c:\\mon\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, OS_INVALID);
+    errno = 0;
+}
+
+static void test_fim_directory_id_failed(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Its identity cannot be taken: skipped as one that cannot be checked.
+    expect_listing(L"c:\\mon\\sub\\*", "file.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id_error("c:\\mon\\sub", EACCES);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "(6986): Directory 'c:\\mon\\sub' was not scanned: it could not be checked for junctions or "
+                  "symbolic links (13): 'Permission denied'.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, OS_INVALID);
+    errno = 0;
+}
+
+static void test_fim_directory_replaced_while_listed(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Before each entry, the path must still lead to the directory being listed. Here it does for the first entry,
+    // and not for the second one (renamed, with a junction created at its path): the listing stops there.
+    expect_listing(L"c:\\mon\\sub\\*", ".", FILE_ATTRIBUTE_DIRECTORY);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id("c:\\mon\\sub", 7, false);
+    expect_find_next_entry("j", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT);
+    expect_w_win_dir_id("c:\\mon\\sub", 7, false);
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6383): Skipping 'c:\\mon\\sub\\j': junctions and symbolic links are not followed.");
+    expect_find_next_entry("entry.txt", FILE_ATTRIBUTE_NORMAL, 0);
+    expect_w_win_dir_id("c:\\mon\\sub", 8, false);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6384): Directory 'c:\\mon\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, 0);
+}
+
+static void test_fim_directory_converted_while_listed(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // Emptied and turned into a junction in place: the same directory, now with a reparse point.
+    expect_listing(L"c:\\mon\\sub\\*", "entry.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link("c:\\mon\\sub", strlen("c:\\mon"), 0);
+    expect_w_win_dir_id("c:\\mon\\sub", 7, false);
+    expect_w_win_dir_id("c:\\mon\\sub", 7, true);
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "(6384): Directory 'c:\\mon\\sub' was moved or replaced: its remaining entries are not "
+                  "checked.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, 0);
+}
+
+static void test_fim_directory_third_party_dir_tag(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // A directory with a third-party reparse tag is not walked into, even without the name surrogate bit.
+    expect_listing(L"c:\\mon\\*", ".", FILE_ATTRIBUTE_DIRECTORY);
+    expect_find_next_entry("filter", FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, 0x00001234);
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6383): Skipping 'c:\\mon\\filter': junctions and symbolic links are not followed.");
+    expect_listing_end();
+
+    ret = fim_directory("c:\\mon", &evt_data, &configuration, NULL, NULL);
+    assert_int_equal(ret, 0);
+}
+
+static void test_fim_directory_check_failed(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    expect_listing(L"c:\\mon\\sub\\*", "file.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link_error("c:\\mon\\sub", strlen("c:\\mon"), EACCES);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "(6986): Directory 'c:\\mon\\sub' was not scanned: it could not be checked for junctions or "
+                  "symbolic links (13): 'Permission denied'.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, NULL, NULL);
+    assert_int_equal(ret, OS_INVALID);
+    errno = 0;
+}
+
+static void test_fim_directory_check_failed_scan(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // During a scan too: its entries are not synced, so the scan reports them as deleted, as for a directory it
+    // cannot open.
+    expect_listing(L"c:\\mon\\sub\\*", "file.txt", FILE_ATTRIBUTE_NORMAL);
+    expect_w_win_path_has_link_error("c:\\mon\\sub", strlen("c:\\mon"), EACCES);
+    expect_string(__wrap__mwarn, formatted_msg,
+                  "(6986): Directory 'c:\\mon\\sub' was not scanned: it could not be checked for junctions or "
+                  "symbolic links (13): 'Permission denied'.");
+
+    ret = fim_directory("c:\\mon\\sub", &evt_data, &configuration, (TXN_HANDLE)1, NULL);
+    assert_int_equal(ret, OS_INVALID);
+    errno = 0;
+}
+
+static void test_fim_directory_root_not_checked(void **state) {
+    (void) state;
+    event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
+    directory_t configuration = { .path = "c:\\mon" };
+    int ret;
+
+    // The monitored directory itself may be a link.
+    expect_listing(L"c:\\mon\\*", ".", FILE_ATTRIBUTE_DIRECTORY);
+    expect_listing_end();
+
+    ret = fim_directory("c:\\mon", &evt_data, &configuration, NULL, NULL);
+    assert_int_equal(ret, 0);
+}
+#endif
+
 static void test_fim_directory_ignore(void **state) {
     fim_data_t *fim_data = *state;
     event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true, .type = FIM_MODIFICATION };
@@ -3137,10 +4223,21 @@ static void test_fim_directory_ignore(void **state) {
 
     strcpy(fim_data->entry->d_name, ".");
 
+#ifdef TEST_WINAGENT
+    expect_memory(wrap_FindFirstFile, lpFileName, L".\\*", (wcslen(L".\\*") + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, ".");
+    will_return(wrap_FindFirstFile, FILE_ATTRIBUTE_NORMAL);
+    will_return(wrap_FindFirstFile, (HANDLE)1);
+    expect_value(wrap_FindNextFile, hFindFile, (HANDLE)1);
+    will_return(wrap_FindNextFile, NULL);
+    will_return(wrap_FindNextFile, (BOOL)0);
+    will_return(wrap_FindNextFile, ERROR_NO_MORE_FILES);
+#else
     will_return(__wrap_opendir, 1);
     will_return(__wrap_readdir, fim_data->entry);
     will_return(__wrap_readdir, NULL);
     will_return(__wrap_closedir, 0);
+#endif
 
     ret = fim_directory(".", &evt_data, NULL, NULL, NULL);
 
@@ -3160,7 +4257,15 @@ static void test_fim_directory_nodir(void **state) {
 static void test_fim_directory_opendir_error(void **state) {
     int ret;
 
+#ifdef TEST_WINAGENT
+    expect_memory(wrap_FindFirstFile, lpFileName, L"test\\*", (wcslen(L"test\\*") + 1) * sizeof(wchar_t));
+    will_return(wrap_FindFirstFile, NULL);
+    will_return(wrap_FindFirstFile, INVALID_HANDLE_VALUE);
+    will_return(wrap_FindFirstFile, ERROR_ACCESS_DENIED);
+    will_return(__wrap_win_strerror, "Permission denied");
+#else
     will_return(__wrap_opendir, 0);
+#endif
 
     expect_string(__wrap__mwarn, formatted_msg, "(6922): Cannot open 'test': Permission denied");
 
@@ -3556,6 +4661,117 @@ void test_fim_process_missing_entry(void **state){
 #endif
 }
 
+#ifdef TEST_WINAGENT
+typedef struct {
+    OSList *saved_directories;
+    directory_t *mon;
+} link_entry_data_t;
+
+static void ignore_list_lock_calls(void) {
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+}
+
+// Monitors "c:\mon" alone. The teardown puts the configured directories back, also when the test fails.
+static int setup_link_entry_directories(void **state) {
+    link_entry_data_t *data = calloc(1, sizeof(link_entry_data_t));
+    OSList *directories;
+
+    if (data == NULL) {
+        return -1;
+    }
+
+    ignore_list_lock_calls();
+
+    directories = OSList_Create();
+    if (directories == NULL) {
+        free(data);
+        return -1;
+    }
+    OSList_SetFreeDataPointer(directories, (void (*)(void *))free_directory);
+
+    data->mon = fim_create_directory("c:\\mon", 0, NULL, 512, NULL, 1024, 0);
+    OSList_InsertData(directories, NULL, data->mon);
+
+    data->saved_directories = syscheck.directories;
+    syscheck.directories = directories;
+
+    *state = data;
+    return 0;
+}
+
+static int teardown_link_entry_directories(void **state) {
+    link_entry_data_t *data = *state;
+
+    ignore_list_lock_calls();
+
+    OSList_Destroy(syscheck.directories);
+    syscheck.directories = data->saved_directories;
+    free(data);
+    *state = NULL;
+
+    return 0;
+}
+
+static void test_fim_db_remove_link_entry(void **state) {
+    link_entry_data_t *data = *state;
+    event_data_t evt_data = { .mode = FIM_REALTIME, .report_event = true, .type = FIM_DELETE };
+    char *file = "c:\\mon\\j\\file";
+    callback_ctx ctx = { .event = &evt_data, .config = data->mon, .path = "c:\\mon\\j" };
+
+    ignore_list_lock_calls();
+
+    // An entry of the same monitored directory is reported as deleted.
+    expect_string(__wrap_fim_db_get_path, file_path, file);
+    will_return(__wrap_fim_db_get_path, FIMDB_OK);
+
+    fim_db_remove_link_entry(file, &ctx);
+}
+
+static void test_fim_db_remove_link_entry_case(void **state) {
+    link_entry_data_t *data = *state;
+    event_data_t evt_data = { .mode = FIM_REALTIME, .report_event = true, .type = FIM_DELETE };
+    char *file = "c:\\mon\\j\\file";
+    callback_ctx ctx = { .event = &evt_data, .config = data->mon, .path = "C:\\Mon\\J" };
+
+    ignore_list_lock_calls();
+
+    // Windows paths compare without case.
+    expect_string(__wrap_fim_db_get_path, file_path, file);
+    will_return(__wrap_fim_db_get_path, FIMDB_OK);
+
+    fim_db_remove_link_entry(file, &ctx);
+}
+
+static void test_fim_db_remove_link_entry_similar_name(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .report_event = true, .type = FIM_DELETE };
+    directory_t mon = { .path = "c:\\mon" };
+    callback_ctx ctx = { .event = &evt_data, .config = &mon, .path = "c:\\mon\\my_dir" };
+
+    // A name that only starts with the link's one is not below it. The search does not return it; the callback
+    // does not report it either.
+    fim_db_remove_link_entry("c:\\mon\\my_dirx\\file.txt", &ctx);
+}
+
+static void test_fim_db_remove_link_entry_nested_config(void **state) {
+    link_entry_data_t *data = *state;
+    event_data_t evt_data = { .mode = FIM_REALTIME, .report_event = true, .type = FIM_DELETE };
+    callback_ctx ctx = { .event = &evt_data, .config = data->mon, .path = "c:\\mon\\j" };
+
+    ignore_list_lock_calls();
+
+    // The teardown frees it with the list.
+    directory_t *nested = fim_create_directory("c:\\mon\\j\\sub", 0, NULL, 512, NULL, 1024, 0);
+    OSList_InsertData(syscheck.directories, NULL, nested);
+
+    // A directory configured on its own behind the link keeps its entries: nothing is looked up or reported.
+    fim_db_remove_link_entry("c:\\mon\\j\\sub\\file", &ctx);
+}
+#endif
+
 void test_fim_diff_folder_size(void **state) {
     (void) state;
     char *diff_local;
@@ -3745,6 +4961,73 @@ static void test_transaction_callback_add(void **state) {
     data->txn_context->entry = NULL;
 }
 
+// Regression test for #38522: fim_file()'s non-transactional path (realtime/whodata) now wires a
+// real pending_sync_updates list into the callback_ctx it hands to transaction_callback (it used to
+// leave the field NULL, so the INSERTED branch below silently skipped queuing the sync flag update
+// and the row stayed at sync=0 forever). This asserts the queuing itself, given a non-NULL list.
+static void test_transaction_callback_add_queues_sync_flag_update(void **state) {
+    txn_data_t *data = (txn_data_t *) *state;
+#ifndef TEST_WINAGENT
+    char *path = "/etc/a_test_file.txt";
+#else
+    char *path = "c:\\windows\\a_test_file.txt";
+#endif
+
+    callback_ctx *txn_context = data->txn_context;
+    fim_entry entry = {.type = FIM_TYPE_FILE, .file_entry.path = path, .file_entry.data=&DEFAULT_FILE_DATA};
+    cJSON *result = cJSON_Parse("{\"attributes\":\"\",\"checksum\":\"d0e2e27875639745261c5d1365eb6c9fb7319247\",\"device\":64768,\"gid\":0,\"group_\":\"root\",\"hash_md5\":\"d41d8cd98f00b204e9800998ecf8427e\",\"hash_sha1\":\"da39a3ee5e6b4b0d3255bfef95601890afd80709\",\"hash_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"inode\":\"801978\",\"mtime\":1645001030,\"path\":\"/etc/a_test_file.txt\",\"permissions\":\"rw-r--r--\",\"size\":0,\"uid\":0,\"owner\":\"root\",\"version\":1}");
+
+    txn_context->entry = &entry;
+    data->dbsync_event = result;
+
+    OSList *pending_sync_updates = OSList_Create();
+    assert_non_null(pending_sync_updates);
+    OSList_SetFreeDataPointer(pending_sync_updates, free_pending_sync_item);
+    txn_context->pending_sync_updates = pending_sync_updates;
+
+#ifndef TEST_WINAGENT // The order of the functions is different between windows an linux
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+#else
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+#endif
+
+    expect_function_call(__wrap_send_syscheck_msg);
+    will_return(__wrap_validate_and_persist_fim_event, true);
+#ifndef TEST_WINAGENT
+    expect_string(__wrap__mdebug2, formatted_msg, "INSERTED: file_limit=0 (unlimited), sync_flag=1, path=/etc/a_test_file.txt");
+    expect_string(__wrap__mdebug2, formatted_msg, "Added item to pending sync list: /etc/a_test_file.txt (version: 1, sync: 1)");
+#else
+    expect_string(__wrap__mdebug2, formatted_msg, "INSERTED: file_limit=0 (unlimited), sync_flag=1, path=c:\\windows\\a_test_file.txt");
+    expect_string(__wrap__mdebug2, formatted_msg, "Added item to pending sync list: c:\\windows\\a_test_file.txt (version: 1, sync: 1)");
+#endif
+
+    transaction_callback(INSERTED, result, txn_context);
+
+    int items_found = 0;
+    OSListNode *node_it;
+    OSList_foreach(node_it, pending_sync_updates) {
+        pending_sync_item_t *item = (pending_sync_item_t *)node_it->data;
+        assert_non_null(item);
+        assert_int_equal(item->sync_value, 1);
+        assert_non_null(item->json);
+        assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(item->json, "path")), path);
+        items_found++;
+    }
+    assert_int_equal(items_found, 1);
+
+    OSList_Destroy(pending_sync_updates);
+    txn_context->pending_sync_updates = NULL;
+    data->txn_context->entry = NULL;
+}
+
 static void test_transaction_callback_modify(void **state) {
     txn_data_t *data = (txn_data_t *) *state;
 #ifndef TEST_WINAGENT
@@ -3782,6 +5065,78 @@ static void test_transaction_callback_modify(void **state) {
     transaction_callback(MODIFIED, result, txn_context);
     assert_int_equal(txn_context->event->type, FIM_MODIFICATION);
 
+    data->txn_context->entry = NULL;
+}
+
+// Regression test for #38522: the MODIFIED branch's promotion path ("old" row has sync=0 and
+// there's room under file_limit) reads txn_context->pending_sync_updates the same way INSERTED
+// does. Before the fix, fim_file()'s non-transactional (realtime/whodata) path left that field
+// NULL, so this promotion was silently skipped there too, not just the INSERTED case. This
+// asserts the queuing given a non-NULL list, mirroring test_transaction_callback_add_queues_sync_flag_update.
+static void test_transaction_callback_modify_promotes_pending_sync_update(void **state) {
+    txn_data_t *data = (txn_data_t *) *state;
+#ifndef TEST_WINAGENT
+    char *path = "/etc/a_test_file.txt";
+#else
+    char *path = "c:\\windows\\a_test_file.txt";
+#endif
+    callback_ctx *txn_context = data->txn_context;
+    fim_entry entry = {.type = FIM_TYPE_FILE, .file_entry.path = path, .file_entry.data=&DEFAULT_FILE_DATA};
+    txn_context->entry = &entry;
+
+    cJSON *result = cJSON_Parse("{\"new\":{\"checksum\":\"cfdd740677ed8b250e93081e72b4d97b1c846fdc\",\"hash_md5\":\"d73b04b0e696b0945283defa3eee4538\",\"hash_sha1\":\"e7509a8c032f3bc2a8df1df476f8ef03436185fa\",\"hash_sha256\":\"8cd07f3a5ff98f2a78cfc366c13fb123eb8d29c1ca37c79df190425d5b9e424d\",\"mtime\":1645001693,\"path\":\"/etc/a_test_file.txt\",\"size\":11,\"version\":2},\"old\":{\"checksum\":\"d0e2e27875639745261c5d1365eb6c9fb7319247\",\"hash_md5\":\"d41d8cd98f00b204e9800998ecf8427e\",\"hash_sha1\":\"da39a3ee5e6b4b0d3255bfef95601890afd80709\",\"hash_sha256\":\"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\",\"mtime\":1645001030,\"path\":\"/etc/a_test_file.txt\",\"size\":0,\"sync\":0,\"version\":1}}");
+    data->dbsync_event = result;
+
+    int original_file_limit = syscheck.file_limit;
+    syscheck.file_limit = 999999; // must be > 0 and > synced_docs_files for the promotion branch to run
+    int original_synced_docs_files = synced_docs_files;
+
+    OSList *pending_sync_updates = OSList_Create();
+    assert_non_null(pending_sync_updates);
+    OSList_SetFreeDataPointer(pending_sync_updates, free_pending_sync_item);
+    txn_context->pending_sync_updates = pending_sync_updates;
+
+#ifndef TEST_WINAGENT
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+#else
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+#endif
+
+    expect_function_call(__wrap_send_syscheck_msg);
+    will_return(__wrap_validate_and_persist_fim_event, true);
+#ifndef TEST_WINAGENT
+    expect_string(__wrap__mdebug2, formatted_msg, "Added item to pending sync list: /etc/a_test_file.txt (version: 2, sync: 1)");
+#else
+    expect_string(__wrap__mdebug2, formatted_msg, "Added item to pending sync list: c:\\windows\\a_test_file.txt (version: 2, sync: 1)");
+#endif
+
+    transaction_callback(MODIFIED, result, txn_context);
+    assert_int_equal(txn_context->event->type, FIM_MODIFICATION);
+
+    int items_found = 0;
+    OSListNode *node_it;
+    OSList_foreach(node_it, pending_sync_updates) {
+        pending_sync_item_t *item = (pending_sync_item_t *)node_it->data;
+        assert_non_null(item);
+        assert_int_equal(item->sync_value, 1);
+        assert_non_null(item->json);
+        assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(item->json, "path")), path);
+        items_found++;
+    }
+    assert_int_equal(items_found, 1);
+
+    OSList_Destroy(pending_sync_updates);
+    txn_context->pending_sync_updates = NULL;
+    syscheck.file_limit = original_file_limit;
+    synced_docs_files = original_synced_docs_files;
     data->txn_context->entry = NULL;
 }
 
@@ -4133,10 +5488,12 @@ void test_fim_db_remove_entry(void **state){
 
 void test_fim_db_process_missing_entry(void **state){
     fim_data_t* fim_data = (fim_data_t*) *state;
-    fim_data->fentry->file_entry.path = "mock_path";
+    // The event path is checked, not the stored entry's path, which comes back in the ANSI code page on Windows.
+    fim_data->fentry->file_entry.path = "ansi_path";
     directory_t config;
     callback_ctx get_data;
     get_data.config = &config;
+    get_data.path = "mock_path";
 
     #ifndef TEST_WINAGENT
         expect_function_call_any(__wrap_pthread_rwlock_wrlock);
@@ -4219,6 +5576,49 @@ static void test_fim_attributes_json_inode_number(void **state) {
 
 /* Same fix, "changed/old" path: numeric inode must become a string in
  * old_attributes and "file.inode" must be reported as a changed field. */
+static void test_fim_calculate_dbsync_difference_mtime_not_converted(void **state) {
+    (void)state;
+    directory_t configuration = { .options = CHECK_MTIME };
+    cJSON* old_data = cJSON_CreateObject();
+    cJSON* old_attributes = cJSON_CreateObject();
+    cJSON* changed_attributes = cJSON_CreateArray();
+
+    cJSON_AddNumberToObject(old_data, "mtime", (double)UNCONVERTIBLE_MTIME);
+
+    expect_string(__wrap__mdebug2, formatted_msg,
+                  "(6385): The modification time '" UNCONVERTIBLE_MTIME_STR "' cannot be written as a date, so it is not sent.");
+
+    fim_calculate_dbsync_difference(&configuration, old_data, changed_attributes, old_attributes);
+
+    // Still listed as changed, so the modified event is not dropped.
+    assert_int_equal(cJSON_GetArraySize(changed_attributes), 1);
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetArrayItem(changed_attributes, 0)), "file.mtime");
+    assert_null(cJSON_GetObjectItem(old_attributes, "mtime"));
+
+    cJSON_Delete(old_data);
+    cJSON_Delete(old_attributes);
+    cJSON_Delete(changed_attributes);
+}
+
+static void test_fim_calculate_dbsync_difference_mtime_null(void **state) {
+    (void)state;
+    directory_t configuration = { .options = CHECK_MTIME };
+    cJSON* old_data = cJSON_CreateObject();
+    cJSON* old_attributes = cJSON_CreateObject();
+    cJSON* changed_attributes = cJSON_CreateArray();
+
+    cJSON_AddNullToObject(old_data, "mtime");
+
+    fim_calculate_dbsync_difference(&configuration, old_data, changed_attributes, old_attributes);
+
+    assert_int_equal(cJSON_GetArraySize(changed_attributes), 0);
+    assert_null(cJSON_GetObjectItem(old_attributes, "mtime"));
+
+    cJSON_Delete(old_data);
+    cJSON_Delete(old_attributes);
+    cJSON_Delete(changed_attributes);
+}
+
 static void test_fim_calculate_dbsync_difference_inode_number(void **state) {
     (void) state;
     directory_t configuration = { .options = CHECK_INODE };
@@ -4245,12 +5645,60 @@ static void test_fim_calculate_dbsync_difference_inode_number(void **state) {
     cJSON_Delete(changed_attributes);
 }
 
+/* Sizes >= 2 GiB must not be clamped to INT_MAX (cJSON valueint) in the deleted event attributes. */
+static void test_fim_attributes_json_size_above_int_max(void **state) {
+    (void) state;
+    directory_t configuration = { .options = CHECK_SIZE };
+    const char *sizes[] = { "{\"size\":2147483648}", "{\"size\":3221225472}" };
+    const uint64_t expected[] = { 2147483648ULL, 3221225472ULL };
+
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        cJSON *dbsync_event = cJSON_Parse(sizes[i]);
+        cJSON *attributes = fim_attributes_json(dbsync_event, NULL, &configuration);
+
+        assert_non_null(attributes);
+        cJSON *size = cJSON_GetObjectItem(attributes, "size");
+        assert_non_null(size);
+        assert_int_equal((uint64_t) cJSON_GetNumberValue(size), expected[i]);
+
+        cJSON_Delete(dbsync_event);
+        cJSON_Delete(attributes);
+    }
+}
+
+/* Sizes >= 2 GiB must not be clamped to INT_MAX (cJSON valueint) in the previous size of modified events. */
+static void test_fim_calculate_dbsync_difference_size_above_int_max(void **state) {
+    (void) state;
+    directory_t configuration = { .options = CHECK_SIZE };
+    const char *sizes[] = { "{\"size\":2147483648}", "{\"size\":3221225472}" };
+    const uint64_t expected[] = { 2147483648ULL, 3221225472ULL };
+
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+        cJSON *changed_data_json = cJSON_Parse(sizes[i]);
+        cJSON *old_attributes = cJSON_CreateObject();
+        cJSON *changed_attributes = cJSON_CreateArray();
+
+        fim_calculate_dbsync_difference(&configuration, changed_data_json, changed_attributes, old_attributes);
+
+        assert_int_equal(cJSON_GetArraySize(changed_attributes), 1);
+        assert_string_equal(cJSON_GetArrayItem(changed_attributes, 0)->valuestring, "file.size");
+        cJSON *size = cJSON_GetObjectItem(old_attributes, "size");
+        assert_non_null(size);
+        assert_int_equal((uint64_t) cJSON_GetNumberValue(size), expected[i]);
+
+        cJSON_Delete(changed_data_json);
+        cJSON_Delete(old_attributes);
+        cJSON_Delete(changed_attributes);
+    }
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         /* fim_attributes_json */
         cmocka_unit_test_teardown(test_fim_attributes_json, teardown_delete_json),
         cmocka_unit_test_setup_teardown(test_dbsync_attributes_json, setup_json_event_attributes, teardown_json_event_attributes),
         cmocka_unit_test(test_fim_attributes_json_inode_number),
+        cmocka_unit_test(test_fim_attributes_json_size_above_int_max),
 
         /* fim_audit_json */
         cmocka_unit_test_teardown(test_fim_audit_json, teardown_delete_json),
@@ -4279,8 +5727,18 @@ int main(void) {
         /* init_fim_data_entry */
         cmocka_unit_test(test_init_fim_data_entry),
 
+        /* reconcile_failed_paths_with_pending_sync (#38608) */
+        cmocka_unit_test(test_reconcile_failed_paths_with_pending_sync_no_overlap),
+        cmocka_unit_test(test_reconcile_failed_paths_with_pending_sync_removes_match_and_compensates),
+        cmocka_unit_test(test_reconcile_failed_paths_with_pending_sync_match_with_sync_value_zero),
+        cmocka_unit_test(test_reconcile_failed_paths_with_pending_sync_multiple_items_partial_match),
+        cmocka_unit_test(test_reconcile_failed_paths_with_pending_sync_empty_lists_are_noop),
+
         /* fim_file */
         cmocka_unit_test(test_fim_file_add),
+        cmocka_unit_test_setup_teardown(test_fim_file_add_queues_sync_flag_update_end_to_end,
+                                        setup_fim_file_add_queues_sync_flag_update_end_to_end,
+                                        teardown_fim_file_add_queues_sync_flag_update_end_to_end),
         cmocka_unit_test_setup_teardown(test_fim_file_modify, setup_fim_entry, teardown_fim_entry),
         cmocka_unit_test_setup_teardown(test_fim_file_modify_transaction, setup_fim_entry, teardown_fim_entry),
 
@@ -4293,6 +5751,16 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_scan_db_full_not_double_scan, setup_fim_not_double_scan,
                                         teardown_fim_not_double_scan),
         cmocka_unit_test_setup_teardown(test_fim_scan_no_limit, setup_file_limit, teardown_file_limit),
+
+#ifndef TEST_WINAGENT
+        cmocka_unit_test(test_fim_checker_unsupported_path),
+#else
+        cmocka_unit_test(test_fim_checker_event_through_link),
+        cmocka_unit_test(test_fim_checker_event_through_link_report_changes),
+        cmocka_unit_test(test_fim_checker_event_through_link_mode_inactive),
+        cmocka_unit_test(test_fim_checker_event_link_check_failed),
+        cmocka_unit_test(test_fim_checker_event_missing_dir),
+#endif
 
         /* fim_check_db_state */
         cmocka_unit_test(test_fim_check_db_state_normal_to_empty),
@@ -4328,6 +5796,10 @@ int main(void) {
         /* fim_checker */
         cmocka_unit_test(test_fim_checker_scheduled_configuration_directory_error),
         cmocka_unit_test(test_fim_checker_not_scheduled_configuration_directory_error),
+#ifdef TEST_WINAGENT
+        cmocka_unit_test(test_fim_checker_recycle_bin),
+        cmocka_unit_test(test_fim_checker_recycle_bin_prefix_folder),
+#endif
         cmocka_unit_test(test_fim_checker_over_max_recursion_level),
         cmocka_unit_test(test_fim_checker_deleted_file),
         cmocka_unit_test_setup_teardown(test_fim_checker_deleted_file_enoent, setup_fim_entry, teardown_fim_entry),
@@ -4341,10 +5813,28 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_checker_fim_directory, setup_struct_dirent, teardown_struct_dirent),
 #ifndef TEST_WINAGENT
         cmocka_unit_test_setup_teardown(test_fim_checker_fim_directory_on_max_recursion_level, setup_struct_dirent, teardown_struct_dirent),
+#else
+        cmocka_unit_test(test_fim_checker_whodata_scan_sacl_file),
+        cmocka_unit_test(test_fim_checker_whodata_scan_sacl_directory),
 #endif
 
         /* fim_directory */
         cmocka_unit_test_setup_teardown(test_fim_directory, setup_struct_dirent, teardown_struct_dirent),
+#ifdef TEST_WINAGENT
+        cmocka_unit_test(test_fim_directory_non_ascii_name),
+        cmocka_unit_test(test_fim_directory_link_not_followed),
+        cmocka_unit_test(test_fim_directory_checked),
+        cmocka_unit_test(test_fim_directory_became_link),
+        cmocka_unit_test(test_fim_directory_moved),
+        cmocka_unit_test(test_fim_directory_moved_before_id),
+        cmocka_unit_test(test_fim_directory_id_failed),
+        cmocka_unit_test(test_fim_directory_replaced_while_listed),
+        cmocka_unit_test(test_fim_directory_converted_while_listed),
+        cmocka_unit_test(test_fim_directory_third_party_dir_tag),
+        cmocka_unit_test(test_fim_directory_check_failed),
+        cmocka_unit_test(test_fim_directory_check_failed_scan),
+        cmocka_unit_test(test_fim_directory_root_not_checked),
+#endif
         cmocka_unit_test_setup_teardown(test_fim_directory_ignore, setup_struct_dirent, teardown_struct_dirent),
         cmocka_unit_test(test_fim_directory_nodir),
         cmocka_unit_test(test_fim_directory_opendir_error),
@@ -4371,12 +5861,22 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_fim_process_missing_entry_whodata_disabled, setup_fim_data, teardown_fim_data),
         cmocka_unit_test_setup_teardown(test_fim_process_missing_entry, setup_fim_entry, teardown_fim_entry),
 
+#ifdef TEST_WINAGENT
+        /* fim_db_remove_link_entry */
+        cmocka_unit_test_setup_teardown(test_fim_db_remove_link_entry, setup_link_entry_directories, teardown_link_entry_directories),
+        cmocka_unit_test_setup_teardown(test_fim_db_remove_link_entry_nested_config, setup_link_entry_directories, teardown_link_entry_directories),
+        cmocka_unit_test(test_fim_db_remove_link_entry_similar_name),
+        cmocka_unit_test_setup_teardown(test_fim_db_remove_link_entry_case, setup_link_entry_directories, teardown_link_entry_directories),
+#endif
+
         /* fim_diff_folder_size */
         cmocka_unit_test(test_fim_diff_folder_size),
 
         /* transaction_callback */
         cmocka_unit_test_setup_teardown(test_transaction_callback_add, setup_transaction_callback, teardown_transaction_callback),
+        cmocka_unit_test_setup_teardown(test_transaction_callback_add_queues_sync_flag_update, setup_transaction_callback, teardown_transaction_callback),
         cmocka_unit_test_setup_teardown(test_transaction_callback_modify, setup_transaction_callback, teardown_transaction_callback),
+        cmocka_unit_test_setup_teardown(test_transaction_callback_modify_promotes_pending_sync_update, setup_transaction_callback, teardown_transaction_callback),
         cmocka_unit_test_setup_teardown(test_transaction_callback_modify_empty_changed_attributes, setup_transaction_callback, teardown_transaction_callback),
         cmocka_unit_test_setup_teardown(test_transaction_callback_modify_report_changes, setup_transaction_callback, teardown_transaction_callback),
         cmocka_unit_test_setup_teardown(test_transaction_callback_delete, setup_transaction_callback, teardown_transaction_callback),
@@ -4387,10 +5887,13 @@ int main(void) {
         /* fim_calculate_dbsync_difference */
         cmocka_unit_test(test_fim_calculate_dbsync_difference),
         cmocka_unit_test(test_fim_calculate_dbsync_difference_no_changed_data),
+        cmocka_unit_test(test_fim_calculate_dbsync_difference_mtime_not_converted),
+        cmocka_unit_test(test_fim_calculate_dbsync_difference_mtime_null),
         cmocka_unit_test_setup_teardown(test_create_unix_who_data_events, setup_fim_data, teardown_fim_data),
         cmocka_unit_test_setup_teardown(test_fim_db_remove_entry, setup_fim_entry, teardown_fim_entry),
         cmocka_unit_test_setup_teardown(test_fim_db_process_missing_entry, setup_fim_entry, teardown_fim_entry),
         cmocka_unit_test(test_fim_calculate_dbsync_difference_inode_number),
+        cmocka_unit_test(test_fim_calculate_dbsync_difference_size_above_int_max),
     };
     const struct CMUnitTest fim_regex_tests[] = {
         /* fim_check_ignore */
@@ -4413,6 +5916,11 @@ int main(void) {
         cmocka_unit_test(test_fim_epoch_to_iso8601_known_date),
         cmocka_unit_test(test_fim_epoch_to_iso8601_epoch_zero),
         cmocka_unit_test(test_fim_epoch_to_iso8601_buffer_too_small),
+        cmocka_unit_test(test_fim_add_mtime_json_converted),
+        cmocka_unit_test(test_fim_add_mtime_json_not_converted),
+        cmocka_unit_test(test_fim_add_mtime_json_item_number),
+        cmocka_unit_test(test_fim_add_mtime_json_item_string),
+        cmocka_unit_test(test_fim_add_mtime_json_item_null),
     };
     int retval;
 

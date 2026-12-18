@@ -13,6 +13,25 @@
 
 /* Active Response */
 #define AR_SERVER_AGENT "(1306): Invalid agent ID. Use location=server to run AR on the manager."
+#define AR_REPEATED_FULL "(1308): Tracking the maximum of %d repeated offenders. New offenders get the base timeout until older entries expire."
+
+/* Agent */
+#define AG_SSL_NONE_IGNORES_ANCHOR "(4122): <ssl><verification_mode> is 'none' and the trust anchor '%s' is " \
+                                   "present: TLS verification stays disabled, as configured, and the anchor is " \
+                                   "not used. Remove <verification_mode>none</verification_mode> to verify " \
+                                   "against it."
+#define AG_SSL_DELIVERED_CA_PENDING "(4126): TLS verification is disabled: there is no trust anchor at '%s', " \
+                                    "but a CA delivered by the manager during a remote upgrade is waiting at " \
+                                    "'%s' and was never installed (logs/upgrade.log says why; usually the " \
+                                    "'openssl' command is missing). Stop the agent and run 'wazuh-agent-auth " \
+                                    "--certs-only' with an enrollment token to install the anchor."
+#define AG_SSL_NONE_NO_ANCHOR "(4129): TLS verification is disabled: <ssl><verification_mode> is not set and " \
+                              "there is no readable trust anchor at '%s', so the manager's certificate is not " \
+                              "checked. Run 'wazuh-agent-auth --certs-only' with an enrollment token to install " \
+                              "the anchor, or set <verification_mode>none</verification_mode> if this is intended."
+#define AG_SSL_NONE_TOKEN_ENROLL_VERIFIED "(4127): <ssl><verification_mode> is 'none', but that only applies once the " \
+                                          "agent is enrolled: token enrollment still verifies the manager's " \
+                                          "certificate against the enrollment token's CA."
 
 /* File integrity monitoring warning messages*/
 #define FIM_WARN_ACCESS                         "(6900): Accessing  '%s': [(%d) - (%s)]"
@@ -77,8 +96,23 @@
 #define FIM_ERROR_EBPF_HEALTHCHECK              "(6959): The eBPF healthcheck has failed. Switching all whodata eBPF configuration to audit."
 #define FIM_WARN_INODE_WRONG_TYPE               "(6960): Inode field received with a wrong type, it must be a string."
 #define FIM_WARN_SYMLINK_NOFOLLOW               "(6961): Configured path '%s' is a symbolic link to '%s'. Without 'follow_symbolic_link' enabled, only the symlink itself will be monitored, not the directory contents. Consider monitoring '%s' directly or enabling 'follow_symbolic_link'."
+#define FIM_WARN_REG_WILDCARD_LIMIT             "(6962): Registry wildcard '%s' matches more than %d keys. New keys over the limit are not monitored."
+#define FIM_WARN_REG_WILDCARD_LIST              "(6963): Could not list every key matching the registry wildcard '%s'. Its monitored keys are kept until they are removed."
+#define FIM_WARN_REG_WILDCARD_ROOT              "(6964): Registry wildcard '%s' does not start with a supported root key. It is not monitored."
+#define FIM_WARN_WHODATA_PROVIDER_UNSUPPORTED   "(6967): The whodata 'provider' option is only available on Linux. Ignoring it."
+#define FIM_WARN_EBPF_DIRS_MAP_FULL             "(6984): eBPF monitored directories map is full. Some whodata events will be lost."
+#define FIM_WARN_DIFF_PENDING_FULL              "(6985): Too many report_changes scratch folders could not be removed. '%s' will be removed at the next restart."
+#define FIM_WARN_DIR_NOT_CHECKED                "(6986): Directory '%s' was not scanned: it could not be checked for junctions or symbolic links (%d): '%s'."
+#define FIM_WARN_DIFF_SOURCE_REFUSED            "(6987): The stored copy of '%s' was removed: the file cannot be opened as a monitored file is, so its content changes are not reported."
+#define FIM_WARN_EVENT_NOT_CHECKED              "(6988): The change to '%s' was not processed: it could not be checked for junctions or symbolic links (%d): '%s'. The next scheduled scan checks it."
+#define FIM_WARN_AUDIT_PLUGIN_OPEN              "(6990): Could not open the Audit plugin configuration file '%s' to check its permissions: %s (%d). Who-data is not affected."
+#define FIM_WARN_AUDIT_PLUGIN_STAT              "(6991): Could not check the permissions of the Audit plugin configuration file '%s': %s (%d). Who-data is not affected."
+#define FIM_WARN_AUDIT_PLUGIN_CHOWN             "(6992): Could not set the owner of the Audit plugin configuration file '%s' to root:root: %s (%d). Who-data is not affected."
+#define FIM_WARN_AUDIT_PLUGIN_CHMOD             "(6993): Could not set the mode of the Audit plugin configuration file '%s' to %04o: %s (%d). Who-data is not affected."
 
-/* Monitord warning messages */
+/* Log rotation warning messages. Unused -- no emitter on either product -- and kept only because
+ * the codes are published. Rotation itself lives in shared/src/log_rotate.c.
+ */
 #define ROTATE_LOG_LONG_PATH                    "(7500): The path of the rotated log is too long."
 #define ROTATE_JSON_LONG_PATH                   "(7501): The path of the rotated json is too long."
 #define COMPRESSED_LOG_LONG_PATH                "(7502): The path of the compressed log is too long."
@@ -127,6 +161,7 @@
 #define LOGCOLLECTOR_JOURNAL_CONFG_EMPTY_FILTER_EXPR  "(8020): The expression for the journal filter cannot be empty."
 #define LOGCOLLECTOR_JOURNAL_CONFG_FILTER_EXP_FAIL    "(8021): Error compiling the PCRE2 expression '%s' for field '%s' in journal filter."
 #define LOGCOLLECTOR_JOURNAL_CONFG_DISABLE_FILTER    "(8022): The filters of the journald log will be disabled in the merge, because one of the configuration does not have filters."
+#define LOGCOLLECTOR_STATUS_PARSE_FAIL "(8023): Could not parse the last read positions in '%s'. Files will be read from their end."
 
 /* Remoted */
 #define REMOTED_NET_PROTOCOL_ERROR              "(9000): Error getting protocol. Default value (%s) will be used."

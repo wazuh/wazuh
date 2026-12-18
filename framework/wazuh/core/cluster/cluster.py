@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -9,7 +9,7 @@ import logging
 import os.path
 import shutil
 import zlib
-from asyncio import wait_for
+from asyncio import get_running_loop, wait_for
 from collections import defaultdict
 from functools import partial
 from operator import eq
@@ -20,18 +20,11 @@ from jsonschema import ValidationError, validate, validators
 from wazuh import WazuhError, WazuhException, WazuhInternalError
 from wazuh.core import common
 from wazuh.core.cluster.utils import (
-    AGENT_CHUNK_SIZE,
-    AGENT_RECONNECTION_STABILITY_TIME,
-    AGENT_RECONNECTION_TIME,
-    FREQUENCY,
-    HAPROXY_HELPER,
-    HAPROXY_PORT,
-    HAPROXY_PROTOCOL,
-    IMBALANCE_TOLERANCE,
-    REMOVE_DISCONNECTED_NODE_AFTER,
     get_cluster_items,
+    local_path,
     read_config,
     safe_join,
+    wire_path,
 )
 from wazuh.core.InputValidator import InputValidator
 from wazuh.core.utils import blake2b, get_date_from_timestamp, get_utc_now, mkdir_with_mode
@@ -44,45 +37,9 @@ PATH_SEP = '|//@@//|'
 MIN_PORT = 1024
 MAX_PORT = 65535
 
-HAPROXY_HELPER_SCHEMA = {
-    'type': 'object',
-    'properties': {
-        HAPROXY_PORT: {'type': 'integer', 'minimum': MIN_PORT, 'maximum': MAX_PORT},
-        HAPROXY_PROTOCOL: {'type': 'string', 'enum': ['http', 'https']},
-        FREQUENCY: {'type': 'integer', 'minimum': 10},
-        AGENT_RECONNECTION_STABILITY_TIME: {'type': 'integer', 'minimum': 10},
-        AGENT_CHUNK_SIZE: {'type': 'integer', 'minimum': 100},
-        AGENT_RECONNECTION_TIME: {'type': 'integer', 'minimum': 0},
-        IMBALANCE_TOLERANCE: {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 1},
-        REMOVE_DISCONNECTED_NODE_AFTER: {'type': 'integer', 'minimum': 0},
-    },
-}
-
 #
 # Cluster
 #
-
-def validate_haproxy_helper_config(config: dict):
-    """Validate the values of the give HAProxy helper configuration.
-
-    Parameters
-    ----------
-    config : dict
-        Configuration to validate.
-
-    Raises
-    ------
-    WazuhError(3004)
-        If there any invalid value.
-    """
-    try:
-        validate(config, HAPROXY_HELPER_SCHEMA, cls=validators.Draft202012Validator)
-    except ValidationError as error:
-        raise WazuhError(
-            3004,
-            f'Invalid value for {error.path.pop()}. {error.message}'
-        )
-
 
 def check_cluster_config(config):
     """Verify that cluster configuration is correct.
@@ -134,8 +91,6 @@ def check_cluster_config(config):
     if len(invalid_elements) != 0:
         raise WazuhError(3004, f"Invalid elements in node fields: {', '.join(invalid_elements)}.")
 
-    validate_haproxy_helper_config(config.get(HAPROXY_HELPER, {}))
-
 
 def get_node():
     """Get dict with current active node information.
@@ -152,11 +107,64 @@ def get_node():
     data["cluster"] = config_cluster["name"]
     data["type"] = config_cluster["node_type"]
 
+    global _known_node
+    _known_node = dict(data)
+
     return data
+
+
+# What get_node() answered the last time the configuration could be read.
+_known_node = None
+
+
+def get_known_node() -> dict:
+    """Get the node information, as last read when the configuration cannot be read now.
+
+    A node keeps the name and role it started with until it restarts, whatever happens to its configuration file
+    meanwhile. What must keep working while the file is invalid (telling which node a permission is checked
+    against, so that the file can be repaired) asks here.
+
+    Raises
+    ------
+    WazuhError(3006)
+        The configuration cannot be read and never was in this process.
+
+    Returns
+    -------
+    dict
+        Dict containing current node_name, node_type and cluster_name.
+    """
+    try:
+        return get_node()
+    except WazuhError:
+        if _known_node is None:
+            raise
+        return dict(_known_node)
 
 #
 # Files
 #
+
+
+def is_excluded(filename: str, excluded_files: list, excluded_extensions: list) -> bool:
+    """Check whether a file name is excluded from the cluster synchronization.
+
+    Parameters
+    ----------
+    filename : str
+        File name without directory.
+    excluded_files : list
+        File names excluded from the synchronization.
+    excluded_extensions : list
+        File extensions excluded from the synchronization.
+
+    Returns
+    -------
+    bool
+        True if the file is excluded.
+    """
+    return filename in excluded_files or filename.endswith(tuple(excluded_extensions))
+
 
 def walk_dir(dirname, recursive, files, excluded_files, excluded_extensions, get_cluster_item_key, previous_status=None,
              get_hash=True):
@@ -193,7 +201,7 @@ def walk_dir(dirname, recursive, files, excluded_files, excluded_extensions, get
         previous_status = {}
     walk_files = {}
     result_logs = {'debug': defaultdict(list), 'error': defaultdict(list)}
-    full_dirname = path.join(common.WAZUH_PATH, dirname)
+    full_dirname = local_path(dirname)
     # Get list of all files and directories inside 'full_dirname'.
     try:
         for root_, _, files_ in walk(full_dirname, topdown=True):
@@ -201,12 +209,12 @@ def walk_dir(dirname, recursive, files, excluded_files, excluded_extensions, get
             if recursive or root_ == full_dirname:
                 for file_ in files_:
                     # If file is inside 'excluded_files' or file extension is inside 'excluded_extensions', skip over.
-                    if file_ in excluded_files or any([file_.endswith(ext) for ext in excluded_extensions]):
+                    if is_excluded(file_, excluded_files, excluded_extensions):
                         continue
                     try:
                         #  If 'all' files have been requested or entry is in the specified files list.
                         if files == ['all'] or file_ in files:
-                            relative_file_path = path.join(path.relpath(root_, common.WAZUH_PATH), file_)
+                            relative_file_path = path.join(wire_path(root_), file_)
                             abs_file_path = path.join(root_, file_)
                             file_mod_time = path.getmtime(abs_file_path)
                             try:
@@ -358,11 +366,11 @@ def compress_files(name, list_path, cluster_control_json=None, max_zip_size=None
                 continue
 
             try:
-                with open(path.join(common.WAZUH_PATH, file), 'rb') as rf:
+                with open(local_path(file), 'rb') as rf:
                     new_file = rf.read()
                     if len(new_file) > max_zip_size:
                         result_logs['warning'][file].append(f'File too large to be synced: '
-                                                            f'{path.join(common.WAZUH_PATH, file)}')
+                                                            f'{local_path(file)}')
                         update_cluster_control(file, cluster_control_json)
                         continue
                     # Compress the content of each file and surrounds it with separators.
@@ -412,7 +420,51 @@ async def async_decompress_files(zip_path, ko_files_name="files_metadata.json"):
     zip_dir : str
         Full path to unzipped directory.
     """
-    return decompress_files(zip_path, ko_files_name)
+    # In a thread: an archive may hold up to `max_zip_size` and the event loop serves every other node meanwhile.
+    return await get_running_loop().run_in_executor(None, decompress_files, zip_path, ko_files_name)
+
+
+def decompress_to_file(content, full_path, max_size):
+    """Decompress a single archive member to disk, bounding the decompressed size.
+
+    The compressed content is decompressed in fixed-size chunks that are written to disk
+    as they are produced, so the peak memory usage is limited to one chunk regardless of
+    the decompressed size. This prevents a peer-supplied member from forcing the whole
+    decompressed payload to be materialised in memory at once. If the decompressed output
+    exceeds 'max_size', or the compressed stream is truncated or corrupted, an exception is
+    raised; the partial output is cleaned up by the caller.
+
+    Parameters
+    ----------
+    content : bytes
+        Compressed content of the archive member.
+    full_path : str
+        Destination path where the decompressed content is written.
+    max_size : int
+        Maximum allowed decompressed size, in bytes.
+
+    Returns
+    -------
+    int
+        Number of decompressed bytes written.
+    """
+    decompressor = zlib.decompressobj()
+    chunk_size = 1024 * 1024  # 1 MiB
+    total = 0
+    with open(full_path, 'wb') as f:
+        chunk = decompressor.decompress(content, chunk_size)
+        while chunk:
+            total += len(chunk)
+            if total > max_size:
+                raise WazuhInternalError(3053)
+            f.write(chunk)
+            chunk = decompressor.decompress(decompressor.unconsumed_tail, chunk_size)
+        # A complete zlib stream sets 'eof' after its trailing checksum is validated.
+        # Reject truncated or corrupted members, mirroring the check zlib.decompress() does.
+        if not decompressor.eof:
+            raise zlib.error('Error -5 while decompressing data: incomplete or truncated stream')
+
+    return total
 
 
 def decompress_files(compress_path, ko_files_name="files_metadata.json"):
@@ -439,6 +491,8 @@ def decompress_files(compress_path, ko_files_name="files_metadata.json"):
     compressed_data = b''
     window_size = 1024 * 1024 * 10  # 10 MiB
     decompress_dir = compress_path + 'dir'
+    max_zip_size = get_cluster_items()['intervals']['communication']['max_zip_size']
+    total_decompressed = 0
 
     try:
         mkdir_with_mode(decompress_dir)
@@ -454,7 +508,6 @@ def decompress_files(compress_path, ko_files_name="files_metadata.json"):
 
                 for file in files:
                     filepath, content = file.split(PATH_SEP.encode(), 1)
-                    content = zlib.decompress(content)
                     full_path = safe_join(decompress_dir, filepath.decode())
                     if not os.path.exists(os.path.dirname(full_path)):
                         try:
@@ -462,8 +515,10 @@ def decompress_files(compress_path, ko_files_name="files_metadata.json"):
                         except OSError as exc:  # Guard against race condition
                             if exc.errno != errno.EEXIST:
                                 raise
-                    with open(full_path, 'wb') as f:
-                        f.write(content)
+                    # Bound the aggregate decompressed size across all members, not just per
+                    # member, so an archive cannot exceed max_zip_size by stacking entries.
+                    total_decompressed += decompress_to_file(content, full_path,
+                                                             max_zip_size - total_decompressed)
 
                 if not new_data:
                     break
@@ -573,11 +628,47 @@ def clean_up(node_name=""):
 
     Optionally, it cleans all temporary files of node node_name.
 
+    queue/ and queue/cluster/ are writable by the wazuh-manager account, so any directory on the way may have been
+    replaced by a link. safe_join() only checks the name lexically, so the directory is reached one component at a
+    time below the installation directory without following a link (a link there is refused, not emptied), and its
+    entries are removed through its descriptor: a link inside it is unlinked, never followed.
+
     Parameters
     ----------
     node_name : str
         Name of the node to clean up.
     """
+
+    def open_directory_nofollow(rm_path):
+        """Open rm_path, below the installation directory, without following a link at any component under it.
+
+        Parameters
+        ----------
+        rm_path : str
+            Directory to open, inside common.WAZUH_PATH.
+
+        Returns
+        -------
+        int or None
+            Descriptor of the directory, or None when it does not exist.
+        """
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        components = [c for c in path.relpath(rm_path, common.WAZUH_PATH).split(os.sep) if c not in ('', '.')]
+        dir_fd = os.open(common.WAZUH_PATH, flags)
+        try:
+            for component in components:
+                next_fd = os.open(component, flags | os.O_NOFOLLOW, dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = next_fd
+        except FileNotFoundError:
+            os.close(dir_fd)
+            return None
+        except OSError as e:
+            os.close(dir_fd)
+            if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise WazuhInternalError(3003, extra_message=f"'{rm_path}' is not a directory (a link is not followed)")
+            raise
+        return dir_fd
 
     def remove_directory_contents(local_rm_path):
         """Remove files and directories found in local_rm_path.
@@ -587,22 +678,27 @@ def clean_up(node_name=""):
         local_rm_path : str
             Directory whose content to delete.
         """
-        if not path.exists(local_rm_path):
+        dir_fd = open_directory_nofollow(local_rm_path)
+        if dir_fd is None:
             logger.debug(f"Nothing to remove in '{local_rm_path}'.")
             return
 
-        for f in listdir(local_rm_path):
-            if f == os.path.basename(common.CLUSTERD_SOCKET) or f == os.path.basename(common.AR_BOOKMARK_FILEPATH):
-                continue
-            f_path = path.join(local_rm_path, f)
-            try:
-                if path.isdir(f_path):
-                    shutil.rmtree(f_path)
-                else:
-                    remove(f_path)
-            except Exception as err:
-                logger.error(f"Error removing '{f_path}': '{err}'.")
-                continue
+        try:
+            with os.scandir(dir_fd) as entries:
+                names = [(entry.name, entry.is_dir(follow_symlinks=False)) for entry in entries]
+            for name, is_dir in names:
+                if name == os.path.basename(common.AR_BOOKMARK_FILEPATH):
+                    continue
+                try:
+                    if is_dir:
+                        shutil.rmtree(name, dir_fd=dir_fd)
+                    else:
+                        os.unlink(name, dir_fd=dir_fd)
+                except Exception as err:
+                    logger.error(f"Error removing '{path.join(local_rm_path, name)}': '{err}'.")
+                    continue
+        finally:
+            os.close(dir_fd)
 
     try:
         cluster_base = path.join(common.WAZUH_PATH, 'queue', 'cluster')

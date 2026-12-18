@@ -1,8 +1,7 @@
 /*
  * SQL Schema for global database
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
- * June 30, 2016.
  *
  * This program is a free software, you can redistribute it
  * and/or modify it under the terms of GPLv2.
@@ -17,6 +16,7 @@ CREATE TABLE IF NOT EXISTS agent (
     ip TEXT,
     register_ip TEXT,
     internal_key TEXT,
+    reenroll_secret TEXT,
     os_name TEXT,
     os_version TEXT,
     os_major TEXT,
@@ -25,8 +25,6 @@ CREATE TABLE IF NOT EXISTS agent (
     os_platform TEXT,
     os_arch TEXT,
     version TEXT,
-    merged_sum TEXT,
-    node_name TEXT DEFAULT 'unknown',
     date_add INTEGER NOT NULL,
     last_keepalive INTEGER,
     `group` TEXT DEFAULT 'default',
@@ -35,7 +33,6 @@ CREATE TABLE IF NOT EXISTS agent (
     sync_status TEXT NOT NULL CHECK (sync_status IN ('synced', 'syncreq', 'syncreq_status', 'syncreq_keepalive')) DEFAULT 'synced',
     connection_status TEXT NOT NULL CHECK (connection_status IN ('pending', 'never_connected', 'active', 'disconnected')) DEFAULT 'never_connected',
     disconnection_time INTEGER DEFAULT 0,
-    group_config_status TEXT NOT NULL CHECK (group_config_status IN ('synced', 'not synced')) DEFAULT 'not synced',
     status_code INTEGER DEFAULT 0
 );
 

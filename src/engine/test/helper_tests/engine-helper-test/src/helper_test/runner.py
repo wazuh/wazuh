@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-or-later
 
 import json
 import re
@@ -37,7 +38,7 @@ NAMESPACE = POLICY_NS
 QUEUE = 1
 LOCATION = "[agent-id] (agent-ex) any->SomeModule"
 
-# Fixed UUIDs (valid v4) for decoder and its integration
+# Fixed identifiers for the decoder and its integration (opaque to the Engine; UUIDs only for readability)
 HELPERS_DECODER_UUID = "7a2d5a4b-4e6b-4dcb-8e4a-5c6e0c7a9f11"
 HELPERS_INTEG_UUID   = "e9d1a9c3-8f2b-4a6a-9f4b-2c6d5e7f2b10"
 
@@ -182,7 +183,7 @@ class Evaluator:
         self.field_mapping = ""
         self.should_pass = False
         self.skipped = False
-        self.expected = ""
+        self.expected = None
         self.input = []
 
     def set_id(self, id: int):
@@ -273,7 +274,7 @@ class Evaluator:
         """
         Validate a map helper test case that expects a specific field mapping.
         """
-        if self.expected:
+        if self.expected is not None:
             if self.should_pass:
                 if output[field_mapping] == self.expected:
                     self.create_success_test()
@@ -291,7 +292,7 @@ class Evaluator:
         """
         Validate a transform helper test case that expects a specific field mapping.
         """
-        if self.expected:
+        if self.expected is not None:
             if output[field_mapping] == self.expected:
                 self.create_success_test()
             else:
@@ -759,9 +760,9 @@ def execute_single_run_test(api_client: APIClient, run_test: dict, result_evalua
 
         if result_evaluator.helper_type == "map":
             result_evaluator.tester_run_map(api_client, "_helper")
-        elif result_evaluator.helper_type == "filter":
+        elif result_evaluator.helper_type == "check":
             result_evaluator.tester_run_filter(api_client, "_verification_field")
-        elif result_evaluator.helper_type == "transformation":
+        elif result_evaluator.helper_type == "transform":
             result_evaluator.tester_run_transform(api_client, "_target_field")
         else:
             raise Exception(
@@ -791,9 +792,9 @@ def execute_multiple_run_tests(api_client: APIClient, run_test: dict, result_eva
 
         if result_evaluator.helper_type == "map":
             result_evaluator.tester_run_map(api_client, "_helper")
-        elif result_evaluator.helper_type == "filter":
+        elif result_evaluator.helper_type == "check":
             result_evaluator.tester_run_filter(api_client, "_verification_field")
-        elif result_evaluator.helper_type == "transformation":
+        elif result_evaluator.helper_type == "transform":
             result_evaluator.tester_run_transform(api_client, "_target_field")
         else:
             raise Exception(

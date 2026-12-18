@@ -1,7 +1,6 @@
 /*
  * Wazuh SysCollector
- * Copyright (C) 2015, Wazuh Inc.
- * October 7, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -14,10 +13,14 @@
 #include "stringHelper.h"
 #include "hashHelper.h"
 #include "timeHelper.h"
+#include "wazuhCommon.hpp"
+#include "defer.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <stack>
 #include <set>
+#include <unordered_set>
 #include <chrono>
 #include <thread>
 
@@ -47,13 +50,17 @@ do                                                                      \
         if (!m_stopping.load())                                         \
         {                                                               \
             task();                                                     \
+            m_scanErrors.succeeded(#task);                              \
         }                                                               \
     }                                                                   \
     catch(const std::exception& ex)                                     \
     {                                                                   \
+        const std::string message {ex.what()};                          \
+        /* A repeated error is logged as an error once a day. */        \
+        const auto level {m_scanErrors.failed(#task, message)};         \
         if(m_logFunction)                                               \
         {                                                               \
-            m_logFunction(LOG_ERROR, std::string{ex.what()});           \
+            m_logFunction(level, message);                              \
         }                                                               \
     }                                                                   \
 }while(0)
@@ -93,6 +100,42 @@ constexpr auto QUEUE_SIZE
 constexpr auto SYSCOLLECTOR_FIRST_SYNC_COMPLETED_METADATA_KEY {"first_sync_completed"};
 constexpr auto SYSCOLLECTOR_FIRST_SCAN_COMPLETED_METADATA_KEY {"first_scan_completed"};
 constexpr auto SYSCOLLECTOR_VD_FIRST_SYNC_COMPLETED_METADATA_KEY {"vd_first_sync_completed"};
+// The agent id whose manager-side copy of this inventory is the one first_sync_completed refers
+// to. Absence means "never recorded" and is adopted without resyncing -- which is what keeps an
+// in-place upgrade of an existing fleet from making every agent resync at once. Stored as a
+// number: OS_IsValidID() has already rejected anything but at most 8 digits by the time an id
+// reaches client.keys, so it fits the INTEGER column the table already has.
+constexpr auto SYSCOLLECTOR_SYNCED_AGENT_ID_METADATA_KEY {"synced_agent_id"};
+// The VD lane's own record of the identity it last resent under. Separate from the combined
+// marker above because that one only advances once *both* lanes have landed: a plain table that
+// keeps failing would otherwise keep the whole pass "unfinished" and have the VD inventory
+// cleared and resent on every cycle -- each time as a first scan, which suppresses alerts, so a
+// genuinely new CVE appearing between two of those cycles would never raise one.
+constexpr auto SYSCOLLECTOR_VD_SYNCED_AGENT_ID_METADATA_KEY {"vd_synced_agent_id"};
+// Per plain-lane table, followed by the table name: the agent id the table was last resent under,
+// so a resync cut short by a restart or a failed table resumes with the tables still pending.
+constexpr auto SYSCOLLECTOR_TABLE_SYNCED_AGENT_ID_METADATA_PREFIX {"synced_agent_id:"};
+// Per table, followed by the table name: when the table last completed a scan while its collector
+// was enabled. Its changes are reported only once it has one. first_scan_completed above cannot
+// play this role because it is global: a collector switched off has its table emptied, so when it
+// is switched back on, the scan that refills it inserts every item again while every other table
+// keeps reporting real changes. Cleared together with the table it describes.
+constexpr auto SYSCOLLECTOR_TABLE_SCAN_BASELINE_METADATA_PREFIX {"scan_baseline:"};
+// Whether the VD lane has to be resent as a first scan when it is next enabled. While the lane is
+// disabled the manager keeps no vulnerabilities for this agent, and vd_first_sync_completed alone
+// cannot bring them back without an alert each: the scan that follows re-enabling queues only the
+// rows that changed, so a first-scan session sent from that queue would miss the OS or the packages.
+constexpr auto SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY {"vd_lane_rearm"};
+// Values of SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY.
+// PENDING: the lane was disabled, and its inventory must be requeued and sent as a first scan. It is
+// kept until that session landed.
+constexpr int64_t VD_REARM_NONE {0};
+constexpr int64_t VD_REARM_PENDING {1};
+
+static std::string scanBaselineKey(const std::string& tableName)
+{
+    return std::string(SYSCOLLECTOR_TABLE_SCAN_BASELINE_METADATA_PREFIX) + tableName;
+}
 
 static const std::map<ReturnTypeCallback, std::string> OPERATION_MAP
 {
@@ -154,30 +197,28 @@ static const std::map<std::string, std::string> AGENTD_TO_INDEX_MAP
 
 static void sanitizeJsonValue(nlohmann::json& input)
 {
-    if (input.is_object())
+    if (input.is_structured())
     {
-        for (auto it = input.begin(); it != input.end(); ++it)
+        for (auto& value : input)
         {
-            auto& value = it.value();
-
             sanitizeJsonValue(value);
-        }
-    }
-    else if (input.is_array())
-    {
-        for (auto& item : input)
-        {
-            sanitizeJsonValue(item);
         }
     }
     else if (input.is_string())
     {
-        const std::string& stringValue = input.get_ref<const std::string&>();
+        // Collected strings can hold arbitrary bytes (e.g. a process name set with prctl), and
+        // every later dump() of the item throws on invalid UTF-8.
+        std::string stringValue {Utils::sanitizeUtf8(input.get_ref<const std::string&>())};
+        // dbsync reads TEXT columns back as C strings, so a value with an embedded NUL would be
+        // compared truncated against every new scan and reported as modified each time.
+        std::replace(stringValue.begin(), stringValue.end(), '\0', ' ');
 
         if (stringValue != " ")
         {
-            input = Utils::trim(stringValue);
+            stringValue = Utils::trim(stringValue);
         }
+
+        input = std::move(stringValue);
     }
 }
 
@@ -186,24 +227,101 @@ static std::string getItemChecksum(const nlohmann::json& item)
     const auto content{item.dump()};
     Utils::HashData hash;
     hash.update(content.c_str(), content.size());
-    return Utils::asciiToHex(hash.hash());
+    const auto digest {hash.hash()};
+    return wazuh::hex_encode(digest.data(), digest.size());
 }
 
-// Monotonic counters excluded from dbsync's diff
-// NOTE: dbsync's "ignore" only suppresses the diff/callback when ignored fields
-// are the *only* thing that changed; it also skips persisting their new value in
-// that case (see SQLiteDBEngine::syncTableRowData). These fields will hold whatever
-// value they had at the last scan that also changed a non-ignored field.
-static const std::vector<std::string> HW_IGNORED_FIELDS { "memory_free", "memory_used", "checksum" };
-static const std::vector<std::string> PROCESSES_IGNORED_FIELDS { "utime", "stime", "checksum" };
-static const std::vector<std::string> NET_IFACE_IGNORED_FIELDS
+// Runtime counters that move on their own between scans. They are part of the inventory state, so
+// they are stored and synchronized like any other column, but a scan where only these moved is not
+// a change worth reporting: it is muted on the stateless path. They are also left out of the item
+// checksum, so integrity stays stable while the state document keeps carrying current values.
+static const std::map<std::string, std::vector<std::string>> VOLATILE_FIELDS_BY_TABLE
 {
-    "host_network_egress_packages", "host_network_ingress_packages",
-    "host_network_egress_errors",   "host_network_ingress_errors",
-    "host_network_egress_bytes",    "host_network_ingress_bytes",
-    "host_network_egress_drops",    "host_network_ingress_drops",
-    "checksum"
+    {HW_TABLE, {"memory_free", "memory_used"}},
+    // A package's size is measured by walking its files, so it can come back different, or not
+    // at all, without the package having changed: a file removed mid-walk, an entry cap or a
+    // deadline. Keeping it out of the checksum means such a scan neither reports a change nor
+    // overwrites the stored value, while the state document still carries the latest reading.
+    {PACKAGES_TABLE, {"size"}},
+    {PROCESSES_TABLE, {"utime", "stime"}},
+    {
+        NET_IFACE_TABLE,
+        {
+            "host_network_egress_packages", "host_network_ingress_packages",
+            "host_network_egress_errors",   "host_network_ingress_errors",
+            "host_network_egress_bytes",    "host_network_ingress_bytes",
+            "host_network_egress_drops",    "host_network_ingress_drops"
+        }
+    }
 };
+
+// The columns that identify a package row, in the order the table declares them.
+static const std::vector<std::string> PACKAGE_KEY_FIELDS {"name", "version_", "architecture", "type", "path"};
+
+// A package row's identity as one string, so a stored size can be looked up for the row a scan
+// is about to report. Values are separated by a character that cannot appear in any of them.
+static std::string packageKey(const nlohmann::json& row)
+{
+    std::string key;
+
+    for (const auto& field : PACKAGE_KEY_FIELDS)
+    {
+        const auto it {row.find(field)};
+
+        if (it != row.end() && it->is_string())
+        {
+            key += it->get<std::string>();
+        }
+
+        key += '\x01';
+    }
+
+    return key;
+}
+
+static void eraseVolatileFields(nlohmann::json& item, const std::string& table)
+{
+    for (const auto& field : VOLATILE_FIELDS_BY_TABLE.at(table))
+    {
+        item.erase(field);
+    }
+}
+
+// True when the only columns that moved are the table's volatile counters. dbsync reports "version"
+// as changed on every update and carries "sync" and the primary keys along unchanged, so none of
+// those count as a change here.
+static bool onlyVolatileFieldsChanged(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table)
+{
+    const auto itTable {VOLATILE_FIELDS_BY_TABLE.find(table)};
+
+    if (MODIFIED != result || VOLATILE_FIELDS_BY_TABLE.end() == itTable
+            || !data.contains("old") || !data.contains("new"))
+    {
+        return false;
+    }
+
+    const auto& oldData {data.at("old")};
+    const auto& newData {data.at("new")};
+    const auto& volatileFields {itTable->second};
+    bool anyVolatileChange {false};
+
+    for (const auto& [key, oldValue] : oldData.items())
+    {
+        if ("version" == key || "sync" == key || !newData.contains(key) || newData.at(key) == oldValue)
+        {
+            continue;
+        }
+
+        if (std::find(volatileFields.begin(), volatileFields.end(), key) == volatileFields.end())
+        {
+            return false;
+        }
+
+        anyVolatileChange = true;
+    }
+
+    return anyVolatileChange;
+}
 
 static std::string getItemId(const nlohmann::json& item, const std::vector<std::string>& idFields)
 {
@@ -226,19 +344,8 @@ static std::string getItemId(const nlohmann::json& item, const std::vector<std::
         }
     }
 
-    return Utils::asciiToHex(hash.hash());
-}
-
-static bool isElementDuplicated(const nlohmann::json& input, const std::pair<std::string, std::string>& keyValue)
-{
-    const auto it
-    {
-        std::find_if (input.begin(), input.end(), [&keyValue](const auto & elem)
-        {
-            return elem.at(keyValue.first) == keyValue.second;
-        })
-    };
-    return it != input.end();
+    const auto digest {hash.hash()};
+    return wazuh::hex_encode(digest.data(), digest.size());
 }
 
 void Syscollector::notifyChange(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table)
@@ -246,6 +353,9 @@ void Syscollector::notifyChange(ReturnTypeCallback result, const nlohmann::json&
     if (DB_ERROR == result)
     {
         m_logFunction(LOG_ERROR, data.dump());
+        // The row was not written, so the table is not a complete baseline: the next scan inserts
+        // it again, and it must not be reported as created.
+        m_scanTaskDbError = true;
     }
     else
     {
@@ -348,7 +458,10 @@ void Syscollector::processEvent(ReturnTypeCallback result, const nlohmann::json&
         newData.erase("state");
     }
 
-    if (m_notify)
+    // The state document above is refreshed on every scan so the inventory stays current, but a
+    // scan where only the volatile counters moved is not reported as a change: that noise is what
+    // makes these fields unusable on the stateless path.
+    if (m_notify && tableHasNotifiableBaseline(table) && !onlyVolatileFieldsChanged(result, data, table))
     {
         nlohmann::json stateless;
 
@@ -396,15 +509,6 @@ void Syscollector::updateChanges(const std::string& table,
     input["table"] = table;
     input["data"] = values;
     input["options"]["return_old_data"] = true;
-
-    if (table == HW_TABLE)
-    {
-        input["options"]["ignore"] = HW_IGNORED_FIELDS;
-    }
-    else if (table == NET_IFACE_TABLE)
-    {
-        input["options"]["ignore"] = NET_IFACE_IGNORED_FIELDS;
-    }
 
     txn.syncTxnRow(input);
     txn.getDeletedRows(callback);
@@ -503,6 +607,20 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
                         const bool browserExtensions,
                         const bool notifyOnFirstScan)
 {
+    auto dbSync = std::make_unique<DBSync>(HostType::AGENT, DbEngineType::SQLITE3, dbPath, getCreateStatement(), DbManagement::PERSISTENT,
+                                           UPGRADE_SQL_STATEMENTS);
+
+    // Logged here, with this module's tag: a recreated database is why the next sync resends
+    // the whole inventory.
+    if (const auto recreateReason {dbSync->recreateReason()}; !recreateReason.empty() && logFunction)
+    {
+        logFunction(LOG_WARNING, recreateReason);
+    }
+
+    auto normalizer = std::make_unique<SysNormalizer>(normalizerConfigPath, normalizerType);
+
+    std::unique_lock<std::mutex> lock{m_scan_mutex};
+
     m_spInfo = spInfo;
     m_reportDiffFunction = std::move(reportDiffFunction);
     m_persistDiffFunction = std::move(persistDiffFunction);
@@ -518,16 +636,17 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     m_processes = processes;
     m_hotfixes = hotfixes;
     m_notify = notifyOnFirstScan;
+    m_notifyOnFirstScan = notifyOnFirstScan;
+    m_vdLaneScanCompleted = false;
+    m_vdRearmRequeued = false;
+    m_scanTaskDbError = false;
+    m_tablesWithoutBaseline.clear();
     m_groups = groups;
     m_users = users;
     m_services = services;
     m_browserExtensions = browserExtensions;
-
-    auto dbSync = std::make_unique<DBSync>(HostType::AGENT, DbEngineType::SQLITE3, dbPath, getCreateStatement(), DbManagement::PERSISTENT);
-    auto normalizer = std::make_unique<SysNormalizer>(normalizerConfigPath, normalizerType);
-
-    std::unique_lock<std::mutex> lock{m_scan_mutex};
     m_stopping = false;
+    m_scanErrors.clear();
 
     m_spDBSync      = std::move(dbSync);
     m_spNormalizer  = std::move(normalizer);
@@ -578,16 +697,15 @@ void Syscollector::start()
         m_spSyncProtocol->reset();
     }
 
+    // Deletes the disabled collectors' data itself once the notification is sent.
     bool notifySuccess = handleNotifyDataClean();
 
     if (notifySuccess)
     {
         if (m_logFunction)
         {
-            m_logFunction(LOG_DEBUG, "Syscollector data clean notification for disabled collectors sent successfully, proceeding to delete data.");
+            m_logFunction(LOG_DEBUG, "Syscollector data clean notification for disabled collectors sent successfully, data deleted.");
         }
-
-        deleteDisableCollectorsData();
     }
     else
     {
@@ -622,6 +740,8 @@ void Syscollector::start()
 #else
         m_logFunction(LOG_WARNING, "Vulnerability Detector synchronization is disabled. OS and packages are required to be enabled.");
 #endif
+
+        holdVDLaneForRearm();
     }
 
     // Try to fetch document limits from agentd before starting syncLoop
@@ -668,7 +788,41 @@ bool Syscollector::handleNotifyDataClean()
     {
         attempt++;
 
-        ret = notifyDisableCollectorsDataClean();
+        {
+            // Same reason as the recovery: this DataClean would reset a running flush's session.
+            // Waits for a flush, a synchronization or a recovery (the sync thread may already be
+            // resending after an agent id change) instead of skipping. Holds the recovery slot for
+            // the attempt, and on success until the disabled collectors' rows are deleted, so a
+            // flush cannot resend them after the DataClean. Released while a failed attempt waits
+            // to retry. A synchronization due meanwhile is skipped, as while a flush sends.
+            std::optional<ScanGuard> recoveryGuard;
+            std::optional<ScanGuard> startupDataCleanGuard;
+
+            if (hasDisabledCollectorsData())
+            {
+                std::unique_lock<std::mutex> lock(m_pauseMutex);
+
+                while ((m_flushInProgress.load() || m_syncing.load() || m_recoveryInProgress.load()) && !m_stopping.load())
+                {
+                    m_pauseCv.wait_for(lock, std::chrono::seconds(1));
+                }
+
+                if (m_stopping.load())
+                {
+                    break;
+                }
+
+                recoveryGuard.emplace(m_recoveryInProgress, m_pauseCv);
+                startupDataCleanGuard.emplace(m_startupDataCleanInProgress, m_pauseCv);
+            }
+
+            ret = notifyDisableCollectorsDataClean();
+
+            if (ret)
+            {
+                deleteDisableCollectorsData();
+            }
+        }
 
         if (ret)
         {
@@ -756,6 +910,28 @@ void Syscollector::quiesce()
 
 void Syscollector::releaseResources()
 {
+    // Exclude the entry points that other threads keep driving while the module tears
+    // down. The scan and sync workers are joined before this runs (see wm_syscollector.c),
+    // but query() is not: wcom's dispatcher is detached and agent-info polls it in-process,
+    // so without this lock a get_first_sync_completed query could be inside
+    // getMetadataValue() dereferencing m_spDBSync while it is reset here (issue #38203).
+    std::unique_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+
+    // Join any in-flight asynchronous flush before the members it uses are reset.
+    // The worker runs executeFlushSync() -> synchronizeModule() on its own thread and
+    // takes no lock, so quiesce()'s waitForFlushToFinish() misses a flush accepted
+    // afterwards (flush() has no m_stopping check). Holding the exclusive lock here also
+    // stops a new flush being accepted, because flush() is only reachable through
+    // query(), which takes the lock shared.
+    //
+    // The controller is joined, not destroyed: it is created once in the constructor of
+    // this singleton, so destroying it would leave the module permanently unable to flush
+    // for the rest of the process lifetime.
+    if (m_asyncFlushController)
+    {
+        m_asyncFlushController->waitForFlushToFinish();
+    }
+
     // Explicitly release all resources to ensure clean state between tests
     // and prevent use-after-free when Syscollector singleton destructs
     // after static dependencies have already been destroyed
@@ -888,11 +1064,9 @@ nlohmann::json Syscollector::ecsSystemData(const nlohmann::json& originalData, b
     setJsonField(ret, originalData, "/host/hostname", "hostname", createFields);
     setJsonField(ret, originalData, "/host/os/build", "os_build", createFields);
     setJsonField(ret, originalData, "/host/os/codename", "os_codename", createFields);
-    setJsonField(ret, originalData, "/host/os/distribution/release", "os_distribution_release", createFields);
+    setJsonField(ret, originalData, "/host/os/display_version", "os_display_version", createFields);
     setJsonField(ret, originalData, "/host/os/full", "os_full", createFields);
-    setJsonField(ret, originalData, "/host/os/kernel/name", "os_kernel_name", createFields);
-    setJsonField(ret, originalData, "/host/os/kernel/release", "os_kernel_release", createFields);
-    setJsonField(ret, originalData, "/host/os/kernel/version", "os_kernel_version", createFields);
+    setJsonField(ret, originalData, "/host/os/kernel", "os_kernel_release", createFields);
     setJsonField(ret, originalData, "/host/os/major", "os_major", createFields);
     setJsonField(ret, originalData, "/host/os/minor", "os_minor", createFields);
     setJsonField(ret, originalData, "/host/os/name", "os_name", createFields);
@@ -938,6 +1112,30 @@ nlohmann::json Syscollector::ecsHardwareData(const nlohmann::json& originalData,
     setJsonField(ret, originalData, "/host/memory/free", "memory_free", createFields);
     setJsonField(ret, originalData, "/host/memory/total", "memory_total", createFields);
     setJsonField(ret, originalData, "/host/memory/used", "memory_used", createFields);
+
+    // Derived field: used over total, as a fraction between 0 and 1 (the schema stores it as a
+    // scaled_float, not a 0-100 percentage). Both operands are already in this document, so it is
+    // computed here instead of being collected and stored. On the delta path originalData holds
+    // only the changed columns, so the key is left out entirely unless both operands are present.
+    if (createFields || (originalData.contains("memory_used") && originalData.contains("memory_total")))
+    {
+        const nlohmann::json::json_pointer pointer("/host/memory/usage");
+        const auto itUsed {originalData.find("memory_used")};
+        const auto itTotal {originalData.find("memory_total")};
+
+        if (itUsed != originalData.end() && itUsed->is_number()
+                && itTotal != originalData.end() && itTotal->is_number()
+                && itTotal->get<double>() > 0.0)
+        {
+            const auto usage {itUsed->get<double>() / itTotal->get<double>()};
+            ret[pointer] = std::clamp(usage, 0.0, 1.0);
+        }
+        else
+        {
+            ret[pointer] = nullptr;
+        }
+    }
+
     setJsonField(ret, originalData, "/host/serial_number", "serial_number", createFields);
 
     return ret;
@@ -964,7 +1162,26 @@ nlohmann::json Syscollector::ecsPackageData(const nlohmann::json& originalData, 
     setJsonField(ret, originalData, "/package/name", "name", createFields);
     setJsonField(ret, originalData, "/package/path", "path", createFields);
     setJsonField(ret, originalData, "/package/priority", "priority", createFields);
-    setJsonField(ret, originalData, "/package/size", "size", createFields);
+
+    // A package never occupies 0 bytes. Collectors store 0 when the size is unknown, because
+    // DBSync cannot hold a NULL for this column without every comparison reporting a false
+    // change, so the sentinel is translated here rather than in the collectors. Same shape as
+    // /host/cpu/speed and the ports /process/pid above.
+    if (createFields || originalData.contains("size"))
+    {
+        const nlohmann::json::json_pointer pointer("/package/size");
+        const auto it {originalData.find("size")};
+
+        if (it != originalData.end() && it->is_number() && it->get<int64_t>() > 0)
+        {
+            ret[pointer] = *it;
+        }
+        else
+        {
+            ret[pointer] = nullptr;
+        }
+    }
+
     setJsonField(ret, originalData, "/package/source", "source", createFields);
     setJsonField(ret, originalData, "/package/type", "type", createFields);
     setJsonField(ret, originalData, "/package/vendor", "vendor", createFields);
@@ -977,7 +1194,7 @@ nlohmann::json Syscollector::ecsProcessesData(const nlohmann::json& originalData
 {
     nlohmann::json ret;
 
-    setJsonFieldArray(ret, originalData, "/process/args", "args", createFields);
+    setJsonFieldArrayFromJsonString(ret, originalData, "/process/args", "args", createFields);
     setJsonField(ret, originalData, "/process/args_count", "args_count", createFields);
     setJsonField(ret, originalData, "/process/command_line", "command_line", createFields);
     setJsonField(ret, originalData, "/process/name", "name", createFields);
@@ -1059,7 +1276,24 @@ nlohmann::json Syscollector::ecsPortData(const nlohmann::json& originalData, boo
     setJsonField(ret, originalData, "/interface/state", "interface_state", createFields);
     setJsonField(ret, originalData, "/network/transport", "network_transport", createFields);
     setJsonField(ret, originalData, "/process/name", "process_name", createFields);
-    setJsonField(ret, originalData, "/process/pid", "process_pid", createFields);
+
+    // process_pid: -1 marks an unresolved owner (see portLinuxWrapper.h); emit null instead of
+    // a value that would look like a real pid.
+    if (createFields || originalData.contains("process_pid"))
+    {
+        const nlohmann::json::json_pointer pointer("/process/pid");
+
+        if (originalData.contains("process_pid") && originalData["process_pid"].is_number() &&
+                originalData["process_pid"].get<int32_t>() != -1)
+        {
+            ret[pointer] = originalData["process_pid"];
+        }
+        else
+        {
+            ret[pointer] = nullptr;
+        }
+    }
+
     setJsonFieldArray(ret, originalData, "/source/ip", "source_ip", createFields);
     setJsonField(ret, originalData, "/source/port", "source_port", createFields);
 
@@ -1286,7 +1520,7 @@ nlohmann::json Syscollector::ecsServicesData(const nlohmann::json& originalData,
     setJsonField(ret, originalData, "/error/log/file/path", "error_log_file_path", createFields);
     setJsonField(ret, originalData, "/file/path", "file_path", createFields);
     setJsonField(ret, originalData, "/log/file/path", "log_file_path", createFields);
-    setJsonFieldArray(ret, originalData, "/process/args", "process_args", createFields);
+    setJsonFieldArrayFromJsonString(ret, originalData, "/process/args", "process_args", createFields);
     setJsonField(ret, originalData, "/process/executable", "process_executable", createFields);
     setJsonField(ret, originalData, "/process/group/name", "process_group_name", createFields);
     setJsonField(ret, originalData, "/process/pid", "process_pid", createFields);
@@ -1306,8 +1540,8 @@ nlohmann::json Syscollector::ecsServicesData(const nlohmann::json& originalData,
     setJsonField(ret, originalData, "/service/restart", "service_restart", createFields);
     setJsonField(ret, originalData, "/service/start_type", "service_start_type", createFields);
     setJsonField(ret, originalData, "/service/starts/on_mount", "service_starts_on_mount", createFields, true);
-    setJsonFieldArray(ret, originalData, "/service/starts/on_not_empty_directory", "service_starts_on_not_empty_directory", createFields);
-    setJsonFieldArray(ret, originalData, "/service/starts/on_path_modified", "service_starts_on_path_modified", createFields);
+    setJsonFieldArrayFromJsonString(ret, originalData, "/service/starts/on_not_empty_directory", "service_starts_on_not_empty_directory", createFields);
+    setJsonFieldArrayFromJsonString(ret, originalData, "/service/starts/on_path_modified", "service_starts_on_path_modified", createFields);
     setJsonField(ret, originalData, "/service/state", "service_state", createFields);
     setJsonField(ret, originalData, "/service/sub_state", "service_sub_state", createFields);
     setJsonField(ret, originalData, "/service/target/address", "service_target_address", createFields);
@@ -1411,8 +1645,7 @@ nlohmann::json Syscollector::getHardwareData()
     sanitizeJsonValue(ret[0]);
 
     auto checksumInput = ret[0];
-    checksumInput.erase("memory_free");
-    checksumInput.erase("memory_used");
+    eraseVolatileFields(checksumInput, HW_TABLE);
     ret[0]["checksum"] = getItemChecksum(checksumInput);
     return ret;
 }
@@ -1432,6 +1665,10 @@ nlohmann::json Syscollector::getOSData()
 {
     nlohmann::json ret;
     ret[0] = m_spInfo->os();
+    // Not sent since host.os.kernel became the release alone. Stored, a change in either (e.g. a
+    // rebuilt kernel with the same release) would report a modified row with nothing new in it.
+    ret[0].erase("os_kernel_name");
+    ret[0].erase("os_kernel_version");
     sanitizeJsonValue(ret[0]);
     ret[0]["checksum"] = getItemChecksum(ret[0]);
     return ret;
@@ -1472,84 +1709,101 @@ nlohmann::json Syscollector::getNetworkData()
         {
             for (const auto& item : itIface.value())
             {
-                // Split the resulting networks data into the specific DB tables
-                // "dbsync_network_iface" table data to update and notify
-                nlohmann::json ifaceTableData {};
-                ifaceTableData["interface_name"]                = item.at("interface_name");
-                ifaceTableData["interface_alias"]               = item.at("interface_alias");
-                ifaceTableData["interface_type"]                = item.at("interface_type");
-                ifaceTableData["interface_state"]               = item.at("interface_state");
-                ifaceTableData["interface_mtu"]                 = item.at("interface_mtu");
-                ifaceTableData["host_mac"]                      = item.at("host_mac");
-                ifaceTableData["host_network_egress_packages"]  = item.at("host_network_egress_packages");
-                ifaceTableData["host_network_ingress_packages"] = item.at("host_network_ingress_packages");
-                ifaceTableData["host_network_egress_errors"]    = item.at("host_network_egress_errors");
-                ifaceTableData["host_network_ingress_errors"]   = item.at("host_network_ingress_errors");
-                ifaceTableData["host_network_egress_bytes"]     = item.at("host_network_egress_bytes");
-                ifaceTableData["host_network_ingress_bytes"]    = item.at("host_network_ingress_bytes");
-                ifaceTableData["host_network_egress_drops"]     = item.at("host_network_egress_drops");
-                ifaceTableData["host_network_ingress_drops"]    = item.at("host_network_ingress_drops");
-
-                auto ifaceChecksumInput = ifaceTableData;
-
-                for (const auto& field : NET_IFACE_IGNORED_FIELDS)
+                // An incomplete interface is skipped so it does not abort the whole network scan.
+                try
                 {
-                    ifaceChecksumInput.erase(field);
-                }
+                    std::vector<nlohmann::json> protoRows;
+                    std::vector<nlohmann::json> addressRows;
 
-                ifaceTableData["checksum"] = getItemChecksum(ifaceChecksumInput);
-                ifaceTableDataList.push_back(std::move(ifaceTableData));
+                    // Split the resulting networks data into the specific DB tables
+                    // "dbsync_network_iface" table data to update and notify
+                    nlohmann::json ifaceTableData {};
+                    ifaceTableData["interface_name"]                = item.at("interface_name");
+                    ifaceTableData["interface_alias"]               = item.at("interface_alias");
+                    ifaceTableData["interface_type"]                = item.at("interface_type");
+                    ifaceTableData["interface_state"]               = item.at("interface_state");
+                    ifaceTableData["interface_mtu"]                 = item.at("interface_mtu");
+                    ifaceTableData["host_mac"]                      = item.at("host_mac");
+                    ifaceTableData["host_network_egress_packages"]  = item.at("host_network_egress_packages");
+                    ifaceTableData["host_network_ingress_packages"] = item.at("host_network_ingress_packages");
+                    ifaceTableData["host_network_egress_errors"]    = item.at("host_network_egress_errors");
+                    ifaceTableData["host_network_ingress_errors"]   = item.at("host_network_ingress_errors");
+                    ifaceTableData["host_network_egress_bytes"]     = item.at("host_network_egress_bytes");
+                    ifaceTableData["host_network_ingress_bytes"]    = item.at("host_network_ingress_bytes");
+                    ifaceTableData["host_network_egress_drops"]     = item.at("host_network_egress_drops");
+                    ifaceTableData["host_network_ingress_drops"]    = item.at("host_network_ingress_drops");
 
-                if (item.find("IPv4") != item.end())
-                {
-                    // "dbsync_network_protocol" table data to update and notify
-                    nlohmann::json protoTableData {};
-                    protoTableData["interface_name"]  = item.at("interface_name");
-                    protoTableData["network_gateway"] = item.at("network_gateway");
-                    protoTableData["network_type"]    = IP_TYPE.at(IPV4);
-                    protoTableData["network_dhcp"]    = item.at("IPv4").begin()->at("network_dhcp");
-                    protoTableData["network_metric"]  = item.at("IPv4").begin()->at("network_metric");
-                    protoTableData["checksum"]        = getItemChecksum(protoTableData);
-                    protoTableDataList.push_back(std::move(protoTableData));
+                    auto ifaceChecksumInput = ifaceTableData;
+                    eraseVolatileFields(ifaceChecksumInput, NET_IFACE_TABLE);
+                    ifaceTableData["checksum"] = getItemChecksum(ifaceChecksumInput);
 
-                    for (auto addressTableData : item.at("IPv4"))
+                    if (item.find("IPv4") != item.end())
                     {
-                        // "dbsync_network_address" table data to update and notify
-                        addressTableData["interface_name"]   = item.at("interface_name");
-                        addressTableData["network_type"] = IPV4;
-                        addressTableData["checksum"]         = getItemChecksum(addressTableData);
-                        // Remove unwanted fields for dbsync_network_address table
-                        addressTableData.erase("network_dhcp");
-                        addressTableData.erase("network_metric");
+                        // "dbsync_network_protocol" table data to update and notify
+                        nlohmann::json protoTableData {};
+                        protoTableData["interface_name"]  = item.at("interface_name");
+                        protoTableData["network_gateway"] = item.at("network_gateway");
+                        protoTableData["network_type"]    = IP_TYPE.at(IPV4);
+                        protoTableData["network_dhcp"]    = item.at("IPv4").begin()->at("network_dhcp");
+                        protoTableData["network_metric"]  = item.at("IPv4").begin()->at("network_metric");
+                        protoTableData["checksum"]        = getItemChecksum(protoTableData);
+                        protoRows.push_back(std::move(protoTableData));
 
-                        addressTableDataList.push_back(std::move(addressTableData));
+                        for (auto addressTableData : item.at("IPv4"))
+                        {
+                            // "dbsync_network_address" table data to update and notify
+                            addressTableData["interface_name"]   = item.at("interface_name");
+                            addressTableData["network_type"] = IPV4;
+                            addressTableData["checksum"]         = getItemChecksum(addressTableData);
+                            // Remove unwanted fields for dbsync_network_address table
+                            addressTableData.erase("network_dhcp");
+                            addressTableData.erase("network_metric");
+
+                            addressRows.push_back(std::move(addressTableData));
+                        }
+                    }
+
+                    if (item.find("IPv6") != item.end())
+                    {
+                        // "dbsync_network_protocol" table data to update and notify
+                        nlohmann::json protoTableData {};
+                        protoTableData["interface_name"]  = item.at("interface_name");
+                        protoTableData["network_gateway"] = item.at("network_gateway6");
+                        protoTableData["network_type"]    = IP_TYPE.at(IPV6);
+                        protoTableData["network_dhcp"]    = item.at("IPv6").begin()->at("network_dhcp");
+                        protoTableData["network_metric"]  = item.at("IPv6").begin()->at("network_metric");
+                        protoTableData["checksum"]        = getItemChecksum(protoTableData);
+                        protoRows.push_back(std::move(protoTableData));
+
+                        for (auto addressTableData : item.at("IPv6"))
+                        {
+                            // "dbsync_network_address" table data to update and notify
+                            addressTableData["interface_name"]   = item.at("interface_name");
+                            addressTableData["network_type"] = IPV6;
+                            addressTableData["checksum"]         = getItemChecksum(addressTableData);
+                            // Remove unwanted fields for dbsync_network_address table
+                            addressTableData.erase("network_dhcp");
+                            addressTableData.erase("network_metric");
+
+                            addressRows.push_back(std::move(addressTableData));
+                        }
+                    }
+
+                    ifaceTableDataList.push_back(std::move(ifaceTableData));
+
+                    for (auto& row : protoRows)
+                    {
+                        protoTableDataList.push_back(std::move(row));
+                    }
+
+                    for (auto& row : addressRows)
+                    {
+                        addressTableDataList.push_back(std::move(row));
                     }
                 }
-
-                if (item.find("IPv6") != item.end())
+                catch (const std::exception& e)
                 {
-                    // "dbsync_network_protocol" table data to update and notify
-                    nlohmann::json protoTableData {};
-                    protoTableData["interface_name"]  = item.at("interface_name");
-                    protoTableData["network_gateway"] = item.at("network_gateway");
-                    protoTableData["network_type"]    = IP_TYPE.at(IPV6);
-                    protoTableData["network_dhcp"]    = item.at("IPv6").begin()->at("network_dhcp");
-                    protoTableData["network_metric"]  = item.at("IPv6").begin()->at("network_metric");
-                    protoTableData["checksum"]        = getItemChecksum(protoTableData);
-                    protoTableDataList.push_back(std::move(protoTableData));
-
-                    for (auto addressTableData : item.at("IPv6"))
-                    {
-                        // "dbsync_network_address" table data to update and notify
-                        addressTableData["interface_name"]   = item.at("interface_name");
-                        addressTableData["network_type"] = IPV6;
-                        addressTableData["checksum"]         = getItemChecksum(addressTableData);
-                        // Remove unwanted fields for dbsync_network_address table
-                        addressTableData.erase("network_dhcp");
-                        addressTableData.erase("network_metric");
-
-                        addressTableDataList.push_back(std::move(addressTableData));
-                    }
+                    m_logFunction(LOG_WARNING, "Skipping network interface with incomplete data (" + std::string{e.what()} + "): " + item.dump());
                 }
             }
 
@@ -1604,6 +1858,52 @@ void Syscollector::scanPackages()
     {
         m_logFunction(LOG_DEBUG_VERBOSE, "Starting packages scan");
 
+        // A scan that cannot measure a package's size leaves the value out, so the stored one is
+        // kept. The record reported to the inventory is built only from what the scan carried,
+        // though, so leaving it out there would report the package as having no size while the
+        // database still holds the real one, and no later scan would correct it. The sizes already
+        // known are therefore read once here and put back into any record that arrives without one.
+        // This runs before the transaction opens: reading the same tables from inside it would be
+        // querying a database that is midway through being written.
+        std::map<std::string, int64_t> knownSizes;
+        {
+            auto sizeQuery = SelectQuery::builder()
+                             .table(PACKAGES_TABLE)
+                             .columnList({"name", "version_", "architecture", "type", "path", "size"})
+                             .build();
+
+            const auto sizeCallback
+            {
+                [&knownSizes](ReturnTypeCallback returnType, const nlohmann::json & row)
+                {
+                    if (SELECTED == returnType)
+                    {
+                        const auto it {row.find("size")};
+
+                        if (it != row.end() && it->is_number())
+                        {
+                            knownSizes[packageKey(row)] = it->get<int64_t>();
+                        }
+                    }
+                }
+            };
+
+            try
+            {
+                m_spDBSync->selectRows(sizeQuery.query(), sizeCallback);
+            }
+            // LCOV_EXCL_START
+            catch (const std::exception& ex)
+            {
+                // Without the stored sizes a package that cannot be measured reports none, which is
+                // the behaviour this guards against, so say so rather than fail the whole scan.
+                m_logFunction(LOG_WARNING,
+                              std::string{"Could not read the stored package sizes: "} + ex.what());
+            }
+
+            // LCOV_EXCL_STOP
+        }
+
         const auto callback
         {
             [this](ReturnTypeCallback result, const nlohmann::json & data)
@@ -1619,12 +1919,15 @@ void Syscollector::scanPackages()
             QUEUE_SIZE,
             callback
         };
-        m_spInfo->packages([this, &txn](nlohmann::json & rawData)
+        m_spInfo->packages([this, &txn, &knownSizes](nlohmann::json & rawData)
         {
             nlohmann::json input;
 
             sanitizeJsonValue(rawData);
-            rawData["checksum"] = getItemChecksum(rawData);
+
+            auto checksumInput = rawData;
+            eraseVolatileFields(checksumInput, PACKAGES_TABLE);
+            rawData["checksum"] = getItemChecksum(checksumInput);
 
             input["table"] = PACKAGES_TABLE;
             m_spNormalizer->normalize("packages", rawData);
@@ -1632,6 +1935,23 @@ void Syscollector::scanPackages()
 
             if (!rawData.empty())
             {
+                // Inside this guard on purpose: removeExcluded empties the row for a package the
+                // configuration excludes, and putting a size into an emptied row would report a
+                // package that should not be reported at all. After normalising, too, because that
+                // is what decides the values the row is stored under, so the identity used for the
+                // lookup has to be the normalised one. Restoring the stored size changes nothing
+                // the database compares, since it is the value already held, but it keeps the
+                // reported record truthful.
+                if (!rawData.contains("size"))
+                {
+                    const auto known {knownSizes.find(packageKey(rawData))};
+
+                    if (known != knownSizes.end())
+                    {
+                        rawData["size"] = known->second;
+                    }
+                }
+
                 input["data"] = nlohmann::json::array( { rawData } );
                 input["options"]["return_old_data"] = true;
 
@@ -1671,6 +1991,7 @@ nlohmann::json Syscollector::getPortsData()
 {
     nlohmann::json ret;
     constexpr auto PORT_LISTENING_STATE { "listening" };
+    constexpr auto PORT_TIME_WAIT_STATE { "time_wait" };
     constexpr auto TCP_PROTOCOL { "tcp" };
     constexpr auto UDP_PROTOCOL { "udp" };
     auto data(m_spInfo->ports());
@@ -1680,6 +2001,8 @@ nlohmann::json Syscollector::getPortsData()
     if (!data.is_null())
     {
         sanitizeJsonValue(data);
+        std::unordered_set<std::string> seenItemIds;
+        seenItemIds.reserve(data.size());
 
         for (auto& item : data)
         {
@@ -1687,12 +2010,17 @@ nlohmann::json Syscollector::getPortsData()
 
             if (Utils::startsWith(protocol, TCP_PROTOCOL))
             {
-                // All ports.
+                // All ports but TIME_WAIT: closed connections, a new set on every walk.
                 if (m_portsAll)
                 {
+                    if (item.at("interface_state") == PORT_TIME_WAIT_STATE)
+                    {
+                        continue;
+                    }
+
                     const auto& itemId { getItemId(item, PORTS_ITEM_ID_FIELDS) };
 
-                    if (!isElementDuplicated(ret, std::make_pair("item_id", itemId)))
+                    if (seenItemIds.insert(itemId).second)
                     {
                         item["checksum"] = getItemChecksum(item);
                         item["item_id"] = itemId;
@@ -1708,7 +2036,7 @@ nlohmann::json Syscollector::getPortsData()
                     {
                         const auto& itemId { getItemId(item, PORTS_ITEM_ID_FIELDS) };
 
-                        if (!isElementDuplicated(ret, std::make_pair("item_id", itemId)))
+                        if (seenItemIds.insert(itemId).second)
                         {
                             item["checksum"] = getItemChecksum(item);
                             item["item_id"] = itemId;
@@ -1721,7 +2049,7 @@ nlohmann::json Syscollector::getPortsData()
             {
                 const auto& itemId { getItemId(item, PORTS_ITEM_ID_FIELDS) };
 
-                if (!isElementDuplicated(ret, std::make_pair("item_id", itemId)))
+                if (seenItemIds.insert(itemId).second)
                 {
                     item["checksum"] = getItemChecksum(item);
                     item["item_id"] = itemId;
@@ -1766,25 +2094,40 @@ void Syscollector::scanProcesses()
             QUEUE_SIZE,
             callback
         };
-        m_spInfo->processes([this, &txn](nlohmann::json & rawData)
+        // A record with no start time is one the Windows collector could not read the process
+        // times for, whether because no handle opened or because GetProcessTimes failed. The
+        // other collectors always set it, so this counter stays at zero there.
+        std::size_t processesWithoutStartTime { 0 };
+
+        m_spInfo->processes([this, &txn, &processesWithoutStartTime](nlohmann::json & rawData)
         {
             nlohmann::json input;
 
             sanitizeJsonValue(rawData);
 
+            if (!rawData.contains("start"))
+            {
+                ++processesWithoutStartTime;
+            }
+
             auto checksumInput = rawData;
-            checksumInput.erase("utime");
-            checksumInput.erase("stime");
+            eraseVolatileFields(checksumInput, PROCESSES_TABLE);
             rawData["checksum"] = getItemChecksum(checksumInput);
 
             input["table"] = PROCESSES_TABLE;
             input["data"] = nlohmann::json::array( { rawData } );
             input["options"]["return_old_data"] = true;
-            input["options"]["ignore"] = PROCESSES_IGNORED_FIELDS;
 
             txn.syncTxnRow(input);
         });
         txn.getDeletedRows(callback);
+
+        if (processesWithoutStartTime > 0)
+        {
+            m_logFunction(LOG_DEBUG_VERBOSE,
+                          std::to_string(processesWithoutStartTime) +
+                          " process(es) reported without process start time");
+        }
 
         m_logFunction(LOG_DEBUG_VERBOSE, "Ending processes scan");
     }
@@ -1941,19 +2284,90 @@ void Syscollector::scan()
     {
         m_logFunction(LOG_DEBUG, "Initial Syscollector scan starting.");
     }
+    else
+    {
+        // This device has already completed a first scan in a previous run: whatever restarted this
+        // process (service restart, shared-config reload, upgrade) is not an enrollment, so there is no
+        // "flood of created events" risk to guard against. Restoring m_notify here, instead of waiting
+        // for this scan to finish, closes the window where a change detected before that point would be
+        // silently absorbed into the baseline (marked as known in DBSync) without ever being notified.
+        m_notify = true;
+    }
+
+    // Before any task opens a transaction: the dispatch threads read this set while one is open.
+    loadTablesWithoutBaseline();
+
+    // TRY_CATCH_TASK, plus the baseline of the task's tables once it has completed. Recorded only
+    // for a task that ran to the end with every row written: one skipped by a stop, cut short by an
+    // exception or with rows DBSync could not write may have left its table partly filled, and the
+    // rows its next scan inserts are not changes either.
+    const auto runScanTask = [this](void (Syscollector::*task)(), const std::vector<std::string>& tables)
+    {
+        if (m_stopping.load())
+        {
+            return false;
+        }
+
+        // The task's transactions are drained before it returns, so every DB_ERROR it can raise
+        // has been reported by the time the flag is read below.
+        m_scanTaskDbError = false;
+
+        // The task's tables name it in the scan error log.
+        std::string taskKey;
+
+        for (const auto& table : tables)
+        {
+            taskKey += table + ",";
+        }
+
+        try
+        {
+            (this->*task)();
+            m_scanErrors.succeeded(taskKey);
+        }
+        catch (const std::exception& ex)
+        {
+            const std::string message {ex.what()};
+            // A repeated error is logged as an error once a day.
+            const auto level {m_scanErrors.failed(taskKey, message)};
+
+            if (m_logFunction)
+            {
+                m_logFunction(level, message);
+            }
+
+            return false;
+        }
+
+        if (m_scanTaskDbError.load())
+        {
+            return false;
+        }
+
+        recordScanBaseline(tables);
+        return true;
+    };
 
     m_logFunction(LOG_INFO, "Starting evaluation.");
-    TRY_CATCH_TASK(scanHardware);
-    TRY_CATCH_TASK(scanOs);
-    TRY_CATCH_TASK(scanNetwork);
-    TRY_CATCH_TASK(scanPackages);
-    TRY_CATCH_TASK(scanHotfixes);
-    TRY_CATCH_TASK(scanPorts);
-    TRY_CATCH_TASK(scanProcesses);
-    TRY_CATCH_TASK(scanGroups);
-    TRY_CATCH_TASK(scanUsers);
-    TRY_CATCH_TASK(scanServices);
-    TRY_CATCH_TASK(scanBrowserExtensions);
+    runScanTask(&Syscollector::scanHardware, {HW_TABLE});
+    const bool osScanned = runScanTask(&Syscollector::scanOs, {OS_TABLE});
+    runScanTask(&Syscollector::scanNetwork, {NET_IFACE_TABLE, NET_PROTOCOL_TABLE, NET_ADDRESS_TABLE});
+    const bool packagesScanned = runScanTask(&Syscollector::scanPackages, {PACKAGES_TABLE});
+    [[maybe_unused]] const bool hotfixesScanned = runScanTask(&Syscollector::scanHotfixes, {HOTFIXES_TABLE});
+    runScanTask(&Syscollector::scanPorts, {PORTS_TABLE});
+    runScanTask(&Syscollector::scanProcesses, {PROCESSES_TABLE});
+    runScanTask(&Syscollector::scanGroups, {GROUPS_TABLE});
+    runScanTask(&Syscollector::scanUsers, {USERS_TABLE});
+    runScanTask(&Syscollector::scanServices, {SERVICES_TABLE});
+    runScanTask(&Syscollector::scanBrowserExtensions, {BROWSER_EXTENSIONS_TABLE});
+
+    // What the VD lane re-arm waits for: the tables it resends were all scanned in this run. One
+    // that failed may still be missing what the disabled-collectors cleanup removed, and a
+    // first-scan session sent without it would be incomplete.
+    bool vdTablesScanned = osScanned && packagesScanned;
+#ifdef _WIN32
+    vdTablesScanned = vdTablesScanned && hotfixesScanned;
+#endif
 
     // Update sync=1 flag for all items that passed document limit check (unlimited items)
     // This must be done BEFORE processVDDataContext so that DataContext queries
@@ -1984,6 +2398,19 @@ void Syscollector::scan()
     {
         updateMetadataValue(SYSCOLLECTOR_FIRST_SCAN_COMPLETED_METADATA_KEY, Utils::getSecondsFromEpoch());
         m_logFunction(LOG_DEBUG, "First inventory scan completed — marker persisted.");
+    }
+
+    if (m_vdSyncEnabled && vdTablesScanned && !m_stopping.load())
+    {
+        m_vdLaneScanCompleted = true;
+    }
+    else if (m_vdSyncEnabled && !m_stopping.load() && !m_vdLaneScanCompleted.load() && !m_vdRearmRequeued.load() &&
+             vdLaneRearmState() == VD_REARM_PENDING)
+    {
+        // Waiting for the first scan is expected; a scan that ran and still did not complete these
+        // tables is not, and until one does the manager gets no vulnerability data for this agent.
+        m_logFunction(LOG_WARNING, "The vulnerability inventory cannot be resent yet: the OS, packages or hotfixes "
+                      "scan did not complete. Vulnerability Detector synchronization stays on hold until it does.");
     }
 
     m_notify = true;
@@ -2113,7 +2540,8 @@ std::string Syscollector::calculateHashId(const nlohmann::json& data, const std:
     Utils::HashData hash(Utils::HashType::Sha1);
     hash.update(primaryKey.c_str(), primaryKey.size());
 
-    return Utils::asciiToHex(hash.hash());
+    const auto digest {hash.hash()};
+    return wazuh::hex_encode(digest.data(), digest.size());
 }
 
 nlohmann::json Syscollector::addPreviousFields(nlohmann::json& current, const nlohmann::json& previous)
@@ -2265,13 +2693,55 @@ void Syscollector::setJsonFieldArray(nlohmann::json& target,
     }
 }
 
-// Sync protocol methods implementation
-void Syscollector::initSyncProtocol(const std::string& moduleName, const std::string& syncDbPath, const std::string& syncDbPathVD, MQ_Functions mqFuncs, std::chrono::seconds syncEndDelay,
-                                    std::chrono::seconds timeout,
-                                    unsigned int retries,
-                                    size_t maxEps, uint32_t integrityInterval)
+void Syscollector::setJsonFieldArrayFromJsonString(nlohmann::json& target,
+                                                   const nlohmann::json& source,
+                                                   const std::string& destPath,
+                                                   const std::string& sourceKey,
+                                                   bool createFields)
 {
-    m_dataCleanRetries = retries;  // Same as sync retries for data clean notifications
+    if (createFields || source.contains(sourceKey))
+    {
+        const nlohmann::json::json_pointer destPointer(destPath);
+        target[destPointer] = nullptr;
+
+        if (source.contains(sourceKey) && source[sourceKey].is_string() && source[sourceKey] != EMPTY_VALUE && source[sourceKey] != UNKNOWN_VALUE)
+        {
+            const auto& valueStr = source[sourceKey].get_ref<const std::string&>();
+            const auto parsed = nlohmann::json::parse(valueStr, nullptr, false);
+
+            const bool isStringArray = parsed.is_array() &&
+                                       std::all_of(parsed.begin(), parsed.end(), [](const nlohmann::json & element)
+            {
+                return element.is_string();
+            });
+
+            if (isStringArray)
+            {
+                // Empty elements are kept: an empty argument is still a distinct argument.
+                if (!parsed.empty())
+                {
+                    target[destPointer] = parsed;
+                }
+            }
+            else
+            {
+                // A value that is not a JSON string array (e.g. written by an older agent) is kept
+                // whole, since there is no reliable way to split it.
+                target[destPointer] = nlohmann::json::array({valueStr});
+            }
+        }
+    }
+}
+
+// Sync protocol methods implementation
+void Syscollector::initSyncProtocol(const std::string& moduleName, const std::string& syncDbPath, const std::string& syncDbPathVD,
+                                    uint32_t integrityInterval)
+{
+    // Publish the protocols under the exclusive lock so a concurrent reader taking the
+    // shared lock sees either a fully constructed protocol or none, never a half-assigned one.
+    std::unique_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+
+    m_dataCleanRetries = 3;  // Fixed default; the transport handles HTTP-level retries.
     m_integrityIntervalValue = integrityInterval;
 
     auto logger_func = [this](modules_log_level_t level, const std::string & msg)
@@ -2287,12 +2757,15 @@ void Syscollector::initSyncProtocol(const std::string& moduleName, const std::st
     try
     {
         // Initialize regular sync protocol
-        m_spSyncProtocol = std::make_unique<AgentSyncProtocol>(moduleName, syncDbPath, mqFuncs, logger_func, syncEndDelay, timeout, retries, maxEps, nullptr);
+        m_spSyncProtocol = std::make_unique<AgentSyncProtocol>(moduleName, syncDbPath, logger_func);
         m_logFunction(LOG_DEBUG, "Syscollector sync protocol initialized successfully with database: " + syncDbPath);
 
-        // Initialize VD sync protocol with different module name to avoid routing conflicts
+        // Initialize VD sync protocol with different module name to avoid routing conflicts.
+        // isFeedBased = true: this instance's 409s are checked against the manager's VD feed
+        // offset, not a per-item/global-state checksum -- see determineSyncFailureReasonBasedOnSyncResult().
         std::string vdModuleName = moduleName + "_vd";
-        m_spSyncProtocolVD = std::make_unique<AgentSyncProtocol>(vdModuleName, syncDbPathVD, mqFuncs, logger_func_vd, syncEndDelay, timeout, retries, maxEps, nullptr);
+        m_spSyncProtocolVD = std::make_unique<AgentSyncProtocol>(vdModuleName, syncDbPathVD, logger_func_vd,
+                                                                 nullptr, nullptr, /*isFeedBased=*/true);
         m_logFunction(LOG_DEBUG, "Syscollector VD sync protocol initialized successfully with database: " + syncDbPathVD + " and module name: " + vdModuleName);
 
         // Initialize schema validator factory from embedded resources
@@ -2333,18 +2806,78 @@ SyncModuleResult Syscollector::syncModule(Mode mode)
         return {false, {}};
     }
 
+    // RAII guard ensures m_syncing is set to false even if function exits early. Claimed under
+    // the mutex a flush checks it with, so the two never both start.
+    std::optional<ScanGuard> syncGuard;
+
+    {
+        std::lock_guard<std::mutex> lock(m_pauseMutex);
+
+        // Checked again under the mutex pause() waits with: a pause() that lands after the check
+        // above has already seen no sync running and returned.
+        if (m_paused || m_stopping.load())
+        {
+            if (m_logFunction)
+            {
+                m_logFunction(LOG_DEBUG, "Syscollector module is paused or stopping, skipping synchronization");
+            }
+
+            return {false, {}};
+        }
+
+        if (m_flushInProgress.load())
+        {
+            if (m_logFunction)
+            {
+                m_logFunction(LOG_DEBUG, "Syscollector synchronization skipped: flush in progress");
+            }
+
+            return {false, {}};
+        }
+
+        if (m_startupDataCleanInProgress.load())
+        {
+            if (m_logFunction)
+            {
+                m_logFunction(LOG_DEBUG, "Syscollector synchronization skipped: DataClean in progress");
+            }
+
+            return {false, {}};
+        }
+
+        syncGuard.emplace(m_syncing, m_pauseCv);
+    }
+
     m_logFunction(LOG_INFO, "Starting inventory synchronization.");
 
-    // RAII guard ensures m_syncing is set to false even if function exits early
-    ScanGuard syncGuard(m_syncing, m_pauseCv);
+    // Held for the whole function: setSyncProtocol()/setSyncProtocolVD() replace these
+    // pointers under the exclusive lock, and synchronizeModule() below can run for a while
+    // (network round trip), so a shared lock is needed for its full duration -- not just
+    // around the "if (m_spSyncProtocol)" check -- to keep the object alive while it runs.
+    // quiesce() calls stop() on both protocols before releaseResources() takes the
+    // exclusive lock, so an in-flight synchronizeModule() call held here returns promptly
+    // instead of blocking teardown.
+    std::shared_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
 
     bool overallSuccess = true;
+    // #38601: true once either protocol actually opened a session with queued items. Success
+    // alone cannot say that -- an empty queue reports success without contacting the manager.
+    bool sentAnything = false;
+    // True when either protocol stopped at its per-cycle block limit, so entries may still be
+    // queued for the next cycle.
+    bool reachedBlockLimit = false;
+    // True when either protocol was stopped mid-cycle. A stop between two blocks still reports
+    // success, so a caller logging an outcome has to check this first.
+    bool stopped = false;
     std::string failureReason;
 
     // Sync regular (non-VD) data
     if (m_spSyncProtocol)
     {
         SyncModuleResult result = m_spSyncProtocol->synchronizeModule(mode, Option::SYNC);
+        sentAnything = sentAnything || result.sentAnything;
+        reachedBlockLimit = reachedBlockLimit || result.reachedBlockLimit;
+        stopped = stopped || result.stopped;
 
         if (result.success)
         {
@@ -2366,22 +2899,41 @@ SyncModuleResult Syscollector::syncModule(Mode mode)
                 // Report it as an expected event, not a WARNING.
                 m_logFunction(LOG_INFO, "Syscollector synchronization aborted: the module is stopping.");
             }
-            else if (result.managerNotReady && result.consecutiveFailures <= SYNC_MANAGER_NOT_READY_TOLERANCE)
+            else if (result.awaitingPrerequisite)
             {
-                // The manager is not ready for this agent yet, mostly right after a restart, and the
-                // sync has not failed enough times in a row to suspect it will not clear.
+                // Not a real failure either: the manager hasn't synchronized this agent's groups
+                // yet, most commonly right after enrollment/restart. Expected to clear on its own.
+                m_logFunction(LOG_INFO, "Syscollector synchronization deferred: " + result.failureReason);
+            }
+            else if ((result.managerNotReady || result.localTransportUnavailable) &&
+                     result.consecutiveFailures <= SYNC_MANAGER_NOT_READY_TOLERANCE)
+            {
+                // Either the manager is not ready for this agent yet, or the local sync intake
+                // itself isn't reachable yet -- both mostly right after a restart -- and the sync
+                // has not failed enough times in a row to suspect it will not clear.
                 m_logFunction(LOG_INFO, "Syscollector synchronization deferred: " + result.failureReason +
                               " Will retry next cycle.");
             }
-            else if (result.managerNotReady)
+            else if (result.managerNotReady || result.localTransportUnavailable)
             {
-                // Not a restart hiccup any more: the manager has not been ready for several cycles.
+                // Neither condition has cleared for several cycles in a row.
                 m_logFunction(LOG_WARNING, "Syscollector synchronization failed " +
                               std::to_string(result.consecutiveFailures) + " times in a row: " + result.failureReason);
             }
+            else if (result.consecutiveFailures <= SYNC_MANAGER_NOT_READY_TOLERANCE)
+            {
+                // Same grace as the managerNotReady/localTransportUnavailable branch above: a
+                // session rejection (e.g. 409 checksum/version mismatch) is ordinarily transient
+                // -- the state it disagreed about (an index checksum, a feed offset) is expected
+                // to catch up within a cycle or two -- so it is not yet worth a WARNING.
+                m_logFunction(LOG_INFO, "Syscollector synchronization deferred" +
+                              (result.failureReason.empty() ? "." : ": " + result.failureReason) +
+                              " Will retry next cycle.");
+            }
             else
             {
-                m_logFunction(LOG_WARNING, "Syscollector synchronization failed" +
+                m_logFunction(LOG_WARNING, "Syscollector synchronization failed " +
+                              std::to_string(result.consecutiveFailures) + " times in a row" +
                               (result.failureReason.empty() ? "." : ": " + result.failureReason));
             }
         }
@@ -2397,24 +2949,10 @@ SyncModuleResult Syscollector::syncModule(Mode mode)
     // Sync VD data with appropriate option based on first scan status
     if (m_spSyncProtocolVD)
     {
-        Option vdOption;
-        bool firstSyncDone = isVDFirstSyncDone();
-
-        if (!m_vdSyncEnabled)
-        {
-            // If both packages and OS are disabled, use regular SYNC option
-            vdOption = Option::SYNC;
-            m_logFunction(LOG_DEBUG, "Using SYNC option (VD scanning disabled)");
-        }
-        else
-        {
-            // Use VDFIRST for first scan, VDSYNC for subsequent syncs
-            vdOption = firstSyncDone ? Option::VDSYNC : Option::VDFIRST;
-        }
-
-        SyncModuleResult vdResult = m_spSyncProtocolVD->synchronizeModule(mode, vdOption);
-
-        persistVDFirstSyncIfNeeded(vdResult.success, firstSyncDone);
+        SyncModuleResult vdResult = synchronizeVDTables(mode);
+        sentAnything = sentAnything || vdResult.sentAnything;
+        reachedBlockLimit = reachedBlockLimit || vdResult.reachedBlockLimit;
+        stopped = stopped || vdResult.stopped;
 
         if (!vdResult.success)
         {
@@ -2430,55 +2968,129 @@ SyncModuleResult Syscollector::syncModule(Mode mode)
                 // Not a real failure: the VD sync was aborted because the module is stopping
                 m_logFunction(LOG_INFO, "Syscollector VD synchronization aborted: the module is stopping.");
             }
-            else if (vdResult.managerNotReady && vdResult.consecutiveFailures <= SYNC_MANAGER_NOT_READY_TOLERANCE)
+            else if (vdResult.awaitingPrerequisite)
             {
-                // The manager is not ready for this agent yet, mostly right after a restart, and the
-                // sync has not failed enough times in a row to suspect it will not clear.
+                // Not a real failure either: the groups the manager has to assign have not
+                // arrived yet, most commonly during the first cycle(s) after an agent restart,
+                // before the first notify round trip completes. Expected to clear on its own
+                // within the next cycle or two.
+                m_logFunction(LOG_INFO, "Syscollector VD synchronization deferred: " + vdResult.failureReason);
+            }
+            else if (vdResult.feedNotReady)
+            {
+                // Not a real failure either: a new manager answers this while it loads its CVE
+                // feed, which can take more than half an hour. Checked before managerNotReady,
+                // which is also set, so it never reaches the "failed N times in a row" WARNING.
+                m_logFunction(LOG_INFO, "Syscollector VD synchronization deferred: " + vdResult.failureReason);
+            }
+            else if ((vdResult.managerNotReady || vdResult.localTransportUnavailable) &&
+                     vdResult.consecutiveFailures <= SYNC_MANAGER_NOT_READY_TOLERANCE)
+            {
+                // Either the manager is not ready for this agent yet, or the local sync intake
+                // itself isn't reachable yet -- both mostly right after a restart -- and the sync
+                // has not failed enough times in a row to suspect it will not clear.
                 m_logFunction(LOG_INFO, "Syscollector VD synchronization deferred: " + vdResult.failureReason +
                               " Will retry next cycle.");
             }
-            else if (vdResult.managerNotReady)
+            else if (vdResult.managerNotReady || vdResult.localTransportUnavailable)
             {
-                // Not a restart hiccup any more: the manager has not been ready for several cycles.
+                // Neither condition has cleared for several cycles in a row.
                 m_logFunction(LOG_WARNING, "Syscollector VD synchronization failed " +
                               std::to_string(vdResult.consecutiveFailures) + " times in a row: " + vdResult.failureReason);
             }
+            else if (vdResult.consecutiveFailures <= SYNC_MANAGER_NOT_READY_TOLERANCE)
+            {
+                // Same grace as the managerNotReady/localTransportUnavailable branch above: a
+                // session rejection (e.g. 409 version_mismatch -- most commonly a fresh agent's
+                // first VD sync racing the manager's already-loaded feed, #39543) is ordinarily
+                // transient -- the agent's locally known feed offset is expected to catch up
+                // within a cycle or two -- so it is not yet worth a WARNING.
+                m_logFunction(LOG_INFO, "Syscollector VD synchronization deferred" +
+                              (vdResult.failureReason.empty() ? "." : ": " + vdResult.failureReason) +
+                              " Will retry next cycle.");
+            }
             else
             {
-                m_logFunction(LOG_WARNING, "Syscollector VD synchronization failed" +
+                m_logFunction(LOG_WARNING, "Syscollector VD synchronization failed " +
+                              std::to_string(vdResult.consecutiveFailures) + " times in a row" +
                               (vdResult.failureReason.empty() ? "." : ": " + vdResult.failureReason));
             }
         }
     }
 
-    if (overallSuccess)
+    if (!overallSuccess)
     {
-        m_logFunction(LOG_INFO, "Syscollector synchronization process finished successfully.");
+        // The identity resend only runs after a successful synchronization, so a failed one is
+        // the attempt that failed: the sync thread backs off on it just as on a failed resend.
+        m_identityResyncAttempts.fetch_add(1);
     }
 
-    return {overallSuccess, std::move(failureReason)};
+    if (overallSuccess)
+    {
+        m_logFunction(LOG_INFO,
+                      sentAnything
+                      ? "Syscollector synchronization process finished successfully."
+                      : "Syscollector synchronization process finished: nothing to send.");
+    }
+
+    // Eight initializers for eight fields: localTransportUnavailable sits between
+    // awaitingPrerequisite and sentAnything, and omitting it would silently put sentAnything in
+    // its place -- two consecutive bools, so nothing would fail to compile.
+    // Designated, not positional: this struct grows from more than one direction and its new
+    // fields are all bool, so a list written for the old shape still compiles and binds values
+    // to the wrong members. That is not hypothetical -- rebasing onto #38656, which appends
+    // sessionSkipped, left this list one short and fed sentAnything into sessionSkipped, which
+    // is the field persistVDFirstSyncIfNeeded() gates the VD first-sync marker on.
+    return {.success = overallSuccess,
+            .failureReason = std::move(failureReason),
+            .stopped = stopped,
+            .sentAnything = sentAnything,
+            .reachedBlockLimit = reachedBlockLimit};
 }
 // LCOV_EXCL_STOP
 
 void Syscollector::persistDifference(const std::string& id, Operation operation, const std::string& index, const std::string& data, uint64_t version, bool isDataContext)
 {
+    // Serialize against releaseResources(): this entry point is driven by threads that
+    // outlive the module teardown (wcom's detached dispatcher and agent-info's in-process
+    // coordination polls), so the members it reaches must not be reset underneath it.
+    std::shared_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+
+    if (auto* protocol = protocolForIndex(index))
+    {
+        protocol->persistDifference(id, operation, index, data, version, isDataContext);
+    }
+}
+
+bool Syscollector::isVDIndex(const std::string& index)
+{
     // VD tables: system (os), packages, hotfixes
-    bool isVDTable = (index == SYSCOLLECTOR_SYNC_INDEX_SYSTEM ||
-                      index == SYSCOLLECTOR_SYNC_INDEX_PACKAGES ||
-                      index == SYSCOLLECTOR_SYNC_INDEX_HOTFIXES);
+    return index == SYSCOLLECTOR_SYNC_INDEX_SYSTEM ||
+           index == SYSCOLLECTOR_SYNC_INDEX_PACKAGES ||
+           index == SYSCOLLECTOR_SYNC_INDEX_HOTFIXES;
+}
+
+// Only for the index's queue. Integrity checks run on m_spSyncProtocol for every index, so a clean
+// on the VD protocol must also clear the mismatches stored there (see resyncTableToManager()).
+IAgentSyncProtocol* Syscollector::protocolForIndex(const std::string& index) const
+{
+    const bool isVDTable = isVDIndex(index);
 
     if (isVDTable && m_spSyncProtocolVD)
     {
-        m_spSyncProtocolVD->persistDifference(id, operation, index, data, version, isDataContext);
+        return m_spSyncProtocolVD.get();
     }
-    else if (m_spSyncProtocol)
-    {
-        m_spSyncProtocol->persistDifference(id, operation, index, data, version, isDataContext);
-    }
+
+    return m_spSyncProtocol.get();
 }
 
 bool Syscollector::parseResponseBuffer(const uint8_t* data, size_t length)
 {
+    // Serialize against releaseResources(): this entry point is driven by threads that
+    // outlive the module teardown (wcom's detached dispatcher and agent-info's in-process
+    // coordination polls), so the members it reaches must not be reset underneath it.
+    std::shared_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+
     // Route to regular (non-VD) sync protocol only
     if (m_spSyncProtocol)
     {
@@ -2490,6 +3102,11 @@ bool Syscollector::parseResponseBuffer(const uint8_t* data, size_t length)
 
 bool Syscollector::parseResponseBufferVD(const uint8_t* data, size_t length)
 {
+    // Serialize against releaseResources(): this entry point is driven by threads that
+    // outlive the module teardown (wcom's detached dispatcher and agent-info's in-process
+    // coordination polls), so the members it reaches must not be reset underneath it.
+    std::shared_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+
     // Route to VD sync protocol only
     if (m_spSyncProtocolVD)
     {
@@ -2534,7 +3151,7 @@ std::vector<nlohmann::json> Syscollector::fetchAllFromTable(const std::string& t
         else if (indexIt != INDEX_MAP.end())
         {
             const std::string& index = indexIt->second;
-            size_t documentLimit = m_documentLimits[index];
+            size_t documentLimit = getDocumentLimit(index);
 
             if (documentLimit > 0)
             {
@@ -2673,6 +3290,57 @@ bool Syscollector::isVDFirstSyncDone()
            && vdFirstSyncCompleted > 0;
 }
 
+SyncModuleResult Syscollector::synchronizeVDTables(const Mode mode)
+{
+    Option vdOption;
+    const bool firstSyncDone = isVDFirstSyncDone();
+
+    if (!m_vdSyncEnabled)
+    {
+        // If packages, OS or hotfixes are disabled, use regular SYNC option
+        vdOption = Option::SYNC;
+        m_logFunction(LOG_DEBUG, "Using SYNC option (VD scanning disabled)");
+    }
+    else if (!m_vdRearmRequeued.load() && vdLaneRearmState() == VD_REARM_PENDING)
+    {
+        // The lane is back after being disabled, and its inventory has not been requeued yet:
+        // what is queued is only what changed since, so a first-scan session sent now would leave
+        // without the OS or the packages. rearmVDLaneIfPending() requeues it and sends it. Held
+        // like a session another synchronization is already sending: nothing sent, nothing to
+        // record, and not a failure, so the plain lane's session still counts.
+        m_logFunction(LOG_DEBUG, "VD synchronization held until the vulnerability inventory is resent as a first scan.");
+        SyncModuleResult held;
+        held.success = true;
+        held.sessionSkipped = true;
+        return held;
+    }
+    else
+    {
+        // Use VDFIRST for first scan, VDSYNC for subsequent syncs
+        vdOption = firstSyncDone ? Option::VDSYNC : Option::VDFIRST;
+    }
+
+    // Sent whatever the manager's vulnerability feed is doing: the session carries the feed
+    // offset this agent last heard about (0 when it never heard one) and the manager decides
+    // from there -- 503 + Retry-After while its feed is still loading, accepted and indexed
+    // without a scan when its scanner is not running at all.
+    const SyncModuleResult vdResult = m_spSyncProtocolVD->synchronizeModule(mode, vdOption);
+
+    // Not for a call that ran no session at all: a flush landing on top of the periodic cycle
+    // is reported as a success, and recording a VD first sync for it would tell agent-info a
+    // full scan has covered this agent when nothing was sent. #38899: an empty queue takes the
+    // same early-success path (sentAnything false), so it must be excluded here too -- success
+    // alone does not prove the manager received this agent's first snapshot.
+    // Only a VDFIRST session builds the manager's vulnerabilities for this agent. A SYNC one, sent
+    // while the lane is disabled, indexes the inventory and scans nothing, so recording it would
+    // make the session that follows re-enabling the lane go out as VDSYNC: an alert for every
+    // vulnerability the agent already had.
+    persistVDFirstSyncIfNeeded(vdOption == Option::VDFIRST && vdResult.success && vdResult.sentAnything &&
+                               !vdResult.sessionSkipped, firstSyncDone);
+
+    return vdResult;
+}
+
 void Syscollector::persistVDFirstSyncIfNeeded(const bool vdResult, const bool firstSyncDone)
 {
     if (vdResult && !firstSyncDone && !m_stopping.load())
@@ -2696,6 +3364,143 @@ void Syscollector::persistVDFirstSyncIfNeeded(const bool vdResult, const bool fi
     else if (!vdResult)
     {
         m_logFunction(LOG_DEBUG, "VD sync was not successful, metadata marker not persisted.");
+    }
+}
+
+int64_t Syscollector::vdLaneRearmState()
+{
+    int64_t state = VD_REARM_NONE;
+
+    if (!getMetadataValue(SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY, state))
+    {
+        return VD_REARM_NONE;
+    }
+
+    return state;
+}
+
+void Syscollector::holdVDLaneForRearm()
+{
+    // Recorded before the marker is cleared, never after: with the marker cleared and nothing
+    // recorded, the session that follows re-enabling the lane would go out as a first scan carrying
+    // only what changed -- no OS or no packages -- and the manager would build an incomplete set of
+    // vulnerabilities without saying so. If this write fails the marker is left as it is: the worst
+    // outcome is then the alerts this exists to avoid, not missing vulnerabilities.
+    if (vdLaneRearmState() != VD_REARM_PENDING &&
+            !updateMetadataValue(SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY, VD_REARM_PENDING))
+    {
+        m_logFunction(LOG_WARNING, "Could not record that the vulnerability inventory has to be resent as a first scan "
+                      "when Vulnerability Detector synchronization is enabled.");
+        return;
+    }
+
+    // A stop between the two writes leaves the marker set; the re-arm clears it again before it
+    // sends anything.
+    if (isVDFirstSyncDone() && !updateMetadataValue(SYSCOLLECTOR_VD_FIRST_SYNC_COMPLETED_METADATA_KEY, 0))
+    {
+        m_logFunction(LOG_WARNING, "Could not reset the VD first-sync marker; it will be reset before the vulnerability "
+                      "inventory is resent.");
+    }
+}
+
+void Syscollector::rearmVDLaneIfPending()
+{
+    if (!m_vdSyncEnabled || !m_spSyncProtocolVD)
+    {
+        return;
+    }
+
+    if (vdLaneRearmState() != VD_REARM_PENDING)
+    {
+        return;
+    }
+
+    if (m_vdRearmRequeued.load())
+    {
+        // Requeued earlier in this run, so the queue holds the whole VD inventory and the ordinary
+        // cycle sends it as a first scan. Done once that session landed.
+        if (isVDFirstSyncDone())
+        {
+            updateMetadataValue(SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY, VD_REARM_NONE);
+        }
+
+        return;
+    }
+
+    if (!m_vdLaneScanCompleted.load())
+    {
+        // The scan after re-enabling refills the tables the disabled-collectors cleanup emptied;
+        // resent before it, the first-scan session would leave with an empty packages table and
+        // the manager would scan nothing. synchronizeVDTables() holds the lane meanwhile.
+        m_logFunction(LOG_DEBUG, "Vulnerability inventory resend waits for a complete scan.");
+        return;
+    }
+
+    m_logFunction(LOG_DEBUG, "Vulnerability Detector synchronization is enabled. Resending the vulnerability "
+                  "inventory as a first scan.");
+
+    // Before anything is queued: synchronizeVDTables() picks VDFIRST only while this is unset.
+    if (!updateMetadataValue(SYSCOLLECTOR_VD_FIRST_SYNC_COMPLETED_METADATA_KEY, 0))
+    {
+        m_logFunction(LOG_WARNING, "Could not reset the VD first-sync marker; the vulnerability inventory resend will "
+                      "be retried on the next sync cycle.");
+        return;
+    }
+
+    // Queued only, like the VD pass of checkAgentIdentity(): a single session has to carry the
+    // whole inventory, since each first-scan session starts by deleting what the previous one
+    // indexed for this agent.
+    std::vector<std::string> requeued;
+
+    for (const auto& [tableName, index] : INDEX_MAP)
+    {
+        if (!isVDIndex(index) || !isCollectorEnabledForTable(tableName))
+        {
+            continue;
+        }
+
+        if (m_stopping.load())
+        {
+            // Still pending, so the next start requeues the lane from the beginning.
+            return;
+        }
+
+        if (!resyncTableToManager(tableName, index, false, "it will be retried on the next sync cycle"))
+        {
+            // Still pending: the next cycle requeues every VD table again, and the lane stays held
+            // so the tables queued here do not leave without the one that failed.
+            return;
+        }
+
+        requeued.push_back(tableName);
+    }
+
+    if (m_stopping.load())
+    {
+        return;
+    }
+
+    // From here the queue holds the whole inventory and the lane is released for the rest of this
+    // run: whichever session sends it next -- the one below or a later cycle's -- is a first scan.
+    // Released in memory only. The rows just queued sit in the persistent queue's in-memory buffer
+    // until its next flush, so a persisted "requeued" state could outlive them in a crash and let
+    // the next run send a first scan with part of the inventory. The persisted state stays pending
+    // until the first scan lands, and a run that ends before that requeues the lane again.
+    m_vdRearmRequeued = true;
+
+    // Same reason as the identity resync stamps them: the integrity check that follows in this pass
+    // would otherwise compare checksums the manager has not recomputed yet and clear these indices
+    // again, behind the rows just queued.
+    for (const auto& tableName : requeued)
+    {
+        updateLastSyncTime(tableName, Utils::getSecondsFromEpoch());
+    }
+
+    syncModule(Mode::DELTA);
+
+    if (isVDFirstSyncDone())
+    {
+        updateMetadataValue(SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY, VD_REARM_NONE);
     }
 }
 
@@ -2855,9 +3660,14 @@ void Syscollector::processVDDataContext()
 
 bool Syscollector::notifyDataClean(const std::vector<std::string>& indices)
 {
+    // Serialize against releaseResources(): this entry point is driven by threads that
+    // outlive the module teardown (wcom's detached dispatcher and agent-info's in-process
+    // coordination polls), so the members it reaches must not be reset underneath it.
+    std::shared_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+
     if (m_spSyncProtocol)
     {
-        return m_spSyncProtocol->notifyDataClean(indices);
+        return m_spSyncProtocol->notifyDataClean(indices).success;
     }
 
     return false;
@@ -2865,6 +3675,21 @@ bool Syscollector::notifyDataClean(const std::vector<std::string>& indices)
 
 void Syscollector::deleteDatabase()
 {
+    // Serialize against releaseResources(): this entry point is driven by threads that
+    // outlive the module teardown (wcom's detached dispatcher and agent-info's in-process
+    // coordination polls), so the members it reaches must not be reset underneath it.
+    std::shared_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+    deleteDatabaseUnlocked();
+}
+
+void Syscollector::deleteDatabaseUnlocked()
+{
+    // The caller must already hold m_resourcesMutex. This body is split out of
+    // deleteDatabase() so deleteDisableCollectorsData(), which holds the mutex shared for
+    // its whole body, does not acquire a second shared lock on the same thread: most
+    // std::shared_mutex implementations block new readers once a writer is queued, so the
+    // nested acquisition would wait behind a pending releaseResources() or
+    // initSyncProtocol() while still holding the outer lock those writers are waiting for.
     if (m_spSyncProtocol)
     {
         m_spSyncProtocol->deleteDatabase();
@@ -2961,6 +3786,42 @@ int Syscollector::executeFlushSync()
         return 0; // Not an error - just nothing to flush
     }
 
+    // Wait for a running synchronization or recovery before sending: a recovery clears the
+    // manager's indices with a DataClean, which has no session guard of its own and would reset
+    // this flush's session under it. agent-info polls the flush with no deadline, so waiting here
+    // only delays the coordination. The flags are cleared outside this mutex (ScanGuard), so the
+    // condition is re-checked every second rather than relying on the notification alone.
+    {
+        std::unique_lock<std::mutex> lock(m_pauseMutex);
+
+        while ((m_syncing.load() || m_recoveryInProgress.load()) && !m_stopping.load())
+        {
+            m_pauseCv.wait_for(lock, std::chrono::seconds(1));
+        }
+
+        if (m_stopping.load())
+        {
+            if (m_logFunction)
+            {
+                m_logFunction(LOG_INFO, "Syscollector flush skipped: module is stopping");
+            }
+
+            return -1;
+        }
+
+        m_flushInProgress = true;
+    }
+
+    DEFER([this]()
+    {
+        {
+            std::lock_guard<std::mutex> lock(m_pauseMutex);
+            m_flushInProgress = false;
+        }
+
+        m_pauseCv.notify_all();
+    });
+
     // Trigger immediate synchronization to flush pending messages.
     SyncModuleResult result = {true, {}};
     SyncModuleResult vdResult = {true, {}};
@@ -2972,21 +3833,7 @@ int Syscollector::executeFlushSync()
 
     if (m_spSyncProtocolVD)
     {
-        Option vdOption;
-        const bool firstSyncDone = isVDFirstSyncDone();
-
-        if (!m_vdSyncEnabled)
-        {
-            vdOption = Option::SYNC;
-        }
-        else
-        {
-            vdOption = firstSyncDone ? Option::VDSYNC : Option::VDFIRST;
-        }
-
-        vdResult = m_spSyncProtocolVD->synchronizeModule(Mode::DELTA, vdOption);
-
-        persistVDFirstSyncIfNeeded(vdResult.success, firstSyncDone);
+        vdResult = synchronizeVDTables(Mode::DELTA);
     }
 
     const bool overallSuccess = result.success && vdResult.success;
@@ -3031,19 +3878,22 @@ int Syscollector::executeFlushSync()
 
             const std::string reasonSuffix = reason.empty() ? "" : ": " + reason;
 
-            // A queue that failed counts as "manager not ready" only if that specific sync said so;
-            // a queue that succeeded does not veto the deferral.
+            // A queue that failed counts as "manager not ready" only if that specific sync said so
+            // (either the manager itself, or the local sync intake being unreachable -- both share
+            // the same restart-hiccup shape); a queue that succeeded does not veto the deferral.
             const bool allFailuresManagerNotReady =
-                (result.success   || result.managerNotReady) &&
-                (vdResult.success || vdResult.managerNotReady);
+                (result.success   || result.managerNotReady || result.localTransportUnavailable) &&
+                (vdResult.success || vdResult.managerNotReady || vdResult.localTransportUnavailable);
 
             // Longest manager-not-ready streak among the queues that actually failed.
             unsigned int streak = 0;
 
-            if (!result.success && result.managerNotReady && result.consecutiveFailures > streak)
+            if (!result.success && (result.managerNotReady || result.localTransportUnavailable) &&
+                    result.consecutiveFailures > streak)
                 streak = result.consecutiveFailures;
 
-            if (!vdResult.success && vdResult.managerNotReady && vdResult.consecutiveFailures > streak)
+            if (!vdResult.success && (vdResult.managerNotReady || vdResult.localTransportUnavailable) &&
+                    vdResult.consecutiveFailures > streak)
                 streak = vdResult.consecutiveFailures;
 
             if (allFailuresManagerNotReady && streak <= SYNC_MANAGER_NOT_READY_TOLERANCE)
@@ -3234,6 +4084,11 @@ void Syscollector::unlockScanMutex()
 
 std::string Syscollector::query(const std::string& jsonQuery)
 {
+    // Serialize against releaseResources(): this entry point is driven by threads that
+    // outlive the module teardown (wcom's detached dispatcher and agent-info's in-process
+    // coordination polls), so the members it reaches must not be reset underneath it.
+    std::shared_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+
     // Log the received query
     if (m_logFunction)
     {
@@ -3356,6 +4211,35 @@ std::string Syscollector::query(const std::string& jsonQuery)
                 response["error"] = MQ_ERR_INTERNAL;
                 response["message"] = "Failed to retrieve Syscollector first sync completion";
             }
+        }
+        else if (command == "get_synced_agent_id")
+        {
+            // #38601: which agent id the manager's copy of this inventory belongs to. Zero means
+            // none has been recorded yet, which is adopted rather than resynced. Exposed for the
+            // same reason as the markers above -- it decides whether a cycle resends everything,
+            // so it has to be observable without opening the database by hand.
+            int64_t syncedAgentId = 0;
+
+            if (getMetadataValue(SYSCOLLECTOR_SYNCED_AGENT_ID_METADATA_KEY, syncedAgentId))
+            {
+                response["error"] = MQ_SUCCESS;
+                response["message"] = "Syscollector synced agent id retrieved";
+                response["data"]["synced_agent_id"] = syncedAgentId;
+            }
+            else
+            {
+                response["error"] = MQ_ERR_INTERNAL;
+                response["message"] = "Failed to retrieve Syscollector synced agent id";
+            }
+        }
+        else if (command == "get_identity_changed")
+        {
+            // Polled by the sync thread so a re-enrolled agent resends its inventory right away,
+            // instead of waiting for a sync interval that frequent reloads keep restarting.
+            response["error"] = MQ_SUCCESS;
+            response["message"] = "Syscollector identity change retrieved";
+            response["data"]["identity_changed"] = agentIdentityChangeState();
+            response["data"]["resync_attempts"] = m_identityResyncAttempts.load();
         }
         else if (command == "get_first_scan_completed")
         {
@@ -4123,6 +5007,48 @@ void Syscollector::promoteItemsAfterScan()
 }
 
 
+bool Syscollector::tableHasNotifiableBaseline(const std::string& table) const
+{
+    return m_notifyOnFirstScan || m_tablesWithoutBaseline.find(table) == m_tablesWithoutBaseline.end();
+}
+
+void Syscollector::loadTablesWithoutBaseline()
+{
+    m_tablesWithoutBaseline.clear();
+
+    for (const auto& [tableName, index] : INDEX_MAP)
+    {
+        int64_t baseline = 0;
+
+        // A failed read counts as no baseline, as a failed read of first_scan_completed counts as a
+        // first scan: at worst one scan's changes in that table go unreported, never a flood.
+        if (!getMetadataValue(scanBaselineKey(tableName), baseline) || baseline == 0)
+        {
+            m_tablesWithoutBaseline.insert(tableName);
+        }
+    }
+}
+
+void Syscollector::recordScanBaseline(const std::vector<std::string>& tables)
+{
+    for (const auto& table : tables)
+    {
+        // A disabled collector's task returns without scanning, so its table is not baselined:
+        // when the collector is enabled, the scan that fills the table is its first.
+        if (m_tablesWithoutBaseline.count(table) == 0 || !isCollectorEnabledForTable(table))
+        {
+            continue;
+        }
+
+        // Not removed from the set if the write fails: the table is not scanned again in this
+        // scan, and the next one reads the baseline back from the database.
+        if (updateMetadataValue(scanBaselineKey(table), Utils::getSecondsFromEpoch()))
+        {
+            m_tablesWithoutBaseline.erase(table);
+        }
+    }
+}
+
 bool Syscollector::hasDataInTable(const std::string& tableName)
 {
     if (!m_spDBSync)
@@ -4274,8 +5200,19 @@ void Syscollector::checkDisabledCollectorsIndicesWithData()
     }
 }
 
+bool Syscollector::hasDisabledCollectorsData()
+{
+    std::shared_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+    return !m_disabledCollectorsIndicesWithData.empty();
+}
+
 bool Syscollector::notifyDisableCollectorsDataClean()
 {
+    // Serialize against releaseResources(): this entry point is driven by threads that
+    // outlive the module teardown (wcom's detached dispatcher and agent-info's in-process
+    // coordination polls), so the members it reaches must not be reset underneath it.
+    std::shared_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+
     if (m_disabledCollectorsIndicesWithData.empty())
     {
         if (m_logFunction)
@@ -4314,12 +5251,17 @@ bool Syscollector::notifyDisableCollectorsDataClean()
         m_logFunction(LOG_DEBUG, "Notifying DataClean for disabled collectors indices: " + indices);
     }
 
-    return m_spSyncProtocol->notifyDataClean(m_disabledCollectorsIndicesWithData);
+    return m_spSyncProtocol->notifyDataClean(m_disabledCollectorsIndicesWithData).success;
     // LCOV_EXCL_STOP
 }
 
 void Syscollector::deleteDisableCollectorsData()
 {
+    // Serialize against releaseResources(): this entry point is driven by threads that
+    // outlive the module teardown (wcom's detached dispatcher and agent-info's in-process
+    // coordination polls), so the members it reaches must not be reset underneath it.
+    std::shared_lock<std::shared_mutex> resourcesLock(m_resourcesMutex);
+
     if (m_disabledCollectorsIndicesWithData.empty())
     {
         if (m_logFunction)
@@ -4339,7 +5281,9 @@ void Syscollector::deleteDisableCollectorsData()
             m_logFunction(LOG_INFO, "All collectors are disabled. Deleting entire database.");
         }
 
-        deleteDatabase();
+        // Already holding m_resourcesMutex shared; call the non-locking body so we do not
+        // take a second shared lock on this thread (see deleteDatabaseUnlocked()).
+        deleteDatabaseUnlocked();
         m_disabledCollectorsIndicesWithData.clear();
         return;
         // LCOV_EXCL_STOP
@@ -4396,6 +5340,21 @@ void Syscollector::clearTablesForIndices(const std::vector<std::string>& indices
 
         if (!tableName.empty())
         {
+            // The baseline goes first. Emptied without it, the table keeps reporting changes when
+            // its collector is enabled again, and the scan that refills it reports every item as
+            // created. If it cannot be cleared the table is left as it is: it still holds rows, so
+            // the next start-up finds it again and retries the whole cleanup.
+            if (!updateMetadataValue(scanBaselineKey(tableName), 0))
+            {
+                if (m_logFunction)
+                {
+                    m_logFunction(LOG_ERROR, "Could not clear the scan baseline of table " + tableName +
+                                  "; the table is kept and cleared on a later start while its collector stays disabled.");
+                }
+
+                continue;
+            }
+
             try
             {
                 // Callback for delete operations (no-op, we don't need to process deleted rows)
@@ -4440,8 +5399,14 @@ void Syscollector::clearTablesForIndices(const std::vector<std::string>& indices
     }
 }
 
+size_t Syscollector::getDocumentLimit(const std::string& index)
+{
+    std::lock_guard<std::mutex> limitsLock(m_limitsMutex);
+    return m_documentLimits[index];
+}
+
 // LCOV_EXCL_START
-bool Syscollector::checkIfFullSyncRequired(const std::string& tableName)
+IntegrityCheckResult Syscollector::checkIfFullSyncRequired(const std::string& tableName)
 {
     m_logFunction(LOG_DEBUG, "Attempting to get checksum for " + tableName + " table");
 
@@ -4453,7 +5418,7 @@ bool Syscollector::checkIfFullSyncRequired(const std::string& tableName)
     if (indexIt != INDEX_MAP.end())
     {
         const std::string& index = indexIt->second;
-        size_t documentLimit = m_documentLimits[index];
+        size_t documentLimit = getDocumentLimit(index);
 
         if (documentLimit > 0)
         {
@@ -4474,28 +5439,41 @@ bool Syscollector::checkIfFullSyncRequired(const std::string& tableName)
 
     m_logFunction(LOG_DEBUG, "Success! Final file table checksum is: " + std::string(final_checksum));
 
-    bool needs_full_sync;
-    needs_full_sync = m_spSyncProtocol->requiresFullSync(
-                          INDEX_MAP.at(tableName),
-                          final_checksum
-                      );
+    auto result = m_spSyncProtocol->requiresFullSync(
+                      INDEX_MAP.at(tableName),
+                      final_checksum
+                  );
 
-    if (needs_full_sync)
+    if (result.status == IntegrityCheckStatus::MISMATCH)
     {
-        m_logFunction(LOG_DEBUG, "Checksum mismatch detected for index " + tableName + " full sync required");
+        m_logFunction(LOG_DEBUG, "Checksum mismatch detected for table " + tableName + ", full sync required");
+    }
+    else if (result.status == IntegrityCheckStatus::VALID)
+    {
+        m_logFunction(LOG_DEBUG, "Checksum valid for table " + tableName + ", delta sync sufficient");
     }
     else
     {
-        m_logFunction(LOG_DEBUG, "Checksum valid for index " + tableName + ", delta sync sufficient");
+        // Reported by runRecoveryProcess(), once per pass for every table left unchecked.
+        m_logFunction(LOG_DEBUG, "Checksum not verified for table " + tableName + ": " + result.failureReason);
     }
 
-    return needs_full_sync;
+    return result;
 }
 // LCOV_EXCL_STOP
 
 bool Syscollector::getMetadataValue(const std::string& key, int64_t& value)
 {
     value = 0;
+
+    // Callers reach this from query(), which holds m_resourcesMutex shared, so the pointer
+    // cannot be reset underneath us. Checked anyway, as every other DBSync user in this file
+    // does: a null dereference here raises an SEH access violation on Windows, which the
+    // catch below cannot handle, and it takes the whole agent process down.
+    if (!m_spDBSync)
+    {
+        return false;
+    }
 
     auto callback = [&value](ReturnTypeCallback result, const nlohmann::json & data)
     {
@@ -4529,7 +5507,22 @@ bool Syscollector::getMetadataValue(const std::string& key, int64_t& value)
 
 bool Syscollector::updateMetadataValue(const std::string& key, int64_t value)
 {
+    // See getMetadataValue()'s identical guard above: init() can leave m_spDBSync null (e.g. a
+    // locked/unopenable db), and a null dereference here raises an SEH access violation on
+    // Windows, which the catch below cannot handle, and it takes the whole agent process down.
+    if (!m_spDBSync)
+    {
+        return false;
+    }
+
     auto emptyCallback = [](ReturnTypeCallback, const nlohmann::json&) {};
+
+    // The table is rewritten from the snapshot read below, and the rows missing from it are
+    // deleted: two writers interleaving here -- the scan thread recording a baseline, the sync
+    // thread a sync marker -- would each drop the other's key. Held only around DBSync calls whose
+    // callbacks take no lock, so it cannot be part of a lock cycle, and never across a network
+    // round trip, so a stop never waits on it.
+    std::lock_guard<std::mutex> metadataLock(m_metadataMutex);
 
     try
     {
@@ -4614,6 +5607,22 @@ void Syscollector::updateLastSyncTime(const std::string& tableName, int64_t time
     updateMetadataValue(tableName, timestamp);
 }
 
+/// @brief integrity_interval in the largest whole unit that fits (86400 -> "24h").
+static std::string formatIntegrityInterval(uint32_t seconds)
+{
+    if (seconds != 0 && seconds % 3600 == 0)
+    {
+        return std::to_string(seconds / 3600) + "h";
+    }
+
+    if (seconds != 0 && seconds % 60 == 0)
+    {
+        return std::to_string(seconds / 60) + "m";
+    }
+
+    return std::to_string(seconds) + "s";
+}
+
 bool Syscollector::recoveryIntervalHasEllapsed(const std::string& tableName, int64_t integrityInterval)
 {
     int64_t currentTime = Utils::getSecondsFromEpoch();
@@ -4631,150 +5640,631 @@ bool Syscollector::recoveryIntervalHasEllapsed(const std::string& tableName, int
     return (elapsedTime >= integrityInterval);
 }
 
-void Syscollector::runRecoveryProcess()
+bool Syscollector::isCollectorEnabledForTable(const std::string& tableName) const
 {
+    if (tableName == OS_TABLE) return m_os;
+
+    if (tableName == HW_TABLE) return m_hardware;
+
+    if (tableName == HOTFIXES_TABLE) return m_hotfixes;
+
+    if (tableName == PACKAGES_TABLE) return m_packages;
+
+    if (tableName == PROCESSES_TABLE) return m_processes;
+
+    if (tableName == PORTS_TABLE) return m_ports;
+
+    if (tableName == NET_ADDRESS_TABLE || tableName == NET_IFACE_TABLE || tableName == NET_PROTOCOL_TABLE) return m_network;
+
+    if (tableName == USERS_TABLE) return m_users;
+
+    if (tableName == GROUPS_TABLE) return m_groups;
+
+    if (tableName == SERVICES_TABLE) return m_services;
+
+    if (tableName == BROWSER_EXTENSIONS_TABLE) return m_browserExtensions;
+
+    return true;
+}
+
+// #38601: no longer excluded wholesale. The lane choice, the DataClean and the marker gating
+// are driven by syscollector_identity_tests.cpp against mocked protocols; only the per-item
+// persist loop below still needs a manager, and that is what stays excluded.
+bool Syscollector::resyncTableToManager(const std::string& tableName,
+                                        const std::string& index,
+                                        const bool syncNow,
+                                        const std::string& retryNote)
+{
+    try
+    {
+        m_spDBSync->increaseEachEntryVersion(tableName);
+    }
+    catch (const std::exception& ex)
+    {
+        m_logFunction(LOG_ERROR, "Couldn't update version for every entry in " + tableName + "; " + retryNote);
+        return false;
+    }
+
+    std::vector<nlohmann::json> items;
+
+    // Determine if we need to filter by sync=1
+    // Only filter when document limits are configured (limit > 0)
+    // If limit == 0 (unlimited), recover all items without filtering
+    size_t documentLimit = getDocumentLimit(index);
+    std::string rowFilterClause;
+
+    try
+    {
+        if (documentLimit > 0)
+        {
+            // With limits: only recover items with sync=1
+            // Items with sync=0 exceeded the document limit and should not be recovered
+            rowFilterClause = "WHERE sync=1";
+        }
+        else
+        {
+            // No limits: recover all items regardless of sync value
+            rowFilterClause = "";
+        }
+
+        auto callback = [&items](ReturnTypeCallback result, const nlohmann::json & data)
+        {
+            if (result == ReturnTypeCallback::SELECTED)
+            {
+                items.push_back(data);
+            }
+        };
+
+        auto selectQuery = SelectQuery::builder()
+                           .table(tableName)
+                           .columnList({"*"})
+                           .rowFilter(rowFilterClause)
+                           .build();
+
+        m_spDBSync->selectRows(selectQuery.query(), callback);
+    }
+    catch (const std::exception& ex)
+    {
+        m_logFunction(LOG_ERROR, "Failed to retrieve elements from " + tableName + "; " + retryNote);
+        return false;
+    }
+
+    // Clear the manager's index before resending: a full-replace sync is now a
+    // DataClean followed by a DELTA sync of the fresh snapshot, never Mode::FULL
+    // (which used to make the manager unconditionally deleteByQuery over a
+    // byte-capped/truncated payload and could permanently drop whatever didn't
+    // fit in that one session).
+    //
+    // #38601: on the protocol this index's data actually rides, not unconditionally
+    // the plain one. Recovering a VD index while cleaning the plain queue would
+    // clear a queue that never held the rows and leave the VD one holding stale
+    // ones.
+    auto* protocol = protocolForIndex(index);
+
+    if (!protocol)
+    {
+        m_logFunction(LOG_WARNING, "No sync protocol available to recover table " + tableName + "; " + retryNote);
+        return false;
+    }
+
+    if (const auto cleanResult = protocol->notifyDataClean({index}); !cleanResult.success)
+    {
+        if (cleanResult.stopped || m_stopping.load())
+        {
+            m_logFunction(LOG_INFO, "Recovery of index " + index + " interrupted: module is stopping.");
+            return false;
+        }
+
+        m_logFunction(LOG_WARNING, "Failed to clear index " + index + " before recovery resync for table " + tableName +
+                      (cleanResult.failureReason.empty() ? "" : " (" + Utils::rightTrim(cleanResult.failureReason, ".") + ")") + "; " + retryNote);
+        return false;
+    }
+
+    // Every index is checked on the plain protocol, so a VD index's stored mismatches live there.
+    if (protocol != m_spSyncProtocol.get() && m_spSyncProtocol)
+    {
+        m_spSyncProtocol->clearIntegrityProgress(index);
+    }
+
+    // LCOV_EXCL_START
+    for (const auto& item : items)
+    {
+        // Build stateful event
+        auto [newData, version] = ecsData(item, tableName);
+        const auto statefulToSend{newData.dump()};
+
+        // Validate stateful event before persisting for recovery
+        bool shouldPersist = true;
+        std::string context = "recovery event, table: " + tableName;
+
+        // Use helper function to validate and log
+        bool validationPassed = validateSchemaAndLog(statefulToSend, index, context);
+
+        if (!validationPassed)
+        {
+            m_logFunction(LOG_DEBUG, "Skipping persistence of invalid recovery event");
+            shouldPersist = false;
+        }
+
+        if (shouldPersist)
+        {
+            // #38601: same protocol the DataClean above targeted. Sending a VD
+            // index's rows down the plain protocol repopulates
+            // wazuh-states-inventory-* but never reaches the vulnerability
+            // scanner, so a recovered agent gets its inventory back while its
+            // vulnerability documents stay missing.
+            protocol->persistDifference(
+                calculateHashId(item, tableName),
+                Operation::CREATE,
+                index,
+                statefulToSend,
+                item["version"].get<uint64_t>()
+            );
+        }
+    }
+
+    // LCOV_EXCL_STOP
+
+    m_logFunction(LOG_DEBUG, "Persisted " + std::to_string(items.size()) + " recovery items");
+
+    if (!syncNow)
+    {
+        // Left in the queue on purpose; the caller sends it. That caller is checkAgentIdentity(),
+        // which queues every VD table and clears the first-sync marker, so the session it sends is
+        // a VDFirst carrying the whole inventory -- there is no missing context to attach.
+        return true;
+    }
+
+    if (isVDIndex(index) && m_vdSyncEnabled)
+    {
+        // A VD session must carry the DataContext its DataValues imply (getDataContextTables).
+        // A scan gets that from processVDDataContext() once per cycle; recovery runs no scan, so
+        // without this the session leaves with one table's rows and no context: a packages
+        // recovery scans against an empty OS release, and an os or hotfixes recovery reconciles
+        // against an empty package set and solves away every existing finding.
+        processVDDataContext();
+    }
+
+    m_logFunction(LOG_DEBUG, "Starting recovery synchronization...");
+    const SyncModuleResult recoveryResult = syncModule(Mode::DELTA);
+
+    if (recoveryResult.stopped || m_stopping.load())
+    {
+        // A stop between two blocks reports success while rows are still queued, so neither
+        // "completed" message would be true. The rows stay in the on-disk queue.
+        m_logFunction(LOG_INFO, "Recovery of index " + index + " interrupted: module is stopping. The queued entries "
+                      "will be sent by a later synchronization.");
+    }
+    else if (recoveryResult.success && recoveryResult.reachedBlockLimit)
+    {
+        // The cycle stopped at its block limit, so the queue may still hold rows of this index;
+        // the next synchronization sends them.
+        m_logFunction(LOG_INFO, "Recovery of index " + index + " completed; some entries are still queued and will "
+                      "be sent in the next synchronization.");
+    }
+    else if (recoveryResult.success)
+    {
+        m_logFunction(LOG_INFO, "Recovery of index " + index + " completed.");
+    }
+    else
+    {
+        // syncModule() already reported why the session failed. The rows are queued, so the
+        // ordinary cycle delivers them; nothing about this table has to be redone.
+        m_logFunction(LOG_INFO, "Recovery of index " + index + " did not finish sending; the queued rows will be "
+                      "delivered by the next regular synchronization.");
+    }
+
+
+    return true;
+}
+
+Syscollector::AgentIdentity Syscollector::readAgentIdentity(long& currentId, int64_t& syncedId)
+{
+    currentId = AgentSyncProtocol::currentAgentId();
+    syncedId = 0;
+
+    if (currentId == 0)
+    {
+        // Nothing published yet. "Unknown" -- an unavailable provider, or one still holding the
+        // previous id, must never read as a new identity.
+        return AgentIdentity::Unknown;
+    }
+
+    if (!getMetadataValue(SYSCOLLECTOR_SYNCED_AGENT_ID_METADATA_KEY, syncedId))
+    {
+        // The read itself failed -- a busy database, not an answer. Adopting here would be the
+        // worst outcome available: a single transient failure in the window right after a
+        // re-enrollment would record the new id as already synchronized and suppress the resync
+        // permanently. Treat it like an unknown id and try again next cycle.
+        return AgentIdentity::Unknown;
+    }
+
+    if (syncedId == 0)
+    {
+        // Read cleanly, and nothing recorded: a clean install, or a database from before this
+        // marker existed. The caller adopts it and resyncs nothing -- on a clean install the
+        // ordinary first sync covers it, and on an upgraded agent the manager's copy is the one
+        // this agent has been maintaining all along.
+        return AgentIdentity::Unrecorded;
+    }
+
+    return syncedId == currentId ? AgentIdentity::Unchanged : AgentIdentity::Changed;
+}
+
+int Syscollector::agentIdentityChangeState()
+{
+    // Without a sync protocol the resync has nothing to send with, so a change would never be
+    // acted on and the sync thread would wake for it every poll period.
+    if (!m_spSyncProtocol)
+    {
+        return -1;
+    }
+
+    long currentId = 0;
+    int64_t syncedId = 0;
+
+    switch (readAgentIdentity(currentId, syncedId))
+    {
+        case AgentIdentity::Changed:
+            return 1;
+
+        case AgentIdentity::Unknown:
+            return -1;
+
+        case AgentIdentity::Unrecorded:
+        case AgentIdentity::Unchanged:
+        default:
+            return 0;
+    }
+}
+
+void Syscollector::checkAgentIdentity()
+{
+    long currentId = 0;
+    int64_t syncedId = 0;
+    const auto identity = readAgentIdentity(currentId, syncedId);
+
+    if (identity == AgentIdentity::Unrecorded)
+    {
+        updateMetadataValue(SYSCOLLECTOR_SYNCED_AGENT_ID_METADATA_KEY, currentId);
+        return;
+    }
+
+    if (identity != AgentIdentity::Changed)
+    {
+        return;
+    }
+
+    m_identityResyncAttempts.fetch_add(1);
+
+    bool anyFailed = false;
+    bool vdLaneFailed = false;
+    std::vector<std::string> vdTablesResent;
+
+    // Has the VD lane already landed for this identity? Only the combined marker below waits for
+    // both lanes, so without this a stuck plain table would have the VD inventory wiped and
+    // resent every cycle. A read that fails counts as "not done": one redundant resend is noise,
+    // while skipping it on a guess leaves the vulnerability inventory missing.
+    int64_t vdSyncedId = 0;
+    const bool vdAlreadyResent = getMetadataValue(SYSCOLLECTOR_VD_SYNCED_AGENT_ID_METADATA_KEY, vdSyncedId)
+                                 && vdSyncedId == static_cast<int64_t>(currentId);
+
+    // Same rule per plain-lane table: one already resent under this id is not cleared again, and
+    // a failed read counts as "not done". VD-lane tables follow the lane's marker instead.
+    const auto tableMarkerKey = [](const std::string & tableName)
+    {
+        return std::string(SYSCOLLECTOR_TABLE_SYNCED_AGENT_ID_METADATA_PREFIX) + tableName;
+    };
+    // The VD lane exists only while m_vdSyncEnabled; otherwise its tables ride the plain lane.
+    const auto onVDLane = [this](const std::string & index)
+    {
+        return isVDIndex(index) && m_vdSyncEnabled;
+    };
+    std::set<std::string> tablesAlreadyResent;
+
     for (const auto& [tableName, index] : INDEX_MAP)
     {
-        // Skip disabled modules
-        if (tableName == OS_TABLE && !m_os) continue;
+        if (!isCollectorEnabledForTable(tableName))
+        {
+            continue;
+        }
 
-        if (tableName == HW_TABLE && !m_hardware) continue;
+        int64_t tableSyncedId = 0;
+        const bool alreadyResent = onVDLane(index)
+                                   ? vdAlreadyResent
+                                   : getMetadataValue(tableMarkerKey(tableName), tableSyncedId)
+                                   && tableSyncedId == static_cast<int64_t>(currentId);
 
-        if (tableName == HOTFIXES_TABLE && !m_hotfixes) continue;
+        if (alreadyResent)
+        {
+            tablesAlreadyResent.insert(tableName);
+        }
+    }
 
-        if (tableName == PACKAGES_TABLE && !m_packages) continue;
+    m_logFunction(LOG_INFO,
+                  "Inventory was last synchronized as agent " + std::to_string(syncedId) + ", now running as agent " +
+                  std::to_string(currentId) + (tablesAlreadyResent.empty()
+                                               ? ". Resending every table."
+                                               : ". Resuming the resend with the tables not yet sent under this id."));
 
-        if (tableName == PROCESSES_TABLE && !m_processes) continue;
+    // The plain lane keeps one session per table: an index is cleared immediately before its own
+    // rows are queued, so a session that never reaches the manager leaves the others untouched
+    // and the marker below stays gated on what each table proved individually.
+    //
+    // The VD lane cannot work that way. To the manager a re-enrolled agent is a new agent, and a
+    // new agent's first scan is the one that indexes its vulnerabilities without raising an alert
+    // for each -- the FirstFullScan chain, which drops TEventSendReport. The agent asks for it by
+    // sending Option::VDFIRST, which it does only while vd_first_sync_completed is unset. So the
+    // three VD indices are cleared and re-persisted here without sending, the marker is reset
+    // once they are all queued, and a single session carries them: one VDFirst session over the
+    // complete inventory. Sending them table by table would give the first one a partial
+    // inventory and re-arm the marker, leaving the rest to go out as VDSYNC and alert; and each
+    // VDFirst session opens with a deleteByQuery scoped to this agent, so a second one would
+    // delete what the first indexed. The cost is that the three are cleared before any is sent.
+    // Two passes, and the order matters: syncModule() drains both protocols, so a plain table's
+    // session would also flush whatever the VD lane had queued. Persisting the VD tables only
+    // after the last plain session is what keeps their rows together for the single VDFirst
+    // session below.
+    for (const int pass :
+            {
+                0, 1
+            })
+    {
+        for (const auto& [tableName, index] : INDEX_MAP)
+        {
+            if (m_stopping.load())
+            {
+                // Cut short by shutdown: leave the identity marker alone so the next boot re-fires
+                // rather than recording a pass that never finished. The tables already resent keep
+                // their own markers, so that pass resumes with the pending ones.
+                return;
+            }
 
-        if (tableName == PORTS_TABLE && !m_ports) continue;
+            if (!isCollectorEnabledForTable(tableName))
+            {
+                continue;
+            }
 
-        if (((tableName == NET_ADDRESS_TABLE) || (tableName == NET_IFACE_TABLE) || (tableName == NET_PROTOCOL_TABLE)) && !m_network) continue;
+            // Only while the VD lane exists. With m_vdSyncEnabled false -- packages, os or,
+            // on Windows, hotfixes switched off -- synchronizeVDTables() sends Option::SYNC,
+            // so these tables gain nothing from the deferred single-session treatment and are
+            // routed through the plain lane instead. That also leaves vdTablesResent empty,
+            // which is the point: a run with no VD lane must not record vd_synced_agent_id and
+            // claim a lane that never ran. A later run that does enable the lane would honour
+            // that marker, skip the whole VD inventory, and leave it to go out as VDSYNC --
+            // an alert for every finding the manager has never seen for this identity.
+            const bool vdTable = onVDLane(index);
 
-        if (tableName == USERS_TABLE && !m_users) continue;
+            // pass 0 = the plain lane, one session each; pass 1 = the VD lane, queued only.
+            if (vdTable != (pass == 1))
+            {
+                continue;
+            }
 
-        if (tableName == GROUPS_TABLE && !m_groups) continue;
+            if (tablesAlreadyResent.count(tableName) != 0)
+            {
+                // Already resent under this identity by an earlier, unfinished pass. For the VD
+                // lane, clearing and requeueing it again would also cost an alert window.
+                continue;
+            }
 
-        if (tableName == SERVICES_TABLE && !m_services) continue;
+            if (!resyncTableToManager(tableName, index, !vdTable, "it will be retried on the next sync cycle"))
+            {
+                // Keep going: the tables that can be resent should be, and aborting here would
+                // make every later pass re-upload the ones that already succeeded. The marker is
+                // what must not move -- recording it would claim the manager holds data it never
+                // received -- so remember the failure and leave it alone at the end.
+                anyFailed = true;
+                vdLaneFailed = vdLaneFailed || vdTable;
+            }
+            else if (vdTable)
+            {
+                // Queued, not sent. Its integrity clock waits for the session below to land.
+                vdTablesResent.push_back(tableName);
+            }
+            else
+            {
+                // Stamp the integrity clock exactly as the checksum loop does after its own
+                // resync. Without this, that loop -- same pass, same locked region, immediately
+                // behind this one -- can find the interval elapsed for a table this pass just
+                // full-replaced, ask the manager for a checksum it has had no chance to
+                // recompute, and issue a second notifyDataClean for it. Duplicated work at best,
+                // and if that second clean is ordered after the rows queued here, it deletes
+                // them.
+                updateLastSyncTime(tableName, Utils::getSecondsFromEpoch());
 
-        if (tableName == BROWSER_EXTENSIONS_TABLE && !m_browserExtensions) continue;
+                // Same proof the combined marker waits for: the manager accepted the DataClean
+                // and the rows are queued in the persistent sync queue.
+                updateMetadataValue(tableMarkerKey(tableName), currentId);
+            }
+        }
+    }
 
-        // LCOV_EXCL_START
-        // Recovery process requires manager integration for checksum validation.
+    if (!vdTablesResent.empty())
+    {
+        // Reset before sending, never after: synchronizeVDTables() reads this to choose the
+        // option, and persistVDFirstSyncIfNeeded() re-arms it once the session succeeds.
+        if (!updateMetadataValue(SYSCOLLECTOR_VD_FIRST_SYNC_COMPLETED_METADATA_KEY, 0))
+        {
+            // Send anyway. Alerts for pre-existing findings are noise; VD indices left cleared
+            // with their rows still queued locally are missing data.
+            m_logFunction(LOG_WARNING,
+                          "Could not reset the VD first-sync marker; the vulnerability inventory "
+                          "will be resent as an ordinary synchronization.");
+        }
+
+        if (syncModule(Mode::DELTA).success && !vdLaneFailed)
+        {
+            // Recorded here, not with the combined marker at the end: this lane is done for this
+            // identity even if a plain table still is not, and the next cycle must not redo it.
+            updateMetadataValue(SYSCOLLECTOR_VD_SYNCED_AGENT_ID_METADATA_KEY, currentId);
+
+            for (const auto& tableName : vdTablesResent)
+            {
+                updateLastSyncTime(tableName, Utils::getSecondsFromEpoch());
+            }
+        }
+        else
+        {
+            // A session that did not land, or a VD table that could not be cleared: the marker
+            // stays unset, so the next cycle resends the whole VD lane as one VDFirst session.
+            anyFailed = true;
+        }
+    }
+
+    if (anyFailed)
+    {
+        // At least one table did not reach the manager, so the identity is not fully
+        // synchronized yet and the next pass has to try again.
+        return;
+    }
+
+    // currentId was read once, before the loop: if a second re-enrollment lands mid-pass, the
+    // rows sent after it go out stamped with the newer id while this records the older one, so
+    // the next cycle sees a mismatch and resends everything. One extra pass under rapid
+    // re-enrollment churn, never a marker claiming more than was actually sent.
+    //
+    // Both markers move together, and only once every table proved the manager accepted its
+    // DataClean, in this pass or in an earlier one under the same id. Gating on a plain sync
+    // result instead would let an empty queue -- which reports success without opening a session
+    // at all -- record a cycle that never landed.
+    //
+    // The per-table and VD markers only mean something while this transition is in progress.
+    // Cleared first, so a later enrollment that reuses an id they hold cannot skip a table; if
+    // any of them cannot be cleared, the identity is not recorded and the next cycle retries.
+    bool resetFailed = false;
+
+    for (const auto& [tableName, index] : INDEX_MAP)
+    {
+        int64_t tableSyncedId = 0;
+
+        if ((!getMetadataValue(tableMarkerKey(tableName), tableSyncedId) || tableSyncedId != 0)
+                && !updateMetadataValue(tableMarkerKey(tableName), 0))
+        {
+            resetFailed = true;
+        }
+    }
+
+    if (resetFailed || !updateMetadataValue(SYSCOLLECTOR_VD_SYNCED_AGENT_ID_METADATA_KEY, 0))
+    {
+        m_logFunction(LOG_DEBUG, "Could not clear the inventory resync progress markers; the identity will be "
+                      "recorded on the next sync cycle.");
+        return;
+    }
+
+    updateMetadataValue(SYSCOLLECTOR_SYNCED_AGENT_ID_METADATA_KEY, currentId);
+    updateMetadataValue(SYSCOLLECTOR_FIRST_SYNC_COMPLETED_METADATA_KEY, Utils::getSecondsFromEpoch());
+}
+
+void Syscollector::runRecoveryProcess()
+{
+    // A flush sending right now would have its session reset by the DataClean this may send; the
+    // next cycle runs it instead. Claimed under the mutex the flush checks it with. Also stands back
+    // from the start-up DataClean for disabled collectors, which holds the same slot: releasing it
+    // from here would let a flush start beside that DataClean.
+    std::optional<ScanGuard> recoveryGuard;
+
+    {
+        std::lock_guard<std::mutex> lock(m_pauseMutex);
+
+        if (m_flushInProgress.load() || m_recoveryInProgress.load())
+        {
+            if (m_logFunction)
+            {
+                m_logFunction(LOG_DEBUG, m_flushInProgress.load() ? "Syscollector recovery skipped: flush in progress"
+                              : "Syscollector recovery skipped: DataClean in progress");
+            }
+
+            return;
+        }
+
+        recoveryGuard.emplace(m_recoveryInProgress, m_pauseCv);
+    }
+
+    // #38601: identity before integrity. If this agent's id changed, the manager holds nothing
+    // under it, and the per-table checksum loop below would only rediscover that one table at a
+    // time, an integrity_interval apart each. Safe to drive the resync from here rather than
+    // from syncModule(): the wodle calls this after a successful sync, so resyncTableToManager()
+    // reaching syncModule() internally cannot recurse.
+    //
+    // The VD lane re-arm goes first and follows the same rules: it also resends through
+    // syncModule(), and holding the VD session back until it has run is what keeps that session
+    // complete. An identity resync in the same pass then either finds the lane released and sends
+    // its own first-scan session, or has its VD rows held with the rest until the re-arm sends them.
+    rearmVDLaneIfPending();
+    checkAgentIdentity();
+
+    const auto retryNote = "it will be retried in the next integrity_interval (" +
+                           formatIntegrityInterval(m_integrityIntervalValue) + ")";
+    std::vector<std::string> notChecked;
+
+    for (const auto& [tableName, index] : INDEX_MAP)
+    {
+        if (!isCollectorEnabledForTable(tableName)) continue;
+
+        // A stop leaves every remaining table unstamped, so it is checked after the restart
+        // instead of being counted as checked without one.
+        if (m_stopping.load())
+        {
+            break;
+        }
+
         if (recoveryIntervalHasEllapsed(tableName, m_integrityIntervalValue))
         {
             m_logFunction(LOG_DEBUG, "Starting integrity validation process for " + tableName);
-            bool full_sync_required = checkIfFullSyncRequired(tableName);
 
-            if (full_sync_required)
+            const auto check = checkIfFullSyncRequired(tableName);
+
+            // m_stopping too: quiesce() raises it before it stops the protocol, so a check that
+            // failed in between does not carry the stopped flag.
+            if (check.status == IntegrityCheckStatus::NOT_CHECKED && (check.stopped || m_stopping.load()))
             {
-                try
-                {
-                    m_spDBSync->increaseEachEntryVersion(tableName);
-                }
-                catch (const std::exception& ex)
-                {
-                    m_logFunction(LOG_ERROR, "Couldn't update version for every entry in " + tableName);
-                    return;
-                }
-
-                std::vector<nlohmann::json> items;
-
-                // Determine if we need to filter by sync=1
-                // Only filter when document limits are configured (limit > 0)
-                // If limit == 0 (unlimited), recover all items without filtering
-                size_t documentLimit = m_documentLimits[index];
-                std::string rowFilterClause;
-
-                try
-                {
-                    if (documentLimit > 0)
-                    {
-                        // With limits: only recover items with sync=1
-                        // Items with sync=0 exceeded the document limit and should not be recovered
-                        rowFilterClause = "WHERE sync=1";
-                    }
-                    else
-                    {
-                        // No limits: recover all items regardless of sync value
-                        rowFilterClause = "";
-                    }
-
-                    auto callback = [&items](ReturnTypeCallback result, const nlohmann::json & data)
-                    {
-                        if (result == ReturnTypeCallback::SELECTED)
-                        {
-                            items.push_back(data);
-                        }
-                    };
-
-                    auto selectQuery = SelectQuery::builder()
-                                       .table(tableName)
-                                       .columnList({"*"})
-                                       .rowFilter(rowFilterClause)
-                                       .build();
-
-                    m_spDBSync->selectRows(selectQuery.query(), callback);
-                }
-                catch (const std::exception& ex)
-                {
-                    m_logFunction(LOG_ERROR, "Failed to retrieve elements from " + tableName);
-                    return;
-                }
-
-                m_spSyncProtocol->clearInMemoryData();
-
-                for (const auto& item : items)
-                {
-                    // Build stateful event
-                    auto [newData, version] = ecsData(item, tableName);
-                    const auto statefulToSend{newData.dump()};
-
-                    // Validate stateful event before persisting for recovery
-                    bool shouldPersist = true;
-                    std::string context = "recovery event, table: " + tableName;
-
-                    // Use helper function to validate and log
-                    bool validationPassed = validateSchemaAndLog(statefulToSend, index, context);
-
-                    if (!validationPassed)
-                    {
-                        m_logFunction(LOG_DEBUG, "Skipping persistence of invalid recovery event");
-                        shouldPersist = false;
-                    }
-
-                    if (shouldPersist)
-                    {
-                        m_spSyncProtocol->persistDifferenceInMemory(
-                            calculateHashId(item, tableName),
-                            Operation::CREATE,
-                            index,
-                            statefulToSend,
-                            item["version"].get<uint64_t>()
-                        );
-                    }
-                }
-
-                m_logFunction(LOG_DEBUG, "Persisted " + std::to_string(items.size()) + " recovery items in memory");
-                m_logFunction(LOG_DEBUG, "Starting recovery synchronization...");
-                bool recoverySucceeded = syncModule(Mode::FULL).success;
-
-                if (recoverySucceeded)
-                {
-                    m_logFunction(LOG_DEBUG, "Recovery completed successfully");
-                }
-                else
-                {
-                    m_logFunction(LOG_DEBUG, "Recovery synchronization failed, will retry later");
-                }
-
+                m_logFunction(LOG_INFO, "Integrity check for " + index + " interrupted: module is stopping" +
+                              (check.mismatchUnconfirmed ? "; a checksum mismatch reported by the manager was not confirmed" : "") +
+                              ". It will be checked again after the restart.");
+                break;
             }
 
-            // Update the last sync time regardless of whether full sync was required
-            // This ensures the integrity check doesn't run again until integrity_interval has elapsed
+            if (check.status == IntegrityCheckStatus::NOT_CHECKED)
+            {
+                // Sync-protocol reasons are full sentences; drop the trailing period inside the parentheses.
+                notChecked.push_back(index + " (" + Utils::rightTrim(check.failureReason, ".") +
+                                     (check.mismatchUnconfirmed ? ", after a checksum mismatch reported by the manager" : "") +
+                                     ")");
+            }
+            else if (check.status == IntegrityCheckStatus::MISMATCH)
+            {
+                m_logFunction(LOG_INFO, "Checksum mismatch confirmed for " + index +
+                              "; starting recovery (index cleanup and full resend).");
+
+                // A failure here is reported by resyncTableToManager() itself. Like any other
+                // failure of this pass, the table still counts as checked, so it is not retried
+                // until the next integrity_interval -- unless a stop cut it short: the mismatch is
+                // confirmed, so the table is left unstamped and checked again after the restart.
+                if (!resyncTableToManager(tableName, index, true, retryNote) && m_stopping.load())
+                {
+                    break;
+                }
+            }
+
+            // Stamped whatever the outcome: a failed check or recovery is re-evaluated in the
+            // next integrity_interval, never in the next sync cycle.
             updateLastSyncTime(tableName, Utils::getSecondsFromEpoch());
         }
+    }
 
-        // LCOV_EXCL_STOP
+    if (!notChecked.empty())
+    {
+        std::string tables;
+
+        for (const auto& entry : notChecked)
+        {
+            tables += (tables.empty() ? "" : ", ") + entry;
+        }
+
+        m_logFunction(LOG_WARNING, "Integrity check could not be performed for " + std::to_string(notChecked.size()) +
+                      " table(s): " + tables + "; they will be checked again in the next integrity_interval (" +
+                      formatIntegrityInterval(m_integrityIntervalValue) + ").");
     }
 }
 

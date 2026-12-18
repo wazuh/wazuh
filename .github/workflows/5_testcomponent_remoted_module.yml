@@ -1,0 +1,119 @@
+name: 5.X - Remoted Module - Component tests
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [synchronize, opened, reopened, ready_for_review]
+    paths:
+      - ".github/workflows/5_testcomponent_remoted_module.yml"
+      # remoted_module_utest (test/CMakeLists.txt) links the remoted_module library built from src/
+      # and include/ (REMOTED_MODULE_SRC, `add_library(remoted_module)` in CMakeLists.txt). Not tools/
+      # (load-balancer lab, send_*.py drivers) or README.md. remoted_module links none of remoted's C sources;
+      # its only parent on the configure path is src/remoted/CMakeLists.txt (registered by src/CMakeLists.txt).
+      - "src/remoted/remoted_module/CMakeLists.txt"
+      - "src/remoted/remoted_module/include/**"
+      - "src/remoted/remoted_module/src/**"
+      - "src/remoted/remoted_module/test/**"
+      - "src/remoted/CMakeLists.txt"
+      # Linked: wazuh_metrics, wazuh_uds_http_server, ca_bundle (target_link_libraries in CMakeLists.txt; the
+      # test also links wazuh_metrics and ca_bundle directly, test/CMakeLists.txt). wazuh_uds_http_server is
+      # registered by the first consumer's guarded add_subdirectory (src/CMakeLists.txt).
+      - "src/shared_modules/ca_bundle/**/CMakeLists.txt"
+      - "src/shared_modules/ca_bundle/include/**"
+      - "src/shared_modules/ca_bundle/src/**"
+      - "src/shared_modules/metrics/**/CMakeLists.txt"
+      - "src/shared_modules/metrics/include/**"
+      - "src/shared_modules/metrics/src/**"
+      - "src/shared_modules/uds_http_server/**/CMakeLists.txt"
+      - "src/shared_modules/uds_http_server/include/**"
+      - "src/shared_modules/uds_http_server/src/**"
+      # Headers from shared_modules/utils and common/commonDefs.h (included by
+      # utils/loggerHelper.h). utils/flatbuffers is built by build_external_deps, step "Build flatbuffer schemas".
+      # utils' own tests and benchmark are another component's tree; only their CMakeLists.txt are on
+      # the configure path (utils/CMakeLists.txt).
+      - "src/shared_modules/utils/**"
+      - "!src/shared_modules/utils/tests/**"
+      - "!src/shared_modules/utils/benchmark/**"
+      - "src/shared_modules/utils/tests/CMakeLists.txt"
+      - "src/shared_modules/utils/benchmark/CMakeLists.txt"
+      - "src/shared_modules/common/**"
+      # Licence texts, not build inputs.
+      - "!src/shared_modules/*/COPYING"
+      # Configure path: build_target_cpp configures all of src/ as one tree
+      # (the `cmake ..` configure in build_target_cpp/action.yml) -- src/CMakeLists.txt (src/cmake/*.cmake,
+      # VERSION.json) and src/external/CMakeLists.txt (ext_* targets, wazuhext).
+      - "src/CMakeLists.txt"
+      - "src/cmake/**"
+      - "src/external/CMakeLists.txt"
+      - "VERSION.json"
+      # build_external_deps runs make deps/build-external (src/Makefile `deps`, ref list from
+      # tools/get_git_refs.sh, GIT_REFS_LIST) and builds the http-request submodule
+      # (step "Build http-request"). A submodule bump changes only the gitlink path, which no '/**'
+      # pattern matches.
+      - "src/Makefile"
+      - "src/deps.lock.mk"
+      - "tools/get_git_refs.sh"
+      - "src/shared_modules/http-request"
+      # Result-affecting actions this workflow executes.
+      - ".github/actions/build_external_deps/**"
+      - ".github/actions/build_target_cpp/**"
+      - ".github/actions/test_cpp/**"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  remoted-module-tests:
+    if: ${{ github.event_name != 'pull_request' || !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    # The asan leg's build alone takes 34-57 min (build_target_cpp compiles serially) and its tests ~5 min,
+    # so 60 cancelled it mid-test; the valgrind leg takes ~25 min.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # This leg keeps its name (check names) but does not wrap ctest in valgrind (the valgrind
+          # input is false, so test_cpp's valgrind branch is unused), so it is the plain,
+          # non-sanitized build of the suite. The asan leg is the memory gate. The two are not duplicates: each has failed on its own in CI
+          # (the suite binds real TCP ports and is timing-sensitive), and this one answers in
+          # about a third of the time.
+          - test_type: valgrind
+            asan_enabled: "false"
+            valgrind_enabled: "false"
+          - test_type: asan
+            asan_enabled: "true"
+            valgrind_enabled: "false"
+    name: Run tests (${{ matrix.test_type }})
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # remoted_module_utest GTEST_SKIP()s its TLS, PKI and enrollment cases when the openssl CLI is
+      # missing (test/unit/testTlsServer.hpp, httpServer_test.cpp, the *E2E_test.cpp fixtures) and
+      # three admin-socket cases when the host has a real /etc/wazuh-manager
+      # (test/unit/adminServer_test.cpp), and ctest reports a binary with skipped cases as passed.
+      # Fail here, before the long build, rather than go green with those cases not run.
+      - name: Check the suite's preconditions
+        run: |
+          openssl version
+          if [ -e /etc/wazuh-manager ]; then
+            echo "::error::/etc/wazuh-manager exists on this runner; remoted_module_utest would skip its admin-socket cases"
+            exit 1
+          fi
+
+      - uses: ./.github/actions/build_external_deps
+
+      - uses: ./.github/actions/build_target_cpp
+        with:
+          target: "remoted_module_utest"
+          test: "true"
+          asan: ${{ matrix.asan_enabled }}
+
+      - uses: ./.github/actions/test_cpp
+        with:
+          target: "remoted_module_utest"
+          valgrind: ${{ matrix.valgrind_enabled }}

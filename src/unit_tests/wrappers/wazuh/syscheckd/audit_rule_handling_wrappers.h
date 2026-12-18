@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -10,8 +10,6 @@
 
 #ifndef AUDIT_RULE_HANDLING_WRAPPERS
 #define AUDIT_RULE_HANDLING_WRAPPERS
-
-void __wrap_fim_rules_initial_load();
 
 void __wrap_add_whodata_directory(const char *path);
 

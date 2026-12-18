@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All rights reserved.
  *
@@ -14,6 +14,7 @@
 #include "os_net.h"
 #include "remoted.h"
 #include "config.h"
+#include "mconf-config.h"
 #include "module_limits.h"
 
 /* Global variables */
@@ -31,9 +32,8 @@ int worker_pool;
 int merge_shared;
 size_t ctrl_msg_queue_size;
 int keyupdate_interval;
-int router_forwarding_disabled;
-int state_interval;
-rlim_t nofile;
+rlim_t nofile;          // remoted.rlimit_nofile as configured; what getconfig reports
+rlim_t nofile_effective; // Soft limit in force once HandleRemote() has raised it
 int sender_pool;
 int rto_sec;
 int rto_msec;
@@ -47,7 +47,11 @@ size_t batch_events_capacity;
 size_t batch_events_per_agent_capacity;
 size_t queue_max_bytes;
 size_t batch_events_max_bytes;
+size_t batch_events_per_agent_max_bytes;
 int enrich_cache_expire_time;
+int legacy_task_polling_interval;
+int unauthenticated_timeout;
+int unauthenticated_max;
 
 /* Manager's module limits instance */
 module_limits_t manager_module_limits;
@@ -56,8 +60,6 @@ bool manager_module_limits_enabled = true;
 /* Read the config file (the remote access) */
 int RemotedConfig(const char *cfgfile, remoted *cfg)
 {
-    int modules = 0;
-
     /* Initialize module limits with default values */
     module_limits_init(&manager_module_limits);
 
@@ -85,12 +87,19 @@ int RemotedConfig(const char *cfgfile, remoted *cfg)
     /* SCA limits */
     manager_module_limits.sca.checks = getDefine_Int_default("sca", "checks_limit", 0, INT_MAX, 30000);
 
-    modules |= CREMOTE;
 
     cfg->port = 0;
     cfg->queue_size = 131072;
+    cfg->legacy_enabled = false;
+    cfg->legacy_ca_delivery = true;
     cfg->allow_higher_versions = REMOTED_ALLOW_AGENTS_HIGHER_VERSIONS_DEFAULT;
     cfg->connection_overtake_time = 60;
+    cfg->rids_closing_time = REMOTED_RIDS_CLOSING_TIME_DEFAULT;
+    cfg->https.verification_mode = REMOTED_HTTPS_VERIFY_UNSET;
+    /* Not 0: that is "no rate limit", a setting an operator can ask for explicitly. UNSET is what
+     * makes an <https> block that never mentions these fall back to the module's own defaults. */
+    cfg->https.enroll_rate_limit = REMOTED_HTTPS_RATE_LIMIT_UNSET;
+    cfg->https.cacerts_rate_limit = REMOTED_HTTPS_RATE_LIMIT_UNSET;
 
     // Initialize all internal options
     receive_chunk = (unsigned)getDefine_Int_default("remoted", "receive_chunk", 1024, 16384, 4096);
@@ -107,9 +116,8 @@ int RemotedConfig(const char *cfgfile, remoted *cfg)
     pass_empty_keyfile = getDefine_Int_default("remoted", "pass_empty_keyfile", 0, 1, 1);
     ctrl_msg_queue_size = (size_t)getDefine_Int_default("remoted", "control_msg_queue_size", 4096, 0x1 << 20, 16384);
     keyupdate_interval = getDefine_Int_default("remoted", "keyupdate_interval", 1, 3600, 10);
-    router_forwarding_disabled = getDefine_Int_default("remoted", "router_forwarding_disabled", 0, 1, 0);
-    state_interval = getDefine_Int_default("remoted", "state_interval", 0, 86400, 5);
-    nofile = getDefine_Int_default("remoted", "rlimit_nofile", 1024, 1048576, 458752);
+    nofile = getDefine_Int_default("remoted", "rlimit_nofile", 1024, 1048576, 65536);
+    nofile_effective = nofile;
     sender_pool = getDefine_Int_default("remoted", "sender_pool", 1, 64, 8);
     request_pool = getDefine_Int_default("remoted", "request_pool", 1, 4096, 1024);
     request_timeout = getDefine_Int_default("remoted", "request_timeout", 1, 600, 10);
@@ -120,20 +128,50 @@ int RemotedConfig(const char *cfgfile, remoted *cfg)
     shared_reload_interval = getDefine_Int_default("remoted", "shared_reload", 1, 18000, 10);
     disk_storage = getDefine_Int_default("remoted", "disk_storage", 0, 1, 0);
     _s_verify_counter = getDefine_Int_default("remoted", "verify_msg_id", 0, 1, 0);
+    /* The message-counter options belong to OS_StartCounter() (msgs.c), which runs only once remoted has
+     * daemonized. Read them here, on the path `wazuh-remoted -t` also runs, so an out-of-range value
+     * (getDefine_Int_default() exits on one) fails the config test, and so `wazuh-manager-control check`
+     * and the start, instead of stopping remoted after the start was reported as successful.
+     * OS_StartCounter() keeps a counter that is already set, so remoted runs with these very values;
+     * the agent, which never calls RemotedConfig(), still has them read there. Same ranges and defaults. */
+    _s_recv_flush = (unsigned int)getDefine_Int_default("remoted", "recv_counter_flush", 10, 999999, 128);
+    _s_comp_print = (unsigned int)getDefine_Int_default("remoted", "comp_average_printout", 10, 999999, 19999);
     batch_events_capacity = (size_t)getDefine_Int_default("remoted", "batch_events_capacity", 0, 0x1<<20, 131072);
-    batch_events_per_agent_capacity = (size_t)getDefine_Int_default("remoted", "batch_events_per_agent_capacity", 0, 0x1<<20, 131072);
+    batch_events_per_agent_capacity = (size_t)getDefine_Int_default("remoted", "batch_events_per_agent_capacity", 0, 0x1<<20, 32768);
     // Byte-capacity limits (0 = unlimited).  Values < 1 KiB are rejected at startup.
     queue_max_bytes = (size_t)getDefine_Int_default("remoted", "queue_max_bytes", 0, INT_MAX, 64 * 1024 * 1024);
     batch_events_max_bytes = (size_t)getDefine_Int_default("remoted", "batch_events_max_bytes", 0, INT_MAX, 32 * 1024 * 1024);
+    batch_events_per_agent_max_bytes = (size_t)getDefine_Int_default("remoted", "batch_events_per_agent_max_bytes", 0, INT_MAX, 8 * 1024 * 1024);
     enrich_cache_expire_time = getDefine_Int_default("remoted", "enrich_cache_expire_time", 60, 86400, 300);
+    legacy_task_polling_interval = getDefine_Int_default("remoted", "legacy_task_polling_interval", 300, 86400, 900);
+    unauthenticated_timeout = getDefine_Int_default("remoted", "unauthenticated_timeout", 10, 3600, 60);
+    unauthenticated_max = getDefine_Int_default("remoted", "unauthenticated_max", 64, 1048576, 16384);
 
     /* Setting default values for global parameters */
     cfg->global.agents_disconnection_time = 900;
-    cfg->global.agents_disconnection_alert_time = 0;
 
-    if (ReadConfig(modules, cfgfile, cfg, NULL) < 0 ||
-        ReadConfig(CGLOBAL, cfgfile, &cfg->global, NULL) < 0 ) {
+    /* /etc/wazuh-manager/wazuh-manager.conf: loaded once per process (schema + defaults applied), then each section
+     * of the effective document is read as cJSON (mconf-config.h). */
+    if (w_mconf_load(cfgfile) < 0) {
         return (OS_INVALID);
+    }
+
+    {
+        cJSON *remote = w_mconf_section("remote");
+        int ret = Read_Remote_JSON(remote, cfg);
+        cJSON_Delete(remote);
+
+        if (ret < 0) {
+            return (OS_INVALID);
+        }
+
+        cJSON *global = w_mconf_section("global");
+        ret = Read_Global_JSON(global, &cfg->global);
+        cJSON_Delete(global);
+
+        if (ret < 0) {
+            return (OS_INVALID);
+        }
     }
 
     if (cfg->queue_size < 1) {
@@ -155,6 +193,11 @@ int RemotedConfig(const char *cfgfile, remoted *cfg)
         return OS_INVALID;
     }
 
+    if (batch_events_per_agent_max_bytes > 0 && batch_events_per_agent_max_bytes < 1024) {
+        merror("remoted.batch_events_per_agent_max_bytes (%zu) is below the minimum of 1024 bytes.", batch_events_per_agent_max_bytes);
+        return OS_INVALID;
+    }
+
     /* Get node name and cluster name of the manager */
     node_name = get_node_name();
     cluster_name = get_cluster_name();
@@ -163,53 +206,14 @@ int RemotedConfig(const char *cfgfile, remoted *cfg)
 }
 
 
+/* getconfig "remote": the effective `remote` section of /etc/wazuh-manager/wazuh-manager.conf (schema defaults
+ * applied, native types), exactly what RemotedConfig() loaded. Feeds one endpoint:
+ * GET /cluster/.../configuration/request/remote, which asks the daemon over its socket. */
 cJSON *getRemoteConfig(void) {
-
     cJSON *root = cJSON_CreateObject();
-    cJSON *rem = cJSON_CreateArray();
-    char port[255] = {0};
-    char queue_size[255] = {0};
+    cJSON *remote = w_mconf_section("remote");
 
-    cJSON *conn = cJSON_CreateObject();
-    cJSON_AddStringToObject(conn,"connection","secure");
-    if (logr.ipv6) cJSON_AddStringToObject(conn,"ipv6","yes"); else cJSON_AddStringToObject(conn,"ipv6","no");
-
-    if (logr.lip) cJSON_AddStringToObject(conn,"local_ip",logr.lip);
-
-    if (logr.proto) {
-        cJSON * proto_array = cJSON_CreateArray();
-
-        /* If TCP is enabled */
-        if (logr.proto & REMOTED_NET_PROTOCOL_TCP) {
-            cJSON_AddItemToArray(proto_array, cJSON_CreateString(REMOTED_NET_PROTOCOL_TCP_STR));
-        }
-        /* If UDP is enabled */
-        if (logr.proto & REMOTED_NET_PROTOCOL_UDP) {
-            cJSON_AddItemToArray(proto_array, cJSON_CreateString(REMOTED_NET_PROTOCOL_UDP_STR));
-        }
-        cJSON_AddItemToObject(conn, "protocol", proto_array);
-    }
-
-    if (logr.port){
-        sprintf(port,"%d",logr.port);
-        cJSON_AddStringToObject(conn,"port",port);
-    }
-
-    if (logr.queue_size) {
-        sprintf(queue_size,"%ld",logr.queue_size);
-        cJSON_AddStringToObject(conn,"queue_size", queue_size);
-
-        cJSON * agents = cJSON_CreateObject();
-        cJSON_AddStringToObject(agents, "allow_higher_versions", logr.allow_higher_versions ? "yes" : "no");
-        cJSON_AddItemToObject(conn, "agents", agents);
-    }
-
-    cJSON_AddNumberToObject(conn, "connection_overtake_time", logr.connection_overtake_time);
-
-    cJSON_AddItemToArray(rem,conn);
-
-    cJSON_AddItemToObject(root,"remote",rem);
-
+    cJSON_AddItemToObject(root, "remote", remote != NULL ? remote : cJSON_CreateObject());
     return root;
 }
 
@@ -247,13 +251,15 @@ cJSON *getRemoteInternalConfig(void) {
     cJSON_AddNumberToObject(remoted,"worker_pool",worker_pool);
     cJSON_AddNumberToObject(remoted,"control_msg_queue_size",ctrl_msg_queue_size);
     cJSON_AddNumberToObject(remoted,"keyupdate_interval",keyupdate_interval);
-    cJSON_AddNumberToObject(remoted,"router_forwarding_disabled",router_forwarding_disabled);
-    cJSON_AddNumberToObject(remoted,"state_interval",state_interval);
     cJSON_AddNumberToObject(remoted,"batch_events_capacity",batch_events_capacity);
     cJSON_AddNumberToObject(remoted,"batch_events_per_agent_capacity",batch_events_per_agent_capacity);
     cJSON_AddNumberToObject(remoted,"queue_max_bytes",(double)queue_max_bytes);
     cJSON_AddNumberToObject(remoted,"batch_events_max_bytes",(double)batch_events_max_bytes);
+    cJSON_AddNumberToObject(remoted,"batch_events_per_agent_max_bytes",(double)batch_events_per_agent_max_bytes);
     cJSON_AddNumberToObject(remoted,"enrich_cache_expire_time",enrich_cache_expire_time);
+    cJSON_AddNumberToObject(remoted, "legacy_task_polling_interval", legacy_task_polling_interval);
+    cJSON_AddNumberToObject(remoted, "unauthenticated_timeout", unauthenticated_timeout);
+    cJSON_AddNumberToObject(remoted, "unauthenticated_max", unauthenticated_max);
 
     cJSON_AddItemToObject(internals,"remoted",remoted);
     cJSON_AddItemToObject(root,"internal",internals);
@@ -262,18 +268,11 @@ cJSON *getRemoteInternalConfig(void) {
 
 }
 
+/* getconfig "global": the effective `global` section of /etc/wazuh-manager/wazuh-manager.conf. */
 cJSON *getRemoteGlobalConfig(void) {
-
     cJSON *root = cJSON_CreateObject();
-    cJSON *global = cJSON_CreateObject();
-    cJSON *remoted = cJSON_CreateObject();
+    cJSON *global = w_mconf_section("global");
 
-    cJSON_AddNumberToObject(remoted,"agents_disconnection_alert_time",logr.global.agents_disconnection_alert_time);
-    cJSON_AddNumberToObject(remoted,"agents_disconnection_time",logr.global.agents_disconnection_time);
-
-    cJSON_AddItemToObject(global,"remoted",remoted);
-    cJSON_AddItemToObject(root,"global",global);
-
+    cJSON_AddItemToObject(root, "global", global != NULL ? global : cJSON_CreateObject());
     return root;
-
 }

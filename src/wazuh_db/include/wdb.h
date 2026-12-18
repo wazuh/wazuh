@@ -1,7 +1,6 @@
 /*
  * Wazuh SQLite integration
- * Copyright (C) 2015, Wazuh Inc.
- * June 06, 2016.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -19,7 +18,6 @@
 #include "syscheck_op.h"
 #include "wazuhdb_op.h"
 #include "regex_op.h"
-#include "router.h"
 #include "global-config.h"
 
 #define WDB_MAX_COMMAND_SIZE    512
@@ -62,23 +60,21 @@ typedef enum wdb_global_group_hash_operations_t {
 #define WDB_GROUP_MODE_OVERRIDE "override"
 #define WDB_GROUP_MODE_APPEND "append"
 
-#define WDB_GROUP_HASH_SIZE        8 /* Size of the groups hash */
+#define WDB_GROUP_HASH_SIZE        32 /* Size of the groups hash */
 
 #define WDB_BLOCK_SEND_TIMEOUT_S   1 /* Max time in seconds waiting for the client to receive the information sent with a blocking method*/
 
 typedef enum wdb_stmt {
     WDB_STMT_GLOBAL_INSERT_AGENT,
-    WDB_STMT_GLOBAL_UPDATE_AGENT_NAME,
     WDB_STMT_GLOBAL_UPDATE_AGENT_VERSION,
     WDB_STMT_GLOBAL_UPDATE_AGENT_VERSION_IP,
     WDB_STMT_GLOBAL_UPDATE_AGENT_KEEPALIVE,
+    WDB_STMT_GLOBAL_SET_AGENT_CREDENTIALS,
     WDB_STMT_GLOBAL_UPDATE_AGENT_CONNECTION_STATUS,
     WDB_STMT_GLOBAL_UPDATE_AGENT_STATUS_CODE,
+    WDB_STMT_GLOBAL_UPDATE_AGENT_STATUS_CODE_KEEPALIVE,
     WDB_STMT_GLOBAL_DELETE_AGENT,
-    WDB_STMT_GLOBAL_SELECT_AGENT_NAME,
-    WDB_STMT_GLOBAL_FIND_AGENT,
     WDB_STMT_GLOBAL_FIND_GROUP,
-    WDB_STMT_GLOBAL_UPDATE_AGENT_GROUPS_HASH,
     WDB_STMT_GLOBAL_INSERT_AGENT_GROUP,
     WDB_STMT_GLOBAL_SELECT_GROUP_BELONG,
     WDB_STMT_GLOBAL_INSERT_AGENT_BELONG,
@@ -95,7 +91,6 @@ typedef enum wdb_stmt {
     WDB_STMT_GLOBAL_SYNC_SET,
     WDB_STMT_GLOBAL_GROUP_SYNC_REQ_GET,
     WDB_STMT_GLOBAL_GROUP_SYNC_ALL_GET,
-    WDB_STMT_GLOBAL_GROUP_SYNCREQ_FIND,
     WDB_STMT_GLOBAL_AGENT_GROUPS_NUMBER_GET,
     WDB_STMT_GLOBAL_GROUP_SYNC_SET,
     WDB_STMT_GLOBAL_GROUP_PRIORITY_GET,
@@ -109,20 +104,9 @@ typedef enum wdb_stmt {
     WDB_STMT_GLOBAL_GET_AGENTS_AND_GROUP,
     WDB_STMT_GLOBAL_GET_AGENTS_CONTEXT,
     WDB_STMT_GLOBAL_GET_AGENTS_BY_CONNECTION_STATUS,
-    WDB_STMT_GLOBAL_GET_AGENTS_BY_CONNECTION_STATUS_AND_NODE,
     WDB_STMT_GLOBAL_GET_AGENT_INFO,
     WDB_STMT_GLOBAL_GET_AGENTS_TO_DISCONNECT,
-    WDB_STMT_GLOBAL_RESET_CONNECTION_STATUS,
     WDB_STMT_GLOBAL_AGENT_EXISTS,
-    WDB_STMT_TASK_INSERT_TASK,
-    WDB_STMT_TASK_GET_LAST_AGENT_TASK,
-    WDB_STMT_TASK_GET_LAST_AGENT_UPGRADE_TASK,
-    WDB_STMT_TASK_UPDATE_TASK_STATUS,
-    WDB_STMT_TASK_GET_TASK_BY_STATUS,
-    WDB_STMT_TASK_DELETE_OLD_TASKS,
-    WDB_STMT_TASK_DELETE_TASK,
-    WDB_STMT_TASK_CANCEL_PENDING_UPGRADE_TASKS,
-    WDB_STMT_PRAGMA_JOURNAL_WAL,
     WDB_STMT_PRAGMA_ENABLE_FOREIGN_KEYS,
     WDB_STMT_PRAGMA_SYNCHRONOUS_NORMAL,
     WDB_STMT_SIZE // This must be the last constant
@@ -160,8 +144,6 @@ typedef enum wdb_backup_db {
 #include "wdb_pool.h"
 
 extern char *schema_global_sql;
-extern char *schema_task_manager_sql;
-extern _Config gconfig;
 
 /**
  * @brief pointer to function for any transaction
@@ -185,16 +167,6 @@ wdb_t * wdb_open_global();
  * @return wdb_t* Database Structure that store mitre database or NULL on failure.
  */
 wdb_t * wdb_open_mitre();
-
-
-/**
- * @brief Open task database and store in DB poll.
- *
- * It is opened every time a query to Task database is done.
- *
- * @return wdb_t* Database Structure that store task database or NULL on failure.
- */
-wdb_t * wdb_open_tasks();
 
 /**
  * @brief Frees agent_info_data struct memory.
@@ -272,19 +244,24 @@ int wdb_begin2(wdb_t * wdb);
 int wdb_commit(wdb_t * wdb);
 int wdb_commit2(wdb_t * wdb);
 
-/**
- * @brief Rollback transaction
- * @param[in] wdb Database to query for the table existence.
- * @return 0 when succeed, !=0 otherwise.
-*/
-int wdb_rollback(wdb_t * wdb);
-
-
 /* Create global database */
 int wdb_create_global(const char *path);
 
 /* Create new database file from SQL script */
 int wdb_create_file(const char *path, const char *source);
+
+/**
+ * @brief Run every statement of an embedded SQL schema against an open database.
+ *
+ * Applying a schema whose statements are all IF NOT EXISTS is idempotent, so this may be called
+ * on an existing database to pick up tables added by a later release. It cannot alter a table
+ * that already exists.
+ *
+ * @param[in] db Open database handle.
+ * @param[in] source Schema text, as embedded by embed_sql.cmake.
+ * @return OS_SUCCESS on success, OS_INVALID if any statement failed to prepare or step.
+ */
+int wdb_apply_schema(sqlite3 *db, const char *source);
 
 /**
  * @brief Rebuild database.
@@ -423,6 +400,25 @@ cJSON* wdb_exec_stmt(sqlite3_stmt* stmt);
  */
 cJSON* wdb_exec(sqlite3* db, const char * sql);
 
+/**
+ * @brief Like wdb_exec(), for a statement received from a client: it can read and write the
+ *        database of the handle and no other file. ATTACH and VACUUM are refused.
+ *
+ * @param [in] db The SQL database to be queried.
+ * @param [in] sql The SQL query.
+ * @return JSON array with the query results. NULL On error.
+ */
+cJSON* wdb_exec_restricted(sqlite3* db, const char * sql);
+
+/**
+ * @brief Whether a file is a Global database that can be put in use: SQLite finds nothing wrong
+ *        in it and it has the agent table. The file is opened read-only and closed again.
+ *
+ * @param [in] path File to check.
+ * @return true when it is, false when it is not or it cannot be read.
+ */
+bool wdb_is_global_database(const char *path);
+
 // Execute SQL script into an database
 int wdb_sql_exec(wdb_t *wdb, const char *sql_exec);
 
@@ -454,17 +450,6 @@ void wdb_global_post(void *wdb_ctx);
 int wdb_parse_global_insert_agent(wdb_t * wdb, char * input, char * output);
 
 /**
- * @brief Function to parse the update agent name request.
- *
- * @param [in] wdb The global struct database.
- * @param [in] input String with the agent data in JSON format.
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_global_update_agent_name(wdb_t * wdb, char * input, char * output);
-
-/**
  * @brief Function to parse the update agent data request.
  *
  * @param [in] wdb The global struct database.
@@ -474,17 +459,6 @@ int wdb_parse_global_update_agent_name(wdb_t * wdb, char * input, char * output)
  *        -1 On error: response contains "err" and an error description.
  */
 int wdb_parse_global_update_agent_data(wdb_t * wdb, char * input, char * output);
-
-/**
- * @brief Function to get the groups integrity information in global.db.
- *
- * @param wdb The global struct database.
- * @param input String with 'hash'.
- * @param output Response of the query in JSON format.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_get_groups_integrity(wdb_t * wdb, char * input, char* output);
 
 /**
  * @brief Function to recalculate the agent group hash in global.db.
@@ -517,6 +491,19 @@ int wdb_parse_global_get_agent_info(wdb_t * wdb, char * input, char * output);
  *        -1 On error: response contains "err" and an error description.
  */
 int wdb_parse_global_update_agent_keepalive(wdb_t * wdb, char * input, char * output);
+
+/**
+ * @brief Function to parse the set-agent-credentials request (re-enrollment, issue #38993):
+ *        {"id":N,"name":"...","register_ip":"...","internal_key":"...","reenroll_secret":"..."},
+ *        the five fields mandatory.
+ *
+ * @param [in] wdb The global struct database.
+ * @param [in] input String with the JSON of the agent's new credentials.
+ * @param [out] output Response of the query.
+ * @return 0 Success: response contains "ok".
+ *        -1 On error: invalid DB query syntax.
+ */
+int wdb_parse_global_set_agent_credentials(wdb_t * wdb, char * input, char * output);
 
 /**
  * @brief Function to parse the update agent connection status.
@@ -552,17 +539,6 @@ int wdb_parse_global_update_status_code(wdb_t * wdb, char * input, char * output
 int wdb_parse_global_delete_agent(wdb_t * wdb, char * input, char * output);
 
 /**
- * @brief Function to parse the select agent name request.
- *
- * @param [in] wdb The global struct database.
- * @param [in] input String with 'agent_id'.
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_global_select_agent_name(wdb_t * wdb, char * input, char * output);
-
-/**
  * @brief Function to parse the select agent group request.
  *
  * @param [in] wdb The global struct database.
@@ -572,17 +548,6 @@ int wdb_parse_global_select_agent_name(wdb_t * wdb, char * input, char * output)
  *        -1 On error: response contains "err" and an error description.
  */
 int wdb_parse_global_select_agent_group(wdb_t * wdb, char * input, char * output);
-
-/**
- * @brief Function to parse the find agent request.
- *
- * @param [in] wdb The global struct database.
- * @param [in] input String JSON with the agent name and ip.
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_global_find_agent(wdb_t * wdb, char * input, char * output);
 
 /**
  * @brief Function to parse the find group request.
@@ -605,17 +570,6 @@ int wdb_parse_global_find_group(wdb_t * wdb, char * input, char * output);
  *        -1 On error: response contains "err" and an error description.
  */
 int wdb_parse_global_insert_agent_group(wdb_t * wdb, char * input, char * output);
-
-/**
- * @brief Function to parse the select group from belongs table request.
- *
- * @param [in] wdb The global struct database.
- * @param [in] input String with the agent id in JSON format.
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_global_select_group_belong(wdb_t *wdb, char *input, char *output);
 
 /**
  *
@@ -747,17 +701,6 @@ int wdb_parse_global_get_all_agents(wdb_t* wdb, char* input, char* output);
  * @return 0 Success: response contains the value. -1 On error: invalid DB query syntax.
  */
 int wdb_parse_global_get_distinct_agent_groups(wdb_t* wdb, char *input, char* output);
-
-/**
- * @brief Function to parse the reset agent connection status request.
- *
- * @param [in] wdb The global struct database.
- * @param [in] input String with the 'sync_status'.
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_reset_agents_connection(wdb_t * wdb, char* input, char * output);
 
 /**
  * @brief Function to parse the get agents by connection status request.
@@ -906,7 +849,6 @@ int wdb_calculate_stmt_checksum(wdb_t * wdb, sqlite3_stmt * stmt, os_sha1 hexdig
  */
 wdb_t * wdb_upgrade_global(wdb_t *wdb);
 
-
 /**
  * @brief Enables foreign keys usage into the specified database.
  *
@@ -925,21 +867,13 @@ int wdb_enable_foreign_keys(sqlite3 *db);
  * @param [in] ip The agent IP address
  * @param [in] register_ip The agent registration IP address
  * @param [in] internal_key The agent key
+ * @param [in] reenroll_secret The agent's re-enrollment secret (64 hex chars, issue #38993), or NULL when
+ *             the record comes from a path that has none (client.keys mirroring, legacy 1515).
  * @param [in] group The agent group
  * @param [in] date_add The agent addition date.
  * @return Returns 0 on success or -1 on error.
  */
-int wdb_global_insert_agent(wdb_t *wdb, int id, char* name, char* ip, char* register_ip, char* internal_key, char* group, int date_add);
-
-/**
- * @brief Function to update an agent name.
- *
- * @param [in] wdb The Global struct database.
- * @param [in] id The agent ID
- * @param [in] name The agent name
- * @return Returns 0 on success or -1 on error.
- */
-int wdb_global_update_agent_name(wdb_t *wdb, int id, char* name);
+int wdb_global_insert_agent(wdb_t *wdb, int id, char* name, char* ip, char* register_ip, char* internal_key, char* reenroll_secret, char* group, int date_add);
 
 /**
  * @brief Function to update an agent version data.
@@ -954,12 +888,9 @@ int wdb_global_update_agent_name(wdb_t *wdb, int id, char* name);
  * @param [in] os_platform The agent's operating system platform.
  * @param [in] os_arch The agent's operating system architecture.
  * @param [in] version The agent's version.
- * @param [in] merged_sum The agent's merged sum.
- * @param [in] node_name The agent's manager node name.
  * @param [in] agent_ip The agent's IP address.
  * @param [in] connection_status The agent's connection status.
  * @param [in] sync_status The agent's synchronization status in cluster.
- * @param [in] group_config_status The agent's shared configuration synchronization status.
  * @return Returns 0 on success or -1 on error.
  */
 int wdb_global_update_agent_version(wdb_t *wdb,
@@ -972,12 +903,9 @@ int wdb_global_update_agent_version(wdb_t *wdb,
                                     const char *os_platform,
                                     const char *os_arch,
                                     const char *version,
-                                    const char *merged_sum,
-                                    const char *node_name,
                                     const char *agent_ip,
                                     const char *connection_status,
-                                    const char *sync_status,
-                                    const char *group_config_status);
+                                    const char *sync_status);
 
 /**
  * @brief Function to update an agent keepalive and the synchronization status.
@@ -989,6 +917,22 @@ int wdb_global_update_agent_version(wdb_t *wdb,
  * @return Returns 0 on success or -1 on error.
  */
 int wdb_global_update_agent_keepalive(wdb_t *wdb, int id, const char *connection_status, const char *sync_status);
+
+/**
+ * @brief Function to rotate an agent's credentials in place (re-enrollment, issue #38993): its name,
+ *        registration IP, key and re-enrollment secret are replaced; the row -- and with it the id,
+ *        date_add and every other column -- stays. The counterpart of insert-agent for an agent that
+ *        already exists.
+ *
+ * @param [in] wdb The Global struct database.
+ * @param [in] id The agent ID.
+ * @param [in] name The agent's (possibly new) name.
+ * @param [in] register_ip The IP the agent re-enrolled from.
+ * @param [in] internal_key The new key, as written to client.keys.
+ * @param [in] reenroll_secret The new re-enrollment secret (64 hex chars).
+ * @return Returns 0 on success or -1 on error.
+ */
+int wdb_global_set_agent_credentials(wdb_t *wdb, int id, const char *name, const char *register_ip, const char *internal_key, const char *reenroll_secret);
 
 /**
  * @brief Function to update an agent connection status and the synchronization status.
@@ -1008,9 +952,12 @@ int wdb_global_update_agent_connection_status(wdb_t *wdb, int id, const char* co
  * @param [in] id The agent ID.
  * @param [in] status_code The status code to be set.
  * @param [in] version The agent version to be set.
+ * @param [in] connection_status The connection status to be set. When not NULL, the last keepalive
+ *                               is stamped and the disconnection time is reset as well.
+ * @param [in] sync_status The value of sync_status.
  * @return Returns 0 on success or -1 on error.
  */
-int wdb_global_update_agent_status_code(wdb_t *wdb, int id, int status_code, const char *version, const char *sync_status);
+int wdb_global_update_agent_status_code(wdb_t *wdb, int id, int status_code, const char *version, const char *connection_status, const char *sync_status);
 
 /**
  * @brief Function to delete an agent from the agent table.
@@ -1020,15 +967,6 @@ int wdb_global_update_agent_status_code(wdb_t *wdb, int id, int status_code, con
  * @return Returns 0 on success or -1 on error.
  */
 int wdb_global_delete_agent(wdb_t *wdb, int id);
-
-/**
- * @brief Function to get the name of a particular agent.
- *
- * @param [in] wdb The Global struct database.
- * @param [in] id Agent id.
- * @return JSON with the agent name on success. NULL on error.
- */
-cJSON* wdb_global_select_agent_name(wdb_t *wdb, int id);
 
 /**
  * @brief Function to get the group of a particular agent.
@@ -1047,17 +985,6 @@ cJSON* wdb_global_select_agent_group(wdb_t *wdb, int id);
  * @return Returns 0 on success or -1 on error.
  */
 int wdb_global_delete_agent_belong(wdb_t *wdb, int id);
-
-/**
- * @brief Function to get an agent id using the agent name and register ip.
- *
- * @param [in] wdb The Global struct database.
- * @param [in] name The agent name
- * @param [in] ip The agent ip
- * @return JSON with id on success. NULL on error.
- */
-cJSON* wdb_global_find_agent(wdb_t *wdb, const char *name, const char *ip);
-
 
 /**
  * @brief Function to get a group id using the group name.
@@ -1272,16 +1199,6 @@ wdbc_result wdb_global_set_agent_group_context(wdb_t *wdb, int id, char* csv, ch
 wdbc_result wdb_global_set_agent_group_hash(wdb_t *wdb, int id, char* csv, char* hash);
 
 /**
- * @brief Verifies if at least one entry in the Global DB has the group_sync_status as "syncreq".
- *        If not, it compares a received hash that represents the group column against a calculated hash.
- *
- * @param wdb The Global struct database.
- * @param hash Received group column hash.
- * @return cJSON* Returns a cJSON object with the groups integrity status or NULL on error.
- */
-cJSON* wdb_global_get_groups_integrity(wdb_t *wdb, os_sha1 hash);
-
-/**
  * @brief Gets the maximum priority of the groups of an agent.
  *
  * @param [in] wdb The Global struct database.
@@ -1303,6 +1220,26 @@ int wdb_global_get_agent_max_group_priority(wdb_t *wdb, int id);
  */
 wdbc_result
 wdb_global_assign_agent_group(wdb_t* wdb, int id, cJSON* j_groups, int priority, const char* create_agent_name);
+
+/**
+ * @brief Writes groups to an agent, as wdb_global_assign_agent_group(), creating a missing agent with its
+ *        registration IP.
+ *
+ * @param [in] wdb The Global struct database.
+ * @param [in] id ID of the agent to add new groups.
+ * @param [in] j_groups JSON array with all the groups of the agent.
+ * @param [in] priority Initial priority to insert the groups.
+ * @param [in] create_agent_name If not null and the agent doesn't exist, it will be created with the given name.
+ * @param [in] create_register_ip Registration IP of an agent created here. NULL writes the 0.0.0.0 placeholder
+ *                                as both its registration and last-connection IP.
+ * @return wdbc_result representing the status of the command.
+ */
+wdbc_result wdb_global_assign_agent_group_ex(wdb_t* wdb,
+                                             int id,
+                                             cJSON* j_groups,
+                                             int priority,
+                                             const char* create_agent_name,
+                                             const char* create_register_ip);
 
 /**
  * @brief Deletes groups of an agent.
@@ -1417,18 +1354,6 @@ int wdb_global_get_all_agents_context(wdb_t *wdb);
 int wdb_global_agent_exists(wdb_t *wdb, int agent_id);
 
 /**
- * @brief Function to reset connection_status column of every agent (excluding the manager).
- *        If connection_status is pending or connected it will be changed to disconnected.
- *        If connection_status is disconnected or never_connected it will not be changed.
- *        It also set the 'sync_status' with the specified value.
- *
- * @param [in] wdb The Global struct database.
- * @param [in] sync_status The value of sync_status.
- * @return 0 On success. -1 On error.
- */
-int wdb_global_reset_agents_connection(wdb_t *wdb, const char *sync_status);
-
-/**
  * @brief Function to get the id of every agent with a specific connection_status.
  *        Response is prepared in one chunk, if the size of the chunk exceeds WDB_MAX_RESPONSE_SIZE
  *        parsing stops and reports the amount of agents obtained.
@@ -1437,13 +1362,11 @@ int wdb_global_reset_agents_connection(wdb_t *wdb, const char *sync_status);
  * @param [in] wdb The Global struct database.
  * @param [in] last_agent_id ID where to start querying.
  * @param [in] connection_status Connection status of the agents requested.
- * @param [in] node_name Cluster node name
- * @param [in] limit Limits the number of rows returned by the query.
  * @param [out] status wdbc_result to represent if all agents has being obtained or any error occurred.
  * @retval JSON with agents IDs on success.
  * @retval NULL on error.
  */
-cJSON* wdb_global_get_agents_by_connection_status (wdb_t *wdb, int last_agent_id, const char* connection_status, const char* node_name, int limit, wdbc_result* status);
+cJSON* wdb_global_get_agents_by_connection_status (wdb_t *wdb, int last_agent_id, const char* connection_status, wdbc_result* status);
 
 /**
  * @brief Gets all the agents' IDs (excluding the manager) that satisfy the keepalive condition to be disconnected.
@@ -1473,167 +1396,18 @@ cJSON* wdb_global_get_agents_to_disconnect(wdb_t *wdb, int last_agent_id, int ke
 cJSON* wdb_global_get_distinct_agent_groups(wdb_t *wdb, char *group_hash, wdbc_result* status);
 
 /**
- * @brief Function to parse the insert upgrade request.
+ * @brief Function to parse the task create request.
  *
- * @param [in] wdb The global struct database.
- * @param parameters JSON with the parameters
- * @param command Command to be insert in task
+ * @param [in] wdb The task struct database.
+ * @param parameters JSON with the parameters (task_id, agent_id, task_type, payload)
  * @param [out] output Response of the query.
  * @return 0 Success: response contains "ok".
  *        -1 On error: response contains "err" and an error description.
  */
-int wdb_parse_task_upgrade(wdb_t* wdb, const cJSON *parameters, const char *command, char* output);
-
-/**
- * @brief Function to parse the upgrade_get_status request.
- *
- * @param [in] wdb The global struct database.
- * @param parameters JSON with the parameters
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_task_upgrade_get_status(wdb_t* wdb, const cJSON *parameters, char* output);
-
-/**
- * @brief Function to parse the upgrade_update_status request.
- *
- * @param [in] wdb The global struct database.
- * @param parameters JSON with the parameters
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_task_upgrade_update_status(wdb_t* wdb, const cJSON *parameters, char* output);
-
-/**
- * @brief Function to parse the upgrade_result request.
- *
- * @param [in] wdb The global struct database.
- * @param parameters JSON with the parameters
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_task_upgrade_result(wdb_t* wdb, const cJSON *parameters, char* output);
-
-/**
- * @brief Function to parse the upgrade_cancel_tasks request.
- *
- * @param [in] wdb The global struct database.
- * @param parameters JSON with the parameters
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_task_upgrade_cancel_tasks(wdb_t* wdb, const cJSON *parameters, char* output);
-
-/**
- * @brief Function to parse the set_timeout request.
- *
- * @param [in] wdb The global struct database.
- * @param parameters JSON with the parameters
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_task_set_timeout(wdb_t* wdb, const cJSON *parameters, char* output);
-
-/**
- * @brief Function to parse the delete_old request.
- *
- * @param [in] wdb The global struct database.
- * @param parameters JSON with the parameters
- * @param [out] output Response of the query.
- * @return 0 Success: response contains "ok".
- *        -1 On error: response contains "err" and an error description.
- */
-int wdb_parse_task_delete_old(wdb_t* wdb, const cJSON *parameters, char* output);
-
-/**
- * Update old tasks with status in progress to status timeout
- * @param wdb The task struct database
- * @param now Actual time
- * @param timeout Task timeout
- * @param next_timeout Next task in progress timeout
- * @return OS_SUCCESS on success, OS_INVALID on errors
- * */
-int wdb_task_set_timeout_status(wdb_t* wdb, time_t now, int timeout, time_t *next_timeout);
-
-/**
- * Delete old tasks from the tasks DB
- * @param wdb The task struct database
- * @param timestamp Deletion limit time
- * @return OS_SUCCESS on success, OS_INVALID on errors
- * */
-int wdb_task_delete_old_entries(wdb_t* wdb, int timestamp);
-
-/**
- * Insert a new task in the tasks DB.
- * @param wdb The task struct database
- * @param agent_id ID of the agent where the task will be executed.
- * @param node Node that executed the command.
- * @param module Name of the module where the message comes from.
- * @param command Command to be executed in the agent.
- * @return ID of the task recently created when succeed, <=0 otherwise.
- * */
-int wdb_task_insert_task(wdb_t* wdb, int agent_id, const char *node, const char *module, const char *command);
-
-/**
- * Get the status of an upgrade task from the tasks DB.
- * @param wdb The task struct database
- * @param agent_id ID of the agent where the task is being executed.
- * @param node Node that executed the command.
- * @param status String where the status of the task will be stored.
- * @return 0 when succeed, !=0 otherwise.
- * */
-int wdb_task_get_upgrade_task_status(wdb_t* wdb, int agent_id, const char *node, char **status);
-
-/**
- * Update the status of a upgrade task in the tasks DB.
- * @param wdb The task struct database
- * @param agent_id ID of the agent where the task is being executed.
- * @param node Node that executed the command.
- * @param status New status of the task.
- * @param error Error string of the task in case of failure.
- * @return 0 when succeed, !=0 otherwise.
- * */
-int wdb_task_update_upgrade_task_status(wdb_t* wdb, int agent_id, const char *node, const char *status, const char *error);
-
-/**
- * Cancel the upgrade tasks of a given node in the tasks DB.
- * @param wdb The task struct database
- * @param node Node that executed the upgrades.
- * @return 0 when succeed, !=0 otherwise.
- * */
-int wdb_task_cancel_upgrade_tasks(wdb_t* wdb, const char *node);
-
-/**
- * Get task by agent_id and module from the tasks DB.
- * @param wdb The task struct database
- * @param agent_id ID of the agent where the task is being executed.
- * @param node Node that executed the command.
- * @param module Name of the module where the command comes from.
- * @param command String where the command of the task will be stored.
- * @param status String where the status of the task will be stored.
- * @param error String where the error message of the task will be stored.
- * @param create_time Integer where the create_time of the task will be stored.
- * @param last_update_time Integer where the last_update_time of the task will be stored.
- * @return task_id when succeed, < 0 otherwise.
- * */
-int wdb_task_get_upgrade_task_by_agent_id(wdb_t* wdb, int agent_id, char **node, char **module, char **command, char **status, char **error, int *create_time, int *last_update_time);
+/* Manager tasks */
 
 // Finalize a statement securely
 #define wdb_finalize(x) { if (x) { sqlite3_finalize(x); x = NULL; } }
-
-/**
- * Get cache stmt cached for specific query.
- * @param wdb The task struct database
- * @param query is the query to be executed.
- * @return Pointer to the statement already cached. NULL On error.
- * */
-
-sqlite3_stmt * wdb_get_cache_stmt(wdb_t * wdb, char const *query);
 
 /**
  * @brief Method to read the internal wazuh-db configuration.
@@ -1657,13 +1431,17 @@ cJSON* wdb_get_config();
  */
 void wdbcom_dispatch(char* request, char* output);
 
-
 /**
- * @brief Set the synchronous mode of the SQLite database session.
+ * @brief Set the synchronous mode of the SQLite database session to NORMAL.
  *
- * This function sets the synchronous mode of the SQLite database session to control how
- * and when changes made to the database are written to disk. It executes the necessary
- * SQL statements to set the synchronous mode.
+ * Used by global.db, and the mode it has always run in. That database takes a commit per agent
+ * keepalive, so the fsync FULL performs on each one is the dominant write cost; NORMAL skips it.
+ *
+ * The trade is real rather than free: global.db uses SQLite's default rollback journal, NOT WAL,
+ * and SQLite documents a small chance of corruption on power loss at this setting. It is accepted
+ * here because the contents are reconstructible -- agents re-report their state on reconnect --
+ * which is not true of every database, so this is not a default to copy without asking whether
+ * that holds.
  *
  * @param[in] wdb The database structure.
  * @return Returns 0 on success or -1 if an error occurs while setting the synchronous mode.

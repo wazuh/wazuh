@@ -32,6 +32,8 @@ include_directories(
   ${SRC_FOLDER}/shared/os_xml/
   ${SRC_FOLDER}/config/include/
   ${SRC_FOLDER}/client-agent/include/
+  ${SRC_FOLDER}/client-agent/src/
+  ${SRC_FOLDER}/client-agent/https_client/include/
   ${SRC_FOLDER}/logcollector/include/
   ${SRC_FOLDER}/os_execd/include/
   ${SRC_FOLDER}/syscheckd/include/
@@ -41,14 +43,10 @@ include_directories(
   ${SRC_FOLDER}/shared_modules/common/
   ${SRC_FOLDER}/shared_modules/dbsync/include/
   ${SRC_FOLDER}/shared_modules/sync_protocol/include/
-  ${SRC_FOLDER}/shared_modules/router/include/
-  ${SRC_FOLDER}/shared_modules/content_manager/include/
   ${SRC_FOLDER}/wazuh_modules/include/
   ${SRC_FOLDER}/wazuh_modules/src/
   ${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/
   ${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/agent/
-  ${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/manager/
-  ${SRC_FOLDER}/wazuh_modules/src/task_manager/
   ${SRC_FOLDER}/external/cJSON/
   ${SRC_FOLDER}/external/curl/include/curl/
   ${SRC_FOLDER}/external/libpcre2/include/
@@ -108,11 +106,14 @@ target_compile_definitions(win32_stubs PRIVATE ARGV0="wazuh-agent"
 
 # win32_ui: UI source files compiled with ARGV0="wazuh-win32ui" and no OSSECHIDS
 add_library(win32_ui OBJECT ${CMAKE_CURRENT_SOURCE_DIR}/ui/os_win32ui.c
-                            ${CMAKE_CURRENT_SOURCE_DIR}/ui/common.c)
+                            ${CMAKE_CURRENT_SOURCE_DIR}/ui/common.c
+                            ${CMAKE_CURRENT_SOURCE_DIR}/ui/agent_enroll.c
+                            ${CMAKE_CURRENT_SOURCE_DIR}/ui/enroll_result.c)
 target_compile_definitions(win32_ui PRIVATE ARGV0="wazuh-win32ui"
                                             _WIN32_WINNT=0x600)
 target_include_directories(win32_ui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ui/
-                                            ${SRC_FOLDER}/syscheckd/include/)
+                                            ${SRC_FOLDER}/syscheckd/include/
+                                            ${SRC_FOLDER}/client-agent/include/)
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Executables (skip during unit tests)
@@ -131,9 +132,13 @@ target_compile_definitions(wazuh-agent PRIVATE OSSECHIDS ARGV0="wazuh-agent"
 set_target_properties(
   wazuh-agent PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${SRC_FOLDER}/build/bin
                          OUTPUT_NAME wazuh-agent)
+# These archives are mutually dependent (wazuh/wazuh-modulesd call
+# agcom_dispatch and syscom_dispatch, defined in wazuh-agentd and
+# wazuh-syscheckd), so a single-pass scan leaves them unresolved.
 target_link_libraries(
   wazuh-agent
-  PRIVATE dbsync
+  PRIVATE -Wl,--start-group
+          dbsync
           wazuh-agentd
           wazuh-logcollector
           wazuh-execd
@@ -141,11 +146,13 @@ target_link_libraries(
           fimdb
           agent_metadata
           agent_sync_protocol
+          https_client
           schema_validator
           config
           wazuh-modulesd
           wazuh
           rootcheck
+          -Wl,--end-group
           ${WIN_SYSTEM_LIBS})
 
 # --- wazuh-agent-eventchannel.exe ---
@@ -163,7 +170,8 @@ set_target_properties(
              OUTPUT_NAME wazuh-agent-eventchannel)
 target_link_libraries(
   wazuh-agent-eventchannel
-  PRIVATE dbsync
+  PRIVATE -Wl,--start-group
+          dbsync
           wazuh-agentd
           wazuh-logcollector-event
           wazuh-execd
@@ -171,11 +179,13 @@ target_link_libraries(
           fimdb
           agent_metadata
           agent_sync_protocol
+          https_client
           schema_validator
           config
           wazuh-modulesd
           wazuh
           rootcheck
+          -Wl,--end-group
           ${WIN_SYSTEM_LIBS})
 
 # --- setup-windows.exe ---
@@ -225,3 +235,13 @@ set_target_properties(
                         OUTPUT_NAME os_win32ui)
 target_link_options(os_win32ui PRIVATE -mwindows)
 target_link_libraries(os_win32ui PRIVATE wazuh ${WIN_SYSTEM_LIBS})
+
+# --- wazuh-installer-ca.dll ---
+# Loaded by msiexec from the MSI before anything is installed: it must not depend on any DLL of ours.
+add_library(wazuh-installer-ca SHARED ${CMAKE_CURRENT_SOURCE_DIR}/installer/installer_ca.c
+                                      ${CMAKE_CURRENT_SOURCE_DIR}/installer/installer_conf.c ${RESOURCE_OBJ_DLL})
+set_target_properties(
+  wazuh-installer-ca PROPERTIES PREFIX "" RUNTIME_OUTPUT_DIRECTORY ${SRC_FOLDER}/build/bin
+                                OUTPUT_NAME wazuh-installer-ca)
+target_link_options(wazuh-installer-ca PRIVATE -static-libgcc -Wl,--kill-at)
+target_link_libraries(wazuh-installer-ca PRIVATE pcre2-8 msi)

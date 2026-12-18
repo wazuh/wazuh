@@ -3,19 +3,23 @@
 # Darwin init script.
 # by Lorenzo Costanzia di Costigliole <mummie@tin.it>
 # Modified by Wazuh, Inc. <info@wazuh.com>.
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 INSTALLATION_PATH=${1}
 SERVICE=/Library/LaunchDaemons/com.wazuh.agent.plist
-STARTUP=/Library/StartupItems/WAZUH/StartupParameters.plist
-LAUNCHER_SCRIPT=/Library/StartupItems/WAZUH/Wazuh-launcher
-STARTUP_SCRIPT=/Library/StartupItems/WAZUH/WAZUH
+LAUNCHER_SCRIPT=${INSTALLATION_PATH}/Wazuh-launcher
+LAUNCHER_LOG=${INSTALLATION_PATH}/Wazuh-launcher.log
 
 launchctl unload /Library/LaunchDaemons/com.wazuh.agent.plist 2> /dev/null
-mkdir -p /Library/StartupItems/WAZUH
-chown root:wheel /Library/StartupItems/WAZUH
-rm -f $STARTUP $STARTUP_SCRIPT $SERVICE
+
+# Remove the legacy StartupItems service left by older packages. The LaunchDaemon
+# below is now the only service definition; StartupItems is a pre-launchd boot
+# mechanism macOS no longer invokes, and its presence alongside the LaunchDaemon
+# was the duplicate "Login item" this script used to create.
+rm -rf /Library/StartupItems/WAZUH
+
+rm -f $SERVICE
 echo > $LAUNCHER_SCRIPT
 chown root:wheel $LAUNCHER_SCRIPT
 chmod u=rxw-,g=rx-,o=r-- $LAUNCHER_SCRIPT
@@ -34,69 +38,22 @@ echo '<?xml version="1.0" encoding="UTF-8"?>
          <true/>
          <key>ExitTimeOut</key>
          <integer>60</integer>
+         <key>StandardOutPath</key>
+         <string>'$LAUNCHER_LOG'</string>
+         <key>StandardErrorPath</key>
+         <string>'$LAUNCHER_LOG'</string>
      </dict>
  </plist>' > $SERVICE
 
 chown root:wheel $SERVICE
 chmod u=rw-,go=r-- $SERVICE
 
-echo '
-#!/bin/sh
-. /etc/rc.common
-
-StartService ()
-{
-        '${INSTALLATION_PATH}'/bin/wazuh-control start
-}
-StopService ()
-{
-        '${INSTALLATION_PATH}'/bin/wazuh-control stop
-}
-RestartService ()
-{
-        '${INSTALLATION_PATH}'/bin/wazuh-control restart
-}
-RunService "$1"
-' > $STARTUP_SCRIPT
-
-chown root:wheel $STARTUP_SCRIPT
-chmod u=rwx,go=r-x $STARTUP_SCRIPT
-
-echo '
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple Computer//DTD PLIST 1.0//EN" "http://
-www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-       <key>Description</key>
-       <string>WAZUH Security agent</string>
-       <key>Messages</key>
-       <dict>
-               <key>start</key>
-               <string>Starting Wazuh agent</string>
-               <key>stop</key>
-               <string>Stopping Wazuh agent</string>
-       </dict>
-       <key>Provides</key>
-       <array>
-               <string>WAZUH</string>
-       </array>
-       <key>Requires</key>
-       <array>
-               <string>IPFilter</string>
-       </array>
-</dict>
-</plist>
-' > $STARTUP
-
-chown root:wheel $STARTUP
-chmod u=rw-,go=r-- $STARTUP
-
 echo '#!/bin/sh
 
 # Wazuh-launcher: anchor process of the launchd job (com.wazuh.agent).
 # It starts the agent and then stays alive, polling for control requests
-# dropped by wazuh-modulesd. Running reload/restart from here -- a shell
+# dropped by wazuh-modulesd. If the start fails, it exits instead. launchd
+# appends its output to Wazuh-launcher.log (StandardOutPath). Running reload/restart from here -- a shell
 # launched by launchd -- preserves the same TCC "responsible process" lineage
 # as boot, so wazuh-syscheckd keeps its own Full Disk Access entry instead of
 # inheriting wazuh-modulesd as the responsible process. See
@@ -104,6 +61,27 @@ echo '#!/bin/sh
 
 CONTROL_REQUEST='${INSTALLATION_PATH}'/var/run/wazuh-control.request
 CONTROL_REQUEST_INFLIGHT="$CONTROL_REQUEST.inflight"
+LAUNCHER_LOG='${INSTALLATION_PATH}'/Wazuh-launcher.log
+
+# Keep the log bounded without losing the run that failed: past 1 MiB, what
+# it holds moves to Wazuh-launcher.log.1 and the log starts empty. Checked at
+# start and before each request, since every reload or restart adds to it.
+rotate_log() {
+    if [ -n "`find "$LAUNCHER_LOG" -size +1048576c 2>/dev/null`" ]; then
+        cp -f "$LAUNCHER_LOG" "$LAUNCHER_LOG.1" && : > "$LAUNCHER_LOG"
+    fi
+}
+
+rotate_log
+echo "`date` Starting the agent"
+
+# Stop what is left, say how to recover and exit, so launchd shows the job as
+# not running instead of a launcher that idles with the agent down.
+stop_and_exit() {
+    '${INSTALLATION_PATH}'/bin/wazuh-control stop
+    echo "`date` wazuh-control $1 failed. Once fixed, start the agent again with: launchctl kickstart system/com.wazuh.agent"
+    exit 1
+}
 
 capture_sigterm() {
     '${INSTALLATION_PATH}'/bin/wazuh-control stop
@@ -129,8 +107,9 @@ trap capture_sigterm SIGTERM
 # daemon up fresh.
 '${INSTALLATION_PATH}'/bin/wazuh-control stop > /dev/null 2>&1
 
+# The output above says which daemon did not start.
 if ! '${INSTALLATION_PATH}'/bin/wazuh-control start; then
-    '${INSTALLATION_PATH}'/bin/wazuh-control stop
+    stop_and_exit start
 fi
 
 while : ; do
@@ -141,7 +120,14 @@ while : ; do
         rm -f "$CONTROL_REQUEST_INFLIGHT"
         case "$action" in
             reload|restart)
-                '${INSTALLATION_PATH}'/bin/wazuh-control "$action"
+                rotate_log
+                # A configuration error leaves the running agent untouched, so
+                # give up only when the action left a daemon down. Read from the
+                # output: status also exits 1 when it cannot take the lock.
+                if ! '${INSTALLATION_PATH}'/bin/wazuh-control "$action" &&
+                   '${INSTALLATION_PATH}'/bin/wazuh-control status 2>/dev/null | grep -q " not running"; then
+                    stop_and_exit "$action"
+                fi
                 ;;
         esac
     fi

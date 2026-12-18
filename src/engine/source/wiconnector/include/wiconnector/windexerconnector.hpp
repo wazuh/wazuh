@@ -1,150 +1,90 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _WINDEXER_CONNECTOR_HPP
 #define _WINDEXER_CONNECTOR_HPP
 
 #include <atomic>
-#include <functional>
+#include <chrono>
+#include <cstdint>
 #include <memory>
-#include <optional>
-#include <shared_mutex>
+#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
-#include <wiconnector/iindexerConnectorAsync.hpp>
+#include <indexer_client/client.hpp>
+#include <indexer_client/metrics.hpp>
 #include <wiconnector/iwindexerconnector.hpp>
 
 namespace wiconnector
 {
 
-using LogFunctionType =
-    std::function<void(const int, const char*, const char*, const int, const char*, const char*, va_list)>;
+/// A failed remote configuration read (getEngineRemoteConfig()): the search failed, or its answer holds no single
+/// settings document with an `engine` object. what() is the whole message; callers catch std::exception.
+class RemoteConfigError : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
 
+/// The `<indexer>` section of a standalone engine (`hosts`, `ssl`), as the indexer client reads it.
 struct Config
 {
-    std::vector<std::string> hosts;   ///< The list of hosts to connect to. i.e. ["https://localhost:9200"]
-    std::string username;             ///< The username to authenticate with OpenSearch, admin by default.
-    std::string password;             ///< The password to authenticate with OpenSearch, admin by default.
-    size_t maxQueueBytes {0};         ///< Maximum bytes in the indexer queue. 0 means unlimited.
-    size_t maxRetryDelaySeconds {15}; ///< Maximum delay in seconds for indexer retry backoff.
+    std::vector<std::string> hosts; ///< The list of hosts to connect to. i.e. ["https://localhost:9200"]
 
     struct
     {
         std::vector<std::string> cacert; ///< Path to the CA bundle file. '/certificate_authorities'
         std::string cert;                ///< The certificate to connect to OpenSearch. '/certificate'
         std::string key;                 ///< The key to connect to OpenSearch.'/key'
+        bool verifyCertificates {true};  ///< Verify the server certificate. '/verify_certificates'
     } ssl;                               ///< SSL options. '/ssl'
 
     std::string toJson() const;
 };
 
 /**
- * @brief Concrete implementation of the WIndexer connector interface.
+ * @brief The Engine's writes and its remote configuration read, on the Engine's indexer_client Client.
  *
- * This class provides a thread-safe wrapper around an asynchronous indexer connector,
- * implementing the IWIndexerConnector interface to handle document indexing operations.
- * It manages the lifecycle of the underlying async connector and ensures thread safety
- * through a shared mutex.
+ * index() posts each event to the `events` bucket, or to `raw` for RAW_EVENTS_INDEX, with the index and the
+ * body moved into the operation and no lock: the writers are fixed in the constructor. Each call sets its own document
+ * id (generateDocId()). A refused post, or an id that cannot be generated, is logged on the edge; the library counts
+ * the refusals (`rejected` in the bucket's metrics) and the connector counts the id failures. shutdown() releases the
+ * writers and the reader; an index() after it discards the event and counts it in getDroppedEvents(). No index() may
+ * run concurrently with shutdown(): the router and tester workers are joined before the indexer stops.
  *
- * The connector supports initialization through either a Config object with logging
- * function or a JSON OSSEC configuration string. It provides indexing capabilities
- * and proper shutdown functionality.
- *
+ * The five queue and event metrics and the per-bucket ones (getBucketMetric()) read one cached snapshot of
+ * Client::metrics(), refreshed at most once per second.
  */
 class WIndexerConnector : public IWIndexerConnector
 {
-
-private:
-    std::unique_ptr<IIndexerConnectorAsync> m_indexerConnectorAsync;
-    std::shared_mutex m_mutex;
-    std::size_t m_maxHitsPerRequest;
-    std::atomic<bool> m_shutdownRequested {false}; ///< Flag to signal in-flight pagination loops to abort
-
-    std::optional<std::size_t>
-    queryByBatches(std::string_view indexName,
-                   std::string_view query,
-                   std::size_t batchSize,
-                   const std::function<void(const json::Json&)>& onDocument,
-                   const std::optional<std::string_view>& sourceFilter = std::nullopt,
-                   const std::optional<std::string_view>& consumerIdToValidate = std::nullopt);
-
-    bool existsIndex(std::string_view indexName);
-
 public:
+    /// How long a metrics snapshot serves the getters (one scrape reads all four).
+    static constexpr std::chrono::milliseconds METRICS_TTL {1000};
+
     WIndexerConnector() = delete;
-    ~WIndexerConnector();
+    ~WIndexerConnector() override;
 
     /**
-     * @brief Constructs a WIndexerConnector instance with the specified configuration and logging function.
+     * @brief Writes and reads through the engine's Client: index() posts to the `events` or
+     *        `raw` bucket without a lock; shutdown() releases the writers and the reader. No index() may run
+     *        concurrently with shutdown(): the router and tester workers are joined before the indexer stops.
      *
-     * @param config The configuration object containing settings for the indexer connector
-     * @param logFunction The logging function to be used for output and error reporting
-     * @param maxHitsPerRequest The maximum number of hits per request
-     * @throws std::runtime_error if the configuration is invalid or if the indexer connector fails to initialize
+     * @param client The engine's Client with the `events` and `raw` buckets. Must not be null.
+     * @param requestTimeout The runtime's `request_timeout_ms` (remote configuration reads).
+     * @param queueCapacityBytes min(Σ bucket quotas, global quota): the budget the buckets share, the second term of
+     *        getQueueUsagePercent(); 0 reports 0.0.
+     * @throws std::runtime_error if @p client is null or lacks a bucket
      */
-    WIndexerConnector(const Config&, const LogFunctionType& logFunction, const std::size_t maxHitsPerRequest);
-
-    /**
-     * @brief Constructs a WIndexerConnector instance using a JSON OSSEC configuration string.
-     *
-     * @param jsonOssecConfig The JSON string containing the OSSEC configuration for the indexer connector
-     * @param maxHitsPerRequest The maximum number of hits per request
-     * @throws std::runtime_error if the JSON configuration is invalid or empty
-     */
-    WIndexerConnector(std::string_view jsonOssecConfig, const std::size_t maxHitsPerRequest);
-
-    /**
-     * @brief Test-only constructor: inject a custom IIndexerConnectorAsync (e.g. a gMock).
-     *
-     * @param async Owned implementation of IIndexerConnectorAsync used for every backend call.
-     * @param maxHitsPerRequest Maximum number of hits per paginated request (clamped to 1 if zero).
-     */
-    WIndexerConnector(std::unique_ptr<IIndexerConnectorAsync> async, const std::size_t maxHitsPerRequest);
+    WIndexerConnector(std::shared_ptr<indexer_client::IClient> client,
+                      std::chrono::milliseconds requestTimeout,
+                      std::uint64_t queueCapacityBytes);
 
     /**
      * @copydoc IWIndexerConnector::index
      */
-    void index(std::string_view index, std::string_view data) override;
-
-    /**
-     * @copydoc IWIndexerConnector::getPolicy
-     */
-    std::optional<PolicyResources>
-    getPolicy(std::string_view space,
-              const std::optional<std::string_view>& consumerIdToValidate = std::nullopt) override;
-
-    /**
-     * @copydoc IWIndexerConnector::getPolicyHashAndEnabled
-     */
-    std::optional<std::pair<std::string, bool>>
-    getPolicyHashAndEnabled(std::string_view space,
-                            const std::optional<std::string_view>& consumerIdToValidate = std::nullopt) override;
-
-    /**
-     * @copydoc IWIndexerConnector::existsPolicy
-     */
-    bool existsPolicy(std::string_view space) override;
-
-    /**
-     * @copydoc IWIndexerConnector::existsIocDataIndex
-     */
-    bool existsIocDataIndex() override;
-
-    /**
-     * @copydoc IWIndexerConnector::getIocTypeHashes
-     */
-    std::optional<std::unordered_map<std::string, std::string>>
-    getIocTypeHashes(const std::optional<std::string_view>& consumerIdToValidate = std::nullopt) override;
-
-    /**
-     * @copydoc IWIndexerConnector::streamIocsByType
-     */
-    std::optional<std::size_t>
-    streamIocsByType(std::string_view iocType,
-                     std::size_t batchSize,
-                     const IocRecordCallback& onIoc,
-                     const std::optional<std::string_view>& consumerIdToValidate = std::nullopt) override;
+    void index(std::string index, std::string data) override;
 
     /**
      * @copydoc IWIndexerConnector::getEngineRemoteConfig
@@ -152,42 +92,97 @@ public:
     json::Json getEngineRemoteConfig() override;
 
     /**
-     * @copydoc IWIndexerConnector::isConsumerReadyForSync
-     */
-    bool isConsumerReadyForSync(std::string_view consumerId) override;
-
-    /**
-     * @copydoc IWIndexerConnector::getQueueSize
+     * @brief Σ `retainedBytes` of `events` and `raw`; 0 once shut down.
      */
     uint64_t getQueueSize() override;
 
     /**
-     * @copydoc IWIndexerConnector::getDroppedEvents
+     * @brief Σ `dropped` + `failed` + `rejected` of `events` and `raw`, plus the events discarded after
+     *        shutdown(), plus the events dropped because their document id could not be generated. After shutdown()
+     *        the bucket part is the last snapshot taken.
      */
     uint64_t getDroppedEvents() override;
 
     /**
-     * @brief Shuts down the indexer connector, releasing resources and stopping operations.
+     * @brief Σ `retries.item_retryable` of `events` and `raw`: the items of a `_bulk` the indexer accepted that it
+     *        rejected one by one with a retryable error (429, `cluster_block_exception`,
+     *        `es_rejected_execution_exception` or a 5xx of their own) and that were put back to be resent, counted per
+     *        attempt. From the same snapshot as the other getters; after shutdown() the last snapshot taken. Not a
+     *        loss: never added to getDroppedEvents().
+     */
+    uint64_t getRequeuedEvents() override;
+
+    /**
+     * @brief Σ `deduplicated` of `events` and `raw`: items the indexer already had when a `_bulk` was resent (409
+     *        `version_conflict_engine_exception` on a `create` with `_id`, resolved Ok). From the same snapshot as the
+     *        other getters; after shutdown() the last snapshot taken. Not a loss: never added to getDroppedEvents().
+     */
+    uint64_t getDeduplicatedEvents();
+
+    /**
+     * @brief max(the fullest bucket, the shared budget) × 100, capped at 100: max over `events` and
+     *        `raw` of `charge` / `quotaBytes`, and Σ `charge` / @p queueCapacityBytes. 100 means a bucket or the global
+     *        budget is full, i.e. new events are being dropped; a bucket without a quota counts as 0. 0.0 once shut
+     *        down or without a capacity.
+     */
+    double getQueueUsagePercent() override;
+
+    /**
+     * @brief The names of the per-bucket metrics getBucketMetric() serves, with their kind: the library's catalog for
+     *        the `events` and `raw` buckets of the engine's Client, `indexer_client.bucket.analysisd.<bucket>.<field>`
+     *        (the names of a snapshot with no values: fixed, every member of every closed set included).
+     */
+    static std::vector<std::pair<std::string, indexer_client::MetricKind>> bucketMetricNames();
+
+    /**
+     * @brief The value of @p name, one of bucketMetricNames(), in the same cached snapshot the three getters read;
+     *        0 for any other name or before the first snapshot. After shutdown() the last snapshot taken.
+     */
+    double getBucketMetric(const std::string& name);
+
+    /**
+     * @brief Releases the writers and the Client. Must not run concurrently with index().
      *
-     * This method ensures that the underlying asynchronous indexer connector is properly
-     * shut down and that all associated resources are released.
+     * The engine calls it after the Client's requestClose() (EngineIndexerRuntime::beginStop()), so a remote
+     * configuration read in flight returns ClientClosed.
      */
     void shutdown();
 
-    /**
-     * @brief Requests a graceful shutdown of in-flight pagination operations.
-     *
-     * Sets an internal flag checked between batches in @ref getPolicy and @ref queryByBatches
-     * (used by @ref streamIocsByType and @ref getIocTypeHashes). This allows long-running
-     * synchronization operations to abort promptly without waiting for full pagination to
-     * complete. Unlike @ref shutdown, this method is non-destructive: it only signals intent
-     * and does not destroy the underlying async connector.
-     *
-     * Intended to be invoked before @ref shutdown so that worker threads holding shared locks
-     * can release them quickly, allowing @ref shutdown to acquire the exclusive lock without
-     * blocking on long pagination loops.
-     */
-    void requestShutdown();
+private:
+    /// The bucket sums of one Client::metrics() snapshot.
+    struct Totals final
+    {
+        std::uint64_t retainedBytes {0};
+        std::uint64_t dropped {0};
+        std::uint64_t requeued {0};
+        std::uint64_t deduplicated {0};
+        double usagePercent {0.0}; ///< max(fullest bucket, Σ charge / capacity) × 100, uncapped.
+    };
+
+    /// The cached totals, refreshed when older than METRICS_TTL and the Client is still held.
+    Totals totals();
+
+    /// Takes a new snapshot into m_totals and m_bucketValues when the cache is older than METRICS_TTL (or `force`,
+    /// shutdown()'s last one) and the Client is still held. Under m_metricsMutex.
+    void refreshLocked(bool force = false);
+
+    std::shared_ptr<indexer_client::IWriter> m_events; ///< Fixed until shutdown(); read without a lock.
+    std::shared_ptr<indexer_client::IWriter> m_raw;    ///< Fixed until shutdown(); read without a lock.
+    std::atomic<bool> m_closed {false};                ///< Set by shutdown() before it releases the writers.
+    std::atomic<bool> m_refusing {false};              ///< A post was refused and none accepted since (log edge).
+    std::atomic<std::uint64_t> m_discardedAfterShutdown {0};
+    std::atomic<std::uint64_t> m_droppedBeforePost {0}; ///< Events dropped because generateDocId() or post() threw.
+
+    std::mutex m_mutex;                                ///< Guards m_client (copied out, never called under it).
+    std::shared_ptr<indexer_client::IClient> m_client; ///< Reads and metrics; null after shutdown().
+    std::chrono::milliseconds m_requestTimeout;
+    std::uint64_t m_queueCapacityBytes;
+
+    std::mutex m_metricsMutex; ///< Guards the cache and serializes its refresh (one snapshot per TTL).
+    Totals m_totals;
+    std::unordered_map<std::string, double> m_bucketValues; ///< The bucketMetricNames() values of the snapshot.
+    std::chrono::steady_clock::time_point m_totalsAt {};
+    bool m_hasTotals {false};
 };
 }; // namespace wiconnector
 

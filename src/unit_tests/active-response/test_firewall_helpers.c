@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -99,12 +99,37 @@ void test_execute_firewall_chain_success_after_earlier_failures(void **state) {
     assert_int_equal(not_reached_calls, 0);
 }
 
+/* Stock macOS install through the chain block-ip-macos.c's main() builds
+ * (pf -> route): pf declines (disabled by default) and route, which needs no
+ * prior configuration, succeeds.
+ */
+static firewall_result_t stub_pf_invalid_state(const char *srcip, int action, int ip_version, const char *argv0) {
+    return FIREWALL_INVALID_STATE;
+}
+
+static firewall_result_t stub_route_success(const char *srcip, int action, int ip_version, const char *argv0) {
+    return FIREWALL_SUCCESS;
+}
+
+void test_execute_firewall_chain_macos_stock_install_falls_back_to_route(void **state) {
+    const firewall_method_t methods[] = {
+        {"pf", stub_pf_invalid_state, false},
+        {"route", stub_route_success, false},
+        {NULL, NULL, false}
+    };
+
+    int ret = execute_firewall_chain(methods, "203.0.113.14", ENABLE_COMMAND, 4, "block-ip");
+
+    assert_int_equal(ret, OS_SUCCESS);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup(test_execute_firewall_chain_all_unavailable, test_setup),
         cmocka_unit_test_setup(test_execute_firewall_chain_mixed_failures, test_setup),
         cmocka_unit_test_setup(test_execute_firewall_chain_first_method_succeeds, test_setup),
         cmocka_unit_test_setup(test_execute_firewall_chain_success_after_earlier_failures, test_setup),
+        cmocka_unit_test_setup(test_execute_firewall_chain_macos_stock_install_falls_back_to_route, test_setup),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

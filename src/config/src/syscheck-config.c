@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -103,6 +103,7 @@ int initialize_syscheck_configuration(syscheck_config *syscheck) {
     syscheck->db_entry_registry_limit         = 100000;
     syscheck->realtime_change                 = 0;
     syscheck->registry                        = NULL;
+    syscheck->registry_wildcards              = NULL;
     syscheck->key_ignore                      = NULL;
     syscheck->key_ignore_regex                = NULL;
     syscheck->value_ignore                    = NULL;
@@ -114,9 +115,6 @@ int initialize_syscheck_configuration(syscheck_config *syscheck) {
     syscheck->queue_size                      = 16384;
 #endif
     syscheck->sync_interval                   = 300;
-    syscheck->sync_end_delay                  = 1;
-    syscheck->sync_response_timeout           = 60;
-    syscheck->sync_max_eps                    = 75;
     syscheck->integrity_interval              = 24 * 60 * 60;  // 24 hours
     syscheck->max_eps                         = 50;
     syscheck->notify_first_scan               = 0; // Default value, no notification on first scan
@@ -229,82 +227,137 @@ OSList *fim_copy_directory_list(const OSList *source) {
 }
 
 #ifdef WIN32
-void dump_syscheck_registry(syscheck_config *syscheck,
-                            char *entry,
-                            int opts,
-                            const char *restrict_key,
-                            const char *restrict_value,
-                            int recursion_level,
-                            const char *tag,
-                            int arch,
-                            int diff_size) {
+static void fill_registry_entry(registry_t *new_entry,
+                                const char *entry,
+                                int opts,
+                                const char *restrict_key,
+                                const char *restrict_value,
+                                int recursion_level,
+                                const char *tag,
+                                int arch,
+                                int diff_size) {
+    os_strdup(entry, new_entry->entry);
+    new_entry->recursion_level = recursion_level;
+    new_entry->arch = arch;
+    new_entry->opts = opts;
+    new_entry->diff_size_limit = diff_size;
+    new_entry->wildcard = 0;
+    new_entry->is_expanded = 0;
+    new_entry->expand_status = 0;
+
+    if (tag) {
+        os_strdup(tag, new_entry->tag);
+    }
+    if (restrict_key) {
+        os_calloc(1, sizeof(OSMatch), new_entry->restrict_key);
+        if (!OSMatch_Compile(restrict_key, new_entry->restrict_key, 0)) {
+            merror(REGEX_COMPILE, restrict_key, new_entry->restrict_key->error);
+            os_free(new_entry->restrict_key);
+        }
+    }
+    if (restrict_value) {
+        os_calloc(1, sizeof(OSMatch), new_entry->restrict_value);
+        if (!OSMatch_Compile(restrict_value, new_entry->restrict_value, 0)) {
+            merror(REGEX_COMPILE, restrict_value, new_entry->restrict_value->error);
+            os_free(new_entry->restrict_value);
+        }
+    }
+}
+
+static registry_t *dump_registry_entry(registry_t **registry,
+                                       char *entry,
+                                       int opts,
+                                       const char *restrict_key,
+                                       const char *restrict_value,
+                                       int recursion_level,
+                                       const char *tag,
+                                       int arch,
+                                       int diff_size) {
     unsigned int pl = 0;
     int overwrite = -1;
 
-    if (syscheck->registry == NULL) {
-        os_calloc(2, sizeof(registry_t), syscheck->registry);
-        syscheck->registry[pl + 1].entry = NULL;
-        syscheck->registry[pl].tag = NULL;
-        syscheck->registry[pl + 1].tag = NULL;
-        syscheck->registry[pl + 1].recursion_level = 0;
-        syscheck->registry[pl + 1].restrict_key = NULL;
-        syscheck->registry[pl + 1].restrict_value = NULL;
-        syscheck->registry[pl + 1].diff_size_limit = -1;
+    if (*registry == NULL) {
+        os_calloc(2, sizeof(registry_t), *registry);
+        (*registry)[pl + 1].diff_size_limit = -1;
     } else {
-        while (syscheck->registry[pl].entry != NULL) {
+        while ((*registry)[pl].entry != NULL) {
             /* Duplicated entry */
-            if (strcasecmp(syscheck->registry[pl].entry, entry) == 0 && arch == syscheck->registry[pl].arch) {
+            if (strcasecmp((*registry)[pl].entry, entry) == 0 && arch == (*registry)[pl].arch) {
                 overwrite = pl;
-                mdebug2("Duplicated registration entry: %s", syscheck->registry[pl].entry);
+                mdebug2("Duplicated registration entry: %s", (*registry)[pl].entry);
                 break;
             }
             pl++;
         }
         if (overwrite < 0) {
-            os_realloc(syscheck->registry, (pl + 2) * sizeof(registry_t), syscheck->registry);
-            syscheck->registry[pl + 1].entry = NULL;
-            syscheck->registry[pl].tag = NULL;
-            syscheck->registry[pl + 1].tag = NULL;
-            syscheck->registry[pl + 1].recursion_level = 0;
-            syscheck->registry[pl + 1].restrict_key = NULL;
-            syscheck->registry[pl + 1].restrict_value = NULL;
-            syscheck->registry[pl + 1].diff_size_limit = -1;
+            os_realloc(*registry, (pl + 2) * sizeof(registry_t), *registry);
+            memset(&(*registry)[pl], 0, 2 * sizeof(registry_t));
+            (*registry)[pl + 1].diff_size_limit = -1;
         } else {
-            if (syscheck->registry[pl].restrict_key) {
-                OSMatch_FreePattern(syscheck->registry[pl].restrict_key);
-                os_free(syscheck->registry[pl].restrict_key);
-            }
-            if (syscheck->registry[pl].restrict_value) {
-                OSMatch_FreePattern(syscheck->registry[pl].restrict_value);
-                os_free(syscheck->registry[pl].restrict_value);
-            }
-            os_free(syscheck->registry[pl].tag);
-            os_free(syscheck->registry[pl].entry);
+            free_registry_entry(&(*registry)[pl]);
         }
     }
 
-    os_strdup(entry, syscheck->registry[pl].entry);
-    syscheck->registry[pl].recursion_level = recursion_level;
-    syscheck->registry[pl].arch = arch;
-    syscheck->registry[pl].opts = opts;
-    syscheck->registry[pl].diff_size_limit = diff_size;
+    fill_registry_entry(&(*registry)[pl], entry, opts, restrict_key, restrict_value, recursion_level, tag, arch,
+                        diff_size);
+    return &(*registry)[pl];
+}
 
-    if (tag) {
-        os_strdup(tag, syscheck->registry[pl].tag);
+registry_t *dump_syscheck_registry(syscheck_config *syscheck,
+                                   char *entry,
+                                   int opts,
+                                   const char *restrict_key,
+                                   const char *restrict_value,
+                                   int recursion_level,
+                                   const char *tag,
+                                   int arch,
+                                   int diff_size) {
+    return dump_registry_entry(&syscheck->registry, entry, opts, restrict_key, restrict_value, recursion_level, tag,
+                               arch, diff_size);
+}
+
+registry_t *append_syscheck_registry(syscheck_config *syscheck, const registry_t *pattern, char **keys, int count) {
+    int size = 0;
+
+    while (syscheck->registry && syscheck->registry[size].entry) {
+        size++;
     }
-    if (restrict_key) {
-        os_calloc(1, sizeof(OSMatch), syscheck->registry[pl].restrict_key);
-        if (!OSMatch_Compile(restrict_key, syscheck->registry[pl].restrict_key, 0)) {
-            merror(REGEX_COMPILE, restrict_key, syscheck->registry[pl].restrict_key->error);
-            os_free(syscheck->registry[pl].restrict_key);
-        }
+
+    os_realloc(syscheck->registry, (size + count + 1) * sizeof(registry_t), syscheck->registry);
+    memset(&syscheck->registry[size], 0, (count + 1) * sizeof(registry_t));
+    syscheck->registry[size + count].diff_size_limit = -1;
+
+    for (int i = 0; i < count; i++) {
+        fill_registry_entry(&syscheck->registry[size + i], keys[i], pattern->opts,
+                            pattern->restrict_key ? pattern->restrict_key->raw : NULL,
+                            pattern->restrict_value ? pattern->restrict_value->raw : NULL,
+                            pattern->recursion_level, pattern->tag, pattern->arch, pattern->diff_size_limit);
     }
-    if (restrict_value) {
-        os_calloc(1, sizeof(OSMatch), syscheck->registry[pl].restrict_value);
-        if (!OSMatch_Compile(restrict_value, syscheck->registry[pl].restrict_value, 0)) {
-            merror(REGEX_COMPILE, restrict_value, syscheck->registry[pl].restrict_value->error);
-            os_free(syscheck->registry[pl].restrict_value);
-        }
+
+    return &syscheck->registry[size];
+}
+
+void free_registry_array(registry_t *registry) {
+    if (registry == NULL) {
+        return;
+    }
+
+    for (int i = 0; registry[i].entry != NULL; i++) {
+        free_registry_entry(&registry[i]);
+    }
+    free(registry);
+}
+
+void free_registry_entry(registry_t *entry) {
+    os_free(entry->entry);
+    os_free(entry->tag);
+    if (entry->restrict_key) {
+        OSMatch_FreePattern(entry->restrict_key);
+        os_free(entry->restrict_key);
+    }
+    if (entry->restrict_value) {
+        OSMatch_FreePattern(entry->restrict_value);
+        os_free(entry->restrict_value);
     }
 }
 #endif
@@ -659,26 +712,17 @@ int read_reg(syscheck_config *syscheck, const char *entries, char **attributes, 
             continue;
         }
 
-        /* Expand any wildcard */
-        char** paths_wildcard = NULL;
-        os_calloc(OS_SIZE_8192, sizeof(char*), paths_wildcard);
-        expand_wildcard_registers(entry[i], paths_wildcard);
-
-        if (*paths_wildcard != NULL) {
-            mdebug1(FIM_WILDCARDS_REGISTERS_START);
-            char** current_path = paths_wildcard;
-            while(*current_path != NULL){
-                mdebug2(FIM_WILDCARDS_ADD_REGISTER, entry[i], *current_path);
-                /* Add new entry */
-                if (arch == ARCH_BOTH) {
-                    dump_syscheck_registry(syscheck, *current_path, opts, restrict_key, restrict_value, recursion_level, tag, ARCH_64BIT, tmp_diff_size);
-                    dump_syscheck_registry(syscheck, *current_path, opts, restrict_key, restrict_value, recursion_level, tag, ARCH_32BIT, tmp_diff_size);
-                } else {
-                    dump_syscheck_registry(syscheck, *current_path, opts, restrict_key, restrict_value, recursion_level, tag, arch, tmp_diff_size);
-                }
-                current_path++;
+        if (strchr(tmp_entry, '*') || strchr(tmp_entry, '?')) {
+            /* Keep the pattern: every scheduled scan expands it */
+            if (arch == ARCH_BOTH) {
+                dump_registry_entry(&syscheck->registry_wildcards, tmp_entry, opts, restrict_key, restrict_value,
+                                    recursion_level, tag, ARCH_64BIT, tmp_diff_size);
+                dump_registry_entry(&syscheck->registry_wildcards, tmp_entry, opts, restrict_key, restrict_value,
+                                    recursion_level, tag, ARCH_32BIT, tmp_diff_size);
+            } else {
+                dump_registry_entry(&syscheck->registry_wildcards, tmp_entry, opts, restrict_key, restrict_value,
+                                    recursion_level, tag, arch, tmp_diff_size);
             }
-            mdebug1(FIM_WILDCARDS_REGISTERS_FINALIZE);
         } else {
             /* Add new entry */
             if (arch == ARCH_BOTH) {
@@ -688,7 +732,6 @@ int read_reg(syscheck_config *syscheck, const char *entries, char **attributes, 
                 dump_syscheck_registry(syscheck, tmp_entry, opts, restrict_key, restrict_value, recursion_level, tag, arch, tmp_diff_size);
             }
         }
-        free_strarray(paths_wildcard);
         /* Next entry */
         free(entry[i]);
     }
@@ -1253,10 +1296,12 @@ out_free:
 static void parse_synchronization(syscheck_config * syscheck, XML_NODE node) {
      const char *xml_enabled = "enabled";
      const char *xml_sync_interval = "interval";
-     const char *xml_sync_end_delay = "sync_end_delay";
-     const char *xml_response_timeout = "response_timeout";
-     const char *xml_max_eps = "max_eps";
      const char *xml_integrity_interval = "integrity_interval";
+     /* 4.x synchronization options: an upgrade keeps ossec.conf, so they are recognized but ignored.
+      * The 4.x default ossec.conf sets the first list, so every upgraded agent carries them: they
+      * are reported at INFO, as other harmless 4.x leftovers are. Only a user sets the rest. */
+     char *const xml_deprecated_defaults[] = {"max_eps", "max_interval", NULL};
+     char *const xml_deprecated[] = {"response_timeout", "queue_size", "registry_enabled", "thread_pool", NULL};
 
      for (int i = 0; node[i]; i++) {
          if (strcmp(node[i]->element, xml_enabled) == 0) {
@@ -1275,31 +1320,6 @@ static void parse_synchronization(syscheck_config * syscheck, XML_NODE node) {
              } else {
                  syscheck->sync_interval = t;
              }
-         } else if (strcmp(node[i]->element, xml_sync_end_delay) == 0) {
-             long sync_end_delay = w_parse_time(node[i]->content);
-
-             if (sync_end_delay < 0) {
-                 mwarn(XML_VALUEERR, node[i]->element, node[i]->content);
-             } else {
-                 syscheck->sync_end_delay = (uint32_t) sync_end_delay;
-             }
-         } else if (strcmp(node[i]->element, xml_response_timeout) == 0) {
-             long response_timeout = w_parse_time(node[i]->content);
-
-             if (response_timeout < 0) {
-                 mwarn(XML_VALUEERR, node[i]->element, node[i]->content);
-             } else {
-                 syscheck->sync_response_timeout = (uint32_t) response_timeout;
-             }
-         } else if (strcmp(node[i]->element, xml_max_eps) == 0) {
-             char * end;
-             long value = strtol(node[i]->content, &end, 10);
-
-             if (value < 0 || value > 1000000 || *end) {
-                 mwarn(XML_VALUEERR, node[i]->element, node[i]->content);
-             } else {
-                 syscheck->sync_max_eps = value;
-             }
          } else if (strcmp(node[i]->element, xml_integrity_interval) == 0) {
              long t = w_parse_time(node[i]->content);
 
@@ -1308,6 +1328,10 @@ static void parse_synchronization(syscheck_config * syscheck, XML_NODE node) {
              } else {
                  syscheck->integrity_interval = t;
              }
+         } else if (w_is_str_in_array(xml_deprecated_defaults, node[i]->element)) {
+             minfo(XML_DEPRECATED, node[i]->element);
+         } else if (w_is_str_in_array(xml_deprecated, node[i]->element)) {
+             mwarn(XML_DEPRECATED, node[i]->element);
          } else {
              mwarn(XML_INVELEM, node[i]->element);
          }
@@ -1320,9 +1344,13 @@ int read_data_unit(const char *content) {
     int read_value = 0;
     char *value_str;
 
+    if (len_value_str == 0) {
+        return -1;
+    }
+
     // Check that the last character is a 'B' or a 'b', if it is, translate data unit
     // Else, use written value as KB
-    if (content[len_value_str - 1] == 'B' || content[len_value_str - 1] == 'b') {
+    if (len_value_str > 1 && (content[len_value_str - 1] == 'B' || content[len_value_str - 1] == 'b')) {
         if (isalpha(content[len_value_str - 2])){
             os_calloc(len_value_str, sizeof(char), value_str);
             memcpy(value_str, content, len_value_str - 2);
@@ -1427,6 +1455,7 @@ void parse_diff(const OS_XML *xml, syscheck_config * syscheck, XML_NODE node) {
                 if (!strcmp(node[i]->attributes[0], "type") && !strcmp(node[i]->values[0], "sregex")) {
                     OSMatch *mt_pt;
 
+                    nodiff_size = 0;
                     if (!syscheck->nodiff_regex) {
                         os_calloc(2, sizeof(OSMatch *), syscheck->nodiff_regex);
                         syscheck->nodiff_regex[0] = NULL;
@@ -1460,6 +1489,7 @@ void parse_diff(const OS_XML *xml, syscheck_config * syscheck, XML_NODE node) {
             }
             /* Add if simple entry -- check for duplicates */
             else if (!os_IsStrOnArray(node[i]->content, syscheck->nodiff)) {
+                nodiff_size = 0;
                 if (!syscheck->nodiff) {
                     os_calloc(2, sizeof(char *), syscheck->nodiff);
 
@@ -1562,13 +1592,14 @@ void parse_diff(const OS_XML *xml, syscheck_config * syscheck, XML_NODE node) {
                 }
                 else if (strcmp(children[j]->element, xml_disk_quota_limit) == 0) {
                     if (children[j]->content) {
-                        syscheck->disk_quota_limit = read_data_unit(children[j]->content);
+                        int limit = read_data_unit(children[j]->content);
 
-                        if (syscheck->disk_quota_limit == -1) {
+                        if (limit == -1) {
                             mwarn(XML_VALUEERR, children[j]->element, children[j]->content);
-                            OS_ClearNode(children);
-                            return;
+                            continue;
                         }
+
+                        syscheck->disk_quota_limit = limit;
 
                         if (syscheck->disk_quota_limit < 1) {
                             syscheck->disk_quota_limit = 1;     // 1 KB is the minimum
@@ -1605,13 +1636,14 @@ void parse_diff(const OS_XML *xml, syscheck_config * syscheck, XML_NODE node) {
                 }
                 else if (strcmp(children[j]->element, xml_file_size_limit) == 0) {
                     if (children[j]->content) {
-                        syscheck->file_size_limit = read_data_unit(children[j]->content);
+                        int limit = read_data_unit(children[j]->content);
 
-                        if (syscheck->file_size_limit == -1) {
+                        if (limit == -1) {
                             mwarn(XML_VALUEERR, children[j]->element, children[j]->content);
-                            OS_ClearNode(children);
-                            return;
+                            continue;
                         }
+
+                        syscheck->file_size_limit = limit;
 
                         if (syscheck->file_size_limit < 1) {
                             syscheck->file_size_limit = 1;      // 1 KB is the minimum
@@ -1642,6 +1674,7 @@ int Read_Syscheck(const OS_XML *xml, XML_NODE node, void *configp, __attribute__
     int i = 0;
     int j = 0;
     xml_node **children = NULL;
+    bool whodata_restart_audit_set = false;
 
     /* XML Definitions */
     const char *xml_directories = "directories";
@@ -1684,6 +1717,12 @@ int Read_Syscheck(const OS_XML *xml, XML_NODE node, void *configp, __attribute__
     const char *xml_max_eps = "max_eps";
     const char *xml_notify_first_scan = "notify_first_scan";
     const char *xml_diff = "diff";
+    /* 4.x options: an upgrade keeps ossec.conf, so they are recognized but ignored.
+     * The 4.x default ossec.conf sets the first list, so every upgraded agent carries them: they
+     * are reported at INFO, as other harmless 4.x leftovers are. Only a user sets the rest. */
+    char *const xml_deprecated_defaults[] = {"scan_on_start", NULL};
+    char *const xml_deprecated[] = {"alert_new_files", "auto_ignore", "database", "prefilter_cmd",
+                                    "allow_remote_prefilter_cmd", "remove_old_diff", NULL};
 
     /* Configuration example
         <directories check_all="yes">/etc,/usr/bin</directories>
@@ -2057,6 +2096,7 @@ int Read_Syscheck(const OS_XML *xml, XML_NODE node, void *configp, __attribute__
                         return(OS_INVALID);
                     }
                 } else if (strcmp(children[j]->element, xml_restart_audit) == 0) {
+                    whodata_restart_audit_set = true;
                     if(strcmp(children[j]->content, "yes") == 0)
                         syscheck->restart_audit = 1;
                     else if(strcmp(children[j]->content, "no") == 0)
@@ -2067,6 +2107,7 @@ int Read_Syscheck(const OS_XML *xml, XML_NODE node, void *configp, __attribute__
                         OS_ClearNode(children);
                         return(OS_INVALID);
                     }
+#ifndef WIN32
                 } else if (strcmp(children[j]->element, xml_provider) == 0) {
                     if(strcmp(children[j]->content, "ebpf") == 0)
                         syscheck->whodata_provider = EBPF_PROVIDER;
@@ -2078,7 +2119,6 @@ int Read_Syscheck(const OS_XML *xml, XML_NODE node, void *configp, __attribute__
                         OS_ClearNode(children);
                         return(OS_INVALID);
                     }
-#ifndef WIN32
                 } else if (strcmp(children[j]->element, xml_queue_size) == 0) {
                     char * end;
                     long value = strtol(children[j]->content, &end, 10);
@@ -2091,6 +2131,9 @@ int Read_Syscheck(const OS_XML *xml, XML_NODE node, void *configp, __attribute__
                     else {
                         syscheck->queue_size = value;
                     }
+#else
+                } else if (strcmp(children[j]->element, xml_provider) == 0) {
+                    mwarn(FIM_WARN_WHODATA_PROVIDER_UNSUPPORTED);
 #endif
                 } else {
                     mwarn(XML_ELEMNULL);
@@ -2156,8 +2199,32 @@ int Read_Syscheck(const OS_XML *xml, XML_NODE node, void *configp, __attribute__
             }
             syscheck->max_files_per_second = atoi(node[i]->content);
 
+        } else if (strcmp(node[i]->element, xml_restart_audit) == 0) {
+            /* Still applied, only spelled the older way: INFO, as nothing is wrong */
+            minfo("The <%s> tag is deprecated, please use <whodata><restart_audit> instead.", xml_restart_audit);
+
+            /* <whodata><restart_audit> takes precedence wherever it appears */
+            if (whodata_restart_audit_set) {
+                continue;
+            }
+
+            if (strcmp(node[i]->content, "yes") == 0) {
+                syscheck->restart_audit = 1;
+            } else if (strcmp(node[i]->content, "no") == 0) {
+                syscheck->restart_audit = 0;
+            } else {
+                mwarn(XML_VALUEERR, node[i]->element, node[i]->content);
+            }
+        } else if (w_is_str_in_array(xml_deprecated_defaults, node[i]->element)) {
+            minfo(XML_DEPRECATED, node[i]->element);
+        } else if (w_is_str_in_array(xml_deprecated, node[i]->element)) {
+            mwarn(XML_DEPRECATED, node[i]->element);
         } else {
-            minfo(XML_INVELEM, node[i]->element);
+            // Options removed since 4.x are matched above and only logged, so an
+            // upgraded configuration still loads; anything else is a typo or an
+            // unsupported option, rejected as the other agent modules do.
+            merror(XML_INVELEM, node[i]->element);
+            return (OS_INVALID);
         }
     }
 
@@ -2369,25 +2436,8 @@ void Free_Syscheck(syscheck_config * config) {
             }
             free(config->registry_nodiff_regex);
         }
-        if (config->registry) {
-            for (i=0; config->registry[i].entry != NULL; i++) {
-                free(config->registry[i].entry);
-                if (config->registry[i].tag) {
-                    free(config->registry[i].tag);
-                }
-                if (config->registry[i].restrict_key) {
-                    OSMatch_FreePattern(config->registry[i].restrict_key);
-                    free(config->registry[i].restrict_key);
-                    config->registry[i].restrict_key = NULL;
-                }
-                if (config->registry[i].restrict_value) {
-                    OSMatch_FreePattern(config->registry[i].restrict_value);
-                    free(config->registry[i].restrict_value);
-                    config->registry[i].restrict_value = NULL;
-                }
-            }
-            free(config->registry);
-        }
+        free_registry_array(config->registry);
+        free_registry_array(config->registry_wildcards);
     #endif
 
         if (config->realtime) {

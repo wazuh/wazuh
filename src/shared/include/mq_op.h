@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All rights reserved.
  *
@@ -89,7 +89,9 @@ int StartMQPredicated(const char *key, short int type, short int n_attempts, boo
  * Notes: (UNIX) If the socket is busy when trying to send a message a DEBUG2 message will be loggeed but the return code will be 0
  */
 
-int SendMSGPredicated(int queue, const char *message, const char *locmsg, char loc, bool (*fn_ptr)()) __attribute__((nonnull));
+/* message (arg 2) is excluded on purpose: SendMSGAction() guards it, and declaring it
+ * non-null lets the optimizer propagate that through and delete the guard. */
+int SendMSGPredicated(int queue, const char *message, const char *locmsg, char loc, bool (*fn_ptr)()) __attribute__((nonnull(3, 5)));
 
 /**
  * Sends a message string through a message queue
@@ -105,7 +107,9 @@ int SendMSGPredicated(int queue, const char *message, const char *locmsg, char l
  * Notes: (UNIX) If the socket is busy when trying to send a message a DEBUG2 message will be loggeed but the return code will be 0
  */
 
-int SendMSG(int queue, const char *message, const char *locmsg, char loc) __attribute__((nonnull));
+/* message (arg 2) is excluded on purpose: SendMSGAction() guards it, and declaring it
+ * non-null lets the optimizer propagate that through and delete the guard. */
+int SendMSG(int queue, const char *message, const char *locmsg, char loc) __attribute__((nonnull(3)));
 
 /**
  * Sends a message binary through a message queue
@@ -159,7 +163,12 @@ int SendBinaryMSGPredicated(int queue, const void *message, size_t message_len, 
  */
 int SendMSGtoSCK(int queue, const char *message, const char *locmsg, char loc, logtarget * target) __attribute__((nonnull (2, 3, 5)));
 
-void mq_log_builder_init();
+/**
+ * @brief Initialize the message queue's log builder
+ *
+ * @param host_ip_used Whether any log format uses $(host_ip).
+ */
+void mq_log_builder_init(bool host_ip_used);
 
 int mq_log_builder_update();
 

@@ -111,18 +111,49 @@ Upgrade to Wazuh 5.0.0 is only supported from version 4.14.0 or later."
         fi
     fi
 
+    # etc/ is owned by the wazuh account, so an entry under it may be a link that account planted.
+    # Start from an empty, root-owned backup directory: a stale entry left as a symlink by an
+    # interrupted earlier run would otherwise be the destination this cp writes through.
     echo "Backing up configuration files to ${DIR}/config_files/"
+    rm -rf ${DIR}/config_files/
     mkdir -p ${DIR}/config_files/
-    cp -r ${DIR}/etc/{ossec.conf,client.keys,local_internal_options.conf,shared} ${DIR}/config_files/
-
-    if [ -d ${DIR}/logs/ossec ]; then
-        echo "Renaming ${DIR}/logs/ossec to ${DIR}/logs/wazuh"
-        mv ${DIR}/logs/ossec ${DIR}/logs/wazuh
+    # Copy only a regular file with a single hard link. A symlink or a hard link may be how an
+    # operator keeps the file elsewhere, or one the wazuh account planted (macOS has no
+    # protected_hardlinks): rename it into the backup as it is, so postinstall renames it back and
+    # the link survives the upgrade without its target ever being read or written. Anything else at
+    # that name (a directory, a FIFO) is renamed aside the same way; postinstall does not restore it
+    # and fails the upgrade. A rename that fails leaves a marker so postinstall fails the upgrade too.
+    for conf in ossec.conf client.keys local_internal_options.conf; do
+        if [ -f ${DIR}/etc/${conf} ] && [ ! -L ${DIR}/etc/${conf} ] && [ -n "$(find ${DIR}/etc/${conf} -prune -links 1 2>/dev/null)" ]; then
+            cp -R ${DIR}/etc/${conf} ${DIR}/config_files/
+        elif [ -e ${DIR}/etc/${conf} ] || [ -L ${DIR}/etc/${conf} ]; then
+            if ! mv -f ${DIR}/etc/${conf} ${DIR}/config_files/${conf}; then
+                echo "WARNING: could not back up ${DIR}/etc/${conf}; the package default will be used." >&2
+                touch ${DIR}/config_files/backup_failed
+            fi
+        fi
+    done
+    # etc/shared: a planted symlink is removed so the default is used; a real directory is backed up
+    # only when it has no hard-linked file inside it.
+    if [ -L ${DIR}/etc/shared ]; then
+        echo "WARNING: ${DIR}/etc/shared is a symbolic link; removing it, the package default will be used." >&2
+        rm -rf ${DIR}/etc/shared
+    elif [ -d ${DIR}/etc/shared ] && [ -z "$(find ${DIR}/etc/shared -type f ! -links 1 2>/dev/null)" ]; then
+        cp -R ${DIR}/etc/shared ${DIR}/config_files/
+    elif [ -d ${DIR}/etc/shared ]; then
+        echo "WARNING: ${DIR}/etc/shared contains a hard-linked file; not backed up, the package default will be used." >&2
     fi
 
-    if [ -d ${DIR}/queue/ossec ]; then
+    # logs/ is writable by the wazuh account; rename only a real source, and only into a name that
+    # is absent and not a symlink, so a planted logs/wazuh link cannot send the move outside logs/.
+    if [ -d ${DIR}/logs/ossec ] && [ ! -L ${DIR}/logs/ossec ] && [ ! -e ${DIR}/logs/wazuh ] && [ ! -L ${DIR}/logs/wazuh ]; then
+        echo "Renaming ${DIR}/logs/ossec to ${DIR}/logs/wazuh"
+        mv -f ${DIR}/logs/ossec ${DIR}/logs/wazuh
+    fi
+
+    if [ -d ${DIR}/queue/ossec ] && [ ! -L ${DIR}/queue/ossec ] && [ ! -e ${DIR}/queue/sockets ] && [ ! -L ${DIR}/queue/sockets ]; then
         echo "Renaming ${DIR}/queue/ossec to ${DIR}/queue/sockets"
-        mv ${DIR}/queue/ossec ${DIR}/queue/sockets
+        mv -f ${DIR}/queue/ossec ${DIR}/queue/sockets
     fi
 
     if pkgutil --pkgs | grep -i wazuh-agent-etc > /dev/null 2>&1 ; then

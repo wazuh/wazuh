@@ -1,7 +1,8 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
+
 # Tool to build and compress the WPK package
 # Wazuh package generator
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 #
 # This program is a free software; you can redistribute it
 # and/or modify it under the terms of the GNU General Public
@@ -35,7 +36,6 @@ def mergeappend(merged, sources):
     with open(merged, 'ab') as f:
         for s in sources:
             _mergeappend(f, s)
-
 
 def _mergeappend(fm, source):
     if isfile(source):

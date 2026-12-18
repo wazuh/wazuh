@@ -1,12 +1,13 @@
 /*
  * Wazuh shared modules utils
- * Copyright (C) 2015, Wazuh Inc.
- * June 11, 2020.
+ * Copyright (C) Wazuh Inc.
  *
- * This program is free software; you can redistribute it
- * and/or modify it under the terms of the GNU General Public
- * License (version 2) as published by the FSF - Free Software
- * Foundation.
+ * This program is free software; you can redistribute it and/or modify it
+ * under the terms of either the GNU General Public License, version 2, or
+ * the GNU Affero General Public License, version 3 or (at your option) any
+ * later version, both as published by the Free Software Foundation.
+ *
+ * SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
  */
 
 #ifndef _STRING_HELPER_H
@@ -18,7 +19,6 @@
 #include <map>
 #include <memory>
 #include <regex>
-#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -73,6 +73,76 @@ namespace Utils
         data = strOut;
     }
 
+    /**
+     * @brief Replaces every byte that does not start a valid UTF-8 sequence with U+FFFD.
+     *
+     * Validation follows RFC 3629: overlong forms, UTF-16 surrogates and code points above
+     * U+10FFFF are rejected. Use it on raw bytes from the system (e.g. process arguments)
+     * before storing them in JSON, which must be valid UTF-8.
+     *
+     * @param input Bytes to sanitize.
+     * @return Copy of input that is valid UTF-8.
+     */
+    static std::string sanitizeUtf8(const std::string& input)
+    {
+        static const std::string REPLACEMENT {"\xEF\xBF\xBD"};
+
+        const auto byteAt = [&input](const size_t pos) -> unsigned int
+        {
+            return pos < input.size() ? static_cast<unsigned char>(input[pos]) : 0u;
+        };
+
+        const auto inRange = [](const unsigned int c, const unsigned int low, const unsigned int high)
+        {
+            return c >= low && c <= high;
+        };
+
+        std::string output;
+        output.reserve(input.size());
+        size_t pos {0};
+
+        while (pos < input.size())
+        {
+            const auto lead {byteAt(pos)};
+            size_t length {0};
+
+            if (lead < 0x80)
+            {
+                length = 1;
+            }
+            else if (inRange(lead, 0xC2, 0xDF))
+            {
+                length = inRange(byteAt(pos + 1), 0x80, 0xBF) ? 2 : 0;
+            }
+            else if (inRange(lead, 0xE0, 0xEF))
+            {
+                const auto low {lead == 0xE0 ? 0xA0u : 0x80u};
+                const auto high {lead == 0xED ? 0x9Fu : 0xBFu};
+                length = inRange(byteAt(pos + 1), low, high) && inRange(byteAt(pos + 2), 0x80, 0xBF) ? 3 : 0;
+            }
+            else if (inRange(lead, 0xF0, 0xF4))
+            {
+                const auto low {lead == 0xF0 ? 0x90u : 0x80u};
+                const auto high {lead == 0xF4 ? 0x8Fu : 0xBFu};
+                length = inRange(byteAt(pos + 1), low, high) && inRange(byteAt(pos + 2), 0x80, 0xBF) &&
+                         inRange(byteAt(pos + 3), 0x80, 0xBF) ? 4 : 0;
+            }
+
+            if (length > 0)
+            {
+                output.append(input, pos, length);
+                pos += length;
+            }
+            else
+            {
+                output += REPLACEMENT;
+                ++pos;
+            }
+        }
+
+        return output;
+    }
+
     static bool replaceAll(std::string& data, const std::string& toSearch, const std::string& toReplace)
     {
         auto pos {data.find(toSearch)};
@@ -103,7 +173,7 @@ namespace Utils
 
     static bool replaceLast(std::string& data, const std::string& toSearch, const std::string& toReplace)
     {
-        auto pos {data.rfind(toSearch)};  // find last occurrence
+        auto pos {data.rfind(toSearch)}; // find last occurrence
         bool ret {false};
 
         if (pos != std::string::npos)
@@ -152,16 +222,10 @@ namespace Utils
         return leftTrim(rightTrim(str, args), args);
     }
 
-    static void trimSpaces(std::string & s)
+    static void trimSpaces(std::string& s)
     {
-        s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](int ch)
-        {
-            return !std::isspace(ch);
-        }));
-        s.erase(std::find_if(s.rbegin(), s.rend(), [](int ch)
-        {
-            return !std::isspace(ch);
-        }).base(), s.end());
+        s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](int ch) { return !std::isspace(ch); }));
+        s.erase(std::find_if(s.rbegin(), s.rend(), [](int ch) { return !std::isspace(ch); }).base(), s.end());
     }
 
     static std::string trimRepeated(const std::string& str, char c = ' ')
@@ -252,40 +316,6 @@ namespace Utils
             mapResult.insert(std::pair<std::string, std::string>(trim(line.substr(0, delimiterPos), " \"\t"),
                                                                  trim(line.substr(delimiterPos + 1), " \"\t")));
         }
-    }
-
-    static std::string asciiToHex(const std::vector<unsigned char>& asciiData)
-    {
-        std::string ret;
-        std::stringstream ss;
-
-        for (const auto& val : asciiData)
-        {
-            ss << std::hex << std::setfill('0') << std::setw(2) << static_cast<unsigned int>(val);
-        }
-
-        if (ss.good())
-        {
-            ret = ss.str();
-        }
-        // LCOV_EXCL_START
-        else
-        {
-            const auto size {asciiData.size() * 2};
-            const auto buffer {std::make_unique<char[]>(size + 1)};
-            char* output {buffer.get()};
-
-            for (const auto& value : asciiData)
-            {
-                snprintf(output, 3, "%02x", value);
-                output += 2;
-            }
-
-            ret = std::string {buffer.get(), size};
-        }
-
-        // LCOV_EXCL_STOP
-        return ret;
     }
 
     static std::string toUpperCase(const std::string& str)
@@ -413,13 +443,13 @@ namespace Utils
      */
     static bool isAlphaNumericWithSpecialCharacters(const std::string& str, const std::string& specialCharacters)
     {
-        return str.compare("") != 0 ? std::all_of(std::begin(str),
-                                                  std::end(str),
-                                                  [&specialCharacters](const auto& character) {
-                                                      return std::isalnum(character) ||
-                                                             specialCharacters.find(character) != std::string::npos;
-                                                  })
-                                    : false;
+        return str.compare("") != 0
+                   ? std::all_of(
+                         std::begin(str),
+                         std::end(str),
+                         [&specialCharacters](const auto& character)
+                         { return std::isalnum(character) || specialCharacters.find(character) != std::string::npos; })
+                   : false;
     }
 
     static bool isNumber(const std::string& str)
@@ -606,6 +636,46 @@ namespace Utils
         while (it != str.end() && std::isdigit(*it)) ++it;
 
         return !str.empty() && it == str.end();
+    }
+
+    /**
+     * @brief Checks that a string is a dotted-numeric version: digit groups separated by single dots.
+     *
+     * @param s String to check.
+     * @return true if every dot-separated part is a non-empty run of digits (e.g. "157.0.0"), false otherwise.
+     */
+    static bool isMultipartNumeric(std::string_view s)
+    {
+        if (s.empty() || s.front() == '.' || s.back() == '.' || s.find("..") != std::string_view::npos)
+        {
+            return false;
+        }
+        for (unsigned char c : s)
+        {
+            if (!std::isdigit(c) && c != '.')
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    template<typename Container>
+    [[nodiscard]] std::string join(const Container& items, std::string_view separator)
+    {
+        std::string result;
+
+        for (const auto& item : items)
+        {
+            if (!result.empty())
+            {
+                result += separator;
+            }
+
+            result += item;
+        }
+
+        return result;
     }
 #endif
 

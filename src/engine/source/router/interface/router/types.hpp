@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _ROUTER_TYPES_HPP
 #define _ROUTER_TYPES_HPP
 
@@ -5,6 +6,7 @@
 #include <list>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_set>
 
@@ -48,7 +50,7 @@ class EntryPost
 {
 private:
     std::string m_name;                       ///< Name of the environment
-    cm::store::NamespaceId m_namespace;          ///< Namespace of the environment
+    cm::store::NamespaceId m_namespace;       ///< Namespace of the environment
     std::size_t m_priority;                   ///< Priority of the environment
     std::optional<std::string> m_description; ///< Description of the environment
 
@@ -114,7 +116,7 @@ public:
 class Entry : public EntryPost
 {
 private:
-    env::Sync m_namespaceSync;     ///< Namespace sync status
+    env::Sync m_namespaceSync;  ///< Namespace sync status
     env::State m_status;        ///< Status of the environment
     std::uint64_t m_lastUpdate; /// Last update of the environment [TODO: Review this metadata]
     std::string m_hash;         /// Hash of the namespace
@@ -149,13 +151,33 @@ namespace test
 {
 
 /**
+ * @brief Prefix of the namespaces the tester creates for its own sessions.
+ *
+ * `/content/validate/policy` with `load_in_tester` imports the policy into a namespace named
+ * `<prefix><random hex>` and keeps it as the session's namespace. Only a namespace with this prefix may be
+ * deleted when a tester session is removed or replaced: any other one (a synchronized space, or a namespace
+ * a route uses) was created by someone else and is left untouched.
+ */
+inline constexpr std::string_view TESTER_NAMESPACE_PREFIX = "logtest_";
+
+/**
+ * @brief Whether a namespace was created by the tester (carries TESTER_NAMESPACE_PREFIX).
+ */
+inline bool isTesterOwnedNamespace(const cm::store::NamespaceId& namespaceId)
+{
+    const std::string_view name {namespaceId.toStr()};
+    return name.size() > TESTER_NAMESPACE_PREFIX.size()
+           && name.substr(0, TESTER_NAMESPACE_PREFIX.size()) == TESTER_NAMESPACE_PREFIX;
+}
+
+/**
  * @brief Request for adding a new entry in production
  */
 class EntryPost
 {
 private:
     std::string m_name;                       ///< Name of the environment
-    cm::store::NamespaceId m_namespace;     ///< Namespace of the environment
+    cm::store::NamespaceId m_namespace;       ///< Namespace of the environment
     std::optional<std::string> m_description; ///< Description of the environment
     std::size_t m_lifetime;                   ///< Lifetime of the environment
 
@@ -209,10 +231,10 @@ public:
 class Entry : public EntryPost
 {
 private:
-    env::Sync m_namespaceSync;  ///< Namespace sync status
-    env::State m_status;     ///< Status of the environment
-    std::uint64_t m_lastUse; /// Last use of the entry.
-    std::string m_hash;      /// Hash of the namespace
+    env::Sync m_namespaceSync; ///< Namespace sync status
+    env::State m_status;       ///< Status of the environment
+    std::uint64_t m_lastUse;   /// Last use of the entry.
+    std::string m_hash;        /// Hash of the namespace
 
 public:
     Entry(const EntryPost& entryPost)
@@ -256,10 +278,10 @@ public:
     {
         switch (tl)
         {
-            case TraceLevel::NONE:       return "NONE";
+            case TraceLevel::NONE: return "NONE";
             case TraceLevel::ASSET_ONLY: return "ASSET_ONLY";
-            case TraceLevel::ALL:        return "ALL";
-            default:                     return "UNKNOWN";
+            case TraceLevel::ALL: return "ALL";
+            default: return "UNKNOWN";
         }
     }
 
@@ -269,14 +291,14 @@ public:
         normalized.reserve(str.size());
 
         std::transform(
-            str.begin(), str.end(),
-            std::back_inserter(normalized),
-            [](unsigned char c) { return std::toupper(c); }
-        );
+            str.begin(), str.end(), std::back_inserter(normalized), [](unsigned char c) { return std::toupper(c); });
 
-        if (normalized == traceLevelToString(TraceLevel::NONE))       return TraceLevel::NONE;
-        if (normalized == traceLevelToString(TraceLevel::ASSET_ONLY)) return TraceLevel::ASSET_ONLY;
-        if (normalized == traceLevelToString(TraceLevel::ALL))        return TraceLevel::ALL;
+        if (normalized == traceLevelToString(TraceLevel::NONE))
+            return TraceLevel::NONE;
+        if (normalized == traceLevelToString(TraceLevel::ASSET_ONLY))
+            return TraceLevel::ASSET_ONLY;
+        if (normalized == traceLevelToString(TraceLevel::ALL))
+            return TraceLevel::ALL;
 
         return TraceLevel::UNKNOWN;
     }

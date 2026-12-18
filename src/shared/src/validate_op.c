@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All rights reserved.
  *
@@ -27,10 +27,10 @@
 #define DEFAULT_IPV4_NETMASK 32
 
 
-static char *_read_file(const char *high_name, const char *low_name, const char *defines_file) __attribute__((nonnull(3)));
+static char *_read_file(const char *high_name, const char *low_name, const char *defines_file, bool empty_is_fatal) __attribute__((nonnull(3)));
 static void _init_masks(void);
 static const char *__gethour(const char *str, char *ossec_hour, const size_t ossec_hour_len) __attribute__((nonnull));
-static int parse_define_int_value(const char *high_name, const char *low_name, const char *value, int min, int max) __attribute__((nonnull));
+static int parse_define_int_value(const char *high_name, const char *low_name, char *value, int min, int max) __attribute__((nonnull));
 
 /**
  * @brief Convert the netmask from an integer value, valid from 0 to 128.
@@ -86,9 +86,73 @@ NULL,
 
 /* Read the file and return a string the matches the following
  * format: high_name.low_name.
- * If return is not null, value must be freed
+ * If return is not null, value must be freed.
+ * A key written with no value exits when empty_is_fatal is set and returns "" otherwise.
  */
-static char *_read_file(const char *high_name, const char *low_name, const char *defines_file)
+#if !defined(WIN32) && !defined(CLIENT)
+/* Whether a refused internal options file, or one that could not be opened, was already reported: it
+ * is read once per option, and one line per process is enough. */
+static bool defines_refusal_reported = false;
+static bool defines_open_error_reported = false;
+
+/* Whether the internal options file belongs to who it must. Root, whoever reads it: a daemon reads the
+ * file both before and after it gives up root, and a file of the service user would be refused by the
+ * first reads and taken by the later ones. The tests write theirs as whoever runs them. */
+static bool defines_owner_allowed(uid_t owner)
+{
+#ifdef WAZUH_UNIT_TESTING
+    return owner == 0 || owner == geteuid();
+#else
+    return owner == 0;
+#endif
+}
+
+/* Opens the manager's internal options file, the way the engine does: only a lone regular file (no link
+ * to it, no other name for it) that belongs to root and that neither its group nor others can write. The
+ * file sits in a directory the service group writes to, and most options are read before the daemon
+ * gives up root, so anything else is not the file the administrator wrote.
+ *
+ * Returns NULL with errno set to ENOENT when there is no file, to another error when it could not be
+ * opened, and to 0 when it was refused: a refused file is ignored, so the defaults apply, and reported
+ * once. */
+static FILE *open_defines_file(const char *defines_file)
+{
+    struct stat statbuf;
+    FILE *fp;
+    int fd = w_open_path_vetted(defines_file, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY, 0);
+
+    if (fd < 0 && (errno == ENOENT || (errno != ELOOP && errno != EMLINK && errno != EINVAL))) {
+        return NULL;
+    }
+
+    if (fd >= 0 && fstat(fd, &statbuf) == 0 && defines_owner_allowed(statbuf.st_uid) &&
+        (statbuf.st_mode & (S_IWGRP | S_IWOTH)) == 0) {
+        if (fp = fdopen(fd, "r"), fp) {
+            return fp;
+        }
+
+        const int saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
+        return NULL;
+    }
+
+    if (fd >= 0) {
+        close(fd);
+    }
+
+    if (!defines_refusal_reported) {
+        defines_refusal_reported = true;
+        merror("Ignoring '%s': it must be a lone regular file owned by root, not writable by group or others.",
+               defines_file);
+    }
+
+    errno = 0;
+    return NULL;
+}
+#endif
+
+static char *_read_file(const char *high_name, const char *low_name, const char *defines_file, bool empty_is_fatal)
 {
     FILE *fp;
     char buf[OS_SIZE_1024 + 1];
@@ -96,7 +160,22 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
     char *tmp_buffer;
     char *ret;
     int i;
+    unsigned int line_number = 1;
+    size_t len;
+    unsigned int chunk_line;
 
+#if !defined(WIN32) && !defined(CLIENT)
+    fp = open_defines_file(defines_file);
+    if (!fp) {
+        // 0: the file was refused and reported; it reads as absent. Any other failure repeats for
+        // every option read, so it is reported once too.
+        if (errno != ENOENT && errno != 0 && !defines_open_error_reported) {
+            defines_open_error_reported = true;
+            merror(FOPEN_ERROR, defines_file, errno, strerror(errno));
+        }
+        return (NULL);
+    }
+#else
     fp = wfopen(defines_file, "r");
     if (!fp) {
         if (errno != ENOENT) {
@@ -105,6 +184,7 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
         return (NULL);
     }
     w_file_cloexec(fp);
+#endif
 
     /* Invalid call */
     if (!high_name || !low_name) {
@@ -116,6 +196,14 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
     /* Read it */
     buf[OS_SIZE_1024] = '\0';
     while (fgets(buf, OS_SIZE_1024 , fp) != NULL) {
+        /* An unparseable line is named by its number in the log, not by its content.
+         * A chunk of a line longer than the buffer belongs to the line it started on. */
+        chunk_line = line_number;
+        len = strlen(buf);
+        if (len < OS_SIZE_1024 - 1 || buf[len - 1] == '\n') {
+            line_number++;
+        }
+
         /* Commented or blank lines */
         if (buf[0] == '#' || buf[0] == ' ' || buf[0] == '\n') {
             continue;
@@ -124,7 +212,7 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
         /* Messages not formatted correctly */
         buf_pt = strchr(buf, '.');
         if (!buf_pt) {
-            merror(FGETS_ERROR, defines_file, buf);
+            merror(FGETS_ERROR, chunk_line, defines_file);
             continue;
         }
 
@@ -140,7 +228,7 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
         /* Get the equal */
         buf_pt = strchr(buf_pt, '=');
         if (!buf_pt) {
-            merror(FGETS_ERROR, defines_file, buf);
+            merror(FGETS_ERROR, chunk_line, defines_file);
             continue;
         }
 
@@ -172,6 +260,15 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
         tmp_buffer = strrchr(buf_pt, '\r');
         if (tmp_buffer) {
             *tmp_buffer = '\0';
+        }
+
+        /* A key written with no value is an unfinished edit, not an unset option. Left through, it
+         * reaches atoi() as 0, which the range check accepts on every option whose minimum is 0 and
+         * rejects on the rest. Refused here, before anything is allocated; a non-fatal reader gets ""
+         * and refuses it itself. */
+        if (*buf_pt == '\0' && empty_is_fatal) {
+            fclose(fp);
+            merror_exit(INV_DEF, high_name, low_name, buf_pt);
         }
 
         os_strdup(buf_pt, ret);
@@ -263,10 +360,10 @@ int getDefine_Int(const char *high_name, const char *low_name, int min, int max)
     char *value;
 
     /* Try to read from the local define file */
-    value = _read_file(high_name, low_name, WAZUH_LDEFINES);
+    value = _read_file(high_name, low_name, WAZUH_LDEFINES, true);
 #ifdef WAZUH_DEFINES
     if (!value) {
-        value = _read_file(high_name, low_name, WAZUH_DEFINES);
+        value = _read_file(high_name, low_name, WAZUH_DEFINES, true);
     }
 #endif
     if (!value) {
@@ -281,24 +378,49 @@ int getDefine_Int(const char *high_name, const char *low_name, int min, int max)
     return (ret);
 }
 
-static int parse_define_int_value(const char *high_name, const char *low_name, const char *value, int min, int max)
+static int parse_define_int_value(const char *high_name, const char *low_name, char *value, int min, int max)
 {
-    int ret;
+    long long parsed = 0;
+    int valid = 1;
     const char *pt = value;
 
-    while (*pt != '\0') {
-        if (!isdigit((int)*pt)) {
-            merror_exit(INV_DEF, high_name, low_name, value);
-        }
+    /* A leading '-' is accepted so that options declared with a negative minimum can take a
+     * negative value; the range check below rejects it everywhere else. */
+    if (*pt == '-') {
         pt++;
     }
 
-    ret = atoi(value);
-    if ((ret < min) || (ret > max)) {
-        merror_exit(INV_DEF, high_name, low_name, value);
+    /* At least one digit, and nothing but digits after the optional sign. */
+    if (*pt == '\0') {
+        valid = 0;
     }
 
-    return ret;
+    for (; valid && *pt != '\0'; pt++) {
+        if (!isdigit((int)*pt)) {
+            valid = 0;
+        }
+    }
+
+    /* strtoll instead of atoi: a value past the integer range must be refused, not wrapped
+     * (e.g. 4294967298 read as 2). */
+    if (valid) {
+        char *end = NULL;
+        errno = 0;
+        parsed = strtoll(value, &end, 10);
+        if (errno == ERANGE || end == value || *end != '\0' || parsed < INT_MIN || parsed > INT_MAX) {
+            valid = 0;
+        }
+    }
+
+    if (!valid || (parsed < min) || (parsed > max)) {
+        /* Free the value before exiting: the message needs a copy of it. */
+        char shown[OS_SIZE_256];
+        snprintf(shown, sizeof(shown), "%s", value);
+        free(value);
+        merror_exit(INV_DEF, high_name, low_name, shown);
+    }
+
+    return (int)parsed;
 }
 
 /* Get an integer definition with a fallback default value.
@@ -311,10 +433,10 @@ int getDefine_Int_default(const char *high_name, const char *low_name, int min, 
     char *value;
 
     /* Try to read from the local define file */
-    value = _read_file(high_name, low_name, WAZUH_LDEFINES);
+    value = _read_file(high_name, low_name, WAZUH_LDEFINES, true);
 #ifdef WAZUH_DEFINES
     if (!value) {
-        value = _read_file(high_name, low_name, WAZUH_DEFINES);
+        value = _read_file(high_name, low_name, WAZUH_DEFINES, true);
     }
 #endif
     if (!value) {
@@ -327,6 +449,50 @@ int getDefine_Int_default(const char *high_name, const char *low_name, int min, 
     free(value);
 
     return (ret);
+}
+
+/* Get an integer definition without ever exiting: 1 valid, 0 absent, -1 invalid. */
+int getDefine_Int_nonfatal(const char *high_name, const char *low_name, int min, int max, int *value)
+{
+    char *text = _read_file(high_name, low_name, WAZUH_LDEFINES, false);
+#ifdef WAZUH_DEFINES
+    if (!text) {
+        text = _read_file(high_name, low_name, WAZUH_DEFINES, false);
+    }
+#endif
+    if (!text) {
+        return 0;
+    }
+
+    /* Digits only, with an optional leading '-' (strtol() alone would also take spaces and a '+'); strtol()
+     * then reports the overflow that atoi() would wrap. */
+    const char *pt = (*text == '-') ? text + 1 : text;
+    bool valid = (*pt != '\0');
+    for (; valid && *pt != '\0'; pt++) {
+        valid = isdigit((int)*pt);
+    }
+
+    long number = 0;
+    if (valid) {
+        errno = 0;
+        number = strtol(text, NULL, 10);
+        valid = (errno == 0 && number >= min && number <= max);
+    }
+
+    free(text);
+    if (!valid) {
+        return -1;
+    }
+    *value = (int)number;
+    return 1;
+}
+
+/* Whether the entry can be compared against an address of the given family.
+ * "any" is stored as a zeroed os_ipv6 with is_ipv6 unset and matches both families.
+ */
+static bool os_ip_family_matches(const os_ip *entry, bool query_is_ipv6)
+{
+    return (entry->is_ipv6 == query_is_ipv6) || (strcmp(entry->ip, "any") == 0);
 }
 
 /* Check if IP_address is present at that_IP
@@ -351,6 +517,11 @@ int OS_IPFound(const char *ip_address, const os_ip *that_ip)
     /* If negate is set */
     if (that_ip->ip[0] == '!') {
         _true = 0;
+    }
+
+    /* An entry of the other family has no matching union arm to read */
+    if (!os_ip_family_matches(that_ip, is_ipv6)) {
+        return (!_true);
     }
 
     /* Check if IP is in thatip & netmask */
@@ -401,6 +572,12 @@ int OS_IPFoundList(const char *ip_address, os_ip **list_of_ips)
 
         if (l_ip->ip[0] == '!') {
             _true = 0;
+        }
+
+        /* An entry of the other family has no matching union arm to read */
+        if (!os_ip_family_matches(l_ip, is_ipv6)) {
+            list_of_ips++;
+            continue;
         }
 
         /* Check if IP is in thatip & netmask */
@@ -1027,7 +1204,7 @@ int OS_CIDRtoStr(const os_ip * ip, char * string, size_t size) {
         return ((snprintf(string, size, "%s/%u", ip->ip, imask) < (int)size) - 1);
 
     } else if (!is_ipv6 && (ip->ipv4->netmask != 0xFFFFFFFF) && strcmp(ip->ip, "any")) {
-        if (_mask_inited) {
+        if (!_mask_inited) {
             _init_masks();
         }
 

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -37,6 +37,12 @@ extern void wm_aws_run_s3(wm_aws_bucket *bucket);
 
 // Static in wm_aws.c, but visible here because WAZUH_UNIT_TESTING drops the qualifier.
 extern void wm_aws_add_quoted_arg(char **command, const char *value);
+
+// Static in wm_aws.c, but visible here because WAZUH_UNIT_TESTING drops the qualifier.
+extern char *wm_aws_bucket_title(const wm_aws_bucket *bucket);
+
+// Not in wm_aws.h: the module only exposes it through WM_AWS_CONTEXT.dump.
+cJSON *wm_aws_dump(const wm_aws *aws_config);
 
 void wm_aws_run_s3(wm_aws_bucket *exec_bucket) {
     // Will wrap this function to check running times in order to check scheduling
@@ -173,6 +179,26 @@ void test_fake_tag(void **state) {
     test->nodes = string_to_xml_node(string, &(test->xml));
     assert_int_equal(wm_aws_read(&(test->xml), test->nodes, test->module), -1);
 
+}
+
+void test_invalid_bucket_type(void **state) {
+    const char *string =
+        "<disabled>no</disabled>\n"
+        "<time>15:05</time>\n"
+        "<run_on_start>no</run_on_start>\n"
+        "<skip_on_error>yes</skip_on_error>\n"
+        "<bucket type=\"bogus\">\n"
+        "    <name>wazuh-aws-wodle</name>\n"
+        "</bucket>\n"
+    ;
+    test_structure *test = *state;
+    /* Every valid type is quoted on both sides. */
+    expect_string(__wrap__mterror, tag, WM_AWS_TEST_LOGTAG);
+    expect_string(__wrap__mterror, formatted_msg,
+                  "Invalid bucket type 'bogus'. Valid ones are 'cloudtrail', 'config', 'guardduty', 'vpcflow', "
+                  "'waf', 'cisco_umbrella', 'custom', 'alb', 'clb', 'nlb' or 'server_access'");
+    test->nodes = string_to_xml_node(string, &(test->xml));
+    assert_int_equal(wm_aws_read(&(test->xml), test->nodes, test->module), -1);
 }
 
 void test_read_scheduling_monthday_configuration(void **state) {
@@ -347,12 +373,120 @@ void test_add_quoted_arg_bucket_values_with_spaces(void **state) {
     os_free(command);
 }
 
+/* The dump only reads the configuration, so it is built on the stack: no
+ * parser, no allocations to free. scan_wday -1 is what sched_scan_init leaves. */
+static char *aws_dump_text(const wm_aws *aws_config) {
+    cJSON *root = wm_aws_dump(aws_config);
+    char *text = cJSON_PrintUnformatted(root);
+
+    cJSON_Delete(root);
+    return text;
+}
+
+void test_aws_dump_masks_bucket_and_service_keys(void **state) {
+    wm_aws_bucket bucket = {
+        .bucket = "wazuh-aws-wodle",
+        .access_key = "AKIAFAKEBUCKETKEY001",
+        .secret_key = "fakeBucketSecretKey001",
+        .type = "cloudtrail",
+    };
+    wm_aws_service service = {
+        .type = "inspector",
+        .access_key = "AKIAFAKESERVICEKEY01",
+        .secret_key = "fakeServiceSecretKey01",
+        .regions = "us-east-1",
+    };
+    wm_aws aws_config = { .scan_config.scan_wday = -1, .enabled = 1, .buckets = &bucket, .services = &service };
+
+    char *text = aws_dump_text(&aws_config);
+
+    assert_string_equal(text, "{\"aws-s3\":{\"disabled\":\"no\",\"run_on_start\":\"no\",\"skip_on_error\":\"no\","
+                              "\"buckets\":[{\"name\":\"wazuh-aws-wodle\",\"access_key\":\"*****\",\"secret_key\":\"*****\","
+                              "\"type\":\"cloudtrail\",\"remove_from_bucket\":\"no\"}],"
+                              "\"services\":[{\"type\":\"inspector\",\"access_key\":\"*****\",\"secret_key\":\"*****\","
+                              "\"regions\":\"us-east-1\",\"remove_log_streams\":\"no\"}]}}");
+    cJSON_free(text);
+}
+
+void test_aws_dump_never_prints_an_inline_key(void **state) {
+    wm_aws_bucket second = { .bucket = "second-bucket", .access_key = "AKIAFAKESECONDKEY001", .secret_key = "fakeSecondSecret001" };
+    wm_aws_bucket first = { .bucket = "first-bucket", .access_key = "AKIAFAKEFIRSTKEY0001", .secret_key = "fakeFirstSecret0001", .next = &second };
+    wm_aws_service service = { .type = "cloudwatchlogs", .access_key = "AKIAFAKESERVICEKEY02", .secret_key = "fakeServiceSecret002" };
+    wm_aws aws_config = { .scan_config.scan_wday = -1, .buckets = &first, .services = &service };
+    const char *keys[] = { "AKIAFAKEFIRSTKEY0001", "fakeFirstSecret0001", "AKIAFAKESECONDKEY001",
+                           "fakeSecondSecret001", "AKIAFAKESERVICEKEY02", "fakeServiceSecret002" };
+
+    char *text = aws_dump_text(&aws_config);
+
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        assert_null(strstr(text, keys[i]));
+    }
+    cJSON_free(text);
+}
+
+void test_aws_dump_reports_keys_in_clear_when_unmasked(void **state) {
+    wm_aws_bucket bucket = { .bucket = "wazuh-aws-wodle", .access_key = "AKIAFAKEBUCKETKEY001", .secret_key = "fakeBucketSecretKey001" };
+    wm_aws_service service = { .type = "inspector", .access_key = "AKIAFAKESERVICEKEY01", .secret_key = "fakeServiceSecretKey01" };
+    wm_aws aws_config = { .scan_config.scan_wday = -1, .buckets = &bucket, .services = &service };
+
+    wm_unmask_credentials = 1;
+    char *text = aws_dump_text(&aws_config);
+    wm_unmask_credentials = 0;
+
+    assert_non_null(strstr(text, "\"access_key\":\"AKIAFAKEBUCKETKEY001\",\"secret_key\":\"fakeBucketSecretKey001\""));
+    assert_non_null(strstr(text, "\"access_key\":\"AKIAFAKESERVICEKEY01\",\"secret_key\":\"fakeServiceSecretKey01\""));
+    cJSON_free(text);
+}
+
+void test_aws_dump_leaves_out_keys_that_are_not_set(void **state) {
+    wm_aws_bucket bucket = { .bucket = "wazuh-aws-wodle", .aws_profile = "default", .type = "cloudtrail" };
+    wm_aws aws_config = { .scan_config.scan_wday = -1, .enabled = 1, .buckets = &bucket };
+
+    char *text = aws_dump_text(&aws_config);
+
+    assert_string_equal(text, "{\"aws-s3\":{\"disabled\":\"no\",\"run_on_start\":\"no\",\"skip_on_error\":\"no\","
+                              "\"buckets\":[{\"name\":\"wazuh-aws-wodle\",\"aws_profile\":\"default\","
+                              "\"type\":\"cloudtrail\",\"remove_from_bucket\":\"no\"}]}}");
+    cJSON_free(text);
+}
+
+/* Tests for wm_aws_bucket_title (prefix of the log lines about a bucket) */
+
+// Without an account id or alias the title still names the bucket.
+void test_bucket_title_names_the_bucket(void **state) {
+    wm_aws_bucket bucket = { .bucket = "wazuh-aws-wodle" };
+
+    char *title = wm_aws_bucket_title(&bucket);
+
+    assert_string_equal(title, "Bucket: wazuh-aws-wodle -");
+    os_free(title);
+}
+
+void test_bucket_title_with_account_id_and_alias(void **state) {
+    wm_aws_bucket bucket = { .bucket = "wazuh-aws-wodle", .aws_account_id = "123456789012", .aws_account_alias = "prod" };
+
+    char *title = wm_aws_bucket_title(&bucket);
+
+    assert_string_equal(title, "Bucket: wazuh-aws-wodle 123456789012(prod) -");
+    os_free(title);
+}
+
+void test_bucket_title_with_alias_only(void **state) {
+    wm_aws_bucket bucket = { .bucket = "wazuh-aws-wodle", .aws_account_alias = "prod" };
+
+    char *title = wm_aws_bucket_title(&bucket);
+
+    assert_string_equal(title, "Bucket: wazuh-aws-wodle (prod) -");
+    os_free(title);
+}
+
 int main(void) {
     const struct CMUnitTest tests_with_startup[] = {
         cmocka_unit_test_setup_teardown(test_interval_execution, setup_test_executions, teardown_test_executions)
     };
     const struct CMUnitTest tests_without_startup[] = {
         cmocka_unit_test_setup_teardown(test_fake_tag, setup_test_read, teardown_test_read),
+        cmocka_unit_test_setup_teardown(test_invalid_bucket_type, setup_test_read, teardown_test_read),
         cmocka_unit_test_setup_teardown(test_read_scheduling_monthday_configuration, setup_test_read, teardown_test_read),
         cmocka_unit_test_setup_teardown(test_read_scheduling_weekday_configuration, setup_test_read, teardown_test_read),
         cmocka_unit_test_setup_teardown(test_read_scheduling_daytime_configuration, setup_test_read, teardown_test_read),
@@ -360,7 +494,14 @@ int main(void) {
         cmocka_unit_test(test_add_quoted_arg_value_with_spaces),
         cmocka_unit_test(test_add_quoted_arg_value_without_spaces),
         cmocka_unit_test(test_add_quoted_arg_value_with_special_chars),
-        cmocka_unit_test(test_add_quoted_arg_bucket_values_with_spaces)
+        cmocka_unit_test(test_add_quoted_arg_bucket_values_with_spaces),
+        cmocka_unit_test(test_aws_dump_masks_bucket_and_service_keys),
+        cmocka_unit_test(test_aws_dump_never_prints_an_inline_key),
+        cmocka_unit_test(test_aws_dump_reports_keys_in_clear_when_unmasked),
+        cmocka_unit_test(test_aws_dump_leaves_out_keys_that_are_not_set),
+        cmocka_unit_test(test_bucket_title_names_the_bucket),
+        cmocka_unit_test(test_bucket_title_with_account_id_and_alias),
+        cmocka_unit_test(test_bucket_title_with_alias_only)
     };
     int result;
     result = cmocka_run_group_tests(tests_with_startup, setup_module, teardown_module);

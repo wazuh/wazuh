@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -14,12 +14,23 @@ from sys import exit, argv
 debug = False
 
 try:
+    from wazuh.core.common import drop_privileges
+except Exception as e:
+    print("Error importing 'Wazuh' package.\n\n{0}\n".format(e))
+    exit(1)
+
+if __name__ == "__main__":
+    # Before the rest of the framework: importing wazuh.agent reads api.yaml and security.yaml by path, and the
+    # wazuh group can replace them.
+    drop_privileges()
+
+try:
     import wazuh.agent as agent
-    from wazuh.core.exception import WazuhError
+    from wazuh.core.exception import WazuhException
     from wazuh.core.cluster import utils as cluster_utils
 except Exception as e:
     print("Error importing 'Wazuh' package.\n\n{0}\n".format(e))
-    exit()
+    exit(1)
 
 
 # Functions
@@ -37,6 +48,17 @@ def get_stdin(msg: str) -> str:
         Answer given by standard input.
     """
     return input(msg)
+
+
+def raise_first_failure(result):
+    """Raise the first failed item of a result, so the command reports it and exits with a non-zero code.
+
+    Parameters
+    ----------
+    result : AffectedItemsWazuhResult
+        Result with no affected items.
+    """
+    raise next(iter(result.failed_items))
 
 
 def signal_handler(n_signal, frame):
@@ -73,13 +95,11 @@ async def show_group(agent_id: str):
     cluster_utils.raise_if_exc(agent_info)
 
     if agent_info.total_affected_items == 0:
-        msg = list(agent_info.failed_items.keys())[0]
-    else:
-        agent_info = agent_info.affected_items[0]
-        str_group = ', '.join(agent_info['group']) if 'group' in agent_info else "Null"
-        msg = f"The agent '{agent_info['name']}' with ID '{agent_info['id']}' belongs to groups: {str_group}."
+        raise_first_failure(agent_info)
 
-    print(msg)
+    agent_info = agent_info.affected_items[0]
+    str_group = ', '.join(agent_info['group']) if 'group' in agent_info else "Null"
+    print(f"The agent '{agent_info['name']}' with ID '{agent_info['id']}' belongs to groups: {str_group}.")
 
 
 async def show_agents_with_group(group_id: str):
@@ -138,6 +158,10 @@ async def unset_group(agent_id: str, group_id: str = None, quiet: bool = False):
         assignations will be removed.
     quiet : bool
         Show confirmation message waiting for a stdin answer.
+
+    Notes
+    -----
+    An agent removed from all its groups is reassigned to the 'default' group by the framework.
     """
     if quiet:
         ans = 'y'
@@ -146,20 +170,35 @@ async def unset_group(agent_id: str, group_id: str = None, quiet: bool = False):
         ans = get_stdin(f"Do you want to delete the group '{group_id}' of agent '{agent_id}'? [y/N]: ")
     else:
         ans = get_stdin(f"Do you want to delete all groups of agent '{agent_id}'? [y/N]: ")
-    if ans.lower() == 'y':
-        result = await cluster_utils.forward_function(func=agent.remove_agent_from_groups,
-                                                      f_kwargs={'agent_list': [agent_id], 'group_list': [group_id]},
-                                                      is_async=True)
-        cluster_utils.raise_if_exc(result)
+    if ans.lower() != 'y':
+        print("Cancelled.")
+        return
 
-        if result.total_affected_items != 0:
-            msg = f"Agent '{agent_id}' removed from {group_id}."
-        else:
-            msg = list(result.failed_items.keys())[0]
+    if group_id:
+        group_list = [group_id]
     else:
-        msg = "Cancelled."
+        # Remove the agent from the groups it actually belongs to
+        agent_info = await cluster_utils.forward_function(func=agent.get_agents,
+                                                          f_kwargs={'agent_list': [agent_id], 'select': ['group']})
+        cluster_utils.raise_if_exc(agent_info)
 
-    print(msg)
+        if agent_info.total_affected_items == 0:
+            raise_first_failure(agent_info)
+
+        group_list = agent_info.affected_items[0].get('group') or []
+        if not group_list:
+            print(f"Agent '{agent_id}' does not belong to any group.")
+            return
+
+    result = await cluster_utils.forward_function(func=agent.remove_agent_from_groups,
+                                                  f_kwargs={'agent_list': [agent_id], 'group_list': group_list},
+                                                  is_async=True)
+    cluster_utils.raise_if_exc(result)
+
+    if result.total_affected_items == 0:
+        raise_first_failure(result)
+
+    print(f"Agent '{agent_id}' removed from {', '.join(result.affected_items)}.")
 
 
 async def remove_group(group_id: str, quiet: bool = False):
@@ -180,9 +219,9 @@ async def remove_group(group_id: str, quiet: bool = False):
         cluster_utils.raise_if_exc(result)
 
         if result.total_affected_items == 0:
-            msg = list(result.failed_items.keys())[0]
-        else:
-            msg = f'Group {group_id} removed.'
+            raise_first_failure(result)
+
+        msg = f'Group {group_id} removed.'
     else:
         msg = 'Cancelled.'
 
@@ -218,10 +257,10 @@ async def set_group(agent_id: str, group_id: str, quiet: bool = False, replace: 
         )
         cluster_utils.raise_if_exc(result)
 
-        if result.total_affected_items != 0:
-            msg = f"Group '{group_id}' added to agent '{agent_id}'."
-        else:
-            msg = list(result.failed_items.keys())[0]
+        if result.total_affected_items == 0:
+            raise_first_failure(result)
+
+        msg = f"Group '{group_id}' added to agent '{agent_id}'."
 
     else:
         msg = 'Cancelled.'
@@ -254,7 +293,7 @@ async def create_group(group_id: str, quiet: bool = False):
 
 def usage():
     msg = """
-    {0} [ -l [ -g group_id ] | -c -g group_id | -a (-i agent_id -g group_id | -g group_id) [-q] [-f] | -s -i agent_id | -r (-g group_id | -i agent_id) [-q] ]
+    {0} [ -l [ -g group_id ] | -c -g group_id | -a -i agent_id -g group_id [-q] [-f] | -a -g group_id [-q] | -s -i agent_id | -r -i agent_id [-g group_id] [-q] | -r -g group_id [-q] | -u ]
 
     Usage:
     \t-l                                    # List all groups
@@ -272,16 +311,17 @@ def usage():
     Params:
     \t-l, --list
     \t-c, --list-files
-    \t-a, --add-group
-    \t-f, --force-single-group
+    \t-a, --add
+    \t-f, --force (single group)
     \t-s, --show-group
-    \t-r, --remove-group
+    \t-r, --remove
 
     \t-i, --agent-id
-    \t-g, --group
+    \t-g, --group-id
 
     \t-q, --quiet (no confirmation)
     \t-d, --debug
+    \t-u, --usage
     """.format(basename(argv[0]))
     print(msg)
 
@@ -367,22 +407,47 @@ async def main():
             invalid_option("Missing agent ID or group.")
     elif args.usage:
         usage()
+    # -g/-i name what an action works on: without one they would silently list every group
+    elif args.group_id or args.agent_id:
+        invalid_option("Missing action: -l, -c, -a, -s or -r.")
     # ./agent_groups.py
     else:
         await show_groups()
 
 
-if __name__ == "__main__":
-    args = get_script_arguments()
+def run(script_args: argparse.Namespace) -> int:
+    """Run the command and return its exit code.
+
+    Every error, a failed item included, is printed as `Error <code>: <message>` and exits with 1.
+
+    Parameters
+    ----------
+    script_args : argparse.Namespace
+        Arguments passed to the script.
+
+    Returns
+    -------
+    int
+        0 on success, 1 on any error.
+    """
+    global args
+    args = script_args
 
     try:
         asyncio.run(main())
-
-    except WazuhError as e:
-        print("Error {0}: {1}".format(e.code, e.message))
+    except WazuhException as e:
+        print(f"Error {e.code}: {e.message}")
         if args.debug:
             raise
+        return 1
     except Exception as e:
-        print("Internal error: {0}".format(str(e)))
+        print(f"Internal error: {e}")
         if args.debug:
             raise
+        return 1
+
+    return 0
+
+
+if __name__ == "__main__":
+    exit(run(get_script_arguments()))

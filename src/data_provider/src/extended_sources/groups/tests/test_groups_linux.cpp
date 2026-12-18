@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -17,6 +17,7 @@ class MockGroupWrapper : public IGroupWrapperLinux
     public:
         MOCK_METHOD(int, getgrgid_r, (gid_t gid, struct group* grp, char* buf, size_t buflen, struct group** result), (const, override));
         MOCK_METHOD(int, getgrent_r, (struct group* grp, char* buf, size_t buflen, struct group** result), (const, override));
+        MOCK_METHOD(int, fgetgrent_r, (FILE* stream, struct group* grp, char* buf, size_t buflen, struct group** result), (const, override));
         MOCK_METHOD(struct group*, getgrent, (), (const, override));
         MOCK_METHOD(void, setgrent, (), (const, override));
         MOCK_METHOD(void, endgrent, (), (const, override));

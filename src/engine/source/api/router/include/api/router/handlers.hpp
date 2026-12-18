@@ -1,8 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _API_ROUTER_HANDLERS_HPP
 #define _API_ROUTER_HANDLERS_HPP
 
 #include <api/adapter/adapter.hpp>
 #include <cmstore/icmstore.hpp>
+#include <httpsrv/irouteregistrar.hpp>
 #include <router/iapi.hpp>
 namespace api::router::handlers
 {
@@ -19,7 +21,7 @@ adapter::RouteHandler tableGet(const std::shared_ptr<::router::IRouterAPI>& rout
 
 inline void registerHandlers(const std::shared_ptr<::router::IRouterAPI>& router,
                              const std::shared_ptr<cm::store::ICMStore>& store,
-                             const std::shared_ptr<httpsrv::Server>& server)
+                             const std::shared_ptr<httpsrv::IRouteRegistrar>& server)
 {
     server->addRoute(httpsrv::Method::POST, "/_internal/router/route/post", routePost(router));
     server->addRoute(httpsrv::Method::POST, "/_internal/router/route/delete", routeDelete(router));

@@ -33,48 +33,155 @@ namespace
     RuleResult FindContentInFile(const std::unique_ptr<IFileIOUtils>& fileUtils,
                                  const std::string& filePath,
                                  const std::string& pattern,
-                                 const PolicyEvaluationContext& ctx)
+                                 const PolicyEvaluationContext& ctx,
+                                 std::string& unresolvedReason,
+                                 bool followSymlinks,
+                                 bool& isSymbolicLink)
     {
         bool matchFound = false;
+        isSymbolicLink = false;
 
-        if (sca::IsRegexOrNumericPattern(pattern))
+        // The file type is checked on the opened file, so a named pipe or device put in place of a regular
+        // file is reported instead of blocking or exhausting the scan. Regex and numeric patterns need the
+        // whole content; an exact line is looked for while reading, which stops at the first match.
+        const auto isRegexOrNumeric = sca::IsRegexOrNumericPattern(pattern);
+        std::string fileContent;
+        const auto status = isRegexOrNumeric
+                            ? fileUtils->getRegularFileContent(filePath, followSymlinks, fileContent)
+                            : fileUtils->readRegularFileLineByLine(filePath,
+                                                                   followSymlinks,
+                                                                   [&pattern, &matchFound](const std::string & line)
         {
-            const auto content = fileUtils->getFileContent(filePath);
+            if (line == pattern)
+            {
+                matchFound = true;
+                return false;
+            }
 
-            if (const auto patternMatch = sca::PatternMatches(content, pattern, ctx.regexEngine))
+            return true;
+        });
+
+        // Only returned when links are not followed; the caller decides what a link means
+        if (status == RegularFileStatus::SymbolicLink)
+        {
+            isSymbolicLink = true;
+            LoggingHelper::getInstance().log(LOG_DEBUG, "File '" + filePath + "' is a symbolic link");
+            return RuleResult::NotFound;
+        }
+
+        if (status == RegularFileStatus::NotRegular)
+        {
+            unresolvedReason = "File '" + filePath + "' is not a regular file";
+            LoggingHelper::getInstance().log(LOG_DEBUG, unresolvedReason);
+            return RuleResult::Invalid;
+        }
+
+        if (isRegexOrNumeric)
+        {
+            // A file that cannot be opened is matched as empty, as it has always been for these patterns
+            if (const auto patternMatch = sca::PatternMatches(fileContent, pattern, ctx.regexEngine))
             {
                 matchFound = patternMatch.value();
             }
             else
             {
-                LoggingHelper::getInstance().log(LOG_DEBUG, "Invalid pattern '" + pattern + "' for file '" + filePath + "'");
+                unresolvedReason = "Invalid pattern '" + pattern + "' for file '" + filePath + "'";
+                LoggingHelper::getInstance().log(LOG_DEBUG, unresolvedReason);
                 return RuleResult::Invalid;
             }
         }
         else
         {
-            fileUtils->readLineByLine(filePath,
-                                      [&pattern, &matchFound](const std::string & line)
+            // A file that could not be read is not evaluated. A match stops reading, so it is never followed by this.
+            if (status == RegularFileStatus::OpenFailed)
             {
-                if (line == pattern)
-                {
-                    matchFound = true;
-                    return false;
-                }
-
-                return true;
-            });
+                throw std::runtime_error("Could not open file");
+            }
         }
 
         LoggingHelper::getInstance().log(LOG_DEBUG, "Pattern '" + pattern + "' " + (matchFound ? "was" : "was not") + " found in file '" + filePath + "'");
         return matchFound ? RuleResult::Found : RuleResult::NotFound;
     }
 
-    RuleResult FindContentInFile(const std::unique_ptr<IFileIOUtils>& fileUtils,
-                                 const std::string& pattern,
-                                 const PolicyEvaluationContext& ctx)
+    /// Splits a file/directory rule target on commas (trimmed, empties dropped); a target with no usable element is kept whole.
+    std::vector<std::string> SplitPathList(const std::string& target)
     {
-        return FindContentInFile(fileUtils, ctx.rule, pattern, ctx);
+        std::vector<std::string> paths;
+        std::string::size_type start = 0;
+
+        while (start <= target.size())
+        {
+            auto end = target.find(',', start);
+
+            if (end == std::string::npos)
+            {
+                end = target.size();
+            }
+
+            auto path = Utils::trim(target.substr(start, end - start), " \t");
+
+            if (!path.empty())
+            {
+                paths.emplace_back(std::move(path));
+            }
+
+            start = end + 1;
+        }
+
+        if (paths.empty())
+        {
+            paths.emplace_back(target);
+        }
+
+        return paths;
+    }
+
+    /// Combines per-path results as 4.x did: Found on the first found path, else Invalid/NotRun, else NotFound.
+    /// Invalid outranks NotRun; the reason is that of the path that set the result (first on a tie).
+    /// Negation applies once to the combined result.
+    template<typename CheckPathFunc>
+    RuleResult EvaluatePathList(const PolicyEvaluationContext& ctx,
+                                std::string& unresolvedReason,
+                                CheckPathFunc&& checkPath)
+    {
+        auto combined = RuleResult::NotFound;
+        std::string combinedReason;
+
+        for (const auto& path : SplitPathList(ctx.rule))
+        {
+            unresolvedReason.clear();
+            const auto result = checkPath(path);
+
+            if (result == RuleResult::Found)
+            {
+                combined = RuleResult::Found;
+                break;
+            }
+
+            if (result == RuleResult::Invalid || result == RuleResult::NotRun)
+            {
+                if (combined == RuleResult::NotFound || (combined == RuleResult::NotRun && result == RuleResult::Invalid))
+                {
+                    combined = result;
+                    combinedReason = unresolvedReason;
+                }
+            }
+        }
+
+        if (combined == RuleResult::Invalid || combined == RuleResult::NotRun)
+        {
+            unresolvedReason = std::move(combinedReason);
+            return combined;
+        }
+
+        unresolvedReason.clear();
+
+        if (ctx.isNegated)
+        {
+            return combined == RuleResult::Found ? RuleResult::NotFound : RuleResult::Found;
+        }
+
+        return combined;
     }
 } // namespace
 
@@ -105,78 +212,68 @@ FileRuleEvaluator::FileRuleEvaluator(PolicyEvaluationContext ctx,
 
 RuleResult FileRuleEvaluator::Evaluate()
 {
-    if (m_ctx.pattern)
-    {
-        return CheckFileForContents();
-    }
+    // A previous evaluation of this rule must not explain this one
+    m_lastUnresolvedReason.clear();
 
-    return CheckFileExistence();
+    return EvaluatePathList(m_ctx, m_lastUnresolvedReason, [this](const std::string & path)
+    {
+        return m_ctx.pattern ? CheckFileForContents(path) : CheckFileExistence(path);
+    });
 }
 
-RuleResult FileRuleEvaluator::CheckFileForContents()
+RuleResult FileRuleEvaluator::CheckFileForContents(const std::string& path)
 {
     const auto& pattern = *m_ctx.pattern; // NOLINT(bugprone-unchecked-optional-access)
 
-    LoggingHelper::getInstance().log(LOG_DEBUG, "Processing file rule. Checking contents of file: '" + m_ctx.rule + "' against pattern:  " + pattern);
+    LoggingHelper::getInstance().log(LOG_DEBUG, "Processing file rule. Checking contents of file: '" + path + "' against pattern:  " + pattern);
 
     if (TryFunc(
                 [&]
-{ return !m_fileSystemWrapper->exists(m_ctx.rule) || !m_fileSystemWrapper->is_regular_file(m_ctx.rule); })
+{ return !m_fileSystemWrapper->exists(path) || !m_fileSystemWrapper->is_regular_file(path); })
     .value_or(false))
     {
-        LoggingHelper::getInstance().log(LOG_DEBUG, "File '" + m_ctx.rule + "' does not exist or is not a regular file");
-        m_lastUnresolvedReason = "File '" + m_ctx.rule + "' does not exist or is not a regular file";
+        LoggingHelper::getInstance().log(LOG_DEBUG, "File '" + path + "' does not exist or is not a regular file");
+        m_lastUnresolvedReason = "File '" + path + "' does not exist or is not a regular file";
         return RuleResult::Invalid; // Keep simple return for file not found - this is expected behavior
     }
 
-    const auto result = TryFunc([&] { return FindContentInFile(m_fileUtils, pattern, m_ctx); });
+    // Policies rely on file rules following symbolic links (e.g. /etc/os-release is one on many systems)
+    bool isSymbolicLink = false;
+    const auto result = TryFunc([&]
+    {
+        return FindContentInFile(m_fileUtils, path, pattern, m_ctx, m_lastUnresolvedReason, true, isSymbolicLink);
+    });
 
     if (result.has_value())
     {
-        const auto value = result.value();
-
-        if (value == RuleResult::Invalid)
-        {
-            return RuleResult::Invalid;
-        }
-
-        return m_ctx.isNegated ? (value == RuleResult::Found ? RuleResult::NotFound : RuleResult::Found) : value;
+        return result.value();
     }
-    else
-    {
-        m_lastUnresolvedReason = "Failed to read file contents for '" + m_ctx.rule + "'";
-        return RuleResult::Invalid; // File access error or other exception
-    }
+
+    m_lastUnresolvedReason = "Failed to read file contents for '" + path + "'";
+    return RuleResult::Invalid; // File access error or other exception
 }
 
-RuleResult FileRuleEvaluator::CheckFileExistence()
+RuleResult FileRuleEvaluator::CheckFileExistence(const std::string& path)
 {
-    auto result = RuleResult::NotFound;
-
-    LoggingHelper::getInstance().log(LOG_DEBUG, "Processing file rule. Checking existence of file: '" + m_ctx.rule + "'");
+    LoggingHelper::getInstance().log(LOG_DEBUG, "Processing file rule. Checking existence of file: '" + path + "'");
 
     if (const auto fileOk = TryFunc(
                                 [&]
-{ return m_fileSystemWrapper->exists(m_ctx.rule) && m_fileSystemWrapper->is_regular_file(m_ctx.rule); }))
+{ return m_fileSystemWrapper->exists(path) && m_fileSystemWrapper->is_regular_file(path); }))
     {
         if (fileOk.value())
         {
-            LoggingHelper::getInstance().log(LOG_DEBUG, "File '" + m_ctx.rule + "' exists");
-            result = RuleResult::Found;
+            LoggingHelper::getInstance().log(LOG_DEBUG, "File '" + path + "' exists");
+            return RuleResult::Found;
         }
-        else
-        {
-            LoggingHelper::getInstance().log(LOG_DEBUG, "File '" + m_ctx.rule + "' does not exist or is not a regular file");
-        }
-    }
-    else
-    {
-        LoggingHelper::getInstance().log(LOG_DEBUG, "An error occured and file rule '" + m_ctx.rule + "' could not be resolved");
-        m_lastUnresolvedReason = "File system access error for '" + m_ctx.rule + "'";
-        return RuleResult::Invalid; // File system access error
+
+        LoggingHelper::getInstance().log(LOG_DEBUG, "File '" + path + "' does not exist or is not a regular file");
+        return RuleResult::NotFound;
     }
 
-    return m_ctx.isNegated ? (result == RuleResult::Found ? RuleResult::NotFound : RuleResult::Found) : result;
+    LoggingHelper::getInstance().log(LOG_DEBUG, "An error occured and file rule '" + path + "' could not be resolved");
+    m_lastUnresolvedReason = "File system access error for '" + path + "'";
+    return RuleResult::Invalid; // File system access error
 }
 
 CommandRuleEvaluator::CommandRuleEvaluator(PolicyEvaluationContext ctx,
@@ -235,6 +332,9 @@ CommandRuleEvaluator::CommandRuleEvaluator(PolicyEvaluationContext ctx,
 
 RuleResult CommandRuleEvaluator::Evaluate()
 {
+    // A previous evaluation of this rule must not explain this one
+    m_lastUnresolvedReason.clear();
+
     LoggingHelper::getInstance().log(LOG_DEBUG, "Processing command rule: '" + m_ctx.rule + "'");
 
     if (!m_ctx.commandsEnabled)
@@ -321,31 +421,32 @@ DirRuleEvaluator::DirRuleEvaluator(PolicyEvaluationContext ctx,
 
 RuleResult DirRuleEvaluator::Evaluate()
 {
-    if (m_ctx.pattern)
-    {
-        return CheckDirectoryForContents();
-    }
+    // A previous evaluation of this rule must not explain this one
+    m_lastUnresolvedReason.clear();
 
-    return CheckDirectoryExistence();
+    return EvaluatePathList(m_ctx, m_lastUnresolvedReason, [this](const std::string & path)
+    {
+        return m_ctx.pattern ? CheckDirectoryForContents(path) : CheckDirectoryExistence(path);
+    });
 }
 
-RuleResult DirRuleEvaluator::CheckDirectoryForContents()
+RuleResult DirRuleEvaluator::CheckDirectoryForContents(const std::string& path)
 {
-    LoggingHelper::getInstance().log(LOG_DEBUG,  "Processing directory rule:  '" + m_ctx.rule + "'");
+    LoggingHelper::getInstance().log(LOG_DEBUG,  "Processing directory rule:  '" + path + "'");
 
-    if (!TryFunc([&] { return m_fileSystemWrapper->exists(m_ctx.rule); }).value_or(false))
+    if (!TryFunc([&] { return m_fileSystemWrapper->exists(path); }).value_or(false))
     {
-        LoggingHelper::getInstance().log(LOG_DEBUG, "Path '" + m_ctx.rule + "' does not exist");
-        m_lastUnresolvedReason = "Path '" + m_ctx.rule + "' does not exist";
+        LoggingHelper::getInstance().log(LOG_DEBUG, "Path '" + path + "' does not exist");
+        m_lastUnresolvedReason = "Path '" + path + "' does not exist";
         return RuleResult::Invalid;
     }
 
-    auto resolved = TryFunc([&] { return m_fileSystemWrapper->canonical(m_ctx.rule); });
+    auto resolved = TryFunc([&] { return m_fileSystemWrapper->canonical(path); });
 
     if (!resolved)
     {
-        LoggingHelper::getInstance().log(LOG_DEBUG, "Directory '" + m_ctx.rule + "' could not be resolved");
-        m_lastUnresolvedReason = "Directory '" + m_ctx.rule + "' could not be resolved";
+        LoggingHelper::getInstance().log(LOG_DEBUG, "Directory '" + path + "' could not be resolved");
+        m_lastUnresolvedReason = "Directory '" + path + "' could not be resolved";
         return RuleResult::Invalid;
     }
 
@@ -362,6 +463,8 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents()
 
     std::stack<std::filesystem::path> dirs;
     dirs.emplace(rootPath);
+
+    std::string unresolvedFileReason;
 
     while (!dirs.empty())
     {
@@ -442,6 +545,7 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents()
 
                 if (patternMatch.has_value())
                 {
+                    const auto hadValueBeforeEntry = hadValue;
                     hadValue = true;
 
                     if (patternMatch.value())
@@ -449,8 +553,26 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents()
                         // If we have content pattern, check file contents; otherwise just return found
                         if (content.has_value())
                         {
-                            const auto result = TryFunc(
-                                                    [&] { return FindContentInFile(m_fileUtils, file.string(), content.value(), m_ctx); });
+                            // Symbolic links are skipped above; not following them on open applies the same rule
+                            // to the file that is actually read, also where the check above cannot see links
+                            bool isSymbolicLink = false;
+                            const auto result = TryFunc([&]
+                            {
+                                return FindContentInFile(m_fileUtils,
+                                                         file.string(),
+                                                         content.value(),
+                                                         m_ctx,
+                                                         m_lastUnresolvedReason,
+                                                         false,
+                                                         isSymbolicLink);
+                            });
+
+                            if (result.has_value() && isSymbolicLink)
+                            {
+                                // Skipped as if the check above had caught it, so it does not count as evaluated
+                                hadValue = hadValueBeforeEntry;
+                                continue;
+                            }
 
                             if (result.has_value())
                             {
@@ -459,10 +581,18 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents()
                                     LoggingHelper::getInstance().log(
                                         LOG_DEBUG,
                                         "Pattern '" + pattern + "' was found in directory '" + rootPath.string() + "'");
-                                    return m_ctx.isNegated ? RuleResult::NotFound : RuleResult::Found;
+                                    return RuleResult::Found;
                                 }
 
-                                // If content doesn't match, continue to check other files
+                                // A file that could not be evaluated is remembered, not reported yet:
+                                // a later file may still match, and only if none does can the scan
+                                // say the pattern is absent. Its reason must not explain that match.
+                                if (result.value() == RuleResult::Invalid)
+                                {
+                                    unresolvedFileReason = std::move(m_lastUnresolvedReason);
+                                }
+
+                                m_lastUnresolvedReason.clear();
                             }
                             else
                             {
@@ -476,7 +606,7 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents()
                             LoggingHelper::getInstance().log(LOG_DEBUG,
                                                              "Pattern '" + pattern + "' was found in directory '" +
                                                              rootPath.string() + "'");
-                            return m_ctx.isNegated ? RuleResult::NotFound : RuleResult::Found;
+                            return RuleResult::Found;
                         }
                     }
                 }
@@ -487,22 +617,31 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents()
 
                 if (file.filename().string() == fileName)
                 {
-                    const auto result = TryFunc([&] { return FindContentInFile(m_fileUtils, fileName, content.value(), m_ctx); });
+                    bool isSymbolicLink = false;
+                    const auto result = TryFunc([&]
+                    {
+                        return FindContentInFile(m_fileUtils,
+                                                 file.string(),
+                                                 content.value(),
+                                                 m_ctx,
+                                                 m_lastUnresolvedReason,
+                                                 false,
+                                                 isSymbolicLink);
+                    });
+
+                    // Skipped as if the symbolic link check above had caught it
+                    if (result.has_value() && isSymbolicLink)
+                    {
+                        continue;
+                    }
 
                     if (result.has_value())
                     {
-                        const auto value = result.value();
-
-                        if (value == RuleResult::Invalid)
-                        {
-                            return RuleResult::Invalid;
-                        }
-
-                        return m_ctx.isNegated ? (value == RuleResult::Found ? RuleResult::NotFound : RuleResult::Found) : value;
+                        return result.value();
                     }
                     else
                     {
-                        m_lastUnresolvedReason = "Failed to read contents of file '" + fileName + "' in directory '" + rootPath.string() + "'";
+                        m_lastUnresolvedReason = "Failed to read contents of file '" + file.string() + "' in directory '" + rootPath.string() + "'";
                         return RuleResult::Invalid;
                     }
                 }
@@ -512,7 +651,7 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents()
                 if (file.filename().string() == pattern)
                 {
                     LoggingHelper::getInstance().log(LOG_DEBUG, "Pattern '" + pattern + "' was found in directory '" + rootPath.string() + "'");
-                    return m_ctx.isNegated ? RuleResult::NotFound : RuleResult::Found;
+                    return RuleResult::Found;
                 }
             }
         }
@@ -525,37 +664,36 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents()
         }
     }
 
-    LoggingHelper::getInstance().log(LOG_DEBUG, "Pattern '" + pattern + "' was not found in directory '" + rootPath.string() + "'");
-    return m_ctx.isNegated ? RuleResult::Found : RuleResult::NotFound;
-}
-
-RuleResult DirRuleEvaluator::CheckDirectoryExistence()
-{
-    auto result = RuleResult::NotFound;
-
-    LoggingHelper::getInstance().log(LOG_DEBUG, "Processing directory rule. Checking existence of directory: '" + m_ctx.rule + "'");
-
-    if (const auto dirOk = TryFunc(
-                               [&] { return m_fileSystemWrapper->exists(m_ctx.rule) && m_fileSystemWrapper->is_directory(m_ctx.rule); }))
+    if (!unresolvedFileReason.empty())
     {
-        if (dirOk.value())
-        {
-            LoggingHelper::getInstance().log(LOG_DEBUG, "Directory '" + m_ctx.rule + "' exists");
-            result = RuleResult::Found;
-        }
-        else
-        {
-            LoggingHelper::getInstance().log(LOG_DEBUG, "Directory '" + m_ctx.rule + "' does not exist or is not a directory");
-        }
-    }
-    else
-    {
-        LoggingHelper::getInstance().log(LOG_DEBUG, "An error occured and file rule " + m_ctx.rule + " could not be resolved");
-        m_lastUnresolvedReason = "Directory access error for '" + m_ctx.rule + "'";
+        m_lastUnresolvedReason = unresolvedFileReason;
         return RuleResult::Invalid;
     }
 
-    return m_ctx.isNegated ? (result == RuleResult::Found ? RuleResult::NotFound : RuleResult::Found) : result;
+    LoggingHelper::getInstance().log(LOG_DEBUG, "Pattern '" + pattern + "' was not found in directory '" + rootPath.string() + "'");
+    return RuleResult::NotFound;
+}
+
+RuleResult DirRuleEvaluator::CheckDirectoryExistence(const std::string& path)
+{
+    LoggingHelper::getInstance().log(LOG_DEBUG, "Processing directory rule. Checking existence of directory: '" + path + "'");
+
+    if (const auto dirOk = TryFunc(
+                               [&] { return m_fileSystemWrapper->exists(path) && m_fileSystemWrapper->is_directory(path); }))
+    {
+        if (dirOk.value())
+        {
+            LoggingHelper::getInstance().log(LOG_DEBUG, "Directory '" + path + "' exists");
+            return RuleResult::Found;
+        }
+
+        LoggingHelper::getInstance().log(LOG_DEBUG, "Directory '" + path + "' does not exist or is not a directory");
+        return RuleResult::NotFound;
+    }
+
+    LoggingHelper::getInstance().log(LOG_DEBUG, "An error occured and directory rule '" + path + "' could not be resolved");
+    m_lastUnresolvedReason = "Directory access error for '" + path + "'";
+    return RuleResult::Invalid;
 }
 
 ProcessRuleEvaluator::ProcessRuleEvaluator(PolicyEvaluationContext ctx,
@@ -568,22 +706,25 @@ ProcessRuleEvaluator::ProcessRuleEvaluator(PolicyEvaluationContext ctx,
 {
     std::vector<std::string> processNames;
 
-    m_sysInfo->processes(
-        [&processNames](nlohmann::json & procJson)
+    m_sysInfo->processNames(
+        [&processNames](const ProcessNames & process)
     {
-        if (procJson.contains("name") && procJson["name"].is_string())
+        if (!process.name.empty())
         {
-            processNames.emplace_back(procJson["name"]);
+            processNames.emplace_back(process.name);
         }
 
-        if (procJson.contains("command_line") && procJson["command_line"].is_string())
+        if (!process.commandLine.empty() && process.commandLine != "none")
         {
-            const auto& cmd = procJson["command_line"].get_ref<const std::string&>();
+            processNames.emplace_back(process.commandLine);
+        }
 
-            if (!cmd.empty() && cmd != "none")
-            {
-                processNames.emplace_back(cmd);
-            }
+        // The inventory name comes from argv[0], which a process can rewrite (nginx)
+        // or which names the interpreter of a script (firewalld runs as python3), so
+        // also match the kernel task name, as the ps-based 4.x check did.
+        if (!process.comm.empty() && process.comm != process.name)
+        {
+            processNames.emplace_back(process.comm);
         }
     });
 
@@ -594,15 +735,39 @@ ProcessRuleEvaluator::ProcessRuleEvaluator(PolicyEvaluationContext ctx,
 
 RuleResult ProcessRuleEvaluator::Evaluate()
 {
+    // A previous evaluation of this rule must not explain this one
+    m_lastUnresolvedReason.clear();
+
     LoggingHelper::getInstance().log(LOG_DEBUG, "Processing process rule: '" + m_ctx.rule + "'");
 
+    // A process rule has no content to apply a pattern to; refuse it instead of
+    // silently evaluating only the part before "->".
+    if (m_ctx.pattern)
+    {
+        LoggingHelper::getInstance().log(LOG_DEBUG, "Process rule '" + m_ctx.rule + "' has a pattern, which process rules do not support");
+        m_lastUnresolvedReason = "Patterns ('->') are not supported in process rule '" + m_ctx.rule + "'";
+        return RuleResult::Invalid;
+    }
+
+    // As in 4.x, the value is a pattern (r:, n:, a ! negation, &&) matched against each name, and plain
+    // values, alone or inside &&, are compared case-insensitively. Names are not lowercased, so
+    // r:(?-i) keeps a regex case-sensitive.
     auto result = RuleResult::NotFound;
 
     if (const auto processes = TryFunc([this] { return m_getProcesses(); }))
     {
         for (const auto& process : processes.value())
         {
-            if (process == m_ctx.rule)
+            const auto patternMatch = sca::PatternMatches(process, m_ctx.rule, m_ctx.regexEngine, true);
+
+            if (!patternMatch)
+            {
+                LoggingHelper::getInstance().log(LOG_DEBUG, "Invalid pattern '" + m_ctx.rule + "' for process rule evaluation");
+                m_lastUnresolvedReason = "Invalid pattern '" + m_ctx.rule + "' for process rule";
+                return RuleResult::Invalid;
+            }
+
+            if (*patternMatch)
             {
                 result = RuleResult::Found;
                 break;
@@ -673,7 +838,7 @@ RuleEvaluatorFactory::CreateEvaluator(const std::string& input,
 
     auto [ruleType, cleanedRule] = ruleTypeAndValue.value();
 
-    PolicyEvaluationContext ctx {std::move(cleanedRule), pattern, isNegated, commandsTimeout, commandsEnabled, regexEngine};
+    PolicyEvaluationContext ctx {std::move(cleanedRule), pattern, isNegated, commandsTimeout, commandsEnabled, regexEngine, input};
 
     switch (ruleType)
     {

@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -16,15 +16,13 @@
 #include "wazuhdb_queries_op.h"
 #include "os_net.h"
 #include "sha256_op.h"
+#include "agent_metadata_db.h"
+#include "legacy_merged_sum.h"
 #include <pthread.h>
 
 #if defined(__FreeBSD__) || defined(__MACH__)
 #define HOST_NAME_MAX 64
 #endif
-
-/* Default cluster name and node name when not configured */
-#define DEFAULT_CLUSTER_NAME "undefined"
-#define DEFAULT_NODE_NAME "undefined"
 
 #ifdef WAZUH_UNIT_TESTING
 // Remove STATIC qualifier from tests
@@ -47,6 +45,9 @@ typedef struct group_t {
     char *name;
     OSHash *f_time;
     os_md5 merged_sum;
+    os_md5 legacy_merged_sum;      ///< merged_sum in the 4.x layout (with ar.conf), as 4.x agents report it
+    os_md5 legacy_basis_sum;       ///< merged_sum that legacy_merged_sum was computed from
+    os_md5 legacy_basis_ar_sum;    ///< ar.conf MD5 that legacy_merged_sum was computed with
     bool has_changed;
     bool exists;
 } group_t;
@@ -79,6 +80,19 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
 STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_sum, char *hash_multigroup, bool create_merged);
 
 /**
+ * @brief Reload the ar.conf that the 4.x merged.mg layout embeds (staged file or built-in default)
+ */
+STATIC void refresh_legacy_ar_conf(void);
+
+/**
+ * @brief Update a group's 4.x-layout merged.mg sum when its merged.mg or the ar.conf changed
+ * @param group Group or multigroup structure, with merged_sum already updated
+ * @param sharedcfg_dir Directory holding the group folder
+ * @param dir_name Group folder name (the hash for a multigroup)
+ */
+STATIC void refresh_legacy_merged_sum(group_t *group, const char *sharedcfg_dir, const char *dir_name);
+
+/**
  * @brief Process groups and multigroups files
  * @param initial_scan Flag indicating if it is the first scan
  */
@@ -93,6 +107,27 @@ STATIC void process_groups();
  * @brief Analize and generate new multigroups, update existing multigroups
  */
 STATIC void process_multi_groups();
+
+/**
+ * @brief Whether a string can be the directory of one group.
+ *
+ * Same rule wazuh-db applies when a group is written (wdb_global_validate_group_name()): letters,
+ * digits, '_', '.' and '-', at most MAX_GROUP_NAME characters, never "." or "..".
+ *
+ * @param group Group name, with no separator.
+ * @param length Its length.
+ */
+STATIC bool rem_valid_group_token(const char *group, size_t length);
+
+/**
+ * @brief Whether every group of a comma-separated list passes rem_valid_group_token().
+ */
+STATIC bool rem_valid_group_list(const char *groups);
+
+/**
+ * @brief Whether a string can be the directory of a multigroup: 1 to WDB_GROUP_HASH_SIZE hexadecimal digits.
+ */
+STATIC bool rem_valid_group_hash(const char *hash);
 
 /**
  * @brief Delete all groups that no longer exist
@@ -209,12 +244,16 @@ OSHash *m_hash;
 /* Interval polling */
 static int poll_interval_time = 0;
 
+/* ar.conf as 4.x managers merged it, to recognise the merged.mg sums 4.x agents report */
+static char *legacy_ar_conf;
+static size_t legacy_ar_conf_len;
+static os_md5 legacy_ar_conf_sum;
+#define LEGACY_AR_CONF_NOT_LOADED (-2)
+static int legacy_ar_conf_state = LEGACY_AR_CONF_NOT_LOADED;
+static char legacy_ar_conf_reason[OS_SIZE_256];
+
 /* This variable is used to prevent flooding when group files exceed the maximum size */
 static int reported_path_size_exceeded = 0;
-static bool handshake_groups_ready = false;
-
-/* Hash table for agent data */
-OSHash *agent_data_hash;
 
 // Frees data in m_hash table
 void cleaner(void* data) {
@@ -230,162 +269,19 @@ void free_file_time(void *data) {
     }
 }
 
-/**
- * @brief Resolve merged sum for an agent group or multigroup name.
- * @param group_name Agent group string (single group or CSV multigroup)
- * @param merged_sum Buffer to store resolved merged sum
- * @return true when merged sum was resolved, false otherwise
- */
-STATIC bool get_group_merged_sum(const char *group_name, os_md5 merged_sum) {
-    group_t *group_data = NULL;
-
-    if (!group_name || !group_name[0] || !merged_sum) {
-        return false;
-    }
-
-    if (!handshake_groups_ready || !groups || !multi_groups) {
-        return false;
-    }
-
-    w_mutex_lock(&files_mutex);
-
-    if (strchr(group_name, MULTIGROUP_SEPARATOR)) {
-        group_data = OSHash_Get_ex(multi_groups, group_name);
-    } else {
-        group_data = OSHash_Get_ex(groups, group_name);
-    }
-
-    if (group_data && group_data->merged_sum[0]) {
-        snprintf(merged_sum, sizeof(os_md5), "%s", group_data->merged_sum);
-        w_mutex_unlock(&files_mutex);
-        return true;
-    }
-
-    w_mutex_unlock(&files_mutex);
-    return false;
-}
-
-/**
- * @brief Build JSON payload for handshake ACK response
- * @param limits Pointer to module limits structure
- * @param agent_id Agent ID string for fetching groups (can be NULL)
- * @return Allocated JSON string (caller must free) or NULL on error
- */
-STATIC char* build_handshake_json(const module_limits_t *limits, const char *agent_id) {
-    char *json_str = NULL;
-    char *agent_groups_csv = NULL;
-    const char *handshake_groups_csv = NULL;
-    os_md5 merged_sum = {0};
-
-    if (!limits) {
-        return NULL;
-    }
-
-    cJSON *root = cJSON_CreateObject();
-    if (!root) {
-        return NULL;
-    }
-
-    /* Build limits object */
-    cJSON *limits_obj = cJSON_CreateObject();
-    if (!limits_obj) {
-        cJSON_Delete(root);
-        return NULL;
-    }
-
-    /* FIM limits */
-    cJSON *fim = cJSON_CreateObject();
-    if (fim) {
-        cJSON_AddNumberToObject(fim, "file", limits->fim.file);
-        cJSON_AddNumberToObject(fim, "registry_key", limits->fim.registry_key);
-        cJSON_AddNumberToObject(fim, "registry_value", limits->fim.registry_value);
-        cJSON_AddItemToObject(limits_obj, "fim", fim);
-    }
-
-    /* Syscollector limits */
-    cJSON *syscollector = cJSON_CreateObject();
-    if (syscollector) {
-        cJSON_AddNumberToObject(syscollector, "hotfixes", limits->syscollector.hotfixes);
-        cJSON_AddNumberToObject(syscollector, "packages", limits->syscollector.packages);
-        cJSON_AddNumberToObject(syscollector, "processes", limits->syscollector.processes);
-        cJSON_AddNumberToObject(syscollector, "ports", limits->syscollector.ports);
-        cJSON_AddNumberToObject(syscollector, "network_iface", limits->syscollector.network_iface);
-        cJSON_AddNumberToObject(syscollector, "network_protocol", limits->syscollector.network_protocol);
-        cJSON_AddNumberToObject(syscollector, "network_address", limits->syscollector.network_address);
-        cJSON_AddNumberToObject(syscollector, "hardware", limits->syscollector.hardware);
-        cJSON_AddNumberToObject(syscollector, "os_info", limits->syscollector.os_info);
-        cJSON_AddNumberToObject(syscollector, "users", limits->syscollector.users);
-        cJSON_AddNumberToObject(syscollector, "groups", limits->syscollector.groups);
-        cJSON_AddNumberToObject(syscollector, "services", limits->syscollector.services);
-        cJSON_AddNumberToObject(syscollector, "browser_extensions", limits->syscollector.browser_extensions);
-        cJSON_AddItemToObject(limits_obj, "syscollector", syscollector);
-    }
-
-    /* SCA limits */
-    cJSON *sca = cJSON_CreateObject();
-    if (sca) {
-        cJSON_AddNumberToObject(sca, "checks", limits->sca.checks);
-        cJSON_AddItemToObject(limits_obj, "sca", sca);
-    }
-
-    cJSON_AddItemToObject(root, "limits", limits_obj);
-
-    if (cluster_name) {
-        cJSON_AddStringToObject(root, "cluster_name", cluster_name);
-    } else {
-        cJSON_AddStringToObject(root, "cluster_name", DEFAULT_CLUSTER_NAME);
-    }
-
-    if (node_name) {
-        cJSON_AddStringToObject(root, "cluster_node", node_name);
-    } else {
-        cJSON_AddStringToObject(root, "cluster_node", DEFAULT_NODE_NAME);
-    }
-
-    /* Add agent_groups */
-    cJSON *groups_array = cJSON_CreateArray();
-    if (groups_array) {
-        if (agent_id) {
-            agent_groups_csv = wdb_get_agent_group(atoi(agent_id), NULL);
-            handshake_groups_csv = (agent_groups_csv && agent_groups_csv[0] != '\0') ? agent_groups_csv : DEFAULT_GROUP;
-
-            char *groups_copy = strdup(handshake_groups_csv);
-            if (groups_copy) {
-                char *saveptr = NULL;
-                char *group = strtok_r(groups_copy, ",", &saveptr);
-                while (group) {
-                    cJSON_AddItemToArray(groups_array, cJSON_CreateString(group));
-                    group = strtok_r(NULL, ",", &saveptr);
-                }
-                os_free(groups_copy);
-            }
-
-            if (get_group_merged_sum(handshake_groups_csv, merged_sum)) {
-                cJSON_AddStringToObject(root, "merged_sum", merged_sum);
-            }
-            os_free(agent_groups_csv);
-        }
-        cJSON_AddItemToObject(root, "agent_groups", groups_array);
-    }
-
-    json_str = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-
-    return json_str;
-}
-
 /* Pre process control message and return whether it should be queued for wdb processing
  * Returns: 1 if message should be queued, 0 if not, -1 on error
+ * Runs under the key lock, so it only decides whether the agent is owed an ACK (*send_ack): the caller
+ * sends it after releasing the lock.
  */
-int validate_control_msg(const keyentry * key, char *r_msg, size_t msg_length, char **cleaned_msg, int *is_startup, int *is_shutdown)
+int validate_control_msg(const keyentry * key, char *r_msg, size_t msg_length, char **cleaned_msg, int *is_startup, int *is_shutdown, bool *send_ack)
 {
     char *end = NULL;
-    char msg_ack[OS_SIZE_1024 + 1] = "";
-    char agent_version[64] = {0};
 
     *is_startup = 0;
     *is_shutdown = 0;
     *cleaned_msg = NULL;
+    *send_ack = false;
 
     /* Handle HC_REQUEST messages immediately - don't queue them */
     if (strncmp(r_msg, HC_REQUEST, strlen(HC_REQUEST)) == 0) {
@@ -393,15 +289,15 @@ int validate_control_msg(const keyentry * key, char *r_msg, size_t msg_length, c
         char * payload = NULL;
 
         if (payload = strchr(counter, ' '), !payload) {
-            merror("Request control format error.");
+            rem_log_rejected_frame(REM_REJECT_REQUEST, "Request control format error from agent ID '%s'.", key->id);
             mdebug2("r_msg = \"%s\"", r_msg);
             return -1;
         }
 
         *(payload++) = '\0';
 
-        req_save(counter, payload, msg_length - (payload - r_msg));
-        rem_inc_recv_ctrl_request(key->id);
+        req_save(key->id, counter, payload, msg_length - (payload - r_msg));
+        rem_inc_recv_ctrl_request();
         return 0;  // Don't queue HC_REQUEST messages
     }
 
@@ -427,81 +323,49 @@ int validate_control_msg(const keyentry * key, char *r_msg, size_t msg_length, c
             if (agent_info = cJSON_Parse(strchr(clean, '{')), agent_info) {
                 cJSON *version = NULL;
                 if (version = cJSON_GetObjectItem(agent_info, "version"), cJSON_IsString(version)) {
-                    // Capture agent version for module limits check
-                    strncpy(agent_version, version->valuestring, sizeof(agent_version) - 1);
-                    // Update agent data to keep context of events to forward
-                    OSHash_Set_ex(agent_data_hash, key->id, strdup(version->valuestring));
                     if (!logr.allow_higher_versions &&
                         compare_wazuh_versions(__wazuh_version, version->valuestring, false) < 0) {
 
                         // For version errors, we need database access, so queue the message
                         cJSON_Delete(agent_info);
                         *is_startup = 1;
-                        rem_inc_recv_ctrl_startup(key->id);
+                        rem_inc_recv_ctrl_startup();
                         return 1;
                     }
                 } else {
                     // For version errors, we need database access, so queue the message
                     cJSON_Delete(agent_info);
                     *is_startup = 1;
-                    rem_inc_recv_ctrl_startup(key->id);
+                    rem_inc_recv_ctrl_startup();
                     return 1;
                 }
                 cJSON_Delete(agent_info);
             }
             *is_startup = 1;
-            rem_inc_recv_ctrl_startup(key->id);
+            rem_inc_recv_ctrl_startup();
         } else {
             mdebug1("Agent %s sent HC_SHUTDOWN from '%s'", key->name, aux_ip);
             *is_shutdown = 1;
-            rem_inc_recv_ctrl_shutdown(key->id);
-            void *deleted = OSHash_Delete_ex(agent_data_hash, key->id);
-            os_free(deleted);
-
+            rem_inc_recv_ctrl_shutdown();
             /* Log agent shutdown event to ossec.log */
-            minfo(OS_AG_STOPPED, atoi(key->id), key->name);
+            mdebug1(OS_AG_STOPPED, atoi(key->id), key->name);
         }
     } else {
         /* Clean msg and shared files (remove random string) */
-        if (clean[0] == '{') {
-            mdebug2("Received JSON keepalive from agent '%s'", key->name);
+        if ((clean = strchr(clean, '\n'))) {
+            /* Forward to random string (pass shared files) */
+            for (clean++; (end = strchr(clean, '\n')); clean = end + 1);
+            *clean = '\0';
         } else {
-            if ((clean = strchr(clean, '\n'))) {
-                /* Forward to random string (pass shared files) */
-                for (clean++; (end = strchr(clean, '\n')); clean = end + 1);
-                *clean = '\0';
-            } else {
-                mwarn("Invalid message from agent: '%s' (%s)", key->name, key->id);
-                return -1;
-            }
+            rem_log_rejected_frame(REM_REJECT_KEEPALIVE, "Invalid message from agent: '%s' (%s)", key->name, key->id);
+            return -1;
         }
 
-        rem_inc_recv_ctrl_keepalive(key->id);
+        rem_inc_recv_ctrl_keepalive();
     }
 
-    /* Send ACK for non-shutdown messages */
-    if (*is_shutdown == 0) {
-        if (manager_module_limits_enabled &&
-            agent_version[0] != '\0' &&
-            compare_wazuh_versions(agent_version, MIN_VERSION_MODULE_LIMITS, true) >= 0) {
-
-            char *handshake_json = build_handshake_json(&manager_module_limits, key->id);
-            if (handshake_json) {
-                snprintf(msg_ack, OS_SIZE_1024, "%s%s%s", CONTROL_HEADER, HC_ACK, handshake_json);
-                os_free(handshake_json);
-                mdebug1("Sending module limits to agent %s", key->id);
-            } else {
-                snprintf(msg_ack, OS_SIZE_1024, "%s%s", CONTROL_HEADER, HC_ACK);
-                mwarn("Failed to build handshake JSON for agent %s", key->id);
-            }
-        } else {
-            snprintf(msg_ack, OS_SIZE_1024, "%s%s", CONTROL_HEADER, HC_ACK);
-        }
-
-        if (send_msg_with_key_control(key->id, msg_ack, -1, true) >= 0) {
-            rem_inc_send_ack(key->id);
-        }
-    }
+    /* ACK non-shutdown messages */
+    *send_ack = (*is_shutdown == 0);
 
     return 1;  // Queue the message
 }
@@ -520,7 +384,7 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
     int result = 0;
 
     // Process only database-related operations here
-    // All validation and ACK sending was done in validate_control_msg
+    // All validation was done in validate_control_msg, and the ACK was sent by its caller
     // Parameters is_startup and is_shutdown come from validation results
 
     if (is_startup) {
@@ -552,17 +416,13 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
         /* Clean msg and shared files (remove random string) for keepalive messages */
         msg = r_msg;
 
-        if (r_msg[0] == '{') {
-            mdebug2("Processing JSON keepalive from agent '%s'", key->id);
+        if ((r_msg = strchr(r_msg, '\n'))) {
+            /* Forward to random string (pass shared files) */
+            for (r_msg++; (end = strchr(r_msg, '\n')); r_msg = end + 1);
+            *r_msg = '\0';
         } else {
-            if ((r_msg = strchr(r_msg, '\n'))) {
-                /* Forward to random string (pass shared files) */
-                for (r_msg++; (end = strchr(r_msg, '\n')); r_msg = end + 1);
-                *r_msg = '\0';
-            } else {
-                mwarn("Invalid message from agent: '%s' (%s)", key->name, key->id);
-                return;
-            }
+            mwarn("Invalid message from agent: '%s' (%s)", key->name, key->id);
+            return;
         }
     }
 
@@ -572,14 +432,9 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
     if (data = OSHash_Get(pending_data, key->id), data && data->changed && data->message && msg && strcmp(data->message, msg) == 0) {
         w_mutex_unlock(&lastmsg_mutex);
 
-        // Only set syncreq if keepalive is complete (has full metadata)
-        bool is_complete = (msg[0] != '{') || is_keepalive_complete(msg);
-        char *sync_status = logr.worker_node ? (*post_startup && is_complete ? "syncreq" : "syncreq_keepalive") : "synced";
+        char *sync_status = logr.worker_node ? (*post_startup ? "syncreq" : "syncreq_keepalive") : "synced";
 
-        // Only clear post_startup flag if keepalive is complete
-        if (is_complete) {
-            *post_startup = false;
-        }
+        *post_startup = false;
 
         agent_id = atoi(key->id);
 
@@ -629,6 +484,7 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
             os_free(data->message);
             os_free(data->group);
             memset(&data->merged_sum, 0, sizeof(os_md5));
+            memset(&data->legacy_merged_sum, 0, sizeof(os_md5));
 
             os_strdup(msg, data->message);
 
@@ -639,6 +495,9 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
 
             if (OS_SUCCESS == lookfor_agent_group(key->id, data->message, &data->group, wdb_sock)) {
                 group_t *aux = NULL;
+
+                /* The legacy event header reads the groups from the metadata cache. */
+                agent_meta_set_groups(key->id, data->group);
 
                 w_mutex_lock(&files_mutex);
 
@@ -651,6 +510,7 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
                 if (aux && aux->merged_sum[0]) {
                     // Copy sum before unlock mutex
                     memcpy(data->merged_sum, aux->merged_sum, sizeof(os_md5));
+                    memcpy(data->legacy_merged_sum, aux->legacy_merged_sum, sizeof(os_md5));
                 }
 
                 w_mutex_unlock(&files_mutex);
@@ -663,14 +523,8 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
             /* Parsing msg */
             os_calloc(1, sizeof(agent_info_data), agent_data);
 
-            // Detect JSON format (5.0+ agent) vs text format (4.x agent)
-            if (msg[0] == '{') {
-                // JSON keepalive from 5.0+ agent (groups and cluster not needed here, only for cache)
-                result = parse_json_keepalive(msg, agent_data, NULL, NULL, NULL, NULL);
-            } else {
-                // Text keepalive from 4.x agent
-                result = parse_agent_update_msg(msg, agent_data);
-            }
+            // Text keepalive from 4.x agent
+            result = parse_agent_update_msg(msg, agent_data);
 
             if (OS_SUCCESS != result) {
                 merror("Error parsing message for agent '%s'", key->id);
@@ -685,16 +539,11 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
                 }
             }
 
-            if (node_name) {
-                os_strdup(node_name, agent_data->node_name);
-            }
-
             /* Detect a change in the merged_sum reported by the agent versus the
              * previous keepalive. After a hot reload the agent does not send
              * #!-agent startup, so on worker nodes the cluster sync would only
-             * propagate {id, last_keepalive} (syncreq_keepalive) and the master DB
-             * would keep the stale merged_sum. Escalating to syncreq triggers a
-             * full sync that includes merged_sum and group_config_status. */
+             * propagate {id, last_keepalive} (syncreq_keepalive). Escalating to
+             * syncreq triggers a full sync that includes agent metadata. */
             bool agent_merged_sum_changed = agent_data->merged_sum &&
                                             agent_data->merged_sum[0] &&
                                             prev_reported_merged_sum[0] &&
@@ -703,17 +552,9 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
             agent_data->id = atoi(key->id);
             os_strdup(AGENT_CS_ACTIVE, agent_data->connection_status);
 
-            // Only set syncreq if keepalive is complete (has full metadata)
-            bool is_complete = (msg[0] != '{') || is_keepalive_complete(msg);
-            if (!is_complete && (*post_startup || agent_merged_sum_changed)) {
-                mdebug1("Agent '%s' sent incomplete keepalive, deferring cluster sync (syncreq) until complete metadata is received", key->id);
-            }
-            os_strdup(logr.worker_node ? (((*post_startup || agent_merged_sum_changed) && is_complete) ? "syncreq" : "syncreq_keepalive") : "synced", agent_data->sync_status);
+            os_strdup(logr.worker_node ? ((*post_startup || agent_merged_sum_changed) ? "syncreq" : "syncreq_keepalive") : "synced", agent_data->sync_status);
 
-            // Only clear post_startup flag if keepalive is complete
-            if (is_complete) {
-                *post_startup = false;
-            }
+            *post_startup = false;
 
             w_mutex_lock(&lastmsg_mutex);
 
@@ -722,7 +563,13 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
                 data->last_reported_merged_sum[sizeof(os_md5) - 1] = '\0';
             }
 
-            if (data->merged_sum[0] && (!agent_data->merged_sum || (strcmp(data->merged_sum, agent_data->merged_sum) != 0))) {
+            /* A 4.x agent whose merged.mg still has the 4.x layout (with ar.conf) holds the same group
+             * files: pushing it the 5.x file would only make it reload and drop the events it kept. */
+            bool agent_in_sync = agent_data->merged_sum &&
+                                 (strcmp(data->merged_sum, agent_data->merged_sum) == 0 ||
+                                  (data->legacy_merged_sum[0] && strcmp(data->legacy_merged_sum, agent_data->merged_sum) == 0));
+
+            if (data->merged_sum[0] && !agent_in_sync) {
                 /* Mark data as changed and insert into queue */
                 if (!data->changed) {
                     char *id;
@@ -731,9 +578,6 @@ void save_controlmsg(const keyentry * key, char *r_msg, int *wdb_sock, bool *pos
 
                     data->changed = 1;
                 }
-                os_strdup("not synced", agent_data->group_config_status);
-            } else {
-                os_strdup("synced", agent_data->group_config_status);
             }
 
             w_mutex_unlock(&lastmsg_mutex);
@@ -836,7 +680,12 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
     if (!is_multigroup || create_merged) {
         if (create_merged) {
             if (disk_storage) {
-                if (finalfp = wfopen(merged_tmp, "w"), finalfp == NULL) {
+                /* merged.mg is 0660, the mode the cluster syncs it with */
+                int oldmask = umask(0007);
+                finalfp = wfopen(merged_tmp, "w");
+                umask(oldmask);
+
+                if (finalfp == NULL) {
                     merror("Unable to create merged file: '%s' due to [(%d)-(%s)].", merged_tmp, errno, strerror(errno));
                     return;
                 }
@@ -880,7 +729,11 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
                 if (disk_storage) {
                     OS_MoveFile(merged_tmp, merged);
                 } else {
-                    if (finalfp = wfopen(merged, "w"), finalfp == NULL) {
+                    int oldmask = umask(0007);
+                    finalfp = wfopen(merged, "w");
+                    umask(oldmask);
+
+                    if (finalfp == NULL) {
                         merror("Unable to open file: '%s' due to [(%d)-(%s)].", merged, errno, strerror(errno));
                         os_free(finalbuf);
                         return;
@@ -912,6 +765,63 @@ STATIC void c_group(const char *group, OSHash **_f_time, os_md5 *_merged_sum, ch
     }
 }
 
+STATIC bool rem_valid_group_token(const char *group, size_t length) {
+    static const char allowed[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-";
+
+    if (!group || length == 0 || length > MAX_GROUP_NAME) {
+        return false;
+    }
+
+    if ((length == 1 && group[0] == '.') || (length == 2 && group[0] == '.' && group[1] == '.')) {
+        return false;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        if (group[i] == '\0' || !strchr(allowed, group[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+STATIC bool rem_valid_group_list(const char *groups) {
+    if (!groups) {
+        return false;
+    }
+
+    for (const char *token = groups;;) {
+        const char *end = strchr(token, MULTIGROUP_SEPARATOR);
+        size_t length = end ? (size_t)(end - token) : strlen(token);
+
+        if (!rem_valid_group_token(token, length)) {
+            return false;
+        }
+
+        if (!end) {
+            return true;
+        }
+
+        token = end + 1;
+    }
+}
+
+STATIC bool rem_valid_group_hash(const char *hash) {
+    size_t length = hash ? strlen(hash) : 0;
+
+    if (length == 0 || length > WDB_GROUP_HASH_SIZE) {
+        return false;
+    }
+
+    for (size_t i = 0; i < length; i++) {
+        if (!isxdigit((unsigned char)hash[i])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 /* Generate merged file for multigroups */
 STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_sum, char *hash_multigroup, bool create_merged) {
     DIR *dp;
@@ -936,6 +846,12 @@ STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_s
         while (group != NULL) {
             /* Now for each group copy the files to the multi-group folder */
             char dir[PATH_MAX + 1] = {0};
+
+            if (!rem_valid_group_token(group, strlen(group))) {
+                rem_log_rejected_frame(REM_REJECT_MULTIGROUP, "Invalid group name in a multigroup. Skipping it.");
+                group = strtok_r(NULL, delim, &save_ptr);
+                continue;
+            }
 
             snprintf(dir, PATH_MAX + 1, "%s/%s", SHAREDCFG_DIR, group);
 
@@ -971,12 +887,84 @@ STATIC void c_multi_group(char *multi_group, OSHash **_f_time, os_md5 *_merged_s
     }
 }
 
+STATIC void refresh_legacy_ar_conf(void) {
+    char *content = NULL;
+    size_t length = 0;
+    os_md5 sum = {0};
+    char reason[OS_SIZE_256] = "";
+    int state = legacy_ar_conf_load(LEGACY_AR_CONF_FILE, &content, &length, sum, reason, sizeof(reason));
+
+    if (content == NULL) {
+        return;
+    }
+
+    /* Logged when what is used changes, never on every scan */
+    if (state != legacy_ar_conf_state || strcmp(sum, legacy_ar_conf_sum) != 0 ||
+        strcmp(reason, legacy_ar_conf_reason) != 0) {
+        switch (state) {
+        case LEGACY_AR_CONF_STAGED:
+            minfo("4.x agents' shared configuration is compared using '%s'.", LEGACY_AR_CONF_FILE);
+            break;
+        case LEGACY_AR_CONF_UNUSABLE:
+            mwarn("Cannot use '%s': %s. 4.x agents' shared configuration is compared using the default 4.x ar.conf.",
+                  LEGACY_AR_CONF_FILE, reason);
+            break;
+        default:
+            mdebug1("4.x agents' shared configuration is compared using the default 4.x ar.conf.");
+        }
+    }
+
+    os_free(legacy_ar_conf);
+    legacy_ar_conf = content;
+    legacy_ar_conf_len = length;
+    legacy_ar_conf_state = state;
+    memcpy(legacy_ar_conf_sum, sum, sizeof(os_md5));
+    snprintf(legacy_ar_conf_reason, sizeof(legacy_ar_conf_reason), "%s", reason);
+}
+
+STATIC void refresh_legacy_merged_sum(group_t *group, const char *sharedcfg_dir, const char *dir_name) {
+    char merged[PATH_MAX + 1];
+    os_md5 current = {0};
+    os_md5 legacy = {0};
+
+    if (!group->merged_sum[0] || !legacy_ar_conf) {
+        memset(group->legacy_merged_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_ar_sum, 0, sizeof(os_md5));
+        return;
+    }
+
+    if (strcmp(group->legacy_basis_sum, group->merged_sum) == 0 &&
+        strcmp(group->legacy_basis_ar_sum, legacy_ar_conf_sum) == 0) {
+        return;
+    }
+
+    snprintf(merged, sizeof(merged), "%s/%s/%s", sharedcfg_dir, dir_name, SHAREDCFG_FILENAME);
+
+    /* The file may have been replaced since merged_sum was taken: retry on the next scan. */
+    if (legacy_merged_sum(merged, legacy_ar_conf, legacy_ar_conf_len, current, legacy) != 0 ||
+        strcmp(current, group->merged_sum) != 0) {
+        mdebug2("Could not compute the 4.x layout sum of '%s'.", merged);
+        memset(group->legacy_merged_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_sum, 0, sizeof(os_md5));
+        memset(group->legacy_basis_ar_sum, 0, sizeof(os_md5));
+        return;
+    }
+
+    memcpy(group->legacy_merged_sum, legacy, sizeof(os_md5));
+    memcpy(group->legacy_basis_sum, group->merged_sum, sizeof(os_md5));
+    memcpy(group->legacy_basis_ar_sum, legacy_ar_conf_sum, sizeof(os_md5));
+}
+
 /* Create/update the structure with the files */
 STATIC void c_files(bool initial_scan)
 {
     mdebug2("Updating shared files.");
 
     w_mutex_lock(&files_mutex);
+
+    /* ar.conf for the 4.x-layout sums computed while analyzing groups */
+    refresh_legacy_ar_conf();
 
     /* Analize groups */
     process_groups();
@@ -1038,6 +1026,7 @@ STATIC void process_groups() {
             } else {
                 group->name = strdup(entry->d_name);
                 c_group(entry->d_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, merge_shared, false);
+                refresh_legacy_merged_sum(group, SHAREDCFG_DIR, entry->d_name);
                 group->has_changed = true;
                 group->exists = true;
             }
@@ -1058,6 +1047,7 @@ STATIC void process_groups() {
                 group->has_changed = false;
             }
             OSHash_Clean(old_time, free_file_time);
+            refresh_legacy_merged_sum(group, SHAREDCFG_DIR, entry->d_name);
             group->exists = true;
         }
 
@@ -1089,7 +1079,12 @@ STATIC void process_multi_groups() {
 
                 // If it's not a multigroup, skip it
                 if(agent_groups && agent_groups_hash && strstr(agent_groups, ",")) {
-                    if (OSHash_Add_ex(m_hash, agent_groups, agent_groups_hash) != 2) {
+                    /* Both name directories: the hash the multigroup's, each group the one its files
+                     * are copied from. */
+                    if (!rem_valid_group_list(agent_groups) || !rem_valid_group_hash(agent_groups_hash)) {
+                        rem_log_rejected_frame(REM_REJECT_MULTIGROUP, "Invalid multigroup or multigroup hash. Skipping it.");
+                        os_free(agent_groups_hash);
+                    } else if (OSHash_Add_ex(m_hash, agent_groups, agent_groups_hash) != 2) {
                         os_free(agent_groups_hash);
                         mdebug2("Couldn't add multigroup '%s' to hash table 'm_hash'", agent_groups);
                     }
@@ -1152,6 +1147,7 @@ STATIC void process_multi_groups() {
             } else {
                 multigroup->name = strdup(key);
                 c_multi_group(key, &multigroup->f_time, &multigroup->merged_sum, data, merge_shared);
+                refresh_legacy_merged_sum(multigroup, MULTIGROUPS_DIR, data);
                 multigroup->exists = true;
             }
         } else {
@@ -1177,6 +1173,7 @@ STATIC void process_multi_groups() {
                 }
                 OSHash_Clean(old_time, free_file_time);
             }
+            refresh_legacy_merged_sum(multigroup, MULTIGROUPS_DIR, data);
             multigroup->exists = true;
         }
 
@@ -1258,7 +1255,7 @@ STATIC void process_deleted_multi_groups(bool initial_scan) {
             multigroup->exists = false;
         } else {
             OS_SHA256_String(multigroup->name, multi_group_hash);
-            snprintf(multi_path, PATH_MAX,"%s/%.8s", MULTIGROUPS_DIR, multi_group_hash);
+            snprintf(multi_path, PATH_MAX,"%s/%.*s", MULTIGROUPS_DIR, WDB_GROUP_HASH_SIZE, multi_group_hash);
             rmdir_ex(multi_path);
             OSHash_Delete_ex(multi_groups, key);
             OSHash_Clean(multigroup->f_time, free_file_time);
@@ -1558,7 +1555,7 @@ STATIC void send_wrong_version_response(const char *agent_id, char *msg, agent_s
 
     snprintf(msg_err, OS_FLSIZE, "%s%s%s", CONTROL_HEADER, HC_ERROR, error_msg_string);
     if (send_msg(agent_id, msg_err, -1) >= 0) {
-        rem_inc_send_ack(agent_id);
+        rem_inc_send_ack();
     }
 
     mdebug2("Unable to connect agent: '%s': '%s'", agent_id, msg);
@@ -1587,43 +1584,6 @@ STATIC int lookfor_agent_group(const char *agent_id, char *msg, char **r_group, 
         mdebug2("Agent '%s' group is '%s'", agent_id, group);
         *r_group = group;
         return OS_SUCCESS;
-    }
-
-    // JSON keepalive format (5.0+ agents)
-    if (msg[0] == '{') {
-        cJSON *json_msg = cJSON_Parse(msg);
-        if (json_msg) {
-            cJSON *agent_obj = cJSON_GetObjectItem(json_msg, "agent");
-            if (agent_obj) {
-                cJSON *merged_sum = cJSON_GetObjectItem(agent_obj, "merged_sum");
-                if (cJSON_IsString(merged_sum) && merged_sum->valuestring) {
-                    cJSON *group_json = NULL;
-                    cJSON *value = NULL;
-
-                    if (!logr.worker_node) {
-                        group_json = assign_group_to_agent(agent_id, merged_sum->valuestring);
-                    } else {
-                        group_json = assign_group_to_agent_worker(agent_id, merged_sum->valuestring);
-                    }
-
-                    value = cJSON_GetObjectItem(group_json, "group");
-                    if (cJSON_IsString(value) && value->valuestring != NULL) {
-                        os_strdup(value->valuestring, *r_group);
-                        cJSON_Delete(group_json);
-                        cJSON_Delete(json_msg);
-                        return OS_SUCCESS;
-                    } else {
-                        merror("Agent '%s' invalid or empty group assigned.", agent_id);
-                        cJSON_Delete(group_json);
-                        cJSON_Delete(json_msg);
-                        return OS_INVALID;
-                    }
-                }
-            }
-            cJSON_Delete(json_msg);
-        }
-        merror("Unable to parse JSON keepalive or missing agent.merged_sum from agent ID '%s'", agent_id);
-        return OS_INVALID;
     }
 
     // Text format keepalive (legacy)
@@ -1716,7 +1676,7 @@ static int send_file_toagent(const char *agent_id, const char *group, const char
     /* Check if it is multigroup */
     if (strchr(group, MULTIGROUP_SEPARATOR)) {
         OS_SHA256_String(group, multi_group_hash);
-        snprintf(file, OS_SIZE_1024, "%s/%.8s/%s", sharedcfg_dir, multi_group_hash, name);
+        snprintf(file, OS_SIZE_1024, "%s/%.*s/%s", sharedcfg_dir, WDB_GROUP_HASH_SIZE, multi_group_hash, name);
     } else {
         snprintf(file, OS_SIZE_1024, "%s/%s/%s", sharedcfg_dir, group, name);
     }
@@ -1735,7 +1695,7 @@ static int send_file_toagent(const char *agent_id, const char *group, const char
         fclose(fp);
         return OS_INVALID;
     } else {
-        rem_inc_send_shared(agent_id);
+        rem_inc_send_shared();
     }
 
     /* The following code is used to get the protocol that the client is using in order to answer accordingly */
@@ -1756,7 +1716,7 @@ static int send_file_toagent(const char *agent_id, const char *group, const char
             fclose(fp);
             return OS_INVALID;
         } else {
-            rem_inc_send_shared(agent_id);
+            rem_inc_send_shared();
         }
         /* If the protocol being used is UDP, it is necessary to add a delay to avoid flooding */
         if (protocol == REMOTED_NET_PROTOCOL_UDP) {
@@ -1776,7 +1736,7 @@ static int send_file_toagent(const char *agent_id, const char *group, const char
         fclose(fp);
         return OS_INVALID;
     } else {
-        rem_inc_send_shared(agent_id);
+        rem_inc_send_shared();
     }
 
     fclose(fp);
@@ -1817,7 +1777,7 @@ void *wait_for_msgs(__attribute__((unused)) void *none)
 
             /* If the agent has multi group, change the shared path */
             char *multi_group = strchr(group,MULTIGROUP_SEPARATOR);
-            char sharedcfg_dir[128] = {0};
+            char sharedcfg_dir[PATH_MAX + 1] = {0};
 
             if (multi_group) {
                 strcpy(sharedcfg_dir, MULTIGROUPS_DIR);
@@ -1825,7 +1785,11 @@ void *wait_for_msgs(__attribute__((unused)) void *none)
                 strcpy(sharedcfg_dir, SHAREDCFG_DIR);
             }
 
-            if (send_file_toagent(agent_id, group, SHAREDCFG_FILENAME, merged_sum, sharedcfg_dir) < 0) {
+            if (!multi_group && !rem_valid_group_token(group, strlen(group))) {
+                // A name that cannot be a directory under shared/ is not opened. This line is the
+                // whole report: the agent asks again on every keep-alive.
+                rem_log_rejected_frame(REM_REJECT_GROUP, "Invalid group name for agent ID '%s'. Not sending '%s'.", agent_id, SHAREDCFG_FILENAME);
+            } else if (send_file_toagent(agent_id, group, SHAREDCFG_FILENAME, merged_sum, sharedcfg_dir) < 0) {
                 mwarn(SHARED_ERROR, SHAREDCFG_FILENAME, agent_id);
             }
 
@@ -1889,8 +1853,6 @@ void manager_init()
     groups = OSHash_Create();
     multi_groups = OSHash_Create();
 
-    agent_data_hash = OSHash_Create();
-
     /* Run initial groups and multigroups scan */
     c_files(true);
 
@@ -1902,19 +1864,9 @@ void manager_init()
     }
 
     OSHash_SetFreeDataPointer(pending_data, (void (*)(void *))free_pending_data);
-    handshake_groups_ready = true;
-}
-
-/**
- * @brief Custom deleter to clean the entries of the hash table without compilation warnings.
- *
- * @param data The cJSON pointer to remove.
- */
-void agent_data_hash_cleaner(void *data) {
-    os_free(data);
 }
 
 void manager_free() {
     linked_queue_free(pending_queue);
-    OSHash_Clean(agent_data_hash, agent_data_hash_cleaner);
+    os_free(legacy_ar_conf);
 }

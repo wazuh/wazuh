@@ -4,7 +4,7 @@ Complete configuration reference for the Command wodle.
 
 The command wodle executes custom commands or scripts on a schedule and optionally forwards their output to the manager for analysis. This module enables integration of custom monitoring tools, audit scripts, and data collectors into Wazuh.
 
-For module overview and use cases, see [Command Module](index.html).
+For module overview and use cases, see [Command Module](README.md).
 
 ---
 
@@ -18,7 +18,7 @@ For module overview and use cases, see [Command Module](index.html).
 
 **Internal Options:** `wazuh_command.*`
 
-The command wodle is configured identically on both managers and agents. Each `<wodle name="command">` block is independent, allowing multiple command instances.
+The manager does not run this module: `wazuh-manager.conf` has no `<wodle>` section, and `wazuh-manager-modulesd` reads only its own sections from it, so a command wodle is configured on agents only (in `ossec.conf`, or pushed through the shared `agent.conf`). Each `<wodle name="command">` block is independent, allowing multiple command instances.
 
 ### disabled
 
@@ -35,7 +35,8 @@ Label for this command instance (included in events and logs).
 - **Default value:** None
 - **Allowed values:** Any string
 - **Example:** `system-check`, `audit-script`, `custom-collector`
-- **Note:** Used to identify command output in logs and alerts
+- **Note:** Used to identify command output in logs and alerts. Omitting it logs the warning `Option <tag> not found
+  at module 'command'.`; an empty one logs `Empty content for tag 'tag' at module 'command'.`
 
 ### command
 
@@ -43,16 +44,20 @@ Command line to execute.
 
 - **Required:** Yes
 - **Allowed values:** Any valid command string (absolute or relative path)
-- **Note:** Use absolute paths for security and reliability
+- **Note:** Not run through a shell: the line is split into arguments and the program is executed directly, so
+  pipes, redirections and variables are not interpreted (see [How the command runs](README.md#how-the-command-runs)).
+  Use absolute paths for security and reliability. On Windows a network path is refused and the instance does not run
 
 ### interval
 
 Time between command executions.
 
 - **Default value:** `2s`
-- **Allowed values:** Time string with suffix: `s` (seconds), `m` (minutes), `h` (hours), `d` (days), `w` (weeks), `M` (months)
+- **Allowed values:** A positive number, optionally with a suffix: `s` (seconds, the default), `m` (minutes), `h` (hours), `d` (days), `w` (weeks), `M` (months)
 - **Minimum:** `1s`
-- **Note:** For scheduled execution, use `1d`, `1w`, or `1M` with `time`, `day`, or `wday` options
+- **Note:** With `time`, `wday` or `day`, the interval must be a multiple of a day, a week or a month respectively;
+  any other value is replaced with `1d`, `1w` or `1M` and a warning. An interval in months with none of the three
+  runs on the first day of the month at `00:00`
 
 ### run_on_start
 
@@ -76,32 +81,36 @@ Maximum execution time (0 = no timeout).
 
 - **Default value:** `0` (no timeout)
 - **Allowed values:** Non-negative integer (seconds)
-- **Note:** Command is killed if it exceeds this duration
+- **Note:** A command that exceeds it is stopped (on Linux and macOS: `SIGTERM` to its process group, then `SIGKILL`
+  after `wazuh_modules.kill_timeout` seconds), `Timeout overtaken.` is logged and the event reports exit code `-1`
 
 ### time
 
-Specific time of day to execute (only with daily/weekly/monthly intervals).
+Specific time of day to execute.
 
-- **Default value:** None
+- **Default value:** None (`00:00` when `day` or `wday` is set)
 - **Allowed values:** `HH:MM` format (24-hour)
 - **Example:** `02:00`, `14:30`
-- **Note:** Only applicable when interval is `1d`, `1w`, or `1M`
+- **Note:** The interval must be a multiple of one day (of a week with `wday`, of a month with `day`); otherwise
+  it is replaced, with a warning
 
 ### day
 
-Specific day to execute (only with monthly intervals).
+Day of the month to execute.
 
 - **Default value:** None
 - **Allowed values:** `1` to `31`
-- **Note:** Only applicable when interval is `1M`
+- **Note:** The interval must be in months; any other value is replaced with `1M` and the warning `Interval must be
+  a multiple of one month. New interval value: 1M`. Cannot be combined with `wday`
 
 ### wday
 
-Specific day of week to execute (only with weekly intervals).
+Day of the week to execute.
 
 - **Default value:** None
 - **Allowed values:** `sunday`, `monday`, `tuesday`, `wednesday`, `thursday`, `friday`, `saturday`
-- **Note:** Only applicable when interval is `1w`
+- **Note:** The interval must be a multiple of one week; any other value is replaced with `1w` and a warning. Cannot
+  be combined with `day`
 
 ### verify_md5
 
@@ -136,7 +145,9 @@ Continue on hash verification failure (log warning instead of blocking).
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** When `yes`, verification failure generates a warning but doesn't block execution
+- **Note:** When `yes`, a mismatch found when the module starts is logged as a warning and the command runs; the
+  check before each execution is skipped. When `no`, a mismatch stops that command instance until `wazuh-modulesd`
+  restarts
 
 ---
 
@@ -147,9 +158,12 @@ Additional command wodle settings can be configured in `internal_options.conf` o
 ```ini
 # Allow remote commands from centralized configuration (0=no, 1=yes, default: 0)
 wazuh_command.remote_commands=0
+
+# Output longer than a single message (64 KB): send it in several events (1) or truncate it (0) (default: 1)
+wazuh_command.split_output=1
 ```
 
-**Note:** The command module has minimal internal options. Most configuration is done via XML. Command output size and timeout are not configurable via internal options - they are controlled by system limits and the `<timeout>` XML option.
+**Note:** Most configuration is done via XML. The command timeout is set with the `<timeout>` XML option.
 
 ---
 
@@ -297,23 +311,28 @@ You can define multiple command wodles in the same configuration:
 
 Command output is forwarded to the manager as events. The manager can analyze the output with custom rules.
 
-**Output format:**
-```
-ossec: output: 'command-tag': <command output>
-```
+**Output format:** one JSON event per execution, with the complete output (all lines, newlines preserved) in `process.io.text`. See [Event format](README.md#event-format) for the full document.
 
-**Example:**
+**Example** (command `tag` `system-check`, output of two lines):
+```json
+{
+  "event": {"module": "wazuh-wodle-cmd", "start": "2026-05-11T12:00:00Z"},
+  "tags": ["system-check"],
+  "process": {
+    "name": "check.sh",
+    "exit_code": 0,
+    "io": {"text": "Disk usage: 75%\nMemory available: 2.5GB\n"}
+  }
+}
 ```
-ossec: output: 'system-check': Disk usage: 75%
-ossec: output: 'system-check': Memory available: 2.5GB
-ossec: output: 'audit-check': WARNING: Unusual login pattern detected
-```
+(Other `process.*` fields omitted for brevity.)
 
 **Processing:**
-- Each line of command output generates a separate event
-- Events include the `tag` value for identification
-- Manager rules can parse and alert on command output
-- Output is logged in both agent and manager logs
+- Each execution generates one event; multi-line output stays in a single `process.io.text` value. Output that does not fit in a single message (64 KB) is sent in several events split on line boundaries (see `wazuh_command.split_output`)
+- Events carry the configured `tag` in the `tags` array
+- Manager rules can parse and alert on the event
+- If the command details alone fill the message, an event without output is sent (empty `process.io.text`)
+- With `ignore_output` set to `yes`, no event is sent
 
 ---
 
@@ -327,19 +346,21 @@ Commands execute in the agent's working directory:
 
 ### User Privileges
 
-Commands run with the same privileges as the Wazuh agent:
-- Linux/Unix: `wazuh` user (or `root` if agent runs as root)
-- Windows: SYSTEM account
+Commands run with the privileges of `wazuh-modulesd`:
+- Linux/Unix: `root`, with group `wazuh`
+- Windows: the account of the agent service (SYSTEM by default)
 
 ### Environment Variables
 
-Standard environment variables are available to commands. Set custom variables in wrapper scripts if needed.
+The command inherits the environment of `wazuh-modulesd`, with standard input from `/dev/null` on Linux/Unix. Set
+custom variables in wrapper scripts if needed.
 
 ### Output Handling
 
-- **Standard output (stdout):** Forwarded to manager (unless `ignore_output=yes`)
-- **Standard error (stderr):** Logged locally, not forwarded to manager
-- **Exit codes:** Logged for debugging; non-zero codes generate warnings
+- **Standard output and standard error:** captured together and forwarded to the manager in `process.io.text`
+  (unless `ignore_output=yes`)
+- **Exit codes:** reported in `process.exit_code`; a non-zero code is also logged as a warning,
+  `Command '<tag>' returned exit code <N>.`
 
 ---
 
@@ -530,7 +551,8 @@ time /usr/local/bin/script.sh
 **Check manager logs:**
 ```bash
 # On manager, search for command tag
-tail -f /var/wazuh-manager/logs/alerts/alerts.log | grep "command-tag"
+# (requires a policy with a `file` output; see ../engine/ref-output.md)
+tail -f /var/wazuh-manager/logs/<channel>/$(date +%Y/%b)/wazuh-<channel>-$(date +%d).json | grep "command-tag"
 ```
 
 ### Permission Errors
@@ -567,22 +589,23 @@ tail -f /var/ossec/logs/ossec.log | grep "system-check"
 
 ### View Command Output
 
-```bash
-# On agent (local logs)
-grep "output:" /var/ossec/logs/ossec.log
+The agent does not log the output, except at debug level 2 (`wazuh_modules.debug=2`) for a command that returned a
+non-zero exit code (`OUTPUT: ...`).
 
+```bash
 # On manager (in alerts)
-tail -f /var/wazuh-manager/logs/alerts/alerts.log | grep "command-tag"
+# (requires a policy with a `file` output; see ../engine/ref-output.md)
+tail -f /var/wazuh-manager/logs/<channel>/$(date +%Y/%b)/wazuh-<channel>-$(date +%d).json | grep "command-tag"
 ```
 
 ### Monitor Execution Frequency
 
 ```bash
 # Count executions of a specific command
-grep "Executing command" /var/ossec/logs/ossec.log | grep "system-check" | wc -l
+grep "Starting command 'system-check'" /var/ossec/logs/ossec.log | wc -l
 
 # View last execution time
-grep "Executing command" /var/ossec/logs/ossec.log | grep "system-check" | tail -1
+grep "Starting command 'system-check'" /var/ossec/logs/ossec.log | tail -1
 ```
 
 ### Check for Errors
@@ -639,7 +662,10 @@ Enable detailed logging:
 
 ```ini
 # local_internal_options.conf
+wazuh_modules.debug=2
 ```
+
+Restart the agent to apply it.
 
 View debug logs:
 ```bash
@@ -650,7 +676,7 @@ tail -f /var/ossec/logs/ossec.log | grep "wazuh-modulesd:command"
 
 ## See Also
 
-- [Command Module](index.html) - Module overview and use cases
+- [Command Module](README.md) - Module overview and use cases
 - [Log Collector Configuration](../logcollector/configuration.md) - Alternative: use `<localfile>` with `log_format=command` for simple command output
 - [Centralized Configuration](../agent-management/centralized-configuration.md) - Deploy command wodles via centralized configuration
 - [Agent Configuration Reference](../../configuration/agent/README.md) - All agent configuration options

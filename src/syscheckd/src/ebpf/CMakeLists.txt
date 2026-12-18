@@ -7,7 +7,6 @@ if(NOT DEFINED WAZUH_MAIN_PROJECT)
   get_filename_component(SRC_FOLDER ${CMAKE_SOURCE_DIR}/../../../ ABSOLUTE)
 endif()
 
-include_directories(${SRC_FOLDER}/external/libbpf-bootstrap/build/)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../db/include/)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../ebpf/include/)
@@ -27,6 +26,9 @@ target_link_libraries(fimebpf PRIVATE wazuh)
 
 # Set additional compile flags for the loader (if needed)
 target_compile_options(fimebpf PRIVATE -Wall -Wextra)
+
+add_executable(ebpf_syscalls_test EXCLUDE_FROM_ALL tests/syscalls/ebpf_syscalls_test.cpp)
+target_link_libraries(ebpf_syscalls_test fimebpf pthread ${CMAKE_DL_LIBS})
 
 if(UNIT_TEST)
   # Use PRIVATE coverage for eBPF to avoid ODR violations with test executables

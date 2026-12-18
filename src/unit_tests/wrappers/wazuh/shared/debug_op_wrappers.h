@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -12,8 +12,6 @@
 #define DEBUG_OP_WRAPPERS_H
 
 #include "defs.h"
-
-int __wrap_isChroot();
 
 void __wrap__mdebug1(const char * file,
                      int line,

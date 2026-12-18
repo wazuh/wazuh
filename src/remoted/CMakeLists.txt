@@ -32,13 +32,12 @@ include_directories(
   ${SRC_FOLDER}/wazuh_modules/include/
   ${SRC_FOLDER}/wazuh_modules/src/
   ${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/
-  ${SRC_FOLDER}/wazuh_modules/src/task_manager/
   ${SRC_FOLDER}/wazuh_db/include/
   ${SRC_FOLDER}/shared_modules/agent_metadata/include/
   ${SRC_FOLDER}/shared_modules/common/
-  ${SRC_FOLDER}/shared_modules/router/include/
   ${CMAKE_CURRENT_SOURCE_DIR}/include/
-  ${CMAKE_CURRENT_SOURCE_DIR}/src/)
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/
+  ${CMAKE_CURRENT_SOURCE_DIR}/remoted_module/include/)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -59,6 +58,10 @@ set(LIB_DIR ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${LIB_DIR})
 set(CMAKE_LIBRARY_OUTPUT_DIRECTORY ${LIB_DIR})
 
+# Build the isolated C++ module (libremoted_module.so). Its sources never enter
+# the C glob below; the only C<->C++ contact is remoted_module/include/remoted_module.h.
+add_subdirectory(remoted_module)
+
 # Collect source files
 file(GLOB REMOTED_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src/*.c")
 
@@ -73,8 +76,8 @@ if(UNIT_TEST)
   target_compile_options(remoted_lib PRIVATE -O0 -g)
 endif()
 
-target_link_libraries(remoted_lib PUBLIC wazuhext pthread router config
-                                         wazuh_modulesd_lib wazuh)
+target_link_libraries(remoted_lib PUBLIC wazuhext pthread config
+                                         wazuh_modulesd_lib wazuh remoted_module)
 
 if(UNIX)
   target_link_libraries(remoted_lib PUBLIC dl)
@@ -88,7 +91,7 @@ endif(UNIX)
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" AND NOT UNIT_TEST)
   add_executable(wazuh-manager-remoted "${CMAKE_CURRENT_SOURCE_DIR}/src/main.c")
   set_target_properties(
-    wazuh-manager-remoted PROPERTIES LINKER_LANGUAGE C RUNTIME_OUTPUT_DIRECTORY
+    wazuh-manager-remoted PROPERTIES LINKER_LANGUAGE CXX RUNTIME_OUTPUT_DIRECTORY
                                                        ${SRC_FOLDER}/build/bin)
   target_link_libraries(wazuh-manager-remoted PRIVATE remoted_lib)
   wazuh_link_jemalloc(wazuh-manager-remoted)

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <fmt/format.h>
 
 #include <base/logging.hpp>
@@ -11,6 +12,12 @@ namespace
 {
 constexpr std::string_view PATH_KEY_ID = "/id";
 
+/// A caller-supplied value as an error message repeats it: bounded, so a huge request is not echoed back.
+std::string shownInput(std::string_view value)
+{
+    return base::utils::string::truncateForMessage(value);
+}
+
 std::string assetUuidFromJson(const json::Json& jsonDoc, const base::Name& assetName)
 {
     std::string uuid;
@@ -20,10 +27,12 @@ std::string assetUuidFromJson(const json::Json& jsonDoc, const base::Name& asset
             fmt::format("Asset '{}' is missing required UUID at JSON path '{}'", assetName.toStr(), PATH_KEY_ID));
     }
 
-    if (!base::utils::generators::isValidUUIDv4(uuid))
+    if (!base::utils::generators::isValidResourceId(uuid))
     {
-        throw std::runtime_error(fmt::format(
-            "Asset '{}' has an invalid UUIDv4 '{}' at JSON path '{}'", assetName.toStr(), uuid, PATH_KEY_ID));
+        throw std::runtime_error(fmt::format("Asset '{}' has an invalid UUID at JSON path '{}': {}",
+                                             assetName.toStr(),
+                                             PATH_KEY_ID,
+                                             base::utils::generators::RESOURCE_ID_RULES));
     }
 
     return uuid;
@@ -62,6 +71,30 @@ base::Name assetNameFromJson(const json::Json& jsonDoc)
     }
 
     return base::Name {name};
+}
+
+/**
+ * @brief Whether a resource with this UUID exists, refusing one of a different type.
+ *
+ * The store updates by UUID whatever resource owns it, so without this check a KVDB payload carrying a decoder's UUID
+ * would overwrite the decoder's file.
+ */
+bool existsByUUIDWithType(const std::shared_ptr<cm::store::ICMStoreNSReader>& nsReader,
+                          const std::string& uuid,
+                          cm::store::ResourceType type)
+{
+    if (uuid.empty() || !nsReader->assetExistsByUUID(uuid))
+    {
+        return false;
+    }
+
+    const auto [name, existingType] = nsReader->resolveNameFromUUID(uuid);
+    if (existingType != type)
+    {
+        throw std::runtime_error(fmt::format(
+            "UUID '{}' already belongs to {} '{}'", uuid, cm::store::resourceTypeToString(existingType), name));
+    }
+    return true;
 }
 
 } // namespace
@@ -122,7 +155,8 @@ void CrudService::createNamespace(const cm::store::NamespaceId& nsId)
     }
     catch (const std::exception& e)
     {
-        throw std::runtime_error(fmt::format("Failed to create namespace '{}': {}", nsId.toStr(), e.what()));
+        throw std::runtime_error(
+            fmt::format("Failed to create namespace '{}': {}", shownInput(nsId.toStr()), e.what()));
     }
 }
 
@@ -134,7 +168,8 @@ void CrudService::deleteNamespace(const cm::store::NamespaceId& nsId)
     }
     catch (const std::exception& e)
     {
-        throw std::runtime_error(fmt::format("Failed to delete namespace '{}': {}", nsId.toStr(), e.what()));
+        throw std::runtime_error(
+            fmt::format("Failed to delete namespace '{}': {}", shownInput(nsId.toStr()), e.what()));
     }
 }
 
@@ -171,7 +206,7 @@ cm::store::dataType::Policy CrudService::importNamespace(const cm::store::Namesp
         {
             throw std::runtime_error(fmt::format("Namespace '{}' already exists. "
                                                  "Import is only allowed into a new namespace",
-                                                 nsId.toStr()));
+                                                 shownInput(nsId.toStr())));
         }
 
         // Parse and validate input JSON structure
@@ -356,7 +391,8 @@ cm::store::dataType::Policy CrudService::importNamespace(const cm::store::Namesp
         {
             bestEffortDelete(nsId);
         }
-        throw std::runtime_error(fmt::format("Failed to import namespace '{}': {}", nsId.toStr(), e.what()));
+        throw std::runtime_error(
+            fmt::format("Failed to import namespace '{}': {}", shownInput(nsId.toStr()), e.what()));
     }
 
     return store->getNS(nsId)->getPolicy();
@@ -371,13 +407,12 @@ void CrudService::importNamespace(const cm::store::NamespaceId& nsId,
                                   bool softValidation)
 {
     const auto store = getStore();
-    const auto validator = getValidator();
     // Reject if destination namespace already exists
     if (store->existsNamespace(nsId))
     {
         throw std::runtime_error(fmt::format("Namespace '{}' already exists. "
                                              "Import is only allowed into a new namespace",
-                                             nsId.toStr()));
+                                             shownInput(nsId.toStr())));
     }
 
     // Create empty destination namespace
@@ -410,7 +445,7 @@ void CrudService::importNamespace(const cm::store::NamespaceId& nsId,
 
         if (!softValidation)
         {
-            validator->validateAsset(nsReader, assetJson);
+            validateAsset(nsReader, assetJson);
         }
         ns->createResource(name.toStr(), cm::store::ResourceType::DECODER, assetJson);
     }
@@ -429,7 +464,7 @@ void CrudService::importNamespace(const cm::store::NamespaceId& nsId,
 
         if (!softValidation)
         {
-            validator->validateAsset(nsReader, assetJson);
+            validateAsset(nsReader, assetJson);
         }
         ns->createResource(name.toStr(), cm::store::ResourceType::FILTER, assetJson);
     }
@@ -446,7 +481,7 @@ void CrudService::importNamespace(const cm::store::NamespaceId& nsId,
         }
         if (!softValidation)
         {
-            validator->softIntegrationValidate(nsReader, integ);
+            validateIntegration(nsReader, integ);
         }
         ns->createResource(integ.getName(), cm::store::ResourceType::INTEGRATION, integ.toJson());
     }
@@ -476,7 +511,8 @@ void CrudService::upsertPolicy(const cm::store::NamespaceId& nsId, const json::J
     }
     catch (const std::exception& e)
     {
-        throw std::runtime_error(fmt::format("Failed to upsert policy in namespace '{}': {}", nsId.toStr(), e.what()));
+        throw std::runtime_error(
+            fmt::format("Failed to upsert policy in namespace '{}': {}", shownInput(nsId.toStr()), e.what()));
     }
 }
 
@@ -489,7 +525,8 @@ void CrudService::deletePolicy(const cm::store::NamespaceId& nsId)
     }
     catch (const std::exception& e)
     {
-        throw std::runtime_error(fmt::format("Failed to delete policy in namespace '{}': {}", nsId.toStr(), e.what()));
+        throw std::runtime_error(
+            fmt::format("Failed to delete policy in namespace '{}': {}", shownInput(nsId.toStr()), e.what()));
     }
 }
 
@@ -518,7 +555,7 @@ std::vector<ResourceSummary> CrudService::listResources(const cm::store::Namespa
     {
         throw std::runtime_error(fmt::format("Failed to list resources of type '{}' in namespace '{}': {}",
                                              cm::store::resourceTypeToString(type),
-                                             nsId.toStr(),
+                                             shownInput(nsId.toStr()),
                                              e.what()));
     }
 }
@@ -563,8 +600,10 @@ json::Json CrudService::getResourceByUUID(const cm::store::NamespaceId& nsId, co
     }
     catch (const std::exception& e)
     {
-        throw std::runtime_error(
-            fmt::format("Failed to get resource with UUID '{}' in namespace '{}': {}", uuid, nsId.toStr(), e.what()));
+        throw std::runtime_error(fmt::format("Failed to get resource with UUID '{}' in namespace '{}': {}",
+                                             shownInput(uuid),
+                                             shownInput(nsId.toStr()),
+                                             e.what()));
     }
 }
 
@@ -587,7 +626,7 @@ void CrudService::upsertResource(const cm::store::NamespaceId& nsId,
                 const std::string& uuid = integ.getUUID();
                 const std::string& name = integ.getName();
 
-                if (!uuid.empty() && nsReader->assetExistsByUUID(uuid))
+                if (existsByUUIDWithType(nsReader, uuid, type))
                 {
                     ns->updateResourceByUUID(uuid, integ.toJson());
                 }
@@ -606,7 +645,7 @@ void CrudService::upsertResource(const cm::store::NamespaceId& nsId,
                 const std::string& uuid = kvdb.getUUID();
                 const std::string& name = kvdb.getName();
 
-                if (!uuid.empty() && nsReader->assetExistsByUUID(uuid))
+                if (existsByUUIDWithType(nsReader, uuid, type))
                 {
                     ns->updateResourceByUUID(uuid, kvdbJson);
                 }
@@ -663,7 +702,7 @@ void CrudService::upsertResource(const cm::store::NamespaceId& nsId,
     {
         throw std::runtime_error(fmt::format("Failed to upsert resource of type '{}' in namespace '{}': {}",
                                              cm::store::resourceTypeToString(type),
-                                             nsId.toStr(),
+                                             shownInput(nsId.toStr()),
                                              e.what()));
     }
 }
@@ -678,8 +717,10 @@ void CrudService::deleteResourceByUUID(const cm::store::NamespaceId& nsId, const
     }
     catch (const std::exception& e)
     {
-        throw std::runtime_error(fmt::format(
-            "Failed to delete resource with UUID '{}' in namespace '{}': {}", uuid, nsId.toStr(), e.what()));
+        throw std::runtime_error(fmt::format("Failed to delete resource with UUID '{}' in namespace '{}': {}",
+                                             shownInput(uuid),
+                                             shownInput(nsId.toStr()),
+                                             e.what()));
     }
 }
 
@@ -784,7 +825,7 @@ CrudService::getNamespaceStoreView(const cm::store::NamespaceId& nsId) const
     auto ns = getStore()->getNSReader(nsId);
     if (!ns)
     {
-        throw std::runtime_error(fmt::format("Namespace '{}' does not exist", nsId.toStr()));
+        throw std::runtime_error(fmt::format("Namespace '{}' does not exist", shownInput(nsId.toStr())));
     }
     return ns;
 }
@@ -794,7 +835,7 @@ std::shared_ptr<cm::store::ICMstoreNS> CrudService::getNamespaceStore(const cm::
     auto ns = getStore()->getNS(nsId);
     if (!ns)
     {
-        throw std::runtime_error(fmt::format("Namespace '{}' does not exist", nsId.toStr()));
+        throw std::runtime_error(fmt::format("Namespace '{}' does not exist", shownInput(nsId.toStr())));
     }
     return ns;
 }

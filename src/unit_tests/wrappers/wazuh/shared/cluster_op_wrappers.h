@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -10,8 +10,6 @@
 
 #ifndef CLUSTER_OP_WRAPPERS_H
 #define CLUSTER_OP_WRAPPERS_H
-
-int __wrap_w_is_worker(void);
 
 int __wrap_w_is_single_node(int* is_worker);
 

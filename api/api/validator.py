@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -13,32 +13,37 @@ from wazuh.core import common
 from wazuh.core.exception import WazuhError
 
 _alphanumeric_param = re.compile(r'^[\w,\-.+\s:]+$')
+# IPv4, IPv6 or a CIDR range (an agent registered for a range keeps it as its registerIP).
+_ip_filter = re.compile(r'^[\w,\-.\s:/]+$')
 _symbols_alphanumeric_param = re.compile(r'^[\w,*<>!\-.+\s:/()\[\]\'\"|=~#]+$')
 _base64 = re.compile(r'^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$')
 _group_names = re.compile(r'^(?!^(\.{1,2}|all)$)[A-Za-z0-9.\-_]+$')
 _group_names_or_all = re.compile(r'^(?!^\.{1,2}$)[A-Za-z0-9.\-_]+$')
 _hashes = re.compile(r'^(?:[\da-fA-F]{32})?$|(?:[\da-fA-F]{40})?$|(?:[\da-fA-F]{56})?$|(?:[\da-fA-F]{64})?$|(?:['
-                     r'\da-fA-F]{96})?$|(?:[\da-fA-F]{128})?$')
+                     r'\da-fA-F]{96})?$|(?:[\da-fA-F]{128})?$', re.ASCII)
 _iso8601_date = re.compile(r'^([0-9]{4})-(1[0-2]|0[1-9])-(3[01]|0[1-9]|[12][0-9])$')
 _iso8601_date_time = re.compile(
     r'^([0-9]{4})-(1[0-2]|0[1-9])-(3[01]|0[1-9]|[12][0-9])[tT](2[0-3]|[01][0-9]):([0-5][0-9]):([0-5][0-9])(\.['
     r'0-9]+)?([zZ]|[+-](?:2[0-3]|[01][0-9]):[0-5][0-9])$')
 _names = re.compile(r'^[\w\-.%]+$', re.ASCII)
-_numbers = re.compile(r'^\d+$')
-_numbers_or_all = re.compile(r'^(\d+|all)$')
-_wazuh_key = re.compile(r'[a-zA-Z0-9]+$')
-_wazuh_version = re.compile(r'^(?:wazuh |)v?\d+\.\d+\.\d+$', re.IGNORECASE)
+# Without re.ASCII, \d also matches non-ASCII decimal digits, which int() reads as ASCII ones.
+_numbers = re.compile(r'^\d+$', re.ASCII)
+_numbers_or_all = re.compile(r'^(\d+|all)$', re.ASCII)
+_wazuh_key = re.compile(r'^[0-9a-f]+$')
+_wazuh_version = re.compile(r'^(?:wazuh |)v?\d+\.\d+\.\d+$', re.IGNORECASE | re.ASCII)
 _paths = re.compile(r'^[\w\-.\\/:]+$')
-_search_param = re.compile(r'^[^;|&^*>]+$')
+# Control characters (CR/LF, NUL...) are refused: they are inlined into the wazuh-db query. `\Z`, not `$`, so a
+# trailing newline does not pass either.
+_search_param = re.compile(r'^[^;|&^*>\x00-\x1f\x7f]+\Z')
 _sort_param = re.compile(r'^[\w_\-,\s+.]+$')
-_timeframe_type = re.compile(r'^(\d+[dhms]?)$')
+_timeframe_type = re.compile(r'^(\d+[dhms]?)$', re.ASCII)
 _wpk_path = re.compile(r'^[\w\-.\\/:\s]*[^\/]\.wpk$')
 
 security_config_schema = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
-        "auth_token_exp_timeout": {"type": "integer"},
+        "auth_token_exp_timeout": {"type": "integer", "maximum": 2147483647},
         "rbac_mode": {"type": "string", "enum": ["white", "black"]}
     }
 }
@@ -49,8 +54,8 @@ api_config_schema = {
     "properties": {
         "host": {"type": "array", "items": {"type": "string"}},
         "port": {"type": "number"},
-        "drop_privileges": {"type": "boolean"},
         "max_upload_size": {"type": "integer", "minimum": 0},
+        "auth_context_max_payload_size": {"type": "integer", "minimum": 1024, "maximum": 1048576},
         "authentication_pool_size": {"type": "integer", "minimum": 1, "maximum": 50},
         "intervals": {
             "type": "object",
@@ -95,7 +100,12 @@ api_config_schema = {
             "additionalProperties": False,
             "properties": {
                 "enabled": {"type": "boolean"},
-                "source_route": {"type": "string"},
+                "source_route": {
+                    "oneOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}}
+                    ]
+                },
                 "expose_headers": {
                     "oneOf": [
                         {"type": "string"},
@@ -126,6 +136,7 @@ api_config_schema = {
                 "max_login_attempts": {"type": "integer"},
                 "block_time": {"type": "integer"},
                 "max_request_per_minute": {"type": "integer"},
+                "max_unauthenticated_request_per_minute": {"type": "integer"},
             },
         },
         "upload_configuration": {
@@ -211,7 +222,6 @@ WAZUH_AGENT_COMPONENT_CONFIGURATION_MAPPING = MappingProxyType(
 WAZUH_MANAGER_COMPONENT_CONFIGURATION_MAPPING = MappingProxyType(
     {
         'auth': {"auth"},
-        'monitor': {"global", "internal"},
         'request': {"global", "remote", "internal"},
         'wazuh-manager-db': {"wdb", "internal"},
         'wmodules': {"wmodules"}
@@ -237,7 +247,9 @@ def check_exp(exp: str, regex: re.Pattern) -> bool:
     """
     if not isinstance(exp, str):
         return True
-    return regex.match(exp) is not None
+    # fullmatch, not match: with match a pattern's trailing `$` also matches before a final newline,
+    # so "5\n" passed as a number and int() then read it as 5.
+    return regex.fullmatch(exp) is not None
 
 
 def allowed_fields(filters: Dict) -> List:
@@ -273,6 +285,11 @@ def is_safe_path(path: str, basedir: str = common.WAZUH_PATH, relative: bool = T
     bool
         True if path is correct. False otherwise.
     """
+    # A NUL byte names no file, and os.path.realpath() raises ValueError on it: refused here, so the format
+    # checkers built on this function answer 400 instead of letting the exception surface as a 500.
+    if "\0" in path:
+        return False
+
     # Protect path
     forbidden_paths = ["../", "..\\", "/..", "\\.."]
     if any([forbidden_path in path for forbidden_path in forbidden_paths]):
@@ -317,6 +334,11 @@ def format_alphanumeric(value):
     return check_exp(value, _alphanumeric_param)
 
 
+@Draft4Validator.FORMAT_CHECKER.checks("ip_filter")
+def format_ip_filter(value):
+    return check_exp(value, _ip_filter)
+
+
 @Draft4Validator.FORMAT_CHECKER.checks("alphanumeric_symbols")
 def format_alphanumeric_symbols(value):
     return check_exp(value, _symbols_alphanumeric_param)
@@ -345,6 +367,21 @@ def format_numbers(value):
 @Draft4Validator.FORMAT_CHECKER.checks("numbers_or_all")
 def format_numbers_or_all(value):
     return check_exp(value, _numbers_or_all)
+
+
+# An inserted id above the id counter raises it, the counter never goes down, and the ids that follow must fit the 8
+# digits agents accept. Mirrors AGENT_INSERT_ID_MAX in src/shared/include/agent_validate_op.h and in
+# tools/migration/wazuh-migrate-identity.py.
+_AGENT_INSERT_ID_MAX = 9999999
+_AGENT_INSERT_ID_MAX_LENGTH = 32
+
+
+@Draft4Validator.FORMAT_CHECKER.checks("agent_id")
+def format_agent_id(value):
+    # Leading zeros are allowed, as authd accepts them. The length bound keeps the request within what
+    # authd reads (OS_MAXSTR) and int() under Python's integer string conversion limit.
+    return (isinstance(value, str) and len(value) <= _AGENT_INSERT_ID_MAX_LENGTH and check_exp(value, _numbers)
+            and 0 < int(value) <= _AGENT_INSERT_ID_MAX)
 
 
 @Draft4Validator.FORMAT_CHECKER.checks("path")

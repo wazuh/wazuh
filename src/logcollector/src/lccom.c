@@ -1,6 +1,5 @@
 /* Remote request listener
- * Copyright (C) 2015, Wazuh Inc.
- * Mar 12, 2018.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -10,9 +9,13 @@
 
 #include <shared.h>
 #include "logcollector.h"
+#include "module_report.h"
 #include "wmodules.h"
 #include "os_net.h"
 #include "state.h"
+
+/* Name this daemon reports itself under in the /config and /stats documents. */
+#define LCCOM_MODULE_NAME "logcollector"
 
 #define LEN_LOCATION        (10)    /*!< length of "location"*/
 #define LEN_BOOL_STR        (5)     /*!< length of "false"*/
@@ -56,6 +59,12 @@ size_t lccom_dispatch(char * command, char ** output){
             return strlen(*output);
         }
         return lccom_getconfig(rcv_args, output);
+
+    } else if (strcmp(rcv_comm, "getallconfig") == 0) {
+        return lccom_getallconfig(output);
+
+    } else if (strcmp(rcv_comm, "getallstats") == 0) {
+        return lccom_getallstats(output);
 
     } else if (strcmp(rcv_comm, "getstate") == 0) {
         if (rcv_args && !strncmp(rcv_args, "next", 4)){
@@ -451,6 +460,30 @@ size_t lccom_getstate(char ** output, bool getNextPage) {
     return retval;
 }
 
+size_t lccom_getallconfig(char ** output) {
+
+    cJSON *report = cJSON_CreateObject();
+    cJSON *body = cJSON_CreateObject();
+
+    module_report_merge(body, getLocalfileConfig());
+    module_report_merge(body, getSocketConfig());
+    module_report_merge(body, getLogcollectorInternalOptions());
+
+    module_report_add(report, LCCOM_MODULE_NAME, body);
+    return module_report_reply(report, output);
+}
+
+size_t lccom_getallstats(char ** output) {
+
+    cJSON *report = cJSON_CreateObject();
+
+    /* Straight from the state rather than through lccom_getstate(): the report
+     * wants the statistics themselves, without that path's error envelope or
+     * its 64k paging, which a single reply cannot carry anyway. */
+    module_report_add(report, LCCOM_MODULE_NAME, w_logcollector_state_get());
+    return module_report_reply(report, output);
+}
+
 size_t lccom_getconfig(const char * section, char ** output) {
 
     cJSON *cfg;
@@ -515,7 +548,7 @@ void * lccom_main(__attribute__((unused)) void * arg) {
         return NULL;
     }
 
-    while (1) {
+    while (FOREVER()) {
 
         // Wait for socket
         FD_ZERO(&fdset);
@@ -541,7 +574,8 @@ void * lccom_main(__attribute__((unused)) void * arg) {
             continue;
         }
 
-        os_calloc(OS_MAXSTR, sizeof(char), buffer);
+        // One byte more than the limit, so a request of exactly OS_MAXSTR bytes stays terminated.
+        os_calloc(OS_MAXSTR + 1, sizeof(char), buffer);
         switch (length = OS_RecvSecureTCP(peer, buffer,OS_MAXSTR), length) {
         case OS_SOCKTERR:
             merror("At lccom_main(): OS_RecvSecureTCP(): response size is bigger than expected");
@@ -553,20 +587,16 @@ void * lccom_main(__attribute__((unused)) void * arg) {
 
         case 0:
             mdebug1("Empty message from local client.");
-            close(peer);
-            break;
-
-        case OS_MAXLEN:
-            merror("Received message > %i", MAX_DYN_STR);
-            close(peer);
             break;
 
         default:
             length = lccom_dispatch(buffer, &response);
             OS_SendSecureTCP(peer, length, response);
             free(response);
-            close(peer);
         }
+
+        // Every outcome above ends the exchange, including a failed receive.
+        close(peer);
         free(buffer);
     }
 

@@ -1,4 +1,4 @@
-# Copyright (C) 2015-2023, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -115,6 +115,43 @@ class TestConfigurator:
                 parameters,
                 self._metadata
             )
+
+            # #38956: the agent's default verification_mode is now 'system', which
+            # RemotedSimulator's self-signed cert fails -- opt out explicitly since this
+            # suite is not testing TLS trust. <endpoint> is repeated because
+            # set_section_wazuh_conf() clears the <agent> section before repopulating it.
+            # The first test of a session enrolls the freshly installed agent, and agentd
+            # then waits delay_after_enrollment (20 s by default) before answering the
+            # startup gate that holds every module back, so "Module AWS started" comes
+            # later than the 20 s the tests wait for it. Keep that wait short.
+            agent_conf = {
+                "section": "agent",
+                "elements": [
+                    {
+                        "manager": {
+                            "elements": [
+                                {"endpoint": {"value": "127.0.0.1:1517"}},
+                            ]
+                        }
+                    },
+                    {
+                        "enrollment": {
+                            "elements": [
+                                {"delay_after_enrollment": {"value": "1"}},
+                            ]
+                        }
+                    },
+                    {
+                        "ssl": {
+                            "elements": [
+                                {"verification_mode": {"value": "none"}},
+                            ]
+                        }
+                    },
+                ],
+            }
+            for config in self._test_configuration_template:
+                config["sections"].append(agent_conf)
 
     def _modify_metadata(self, parameters: list) -> None:
         """Modify raw data to add test session information.

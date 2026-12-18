@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -12,7 +12,7 @@ from connexion import ProblemException
 
 from api import util
 from api.util import raise_if_exc, get_invalid_keys
-from wazuh.core.exception import WazuhError, WazuhNotAcceptable
+from wazuh.core.exception import WazuhError, WazuhUnsupportedMediaType
 
 T = typing.TypeVar('T')
 
@@ -124,5 +124,10 @@ class Body(Model):
 
     @classmethod
     def validate_content_type(cls, request, expected_content_type):
-        if request.mimetype != expected_content_type:
-            raise_if_exc(WazuhNotAcceptable(6002))
+        """Raise 6002 (HTTP 415) unless the request mimetype is the expected one (a string) or one of the expected
+        ones (any other collection of strings). A request with no Content-Type is refused too: the header is read
+        raw, because the request object reports a missing one as `application/octet-stream`, which an operation
+        may accept."""
+        expected = {expected_content_type} if isinstance(expected_content_type, str) else set(expected_content_type)
+        if not request.headers.get('content-type', '').strip() or request.mimetype not in expected:
+            raise_if_exc(WazuhUnsupportedMediaType(6002))

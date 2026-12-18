@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -22,7 +22,11 @@ static char* build_json_keys_message(const char *ar_name, char **keys);
 void write_debug_file(const char *ar_name, const char *msg) {
     char *timestamp = w_get_timestamp(time(NULL));
 
+#ifndef WIN32
+    FILE *ar_log_file = w_fopen_nofollow(AR_LOG_DIR, AR_LOG_FILE_NAME, "a");
+#else
     FILE *ar_log_file = wfopen(LOG_FILE, "a");
+#endif
 
     if (ar_log_file) {
         fprintf(ar_log_file, "%s %s: %s\n", timestamp, ar_name, msg);
@@ -212,6 +216,45 @@ const char* get_srcip_from_json(const cJSON *input) {
 }
 
 
+// Accepts only the portable username character set, plus '$' anywhere for machine
+// accounts. Anything outside it is rejected, so no separator, quote, whitespace,
+// control or non-ASCII byte reaches the argument vector the username is placed in.
+// '@' is deliberately excluded: passwd and chuser act on local accounts, which
+// cannot carry a realm suffix, so a qualified name could never be locked anyway.
+int is_valid_username(const char *username) {
+    if (!username || !*username) {
+        return 0;
+    }
+
+    // Reject reserved names
+    if (strcmp(username, "root") == 0) {
+        return 0;
+    }
+
+    size_t len = strlen(username);
+
+    // Maximum username length (typical limit is 32, but we allow up to 256 for compatibility)
+    if (len > 256) {
+        return 0;
+    }
+
+    // A leading dash would be read as an option by the command the name is passed to
+    if (username[0] == '-') {
+        return 0;
+    }
+
+    for (size_t i = 0; i < len; i++) {
+        char c = username[i];
+
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') &&
+            c != '.' && c != '_' && c != '-' && c != '$') {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 const char* get_username_from_json(const cJSON *input) {
     cJSON *user_json = NULL;
     cJSON *username_json = NULL;
@@ -225,7 +268,14 @@ const char* get_username_from_json(const cJSON *input) {
 
     username_json = cJSON_GetObjectItem(user_json, "name");
     if (cJSON_IsString(username_json)) {
-        return username_json->valuestring;
+        const char *username = username_json->valuestring;
+
+        // Validate username format
+        if (!is_valid_username(username)) {
+            return NULL;
+        }
+
+        return username;
     }
 
     return NULL;
@@ -423,6 +473,41 @@ int validate_srcip(const char *srcip) {
 
 #ifndef WIN32
 
+bool canonicalize_ip(const char *ip, char *output, size_t output_size) {
+    unsigned char addr[sizeof(struct in6_addr)];
+
+    if (!ip || !output || output_size == 0) {
+        return false;
+    }
+
+    // Strict parsing matching the manager's white_list grammar (inet_pton): octal, hex
+    // and short IPv4 forms are rejected instead of reinterpreted into a different host.
+    if (inet_pton(AF_INET, ip, addr) == 1) {
+        return inet_ntop(AF_INET, addr, output, output_size) != NULL;
+    }
+    if (inet_pton(AF_INET6, ip, addr) == 1) {
+        return inet_ntop(AF_INET6, addr, output, output_size) != NULL;
+    }
+
+    return false;
+}
+
+bool hosts_deny_rule_matches(const char *line, const char *rule) {
+    if (!line || !rule) {
+        return false;
+    }
+
+    // Match the exact Wazuh-managed rule, ignoring trailing EOL/whitespace, so an
+    // administrator line that merely contains the IP as a substring is never touched.
+    size_t len = strlen(line);
+    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' ||
+                       line[len - 1] == ' ' || line[len - 1] == '\t')) {
+        len--;
+    }
+
+    return strlen(rule) == len && strncmp(line, rule, len) == 0;
+}
+
 int lock(const char *lock_path, const char *lock_pid_path, const char *log_path, const char *proc_name) {
     char log_msg[OS_MAXSTR];
     int i=0;
@@ -586,4 +671,44 @@ int get_ip_version(const char *ip) {
     freeaddrinfo(res);
     return OS_INVALID;
 }
+
+int execute_command_with_retry(const char *ar_name, const char *path, char * const *argv) {
+    char log_msg[OS_MAXSTR];
+    char buffer[OS_MAXSTR];
+    int status;
+
+    for (int attempt = 1; ; attempt++) {
+        status = -1;
+        wfd_t *wfd = wpopenv(path, argv, W_BIND_STDOUT | W_BIND_STDERR);
+
+        if (wfd) {
+            // Drain the output: a command writing to a closed pipe dies by SIGPIPE
+            while (fgets(buffer, sizeof(buffer), wfd->file_out));
+
+            status = wpclose(wfd);
+
+            if (WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                return OS_SUCCESS;
+            }
+        }
+
+        // Only a failed start or exit code 4 (iptables: xtables lock busy) can pass on a later attempt
+        if (attempt == AR_COMMAND_ATTEMPTS || (status != -1 && !(WIFEXITED(status) && WEXITSTATUS(status) == 4))) {
+            break;
+        }
+
+        sleep(attempt);
+    }
+
+    int len = snprintf(log_msg, sizeof(log_msg), "Command failed (exit code %d):",
+                       WIFEXITED(status) ? WEXITSTATUS(status) : -1);
+
+    for (int i = 0; argv[i] && len > 0 && (size_t)len < sizeof(log_msg); i++) {
+        len += snprintf(log_msg + len, sizeof(log_msg) - len, " %s", argv[i]);
+    }
+
+    write_debug_file(ar_name, log_msg);
+    return OS_INVALID;
+}
+
 #endif

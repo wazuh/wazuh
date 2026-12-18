@@ -2,7 +2,7 @@ Name:           wazuh-internal-tools
 Version:        0.1.0
 Release:        1
 Summary:        Wazuh Internal Engine Tools (runtime venv + offline wheels)
-License:        GPL-2.0-only
+License:        AGPL-3.0-or-later
 URL:            https://wazuh.com
 Source0:        %{name}-%{version}.tar.gz
 
@@ -244,6 +244,9 @@ rm -rf %{buildroot}
 install -d %{buildroot}%{wheelsd}
 cp -a dist/wheels/* %{buildroot}%{wheelsd}/ 2>/dev/null || :
 
+# 1b) Third-party notices of the bundled Python wheels
+python3 tools/third-party-notices/generate.py wheels dist/wheels -o THIRD-PARTY-NOTICES
+
 # 2) CLI wrappers under /usr/bin → run modules inside the venv
 install -d %{buildroot}%{_bindir}
 
@@ -259,10 +262,8 @@ EOF
 mk_wrapper engine-public       engine_public
 mk_wrapper engine-event-dumper     engine_event_dumper
 mk_wrapper engine-router       engine_router
-mk_wrapper engine-schema       engine_schema
 mk_wrapper engine-private      engine_private
 mk_wrapper engine-test         engine_test
-mk_wrapper engine-test-utils   engine_test_utils
 mk_wrapper engine-helper-test  helper_test
 mk_wrapper engine-it           integration_test
 mk_wrapper engine-metrics      engine_metrics
@@ -435,13 +436,12 @@ exit 0
 # == FILES ============
 # =====================
 %files
+%license LICENSE-engine COPYING-engine THIRD-PARTY-NOTICES
 %{_bindir}/engine-public
 %{_bindir}/engine-event-dumper
 %{_bindir}/engine-router
-%{_bindir}/engine-schema
 %{_bindir}/engine-private
 %{_bindir}/engine-test
-%{_bindir}/engine-test-utils
 %{_bindir}/engine-helper-test
 %{_bindir}/engine-it
 %{_bindir}/engine-metrics

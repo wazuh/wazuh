@@ -1,6 +1,6 @@
 #!/bin/sh
 
-#Copyright (C) 2015, Wazuh Inc.
+#Copyright (C) Wazuh Inc.
 # Install functions for Wazuh
 # Wazuh.com (https://github.com/wazuh)
 
@@ -98,21 +98,9 @@ WazuhUpgrade()
         fi
     fi
 
-    # Remove/relocate existing SQLite databases
-    rm -f $PREINSTALLEDDIR/var/db/.profile.db*
-    rm -f $PREINSTALLEDDIR/var/db/.template.db*
-    rm -rf $PREINSTALLEDDIR/var/db/agents
-
-    if [ -f "$PREINSTALLEDDIR/var/db/global.db" ]; then
-        cp $PREINSTALLEDDIR/var/db/global.db $PREINSTALLEDDIR/queue/db/
-        if [ -f "$PREINSTALLEDDIR/queue/db/global.db" ]; then
-            chmod 640 $PREINSTALLEDDIR/queue/db/global.db
-            chown $file_permissions:$file_permissions $PREINSTALLEDDIR/queue/db/global.db
-            rm -f $PREINSTALLEDDIR/var/db/global.db*
-        else
-            echo "Unable to move global.db during the upgrade"
-        fi
-    fi
+    # Nothing is cleaned out of var/db/ here: it holds mitre.db and nothing else
+    # in 5.x, and install.sh refuses an upgrade from an earlier major, so no other
+    # file can reach it. Anything left at the old paths is ignored.
 
     # Remove existing SQLite databases for Wazuh DB, only if upgrading from 3.2..3.6
 
@@ -227,8 +215,17 @@ WazuhUpgrade()
         fi
     fi
 
-    # Set merged.mg permissions to new ones
-    find $PREINSTALLEDDIR/etc/shared/ -type f -name 'merged.mg' -exec chmod 644 {} \;
+    # Set merged.mg permissions to new ones. The manager's configuration lives in CONF_DIR.
+    if [ "X$1" = "Xmanager" ]; then
+        SHARED_ETC_DIR="${CONF_DIR}"
+    else
+        SHARED_ETC_DIR="$PREINSTALLEDDIR/etc"
+    fi
+    for MERGED_FILE in "${SHARED_ETC_DIR}"/shared/merged.mg "${SHARED_ETC_DIR}"/shared/*/merged.mg; do
+        if [ -f "${MERGED_FILE}" ] && [ ! -L "${MERGED_FILE}" ]; then
+            chmod 644 "${MERGED_FILE}"
+        fi
+    done
 
     # Removing  execq socket if exists
     if [ -S "$PREINSTALLEDDIR/queue/alerts/execq" ]; then

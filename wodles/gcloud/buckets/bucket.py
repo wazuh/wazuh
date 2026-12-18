@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: UTF-8 -*-
 #
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute
 # it and/or modify it under the terms of GPLv2
@@ -10,8 +10,12 @@ import logging
 import sqlite3
 from sys import exit, path
 from datetime import datetime, timezone
+from email.message import Message
+from io import TextIOWrapper
+from itertools import chain
 from json import dumps, JSONDecodeError
 from os.path import join, dirname, realpath
+from tempfile import TemporaryFile
 
 path.append(join(dirname(realpath(__file__)), '..', '..'))  # noqa: E501
 import utils
@@ -24,7 +28,7 @@ try:
     from google.api_core import exceptions as google_exceptions
     import pytz
 except ImportError as e:
-    raise exceptions.WazuhIntegrationException(errcode=1003, package=e.name)
+    raise exceptions.GCloudError(errcode=1003, package=e.name)
 
 
 class WazuhGCloudBucket(WazuhGCloudIntegration):
@@ -294,7 +298,7 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
                 self.db_connector.close()
         return processed_messages
 
-    def load_information_from_file(self, msg: str):
+    def load_information_from_file(self, file):
         raise NotImplementedError
 
     def process_blob(self, blob):
@@ -312,12 +316,20 @@ class WazuhGCloudBucket(WazuhGCloudIntegration):
         """
         num_events = 0
         try:
-            events = self.load_information_from_file(blob.download_as_text())
-            if len(events) > 0:
-                with self.initialize_socket():
-                    for event in events:
-                        self.send_msg(self.format_msg(dumps(event)))
-                        num_events += 1
+            with TemporaryFile() as file:
+                blob.download_to_file(file)
+                file.seek(0)
+                # Decode as download_as_text did: with the charset of the content type, or UTF-8 without one
+                content_type = Message()
+                content_type['Content-Type'] = blob.content_type or ''
+                encoding = content_type.get_content_charset('utf-8')
+                events = self.load_information_from_file(TextIOWrapper(file, encoding=encoding))
+                if first_event := next(events, None):
+                    with self.initialize_socket():
+                        for event in chain([first_event], events):
+                            if not self.send_msg(self.format_msg(dumps(event))):
+                                self.logger.error(f'Skipped an event of "{blob.name}" in {self.bucket_name}')
+                            num_events += 1
             if self.delete_file:
                 self.bucket.delete_blob(blob.name)
         except google_exceptions.NotFound:

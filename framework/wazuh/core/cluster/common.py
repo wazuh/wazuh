@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -22,13 +22,15 @@ from typing import Any, Callable, Coroutine, Dict, Iterable, List, Tuple, Union
 from uuid import uuid4
 
 import cryptography.fernet
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 import wazuh.core.results as wresults
 from wazuh import Wazuh
 from wazuh.core import common, exception, utils
 from wazuh.core.cluster import cluster
 from wazuh.core.cluster import utils as cluster_utils
-from wazuh.core.indexer.indexer import get_indexer_client
+from wazuh.core.indexer.indexer import IndexerConfigurationError, get_indexer_client
 from wazuh.core.wdb import AsyncWazuhDBConnection, WazuhDBConnection
 from wazuh.core.wdb_http import get_wdb_http_client
 
@@ -49,7 +51,31 @@ MAX_CHUNK_SIZE = 10485760  # maximum chunk size of the message to receive in byt
 # half-open messages regardless of source IP.
 PRE_AUTH_PAYLOAD_TIMEOUT = 30
 
+# Cluster protocol preamble: each side of a keyed connection sends it before any frame, and the session keys
+# are derived from both nonces. See docs/ref/security/cluster-model.md, "Transport Protection".
+PROTOCOL_MAGIC = b'WZCP'
+PROTOCOL_VERSION = 1
+SESSION_NONCE_SIZE = 32
+PREAMBLE_FORMAT = f'!4sB{SESSION_NONCE_SIZE}s'
+PREAMBLE_SIZE = struct.calcsize(PREAMBLE_FORMAT)
+
+# Header encrypted at the start of every token: per-direction sequence number, counter and command name.
+SEALED_HEADER_FORMAT = '!QI11s'
+SEALED_HEADER_SIZE = struct.calcsize(SEALED_HEADER_FORMAT)
+
+# Errors that make the peer untrustworthy: the connection is closed instead of answered.
+SESSION_ERROR_CODES = (3025, 3063, 3064)
+
 MAX_CONCURRENT_DIVIDED_MSGS = 10  # maximum number of concurrent divided messages being received. This is used to mitigate DoS attacks with many divided messages.
+
+# Files and strings one connection may have in progress at once. A transfer whose sender gave up is never
+# ended, so past the limit the oldest one in progress makes room for the new one.
+MAX_INCOMING_FILES = 8
+MAX_INCOMING_STRINGS = 256
+
+# Destination paths of the files being received right now, or received whole and not yet claimed by the
+# command that uses them, by any connection of this process: a path belongs to one transfer at a time.
+_incoming_file_paths = set()
 
 class Response:
     """
@@ -103,6 +129,9 @@ class InBuffer:
         self.cmd = ''  # request's command in header
         self.flag_divided = b''  # request's command flag to indicate a msg division
         self.counter = 0  # request's counter in the box
+        # Whether the header was parsed. A header may end exactly at a read boundary, so 'received == 0'
+        # does not tell a new message from one whose payload has not started arriving yet.
+        self.header_received = False
 
     def get_info_from_header(self, header: bytes, header_format: str, header_size: int) -> bytes:
         """Get information contained in the request's header.
@@ -122,6 +151,7 @@ class InBuffer:
             Buffer without the content of the header.
         """
         self.counter, self.total, cmd = struct.unpack(header_format, header[:header_size])
+        self.header_received = True
         # The last Byte of the command is the flag indicating the division
         flag = cmd[-1:]
         self.flag_divided = flag if flag == InBuffer.divide_flag else b''
@@ -326,6 +356,9 @@ class Handler(asyncio.Protocol):
     Define common methods for echo clients and servers.
     """
 
+    # Whether this side opened the connection. It selects which derived key is used for sending.
+    is_connector = False
+
     def __init__(self, fernet_key: str, cluster_items: Dict, logger: logging.Logger = None, tag: str = "Handler"):
         """Class constructor.
 
@@ -360,12 +393,23 @@ class Handler(asyncio.Protocol):
         self.in_msg = InBuffer()
         # Stores incoming file information from file commands.
         self.in_file = {}
+        # Full paths of files whose transfer completed with a valid checksum and that no task has claimed yet.
+        self.received_files = set()
         # Stores incoming string information from string commands.
         self.in_str = {}
         # Maximum message length to send in a single request.
         self.request_chunk = 5242880
-        # Object use to encrypt and decrypt requests.
-        self.my_fernet = cryptography.fernet.Fernet(base64.b64encode(fernet_key.encode())) if fernet_key else None
+        # Static cluster key. Messages are never encrypted with it directly: the per-connection keys below are
+        # derived from it once both preambles are exchanged. None for the plaintext local socket.
+        self.cluster_key = fernet_key.encode() if fernet_key else None
+        # Nonce sent in our preamble; None until the preamble is sent.
+        self.local_nonce = None
+        # Fernet objects for each direction of this connection; None until the handshake completes.
+        self.send_fernet = None
+        self.recv_fernet = None
+        # Per-direction sequence numbers of the next message to seal and to open.
+        self.send_seq = 0
+        self.recv_seq = 0
         # Logging.Logger object used to write logs.
         self.logger = logging.getLogger('wazuh') if not logger else logger
         # Logging tag.
@@ -383,6 +427,9 @@ class Handler(asyncio.Protocol):
         self.server = None
         # Handle for the per-message payload-completion deadline timer.
         self._payload_deadline = None
+        # Whether the reason this connection is being closed was already logged, so connection_lost does not log
+        # a second, reason-less line for it.
+        self.close_reason_logged = False
 
     def _start_payload_deadline(self) -> None:
         """Arm a timer that closes this connection if the payload never completes."""
@@ -402,6 +449,7 @@ class Handler(asyncio.Protocol):
     def _close_on_payload_deadline(self) -> None:
         """Close the transport when a declared payload never arrives within the deadline."""
         self.logger.warning("Closing connection: incomplete message payload not received within deadline.")
+        self.close_reason_logged = True
         if self.transport is not None:
             self.transport.close()
         self._payload_deadline = None
@@ -415,6 +463,156 @@ class Handler(asyncio.Protocol):
             Message to send.
         """
         self.transport.write(message)
+
+    def start_session(self) -> None:
+        """Start the protocol session once the connection is established.
+
+        A keyed handler sends its preamble and waits for the peer's one before any frame is exchanged. A handler
+        without key (the local socket) has nothing to negotiate, so its session is established right away.
+        """
+        if self.cluster_key is None:
+            self.session_established()
+            return
+
+        self.local_nonce = os.urandom(SESSION_NONCE_SIZE)
+        self.push(struct.pack(PREAMBLE_FORMAT, PROTOCOL_MAGIC, PROTOCOL_VERSION, self.local_nonce))
+
+    def session_established(self) -> None:
+        """Hook called once frames can be exchanged. Connectors override it to start their own requests."""
+        pass
+
+    def _consume_preamble(self) -> bool:
+        """Read the peer's preamble from the input buffer, if it has not been read yet.
+
+        Returns
+        -------
+        bool
+            Whether frames can be parsed from the input buffer.
+
+        Raises
+        ------
+        WazuhClusterError(3063)
+            If the preamble does not carry the supported protocol magic and version.
+        """
+        if self.cluster_key is None or self.recv_fernet is not None:
+            return True
+        if len(self.in_buffer) < PREAMBLE_SIZE:
+            return False
+
+        magic, version, peer_nonce = struct.unpack(PREAMBLE_FORMAT, self.in_buffer[:PREAMBLE_SIZE])
+        if magic != PROTOCOL_MAGIC or version != PROTOCOL_VERSION:
+            raise exception.WazuhClusterError(3063, extra_message='unsupported protocol preamble')
+        self.in_buffer = self.in_buffer[PREAMBLE_SIZE:]
+        self._establish_session(peer_nonce)
+        self.session_established()
+        return True
+
+    def _establish_session(self, peer_nonce: bytes) -> None:
+        """Derive this connection's keys from the cluster key and both preamble nonces.
+
+        Parameters
+        ----------
+        peer_nonce : bytes
+            Nonce received in the peer's preamble.
+
+        Raises
+        ------
+        WazuhClusterError(3063)
+            If our own preamble was never sent.
+        """
+        if self.local_nonce is None:
+            raise exception.WazuhClusterError(3063, extra_message='preamble received before sending ours')
+
+        connector_nonce, acceptor_nonce = (self.local_nonce, peer_nonce) if self.is_connector \
+            else (peer_nonce, self.local_nonce)
+        salt = connector_nonce + acceptor_nonce
+
+        def derive(direction: bytes) -> cryptography.fernet.Fernet:
+            key = HKDF(algorithm=hashes.SHA256(), length=32, salt=salt,
+                       info=b'wazuh-cluster/1 ' + direction).derive(self.cluster_key)
+            return cryptography.fernet.Fernet(base64.urlsafe_b64encode(key))
+
+        c2s, s2c = derive(b'c2s'), derive(b's2c')
+        self.send_fernet, self.recv_fernet = (c2s, s2c) if self.is_connector else (s2c, c2s)
+        self.send_seq = self.recv_seq = 0
+
+    def _seal(self, command: bytes, counter: int, data: bytes) -> bytes:
+        """Encrypt a message bound to this connection, its position and its header.
+
+        The sequence number is not consumed here: msg_build consumes it once all frames are built.
+
+        Parameters
+        ----------
+        command : bytes
+            Command name, without padding.
+        counter : int
+            Message ID written in the header.
+        data : bytes
+            Payload to encrypt.
+
+        Returns
+        -------
+        bytes
+            Token to send, or the data itself when the handler has no key.
+
+        Raises
+        ------
+        WazuhClusterError(3063)
+            If the handshake has not completed yet.
+        """
+        if self.cluster_key is None:
+            return data
+        if self.send_fernet is None:
+            raise exception.WazuhClusterError(3063, extra_message='message built before the handshake completed')
+
+        return self.send_fernet.encrypt(struct.pack(SEALED_HEADER_FORMAT, self.send_seq, counter, command) + data)
+
+    def _open(self, token: bytes, counter: int, command: bytes) -> bytes:
+        """Decrypt a received message and check that it is the next one of this connection with this header.
+
+        Parameters
+        ----------
+        token : bytes
+            Received token, already reassembled if the message was divided.
+        counter : int
+            Message ID read from the header.
+        command : bytes
+            Command name read from the header.
+
+        Returns
+        -------
+        bytes
+            Decrypted payload, or the token itself when the handler has no key.
+
+        Raises
+        ------
+        WazuhClusterError(3025)
+            If the token cannot be decrypted with this connection's receiving key.
+        WazuhClusterError(3063)
+            If the handshake has not completed yet.
+        WazuhClusterError(3064)
+            If the sequence number, counter or command bound in the token do not match.
+        """
+        if self.cluster_key is None:
+            return token
+        if self.recv_fernet is None:
+            raise exception.WazuhClusterError(3063, extra_message='message received before the handshake completed')
+
+        try:
+            plaintext = self.recv_fernet.decrypt(token)
+        except cryptography.fernet.InvalidToken:
+            raise exception.WazuhClusterError(3025)
+
+        if len(plaintext) < SEALED_HEADER_SIZE:
+            raise exception.WazuhClusterError(3064, extra_message='sealed header is truncated')
+        seq, sealed_counter, sealed_command = struct.unpack(SEALED_HEADER_FORMAT, plaintext[:SEALED_HEADER_SIZE])
+        if seq != self.recv_seq:
+            raise exception.WazuhClusterError(3064, extra_message=f'expected message {self.recv_seq}, got {seq}')
+        if sealed_counter != counter or sealed_command.rstrip(b'\0') != command:
+            raise exception.WazuhClusterError(3064, extra_message='header does not match the sealed header')
+
+        self.recv_seq += 1
+        return plaintext[SEALED_HEADER_SIZE:]
 
     def next_counter(self) -> int:
         """Increase the message ID counter.
@@ -432,6 +630,8 @@ class Handler(asyncio.Protocol):
 
         Each message contains a header in self.header_format format that includes self.counter, the data size and the
         command. The data is also encrypted and added to the bytearray starting from the position self.header_len.
+        The token also carries the connection's next sequence number, the counter and the command, so the frames
+        returned must be pushed in order and before any other message is built.
 
         Parameters
         ----------
@@ -452,9 +652,10 @@ class Handler(asyncio.Protocol):
         if cmd_len > self.cmd_len - len(InBuffer.divide_flag):
             raise exception.WazuhClusterError(3024, extra_message=command)
 
+        # Seal the command name as the receiver parses it from the header (up to the first space)
+        encrypted_data = self._seal(command.split(b' ')[0], counter, data)
         # Adds - to command until it reaches cmd length
         command = command + b' ' + b'-' * (self.cmd_len - cmd_len - 1)
-        encrypted_data = self.my_fernet.encrypt(data) if self.my_fernet is not None else data
         encrypted_message_size = self.header_len + len(encrypted_data)
 
         # Message size is <= request_chunk, send the message
@@ -462,7 +663,7 @@ class Handler(asyncio.Protocol):
             msg = bytearray(encrypted_message_size)
             msg[:self.header_len] = struct.pack(self.header_format, counter, len(encrypted_data), command)
             msg[self.header_len:encrypted_message_size] = encrypted_data
-            return [msg]
+            msg_list = [msg]
 
         # Message size > request_chunk, send the message divided
         else:
@@ -488,7 +689,43 @@ class Handler(asyncio.Protocol):
                 partial_data_size += message_size - self.header_len
                 msg_list.append(msg)
 
-            return msg_list
+        # Consume the sequence number only once every frame is built, so a failed build leaves no gap
+        if self.send_fernet is not None:
+            self.send_seq += 1
+        return msg_list
+
+    def _check_incoming_frame(self, size: int, divided: bool) -> None:
+        """Refuse a frame a peer that has not proven the cluster key must not be allowed to send, or one too large.
+
+        Until a whole message of this peer has decrypted under the session key (recv_seq advances only in _open), a
+        keyed connection accepts only the hello, which is a single small frame: it must not make the event loop
+        buffer and join a divided message, nor buffer and decrypt a single frame larger than one chunk. A divided
+        frame is a piece of one token and cannot be authenticated on its own; the hello, on both sides, is never
+        divided. No sender builds a frame larger than request_chunk, which MAX_CHUNK_SIZE bounds.
+
+        Parameters
+        ----------
+        size : int
+            Payload size declared in the frame header.
+        divided : bool
+            Whether the frame carries the division flag.
+
+        Raises
+        ------
+        WazuhClusterError(3063)
+            If the peer has not proven the key yet, or the frame is larger than MAX_CHUNK_SIZE.
+        """
+        if self.cluster_key is not None and self.recv_seq == 0:
+            if divided:
+                raise exception.WazuhClusterError(3063, extra_message='divided message received before the handshake '
+                                                                      'completed')
+            if size > MAX_CHUNK_SIZE:
+                raise exception.WazuhClusterError(3063, extra_message=f'message of {size} bytes received before the '
+                                                                      f'handshake exceeds the maximum of '
+                                                                      f'{MAX_CHUNK_SIZE}')
+        if divided and size > MAX_CHUNK_SIZE:
+            raise exception.WazuhClusterError(3063, extra_message=f'divided message chunk of {size} bytes exceeds '
+                                                                  f'the maximum of {MAX_CHUNK_SIZE}')
 
     def msg_parse(self) -> bool:
         """Parse an incoming message.
@@ -500,18 +737,19 @@ class Handler(asyncio.Protocol):
         """
         if self.in_buffer:
             # Check if a new message was received.
-            if self.in_msg.received == 0 and len(self.in_buffer) >= self.header_len:
+            if not self.in_msg.header_received and len(self.in_buffer) >= self.header_len:
                 # A new message has been received. Both header and payload must be processed.
                 self.in_buffer = self.in_msg.get_info_from_header(header=self.in_buffer,
                                                                   header_format=self.header_format,
                                                                   header_size=self.header_len)
+                self._check_incoming_frame(self.in_msg.total, bool(self.in_msg.flag_divided))
                 self.in_buffer = self.in_msg.receive_data(data=self.in_buffer)
                 # If payload bytes are still outstanding, arm the completion deadline so a
                 # peer that stops after the header cannot hold memory indefinitely.
                 if self.in_msg.total > 0 and self.in_msg.received < self.in_msg.total:
                     self._start_payload_deadline()
                 return True
-            elif self.in_msg.received != 0:
+            elif self.in_msg.header_received:
                 # The previous message has not been completely received yet. No header to parse, just payload.
                 self.in_buffer = self.in_msg.receive_data(data=self.in_buffer)
                 return True
@@ -543,14 +781,10 @@ class Handler(asyncio.Protocol):
                 # Full payload received — cancel any outstanding completion deadline.
                 self._cancel_payload_deadline()
                 # Decrypt received message if it is not a part of a divided message
-                try:
-                    decrypted_payload = \
-                        self.my_fernet.decrypt(bytes(self.in_msg.payload)) \
-                            if self.my_fernet is not None and not self.in_msg.flag_divided and \
-                               self.in_msg.counter not in self.div_msg_box \
-                            else bytes(self.in_msg.payload)
-                except cryptography.fernet.InvalidToken:
-                    raise exception.WazuhClusterError(3025)
+                decrypted_payload = \
+                    self._open(bytes(self.in_msg.payload), self.in_msg.counter, self.in_msg.cmd) \
+                        if not self.in_msg.flag_divided and self.in_msg.counter not in self.div_msg_box \
+                        else bytes(self.in_msg.payload)
                 yield self.in_msg.cmd, self.in_msg.counter, decrypted_payload, self.in_msg.flag_divided
                 self.in_msg = InBuffer()
             else:
@@ -629,7 +863,7 @@ class Handler(asyncio.Protocol):
         return data
 
     async def update_chunks_wdb(self, data: dict, info_type: str, logger: logging.Logger, error_command: bytes,
-                                timeout: int) -> dict:
+                                timeout: int, chunk_errors_as_debug: bool = False) -> dict:
         """Send the received data to WDB and returns the result of the operation.
 
         Parameters
@@ -644,6 +878,9 @@ class Handler(asyncio.Protocol):
             Command sent to the sender node in case of error.
         timeout : int
             Seconds to wait before stopping the task.
+        chunk_errors_as_debug : bool
+            Whether to log chunk errors with debug level instead of error. Used when the caller
+            retries rejected chunks and the rejection is expected to be transient.
 
         Returns
         -------
@@ -665,13 +902,29 @@ class Handler(asyncio.Protocol):
 
         for error in result['error_messages']['chunks']:
             logger.debug2(f'Chunk {error[0] + 1}/{len(data["chunks"])}: {data["chunks"][error[0]]}')
-            logger.error(f'Wazuh-db response for chunk {error[0] + 1}/{len(data["chunks"])} was not "ok": {error[1]}')
+            error_log = f'Wazuh-db response for chunk {error[0] + 1}/{len(data["chunks"])} was not "ok": {error[1]}'
+            logger.debug(error_log) if chunk_errors_as_debug else logger.error(error_log)
 
         logger.debug(f'{result["updated_chunks"]}/{len(data["chunks"])} chunks updated in wazuh-manager-db '
                      f'in {result["time_spent"]:.3f}s.')
         result['error_messages'] = [error[1] for error in result['error_messages']['chunks']]
 
+        # Handed to the local remoted and never sent back: callers serialize this dict to the peer as the apply's
+        # result, and that reply stays what it was.
+        self.publish_agent_groups(result.pop('registry_publications', []))
+
         return result
+
+    def publish_agent_groups(self, publications: list) -> None:
+        """Hand the per-chunk publications of an agent-groups apply to the local remoted's registry.
+
+        A no-op here: only a worker publishes (`WorkerHandler` overrides it). Must never block nor raise.
+
+        Parameters
+        ----------
+        publications : list of dict
+            One publication per chunk, in chunk order (see `send_data_to_wdb`).
+        """
 
     async def send_file(self, filename: str, task_id: bytes = None) -> int:
         """Send a file to peer, slicing it into chunks.
@@ -742,6 +995,9 @@ class Handler(asyncio.Protocol):
         total = len(my_str)
         try:
             task_id = await self.send_request(command=b'new_str', data=str(total).encode())
+            # A refusal is returned, not raised: it is handled like any other failure to reserve the string.
+            if isinstance(task_id, exception.WazuhException):
+                raise task_id
         except exception.WazuhException as e:
             task_id = str(e).encode()
             self.logger.error(f'There was an error while trying to send a string: {str(e)}', exc_info=False)
@@ -831,6 +1087,8 @@ class Handler(asyncio.Protocol):
         """
         self.in_buffer += message
         try:
+            if not self._consume_preamble():
+                return
             for command, counter, payload, flag_divided in self.get_messages():
                 # If the message is a divided one
                 if flag_divided == InBuffer.divide_flag:
@@ -841,21 +1099,17 @@ class Handler(asyncio.Protocol):
                     current_size = len(self.div_msg_box.get(counter, b''))
                     if current_size + len(payload) > MAX_TOTAL_SIZE:
                         raise WazuhClusterError(3050, extra_message=str(current_size + len(payload)))
-                    try:
-                        self.div_msg_box[counter] = self.div_msg_box[counter] + payload
-                    except KeyError:
-                        self.div_msg_box[counter] = payload
+                    # Extended in place: concatenating would copy the whole accumulated message on every chunk,
+                    # which is quadratic in the number of chunks.
+                    self.div_msg_box.setdefault(counter, bytearray()).extend(payload)
 
                 else:
                     # If the message is the last part of a division, join it.
                     if counter in self.div_msg_box:
-                        payload = self.div_msg_box[counter] + payload
-                        del self.div_msg_box[counter]
+                        self.div_msg_box[counter].extend(payload)
+                        payload = self.div_msg_box.pop(counter)
                         # Decrypt the joined payload
-                        try:
-                            payload = self.my_fernet.decrypt(bytes(payload)) if self.my_fernet else bytes(payload)
-                        except cryptography.fernet.InvalidToken:
-                            raise exception.WazuhClusterError(3025)
+                        payload = self._open(bytes(payload), counter, command)
                     # If the message is the response of a previously sent request.
                     if counter in self.box:
                         if self.box[counter] is None:
@@ -874,6 +1128,13 @@ class Handler(asyncio.Protocol):
                     f"Details: {e.message} bytes received, but the maximum allowed is {MAX_TOTAL_SIZE} bytes. "
                     f"Closing connection."
                 )
+                self.close_reason_logged = True
+                if self.transport:
+                    self.close()
+                return
+            elif e.code in SESSION_ERROR_CODES:
+                self.logger.error(f"[Cluster] {e}. Closing connection.")
+                self.close_reason_logged = True
                 if self.transport:
                     self.close()
                 return
@@ -898,7 +1159,7 @@ class Handler(asyncio.Protocol):
         try:
             command, payload = self.process_request(command, payload)
         except exception.WazuhException as e:
-            self.logger.error(f"Internal error processing request '{command}': {e}")
+            self.log_request_error(command, e)
             command, payload = b'err', json.dumps(e, cls=WazuhJSONEncoder).encode()
         except Exception as e:
             self.logger.error(f"Unhandled error processing request '{command}': {e}", exc_info=True)
@@ -908,6 +1169,18 @@ class Handler(asyncio.Protocol):
             msgs = self.msg_build(command, counter, payload)
             for msg in msgs:
                 self.push(msg)
+
+    def log_request_error(self, command: bytes, error: exception.WazuhException) -> None:
+        """Log an error raised while processing a request. The error is sent back to the requester either way.
+
+        Parameters
+        ----------
+        command : bytes
+            Command being processed.
+        error : WazuhException
+            Error raised.
+        """
+        self.logger.error(f"Internal error processing request '{command}': {error}")
 
     def close(self):
         """Close the connection."""
@@ -1039,9 +1312,71 @@ class Handler(asyncio.Protocol):
         if not any(os.path.commonpath([dst, root]) == root for root in _ALLOWED_PREFIXES):
             return b"err", b"Write path not allowed"
 
-        self.in_file[data] = {"fd": open(dst, "wb"), "checksum": hashlib.sha256()}
+        # The same name again on this connection starts the transfer over. A path another connection is
+        # writing is left to it: opening it here would empty the file under that transfer.
+        if data in self.in_file:
+            self.discard_incoming_file(data, "the peer started it again")
+        elif dst in self.received_files:
+            # Received whole on this connection and never claimed: the peer sends it again.
+            self.received_files.discard(dst)
+            _incoming_file_paths.discard(dst)
+        elif dst in _incoming_file_paths:
+            return b"err", b"File is already being received"
+
+        # A sender that gave up never ends its transfer: the oldest one in progress makes room.
+        while len(self.in_file) >= MAX_INCOMING_FILES:
+            self.discard_incoming_file(next(iter(self.in_file)),
+                                       f"the peer has {MAX_INCOMING_FILES} files in progress and started another")
+
+        # O_NOFOLLOW refuses a link swapped in after the check above, as the last component only.
+        try:
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o666)
+        except OSError as e:
+            return b"err", f"Cannot open file: {e.strerror}".encode()
+
+        self.in_file[data] = {"fd": os.fdopen(fd, "wb"), "checksum": hashlib.sha256(), "path": dst}
+        _incoming_file_paths.add(dst)
 
         return b"ok ", b"Ready to receive new file"
+
+    def discard_incoming_file(self, name: bytes, reason: str):
+        """Give up a file that is being received: close it and remove what was written of it.
+
+        Parameters
+        ----------
+        name : bytes
+            Name the peer gave the file in its `new_file` command.
+        reason : str
+            Why it is given up, for the log.
+        """
+        incoming = self.in_file.pop(name, None)
+        if incoming is None:
+            return
+        self.logger.debug(f"Discarding the unfinished file {incoming['path']}: {reason}.")
+        _incoming_file_paths.discard(incoming['path'])
+        with contextlib.suppress(Exception):
+            incoming['fd'].close()
+        with contextlib.suppress(OSError):
+            os.unlink(incoming['path'])
+
+    def discard_incoming_transfers(self):
+        """Give up every file and string this connection was receiving. Called when the connection is lost.
+
+        Nothing else would: the descriptors stayed open, and the partial files on disk, for as long as the
+        handler object lived.
+        """
+        for name in list(self.in_file):
+            self.discard_incoming_file(name, "the connection was lost")
+        if self.in_str:
+            self.logger.debug(f"Discarding {len(self.in_str)} unfinished string(s): the connection was lost.")
+        self.in_str.clear()
+        # Received whole, but the command that would have used them never came.
+        for path in self.received_files:
+            self.logger.debug(f"Removing the unclaimed file {path}: the connection was lost.")
+            _incoming_file_paths.discard(path)
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        self.received_files.clear()
 
     def update_file(self, data: bytes) -> Tuple[bytes, bytes]:
         """Update file content.
@@ -1059,12 +1394,16 @@ class Handler(asyncio.Protocol):
             Response message.
         """
         name, file_content = data.split(b' ', 1)
+        if name not in self.in_file:
+            return b"err", b"File is not being received"
         self.in_file[name]['fd'].write(file_content)
         self.in_file[name]['checksum'].update(file_content)
         return b"ok", b"File updated"
 
     def end_file(self, data: bytes) -> Tuple[bytes, bytes]:
-        """Close file descriptor (write file in disk) and check BLAKE2b.
+        """Close file descriptor (write file in disk) and check its SHA256.
+
+        A file whose checksum does not match is removed: nothing would ever use it.
 
         Parameters
         ----------
@@ -1079,12 +1418,16 @@ class Handler(asyncio.Protocol):
             Response message.
         """
         name, checksum = data.split(b' ', 1)
-        self.in_file[name]['fd'].close()
+        if name not in self.in_file:
+            return b"err", b"File is not being received"
         if self.in_file[name]['checksum'].digest() == checksum:
-            del self.in_file[name]
+            incoming = self.in_file.pop(name)
+            incoming['fd'].close()
+            # The path stays taken until a command claims the file or the connection is lost.
+            self.received_files.add(incoming['path'])
             return b"ok", b"File received correctly"
         else:
-            del self.in_file[name]
+            self.discard_incoming_file(name, "its checksum does not match")
             return b"err", b"File wasn't correctly received. Checksums aren't equal."
 
     def cancel_task(self, data: bytes) -> Tuple[bytes, bytes]:
@@ -1132,7 +1475,14 @@ class Handler(asyncio.Protocol):
         requested_size = int(data)
 
         if requested_size > MAX_TOTAL_SIZE:
-            return b"error", b"Requested size exceeds maximum allowed limit"
+            return b"err", b"Requested size exceeds maximum allowed limit"
+
+        # A string whose sender gave up, or that no command ever claimed, is never removed: the oldest one
+        # in progress makes room.
+        while len(self.in_str) >= MAX_INCOMING_STRINGS:
+            self.in_str.pop(next(iter(self.in_str)), None)
+            self.logger.debug(f"Discarding the oldest unfinished string: the peer has {MAX_INCOMING_STRINGS} "
+                              "in progress and started another.")
 
         name = str(random.SystemRandom().randint(0, 2 ** 32 - 1)).encode()
         self.in_str[name] = InBuffer(total=requested_size)
@@ -1155,6 +1505,8 @@ class Handler(asyncio.Protocol):
             String ID.
         """
         name, str_data = data.split(b' ', 1)
+        if name not in self.in_str:
+            return b"err", b"String is not being received"
         self.in_str[name].receive_data(str_data)
         return b"ok", b"String updated"
 
@@ -1399,6 +1751,12 @@ class WazuhCommon:
             self.get_logger(logger_tag).error(f"Task {task_id} not found in sync_tasks")
             raise exception.WazuhClusterError(3027, extra_message=task_id)
 
+        if safe_path not in self.received_files:
+            self.get_logger(logger_tag).error(f"File {safe_path} was not received for task {task_id}")
+            raise exception.WazuhClusterError(3027, extra_message=task_id)
+        self.received_files.discard(safe_path)
+        _incoming_file_paths.discard(safe_path)
+
         # Set full path to file for task 'task_id' and notify it is ready to be read, so the lock is released.
         self.sync_tasks[task_id].filename = safe_path
         self.sync_tasks[task_id].received_information.set()
@@ -1426,7 +1784,14 @@ class WazuhCommon:
         """
         task_id, error_details = task_id_and_error_details.split(' ', 1)
         error_details_json = json.loads(error_details, object_hook=as_wazuh_object)
+        if not isinstance(error_details_json, Exception):
+            self.get_logger(logger_tag).error(f"Invalid error details received for task {task_id}")
+            return b'ok', b'Error received'
         if task_id in self.sync_tasks:
+            if not isinstance(self.sync_tasks[task_id].filename, str):
+                self.get_logger(logger_tag).error(f"Task {task_id} already holds an error, ignoring additional report")
+                return b'ok', b'Error received'
+
             # Remove filename if exists
             if os.path.exists(self.sync_tasks[task_id].filename):
                 try:
@@ -1752,7 +2117,9 @@ def end_sending_agent_information(logger: logging.Logger, start_time: datetime.d
     """Function called when the master/worker sends the "syn_m_a_e" or "syn_w_g_e" command.
 
     This method is called once the master finishes processing the agent-info/agent-groups. It logs
-    information like the number of chunks that were updated and any error message.
+    information like the number of chunks that were updated and any error message. A response
+    carrying 'retrying_chunks' means the peer is reapplying the rejected chunks itself, so the
+    rejection is reported as a synchronization still in progress instead of a failed one.
 
     Parameters
     ----------
@@ -1774,8 +2141,18 @@ def end_sending_agent_information(logger: logging.Logger, start_time: datetime.d
     msg = f"Finished in {(utils.get_utc_now().timestamp() - start_time.timestamp()):.3f}s. " + \
     f"Updated {data['updated_chunks']} chunks."
 
-    logger.info(msg) if not data['error_messages'] else logger.error(
-        msg + f" There were {len(data['error_messages'])} chunks with errors: {data['error_messages']}")
+    if not data['error_messages']:
+        logger.info(msg)
+    elif data.get('retrying_chunks'):
+        # The peer rejected the chunks but keeps them and is reapplying them locally, so the
+        # synchronization is still in progress rather than failed. Reporting it as an error here
+        # would page for a condition that resolves itself, and the peer already reports the
+        # outcome: nothing if a retry applies them, a warning if every retry is exhausted.
+        logger.info(msg + f" {len(data['error_messages'])} chunks could not be applied yet and are being "
+                          f"retried on the peer.")
+    else:
+        logger.error(msg + f" There were {len(data['error_messages'])} chunks with errors: "
+                           f"{data['error_messages']}")
 
     return b'ok', b'Thanks'
 
@@ -1805,6 +2182,47 @@ def error_receiving_agent_information(logger, response, info_type):
     return b'ok', b'Thanks'
 
 
+# The agent ids remoted's POST /_internal/agents/groups accepts (an unsigned 32-bit id; 0 is the manager).
+_REGISTRY_MAX_AGENT_ID = 2 ** 32 - 1
+
+
+def _registry_agent_id(item: Any) -> Union[int, None]:
+    """Return the agent id of an agent-groups item, or None when it has none the local remoted would accept."""
+    agent_id = item.get('id') if isinstance(item, dict) else None
+    if isinstance(agent_id, bool) or not isinstance(agent_id, int) or not 0 < agent_id <= _REGISTRY_MAX_AGENT_ID:
+        return None
+    return agent_id
+
+
+def _registry_publication(agents: Any) -> dict:
+    """Build the publication of a chunk sent to wazuh-manager-db: invalidate every agent it names.
+
+    The same for an applied chunk and for one whose effect is unknown (an error or a timeout): a publication never
+    carries groups, only which agents changed. It describes the database as it was when this chunk was written, and
+    the local remoted may already hold a newer read, so remoted only withdraws those agents' cached memberships and
+    reads them from wazuh-manager-db on their next request.
+
+    Parameters
+    ----------
+    agents : Any
+        The chunk's `data` list, or None when the chunk could not be parsed (then there is nothing to publish).
+
+    Returns
+    -------
+    dict
+        `{"invalidate": [ids]}`, or empty when the chunk names no agent.
+    """
+    ids = [agent_id for agent_id in map(_registry_agent_id, agents if isinstance(agents, list) else [])
+           if agent_id is not None]
+    return {'invalidate': ids} if ids else {}
+
+
+def _append_registry_publication(publications: list, publication: dict) -> None:
+    """Append `publication` to `publications` unless it is empty."""
+    if publication:
+        publications.append(publication)
+
+
 async def send_data_to_wdb(data, timeout, info_type='agent-info'):
     """Send chunks of data to Wazuh-db socket.
 
@@ -1820,7 +2238,9 @@ async def send_data_to_wdb(data, timeout, info_type='agent-info'):
     Returns
     -------
     result : dict
-        Dict containing number of updated chunks, error messages (if any) and time spent.
+        Dict containing number of updated chunks, error messages (if any) and time spent. For `agent-groups` it also
+        carries `registry_publications`: one publication per chunk, in chunk order, for the local remoted -- an
+        `invalidate` of the chunk's agents for every chunk sent, applied or not, none for the chunks never sent.
     """
     result = {'updated_chunks': 0, 'error_messages': {'chunks': [], 'others': []}, 'time_spent': 0}
     before = time.perf_counter()
@@ -1834,20 +2254,38 @@ async def send_data_to_wdb(data, timeout, info_type='agent-info'):
 
                 result['updated_chunks'] += len(agents_sync)
             elif info_type == 'agent-groups':
+                # What each chunk did to the local database, in chunk order, for the local remoted's registry of
+                # memberships (see update_chunks_wdb). Filled as the loop goes, so a timeout keeps what came before.
+                publications = result.setdefault('registry_publications', [])
                 wdb_conn = WazuhDBConnection()
 
                 for i, chunk in enumerate(data['chunks']):
+                    agents = None
+                    published = False
                     try:
-                        data['payload']['data'] = json.loads(chunk)[0]['data']
+                        agents = json.loads(chunk)[0]['data']
+                        data['payload']['data'] = agents
+                        # A chunk refused because its agent is not in this node's database yet is the normal race
+                        # with the agent-info synchronization. The caller retries it and reports the agents that
+                        # stay unapplied, so the refusal itself is not an error line.
                         wdb_conn.send(
                             f"{data['set_data_command']} {json.dumps(data['payload'], separators=(',', ':'))}",
-                            raw=True
+                            raw=True,
+                            error_log_level=logging.DEBUG
                         )
+                        _append_registry_publication(publications, _registry_publication(agents))
+                        published = True
                         result['updated_chunks'] += 1
                     except TimeoutError as e:
+                        # The chunk may or may not have been applied: remoted must read those agents again.
+                        if not published:
+                            _append_registry_publication(publications, _registry_publication(agents))
                         wdb_conn.close()
                         raise e
                     except Exception as e:
+                        # Errored chunks may be partially applied; the ignored errors are uncertain too.
+                        if not published:
+                            _append_registry_publication(publications, _registry_publication(agents))
                         error = str(e)
 
                         if any(ignored_exception in error for ignored_exception in IGNORED_WDB_EXCEPTIONS):
@@ -2010,6 +2448,9 @@ class IndexerTaskManager:
     created automatically.
     """
 
+    # Seconds between checks of wazuh-manager.conf's mtime while waiting to retry the indexer.
+    CONF_POLL_INTERVAL = 10
+
     def __init__(self):
         """Class constructor.
 
@@ -2039,10 +2480,18 @@ class IndexerTaskManager:
             in an ``asyncio.Task``.
         base_delay : int, optional
             Seconds to wait between availability checks when the indexer is
-            reachable, by default 300.
+            reachable, and between checks while the indexer configuration is
+            unusable, by default 300.
         max_delay : int, optional
             Upper bound in seconds for the exponential backoff delay applied
             when the indexer is unavailable, by default 3600.
+
+        Notes
+        -----
+        A configuration error (the indexer section or the keystore credentials) is not an outage:
+        it is logged once, as an error, and checked again every ``base_delay`` seconds without
+        doubling. Any wait after a failure ends early when wazuh-manager.conf changes, so a fixed
+        configuration is picked up within ``CONF_POLL_INTERVAL`` seconds.
 
         Returns
         -------
@@ -2050,10 +2499,14 @@ class IndexerTaskManager:
         """
         delay = base_delay
         active_tasks: List[asyncio.Task] = []
+        config_error = None
 
         while True:
             try:
-                self.logger.info("Checking if the indexer is available to initiate indexer tasks.")
+                if config_error is None:
+                    self.logger.info("Checking if the indexer is available to initiate indexer tasks.")
+                else:
+                    self.logger.debug("Checking if the indexer configuration is usable.")
                 async with get_indexer_client() as client:
                     await client.healthcheck()
 
@@ -2070,10 +2523,27 @@ class IndexerTaskManager:
                     }
 
                 delay = base_delay
+                config_error = None
                 await asyncio.sleep(base_delay)
 
+            except IndexerConfigurationError as e:
+                if str(e) != config_error:
+                    self.logger.error(f"Indexer tasks cannot start, the indexer configuration is not usable: {e}. "
+                                      f"Checking again when {common.MANAGER_CONF} changes, or every {base_delay} "
+                                      f"seconds.")
+                config_error = str(e)
+
+                if active_tasks:
+                    await self._stop_indexer_tasks(active_tasks)
+                    active_tasks = []
+                    self.indexer_tasks = {}
+
+                delay = base_delay
+                await self._wait_for_retry(base_delay)
+
             except Exception as e:
-                self.logger.warning(f"Indexer is not configured or unavailable: {e}.")
+                config_error = None
+                self.logger.warning(f"Indexer is not configured or unavailable: {e}.", exc_info=True)
 
                 if active_tasks:
                     await self._stop_indexer_tasks(active_tasks)
@@ -2081,8 +2551,32 @@ class IndexerTaskManager:
                     self.indexer_tasks = {}
 
                 self.logger.info(f"Retrying indexer check in {delay} seconds.")
-                await asyncio.sleep(delay)
+                await self._wait_for_retry(delay)
                 delay = min(delay * 2, max_delay)
+
+    async def _wait_for_retry(self, delay: int) -> None:
+        """Wait up to ``delay`` seconds, returning early when wazuh-manager.conf changes.
+
+        Parameters
+        ----------
+        delay : int
+            Longest wait, in seconds.
+        """
+        def conf_mtime():
+            try:
+                return os.stat(common.MANAGER_CONF).st_mtime_ns
+            except OSError:
+                return None
+
+        initial = conf_mtime()
+        remaining = delay
+        while remaining > 0:
+            step = min(self.CONF_POLL_INTERVAL, remaining)
+            await asyncio.sleep(step)
+            remaining -= step
+            if conf_mtime() != initial:
+                self.logger.info(f"{common.MANAGER_CONF} changed. Checking the indexer again.")
+                return
 
     async def _stop_indexer_tasks(self, tasks: List[asyncio.Task]) -> None:
         """Cancel and await all active indexer tasks.

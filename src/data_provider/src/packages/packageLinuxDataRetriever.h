@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * April 16, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -36,7 +35,7 @@ void getRpmPythonPackages(std::unordered_set<std::string>& pythonPackages);
  * @param libPath  Path to dpkg's database directory
  * @param callback Callback to be called for every single element being found
  */
-void getDpkgInfo(const std::string& libPath, std::function<void(nlohmann::json&)> callback);
+void getDpkgInfo(const std::string& libPath, const std::function<void(nlohmann::json&)>& callback);
 
 /**
  * @brief Get all python packages installed by dpkg

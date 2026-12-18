@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _BUILDER_BUILDERS_OPTRANSFORM_HLP_HPP
 #define _BUILDER_BUILDERS_OPTRANSFORM_HLP_HPP
 
@@ -133,18 +134,6 @@ TransformOp ipParseBuilder(const Reference& targetField,
 TransformOp uriParseBuilder(const Reference& targetField,
                             const std::vector<OpArg>& opArgs,
                             const std::shared_ptr<const IBuildCtx>& buildCtx);
-
-/**
- * @brief Helper function of user agent parser from HLP
- *
- * @param targetField target field of the helper
- * @param opArgs vector of parameters as present in the raw definition
- * @param buildCtx Build context
- * @return TransformOp Expression of the operation
- */
-TransformOp userAgentParseBuilder(const Reference& targetField,
-                                  const std::vector<OpArg>& opArgs,
-                                  const std::shared_ptr<const IBuildCtx>& buildCtx);
 
 /**
  * @brief Helper function of FQDN parser from HLP
@@ -300,8 +289,8 @@ TransformOp integerParseBuilder(const Reference& targetField,
  * @throw std::runtime_error If the number of parameters is not 1 (source)
  */
 TransformOp shortParseBuilder(const Reference& targetField,
-                             const std::vector<OpArg>& opArgs,
-                             const std::shared_ptr<const IBuildCtx>& buildCtx);
+                              const std::vector<OpArg>& opArgs,
+                              const std::shared_ptr<const IBuildCtx>& buildCtx);
 
 /**
  * @brief Helper function of half float parser from HLP
@@ -314,7 +303,6 @@ TransformOp shortParseBuilder(const Reference& targetField,
 TransformOp halfFloatParseBuilder(const Reference& targetField,
                                   const std::vector<OpArg>& opArgs,
                                   const std::shared_ptr<const IBuildCtx>& buildCtx);
-
 
 } // namespace builder::builders::optransform
 

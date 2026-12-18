@@ -1,77 +1,166 @@
 # Agent Upgrade
 
-The agent upgrade module orchestrates remote agent upgrades from the manager. It distributes WPK (Wazuh Package Kit) files to agents over the existing agent connection, validates checksums, executes the installer, and tracks the result through the task manager.
+The agent-side half of remote agent upgrades. It receives a WPK the agent has already downloaded,
+verifies its signature, and runs the installer that replaces the agent.
 
-Source: `src/wazuh_modules/src/agent_upgrade/`
+**Daemon:** Part of `wazuh-modulesd` (Linux, Unix, macOS); in-process in the agent on Windows
 
-For configuration options see [Agent Upgrade Configuration](configuration.md).
+**Platform:** Agent only (Linux, Unix, macOS, Windows)
+
+**Configuration file:** `/var/ossec/etc/ossec.conf`
+
+**XML Section:** `<agent-upgrade>`
+
+**Source:** `src/wazuh_modules/src/agent_upgrade/`
+
+> **The manager side is not this module.** Validating an upgrade request, resolving and downloading
+> the WPK, and creating the `remote_upgrade` task all belong to the
+> [Task Manager](../task_manager/agent-upgrades.md). Nothing of this module is built into a manager.
+
+---
 
 ## What is a WPK file
 
-A WPK is a gzip-compressed tar archive containing the Wazuh agent binaries and an installer script (`pkg_install.sh`) for a specific platform and version. WPK files are identified by a SHA-1 checksum distributed alongside them from the WPK repository.
+A WPK (Wazuh Package Kit) is a signed, compressed archive containing the Wazuh agent binaries and an
+installer script — `upgrade.sh` on Linux/macOS, `upgrade.bat` on Windows — for a specific platform
+and version. Each WPK is distributed together with a SHA-1 checksum used to validate the file end to
+end.
 
-Default repository: `packages.wazuh.com/<major>.x/wpk/` (auto-derived from the manager version). A custom URL can be set with `wpk_repository` in the configuration.
+An agent on v5.0.0 or newer downloads its own WPK over HTTPS from the manager, having been handed a
+`remote_upgrade` task on its regular `POST /control` poll; `wazuh-manager-remoted` serves the file
+only to the agent holding that task, while the task is open. An agent below v5.0.0 has the file pushed
+to it by `wazuh-manager-remoted` instead, and installs it with its own 4.x upgrade module. Either way,
+this module only ever sees a file already on disk.
 
-## Upgrade flow
+---
 
+## Requesting an upgrade
+
+Upgrades are requested on the manager, through the Server API or the `agent_upgrade` CLI; both create
+`remote_upgrade` tasks in the Task Manager and return. **No outcome comes back to the manager.**
+
+| Request | RBAC action |
+|---------|-------------|
+| `PUT /agents/upgrade?agents_list=<ID>,<ID>` (optional `upgrade_version`, `wpk_repo`, `use_http`, `force`, `package_type`) | `agent:upgrade` |
+| `PUT /agents/upgrade_custom?agents_list=<ID>&file_path=<WPK>` (optional `installer`) | `agent:upgrade` |
+| `GET /agents/outdated` | `agent:read` |
+
+### agent_upgrade
+
+`/var/wazuh-manager/bin/agent_upgrade` (source `framework/scripts/agent_upgrade.py`) calls the same
+framework function as the API, broadcast to every cluster node.
+
+```bash
+/var/wazuh-manager/bin/agent_upgrade -a 001 002          # upgrade from the repository
+/var/wazuh-manager/bin/agent_upgrade -a 001 -f my.wpk    # custom WPK from var/upgrade/
+/var/wazuh-manager/bin/agent_upgrade -l                  # list outdated agents
 ```
-API request  →  Agent Upgrade module
-                 ↓
-            Validate agent (active, version ≥ v3.0.0, no upgrade in progress)
-                 ↓
-            Create task in Task Manager (status: Pending)
-                 ↓
-            Download WPK + verify SHA-1
-                 ↓
-            ┌─── Thread pool (max_threads concurrent upgrades) ─────────────┐
-            │  1. lock_restart          — freeze agent restart               │
-            │  2. open <wpk_file> wb    — create file on agent               │
-            │  3. write <chunk>×N       — transfer WPK in 32 KB chunks       │
-            │  4. close                 — finalize file                      │
-            │  5. sha1                  — agent verifies checksum            │
-            │  6. upgrade               — agent runs pkg_install.sh          │
-            └───────────────────────────────────────────────────────────────┘
-                 ↓
-            Agent reboots and reports result via Router topic upgrade_notifications
-                 ↓
-            Task Manager updated (status: Done / Failed / Timeout)
+
+| Flag | Meaning |
+|------|---------|
+| `-a`, `--agents <ID> [<ID> …]` | Agents to upgrade. Without `-a` (and without `-l`) the help is printed |
+| `-l`, `--list_outdated` | List the agents older than the manager and exit; the list always comes from the master, also when run on a worker |
+| `-v`, `--version <version>` | Target version. Default: the manager's own version |
+| `-r`, `--repository <host/path>` | WPK repository. Default: `task-manager.wpk_repository`, else `packages.wazuh.com/production/<major>.x/wpk/` for the target version (`packages.wazuh.com/4.x/wpk/` for 4.x). Only that default is accepted: another repository is refused, set `task-manager.wpk_repository` to use it |
+| `-F`, `--force` | Skip the overridable version checks |
+| `--http` | Use HTTP instead of HTTPS. Accepted only when `task-manager.wpk_repository` names its scheme (`http://` or `https://`), where it changes nothing; otherwise every agent fails with error 1829 |
+| `--package_type <rpm\|deb>` | Package family for a Linux agent whose distribution does not imply one |
+| `-f`, `--file <WPK>` | Custom WPK: a bare file name, or a path inside `/var/wazuh-manager/var/upgrade/`. The file must already be there (on every cluster node); the CLI exits with an error otherwise |
+| `-x`, `--execute <installer>` | Installer inside a custom WPK. Default: `upgrade.bat` for Windows agents, `upgrade.sh` otherwise |
+| `-s`, `--silent` | Print nothing on success or per-agent failure, and no framework warning on standard error; an error that stops the command is still printed |
+| `-d`, `--debug` | Re-raise errors with a traceback |
+
+`-f` or `-x` selects the custom path, on which `-v`, `-r`, `-F`, `--http` and `--package_type` are
+ignored. Output:
+
+```text
+Upgrade tasks created for 1 agent(s).
+Note: Agents will execute upgrades autonomously. Use agent logs to track progress.
 ```
 
-### Version constraints
+Agents that cannot be upgraded are listed first, under `Agents that cannot be upgraded:`, one line per
+error as `Agent <ID>[, <ID> …] upgrade failed. Status: <error>`. The
+version rules and per-agent errors are in [Agent upgrades](../task_manager/agent-upgrades.md#version-constraints);
+building and signing a custom WPK is described in `tools/agent-upgrade/README.md`.
 
-| Condition | Behaviour |
-|-----------|-----------|
-| Agent < v3.0.0 | Rejected — minimum supported version |
-| Upgrade to v5.0.0 from < v4.14.0 | Intermediate upgrade to v4.14.0 required first |
-| Agent version ≥ manager version | Rejected unless `force_upgrade` is set |
+The command exits `0` only when every requested agent got an upgrade task; it exits `1` when any
+agent got none (each one listed as above) or on an error, so a script can trust a `0`.
 
-## Task states
+To verify the result, check the agent's version (`GET /agents?agents_list=<ID>&select=version`) once
+it reconnects, or the agent's log.
 
-| Status | Meaning |
-|--------|---------|
-| `Pending` | Task created, waiting for dispatch |
-| `In progress` | WPK transfer and installation running |
-| `Done` | Agent reported success |
-| `Failed` | Agent reported error |
-| `Timeout` | No result received within `task_timeout` (default 15 m) |
-| `Cancelled` | Task cancelled before completion |
+---
 
-## Sockets
+## Flow
 
-| Socket | Direction | Purpose |
-|--------|-----------|---------|
-| `queue/tasks/upgrade` | Inbound | Receives upgrade requests from the server API |
-| `queue/tasks/task` | Outbound | Sends task create/update commands to Task Manager |
-| `queue/sockets/ar` | Outbound | Sends WPK commands to agents via Remoted |
-| Router topic `upgrade_notifications` | Inbound | Receives agent upgrade results via Router |
+```text
+wazuh-agentd (WPK already on disk)
+    │  Unix only: "lock_restart -1" to wazuh-execd
+    │  {"command": "upgrade", "parameters": {"file": "...", "installer": "upgrade.sh"}}
+    ▼
+queue/sockets/upgrade  (Windows: in-process call)
+    ├─► verify the WPK signature against the CA store
+    ├─► uncompress, and unmerge into var/upgrade/
+    ├─► chmod 0750 the installer (Unix)
+    └─► execute it, bounded by execd.request_timeout
+            │
+            ▼
+    agent restarts as the new version
+            └─► reads var/upgrade/upgrade_result, emits it as a stateless
+                    event, and erases the file
+```
+
+The listener accepts exactly one command:
+
+| Command   | Parameters          | Purpose                                                                                            |
+| --------- | ------------------- | -------------------------------------------------------------------------------------------------- |
+| `upgrade` | `file`, `installer` | Verify the WPK signature, uncompress, unmerge into the upgrade directory and execute the installer |
+
+It is gated by the agent's `<agent-upgrade><enabled>` setting. When disabled, every command is
+answered `Upgrade module is disabled or not ready yet` (`ERROR_UPGRADES_NOT_ALLOWED`).
+
+**The outcome is reported as a stateless event, not back to the manager.** The manager stored the
+task and handed it out; it never learns what came of it. The installer writes the code to
+`upgrade_result`, and the event carries it as `data.error` with `data.message`: `0` *Upgrade was
+successful* (`status` `Done`), `1` *Upgrade failed: intermediate version required*, `2` *Upgrade
+failed* (`status` `Failed`); any other value is reported as *Upgrade failed*.
+
+On Linux and macOS the installer is `pkg_installer.sh` (source `src/init/pkg_installer.sh`). It
+installs whatever version the WPK carries: a forced upgrade to the installed version reinstalls the
+package, and one to an older version installs it (the RPM with `rpm -Uvh --replacepkgs --oldpackage`,
+the DEB with `dpkg -i`). An RPM WPK is installed only over an agent installed from the
+`wazuh-agent` RPM; on any other agent it installs nothing and the result is `2`. The installer restarts
+the agent itself unless the package's own scripts already started a new `wazuh-agentd`, judged by its
+pid and start time against the daemon that ran before the install, so the pre-upgrade daemon left
+running is never taken for the restarted one. On macOS it starts the `com.wazuh.agent` launchd job:
+with `launchctl kickstart` when the job is still loaded, as after a start the package tried failed and
+its launcher exited, and with `launchctl bootstrap` otherwise. What launchctl returned goes to
+`logs/upgrade.log`.
+
+### Sockets
+
+| Socket                  | Direction | Purpose                                                             |
+| ----------------------- | --------- | ------------------------------------------------------------------- |
+| `queue/sockets/upgrade` | Inbound   | Receives upgrade commands from the agent daemon (Linux/Unix agents) |
+
+Windows agents call the same command handler in-process instead of using a Unix domain socket.
+
+---
 
 ## Key source files
 
-| File | Purpose |
-|------|---------|
-| `manager/wm_agent_upgrade_manager.c` | Listener on `queue/tasks/upgrade`, Router subscriber |
-| `manager/wm_agent_upgrade_upgrades.c` | Thread pool, WPK transfer loop |
-| `manager/wm_agent_upgrade_tasks.c` | In-memory task tracking, Task Manager IPC |
-| `manager/wm_agent_upgrade_validate.c` | Version and eligibility checks |
-| `agent/wm_agent_upgrade_com.c` | Agent-side: open/write/close/sha1/upgrade commands |
-| `agent/wm_agent_upgrade_agent.c` | Agent-side: listener and post-reboot result reporter |
+| File                             | Purpose                                                                    |
+| -------------------------------- | -------------------------------------------------------------------------- |
+| `wm_agent_upgrade.c` / `.h`      | Module entry point: starts the listener                                    |
+| `agent/wm_agent_upgrade_agent.c` | The listener on `queue/sockets/upgrade`, and the `upgrade_result` reporting |
+| `agent/wm_agent_upgrade_com.c`   | Implementation of the `upgrade` command                                     |
+
+The `<agent-upgrade>` parser is `src/config/src/wmodules-agent-upgrade.c`.
+
+---
+
+## See Also
+
+- [Agent Upgrade Configuration](configuration.md) — this module's options
+- [Agent upgrades on the manager](../task_manager/agent-upgrades.md) — request validation, WPK resolution and task creation
+- [Agent Configuration Reference](../../configuration/agent/README.md)

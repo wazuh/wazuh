@@ -1,7 +1,6 @@
 /*
  * Wazuh DBSYNC
- * Copyright (C) 2015, Wazuh Inc.
- * June 11, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -113,6 +112,11 @@ void DBSyncImplementation::updateSnapshotData(const DBSYNC_HANDLE   handle,
     ctx->m_dbEngine->refreshTableData(json, callback, lock);
 }
 
+std::string DBSyncImplementation::recreateReason(const DBSYNC_HANDLE handle)
+{
+    return dbEngineContext(handle)->m_dbEngine->recreateReason();
+}
+
 std::shared_ptr<DBSyncImplementation::DbEngineContext> DBSyncImplementation::dbEngineContext(const DBSYNC_HANDLE handle)
 {
     std::lock_guard<std::mutex> lock{m_mutex};
@@ -153,13 +157,19 @@ TXN_HANDLE DBSyncImplementation::createTransaction(const DBSYNC_HANDLE      hand
 }
 
 void DBSyncImplementation::closeTransaction(const DBSYNC_HANDLE handle,
-                                            const TXN_HANDLE txn)
+                                            const TXN_HANDLE txn,
+                                            const bool deleteUnsynced)
 {
     const auto& ctx{ dbEngineContext(handle) };
     const auto& tnxCtx { ctx->transactionContext(txn) };
 
     std::lock_guard<std::shared_timed_mutex> lock{ ctx->m_syncMutex };
-    ctx->m_dbEngine->deleteRowsByStatusField(tnxCtx->m_tables);
+
+    if (deleteUnsynced)
+    {
+        ctx->m_dbEngine->deleteRowsByStatusField(tnxCtx->m_tables);
+    }
+
     ctx->deleteTransactionContext(txn);
 }
 

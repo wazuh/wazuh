@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 8, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -27,9 +26,7 @@
 
 #include "sysInfoInterface.h"
 
-constexpr auto primaryArraySeparator { "," };
-
-constexpr auto secondaryArraySeparator { ":" };
+constexpr auto arraySeparator { "," };
 
 class EXPORTED SysInfo: public ISysInfo
 {
@@ -46,6 +43,9 @@ class EXPORTED SysInfo: public ISysInfo
         nlohmann::json ports();
         void packages(std::function<void(nlohmann::json&)>);
         void processes(std::function<void(nlohmann::json&)>);
+#ifdef __linux__
+        void processNames(std::function<void(const ProcessNames&)> callback) override;
+#endif
         nlohmann::json hotfixes();
         nlohmann::json groups();
         nlohmann::json users();

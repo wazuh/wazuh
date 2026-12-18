@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 #
 # This program is free software; you can redistribute it and/or modify it under
 # the terms of the GNU General Public License (version 2) as published by the
@@ -10,8 +10,6 @@ if(${TARGET} STREQUAL "manager")
   add_subdirectory(database)
   add_subdirectory(scheduling)
   add_subdirectory(vulnerability_detection)
-  add_subdirectory(task_manager)
-  add_subdirectory(agent_upgrade)
   add_subdirectory(wmodules)
 endif()
 
@@ -38,7 +36,7 @@ if(${TARGET} STREQUAL "winagent")
   add_subdirectory(agent_upgrade)
 endif()
 
-if(${TARGET} STREQUAL "manager")
+if(${TARGET} STREQUAL "manager" OR ${TARGET} STREQUAL "agent")
   add_subdirectory(control)
 endif()
 

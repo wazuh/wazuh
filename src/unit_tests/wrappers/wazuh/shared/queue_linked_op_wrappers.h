@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,6 +14,4 @@
 #include "shared.h"
 
 w_linked_queue_node_t* __wrap_linked_queue_push_ex(w_linked_queue_t* queue, void* data);
-
-void* __wrap_linked_queue_pop_ex(w_linked_queue_t* queue);
 #endif

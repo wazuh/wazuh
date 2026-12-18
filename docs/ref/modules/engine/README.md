@@ -4,14 +4,58 @@
 > This documentation uses the term “engine” to refer to the decoding and enrichment engine;
 > this is the `wazuh-manager-analysisd` daemon.
 
+>[!IMPORTANT]
+> The engine (`src/engine/`, including the standalone bundle, the `wazuh-internal-tools` package and the
+> `engine-suite`/`engine-metrics` tools) is licensed under the GNU Affero General Public License, version 3 or
+> (at your option) any later version — see `src/engine/COPYING-engine` and `src/engine/LICENSE-engine`. The shared
+> libraries it links with the rest of the manager (`src/shared_modules/utils`, `manager_config`, `keystore`,
+> `common`, `indexer_client`, `content_manager` and the `http-request` submodule) are dual-licensed
+> `GPL-2.0-only OR AGPL-3.0-or-later`; the rest of the manager is GPLv2.
+
 ## Introduction
 The engine is responsible for transforming raw data into standardized schema documents, enriching it with threat
-intelligence, and forwarding it to designated destinations (`wazuh-indexer`).
+intelligence, and forwarding it to its destinations (`wazuh-indexer`, or a local file).
+
+## Event ingestion identity
+
+`POST /events/enriched` on `engine-ingest-http.sock` requires exactly one canonical
+`X-Wazuh-Agent-Id`, supplied by the local producer. The H-line `/wazuh/agent/id` must be a string
+with that value, and every member along its path must occur exactly once. Literal `wazuh.agent`
+and `wazuh.agent.id` members at the root, and `agent.id` under `wazuh`, are rejected after name
+decoding, regardless of their values: these dotted names resolve to the same indexed identity path.
+Names with trailing dots along this path (including `wazuh.`, `agent.`, `id.` and dotted aliases
+with trailing dots) are rejected as well. So is any other dotted member name the indexer would
+expand into `wazuh.*`: a root member whose first segment is `wazuh` (`wazuh.cluster.name`) and any
+dotted name inside the root `wazuh` object, at any depth. Dotted names elsewhere remain accepted.
+Violations return 400 before enqueueing. The cache validates once per distinct (id, exact header bytes) pair.
+
+A producer may also send one `X-Wazuh-Agent-Metadata` header: a JSON object with the agent's `name` and
+`groups` as its own registry holds them. `wazuh.agent.name` and `wazuh.agent.groups` of the events are then
+that object's members, and a member it lacks is removed, whatever the H line states. remoted sends it for
+every batch a 5.x agent posts, so those two fields are the manager's; `wazuh.agent.version` and
+`wazuh.agent.host.*` remain as the agent reported them. See
+[which fields the manager vouches for](../remoted/event-protocol.md#which-fields-the-manager-vouches-for).
+
+Of an accepted H line, only the objects `wazuh.agent` and `wazuh.cluster` reach the events, whole. Every other
+member of the root or of `wazuh` is dropped (as is a `wazuh.cluster` that is not an object), counted in
+`agent.cache.dropped.members` and reported in a warning at most once every 90 seconds; the batch is processed.
+A header can therefore not set the fields the engine sets on an event, such as `wazuh.protocol.queue` or
+`wazuh.integration.category`.
+
+The socket is `0660 wazuh-manager`; the engine performs no peer-credential or JWT verification.
+Processes allowed to write to it are trusted to author the carrier from authenticated or server-side
+identity. External local writers must add the header; the H line is never an identity fallback.
+The agent-facing HTTPS protocol is unchanged: remoted verifies the JWT and writes the carrier.
+The tester's separate `agent_metadata` path does not enforce this ingestion contract.
+See the [events specification](spec-events.yaml) for canonical ids, error cases and both content types.
 
 ## Data flow
 
-Events are received from `wazuh-manager-remoted`, which is responsible for receiving events from the agents.
+Events are received from `wazuh-manager-remoted`, which is responsible for receiving events from the agents, and
+from the vulnerability scanner of `wazuh-manager-modulesd`, both over the engine's ingest socket
+`/var/wazuh-manager/queue/sockets/engine-ingest-http.sock` (`POST /events/enriched`).
 The data flow begins when an event enters the orchestrator and continues until it is processed by the security policy.
+The API parser assigns each event a reception timestamp before enqueueing it; the router worker formats that timestamp into `@timestamp` and generates `wazuh.event.id` before policy processing.
 Below is a high-level flowchart illustrating this process.
 
 
@@ -68,7 +112,7 @@ Each event travels through the following ordered stages inside a policy:
 1. **Pre-filter** *(optional)*: Evaluated before decoding. If configured, events that do not satisfy the filter
    conditions are discarded immediately, avoiding unnecessary decoding work. If no pre-filter is configured,
    all events proceed to the decoding stage unconditionally.
-2. **Decoders**: Normalize and extract fields from the raw event, mapping them to the [Wazuh Common Schema](#).
+2. **Decoders**: Normalize and extract fields from the raw event, mapping them to the [Wazuh Common Schema](../../glossary.md).
    This stage is mandatory — every event must traverse the decoder tree.
 3. **Enrichment** *(optional)*: Plugins that augment the normalized event with additional context after decoding.
    Built-in plugins include GeoIP geolocation and Indicator of Compromise (IOC) matching. Enrichment can be
@@ -76,14 +120,15 @@ Each event travels through the following ordered stages inside a policy:
 4. **Post-filter** *(optional)*: Evaluated after enrichment (or after decoding if enrichment is disabled).
    If configured, events that do not satisfy the filter conditions are discarded before reaching the outputs.
    If no post-filter is configured, all events are forwarded unconditionally.
-5. **Outputs**: Send the final processed events to configured destinations, such as `wazuh-indexer` or other
-   downstream components.
+5. **Outputs**: Send the final processed events to their configured destinations: `wazuh-indexer` or a local file.
 
 
 ### Event format
 
 The following examples illustrate how the Engine transforms a raw log into a fully structured and enriched event.
-The raw log is collected by the agent and forwarded to `wazuh-manager-remoted` with added agent and cluster metadata.
+The raw log is collected by the agent and forwarded to `wazuh-manager-remoted`, which adds the agent and cluster
+metadata; on a manager the engine then overwrites `wazuh.cluster.name` and `wazuh.cluster.node` with the `name` and
+`node_name` of its own `<cluster>` section.
 The Engine then decodes, normalizes, and enriches it into the final schema-conformant JSON document.
 
 Event collected on agent:
@@ -124,13 +169,14 @@ Input event example:
     }
   },
   "event": {
-    "original": "{\"version\":\"1.100000\",\"account_id\":\"123456789023\",\"region\":\"us-east-1\",\"vpc_id\":\"vpc-0000000\",\"query_timestamp\":\"2025-12-11T22:22:22Z\",\"query_name\":\"amazonlinux-2-repos-us-east-1.s3.dualstack.us-east-1.amazonaws.com.\",\"query_type\":\"AAAA\",\"query_class\":\"IN\",\"rcode\":\"NOERROR\",\"answers\":[{\"Rdata\":\"s3-r-w.dualstack.us-east-1.amazonaws.com.\",\"Type\":\"CNAME\",\"Class\":\"IN\"},{\"Rdata\":\"2a02:cf40:add:4444:9191:a9a9:aaaa:cccc\",\"Type\":\"AAAA\",\"Class\":\"IN\"}],\"srcaddr\":\"8.8.8.8\",\"srcport\":\"8010\",\"transport\":\"UDP\",\"srcids\":{}}",
+    "original": "{\"version\":\"1.100000\",\"account_id\":\"123456789023\",\"region\":\"us-east-1\",\"vpc_id\":\"vpc-0000000\",\"query_timestamp\":\"2025-12-11T22:22:22Z\",\"query_name\":\"amazonlinux-2-repos-us-east-1.s3.dualstack.us-east-1.amazonaws.com.\",\"query_type\":\"AAAA\",\"query_class\":\"IN\",\"rcode\":\"NOERROR\",\"answers\":[{\"Rdata\":\"s3-r-w.dualstack.us-east-1.amazonaws.com.\",\"Type\":\"CNAME\",\"Class\":\"IN\"},{\"Rdata\":\"2a02:cf40:add:4444:9191:a9a9:aaaa:cccc\",\"Type\":\"AAAA\",\"Class\":\"IN\"}],\"srcaddr\":\"8.8.8.8\",\"srcport\":\"8010\",\"transport\":\"UDP\",\"srcids\":{}}"
   }
 }
 
 ```
 
-Processed event:
+Processed event (the router adds `@timestamp` and `wazuh.event.id`, a random UUID that every output of the event
+carries, and the same id is written to the raw-event copy when raw indexing is enabled):
 ```json
 {
   "wazuh": {
@@ -160,6 +206,9 @@ Processed event:
       "name": "wazuh",
       "node": "node01"
     },
+    "event": {
+      "id": "0b9d5e4c-7f3a-4c1e-9a52-3e8f6d2b1a47"
+    },
     "integration": {
       "category": "cloud-services",
       "name": "aws",
@@ -175,7 +224,7 @@ Processed event:
       "enrichments": [
         {
           "indicator": {
-            "confidence": 100,
+            "confidence": "100",
             "feed": {
               "name": "dyingbreeds_"
             },
@@ -220,7 +269,7 @@ Processed event:
     ],
     "outcome": "success"
   },
-  "@timestamp": "2026-04-14T19:29:51.105Z",
+  "@timestamp": "2026-04-14T19:29:51.105000000Z",
   "cloud": {
     "provider": "aws",
     "account": {
@@ -258,24 +307,21 @@ Processed event:
     "ip": "8.8.8.8",
     "port": 8010,
     "as": {
-      "number": 55990,
+      "number": 15169,
       "organization": {
-        "name": "Huawei Cloud Service data center"
+        "name": "Google LLC"
       }
     },
     "geo": {
-      "city_name": "Shanghai",
-      "continent_code": "AS",
-      "continent_name": "Asia",
-      "country_iso_code": "CN",
-      "country_name": "China",
+      "continent_code": "NA",
+      "continent_name": "North America",
+      "country_iso_code": "US",
+      "country_name": "United States",
       "location": {
-        "lat": 31.2222,
-        "lon": 121.4581
+        "lat": 37.751,
+        "lon": -97.822
       },
-      "timezone": "Asia/Shanghai",
-      "region_iso_code": "SH",
-      "region_name": "Shanghai"
+      "timezone": "America/Chicago"
     }
   },
   "related": {
@@ -289,6 +335,13 @@ Processed event:
 }
 
 ```
+
+> [!NOTE]
+> This output needs the standard policy's `aws` integration to be **enabled**. Most standard integrations,
+> `aws` among them, ship disabled, and the policy build skips a disabled integration's decoders, so with the
+> shipped content the same input (for example sent through `/logtest`) comes out unclassified. Enable the
+> integration in the Wazuh dashboard first; see
+> [Enable the integration's ruleset first](../integrations/README.md#enable-the-integrations-ruleset-first).
 
 ### Policy processing
 
@@ -360,9 +413,10 @@ postFilter -->|pass| outputs
 postFilter -->|discard| discardPost
 ```
 
-Wazuh ships with a predefined **standard** policy that covers all supported log sources and enables all its
-components to work out of the box. It includes pre-configured decoders, enrichments, and outputs for every
-Wazuh-supported integration.
+Wazuh ships with a predefined **standard** policy, synchronized from `wazuh-indexer`, that covers all supported log
+sources: it holds the decoders of every Wazuh-supported integration (most of them ship disabled, see the note under
+[Event format](#event-format)) and the list of enrichments to apply. Outputs are not part of the policy: they come
+from the manager's local output files (see [Output process](#output-process)).
 
 Each log source has its own format and transport specifics. The standard policy encapsulates those details,
 allowing users to focus on their own integrations and rules without dealing with the underlying log transport
@@ -521,7 +575,7 @@ This behavior depends on the policy configuration:
 This makes the discarded-events decision part of pre-enrichment, before any configured enrichment is evaluated.
 
 > [!NOTE]
-> See the [helper functions reference](ref-helper-functions.md#discard_events) for the condition used to determine whether discarded events should continue in the pipeline.
+> See the [helper functions reference](ref-helper-functions.md#discard_event) for the condition used to determine whether discarded events should continue in the pipeline.
 
 ```mermaid
 flowchart TD
@@ -551,11 +605,13 @@ Temporary variables are fields whose names start with `_` (e.g., `_raw_message`,
 a scratch space that decoders can write to and read from as an event travels through the decoder tree, enabling
 intermediate values to be shared across decoders during processing.
 
-Once the decoding stage is complete, temporary variables have served their purpose and must be removed. This
-cleanup step is **mandatory** and always runs at the end of pre-enrichment — it is not configurable by the user.
+Once the decoding stage is complete, temporary variables have served their purpose and are removed at the end of
+pre-enrichment: every root key of the event whose name starts with `_` is deleted. The cleanup is controlled by the
+policy's `cleanup_decoder_variables` flag, which defaults to `true`; with `false` the step is skipped and the
+temporary variables reach the enrichment and output stages.
 
-After cleanup, every field present in the event is guaranteed to belong to the WCS. This invariant is what
-allows the event to be correctly indexed in the Wazuh Indexer, since only schema-conformant fields are accepted.
+After cleanup, every field present in the event belongs to the WCS. This invariant is what allows the event to be
+correctly indexed in the Wazuh Indexer, since only schema-conformant fields are accepted.
 
 #### Enrichment
 
@@ -684,22 +740,24 @@ Depending on the observed field and the configured IOC types, this enrichment ma
 
 In particular, network IOC matching is not limited to plain IP values. For connection-based enrichment, the observed value is built from the relevant event fields as a connection key, typically combining IP address and port.
 
-If a match is found, the event is enriched with threat-related context associated with the matched indicator.
-
-Conceptually:
+If a match is found, one entry is appended to the `wazuh.threat.enrichments` array for each matched
+indicator document. The entry carries that document under `indicator` (always an object) and, under
+`matched.field`, the event field the value was read from — for a connection match, both fields,
+comma-separated. When several threat-intelligence documents share the same value (the same hash,
+URL or `ip:port` from different feeds), the IOC database keeps them all under that key and the match
+appends one entry per document, each with the same `matched.field`. A numeric `indicator.confidence`
+is written as a string, because the schema maps it as a keyword. For example (the `indicator`
+content is the document stored for that IOC; its shape is shown only as a placeholder):
 
 ```json
 {
   "wazuh": {
     "threat": {
-      "indicator": {
-        "type": "ipv4-addr",
-        "ip": "203.0.113.10"
-      },
       "enrichments": [
         {
+          "indicator": { "...": "stored IOC document" },
           "matched": {
-            "field": "destination.ip"
+            "field": "destination.ip, destination.port"
           }
         }
       ]
@@ -787,22 +845,26 @@ Once an event has completed the full processing pipeline — decoding, optional 
 it is forwarded to the **output stage**. Outputs are responsible for delivering the decoded event to one or more
 configured destinations, such as the Wazuh Indexer or a local file.
 
-Unlike decoders and enrichment assets, which are downloaded from the content distribution infrastructure,
+Unlike decoders, filters, integrations and KVDBs, which are synchronized from `wazuh-indexer`,
 **outputs are bundled with the `wazuh-manager` installation** and stored locally on the manager host. They do not
 originate from the Wazuh Indexer.
 
 #### Output directory structure
 
-Outputs are stored under `/var/wazuh-manager/etc/outputs/` and organized by space name:
+Outputs are stored under `/etc/wazuh-manager/outputs/` and organized by space name:
 
 ```
-/var/wazuh-manager/etc/outputs/
+/etc/wazuh-manager/outputs/
 ├── default/                          # Fallback outputs, applied to all spaces unless overridden
 │   ├── indexer.yml                   # Sends decoded events to the Wazuh Indexer (enabled)
 │   └── file-output-integrations.yml  # Writes decoded events to a local file (disabled)
 ├── standard/                         # (Optional) Outputs specific to the standard space
 └── custom/                           # (Optional) Outputs specific to the custom space
 ```
+
+`default/` is required. An optional folder, once created, must hold at least one valid output file: every folder
+under `outputs/` is checked before a start, and an empty one refuses it (see
+[the rules for output files](ref-output.md)).
 
 When building the output stage for a given security policy, the engine looks for a folder whose name matches the
 policy's space (e.g., `standard` or `custom`). If that folder exists, only its outputs are loaded for that policy.
@@ -861,7 +923,7 @@ outputs:
         - wazuh-indexer:
             index: "wazuh-events-v5-unclassified"
 
-    - check: string_not_equal($wazuh.integration.category, "unclassified")
+    - check: string_ne($wazuh.integration.category, "unclassified")
       then:
         - wazuh-indexer:
             index: "wazuh-events-v5-${wazuh.integration.category}"
@@ -872,12 +934,21 @@ The routing logic uses a `first_of` block that evaluates two conditions in order
 1. If `index_unclassified_events` returns `true` — meaning the policy has unclassified-events indexing enabled
    **and** `wazuh.integration.category` equals `"unclassified"` — the event is sent to
    `wazuh-events-v5-unclassified`.
-2. If `string_not_equal` succeeds — meaning the category is not `"unclassified"` — the event is classified
+2. If `string_ne` succeeds — meaning the category is not `"unclassified"` — the event is classified
    and sent to the data stream corresponding to its integration category:
    `wazuh-events-v5-${wazuh.integration.category}`.
 
 If neither condition matches — the event is unclassified but the policy has unclassified-events indexing
 disabled — no output is selected and the event is **not indexed**.
+
+The engine does not log these drops. Every unclassified event of production traffic, indexed or not, is counted
+in the [`space.<space>.events.unclassified`](#spacespaceeventsunclassified) metric (policies built in test mode do not
+move it). When the manager has indexer hosts configured, the master node collects the engine metrics of its own node
+and of its connected workers at startup and then every `intervals.master.metrics_frequency` seconds of the cluster's
+built-in `cluster.json` (600 by default and at least; `0` disables the collection) and indexes them into `wazuh-metrics-normalization` (a node that cannot be reached in a
+cycle is skipped until the next one); the Wazuh dashboard shows this one in the **Unclassified events** panel of
+**Server statistics → Normalization** and **Server statistics → Per-Space Metrics**. Without that publication the
+counter is still available from the engine's metrics, but the dashboard is not updated.
 
 ```mermaid
 flowchart TD
@@ -889,7 +960,7 @@ classDef skip fill:#9e9e9e,stroke-width:1px,color:#fff
 
 start["Output stage (indexer.yml)"]:::cond
 check1["index_unclassified_events($wazuh.integration.category)"]:::cond
-check2["string_not_equal($wazuh.integration.category, 'unclassified')"]:::cond
+check2["string_ne($wazuh.integration.category, 'unclassified')"]:::cond
 unclassified["wazuh-events-v5-unclassified"]:::yes
 classified["wazuh-events-v5-${wazuh.integration.category}"]:::alt
 dropped["Event not indexed"]:::skip
@@ -900,6 +971,60 @@ check1 -->|"false"| check2
 check2 -->|"true: category ≠ unclassified"| classified
 check2 -->|"false: category == unclassified, indexing disabled"| dropped
 ```
+
+#### Delivery to `wazuh-indexer`
+
+The `wazuh-indexer` outputs, and the raw events when `index_raw_events` is on, are written through the engine's
+indexer client, the same `analysisd` client the engine reads its content and remote configuration with, so the engine
+holds one connection to the indexer and an outage logs one line. Writes use two buckets of that client:
+
+| Bucket | Carries | Weight |
+|:--|:--|:--:|
+| `events` | Events of the `wazuh-indexer` output stage | 2 |
+| `raw` | Raw events (`wazuh-events-raw-v5`, see `index_raw_events`) | 1 |
+
+Both buckets have the same policy: unlimited retry of retryable failures, `DropNewest` when the quota is full (the
+router is never slowed down), and a resend of every `_bulk` the indexer may have applied: one answered 500, 502, 503 or
+504 is resent with backoff, and one whose answer is larger than `analysisd.indexer_client_max_response_bytes` is split in
+halves and resent (an event whose own answer is still too large fails and is counted as dropped). The weights set
+the share of the transport when both buckets compete.
+
+A `_bulk` the indexer accepts is read item by item:
+
+| Item answer | What happens to the event |
+|:--|:--|
+| `created` | Indexed |
+| `409` `version_conflict_engine_exception` | Already indexed by an earlier send of the same `_bulk`: resolved as indexed and counted in [`indexer.events.deduplicated`](#indexereventsdeduplicated) |
+| `429`, a `5xx` of the item, `cluster_block_exception` or `es_rejected_execution_exception` | Put back and resent with backoff, with the same `_id`, without a limit of attempts (the retry delay is capped by `analysisd.indexer_max_retry_delay`); each requeue is counted in [`indexer.events.requeued`](#indexereventsrequeued). While the rejections last the bucket fills up, and the new events it refuses are counted in `indexer.events.dropped` |
+| Any other item error (a mapping rejection, a missing index) | Fails for that event only; not retried, and counted in `indexer.events.dropped` (in the bucket metrics, under `failed.item_permanent`) |
+
+A `2xx` answer that cannot be read item by item (a body that is not JSON, or with a different number of items than the
+`_bulk` had) is treated as a failed delivery: the whole `_bulk` is resent with backoff. The same happens when the
+request times out or the connection drops, also if the indexer finishes applying the `_bulk` afterwards.
+
+When a `_bulk` or an item is resent, each event keeps its `_id`, so what the indexer had already applied comes back as
+`409` and is counted as deduplicated instead of being indexed twice. The `_id` is unique within one backing index of the
+data stream: a resend that crosses a rollover can still index the event a second time.
+
+The indexer client does not log one line per rejected item. It reports them in its periodic summary per bucket
+(`Indexer client bucket 'analysisd/events' in the last ...`), with the retries by cause; the earlier connector's lines
+`Indexer rejected <n> document(s) in this batch ...; requeued for retry` and `... could not be classified ...` are no
+longer written. A bulk leaves when its payload reaches
+`analysisd.indexer_bulk_max_bytes` or its oldest event reaches `analysisd.indexer_flush_interval`; there is no limit
+on the number of events in a bulk.
+
+When the engine stops it does not wait for the indexer: within about 3 s it closes the writes and discards every event
+still queued or waiting for a retry, as the earlier connector did. Those events are not counted in
+`indexer.events.dropped` (see [its definition](#indexereventsdropped)), but the log reports them: the indexer
+client's last summary at stop includes the engine's buckets, with the discarded events under the `shutdown` cause
+and in the `dropped` total.
+
+In test mode (the tester: `POST /logtest` and `POST /_internal/tester/run/post`) the `wazuh-indexer` output validates its index name as usual but does
+not index the event; the trace reports it as skipped.
+
+The settings (quotas, bulk size, retry cap and the indexer client's own keys) are in
+[Indexer connector settings](configuration.md#indexer-connector-settings) and
+[Indexer client settings](configuration.md#indexer-client-settings); the metrics in [Indexer metrics](#indexer-metrics).
 
 
 ## Schema
@@ -937,9 +1062,10 @@ For example, a network event log structured according to the schema might look l
 
 ### Configuration
 The schema configuration for the engine follows a structured format where each field is defined.
-It's called the Wazuh Common Schema (WCS) and it's fetched (synched) from the wazuh indexer repository
-([original yaml source](https://raw.githubusercontent.com/wazuh/wazuh-indexer-plugins/refs/heads/main/wcs/stateless/events/main/docs/wcs_flat.yml)).
-It's not inteded to be modified by the user and it consists of a JSON object with the following key elements:
+It's called the Wazuh Common Schema (WCS): `make deps` downloads its flat definition (`wcs_flat.yml`) from the
+`wazuh-indexer-plugins` repository, and the installer generates the engine schema from it with `engine-schema` and
+stores it as `schema/engine-schema/0` in the engine store. It is not intended to be modified by the user and it
+consists of a JSON object with the following key elements:
 
 - Fields Definition:
   - The fields object contains a list of field names as keys.
@@ -951,7 +1077,7 @@ It's not inteded to be modified by the user and it consists of a JSON object wit
   "name": "schema/engine-schema/0",
   "fields": {
     "@timestamp": {
-      "type": "date"
+      "type": "date_nanos"
     },
     "agent.build.original": {
       "type": "keyword"
@@ -981,6 +1107,14 @@ It's not inteded to be modified by the user and it consists of a JSON object wit
   - The schema ensures that data displayed in dashboards follows a consistent structure.
   - This enables seamless aggregation, filtering, and visualization by maintaining a predictable and normalized data format.
 
+### Date range of `date_nanos` fields
+
+A `date_nanos` field only stores dates from `1970-01-01T00:00:00Z` to `2262-04-11T23:47:16.854775807Z`. The engine
+rejects a date outside that range when a map operation copies a `date` value (for example a reference to a `date`
+field) into a `date_nanos` field. A date parsed into one, by `parse_date` or a decoder's parse expression, is written
+as parsed and is not checked against that range yet (nor is a copy between two `date_nanos` fields), so the indexer
+rejects that document. The date parser itself only writes dates in the years 0000 to 9999 and fails outside them.
+
 ## Content Management: Managing the Engine's processing
 
 Although the Engine stores all assets and policy configurations locally for runtime execution, **the source of truth
@@ -1003,9 +1137,35 @@ two-step process for each:
 2. **Content fetch**: If the hashes differ, CMSync downloads the full content for that space from the Wazuh
    Indexer and applies it to the Engine's local store. The Engine then rebuilds the affected operational graphs.
 
+Both steps run against a **Point-in-Time snapshot** of the indexer, and the CTI consumer that publishes the
+content is verified as `ready` from inside that same snapshot. A consumer that is mid-update therefore cannot
+have half-written content read as if it were complete; the cycle is deferred instead and retried shortly
+after (`analysisd.content_consumer_retry_interval`), rather than waiting for the next full
+`analysisd.cm_sync_interval` tick.
+
+A synchronization can also be triggered out of band with `POST /content/ruleset/update`. It returns as soon as
+the request is queued — progress is read from `GET /status` — and a space whose hash has not moved still costs
+only the hash comparison.
+
+While the indexer has no policy for a space, the cycle logs it once: `WARNING` if the Engine still serves a route for
+that space (its content is kept until the space is published again), `INFO` if the space was never deployed (a fresh
+install whose indexer is still loading its content). The next cycles log the absence at `DEBUG`, and the space
+appearing again at `INFO`. A cycle that cannot reach the indexer logs its attempts and a `WARNING` and keeps the
+deployed route. While every space has a route, or a policy disabled on purpose, the next cycle runs at the regular
+interval (`analysisd.cm_sync_interval`); while a space has neither, the cycles run every
+`analysisd.cm_sync_retry_interval` seconds instead, announced once at `INFO` as
+`[CMSync] A content space has no route yet, retrying every <n> seconds until it loads`
+(see [Synchronization](configuration.md#synchronization)). When the indexer is reachable again the space logs
+`Space '<name>' is back in sync with wazuh-indexer` at `INFO` if its content did not change, or the usual
+`Successfully synchronized` line if it did.
+
+A download the indexer can only answer in part, typically because a node holding some of the content is stopping
+during it, counts as a failed attempt in the same way: the space content is never imported incomplete, and the
+deployed route is kept (see [Synchronization failures](configuration.md#synchronization-failures)).
+
 The content synchronized per space includes:
 
-- **Policy configuration** — List of integration (order by priority of evaluation) and policy-level settings
+- **Policy configuration** — the list of integrations, in evaluation order, and the policy-level settings
 - **Integrations** — integration manifests grouping the assets for each log source
 - **Decoders** — normalization and field-extraction assets
 - **Filters** — pre-filter and post-filter assets
@@ -1036,6 +1196,69 @@ subsequent synchronization cycles run periodically to keep the local state up to
 
 When both spaces are available and synchronized, the Engine processes all incoming events through each active
 operational graph.
+
+### Where content is validated
+
+Editing and validation happen in two different places, by design. The Wazuh Indexer keeps user content in an
+editable draft that accepts content which would not build yet, so a user can work in steps. The Engine checks
+that content once, as a whole, when the user promotes it: the Wazuh Indexer sends the full policy to
+`POST /content/validate/policy` (see the [Public API Reference](public-api-reference.md)), and the Engine
+imports it into a temporary namespace and, when the policy lists at least one integration, builds it exactly as
+it would run. A promotion succeeds only if that build does; a policy with no integrations is imported but not
+built. Nothing is checked earlier, so a mistake made while editing the draft surfaces only at promotion.
+
+The checks that most often refuse a promotion, with the error the Engine returns (all but the first come from
+building the policy, so the Engine returns them prefixed with `Failed to create the testing environment: `):
+
+| Cause | Error |
+|-------|-------|
+| Two assets of the same type and name in the space (for example, a second root decoder created with the name of an existing one) | `Failed to import namespace '<namespace>': Resource with name '<name>' and type '<type>' already exists` |
+| The same decoder listed by two integrations | `Decoder '<name>' [id: '<id>'] from integration '<integration>' [id: '<id>'] was already defined by another integration` |
+| The policy has no root decoder | `Missing root decoder` |
+| No enabled integration contributes a decoder | `Policy must have at least a decoders` |
+| The root decoder is disabled, or not part of any enabled integration | `The root decoder '<name>' [id: '<id>'] is disabled; enable it before using this policy`, or `... is required by the policy decoders but is not part of its enabled content ...` |
+
+`<namespace>` is the temporary namespace of that one validation request, not a space the user created:
+`logtest_<hex>` with `load_in_tester: true`, `tmp_policy_validate_<hex>` otherwise. With `load_in_tester: true`
+and a policy that is enabled and has integrations, it becomes the namespace of the tester session named after
+the space (a disabled policy, or one with no integrations, removes that session instead), and only such
+a tester-created namespace is ever deleted when that session is replaced or removed (`DELETE /logtest`): a
+session attached to any other namespace, such as a synchronized `cmsync_<space>_<hex>` one, is refused with 400
+instead, so a test call can never delete content a route runs.
+
+> [!WARNING]
+> **A test build is a real build, outputs included.** Only the Engine's default outputs are left out of a test
+> build; the outputs a validated policy lists in `policy.outputs` are built like any other asset:
+>
+> - every event run against the session (`POST /logtest`, or a tester run on the internal API) is delivered
+>   through them — a file output appends a line to its channel; an indexer output is the exception: it validates
+>   its index name and writes nothing (the trace reports it as skipped). A file output creates its channel (directory `logs/<space>-<channel>/`, store entry
+>   `data/store/streamlog/<space>-<channel>/`, an open file in `wazuh-manager-analysisd`) on the session's
+>   first event, and none of this is removed with the session or its namespace (the file stays open until the
+>   manager restarts). `<space>` is the caller's `space` value, so a session named after a production space
+>   writes into that space's channels;
+> - building the policy only to validate it (`load_in_tester: false`) checks a file output's channel name but
+>   creates nothing.
+>
+> A test run returns the output event in a response format that nests far less deep than the parsers
+> accept (about 30 levels of objects and arrays). An event deeper than that is still processed, but the run
+> answers a request error whose message starts `The output event cannot be shown in the response`, instead of
+> the event.
+>
+> The policies the Wazuh Indexer sends carry no `outputs`, so the dashboard's logtest writes nothing. When you
+> call the API by hand, leave `policy.outputs` empty. The Wazuh dashboard's logtest runs on the engine bundled
+> with wazuh-indexer, not on this manager's engine, against the session wazuh-indexer creates for each space:
+> it is named after the space (`standard`, for example) and described as `wazuh-indexer auto created session`.
+> On the manager socket the `test` space used by the [Public API Reference](public-api-reference.md) examples is
+> an ordinary session name. Only when you call the engine inside wazuh-indexer does loading or deleting a space
+> name wazuh-indexer uses (such as `standard`) replace the session the dashboard's logtest runs against; use a
+> name of your own there. For the same reason, changes to this manager's engine API reach dashboard users only
+> through the wazuh-indexer package.
+
+Because promotion builds the whole space whenever its policy lists integrations, removing content by promoting
+an incomplete space is refused by the same checks. To stop using a space's content, disable the space's policy
+in the Wazuh Indexer instead (a policy with no integrations or no root decoder is treated the same way): on its next synchronization cycle CMSync removes the space's route and namespace and logs
+`Policy for space '<space>' is disabled in indexer or has nothing to build (no integrations or no root decoder), removing route and namespace`.
 
 ## Assets
 
@@ -1096,10 +1319,22 @@ classDef AttributesClass min-width: 200px
 Attributes are configuration details and metadata about the asset. Every asset shares the following common attributes:
 
 - **`name`**: Uniquely identifies the asset using the pattern `<asset_type>/<name>/<version>` (e.g. `decoder/aws-cloudtrail/0`).
-- **`id`**: A UUIDv4 string that uniquely identifies the asset across the system.
+  The name is unique **per type within one space**: the Standard and Custom spaces may each hold an asset
+  with the same name, but one space cannot hold two. The Engine enforces this when it imports the space,
+  not when the asset is created in the Wazuh Indexer — see
+  [Where content is validated](#where-content-is-validated).
+- **`id`**: A string that uniquely identifies the asset across the system. It is opaque to the Engine:
+  any UUID version or other format is accepted, and one is generated (UUIDv4) when the asset does not carry it.
+  The only constraints are that it must be non-empty, at most 256 characters long and free of control
+  characters. Identifiers are never normalized: they are compared byte by byte, so two identifiers that
+  only differ in case are distinct.
 - **`enabled`**: Boolean flag. Disabled assets are ignored when building the policy operational graph.
-- **`metadata`**: Descriptive information about the asset. Common sub-fields include `module`, `title`, `description`,
-  `compatibility`, `versions`, `author`, and `references`.
+  The policy's root decoder is the one exception: because it anchors the whole decoder tree, the build
+  fails with an explicit error if it is disabled, belongs only to disabled integrations, or is not
+  referenced by any integration of the policy.
+- **`metadata`**: Descriptive information about the asset. The accepted sub-fields depend on the asset type (see
+  [Decoders](#decoders), [Outputs](#outputs) and [Filters](#filters)). The Engine does not use it: it is not
+  stored with the asset and plays no part in building or running it.
 - **`parents`**: Lists the parent asset names that define the asset's position in the asset graph.
   The traversal behavior depends on the asset type.
 - **`definitions`**: Build-time typed macros. Each definition is a named value substituted wherever it is referenced in
@@ -1111,7 +1346,8 @@ Filters have one additional attribute:
   Accepted values are `pre-filter` (evaluated before decoding) and `post-filter` (evaluated after enrichment).
 
 ### Stages
-The stages define the operation chain and flow the asset performs on events. Each stage is executed in the order of definition:
+The stages define the operation chain and flow the asset performs on events. The Engine runs them in a fixed order
+(for a decoder: `check`, `parse|<field>`, `normalize`), whatever order the asset document lists them in:
 
 
 ```mermaid
@@ -1159,7 +1395,9 @@ successState:::stateSuccessClass
 stage_4 --->|success| successState
 ```
 
-When a stage is executed, it can either fail or succeed. Each stage is executed sequentially only if the previous one succeeded. If any stage fails, the asset is considered to have failed for that event.
+When a stage is executed, it can either fail or succeed. Each stage is executed only if the previous one succeeded.
+`check` and `parse|<field>` decide the asset's result: if either fails, the asset fails for that event. The
+stages after them (`normalize`, `outputs`) never make the asset fail.
 
 The available stages are:
 
@@ -1169,7 +1407,7 @@ The available stages are:
 - A **conditional expression** string using `$field` references, helper calls, and logical/comparison operators (`AND`, `OR`, `NOT`, `==`, `!=`, etc.)
 - A **checklist**: an ordered array of single-pair objects `{field: condition}`, where all conditions must pass in order.
 
-*Available in*: decoders (top-level), filters, and inside `normalize` blocks.
+*Available in*: decoders (top-level), filters, inside `normalize` blocks, and in the `first_of` branches of outputs.
 
 ---
 
@@ -1187,13 +1425,19 @@ The key syntax is `parse|<source_field>: [<expr1>, <expr2>, ...]`.
 - **`parse|<field>`** *(optional)*: Parse step within the block.
 - **`map`** *(optional)*: Array of field assignments in the form `{target_field: value_or_expression}`. Maps and transforms values into the event.
 
+Within a block the sub-stages run in this order (`check`, then `parse|<field>`, then `map`): the Engine stores the block
+in that order whatever order it was written in, and drops any other key. A block can hold at most one
+`parse|<field>`; a second one is refused when the decoder is imported
+(`Decoder normalize block contains multiple parse| keys (<n>). Only one is allowed`), as a second top-level
+`parse|<field>` is.
+
 *Available in*: decoders.
 
 ---
 
 **`outputs`** — An array of output operations that deliver the event to external destinations. Each element in the array can be:
 - A **direct output operation** (e.g. `wazuh-indexer:`, `file:`), executed unconditionally.
-- A **`first_of`** block: an ordered list of branches, each with an optional `check` condition and a `then` list of output operations. The first branch whose `check` passes executes its `then` and the remaining branches are skipped.
+- A **`first_of`** block: an ordered list of branches, each with a required `check` condition and a `then` list of output operations. In an output file of the outputs directory a branch must have exactly these two keys, `check` first and `then` second; a missing, extra or reordered key fails the build of the output. An output stored through the content API is stored with these two keys only, in that order, other keys dropped; a missing key still fails the build. The first branch whose `check` passes executes its `then` and the remaining branches are skipped.
 
 Cannot modify the event.
 
@@ -1217,17 +1461,21 @@ Each integration has the following fields:
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `id` | Yes | UUIDv4 that uniquely identifies the integration |
-| name | Yes | Human-readable title of the integration (stored under `metadata.title`) |
+| `id` | Yes | Identifier that uniquely identifies the integration (opaque; any UUID version or format) |
+| `metadata.title` | Yes | Human-readable name of the integration |
 | `enabled` | Yes | Boolean. Disabled integrations are skipped when building the policy |
-| `category` | Yes | One of the seven allowed categories (see below) |
-| `decoders` | Yes | Ordered list of decoder UUIDs that belong to this integration |
-| `kvdbs` | Yes | List of KVDB UUIDs used by this integration's decoders |
-| `default_parent` | No | UUID of the fallback parent decoder. Used for decoders in this integration that do not declare an explicit parent |
+| `category` | Yes | One of the allowed categories (see below) |
+| `decoders` | Yes (may be empty) | Ordered list of decoder identifiers that belong to this integration (no duplicates). An absent key is refused with `Path '/decoders' not found` |
+| `kvdbs` | Yes (may be empty) | List of KVDB identifiers used by this integration's decoders (no duplicates). An absent key is refused with `Path '/kvdbs' not found` |
+| `default_parent` | No | Identifier of the fallback parent decoder. Used for decoders in this integration that do not declare an explicit parent |
+
+Most integrations of the **standard** space ship with `enabled: false`; their events are not classified until
+the integration is enabled in the Wazuh dashboard (see
+[Enable the integration's ruleset first](../integrations/README.md#enable-the-integrations-ruleset-first)).
 
 #### Integration categories
 
-Every integration must declare one of the following seven categories:
+Every integration must declare one of the following eight categories:
 
 | Category | Description |
 |----------|-------------|
@@ -1238,6 +1486,7 @@ Every integration must declare one of the following seven categories:
 | `security` | Security platform and tooling events (EDR, SIEM feeds, scanners, etc.) |
 | `system-activity` | Operating system and host-level events (audit logs, syslog, etc.) |
 | `other` | Events that do not fit any of the above categories |
+| `unclassified` | The catch-all integration whose decoder accepts events no other integration matched (see [Unclassified events](#unclassified-events)) |
 
 The category assigned to an integration propagates to all events decoded by that integration's decoders. It is recorded in `wazuh.integration.category` on every processed event and is used by the output stage to route events to the correct data stream (e.g. `wazuh-events-v5-cloud-services`).
 
@@ -1251,15 +1500,42 @@ target_field: operation
 ```
 
 Where the operation can be:
-- **Literal Value**: A direct check or map operation depending on the stage it is defined. This can be any of the YAML native values (string, number, boolean, etc.).
+- **Literal Value**: A direct check or map operation depending on the stage it is defined. This can be any of the YAML native values (string, number, boolean, etc.). An integer above 2^63-1 written as a YAML value is read as a floating-point number; event fields and helper arguments keep 64-bit integers exact.
 - **Reference**: Denoted by $field_name, it performs a direct check or map operation using the referenced value.
 - **Helper Function**: Denoted by helper_name(args), it performs a check or map operation depending on the called helper.
 
 When building an asset, the process can fail if there is any operation that contains a:
 - **Syntax Error**: Errors in the target_field or operation syntax.
 - **Schema Validation Failure**: Errors such as mapping a boolean into a keyword field, which violates the schema validation rules.
-- **Semantic Error**: Incorrect usage, such as using a conditional helper in a map stage.
-These errors will be notified when trying to upload the asset to the catalog.
+- **Semantic Error**: Incorrect usage, such as using a check helper in a map stage.
+- **Field not allowed**: Writing a field the asset type may not write (see
+  [Allowed fields per asset type](#allowed-fields-per-asset-type)).
+These errors are reported when the asset is built: when its space is promoted (see
+[Where content is validated](#where-content-is-validated)) or when it is checked alone with
+`POST /content/validate/resource` (see the [Public API Reference](public-api-reference.md)).
+
+### Allowed fields per asset type
+
+The `schema/allowed-fields/0` document of the engine store, installed from
+`src/engine/ruleset/schemas/allowed-fields.json`, lists for each asset type (`decoder`, `filter`, `output`) the
+fields an asset of that type may write. The engine reads it once at start-up:
+
+- An asset type with no entry may write any field. The shipped document has no `decoder` entry, so decoders are not
+  restricted.
+- An asset type with an entry may write only the fields listed, matched by their exact path (listing `source` does
+  not allow `source.ip`); the root of the event is always allowed. The shipped document gives `filter` and `output`
+  empty lists, so filters and outputs cannot write any field.
+- The check runs when the asset is built, on the target of every operation of a `map` block (a plain `field: value`
+  included) and of the transform helpers that write a field. It fails the build with
+  `Map operation '<helper>' not allowed on target field '<field>'`, or with `Field '<field>' is not allowed`
+  (`Field '<field>' is not allowed in '<type>'` for some helpers). The fields a `parse` stage extracts are not
+  checked.
+- The helpers that write an object value (`merge`, `lookup`, `lookup_merge`, `kvdb_lookup`, `kvdb_lookup_merge`)
+  also check every top-level key of that object, when the event is processed, and fail the operation with
+  `<helper> -> Cannot map subfields of <field> because is not allowed for <type>`.
+- Without the document the engine starts with no restriction and logs the warning
+  `Allowed fields not found, assets will not have restrictions`. An entry whose key is not an asset type, or whose
+  value is not an array of strings, stops the engine at start-up.
 
 ### Execution Graph Summary
 
@@ -1293,9 +1569,14 @@ This means the policy's integration order is the primary mechanism for controlli
 
 #### Subgraph traversal rules
 
-The policy pipeline is composed of two asset subgraphs evaluated in order for every event:
+The policy pipeline is composed of up to four asset subgraphs evaluated in order for every event: pre-filters,
+decoders, post-filters and outputs (see [Policy processing](#policy-processing)).
 
+- **Filters** (pre-filters and post-filters): evaluated as a logical OR; the event passes when any filter of the
+  subgraph accepts it.
 - **Decoders**: If the current decoder accepts the event (all its conditional stages pass), the event is forwarded to its child decoders for further processing. If the decoder fails, the engine tries the next sibling under the same parent — child decoders under a given parent are evaluated as a logical OR; only the first matching branch is followed.
+  A decoder that accepts the event counts as matched even when every one of its children then fails: the engine does
+  not go back to try that decoder's siblings.
 - **Outputs**: The event is broadcast to all active output assets simultaneously.
 
 An asset is considered to have **accepted** the event when all its conditional stages (`check`, `parse|<field>`) succeed. Transformational stages (`map` inside `normalize` blocks) do not affect acceptance — a `map` failure does not cause the asset to reject the event.
@@ -1309,38 +1590,36 @@ There are two intrinsic operations which do not require additional syntax:
 
 All other operations are accessed through the helper functions.
 
-The syntax for calling a helper function is `helper_name(args…)`. They can be used in both check operations and map operations. Helper functions are classified into three categories:
-- **Conditionals**: Used in check operations to test complex conditions.
-- **Transformational**: Used in map operations to transform data.
-- **Mapping**: A subset of transformational operations scoped to modifying only the target field.
+The syntax for calling a helper function is `helper_name(args…)`. Helper functions come in two categories, named after the stage that uses them:
+- **Check helpers**: used in `check` stages — in the checklist form or inside a conditional expression — and in `first_of` branches. They test a condition on the target field: the operation succeeds when the condition holds and fails otherwise, and the event is never modified.
+- **Map helpers**: used in `map` operations. They compute a value for the target field; some of them instead read the target field and modify it in place (for example `array_append`, `trim`, `merge` or `delete`).
 
-Check the [helper standard library](ref-helper-functions.md) for a complete list of available helper functions.
+The complete list of helpers, grouped by topic, is in the [helper functions reference](ref-helper-functions.md). Their names follow one convention:
 
-#### Condition Helpers
-When using conditional helpers, the syntax is:
+- Names are `snake_case` English words; the only abbreviations are `ip`, `ipv4`, `ipv6`, `cidr`, `json`, `xml`, `csv`, `dsv`, `kv`, `kvdb`, `regex`, `uri`, `fqdn`, `sha1`, `hex`, `iana`, `asn`, `epoch`, `int`, `bool` and the comparison operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`.
+- A check helper reads as a sentence about the target field: `exists($f)`, `contains($f, 'x')`, `one_of($f, [...])`, `is_key_of($f, $table)`, `in_kvdb($f, 'db')`, `in_cidr($f, '10.0.0.0/8')`, `is_string($f)`. A negated check puts `not` right before the verb: `not_exists`, `is_not_string`, `not_in_kvdb`, `regex_not_match`.
+- Typed comparisons are `string_` or `number_` followed by `eq`, `ne`, `gt`, `gte`, `lt` or `lte`. `number_*` compares two integers exactly and switches to double only when a floating-point number is involved. `==` and `one_of` compare JSON values instead: `2` equals `2.0` there as well, but an unsigned 64-bit integer and the negative integer with the same bit pattern compare equal, so use `number_eq` for exact integers. For a literal value prefer the operators (`$f >= 5`), the helpers are for comparing two fields.
+- A check over several values says how many must be present: `array_contains_all`, `array_contains_any`, `array_contains_none`. A map helper that takes several references fails when one is missing (`array_append`, `array_append_unique`, `concat`); its `_any` variant (`array_append_any`, `array_append_unique_any`, `concat_any`) uses the references that resolve and fails when none does; a literal never counts, and a call without any reference is rejected when the asset is built.
+- A helper that produces a value is named after what it produces: `to_int`, `parse_json`, `hex_to_int`, `epoch_to_date`, `now`, `geoip`, `asn`, `sha1`, `community_id`, `syslog_facility`, `iana_protocol_number`. A helper that modifies the event is a verb: `delete`, `rename`, `merge`, `replace`, `split`, `trim`, `lookup`, `snake_case_keys`, `discard_event`.
+- An option is a trailing quoted word, not a separate helper: `merge($src, 'deep')`, `lookup_merge($table, $key, 'deep')`, `kvdb_lookup_merge('db', $key, 'deep')`, `to_int($n, 'round')`, `parse_xml($s, 'windows')`, `array_to_object($arr, 'Name', 'Value', 'raw_keys')`.
+
+#### Check helpers
+When using a check helper, the syntax is:
 ```yaml
-target_field: condition_helper(args)
+target_field: check_helper(args)
 ```
 
-The helper will always test a condition on *target_field*. If the condition passes, the operation succeeds; otherwise, it fails.
+The helper always tests a condition on *target_field*. If the condition passes, the operation succeeds; otherwise, it fails. A negated helper (`is_not_string`, `not_in_kvdb`, `regex_not_match`, `string_ne`, ...) is also false when *target_field* is missing or has the wrong type: it is not the same as `NOT helper(...)`. The one exception is `not_exists`, the exact complement of `exists`, which is true when the field is missing.
 
-#### Mapping Helpers
-When using mapping helpers, the syntax is:
+#### Map helpers
+When using a map helper, the syntax is:
 ```yaml
 target_field: map_helper(args)
 ```
 
-The helper will always map the *target_field* if the operation succeeds. If the operation fails, the *target_field* remains unchanged.
+The helper maps the *target_field* if the operation succeeds. If the operation fails, the *target_field* remains unchanged.
 
-#### Transform Helpers
-When using transformational helpers, the syntax is:
-```yaml
-target_field: transform_helper(args)
-```
-
-The helper will transform the *target_field* if the operation succeeds. If the operation fails, the *target_field* remains unchanged.
-
-A transformational helper may fail due to implicit conditions, such as expecting a specific type for the target field, missing a reference passed as an argument, etc.
+Some map helpers do not compute a value from their arguments alone: they read the current value of *target_field* and modify it in place. `array_append` and `array_append_any` add elements to the array stored in the target, `trim` removes characters from the string stored in it, `merge` merges another object into it, `rename` and `delete` move or remove it, and so on; the reference entry of each helper states whether it works in place. Such a helper also fails when the target does not have the type it expects (for example `array_append` on a field that holds a string), on top of the reasons any map helper may fail for: a missing reference passed as an argument, an argument of the wrong type, etc.
 
 ***It is important to understand that every operation can succeed or fail, and this is the foundation for defining the operation graph.***
 
@@ -1356,13 +1635,14 @@ When the helper function is built, arguments are parsed in the following order:
 - **Quoted argument**: `'value'` starts and ends with a single quote. `\` and `'` can be escaped.
 - **Reference**: `$reference` starts with `$`, followed by alphanumerics plus `#`, `_`, `@`, and `-`, separated by dots.
 - **JSON value**: An attempt is made to parse the argument as JSON (any valid JSON type).
-- **Raw string**: If none of the above apply, the argument is handled as a string value, with escapes allowed for `$`, `'`, `,`, `)`, `\`, and whitespace.
+- **Raw string**: If none of the above apply, the argument is handled as a string value. It cannot start with `'` or
+  `$`, it ends at the first unescaped `,`, `)` or space, and `\` escapes `$`, `,`, `)`, `\` and a space.
 
 Invalid escape sequences will always fail.
 
 For example:
 ```yaml
-target.field: helper_name('string', $reference, 123, {"key": "value"})
+target.field: "helper_name('string', $reference, 123, {\"key\": \"value\"})"
 ```
 
 This call applies `helper_name` to the `target.field` with arguments:
@@ -1382,7 +1662,7 @@ is expected for the helper, specifying the target field:
 check: helper_name($target.field, args…)
 ```
 
-Added we can specify comparison helpers as operators:
+Comparison helpers can also be written as operators; the left side must be a reference:
 ```yaml
 check: $target.field <op> <value>
 ```
@@ -1397,9 +1677,11 @@ Where op is any of the following:
 - `>`
 - `>=`
 
-When using any operator that is not the equality operator only string or integer values are allowed.
+When using any operator other than `==`, only string or number values are allowed.
 
-When using the default map or filter functions for string operations, values are parsed according to standard YAML
+`==` compares the field with the value whatever its type (the value may also be a reference). Every other operator desugars to the typed comparison helper selected by the type of the value: `string_<op>` for a string and `number_<op>` for a number, where `<op>` is `ne` (`!=`), `lt` (`<`), `lte` (`<=`), `gt` (`>`) or `gte` (`>=`) — `check: $event.severity > 3` is `number_gt($event.severity, 3)`. The same helpers, together with `string_eq` and `number_eq`, are the form to use when the right side is a reference (`number_gt($a, $b)`).
+
+When using the default map or check operations for string values, values are parsed according to standard YAML
 (or JSON) types. If a value is a string and begins with the reference symbol `$`, it is treated as a potential
 reference. If the reference is invalid the operation building fails.
 ```yaml
@@ -1413,13 +1695,13 @@ Below are some usage examples:
 
 ```yaml
 # Example 1: Simple equality check
-check: http.method == "GET"
+check: $http.request.method == "GET"
 
 # Example 2: Comparison with an integer value
 check: $event.severity > 3
 
 # Example 3: Using a helper function in check
-check: cidr_match($source.ip, "192.168.0.0", 24)
+check: in_cidr($source.ip, '192.168.0.0/24')
 
 ```
 
@@ -1428,18 +1710,18 @@ check: cidr_match($source.ip, "192.168.0.0", 24)
 To facilitate the reuse of constructors when building large assets—such as parsing code for events with common headers or repeated constructs like IP/port definitions—definitions can be introduced at the specification level. For example:
 ```yaml
 definitions:
-  header: <timestamp> <host.hostname> <daemon>:
-  source: <source.ip>:<source.port>
-  destination: <destination.ip>:<destination.port>
-  a-list:
+  header: "<@timestamp/%b %d %T> <host.hostname> <process.name>:"
+  src_endpoint: <source.ip>:<source.port>
+  dst_endpoint: <destination.ip>:<destination.port>
+  a_list:
     - item1: value1
     - item2: value2
 ```
 
 These definitions can then be referenced elsewhere:
 ```yaml
-parse|field:
-    - <$header> from <$source> to <$destination> deny
+parse|message:
+    - $header from $src_endpoint to $dst_endpoint deny
 ```
 
 This approach enables text reuse within an asset. Definitions are applied at build time through interpolation and do not function as runtime variables, i.e., cannot be modified once declared.
@@ -1449,11 +1731,18 @@ This approach enables text reuse within an asset. Definitions are applied at bui
 > numeric value and use it as an argument for helper functions, not just strings for parsing.
 
 #### Restrictions
-- **Naming Conflicts**: Definitions cannot have the same name as a schema field. Doing so will result in a failure to build the asset.
-- **Precedence**: Definitions take precedence over custom fields. If a definition exists with the same name as a custom field, all references to the field will be replaced by the definition's value.
-- **Chaining Definitions**: Definitions can use other definitions in their values as long as they are defined beforehand.
+- **Naming**: A definition name cannot start with `$`; a name that does makes the asset fail to build.
+- **Precedence**: A definition name is not checked against the schema, and a definition wins over an event field of
+  the same name. In `parse|<field>` expressions and conditional-expression `check` strings, definitions are
+  substituted as text before the stage is built: every `$name` not followed by a letter, digit or `_` is replaced, so
+  with a definition `source`, `$source.ip` becomes the definition's value followed by `.ip`. In a helper argument, a
+  `$reference` that names a definition takes the definition's typed value instead of the event field. Give
+  definitions names that no field uses; write `\$name` to keep a literal `$name` in a substituted string.
+- **Chaining Definitions**: Definitions can use other definitions in their values, in any order of declaration, with
+  the same `$name` rule as in stages; a circular reference makes the asset fail to build.
 - **Context**: Definitions can only appear on the right side of operations, meaning we can't define the structure of the document with definitions or be used inside non operational stages.
 - **Scope**: Definitions are scoped to the asset where they are defined. They cannot be shared across assets.
+- **Limits**: A chain of definitions referencing definitions can be at most 256 deep, a definition can expand to at most 64 KiB once its references are replaced, and the text added by expanding definitions in one asset (in other definitions and in the stages that use them) can total at most 1 MiB. An asset beyond any of them fails to build, naming the definition and the limit. These are compile-time constants, not settings.
 
 #### Use Cases
 - **Parsing Complex Logs**
@@ -1482,14 +1771,15 @@ This makes them useful for passing intermediate values between decoders without 
 non-schema fields.
 
 Once the decoder tree has finished processing, all variables are removed from the event before it enters the enrichment
-stage (see [Cleanup of decoder temporary variables](#cleanup-of-decoder-temporary-variables)). After this point,
-every field in the event belongs to the Wazuh Common Schema (WCS).
+stage, unless the policy disables the cleanup (see
+[Cleanup of decoder temporary variables](#cleanup-of-decoder-temporary-variables)). After this point, every field
+in the event belongs to the Wazuh Common Schema (WCS).
 
 Key characteristics:
 - **Decoder-tree scoped** — Variables persist across the entire decoder tree traversal; any decoder that runs after the
   one that wrote a variable can read it.
 - **Removed before enrichment** — Variables do not reach the enrichment stage or the output stage. They are cleaned up
-  as part of the mandatory pre-enrichment cleanup step.
+  by the pre-enrichment cleanup step, which a policy can disable with `cleanup_decoder_variables: false`.
 - **Runtime modifiable** — Unlike definitions, which are resolved at build time, variables can be written and
 overwritten during event processing.
 
@@ -1498,7 +1788,7 @@ overwritten during event processing.
 Log parsing transforms raw log entries into structured data using parser expressions. These expressions serve as an
 alternative to regex: field types are predefined in the schema, so no explicit type declarations are needed.
 
-For the complete syntax reference — literals, schema fields, custom fields, optional fields, field choices, wildcards,
+For the complete syntax reference — literals, schema fields, temporary fields, optional fields, field choices, wildcards,
 and optional groups — see the [Parse stage](#parse) in the Stage reference section, and the full
 [Parsers](ref-parser.md) reference.
 
@@ -1531,33 +1821,35 @@ Use a KVDB to keep mappings such as status codes, protocol names, or bitmask tab
 
 At a high level, helpers identify a KVDB by name and then resolve keys inside its `content` map.
 
-For example:
+Each KVDB is a single document. For example:
 
 ```yaml
-kvdbs:
-  - id: b162e527-c155-43a3-8780-854350880f54
-    metadata:
-      title: example_kvdb
-      description: description of the kvdb
-    enabled: true
-    content:
-      key_1: value_1
-      key_2: 123
-      key_3: true
-      key_4:
-        nested_field: nested_value
-      key_5:
-        - item_1
-        - item_2
+id: b162e527-c155-43a3-8780-854350880f54
+metadata:
+  title: example_kvdb
+  description: description of the kvdb
+enabled: true
+content:
+  key_1: value_1
+  key_2: 123
+  key_3: true
+  key_4:
+    nested_field: nested_value
+  key_5:
+    - item_1
+    - item_2
 ```
 
 In this example:
 
-- the KVDB name is `example_kvdb`
+- the KVDB name is `example_kvdb` (`metadata.title`, non-empty); helpers look it up by that exact string
 - the lookup keys are `key_1`, `key_2`, `key_3`, `key_4`, and `key_5`
 - each key stores a JSON value that can later be retrieved, matched, or merged by a helper
 
-Additional descriptive metadata can be included when useful, but the important part for helper resolution is the KVDB name and its `content` entries.
+`id`, `metadata.title`, `enabled` and `content` are required, and `content` must be an object. Additional descriptive
+metadata can be included when useful, but the important part for helper resolution is the KVDB name and its `content`
+entries. A decoder can only use a KVDB that is listed, and enabled, in the `kvdbs` of its own
+[integration](#integrations); otherwise the decoder fails to build (`KVDB '<name>' is not declared in the integration`).
 
 #### Example: merge defaults into an event
 
@@ -1566,7 +1858,7 @@ This pattern is useful when the event already contains a code and you want to en
 ```yaml
 normalize:
   - map:
-      - event: kvdb_get_merge('event_defaults_by_code', $event.code)
+      - event: kvdb_lookup_merge('event_defaults_by_code', $event.code)
 ```
 
 If `event.code` is `http`, the value stored under `content.http` is merged into `event`.
@@ -1577,28 +1869,27 @@ This pattern is useful for allowlists, blocklists, or IoC-style checks.
 
 ```yaml
 check:
-  - source.ip: kvdb_match('known_malicious_ips')
+  - source.ip: in_kvdb('known_malicious_ips')
 ```
 
 The check succeeds only if the current value of `source.ip` exists as a key in the KVDB.
 
 #### Available helper functions
 
-The KVDB helper reference includes functions for direct lookups, array lookups, merges, recursive merges, membership checks, and bitmask decoding:
+The KVDB helper reference includes functions for direct lookups, lookups of several keys at once, merges (shallow, or recursive with the optional `deep` mode), membership checks, and bitmask decoding:
 
-- [`kvdb_get`](ref-helper-functions.md#kvdb_get)
-- [`kvdb_get_array`](ref-helper-functions.md#kvdb_get_array)
-- [`kvdb_get_merge`](ref-helper-functions.md#kvdb_get_merge)
-- [`kvdb_get_merge_recursive`](ref-helper-functions.md#kvdb_get_merge_recursive)
-- [`kvdb_match`](ref-helper-functions.md#kvdb_match)
-- [`kvdb_not_match`](ref-helper-functions.md#kvdb_not_match)
+- [`kvdb_lookup`](ref-helper-functions.md#kvdb_lookup)
+- [`kvdb_lookup_append`](ref-helper-functions.md#kvdb_lookup_append)
+- [`kvdb_lookup_merge`](ref-helper-functions.md#kvdb_lookup_merge) (with the optional `deep` mode)
+- [`in_kvdb`](ref-helper-functions.md#in_kvdb)
+- [`not_in_kvdb`](ref-helper-functions.md#not_in_kvdb)
 - [`kvdb_decode_bitmask`](ref-helper-functions.md#kvdb_decode_bitmask)
 
 Use this section as the conceptual overview of the asset itself, and refer to the helper reference for function-specific behavior and examples.
 
 ### Decoders
 
-Decoders are the assets responsible for normalizing raw events into structured documents that conform to the [Wazuh Common Schema](#). All events enter the decoder tree through the root decoder and traverse a branch of child decoders, each contributing progressively more specialized field extraction and normalization.
+Decoders are the assets responsible for normalizing raw events into structured documents that conform to the [Wazuh Common Schema](../../glossary.md). All events enter the decoder tree through the root decoder and traverse a branch of child decoders, each contributing progressively more specialized field extraction and normalization.
 
 The decoder tree is evaluated depth-first. After a decoder successfully processes an event, the engine evaluates that decoder's child decoders in order; only the first child that accepts the event is followed (logical OR among siblings). See [Execution Graph Summary](#execution-graph-summary) for traversal order details.
 
@@ -1618,26 +1909,28 @@ kanban
 ```
 
 - **Name**: Identifies the decoder and follows the pattern `<asset_type>/<name>/<version>`. The component type is
-  `decoder`, and the version must be 0, since versioning is not implemented.
+  `decoder`. The name must have exactly these three parts, but the version is not interpreted (versioning is not
+  implemented); content uses `0`.
 
-- **Metadata**: Provides descriptive information about the decoder. Common fields include:
-    - `module` (string): The associated module (e.g., `syslog`, `windows`, `apache`).
+- **Metadata**: Provides descriptive information about the decoder; the Engine does not use it. The content store
+  does not keep it either: a decoder read back from the store (a `GET`) comes without `metadata` (see
+  [Asset Adaptation](https://github.com/wazuh/wazuh/blob/5.0.1/src/engine/source/cmstore/README.md#asset-adaptation)
+  in the content store README; whether it should be kept is unresolved). The decoder schema
+  (`src/engine/ruleset/schemas/wazuh-decoders.json`, `metadata`) accepts only these fields; `title`, `author` and
+  `description` are required:
     - `title` (string): Human-readable label (e.g., `Windows Event Log Decoder`).
+    - `author` (string): Author of the decoder (e.g., `Wazuh, Inc.`).
     - `description` (string): Brief description of the decoder.
-    - `compatibility` (string): Compatible products, versions, and formats.
-    - `version` (array): Tested and supported versions (e.g., `2.2.x`, `3.x`).
-    - `author` (object): Author information:
-        ```yaml
-        name: Wazuh, Inc.
-        email: info@wazuh.com
-        url: https://wazuh.com
-        date: 2022-11-15
-        ```
-    - `reference` (array): Links to product documentation:
+    - `compatibility` (array of strings): Compatible products, versions, and formats.
+    - `supports` (array of strings): Tested and supported versions (e.g., `2.2.x`, `3.x`).
+    - `references` (array of strings): Links to product documentation:
       ```yaml
       - https://httpd.apache.org/docs/2.2/logs.html
       - https://httpd.apache.org/docs/2.4/logs.html
       ```
+    - `documentation` (string): Further documentation for the decoder.
+    - `date` and `modified` (string): Creation and last-modification dates, ISO 8601 (`2022-11-15` or
+      `2022-11-15T10:00:00Z`).
 
 - **Parents**: Defines the position of this decoder in the decoder tree. A decoder can declare multiple parents,
   meaning it can appear as a potential child under each of them. The engine evaluates sibling decoders under a parent
@@ -1667,8 +1960,9 @@ event processing and indexing. For the full list of supported formats and parame
 Decoders can enrich events with geographic location and ASN data using the
 [MaxMind GeoLite databases](https://www.maxmind.com/). The `geoip` helper function is used inside a `map` stage to
 look up an IP address field and write location context into the event. For usage and parameters, see the
-[geoip helper documentation](ref-helper-functions.md#geoip). The databases themselves are registered through the
-Engine API.
+[geoip helper documentation](ref-helper-functions.md#geoip). The databases themselves are downloaded and refreshed
+by the engine's GeoIP synchronization (the `analysisd.geo_*` settings in
+[Geo](configuration.md#geo)).
 
 #### Example Decoder
 
@@ -1747,13 +2041,13 @@ normalize:
   # --- Block 6: sudo commands ---
   - check:
       - process.name: "sudo"
+    parse|message:
+      - "<user.name> : <_system.auth.sudo.error> ; TTY=<_system.auth.sudo.tty> ; PWD=<_system.auth.sudo.pwd> ; USER=<user.effective.name> ; COMMAND=<_system.auth.sudo.command>"
+      - "<user.name> : TTY=<_system.auth.sudo.tty> ; PWD=<_system.auth.sudo.pwd> ; USER=<user.effective.name> ; COMMAND=<_system.auth.sudo.command>"
     map:
       - event.action: "sudo"
       - event.category: "array_append(authentication, process)"
       - event.type: "array_append(start)"
-    parse|message:
-      - "<user.name> : <_system.auth.sudo.error> ; TTY=<_system.auth.sudo.tty> ; PWD=<_system.auth.sudo.pwd> ; USER=<user.effective.name> ; COMMAND=<_system.auth.sudo.command>"
-      - "<user.name> : TTY=<_system.auth.sudo.tty> ; PWD=<_system.auth.sudo.pwd> ; USER=<user.effective.name> ; COMMAND=<_system.auth.sudo.command>"
 
   # --- Block 7–8: session open / close (generic) ---
   - check:
@@ -1770,20 +2064,20 @@ normalize:
   # --- Block 9: PAM authentication ---
   - check:
       - message: "contains(pam_unix)"
+    parse|message:
+      - "pam_unix\\(<~>:<~>\\): authentication <_system.auth.pam.session.action>; logname=<?_system.auth.pam.foruser.name> uid=<?user.id> euid=<?user.effective.id> tty=<?_system.auth.pam.tty> ruser=<?_system.auth.pam.remote.user> rhost=<?source.ip>  user=<?user.name>"
     map:
       - event.category: "array_append(authentication)"
       - event.type: "array_append(info)"
-    parse|message:
-      - "pam_unix\\(<~>:<~>\\): authentication <_system.auth.pam.session.action>; logname=<?_system.auth.pam.foruser.name> uid=<?user.id> euid=<?user.effective.id> tty=<?_system.auth.pam.tty> ruser=<?_system.auth.pam.remote.user> rhost=<?source.ip>  user=<?user.name>"
 
   # --- Block 10: PAM session open/close ---
   - check:
       - message: "contains(pam_unix)"
-    map:
-      - event.category: "array_append(session)"
     parse|message:
       - "pam_unix\\(<~>:<~>\\): session <_system.auth.pam.session.action> for user <_system.auth.pam.foruser.name> by <_system.auth.pam.byuser.name>\\(uid=<user.id>\\)"
       - "pam_unix\\(<~>:<~>\\): session <_system.auth.pam.session.action> for user <_system.auth.pam.foruser.name>"
+    map:
+      - event.category: "array_append(session)"
 
   # --- Block 11: user/group management ---
   - check: "$process.name == groupadd OR $process.name == useradd"
@@ -1822,7 +2116,7 @@ normalize:
 ### Outputs
 
 Outputs are the last stage of the policy pipeline. They receive the fully decoded and enriched event and deliver it
-to one or more configured destinations (e.g., `wazuh-indexer`, a file, or an external system). All active output
+to one or more configured destinations (`wazuh-indexer` or a file). All active output
 assets receive the event simultaneously — the broadcaster pattern described in [Output process](#output-process).
 
 
@@ -1839,10 +2133,11 @@ kanban
 ```
 
 - **Name**: Identifies the output and follows the pattern `<asset_type>/<name>/<version>`. The component type is
-  `output`, and the version must be 0, since versioning is not implemented.
+  `output`. The name must have exactly these three parts, but the version is not interpreted; content uses `0`.
 
-- **Metadata**: Provides descriptive information about the output. Common fields include `module`, `title`,
-  `description`, `compatibility`, `versions`, `author`, and `references`.
+- **Metadata**: Provides descriptive information about the output; the Engine does not use it. The outputs shipped
+  in `src/engine/ruleset/outputs/` use `module`, `title`, `description`, `compatibility`, `versions`, `author`
+  and `references`.
 
 - **Parents**: Defines the position of this output in the output graph. An output can declare multiple parents.
   Unlike the decoder tree (OR traversal), all active output assets under a parent are evaluated — the event is
@@ -1856,10 +2151,10 @@ kanban
 
 Filters are assets with a single stage (`check`) used to evaluate conditions without modifying the event. They do not support `parse|*` or `normalize` stages.
 
-The filters are used to:
-
-1. Route events to the correct policy in the orchestrator (Most common use case).
-2. Filter events between parent assets and child assets.
+A policy lists its filters in its `filters` array. Each filter's `type` places it in the pipeline: `pre-filter`
+filters decide whether an event reaches the decoders, `post-filter` filters whether it reaches the outputs. When a
+policy has several filters of the same type, the event passes if any of them accepts it. An event a filter rejects is
+counted in `space.<space>.events.discarded.prefilter` or `space.<space>.events.discarded.postfilter`.
 
 
 ```mermaid
@@ -1877,20 +2172,22 @@ kanban
     assetChecks["check"]
 ```
 
-- **Name**: Identifies the filter and follows the pattern `<asset_type>/<name>/<version>`. The name is unique and cannot
-  be repeated. The naming convention for components is `<type>/<name>/<version>`. The component type is `filter`, and
-  the version must be 0, since versioning is not implemented:
+- **Name**: Identifies the filter and follows the pattern `<asset_type>/<name>/<version>`. The name is unique among
+  the filters of a space. The component type is `filter`. The name must have exactly these three parts, but the
+  version is not interpreted; content uses `0`.
 
-- **ID**: Unique identifier for the filter in UUIDv4 format.
+- **ID**: Unique identifier for the filter. It is opaque to the Engine: any UUID version or other format is accepted (non-empty, at most 256 characters, no control characters).
 
 - **Enabled**: Boolean flag to enable or disable the filter.
 
 - **Type**: Defines when the filter is executed in the pipeline:
   - `pre-filter`: evaluated before decoders.
-  - `post-filter`: evaluated after decoders.
+  - `post-filter`: evaluated after enrichment, before the outputs.
 
-- **Metadata**: Provides descriptive information about the filter (module, title, description, compatibility, versions,
-  author, references). This metadata does not affect processing stages.
+- **Metadata**: Provides descriptive information about the filter. The filter schema
+  (`src/engine/ruleset/schemas/wazuh-filters.json`) requires `title`, `author` and `description` and also accepts
+  `date` and `modified` (ISO 8601 date-time, `2024-01-31T00:00:00Z`), `references`, `documentation`,
+  `compatibility` and `supports`. This metadata does not affect processing stages.
 
 - **Check**: Evaluates conditions against the event without modifying it. If the check fails, the event is blocked.
   See the [Check/Allow stage](#checkallow) for syntax details.
@@ -1903,23 +2200,22 @@ id: fef71314-00c6-41f5-ab26-15e271e9f913
 enabled: true
 type: pre-filter
 metadata:
-  module: wazuh
   title: Platform filter
   description: Filter events by platform
-  compatibility: Wazuh 5.*
-  versions:
+  compatibility:
     - Wazuh 5.*
-  author:
-    name: Wazuh, Inc.
-    url: https://wazuh.com
-    date: 2024-01-31
+  supports:
+    - Wazuh 5.*
+  author: Wazuh, Inc.
+  date: "2024-01-31T00:00:00Z"
   references:
     - https://documentation.wazuh.com/
 check: $host.os.platform == 'ubuntu'
 ```
 
 > [!NOTE]
-> When filter assets are used in the orchestrator, they don't have parents; they are a check stage that is evaluated before or after decoders depending on the `type` field.
+> Filters normally declare no parents: the policy evaluates them before the decoders or before the outputs
+> depending on the `type` field.
 
 ## Stage reference
 
@@ -1941,16 +2237,18 @@ Depending on the value, the condition to test is:
 Example checklist:
 ```yaml
 check:
-  - event.format: text
-  - user.name: $root_user
+  - event.kind: event
+  - user.name: $user.effective.name
   - event.original: exists()
-  - event.id: 1234
+  - process.pid: 1234
 ```
 
 All conditions must be met for the event to pass through the check stage. If any condition fails, the event is not processed further.
 
 > [!NOTE]
-> `event.id: 1234` is not the same as `event.id: "1234"` because the first one is a number and the second one is a string.
+> `process.pid: 1234` is not the same as `process.pid: "1234"`: the first one is a number and the second one is a
+> string. A literal is validated against the field's schema type when the asset is built, so `process.pid: "1234"`
+> (a string for a `long` field) makes the asset fail to build.
 
 #### Conditional expression
 For scenarios requiring complex conditions, a conditional expression allows for more nuanced logic. This string uses a subset of first-order logic language, including logical connectives and support for grouping through parentheses.
@@ -1962,29 +2260,32 @@ Logical Connectives:
 
 These connectives facilitate writing conditions between terms where a term can be:
 - Value comparison: Formatted as `<$field><op><value>`.
-- Helper function: Expressed as `<helper_name>(<field>, args...)`, except for the “exists” helper, which can be denoted by the field name alone.
+- Helper function: Expressed as `<helper_name>(<field>, args...)`; a field alone is not a term, so write
+  `exists($field)` to test that it is present.
 
 Supported Operators:
-- Comparison operators `!=` and `==` are applicable to all data types.
-- Operators `<=`, `<`, `>=`, `>` are supported for numbers and strings (lexicographically).
+- `==` applies to every data type, and its value may be a reference.
+- `!=`, `<=`, `<`, `>=`, `>` take a string (compared lexicographically) or a number literal; for a reference use the
+  typed helpers (`number_gt($a, $b)`), see [Parsing rules](#parsing-rules).
 
 Examples of conditional expressions:
 ```yaml
-check: $event.category=="registry" AND $event.type=="change" AND ($registry.path=="/some/path" OR $registry.path=="/some/other/path")
+check: $event.kind=="event" AND $event.action=="change" AND ($registry.path=="/some/path" OR $registry.path=="/some/other/path")
 ```
 
 ```yaml
-check: int_less($http.response.status_code, 400)
+check: number_lt($http.response.status_code, 400)
 ```
 
 ```yaml
-check: $wazuh.origin == /var/log/apache2/access.log OR $wazuh.origin == /var/log/httpd/access_log
+check: $wazuh.protocol.location == /var/log/apache2/access.log OR $wazuh.protocol.location == /var/log/httpd/access_log
 ```
 
 ### Parse
 Executes a series of parsing expressions that transform the event's original message into clearly defined data fields. The parsing operations are processed in sequence, with each operation attempted until one succeeds. If an operation succeeds, subsequent operations in the list are skipped.
 
-If all operations fail, the execution of the stage is marked as failed, the processing of the event could continue with the next substage only if it is within a normalize.
+If all operations fail, the stage fails. At the top level of a decoder the decoder then fails; inside a `normalize`
+block the rest of that block (its `map`) is skipped and the next block runs.
 
 For a complete list of parsers check the [Parsers](ref-parser.md) reference.
 
@@ -1992,7 +2293,7 @@ For a complete list of parsers check the [Parsers](ref-parser.md) reference.
 Parser expressions facilitate the transformation of log entries into structured objects, offering an alternative to Grok by eliminating the need for explicit type declarations as these are predefined in the schema. Instead of regular expressions, these expressions utilize tailored parsers, enhancing precision.
 
 The parser expressions are composed of various tokens or expressions, where these expressions can be any one of the following:
-- **Literals**, Direct characters that match input text exactly. with certain reserved characters that require escaping (used in other tokens), with the character `\` , precisely: `<>?\(`
+- **Literals**, Direct characters that match input text exactly. The characters used by other tokens must be escaped with `\` inside a literal: `<`, `?`, `(`, `)` and `\` itself.
 
   E.g.: The following expression will match exactly that in the log line
 `[Fri Sep 09 10:42:29.902022 2011] [core:error]`
@@ -2000,20 +2301,22 @@ The parser expressions are composed of various tokens or expressions, where thes
   - **Schema fields**: Directly correspond to fields defined in the schema, with the engine automatically applying the appropriate parser and can have parameters depending on the parser.
 
      E.g.: `<source.ip>` will match any IPv4 or IPv6 and map it to the field `source.ip`.
-  - **Custom fields**: Are those that are not in the schema, in contrast to schema fields, custom fields use the text parser unless specified otherwise by the parameters. These are intended for temporary/auxiliary use.
+  - **Temporary fields**: Fields that are not in the schema must be temporary fields, whose first path segment starts
+    with `_` (see [Variables](#variables)); any other non-schema name makes the asset fail to build. They use the text
+    parser unless the first parameter names another parser; a first parameter that is not a parser name makes the
+    asset fail to build (`Parser type '<name>' not found`). They are removed before enrichment (unless the
+    policy disables the cleanup), so they do not reach the index.
 
-    Custom fields are indexed as text by default in open search, depending on the configuration open search may try to detect and index as other types.
-
-    E.g.: `<custom_field/long>` will match any number and map it to the field `custom_field`.
+    E.g.: `<_custom_field/long>` will match any number and map it to the field `_custom_field`.
   - **Optional fields**: we indicate that a field parse expression is optional writing the interrogation symbol `?` at the beginning of the expression. If the parsing fails it will continue with the next expressions.
 
-    E.g.: `<field1>|<?field2>|<field3>` will match anything between `|` symbols three times, and the second may be empty or not.
+    E.g.: `<_field1>|<?_field2>|<_field3>` will match anything between `|` symbols three times, and the second may be empty or not.
   - **Field choice**: Expresses a choice between two field expressions, meaning one of the fields must match. We write two field expressions splitted by the interrogation symbol `?`. As the first choice we can only use parsers that do not require end token, if we use one that does the expression will fail to compile because the end tokens are not sent to the parser.
 
     E.g.: `<source.ip>?<~/literal/->` will match an IP and map it to source ip or a hyphen, skipping it.
 
-    Note: `?` only needs to be scaped when it appears right after a field expression: `<source.ip>\?...`
-- `Wildcards`, follows the same syntax and behaves the same as a custom field but has no name and does not map to any field. It is used to parse some pattern without extracting. Can be a optional or in a field choice also.
+    Note: a literal `?` must always be escaped, so `<source.ip>\?...` matches an IP followed by a question mark.
+- `Wildcards`, follows the same syntax and behaves the same as a temporary field but has no name and does not map to any field. It is used to parse some pattern without extracting. Can be a optional or in a field choice also.
 
   E.g.:`<~/byte>` will parse a byte value and continue.
 
@@ -2044,9 +2347,9 @@ Apache error parser:
 parse|event.original:
     - "[<@timestamp/Mon Dec 26 16:22:00 2016>] [<log.level>] [client <source.address>(?:<source.port>)] <message>"
 
-    - "[<@timestamp/%a %b %d %T %Y/en_US.UTF-8>] [<~apache.error.module>:<log.level>] [pid <process.pid>(?:tid <process.thread.id>)] [client <source.address>(?:<source.port>)] <message>"
+    - "[<@timestamp/%a %b %d %T %Y/en_US.UTF-8>] [<~>:<log.level>] [pid <process.pid>(?:tid <process.thread.id>)] [client <source.address>(?:<source.port>)] <message>"
 
-    - "[<@timestamp/%a %b %d %T %Y/en_US.UTF-8>] [<~apache.error.module>:<log.level>] [pid <process.pid>(?:tid <process.thread.id>)] <message>"
+    - "[<@timestamp/%a %b %d %T %Y/en_US.UTF-8>] [<~>:<log.level>] [pid <process.pid>(?:tid <process.thread.id>)] <message>"
 ```
 
 #### Schema fields and parsers
@@ -2054,22 +2357,22 @@ Fields within the schema are bound to specific parsers that ensure the data matc
 
 For standard fields defined in the schema, each field type has an associated parser. For instance, a field of type long (like `event.severity`) will utilize a numeric parser.
 
-Custom fields not defined in the schema default to using the text parser, which continues parsing until a specified delimiter or the end of the log entry. Fields at the end of a parser expression are interpreted as catch-all, capturing all remaining text in the log entry. This approach facilitates partial parsing where full matching is not required, ensuring flexibility in log analysis.
+Temporary fields (not defined in the schema, first segment starting with `_`) default to using the text parser, which continues parsing until a specified delimiter or the end of the log entry. Fields at the end of a parser expression are interpreted as catch-all, capturing all remaining text in the log entry. This approach facilitates partial parsing where full matching is not required, ensuring flexibility in log analysis.
 
-For example,  the case of `<tmp_field>c` this will parse everything until character `c` is found. It is possible to specify the parser name as the first argument, for example `<tmp_field/ip>c` will use the ip parser instead of the text parser. It is also possible to pass parameters to the parser, for example `<tmp_field/date/RFC822>c` parses the timestamp using the RFC822 format.
+For example,  the case of `<_tmp_field>c` this will parse everything until character `c` is found. It is possible to specify the parser name as the first argument, for example `<_tmp_field/ip>c` will use the ip parser instead of the text parser. It is also possible to pass parameters to the parser, for example `<_tmp_field/date/RFC822>c` parses the timestamp using the RFC822 format.
 
 #### End tokens and field expressions
-Some parsers need an anchor token to stop parsing, i.e. the text parser used by default in all custom fields will parse any character until the end token is found. The end token is the literal following the field expression, or if the field expression is at the end it will parse the remaining string.
+Some parsers need an anchor token to stop parsing, i.e. the text parser used by default in all temporary fields will parse any character until the end token is found. The end token is the literal following the field expression, or if the field expression is at the end it will parse the remaining string.
 
-E.g.:`<header>:<message>` will parse and capture any text up to a double dots in the header field, and the remaining of the log will be captured in the message field.
+E.g.:`<_header>:<message>` will parse and capture any text up to a double dots in the `_header` field, and the remaining of the log will be captured in the message field.
 
-This implicates that two field expressions must be splited by a literal unless the first one does not need an end token, while `<custom/long><~>` is valid, as the long parsers does not need end token, `<text><~>` will be invalid.
+This implicates that two field expressions must be splited by a literal unless the first one does not need an end token, while `<_custom/long><~>` is valid, as the long parsers does not need end token, `<_text><~>` will be invalid.
 
-In choice expressions the end token is the same for both field expressions, it is the literal right after the second field expression. E.g, `<custom_ip>?<~>|` will be valid, as both parsers require an end token, in this case the literal `|`. This implies the same as before, if one of the choices needs an end token, it must be followed by a literal.
+In choice expressions only the second field expression receives the end token, the literal right after it; the first one receives none, so it must use a parser that needs no end token. E.g., `<_custom/long>?<~>|` is valid (the long parser needs no end token, and the text parser of `<~>` stops at `|`), while `<_custom_text>?<~>|` fails to build, as the text parser of `<_custom_text>` gets no end token.
 
 In optional group expressions, i.e. when a field is followed by an optional group, there are multiple end tokens. The literal at the beginning of the optional group and the literal right after the group, meaning if a field needs an end token and is followed by an optional group, the group must start with a literal and a literal must appear right after the group.
 
-E.g.: `<custom_text>(?|<opt/long>):`, in this case the text parser will try to search for a `|`, so the optional group can be parsed, and if the optional group fails, then the text parser will use the symbol `:` as end token.
+E.g.: `<_custom_text>(?|<_opt/long>):`, in this case the text parser will try to search for a `|`, so the optional group can be parsed, and if the optional group fails, then the text parser will use the symbol `:` as end token.
 
 
 ### Map
@@ -2078,7 +2381,9 @@ Executes each operation of the list in order until the last operation. If any op
 If all operations fail the stage is not marked as failed and continues to the next stage.
 
 **Type Validation**:
-- When mapping a custom field (not defined in the schema), it can store any value without additional type checks.
+- The target must be a schema field or a temporary field (first segment starting with `_`, see
+  [Variables](#variables)); any other target makes the asset fail to build. A temporary field can store any value
+  without additional type checks.
 - When mapping a field that belongs to the schema, a validation is performed based on the field’s type (e.g.,
   `source.ip` → IP, `event.start` → timestamp).
   - If a fixed value is provided at build time and its type is invalid, the asset build fails immediately.
@@ -2099,7 +2404,7 @@ Example:
 
 
 ### Normalize/Enrichment
-The normalize stage is where the event undergoes transformations and adjustments after passing through the check and parse stages successfully. Composed of a list of sub-stages that are executed in the specified order. These sub-stages can include operations such as check, map, and parse.
+The normalize stage is where the event undergoes transformations and adjustments after passing through the check and parse stages successfully. Composed of a list of sub-stages that are executed in the specified order. These sub-stages can include operations such as check, parse, and map, and run in that order within a block (see [Stages](#stages)).
 - **Check**: Applies conditional checks within the normalize context to determine if subsequent mappings or parsing should be executed.
 - **Parse**: Further decomposes and extracts fields from the event data if required.
 - **Map**: Transforms and assigns new values to fields in the event based on predefined rules.
@@ -2110,7 +2415,6 @@ Example:
 ```yaml
 normalize:
   - map:
-      - wazuh.decoders: array_append(windows-sysmon)
       - event.dataset: sysmon
       - event.kind: event
 
@@ -2119,12 +2423,12 @@ normalize:
     map:
       - network.protocol: dns
 
-  # Only maps resources if the check and parse stages succeeded
+  # Only maps related.user if the check and parse stages succeeded
   - check: $event.outcome == failure
     parse|message:
-      - "[<error.code/int>]<details>"
+      - "[<error.code>] <_affected_users>"
     map:
-      - resources: split($details, ",")
+      - related.user: split($_affected_users, ',')
 ```
 
 ### Output
@@ -2147,29 +2451,29 @@ These parsers will generate fields which are type-compatible with Wazuh Indexer.
 
 | Type        | Parser       | Description                                                                                          |
 |-------------|--------------|------------------------------------------------------------------------------------------------------|
-| null        | -            | A null field can’t be indexed or searched. When a field is set to null, OpenSearch behaves as if that field has no values. |
-| boolean     | bool         | OpenSearch accepts true and false as boolean values. An empty string is equal to false.               |
+| boolean     | bool         | `true` or `false`, in any letter case.                                                               |
 | float       | float        | Codified as decimal representation in string format. A single-precision 32-bit IEEE 754 floating point number, restricted to finite values. |
 | scaled_float| scaled_float | Codified as decimal representation in string format. The scaling factor is defined in the schema.    |
 | double      | double       | Codified as decimal representation in string format. A double-precision 64-bit IEEE 754 floating point number, restricted to finite values. |
+| half_float  | half_float   | Codified as decimal representation in string format. A half-precision floating point number, `-65504` to `65504`. |
 | long        | long         | Codified as decimal representation in string format. A signed 64-bit integer with a minimum value of `-2^63` and a maximum value of `2^63-1`. |
+| unsigned_long, token_count | unsigned_long | Codified as decimal representation in string format. An unsigned 64-bit integer, `0` to `2^64-1`. |
+| integer     | integer      | Codified as decimal representation in string format. A signed 32-bit integer, `-2^31` to `2^31-1`. |
+| short       | short        | Codified as decimal representation in string format. A signed 16-bit integer, `-32768` to `32767`. |
 | byte        | byte         | Codified as a decimal representation in string format. A signed 8-bit integer with a minimum value of `-128` and a maximum value of `127`. |
 | object      | -            | -                                                                                                    |
-| array       | -            | -                                                                                                    |
 | nested      | -            | -                                                                                                    |
-| text        | text         | A string sequence of characters that represent full-text values.                                     |
-| keyword     | text         | A string sequence of characters that represent full-text values.                                     |
+| text, keyword, wildcard, match_only_text, constant_keyword, completion, search_as_you_type, semantic | text | A string sequence of characters that represent full-text values.                                     |
 | ip          | ip           | A string with IPv4 or IPv6 address.                                                                  |
-| date        | date         | Date codified as string. All dates are converted to a unified date in UTC timezone.                  |
+| date, date_nanos | date    | Date codified as string. All dates are converted to a unified date in UTC timezone.                  |
 | geo_point   | -            | -                                                                                                    |
 | binary      | binary       | A codified base64 string.                                                                            |
 
-Aditionally we define some types for the purpose to use specific parsers, normally used to parse objects or structured types from an input text. This is the case for `url` field for example.
-
-| Type        | Parser     | Description                                                                                           |
-|-------------|------------|-------------------------------------------------------------------------------------------------------|
-| url         | uri        | Parses URI text and generates the URL object with all the parsed parts.                               |
-| useragent   | useragent  | Parses a user agent string. It does not build the user agent object; this can be done with the OpenSearch plugin. |
+A field whose type has no parser (`object`, `nested`, `geo_point`, `flat_object`, the range types, ...) cannot be the
+target of a field expression. The `uri` and `useragent` parsers, which build an object from a URL or a user-agent
+string, are bound to no schema type: the shipped `schema/wazuh-logpar-overrides/0` document, which could bind a field
+to another parser, is empty, so they are used only when named explicitly in a temporary field (`<_url/uri>`,
+`<_ua/useragent>`). Every parser is described in the [Parsers](ref-parser.md) reference.
 
 ## Metrics
 
@@ -2185,7 +2489,9 @@ Metrics help answer questions such as:
 - What is the recent event throughput?
 - How is each space behaving independently?
 
-For implementation details and API usage, see the **Metrics API** documentation:
+Metrics are read through the engine API (`/metrics/list`, `/metrics/get`, `/metrics/dump`, `/metrics/enable`),
+described in the [Public API Reference](public-api-reference.md); see
+[Performance metrics](configuration.md#performance-metrics) for ready-to-use calls.
 
 ---
 
@@ -2326,7 +2632,7 @@ The following metric names are defined by the module.
 
 ##### `indexer.queue.size`
 
-Current number of bytes buffered in the indexer output queue.
+Bytes the engine currently retains for the indexer: the sum of the retained bytes of the `events` and `raw` buckets (payload bytes, without the per-operation reserve).
 
 **Used for:** monitoring queue growth and backpressure.
 
@@ -2334,7 +2640,7 @@ Current number of bytes buffered in the indexer output queue.
 
 ##### `indexer.queue.usage.percent`
 
-Current indexer output queue byte utilization as a percentage of the configured `analysisd.indexer_queue_max_bytes` limit.
+How close the writes are to dropping new events, as a percentage capped at 100: the larger of (a) the fullest write bucket, the charge of the `events` or `raw` bucket divided by its quota (`analysisd.indexer_queue_max_bytes`, or `analysisd.indexer_client_global_quota_bytes` when that one is `0` or above it), and (b) the shared budget, the charge of both buckets divided by the smaller of the sum of their quotas and `analysisd.indexer_client_global_quota_bytes`. It reaches 100 as soon as one bucket is full, even if the other one is empty, or as soon as the global quota is used up by both buckets together; either way new events are being dropped. Term (b) only matters when twice the bucket quota exceeds the global quota, for example with `analysisd.indexer_queue_max_bytes` set to `0`; with the defaults (64 MiB per bucket, 256 MiB global) the metric is the fullest bucket. The charge is what the quota is consumed with, so it includes the reserve of every queued operation (see [Indexer connector settings](configuration.md#indexer-connector-settings)). It is `0` once the engine has shut its writes down.
 
 **Used for:** identifying queue saturation risk.
 
@@ -2342,9 +2648,52 @@ Current indexer output queue byte utilization as a percentage of the configured 
 
 ##### `indexer.events.dropped`
 
-Total number of events dropped in the indexer path.
+Total number of events the engine wanted to index and that did not reach the indexer: the sum of the dropped, failed and rejected operations of the `events` and `raw` buckets. It counts events refused because the bucket quota was full (`DropNewest`), events refused while the writes were closed or the indexer unavailable, events of a `_bulk` that failed for good (a `4xx` other than those retried) or that the indexer rejected as too large (413) when they could not be split further, events offered after the writes closed at shutdown, and events dropped before posting because a document `_id` could not be generated (in practice only when a thread draws its random prefix and the random source fails, or when memory runs out) or because posting them failed before the client admitted them (memory running out). Items the indexer rejected for good inside a `_bulk` it accepted (a mapping rejection, a missing index) are counted too, one per event. Events still pending when the engine stops are discarded but not counted here: once the writes close, the counter keeps the value it had at that moment. The log reports them instead: the indexer client's last summary at shutdown includes the engine's buckets, with the discarded events under the `shutdown` cause and in the `dropped` total (for example `Indexer client bucket 'analysisd/events' unsuccessful operations in the last 2 s: shutdown=3.`).
+
+This is a change of meaning from earlier versions, where the counter only included events refused by a full queue and batches discarded after a final `_bulk` status.
+
+The three metrics `indexer.queue.size`, `indexer.queue.usage.percent` and `indexer.events.dropped` keep their names, and `indexer.events.requeued` and `indexer.events.deduplicated` read the same snapshot. They are read from one snapshot of the writes, refreshed at most once per second, so two scrapes less than a second apart report the same values. The snapshot also lags the router: the indexer client admits the events of each router worker in batches, so an event is counted in `indexer.queue.size`, `indexer.queue.usage.percent` and the quota-full part of `indexer.events.dropped` only when its batch is admitted, up to 64 events per worker (and per bucket) or about 1 ms after it was offered. While they wait, those batched events are outside the quota: per bucket they hold at most half of the bucket's effective quota of extra memory (see [Indexer connector settings](configuration.md#indexer-connector-settings)).
 
 **Used for:** detecting loss conditions and overload situations.
+
+---
+
+##### `indexer.events.requeued`
+
+Total number of times an event that the indexer rejected inside a `_bulk` it accepted was put back to be resent: the sum of the `retries.item_retryable` counters of the `events` and `raw` buckets. An item is requeued when its own answer is a `429` (load shedding), a `5xx`, a `cluster_block_exception` (writes blocked, for example by the disk flood-stage watermark) or an `es_rejected_execution_exception`. It counts requeue attempts, not unique events: an event rejected on three consecutive sends counts three. Retries of a whole `_bulk` (a `503`, a timeout, a dropped connection) are not included; they are in `indexer_client.bucket.analysisd.<bucket>.retries.server_5xx` and `.retries.transport`. A requeue is not a loss and adds nothing to `indexer.events.dropped` by itself: the event is resent with the same `_id`. The counter says nothing about how the event ends: it is usually indexed by a later send, but a later send can also get a permanent rejection (then the event is counted in `indexer.events.dropped` as well). Events still waiting for a retry when the engine stops are discarded with the rest of the queue (see [Delivery to `wazuh-indexer`](#delivery-to-wazuh-indexer)). It is `0` while the indexer connector does not exist, and once the engine has shut its writes down it keeps the value of the last snapshot.
+
+Earlier versions counted only the items rejected with a `429` or a `cluster_block_exception`.
+
+**Used for:** detecting an indexer that refuses writes or sheds load. A value that keeps growing across reads means the rejections have not stopped; then watch `indexer.queue.usage.percent` and `indexer.events.dropped`.
+
+---
+
+##### `indexer.events.deduplicated`
+
+Total number of events the indexer answered with a version conflict (409 `version_conflict_engine_exception`) because it already had them: the sum of the `deduplicated` items of the `events` and `raw` buckets. Every write carries its own document `_id`, so a conflict means a resent `_bulk` (after a timeout or a dropped connection) reached a document the indexer had already applied. The counter does not look at whether the event had been sent before: a conflict on a first send would be counted the same way, and that event would not be indexed. The engine gives every event a unique `_id`, so that case is not expected; a value that grows with no timeouts or connection losses in the log would point at a repeated `_id`. The event is resolved as written, so this is not a loss and it is never added to `indexer.events.dropped`. It is `0` while the indexer connector does not exist, and once the engine has shut its writes down it keeps the value of the last snapshot. It is read from the same snapshot as the other indexer metrics, refreshed at most once per second. The indexer client also logs a WARN (`Indexer client bucket 'analysisd/events': the indexer already had <n> document(s) of a resent bulk …`, and the same for `analysisd/raw`), at most once per `log_summary_interval_ms` of 409s; see the [indexer client reference](../indexer_client/README.md).
+
+**Used for:** detecting a slow or unstable indexer that forces the engine to resend.
+
+---
+
+#### Indexer client metrics
+
+Next to the five indexer metrics above, the engine publishes the indexer client library's own metrics for its two write buckets and for its runtime, with the same names the manager's modules use for theirs (see [Indexer Client Metrics](../indexer_client/metrics.md)). They are pull metrics, registered when the indexer connector starts.
+
+| Prefix | Scope | Count |
+|---|---|---|
+| `indexer_client.bucket.analysisd.events.` | The `events` bucket (processed events) | 52 |
+| `indexer_client.bucket.analysisd.raw.` | The `raw` bucket (`wazuh-events-raw-v5`) | 52 |
+| `indexer_client.runtime.` | The engine's indexer runtime | 7 |
+| `indexer_client.node.<i>.` | One host of the `<indexer>` section, `<i>` counting from 0 | 31 per host |
+| `indexer_client.query.` | Every query of the engine (remote configuration, content downloads) | 8 |
+| `indexer_client.pit.` | Every point in time of the engine (content downloads) | 10 |
+
+Each bucket has `accepted`, `ok`, `deduplicated` and `late_results`; per-cause counters `rejected.<cause>`, `dropped.<cause>`, `failed.<cause>` and `retries.<cause>` (for example `retries.server_5xx`, `failed.ambiguous`, `dropped.queue_full`); the gauges `retained_bytes`, `charge_bytes` and `quota_bytes`; `bulk_requests` and `bulk_bytes`; and a cumulative latency histogram of the `_bulk` responses (`latency.le_1` ... `latency.le_32768`, `latency.le_inf`, `latency.sum_micros`, `latency.count`, in milliseconds). The meaning of every field and cause is the library's catalog, listed in [Indexer Client Metrics § Names](../indexer_client/metrics.md#names).
+
+The bucket metrics are read from the same snapshot as `indexer.queue.size`, `indexer.queue.usage.percent`, `indexer.events.dropped`, `indexer.events.requeued` and `indexer.events.deduplicated` (at most one per second), so they add up: `indexer.events.dropped` is the sum of every `dropped.*`, `failed.*` and `rejected.*` of the two buckets, plus the events offered after the writes closed and those dropped because no document `_id` could be generated, and `indexer.events.deduplicated` is the sum of the two buckets' `deduplicated`. Once the engine has shut its writes down they keep the last snapshot taken. The runtime, node, query and point-in-time metrics come from the runtime's own snapshot, also refreshed at most once per second; the node family has one set per configured host. Counters are integers; gauges such as a node's `window` can be fractions.
+
+**Used for:** telling why events are not indexed (which cause, which bucket), how often writes are retried and how long the indexer takes to answer them, and whether the indexer hosts are available or throttling the engine.
 
 ---
 
@@ -2408,7 +2757,9 @@ Current router input queue byte utilization as a percentage of the configured `a
 
 ##### `router.events.processed`
 
-Total number of events successfully processed by the router.
+Total number of events the router workers took from the input queue, parsed and passed to the routes (malformed
+lines and events dropped without an id are not counted). It counts events passed on, whether or not a route is
+enabled or a policy accepts them; the `router.eps.*` rates count the same events.
 
 **Used for:** throughput accounting and operational visibility.
 
@@ -2416,9 +2767,27 @@ Total number of events successfully processed by the router.
 
 ##### `router.events.dropped`
 
-Total number of events dropped by the router.
+Total number of events the router input queue refused: it was full by count or by bytes, or the event did not
+fit in the bytes left (an event larger than `analysisd.event_queue_max_bytes` never fits). Every refused event is
+counted, whatever the load of the queue.
 
 **Used for:** troubleshooting overload or discard scenarios.
+
+---
+
+##### `router.events.malformed`
+
+Total number of input lines the router workers dropped because they are not a valid `<byte>:<location>:<message>` event (too short, no `:` after the queue byte, no unescaped `:` between location and message, empty location). Such a line is never decoded or indexed as an event (it still reaches the raw-event index when that is enabled). Each worker logs the first one as a WARNING with the reason, then at most one line per minute that also reports how many it dropped since its previous report.
+
+**Used for:** detecting a sender that emits lines in the wrong format.
+
+---
+
+##### `router.events.id_failed`
+
+Total number of events the router workers dropped because their `wazuh.event.id` could not be generated: the system's cryptographic random source (OpenSSL) reported a failure. Such an event is dropped before anything else is done with it, so it is neither indexed (not even in the raw-event index) nor decoded. Each worker logs the first one as an ERROR with the reason, then at most one line per minute that also reports how many it dropped since its previous report; every event tries the random source again. It stays `0` on a healthy system.
+
+**Used for:** detecting a failing random source on the manager host.
 
 ---
 
@@ -2426,7 +2795,7 @@ Total number of events dropped by the router.
 
 ##### `server.bytes.received`
 
-Total number of bytes received by the server.
+Total size in bytes of the request bodies received on `POST /events/enriched`, rejected batches included.
 
 **Used for:** traffic volume measurement.
 
@@ -2434,21 +2803,185 @@ Total number of bytes received by the server.
 
 ##### `server.events.received`
 
-Total number of events received by the server.
+Total number of event lines `POST /events/enriched` handed to the router input queue. A line is counted before it
+is queued, so events the full queue then drops are included. An `E ` line without an
+event and an event over `analysisd.server_enriched_events_max_event_bytes` are not counted here.
+
+A counted line ends in one of `router.events.processed`, `router.events.dropped`, `router.events.malformed` or
+`router.events.id_failed`, so their sum equals this metric once the input queue is empty; while events are still
+queued (`router.queue.size`) the sum is lower by that many. The only line in none of them is one whose processing
+fails with the ERROR `Failed processing queued event in router worker`.
 
 **Used for:** input traffic accounting.
 
 ---
 
+##### `server.events.oversized`
+
+Total number of events dropped because they were larger than `analysisd.server_enriched_events_max_event_bytes`.
+The rest of their batch was queued. A warning names the agent at most once per minute.
+
+**Used for:** finding producers that send events over the limit.
+
+---
+
+The `server.ingest.*` metrics describe the event ingest server (`engine-ingest-http.sock`). The counters are cumulative since the daemon started; the others are current levels. Every `413` and every admission `503` on that socket (byte budget, connection and session caps, a full handler queue, shutdown) is counted here, including the ones answered before the request reaches the event handler. Two answers are not: the `503` `Handler produced no response` (a handler that released a request without answering) and the `504` response backstop. Both appear only as the transport's throttled warnings in the engine log.
+
+##### `server.ingest.inflight.bytes`
+
+Bytes of request bodies the ingest server has admitted and not yet answered (the in-flight byte budget in use; limit `analysisd.server_enriched_events_max_inflight_bytes`).
+
+**Used for:** sizing the in-flight byte budget; a value near the limit precedes `shed.budget`.
+
+---
+
+##### `server.ingest.inflight.requests`
+
+Requests holding a share of the in-flight byte budget.
+
+**Used for:** load at a glance, together with `sessions`.
+
+---
+
+##### `server.ingest.sessions`
+
+Open connections on the ingest socket, including those still sending their request (limit `analysisd.server_enriched_events_max_connections`).
+
+**Used for:** sizing the connection cap; a value near the limit precedes `shed.connections`.
+
+---
+
+##### `server.ingest.queue.depth`
+
+Admitted requests waiting for a handler thread.
+
+**Used for:** seeing whether the handler pool keeps up; a growing value precedes `shed.executor_full`.
+
+---
+
+##### `server.ingest.running`
+
+Requests being handled right now (at most the handler pool size).
+
+**Used for:** handler pool saturation.
+
+---
+
+##### `server.ingest.shed.budget`
+
+Cumulative `503` answers because the in-flight byte budget was exhausted.
+
+**Used for:** detecting budget-driven shedding; producers retry these.
+
+---
+
+##### `server.ingest.shed.connections`
+
+Cumulative `503` answers because no connection slot was free: the server-wide limit (`analysisd.server_enriched_events_max_connections`) was already reached when the connection was accepted, or the share of it open to event batches was full.
+
+**Used for:** detecting connection-cap shedding.
+
+---
+
+##### `server.ingest.shed.executor_full`
+
+Cumulative `503 {"error":"Server busy","code":503}` answers because every handler thread was busy and the queue was full.
+
+**Used for:** detecting handler-pool saturation.
+
+---
+
+##### `server.ingest.shed.shutdown`
+
+Cumulative `503` answers given while the daemon was stopping.
+
+**Used for:** accounting for requests refused during a stop.
+
+---
+
+##### `server.ingest.handler_errors`
+
+Cumulative `500 Internal server error` answers because the event handler raised an unexpected error. The handler's own JSON `500` (event processing unavailable) is not counted here.
+
+**Used for:** detecting internal failures on the ingest path.
+
+---
+
+##### `server.ingest.rejected.too_large`
+
+Cumulative `413` answers: the request declared (or sent) a body larger than `analysisd.server_enriched_events_max_body_bytes`.
+
+**Used for:** detecting producers whose batches exceed the cap; they must split them, a retry fails again.
+
+---
+
+The `server.api.*` metrics describe the engine API server (`engine-api-http.sock`), with the same meaning as their `server.ingest.*` namesakes. The API server has one request worker per CPU but one, between 4 and 16, and a 64-request queue; `GET /status` is answered outside them, so the readiness check never waits behind other API calls; the `POST /metrics/*` routes run on the workers like the other calls. It has no in-flight byte budget: `server.api.inflight.bytes`, `server.api.inflight.requests` and `server.api.shed.budget` always read `0`.
+
+| Metric | Meaning |
+|---|---|
+| `server.api.sessions` | Open connections |
+| `server.api.queue.depth` | Requests admitted but not started (limit 64) |
+| `server.api.running` | Requests being handled by the request workers (at most their count); `GET /status` runs outside them and is not counted |
+| `server.api.shed.connections` | Cumulative `503`: no connection slot was free |
+| `server.api.shed.executor_full` | Cumulative `503 {"error":"Server busy","code":503}`: every worker busy and the queue full |
+| `server.api.shed.shutdown` | Cumulative `503`: the request arrived or was still queued while the engine was stopping |
+| `server.api.handler_errors` | Cumulative `500 Internal server error`: a handler raised an unexpected error |
+| `server.api.rejected.too_large` | Cumulative `413`: the request declared a body over `analysisd.server_api_payload_max_bytes` (4 KiB on `/status` and `/metrics/*`, or that limit when it is lower) |
+| `server.api.inflight.bytes`, `server.api.inflight.requests`, `server.api.shed.budget` | Always `0` (no byte budget) |
+
+**Used for:** telling a busy or misused API (`shed.*`, `rejected.too_large`) apart from failing handlers (`handler_errors`).
+
+---
+
 #### Agent cache metrics
 
-These metrics track the agent metadata cache, which deduplicates the per-batch agent header JSON so it is parsed only once per agent instead of once per batch.
+These metrics track the agent metadata cache, which deduplicates the per-batch agent header JSON and reuses previously validated (trusted id, exact header bytes) pairs.
 
 ##### `agent.cache.entries`
 
 Current number of agent metadata entries held in the cache (one per agent).
 
 **Used for:** observing cache footprint and how many distinct agents are active.
+
+---
+
+##### `agent.cache.bytes`
+
+Pull metric: accounted bytes retained by the cache. This includes raw header and ID lengths,
+allocated JSON pool capacity and a fixed entry overhead. It excludes allocator rounding, spare
+string capacity, map buckets, pool bookkeeping, concurrent parsing, and documents kept alive by
+queued events or callers after removal. It is not an RSS or process-memory bound.
+
+**Used for:** comparing retention against `agent.cache.max_bytes` and tuning the byte limit.
+
+---
+
+##### `agent.cache.max_entries` and `agent.cache.max_bytes`
+
+Pull metrics reporting the configured entry and accounted-byte limits. Each `0` independently
+means unlimited. See [Agent metadata cache settings](configuration.md#agent-metadata-cache).
+
+---
+
+##### `agent.cache.bypass.max_entries` and `agent.cache.bypass.max_bytes`
+
+Counters of valid header admissions that did not fit the respective limit. Both increment when
+both constraints fail. A replacement that exceeds the byte limit increments the byte counter and
+releases the agent's old entry. No unrelated entry is evicted, and a bypass is not a TTL eviction.
+Invalid JSON and identity failures do not increment these counters.
+
+The parsed header is still returned for normal batch processing; capacity does not reject the
+request. Continued bypasses mean repeated parsing and validation for headers that cannot be
+retained, trading CPU savings for bounded retention. Increase the corresponding limit when that
+tradeoff warrants more retained memory.
+
+While bypasses happen, the engine also logs at most one warning every 90 seconds, with the number of
+headers parsed without being retained since the previous report, the occupancy against both limits
+(`0` limits show as `unlimited`) and the setting that refused them:
+
+```text
+WARNING: [AgentMetadataCache] Cache full: 1532 agent header(s) parsed without being retained since the previous report (entries 50000/50000, accounted bytes 127550000/134217728). Each such batch parses and validates its header again. Consider raising 'analysisd.agent_metadata_cache_max_entries'.
+```
 
 ---
 
@@ -2484,9 +3017,35 @@ Total number of entries removed by the periodic TTL cleanup.
 
 ---
 
+##### `agent.cache.dropped.members`
+
+Number of members dropped from batch headers because they were outside `wazuh.agent` and `wazuh.cluster`. A
+header counts once per distinct (id, exact header bytes) pair, when it is parsed, not on every batch that
+repeats it.
+
+**Used for:** finding producers that send fields a header may not carry.
+
+---
+
+##### `agent.cache.rejected.identity`
+
+Number of HTTP batches rejected for a missing, repeated or noncanonical identity carrier, or a
+missing, ambiguous, non-string or mismatched H-line identity. Each rejected batch increments once,
+including when the cache is warm. Malformed JSON, other framing errors and hook failures are not
+identity rejections. Capacity is unrelated to this counter.
+
+Warnings are emitted immediately and then at most once per 90 seconds across the ingress handler's
+threads; suppression does not suppress the counter. Query it with `POST /metrics/dump` on the API
+socket. A successful batch leaves this counter unchanged.
+
+---
+
 #### Per-space metrics
 
-These metrics are created dynamically per space.
+These metrics are created dynamically per space, when a route builds the space's policy. They count production
+traffic only: a policy built in test mode (a tester session, `POST /logtest`, `POST /content/validate/policy`)
+creates and moves no per-space metric, so a test run neither changes the counters of the space it copies nor
+registers metrics for a temporary space. Registered metrics are never removed while the engine runs.
 
 The metric name includes the space name:
 
@@ -2507,9 +3066,12 @@ Total number of unclassified events for a given space.
 
 ##### `space.<space>.events.discarded`
 
-Total number of discarded events for a given space.
+Total number of events of a given space dropped by the discarded events filter in pre-enrichment: events a
+decoder marked with the `discard_event` helper while the policy's `index_discarded_events` is `false`. Events
+marked while it is `true` are indexed and not counted; events rejected by pre- or post-filters are counted only in
+the two metrics below.
 
-**Used for:** measuring overall event loss at the space level.
+**Used for:** measuring how many events the space's decoders deliberately discard.
 
 ---
 
@@ -2541,33 +3103,39 @@ Wazuh components:
 /var/wazuh-manager/logs/wazuh-manager.log
 ```
 
+When the `log_format` option of the [`<logging>`](../../configuration/manager/reference.md#logging) section
+includes `json`, the same messages are written as JSON objects to `/var/wazuh-manager/logs/wazuh-manager.json`
+(without `plain`, only there).
+
 Each log line follows the format `YYYY/MM/DD HH:MM:SS <component>: LEVEL: message`.
-Most Engine messages use the `wazuh-manager-analysisd` component tag, but some subsystems
-(such as the Indexer Connector) use their own tag:
+Engine messages, including those of the indexer client, use the `wazuh-manager-analysisd` component tag:
 
 ```
-2026/04/14 20:07:43 IndexerConnector: WARNING: No username and password found in the keystore, using default values.
-2026/04/14 20:07:44 wazuh-manager-analysisd: INFO: Indexer Connector initialized.
-2026/04/14 20:09:16 wazuh-manager-analysisd: INFO: Archiver initialized.
-2026/04/14 20:09:16 wazuh-manager-analysisd: INFO: Remote engine's server initialized and started.
-2026/04/14 20:09:16 wazuh-manager-analysisd: INFO: Engine started.
+2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Indexer client initialized
+2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Stream logger initialized
+2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Orchestrator initialized and started with event queue size: 131072, events per second: unlimited, max bytes: 67108864.
+2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Remote engine's server initialized and started
+2026/09/28 16:39:34 wazuh-manager-analysisd: INFO: Engine started
 ```
 
-Warning and error lines include a context tag in brackets that identifies the internal
-component that produced the message:
+Most warning and error lines include a context tag in brackets that identifies the internal
+component that produced the message (some lines carry none):
 
 ```
-2026/04/14 20:09:16 wazuh-manager-analysisd: WARNING: [CMSync::exist()] Check 'standard' space in wazuh-indexer - Attempt 1/3: No available server
-2026/04/14 20:09:26 wazuh-manager-analysisd: WARNING: [CMSync] Failed to synchronize namespace for space 'standard': No available server
-2026/04/14 20:09:46 wazuh-manager-analysisd: WARNING: [IOC::Sync] Synchronization cycle failed: No available server
+2026/10/25 16:52:38 wazuh-manager-analysisd: WARNING: [CM::Sync] Synchronize space 'custom' - Attempt 3/3: No usable indexer node: unavailable; https://127.0.0.1:9200: timeout (curl 28)
+2026/10/25 16:52:38 wazuh-manager-analysisd: WARNING: [CM::Sync] Failed to synchronize space 'custom': No usable indexer node: unavailable; https://127.0.0.1:9200: timeout (curl 28)
+2026/10/25 16:52:39 wazuh-manager-analysisd: WARNING: [IOC::Sync] Failed to synchronize IOC type 'connection': indexer unreachable: No usable indexer node: unavailable; https://127.0.0.1:9200: timeout (curl 28)
 ```
 
-When debug level is active, additional diagnostic messages appear with the same format:
+The engine's indexer client (see [Delivery to `wazuh-indexer`](#delivery-to-wazuh-indexer)) logs under the
+`wazuh-manager-analysisd:indexer-client` tag.
+
+When debug level is active, additional diagnostic messages appear and **every** line (not only the
+debug ones) carries the source location: the `<component>:` tag is replaced by
+`<component>[<pid>] <file>:<line> at <function>():`, followed by `LEVEL: message`:
 
 ```
-2026/04/14 20:09:16 wazuh-manager-analysisd: DEBUG: Geo sync scheduled with interval: 360 seconds.
-2026/04/14 20:09:16 wazuh-manager-analysisd: DEBUG: Remote configuration synchronize scheduled with interval: 120 seconds.
-2026/04/14 20:09:16 wazuh-manager-analysisd: DEBUG: IOC Sync task scheduled with interval: 360 seconds, 3 max retries.
+2026/04/14 20:09:16 wazuh-manager-analysisd[<pid>] <file>:<line> at <function>(): DEBUG: <message>
 ```
 
 ### Log types
@@ -2584,9 +3152,14 @@ are written to the log file.
 | `ERROR`    | Something went wrong and may have affected event processing. |
 | `CRITICAL` | A serious failure. The Engine may have stopped. |
 
+> [!NOTE]
+> In manager mode the Engine writes only `DEBUG`, `INFO`, `WARNING` and `ERROR` to
+> `wazuh-manager.log`: its `TRACE` messages are written as `DEBUG` and its `CRITICAL` messages
+> as `ERROR`, so the six-level table above does not apply as is.
+
 ### How to enable debug logging
 
-Open the file `/var/wazuh-manager/etc/wazuh-manager-internal-options.conf` and find
+Open the file `/etc/wazuh-manager/wazuh-manager-internal-options.conf` and find
 (or add) the `analysisd.debug` line:
 
 ```ini
@@ -2598,17 +3171,14 @@ analysisd.debug=1
 ```
 
 Save the file and restart the `wazuh-manager` service for the change to take effect.
+`wazuh-manager-control enable debug` followed by a restart also sets the debug level, for every daemon:
+`start` then launches `wazuh-manager-analysisd` with its `-d` option (see
+[Command-line options](configuration.md#command-line-options)).
 
 > [!NOTE]
 > Use `debug` (1) for day-to-day troubleshooting. Only switch to `trace` (2) when
 > you need to follow a specific event step by step — it produces a large volume of
 > output.
-
-### Logging
-
-| Setting | Description | Default |
-|:--------|:------------|:-------:|
-| `analysisd.debug` | Log verbosity level. `0` = normal, `1` = debug, `2` = trace. | `0` |
 
 ### Traces
 
@@ -2627,6 +3197,14 @@ There are three levels of detail:
   mapping, or enrichment failed.
 - **Asset filtering** — limits the output to a specific group of assets, to reduce
   noise when you already know which area to investigate.
+
+Request them through the tester API: `POST /logtest` takes `trace_level` (`NONE`,
+`ASSET_ONLY` for the graph history, `ALL` for full traces; see the
+[Public API Reference](public-api-reference.md)), and `POST /_internal/tester/run/post`
+also takes `asset_trace`, the list of assets to keep. The API returns the traces as
+JSON; the listings below are how the `engine-test run` tool of the
+[internal tools](internal-tools.md) prints them (`-d` graph history, `-dd` full
+traces, `-t <asset>...` asset filtering).
 
 The policy flow is evaluated in phases. Pre-filter assets are evaluated before
 decoders. If a pre-filter fails, the event does not continue to decoder evaluation.
@@ -2671,7 +3249,7 @@ applied and processed it:
 ```
 traces:
 [🟢] decoder/core-wazuh-message/0 -> success
-  ↳ @timestamp: get_date -> Success
+  ↳ @timestamp: now -> Success
 [🟢] decoder/integrations/0 -> success
   ↳ event.original: exists -> Success
   ↳ _tmp_json: parse_json($event.original) -> Success
@@ -2693,7 +3271,7 @@ traces:
   ↳ cleanupDecoderTemporaryVariables() -> Success: Removed root keys prefixed with '_'
 [🟢] enrichment/Geo -> success
   ↳ Geo(89.160.20.156)|AS(89.160.20.156) -> Success: Geo and AS enrichment applied for IP at field 'source.ip'
-[🔴] enrichment/Ioc/connection -> failed
+[🔴] enrichment/IOC/connection -> failed
   ↳ IOC(connection) -> Failure: Source field(s) not found for 'source.ip, source.port'
 ```
 
@@ -2713,7 +3291,8 @@ adds geolocation data because `source.ip` is present. The IoC enrichment fails f
 `connection` because the event does not include a port field. This is normal and
 does not mean that the event was rejected.
 
-The resulting event contains the normalized fields and the selected space:
+The resulting event contains the normalized fields and the selected space (reduced as well: the geo and AS fields,
+`@timestamp` and `wazuh.event.id` are left out):
 
 ```yaml
 output:
@@ -2750,53 +3329,7 @@ output:
       name: standard
 ```
 
-## Internal options reference
+## Engine settings
 
-All of the following settings live in `/var/wazuh-manager/etc/wazuh-manager-internal-options.conf`.
-Edit the file and restart the `wazuh-manager` service for changes to take effect.
-
-### Event queue
-
-| Setting | Description | Default |
-|:--------|:------------|:-------:|
-| `analysisd.event_queue_size` | Maximum number of events waiting in the router input queue. Events can be dropped when this queue is full. | `131072` |
-| `analysisd.event_queue_eps` | Maximum event ingestion rate. `0` means unlimited. | `0` |
-| `analysisd.event_queue_max_bytes` | Maximum total byte size of events waiting in the router input queue. Events are dropped when this quota is full. `0` means unlimited. | `32 MB` |
-
-## Agent metadata cache
-
-| Setting | Description | Default |
-|:--------|:------------|:-------:|
-| `analysisd.agent_metadata_cache_ttl` | Time-to-live in seconds for cached agent metadata. | `300` |
-| `analysisd.agent_metadata_cache_clean_interval` | Interval in seconds between best-effort evictions of stale agent metadata cache entries. | `60` |
-
-
-### Indexer connector
-
-| Setting | Description | Default |
-|:--------|:------------|:-------:|
-| `analysisd.indexer_queue_max_bytes` | Maximum number of bytes of events waiting in the indexer output queue. Events can be dropped when this queue is full. | `64MB` |
-| `analysisd.indexer_bulk_max_bytes` | Maximum byte size of the bulk payload accumulated before a `_bulk` request is dispatched to `wazuh-indexer`. When the buffered data reaches this threshold, a batch is flushed. Allowed range: `64KB` to `100MB`. | `8MB` |
-| `analysisd.indexer_flush_interval` | Seconds between periodic flushes of the asynchronous indexer bulk buffer. Drives the background timer that forwards buffered events to `wazuh-indexer` when the byte threshold has not been reached. Allowed range: `1` to `3600`. | `20` |
-| `analysisd.indexer_logger_queue_size` | Maximum number of `_bulk` responses (with their payloads) that can wait in the indexer error-logger queue. Only responses whose bulk reported item errors are queued; when the queue is full the error details are dropped and a warning is logged. Allowed range: `1` to `1024`. | `8` |
-| `analysisd.indexer_logger_threads` | Number of worker threads that parse `_bulk` error responses to log per-item failures. Allowed range: `1` to `16`. | `1` |
-| `analysisd.indexer_max_retry_delay` | Maximum exponential-backoff delay in seconds between retries of a failed `_bulk` request (e.g. `429 Too Many Requests`, connection errors). See [Indexer Connector - Retry and backoff behavior](../indexer_connector/README.md#retry-and-backoff-behavior) for how the delay scales. Allowed range: `1` to `3600`. | `15` |
-
-### Synchronization settings
-
-| Setting | Description | Default |
-|:--------|:------------|:-------:|
-| `analysisd.remote_conf_sync_interval` | Seconds between remote engine configuration synchronization cycles. | `120` |
-| `analysisd.remote_conf_indexer_connector_max_retries` | Maximum retry attempts for remote configuration requests to the Wazuh Indexer. | `3` |
-| `analysisd.remote_conf_indexer_connector_retry_interval` | Seconds between retry attempts for remote configuration synchronization. | `5` |
-| `analysisd.cm_sync_interval` | Seconds between content synchronization cycles from the Wazuh Indexer. | `120` |
-| `analysisd.cmsync_indexer_connector_sync_batch_size` | Maximum number of content documents requested per Wazuh Indexer page during content synchronization. | `100` |
-| `analysisd.cmsync_indexer_connector_max_retries` | Maximum retry attempts for content synchronization requests to the Wazuh Indexer. | `3` |
-| `analysisd.cmsync_indexer_connector_retry_interval` | Seconds between retry attempts for content synchronization. | `5` |
-| `analysisd.ioc_sync_interval` | Seconds between IoC database synchronization cycles. `0` disables IoC sync. | `360` |
-| `analysisd.ioc_indexer_connector_max_retries` | Maximum retry attempts for IoC synchronization requests to the Wazuh Indexer. | `3` |
-| `analysisd.ioc_indexer_connector_retry_interval` | Seconds between retry attempts for IoC synchronization. | `5` |
-| `analysisd.ioc_indexer_connector_sync_batch_size` | Maximum number of IoC documents streamed per Wazuh Indexer page while synchronizing IoC databases. | `1000` |
-| `analysisd.geo_sync_interval` | Seconds between GeoIP database synchronization cycles. `0` disables GeoIP sync. | `360` |
-
-## F.A.Q
+The engine's settings (`analysisd.*` internal options and their `WAZUH_*` environment variables), its command-line
+options and its process limits are described in [Engine Configuration Reference](configuration.md).

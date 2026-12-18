@@ -1,7 +1,6 @@
 /*
  * Wazuh Syscheck - Test tool
- * Copyright (C) 2015, Wazuh Inc.
- * January 21, 2022.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -54,10 +53,10 @@ int main(int argc, const char* argv[])
 
             try
             {
-                DB::instance().init(storageType,
-                                    callbackLogWrapper,
-                                    fileLimit,
-                                    registryLimit);
+                DB::init(storageType,
+                         callbackLogWrapper,
+                         fileLimit,
+                         registryLimit);
 
                 std::unique_ptr<TestContext> testContext { std::make_unique<TestContext>()};
                 testContext->outputPath = cmdLineArgs.outputFolder();
@@ -74,7 +73,7 @@ int main(int argc, const char* argv[])
                     action->execute(testContext, jsonAction.at("body"));
                 }
 
-                DB::instance().teardown();
+                DB::teardown();
                 std::cout << "Resulting files are located in the "
                           << cmdLineArgs.outputFolder() << " folder" << std::endl;
             }

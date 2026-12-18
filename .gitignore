@@ -18,6 +18,7 @@ src/Config.OS
 src/selinux/*.mod
 src/selinux/*.pp
 framework/wazuh/core/wazuh.json
+src/build-*/
 src/**/build/*
 tools/**/build/*
 src/generated_headers/*.h
@@ -103,7 +104,6 @@ src/win32/netsh-win-2016.cmd
 src/win32/route-null-2012.cmd
 src/win32/netsh.cmd
 src/win32/VERSION.json
-src/libwazuhshared.*
 src/libwazuhext.*
 
 # Eclipse files
@@ -176,3 +176,8 @@ src/result-*.txt
 
 # Tool files
 tools/repository_bumper_*
+# Runtime artifacts of daemons/testtools run from src/ during development
+src/queue/
+src/temp/
+src/feed_temp/
+src/unit_tests/build-agent/*

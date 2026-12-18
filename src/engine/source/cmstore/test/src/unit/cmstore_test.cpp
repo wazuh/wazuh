@@ -1,7 +1,10 @@
-#include <cstdlib>
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <string>
+
 #include <unistd.h>
 
 #include <base/logging.hpp>
@@ -104,9 +107,9 @@ TEST_F(CMStoreNSJsonTest, DefaultOutputsYamlAreConvertedToJson)
 
     std::ofstream outputFile(m_outputs / "default" / "stdout.yml");
     ASSERT_TRUE(outputFile.is_open());
-    outputFile << "name: output/stdout\n";
+    outputFile << "name: output/stdout/0\n";
     outputFile << "enabled: true\n";
-    outputFile << "batch: 5\n";
+    outputFile << "metadata:\n  batch: 5\n";
     outputFile.close();
 
     cm::store::CMStoreNS store {cm::store::NamespaceId("test"), m_root, m_outputs};
@@ -115,11 +118,11 @@ TEST_F(CMStoreNSJsonTest, DefaultOutputsYamlAreConvertedToJson)
     ASSERT_EQ(outputs.size(), 1u);
     std::string name;
     EXPECT_EQ(outputs[0].getString(name, "/name"), json::RetGet::Success);
-    EXPECT_EQ(name, "output/stdout");
+    EXPECT_EQ(name, "output/stdout/0");
     ASSERT_TRUE(outputs[0].getBool("/enabled").has_value());
     EXPECT_TRUE(outputs[0].getBool("/enabled").value());
-    ASSERT_TRUE(outputs[0].getInt("/batch").has_value());
-    EXPECT_EQ(outputs[0].getInt("/batch").value(), 5);
+    ASSERT_TRUE(outputs[0].getInt("/metadata/batch").has_value());
+    EXPECT_EQ(outputs[0].getInt("/metadata/batch").value(), 5);
 }
 
 namespace
@@ -129,9 +132,8 @@ class TempDir
 {
 public:
     TempDir()
-        : m_path(
-              std::filesystem::temp_directory_path()
-              / std::filesystem::path("cmstore_test_" + std::to_string(::getpid()) + "_" + std::to_string(std::rand())))
+        : m_path(std::filesystem::temp_directory_path()
+                 / std::filesystem::path("cmstore_test_" + base::utils::generators::generateUUIDv4()))
     {
         std::filesystem::create_directories(m_path);
     }
@@ -283,6 +285,7 @@ TEST(NamespaceIdTest, ValidNames)
     EXPECT_NO_THROW(cm::store::NamespaceId("namespace_1"));
     EXPECT_NO_THROW(cm::store::NamespaceId("ABC123"));
     EXPECT_NO_THROW(cm::store::NamespaceId("a"));
+    EXPECT_NO_THROW(cm::store::NamespaceId(std::string(cm::store::NamespaceId::MAX_NAME_LENGTH, 'a')));
 }
 
 TEST(NamespaceIdTest, InvalidNamesThrow)
@@ -292,6 +295,8 @@ TEST(NamespaceIdTest, InvalidNamesThrow)
     EXPECT_THROW(cm::store::NamespaceId("illegal-dash"), std::runtime_error);
     EXPECT_THROW(cm::store::NamespaceId("dot.name"), std::runtime_error);
     EXPECT_THROW(cm::store::NamespaceId("path/traversal"), std::runtime_error);
+    EXPECT_THROW(cm::store::NamespaceId(std::string(cm::store::NamespaceId::MAX_NAME_LENGTH + 1, 'a')),
+                 std::runtime_error);
 }
 
 TEST(NamespaceIdTest, EqualityAndInequality)
@@ -320,10 +325,36 @@ TEST(IntegrationTest, ConstructorEmptyUUIDNotRequired)
     EXPECT_NO_THROW(cm::store::dataType::Integration("", "name", true, "security", std::nullopt, {}, {}, false));
 }
 
-TEST(IntegrationTest, ConstructorInvalidUUIDThrows)
+TEST(IntegrationTest, ConstructorNonV4UUIDAccepted)
 {
-    EXPECT_THROW(cm::store::dataType::Integration("not-a-uuid", "name", true, "security", std::nullopt, {}, {}),
-                 std::runtime_error);
+    // The identifier is opaque to the engine: any UUID version or format is accepted
+    EXPECT_NO_THROW(cm::store::dataType::Integration(
+        "6093809a-6285-5cf8-9284-63bd68f796e9", "name", true, "security", std::nullopt, {}, {}));
+    EXPECT_NO_THROW(cm::store::dataType::Integration("not-a-uuid", "name", true, "security", std::nullopt, {}, {}));
+}
+
+TEST(IntegrationTest, ConstructorInvalidUUIDThrowsEvenWhenNotRequired)
+{
+    for (const bool requireUUID : {true, false})
+    {
+        EXPECT_THROW(
+            cm::store::dataType::Integration("bad\tid", "name", true, "security", std::nullopt, {}, {}, requireUUID),
+            std::runtime_error);
+    }
+}
+
+TEST(IntegrationTest, ConstructorInvalidDefaultParentThrows)
+{
+    EXPECT_THROW(
+        cm::store::dataType::Integration(validUUID(), "name", true, "security", std::string("bad\nid"), {}, {}),
+        std::runtime_error);
+}
+
+TEST(IntegrationTest, ConstructorDecoderUUIDsDifferingOnlyByCaseAreDistinct)
+{
+    // Identifiers are compared byte by byte: no case folding
+    EXPECT_NO_THROW(
+        cm::store::dataType::Integration(validUUID(), "name", true, "security", std::nullopt, {}, {"ABC", "abc"}));
 }
 
 TEST(IntegrationTest, ConstructorEmptyNameThrows)
@@ -344,11 +375,16 @@ TEST(IntegrationTest, ConstructorInvalidCategoryThrows)
                  std::runtime_error);
 }
 
-TEST(IntegrationTest, ConstructorInvalidDefaultParentThrows)
+TEST(IntegrationTest, ConstructorEmptyDefaultParentThrows)
 {
-    EXPECT_THROW(
-        cm::store::dataType::Integration(validUUID(), "name", true, "security", std::string("not-a-uuid"), {}, {}),
-        std::runtime_error);
+    EXPECT_THROW(cm::store::dataType::Integration(validUUID(), "name", true, "security", std::string(""), {}, {}),
+                 std::runtime_error);
+}
+
+TEST(IntegrationTest, ConstructorNonV4DefaultParentAccepted)
+{
+    EXPECT_NO_THROW(cm::store::dataType::Integration(
+        validUUID(), "name", true, "security", std::string("6093809a-6285-5cf8-9284-63bd68f796e9"), {}, {}));
 }
 
 TEST(IntegrationTest, ConstructorDuplicateDecoderUUIDsThrows)
@@ -395,11 +431,19 @@ TEST(IntegrationTest, FromJsonMissingIdRequiredThrows)
     EXPECT_THROW(cm::store::dataType::Integration::fromJson(j, true), std::runtime_error);
 }
 
-TEST(IntegrationTest, FromJsonInvalidIdRequiredThrows)
+TEST(IntegrationTest, FromJsonEmptyIdRequiredThrows)
 {
     auto j = makeValidIntegrationJson(false);
-    j.setString("not-a-valid-uuid", "/id");
+    j.setString("", "/id");
     EXPECT_THROW(cm::store::dataType::Integration::fromJson(j, true), std::runtime_error);
+}
+
+TEST(IntegrationTest, FromJsonNonV4IdRequiredAccepted)
+{
+    auto j = makeValidIntegrationJson(false);
+    j.setString("6093809a-6285-5cf8-9284-63bd68f796e9", "/id");
+    auto integration = cm::store::dataType::Integration::fromJson(j, true);
+    EXPECT_EQ(integration.getUUID(), "6093809a-6285-5cf8-9284-63bd68f796e9");
 }
 
 TEST(IntegrationTest, FromJsonMissingIdNotRequired)
@@ -471,11 +515,11 @@ TEST(IntegrationTest, FromJsonEmptyDefaultParentThrows)
     EXPECT_THROW(cm::store::dataType::Integration::fromJson(j, true), std::runtime_error);
 }
 
-TEST(IntegrationTest, FromJsonInvalidDefaultParentThrows)
+TEST(IntegrationTest, FromJsonNonV4DefaultParentAccepted)
 {
     auto j = makeValidIntegrationJson();
-    j.setString("not-a-valid-uuid", "/default_parent");
-    EXPECT_THROW(cm::store::dataType::Integration::fromJson(j, true), std::runtime_error);
+    j.setString("6093809a-6285-5cf8-9284-63bd68f796e9", "/default_parent");
+    EXPECT_NO_THROW(cm::store::dataType::Integration::fromJson(j, true));
 }
 
 TEST(IntegrationTest, ToJsonWithDecodersKVDBsAndDefaultParent)
@@ -658,6 +702,23 @@ TEST_F(CMStoreNSTest, CreateDuplicateNameThrows)
         std::runtime_error);
 }
 
+// Both names fold to decoder_a_b_0.json: the second create must not overwrite the first
+TEST_F(CMStoreNSTest, CreateCollidingFileNameThrows)
+{
+    auto store = makeStore();
+
+    auto uuid =
+        store->createResource("decoder/a_b/0", cm::store::ResourceType::DECODER, makeDecoderJson("decoder/a_b/0"));
+    EXPECT_THROW(
+        store->createResource("decoder/a/b_0", cm::store::ResourceType::DECODER, makeDecoderJson("decoder/a/b_0")),
+        std::runtime_error);
+
+    EXPECT_FALSE(store->assetExistsByName(base::Name("decoder/a/b_0")));
+    std::string nameStr;
+    EXPECT_EQ(store->getAssetByUUID(uuid).getString(nameStr, "/name"), json::RetGet::Success);
+    EXPECT_EQ(nameStr, "decoder/a_b/0");
+}
+
 TEST_F(CMStoreNSTest, ResolveUUIDFromName)
 {
     auto store = makeStore();
@@ -742,6 +803,56 @@ TEST_F(CMStoreNSTest, CreateResourceWithExistingIDPreservesIt)
     auto uuid = store->createResource(
         "decoder/withid/0", cm::store::ResourceType::DECODER, makeDecoderJson("decoder/withid/0", existingUUID));
     EXPECT_EQ(uuid, existingUUID);
+}
+
+TEST_F(CMStoreNSTest, CreateResourceWithNonV4IDPreservesIt)
+{
+    auto store = makeStore();
+
+    // UUIDv5 and a custom identifier: both are opaque to the store
+    EXPECT_EQ(store->createResource("decoder/v5/0",
+                                    cm::store::ResourceType::DECODER,
+                                    makeDecoderJson("decoder/v5/0", "6093809a-6285-5cf8-9284-63bd68f796e9")),
+              "6093809a-6285-5cf8-9284-63bd68f796e9");
+    EXPECT_EQ(store->createResource("decoder/custom/0",
+                                    cm::store::ResourceType::DECODER,
+                                    makeDecoderJson("decoder/custom/0", "custom/id_1")),
+              "custom/id_1");
+    EXPECT_TRUE(store->assetExistsByUUID("custom/id_1"));
+    EXPECT_EQ(std::get<0>(store->resolveNameFromUUID("custom/id_1")), "decoder/custom/0");
+}
+
+TEST_F(CMStoreNSTest, CreateResourceIDsDifferingOnlyByCaseAreDistinct)
+{
+    auto store = makeStore();
+
+    // Identifiers are stored and looked up byte by byte: no normalization is applied
+    store->createResource(
+        "decoder/upper/0", cm::store::ResourceType::DECODER, makeDecoderJson("decoder/upper/0", "ABC"));
+    store->createResource(
+        "decoder/lower/0", cm::store::ResourceType::DECODER, makeDecoderJson("decoder/lower/0", "abc"));
+
+    EXPECT_TRUE(store->assetExistsByUUID("ABC"));
+    EXPECT_TRUE(store->assetExistsByUUID("abc"));
+    EXPECT_FALSE(store->assetExistsByUUID("Abc"));
+    EXPECT_EQ(std::get<0>(store->resolveNameFromUUID("ABC")), "decoder/upper/0");
+    EXPECT_EQ(std::get<0>(store->resolveNameFromUUID("abc")), "decoder/lower/0");
+}
+
+TEST_F(CMStoreNSTest, CreateResourceWithInvalidIDThrows)
+{
+    auto store = makeStore();
+
+    EXPECT_THROW(store->createResource(
+                     "decoder/ctrl/0", cm::store::ResourceType::DECODER, makeDecoderJson("decoder/ctrl/0", "bad\nid")),
+                 std::runtime_error);
+    EXPECT_THROW(
+        store->createResource(
+            "decoder/long/0",
+            cm::store::ResourceType::DECODER,
+            makeDecoderJson("decoder/long/0", std::string(base::utils::generators::MAX_RESOURCE_ID_LENGTH + 1, 'a'))),
+        std::runtime_error);
+    EXPECT_FALSE(store->assetExistsByUUID("bad\nid"));
 }
 
 // ======================== Policy ========================
@@ -836,6 +947,217 @@ TEST_F(CMStoreNSTest, GetOutputsForSpaceEmptyKeyFallsBackToDefault)
     auto store = makeStore();
     const auto outputs = store->getOutputsForSpace("");
     ASSERT_EQ(outputs.size(), 1U);
+}
+
+// ======================== Local outputs reader and check ========================
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsPutsNameFirstAndKeepsEveryKey)
+{
+    writeFile(outputsPath() / "default" / "reordered.yml",
+              "outputs:\n  - file: alerts\nenabled: true\ncheck: exists($a)\nmetadata:\n  title: t\n"
+              "parents:\n  - output/p/0\nname: output/reordered/0\n");
+    writeFile(outputsPath() / "default" / "notes.txt", "not an output");
+
+    const auto outputs = cm::store::readLocalOutputs(outputsPath() / "default");
+    ASSERT_EQ(outputs.size(), 1U);
+    const auto fields = outputs[0].getFields();
+    ASSERT_TRUE(fields.has_value());
+    ASSERT_EQ(fields->size(), 6U);
+    EXPECT_EQ(fields->at(0), "name");
+    EXPECT_EQ(fields->at(1), "parents");
+    EXPECT_EQ(fields->at(2), "check");
+    EXPECT_EQ(fields->at(3), "outputs");
+    std::string name;
+    ASSERT_EQ(outputs[0].getString(name, "/name"), json::RetGet::Success);
+    EXPECT_EQ(name, "output/reordered/0");
+    EXPECT_TRUE(outputs[0].getBool("/enabled").value_or(false));
+    EXPECT_TRUE(outputs[0].exists("/metadata/title"));
+    EXPECT_TRUE(outputs[0].isArray("/outputs"));
+}
+
+TEST_F(CMStoreNSTest, GetOutputsForSpaceAppliesTheReaderRules)
+{
+    const auto file = outputsPath() / "default" / "no-enabled.yml";
+    writeFile(file, "name: output/no-enabled/0\noutputs:\n  - file: alerts\n");
+
+    auto store = makeStore();
+    try
+    {
+        (void)store->getOutputsForSpace("standard");
+        FAIL() << "an output file without 'enabled' was accepted";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_NE(std::string(e.what()).find(file.string()), std::string::npos) << e.what();
+        EXPECT_NE(std::string(e.what()).find("/enabled"), std::string::npos) << e.what();
+    }
+}
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsRefusesNameThatIsNotAnOutputName)
+{
+    for (const auto& name : {"notaname", "decoder/x/0", "output/x", "[1, 2]"})
+    {
+        const auto file = outputsPath() / "default" / "bad-name.yml";
+        writeFile(file, fmt::format("name: {}\nenabled: true\n", name));
+
+        try
+        {
+            (void)cm::store::readLocalOutputs(outputsPath() / "default");
+            FAIL() << "accepted name: " << name;
+        }
+        catch (const std::runtime_error& e)
+        {
+            EXPECT_NE(std::string(e.what()).find(file.string()), std::string::npos) << e.what();
+        }
+    }
+}
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsRefusesKeyAnOutputDoesNotHave)
+{
+    for (const auto& key : {"foo: bar", "output:\n  - file: alerts", "normalize:\n  - map:\n      - a: b"})
+    {
+        const auto file = outputsPath() / "default" / "unknown-key.yml";
+        writeFile(file, fmt::format("name: output/unknown-key/0\nenabled: true\n{}\n", key));
+
+        try
+        {
+            (void)cm::store::readLocalOutputs(outputsPath() / "default");
+            FAIL() << "accepted key: " << key;
+        }
+        catch (const std::runtime_error& e)
+        {
+            EXPECT_NE(std::string(e.what()).find(file.string()), std::string::npos) << e.what();
+            EXPECT_NE(std::string(e.what()).find("unknown key '"), std::string::npos) << e.what();
+        }
+    }
+}
+
+TEST_F(CMStoreNSTest, ReadLocalOutputsRefusesTwoFilesWithTheSameName)
+{
+    writeOutputFile(outputsPath() / "default" / "one.yml", "output/same/0");
+    writeOutputFile(outputsPath() / "default" / "two.yaml", "output/same/0");
+
+    try
+    {
+        (void)cm::store::readLocalOutputs(outputsPath() / "default");
+        FAIL() << "two files defining the same output were accepted";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("define the same output 'output/same/0'"), std::string::npos) << e.what();
+    }
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesAcceptsLoadableFiles)
+{
+    std::filesystem::create_directories(outputsPath() / "standard");
+    writeOutputFile(outputsPath() / "default" / "default-output.yml", "output/default/0");
+    writeOutputFile(outputsPath() / "standard" / "space-output.yaml", "output/standard/0");
+    writeFile(outputsPath() / "default" / "notes.txt", "not an output");
+
+    EXPECT_EQ(cm::store::checkOutputFiles(outputsPath()), std::nullopt);
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesPathTheStoreRefuses)
+{
+    auto error = cm::store::checkOutputFiles(outputsPath() / "missing");
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("is not an absolute path to a directory"), std::string::npos) << *error;
+
+    error = cm::store::checkOutputFiles("relative/outputs");
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("is not an absolute path to a directory"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRequiresTheDefaultDirectory)
+{
+    std::filesystem::remove_all(outputsPath() / "default");
+    writeOutputFile(outputsPath() / "standard" / "space-output.yml", "output/standard/0");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find((outputsPath() / "default").string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("does not exist"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithoutEnabled)
+{
+    const auto file = outputsPath() / "standard" / "no-enabled.yml";
+    writeOutputFile(outputsPath() / "default" / "default-output.yml", "output/default/0");
+    writeFile(file, "name: output/no-enabled/0\noutputs:\n  - file: alerts\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("/enabled"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesEnabledThatIsNotBoolean)
+{
+    writeFile(outputsPath() / "default" / "text-enabled.yml", "name: output/text/0\nenabled: \"yes\"\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("/enabled"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithoutName)
+{
+    const auto file = outputsPath() / "default" / "no-name.yml";
+    writeFile(file, "enabled: true\noutputs:\n  - file: alerts\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("'name'"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesNamesFileWithInvalidYAML)
+{
+    const auto file = outputsPath() / "default" / "bad.yml";
+    writeFile(file, "key: value\n  bad: : indent\n: : :");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesEmptyFile)
+{
+    const auto file = outputsPath() / "default" / "empty.yml";
+    writeFile(file, "\n");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find("is empty"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesDirectoryWithoutOutputs)
+{
+    writeOutputFile(outputsPath() / "default" / "default-output.yml", "output/default/0");
+    std::filesystem::create_directories(outputsPath() / "standard");
+    writeFile(outputsPath() / "standard" / "notes.txt", "not an output");
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find((outputsPath() / "standard").string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("holds no output file"), std::string::npos) << *error;
+}
+
+TEST_F(CMStoreNSTest, CheckOutputFilesRefusesFileItCannotOpen)
+{
+    if (geteuid() == 0)
+    {
+        GTEST_SKIP() << "root opens any file";
+    }
+    const auto file = outputsPath() / "default" / "private.yml";
+    writeOutputFile(file, "output/private/0");
+    std::filesystem::permissions(file, std::filesystem::perms::none);
+
+    const auto error = cm::store::checkOutputFiles(outputsPath());
+    ASSERT_TRUE(error.has_value());
+    EXPECT_NE(error->find(file.string()), std::string::npos) << *error;
+    EXPECT_NE(error->find("Failed to open"), std::string::npos) << *error;
 }
 
 // ======================== Integration CRUD ========================
@@ -1072,6 +1394,50 @@ TEST_F(CMStoreTest, GetNSNonexistentThrows)
     EXPECT_THROW(store->getNS(cm::store::NamespaceId("missing")), std::runtime_error);
 }
 
+TEST_F(CMStoreTest, MissingNamespaceErrorTruncatesALongId)
+{
+    auto store = makeStore();
+    // The longest namespace id
+    const std::string longId(255, 'a');
+    const cm::store::NamespaceId nsId(longId);
+
+    const auto expectThrowsTruncated = [&](const std::function<void()>& call)
+    {
+        try
+        {
+            call();
+            FAIL() << "Expected std::runtime_error";
+        }
+        catch (const std::runtime_error& e)
+        {
+            const std::string what = e.what();
+            EXPECT_EQ(what.find(longId), std::string::npos);
+            EXPECT_NE(what.find("Namespace does not exist: " + std::string(128, 'a') + "... (255 bytes)"),
+                      std::string::npos)
+                << what;
+        }
+    };
+
+    expectThrowsTruncated([&]() { store->getNS(nsId); });
+    expectThrowsTruncated([&]() { store->getNSReader(nsId); });
+    expectThrowsTruncated([&]() { store->deleteNamespace(nsId); });
+    expectThrowsTruncated([&]() { store->renameNamespace(nsId, cm::store::NamespaceId("other")); });
+}
+
+TEST_F(CMStoreTest, InvalidNamespaceIdErrorTruncatesTheValue)
+{
+    const std::string longId = std::string(5000, 'a') + "-";
+    try
+    {
+        cm::store::NamespaceId nsId(longId);
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_STREQ(e.what(), ("Invalid namespace ID: " + std::string(128, 'a') + "... (5001 bytes)").c_str());
+    }
+}
+
 TEST_F(CMStoreTest, LoadExistingNamespacesFromDisk)
 {
     // Create a namespace directory on disk first
@@ -1145,11 +1511,38 @@ TEST(KVDBTest, ConstructorEmptyUUIDNotRequired)
     EXPECT_NO_THROW(cm::store::dataType::KVDB("", "name", std::move(content), true, false));
 }
 
-TEST(KVDBTest, ConstructorInvalidUUIDThrows)
+TEST(KVDBTest, ConstructorNonV4UUIDAccepted)
 {
-    json::Json content;
-    content.setString("v", "/k");
-    EXPECT_THROW(cm::store::dataType::KVDB("not-a-uuid", "name", std::move(content), true, true), std::runtime_error);
+    // The identifier is opaque to the engine: any UUID version or format is accepted
+    json::Json contentV5;
+    contentV5.setString("v", "/k");
+    EXPECT_NO_THROW(
+        cm::store::dataType::KVDB("6093809a-6285-5cf8-9284-63bd68f796e9", "name", std::move(contentV5), true, true));
+
+    json::Json contentOther;
+    contentOther.setString("v", "/k");
+    EXPECT_NO_THROW(cm::store::dataType::KVDB("not-a-uuid", "name", std::move(contentOther), true, true));
+}
+
+TEST(KVDBTest, ConstructorInvalidUUIDThrowsEvenWhenNotRequired)
+{
+    // A present identifier is always checked, even if the caller does not require one
+    for (const bool requireUUID : {true, false})
+    {
+        json::Json contentCtrl;
+        contentCtrl.setString("v", "/k");
+        EXPECT_THROW(cm::store::dataType::KVDB("bad\nid", "name", std::move(contentCtrl), true, requireUUID),
+                     std::runtime_error);
+
+        json::Json contentLong;
+        contentLong.setString("v", "/k");
+        EXPECT_THROW(cm::store::dataType::KVDB(std::string(base::utils::generators::MAX_RESOURCE_ID_LENGTH + 1, 'a'),
+                                               "name",
+                                               std::move(contentLong),
+                                               true,
+                                               requireUUID),
+                     std::runtime_error);
+    }
 }
 
 TEST(KVDBTest, ConstructorEmptyNameThrows)
@@ -1177,10 +1570,10 @@ TEST(KVDBTest, FromJsonMissingIdRequiredThrows)
     EXPECT_THROW(cm::store::dataType::KVDB::fromJson(j, true), std::runtime_error);
 }
 
-TEST(KVDBTest, FromJsonInvalidIdRequiredThrows)
+TEST(KVDBTest, FromJsonEmptyIdRequiredThrows)
 {
     json::Json j;
-    j.setString("not-a-uuid", "/id");
+    j.setString("", "/id");
     j.setString("test_kvdb", "/metadata/title");
     j.setBool(true, "/enabled");
     json::Json content;
@@ -1188,6 +1581,20 @@ TEST(KVDBTest, FromJsonInvalidIdRequiredThrows)
     j.set("/content", content);
 
     EXPECT_THROW(cm::store::dataType::KVDB::fromJson(j, true), std::runtime_error);
+}
+
+TEST(KVDBTest, FromJsonNonV4IdRequiredAccepted)
+{
+    json::Json j;
+    j.setString("6093809a-6285-5cf8-9284-63bd68f796e9", "/id");
+    j.setString("test_kvdb", "/metadata/title");
+    j.setBool(true, "/enabled");
+    json::Json content;
+    content.setString("v", "/k");
+    j.set("/content", content);
+
+    auto kvdb = cm::store::dataType::KVDB::fromJson(j, true);
+    EXPECT_EQ(kvdb.getUUID(), "6093809a-6285-5cf8-9284-63bd68f796e9");
 }
 
 TEST(KVDBTest, FromJsonMissingTitleThrows)
@@ -1301,6 +1708,82 @@ TEST(PolicyTest, ConstructorInvalidOriginSpaceThrows)
                  std::runtime_error);
 }
 
+TEST(PolicyTest, OriginSpaceValidationIsLinear)
+{
+    // 1M characters overflowed the stack with std::regex_match; now they are scanned and refused for their length
+    const std::string longValid(1'000'000, 'a');
+    EXPECT_THROW(
+        cm::store::dataType::Policy("title", true, validUUID(), {}, {}, {}, {}, longValid, "", false, false, true),
+        std::runtime_error);
+
+    std::string longInvalid(1'000'000, 'a');
+    longInvalid.back() = '-';
+    EXPECT_THROW(
+        cm::store::dataType::Policy("title", true, validUUID(), {}, {}, {}, {}, longInvalid, "", false, false, true),
+        std::runtime_error);
+}
+
+TEST(PolicyTest, OriginSpaceLengthIsBounded)
+{
+    EXPECT_NO_THROW(cm::store::dataType::Policy(
+        "title", true, validUUID(), {}, {}, {}, {}, std::string(255, 'a'), "", false, false, true));
+    try
+    {
+        cm::store::dataType::Policy(
+            "title", true, validUUID(), {}, {}, {}, {}, std::string(256, 'a'), "", false, false, true);
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_STREQ(e.what(), "'origin_space' is too long: 256 characters. At most 255 are allowed.");
+    }
+}
+
+TEST(PolicyTest, InvalidOriginSpaceErrorTruncatesTheValue)
+{
+    std::string longInvalid(5000, 'a');
+    longInvalid.back() = '-';
+    try
+    {
+        cm::store::dataType::Policy("title", true, validUUID(), {}, {}, {}, {}, longInvalid, "", false, false, true);
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        const std::string what {e.what()};
+        EXPECT_EQ(what.find(longInvalid), std::string::npos);
+        EXPECT_NE(what.find("'" + std::string(128, 'a') + "... (5000 bytes)'"), std::string::npos) << what;
+    }
+}
+
+TEST(PolicyTest, ConstructorNonV4RootDecoderAccepted)
+{
+    // The root decoder identifier is opaque: any UUID version or custom string is accepted
+    EXPECT_NO_THROW(cm::store::dataType::Policy(
+        "t", true, "6093809a-6285-5cf8-9284-63bd68f796e9", {}, {}, {}, {}, "UNDEFINED", "", false, false, true));
+    EXPECT_NO_THROW(
+        cm::store::dataType::Policy("t", true, "custom/id_1", {}, {}, {}, {}, "UNDEFINED", "", false, false, true));
+}
+
+TEST(PolicyTest, ConstructorInvalidRootDecoderThrows)
+{
+    EXPECT_THROW(cm::store::dataType::Policy("t", true, "bad\nid", {}, {}, {}, {}, "UNDEFINED", "", false, false, true),
+                 std::runtime_error);
+    EXPECT_THROW(cm::store::dataType::Policy("t",
+                                             true,
+                                             std::string(base::utils::generators::MAX_RESOURCE_ID_LENGTH + 1, 'a'),
+                                             {},
+                                             {},
+                                             {},
+                                             {},
+                                             "UNDEFINED",
+                                             "",
+                                             false,
+                                             false,
+                                             true),
+                 std::runtime_error);
+}
+
 TEST(PolicyTest, ConstructorDuplicateIntegrationsThrows)
 {
     const std::string uuid = validUUID();
@@ -1391,12 +1874,19 @@ TEST(PolicyTest, FromJsonRootDecoderNullUUIDIsEmpty)
     EXPECT_TRUE(p.getRootDecoderUUID().empty());
 }
 
- TEST(PolicyTest, FromJsonRootDecoderWrongTypeThrows)
- {
-     auto j = makeValidPolicyJson();
-     j.setInt(42, "/root_decoder");
-     EXPECT_THROW(cm::store::dataType::Policy::fromJson(j), std::runtime_error);
- }
+TEST(PolicyTest, FromJsonInvalidRootDecoderThrows)
+{
+    auto j = makeValidPolicyJson();
+    j.setString("bad\tid", "/root_decoder");
+    EXPECT_THROW(cm::store::dataType::Policy::fromJson(j), std::runtime_error);
+}
+
+TEST(PolicyTest, FromJsonRootDecoderWrongTypeThrows)
+{
+    auto j = makeValidPolicyJson();
+    j.setInt(42, "/root_decoder");
+    EXPECT_THROW(cm::store::dataType::Policy::fromJson(j), std::runtime_error);
+}
 
 TEST(PolicyTest, FromJsonMissingIntegrationsThrows)
 {
@@ -1788,11 +2278,11 @@ TEST_F(CMStoreNSTest, RebuildCacheSkipsFileWithInvalidJSON)
     EXPECT_EQ(store->getCollection(cm::store::ResourceType::DECODER).size(), 1u);
 }
 
-TEST_F(CMStoreNSTest, RebuildCacheSkipsFileWithExistingInvalidUUID)
+TEST_F(CMStoreNSTest, RebuildCacheSkipsFileWithEmptyUUID)
 {
     std::filesystem::remove(storagePath() / "cache_ns.json");
     std::filesystem::create_directories(storagePath() / "decoders");
-    writeFile(storagePath() / "decoders" / "decoder_bad_0.json", R"({"id":"not-a-uuid"})");
+    writeFile(storagePath() / "decoders" / "decoder_bad_0.json", R"({"id":""})");
     writeFile(storagePath() / "decoders" / "decoder_ok_0.json", makeMinimalResourceJson().str());
 
     auto store = makeStore();

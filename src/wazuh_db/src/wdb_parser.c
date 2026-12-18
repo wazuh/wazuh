@@ -1,7 +1,6 @@
 /*
  * Wazuh Database Daemon
- * Copyright (C) 2015, Wazuh Inc.
- * January 16, 2018.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -9,10 +8,34 @@
  * Foundation.
  */
 
+#ifdef WAZUH_UNIT_TESTING
+#define STATIC
+#else
+#define STATIC static
+#endif
+
 #include "wazuhdb_op.h"
 #include "wdb.h"
 #include "cJSON.h"
 #include "wdb_state.h"
+#include <strings.h>
+
+/**
+ * @brief Tell whether a `global sql` statement is a plain SELECT, the only kind that cannot write.
+ *
+ * Leading whitespace is skipped; anything else (a comment, WITH, PRAGMA, any DML or DDL) counts as a
+ * possible write. A false "not a SELECT" only costs one recalculation of the group hash.
+ *
+ * @param sql The statement as the client sent it.
+ * @return true if it starts with SELECT, false otherwise.
+ */
+static bool wdb_global_sql_is_select(const char *sql) {
+    while (isspace((unsigned char)*sql)) {
+        sql++;
+    }
+
+    return strncasecmp(sql, "SELECT", 6) == 0;
+}
 
 sqlite3 * wdb_global_pre(void **wdb_ctx)
 {
@@ -21,6 +44,9 @@ sqlite3 * wdb_global_pre(void **wdb_ctx)
     struct timeval diff;
     wdb_t * wdb;
 
+    /* The HTTP routes enter here instead of wdb_parse(): count them in the total as well, so the
+     * per-target counters never add up to more than "received". */
+    w_inc_queries_total();
     w_inc_global();
 
     gettimeofday(&begin, 0);
@@ -45,6 +71,9 @@ sqlite3 * wdb_global_pre(void **wdb_ctx)
 
     if (!wdb->transaction && wdb_begin2(wdb) < 0) {
         mdebug1("Cannot begin transaction");
+        /* wdb_global_post() gets no context on this path: release the entry here, or the global.db
+         * mutex stays held and every later global query blocks. */
+        wdb_pool_leave(wdb);
         return NULL;
     }
 
@@ -102,7 +131,15 @@ int wdb_parse(char * input, char * output, int peer) {
 
         w_inc_global();
 
-        mdebug2("Global query: %s", query);
+        // The arguments of these two commands are the agent's key and re-enrollment secret, and this
+        // log is readable through GET /cluster/<node>/logs with ordinary read permission: only the verb goes
+        // in (issue #39078, H05). Every other global command logs whole, as before.
+        if (!strncmp(query, "insert-agent ", 13) || !strncmp(query, "set-agent-credentials ", 22)) {
+            mdebug2("Global query: %.*s (arguments not logged: they carry credentials)",
+                    (int)strcspn(query, " "), query);
+        } else {
+            mdebug2("Global query: %s", query);
+        }
 
         gettimeofday(&begin, 0);
         if (wdb = wdb_open_global(), !wdb) {
@@ -142,10 +179,20 @@ int wdb_parse(char * input, char * output, int peer) {
                 sql = next;
 
                 gettimeofday(&begin, 0);
-                data = wdb_exec(wdb->db, sql);
+                data = wdb_exec_restricted(wdb->db, sql);
                 gettimeofday(&end, 0);
                 timersub(&end, &begin, &diff);
                 w_inc_global_sql_time(diff);
+
+                /* The group-hash cache is computed from the agent rows' group_hash, which a statement
+                 * changes by updating that column or by inserting, replacing or deleting agents, under
+                 * any quoting, alias or WITH clause, so telling from the text which tables a statement
+                 * touches would be fragile. Clear it after anything but a plain SELECT instead, and
+                 * even when the statement failed: UPDATE OR FAIL keeps the rows it changed before the
+                 * error. */
+                if (!wdb_global_sql_is_select(sql)) {
+                    wdb_global_group_hash_cache(WDB_GLOBAL_GROUP_HASH_CLEAR, NULL);
+                }
                 if (data) {
                     out = cJSON_PrintUnformatted(data);
                     snprintf(output, OS_MAXSTR + 1, "ok %s", out);
@@ -171,20 +218,6 @@ int wdb_parse(char * input, char * output, int peer) {
                 gettimeofday(&end, 0);
                 timersub(&end, &begin, &diff);
                 w_inc_global_agent_insert_agent_time(diff);
-            }
-        } else if (strcmp(query, "update-agent-name") == 0) {
-            w_inc_global_agent_update_agent_name();
-            if (!next) {
-                mdebug1("Global DB Invalid DB query syntax for update-agent-name.");
-                mdebug2("Global DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                result = OS_INVALID;
-            } else {
-                gettimeofday(&begin, 0);
-                result = wdb_parse_global_update_agent_name(wdb, next, output);
-                gettimeofday(&end, 0);
-                timersub(&end, &begin, &diff);
-                w_inc_global_agent_update_agent_name_time(diff);
             }
         } else if (strcmp(query, "update-agent-data") == 0) {
             w_inc_global_agent_update_agent_data();
@@ -213,6 +246,20 @@ int wdb_parse(char * input, char * output, int peer) {
                 gettimeofday(&end, 0);
                 timersub(&end, &begin, &diff);
                 w_inc_global_agent_update_keepalive_time(diff);
+            }
+        } else if (strcmp(query, "set-agent-credentials") == 0) {
+            w_inc_global_agent_set_agent_credentials();
+            if (!next) {
+                mdebug1("Global DB Invalid DB query syntax for set-agent-credentials.");
+                mdebug2("Global DB query error near: %s", query);
+                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
+                result = OS_INVALID;
+            } else {
+                gettimeofday(&begin, 0);
+                result = wdb_parse_global_set_agent_credentials(wdb, next, output);
+                gettimeofday(&end, 0);
+                timersub(&end, &begin, &diff);
+                w_inc_global_agent_set_agent_credentials_time(diff);
             }
         } else if (strcmp(query, "update-connection-status") == 0) {
             w_inc_global_agent_update_connection_status();
@@ -256,20 +303,6 @@ int wdb_parse(char * input, char * output, int peer) {
                 timersub(&end, &begin, &diff);
                 w_inc_global_agent_delete_agent_time(diff);
             }
-        } else if (strcmp(query, "select-agent-name") == 0) {
-            w_inc_global_agent_select_agent_name();
-            if (!next) {
-                mdebug1("Global DB Invalid DB query syntax for select-agent-name.");
-                mdebug2("Global DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                result = OS_INVALID;
-            } else {
-                gettimeofday(&begin, 0);
-                result = wdb_parse_global_select_agent_name(wdb, next, output);
-                gettimeofday(&end, 0);
-                timersub(&end, &begin, &diff);
-                w_inc_global_agent_select_agent_name_time(diff);
-            }
         } else if (strcmp(query, "select-agent-group") == 0) {
             w_inc_global_agent_select_agent_group();
             if (!next) {
@@ -283,20 +316,6 @@ int wdb_parse(char * input, char * output, int peer) {
                 gettimeofday(&end, 0);
                 timersub(&end, &begin, &diff);
                 w_inc_global_agent_select_agent_group_time(diff);
-            }
-        } else if (strcmp(query, "find-agent") == 0) {
-            w_inc_global_agent_find_agent();
-            if (!next) {
-                mdebug1("Global DB Invalid DB query syntax for find-agent.");
-                mdebug2("Global DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                result = OS_INVALID;
-            } else {
-                gettimeofday(&begin, 0);
-                result = wdb_parse_global_find_agent(wdb, next, output);
-                gettimeofday(&end, 0);
-                timersub(&end, &begin, &diff);
-                w_inc_global_agent_find_agent_time(diff);
             }
         } else if (strcmp(query, "find-group") == 0) {
             w_inc_global_group_find_group();
@@ -325,20 +344,6 @@ int wdb_parse(char * input, char * output, int peer) {
                 gettimeofday(&end, 0);
                 timersub(&end, &begin, &diff);
                 w_inc_global_group_insert_agent_group_time(diff);
-            }
-        } else if (strcmp(query, "select-group-belong") == 0) {
-            w_inc_global_belongs_select_group_belong();
-            if (!next) {
-                mdebug1("Global DB Invalid DB query syntax for select-group-belong.");
-                mdebug2("Global DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                result = OS_INVALID;
-            } else {
-                gettimeofday(&begin, 0);
-                result = wdb_parse_global_select_group_belong(wdb, next, output);
-                gettimeofday(&end, 0);
-                timersub(&end, &begin, &diff);
-                w_inc_global_belongs_select_group_belong_time(diff);
             }
         } else if (strcmp(query, "get-group-agents") == 0) {
             w_inc_global_belongs_get_group_agent();
@@ -424,20 +429,6 @@ int wdb_parse(char * input, char * output, int peer) {
                 timersub(&end, &begin, &diff);
                 w_inc_global_agent_sync_agent_info_set_time(diff);
             }
-        } else if (strcmp(query, "get-groups-integrity") == 0) {
-            w_inc_global_agent_get_groups_integrity();
-            if (!next) {
-                mdebug1("Global DB Invalid DB query syntax for get-groups-integrity.");
-                mdebug2("Global DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                result = OS_INVALID;
-            } else {
-                gettimeofday(&begin, 0);
-                result = wdb_parse_get_groups_integrity(wdb, next, output);
-                gettimeofday(&end, 0);
-                timersub(&end, &begin, &diff);
-                w_inc_global_agent_get_groups_integrity_time(diff);
-            }
         } else if (strcmp(query, "recalculate-agent-group-hashes") == 0) {
             w_inc_global_agent_recalculate_agent_group_hashes();
             gettimeofday(&begin, 0);
@@ -494,20 +485,6 @@ int wdb_parse(char * input, char * output, int peer) {
                 timersub(&end, &begin, &diff);
                 w_inc_global_agent_get_agent_info_time(diff);
             }
-        } else if (strcmp(query, "reset-agents-connection") == 0) {
-            w_inc_global_agent_reset_agents_connection();
-            if (!next) {
-                mdebug1("Global DB Invalid DB query syntax for reset-agents-connection.");
-                mdebug2("Global DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                result = OS_INVALID;
-            } else {
-                gettimeofday(&begin, 0);
-                result = wdb_parse_reset_agents_connection(wdb, next, output);
-                gettimeofday(&end, 0);
-                timersub(&end, &begin, &diff);
-                w_inc_global_agent_reset_agents_connection_time(diff);
-            }
         } else if (strcmp(query, "get-agents-by-connection-status") == 0) {
             w_inc_global_agent_get_agents_by_connection_status();
             if (!next) {
@@ -537,95 +514,23 @@ int wdb_parse(char * input, char * output, int peer) {
                 timersub(&end, &begin, &diff);
                 w_inc_global_backup_time(diff);
             }
-        } else if (strcmp(query, "vacuum") == 0) {
-            w_inc_global_vacuum();
+        } else if (strcmp(query, "commit") == 0) {
+            /* End the deferred transaction NOW instead of when wdb_commit_old() gets to it. The
+             * caller is authd, which may only forget a journaled identity transition once the
+             * write is durable, and an `ok` from insert-agent is not that (issue #39078, H03). */
+            w_inc_global_commit();
             gettimeofday(&begin, 0);
             if (wdb_commit2(wdb) < 0) {
                 mdebug1("Global DB Cannot end transaction.");
                 snprintf(output, OS_MAXSTR + 1, "err Cannot end transaction");
-                result = -1;
-            }
-
-            wdb_finalize_all_statements(wdb);
-
-            if (result != -1) {
-                if (wdb_vacuum(wdb) < 0) {
-                    mdebug1("Global DB Cannot vacuum database.");
-                    snprintf(output, OS_MAXSTR + 1, "err Cannot vacuum database");
-                    result = -1;
-                } else {
-                    int fragmentation_after_vacuum;
-
-                    // save fragmentation after vacuum
-                    if (fragmentation_after_vacuum = wdb_get_db_state(wdb), fragmentation_after_vacuum == OS_INVALID) {
-                        mdebug1("Global DB Couldn't get fragmentation after vacuum for the database.");
-                        snprintf(output, OS_MAXSTR + 1, "err Vacuum performed, but couldn't get fragmentation information after vacuum");
-                        result = -1;
-                    } else {
-                        char str_vacuum_time[OS_SIZE_128] = { '\0' };
-                        char str_vacuum_value[OS_SIZE_128] = { '\0' };
-
-                        snprintf(str_vacuum_time, OS_SIZE_128, "%ld", time(0));
-                        snprintf(str_vacuum_value, OS_SIZE_128, "%d", fragmentation_after_vacuum);
-                        if (wdb_update_last_vacuum_data(wdb, str_vacuum_time, str_vacuum_value) != OS_SUCCESS) {
-                            mdebug1("Global DB Couldn't update last vacuum info for the database.");
-                            snprintf(output, OS_MAXSTR + 1, "err Vacuum performed, but last vacuum information couldn't be updated in the metadata table");
-                            result = -1;
-                        } else {
-                            cJSON *json_fragmentation = cJSON_CreateObject();
-                            cJSON_AddNumberToObject(json_fragmentation, "fragmentation_after_vacuum", fragmentation_after_vacuum);
-                            char *out = cJSON_PrintUnformatted(json_fragmentation);
-                            snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-
-                            os_free(out);
-                            cJSON_Delete(json_fragmentation);
-                            result = 0;
-                        }
-                    }
-                }
-            }
-            gettimeofday(&end, 0);
-            timersub(&end, &begin, &diff);
-            w_inc_global_vacuum_time(diff);
-        } else if (strcmp(query, "get_fragmentation") == 0) {
-            w_inc_global_get_fragmentation();
-            gettimeofday(&begin, 0);
-            int state = wdb_get_db_state(wdb);
-            int free_pages = wdb_get_db_free_pages_percentage(wdb);
-            if (state < 0 || free_pages < 0) {
-                mdebug1("Global DB Cannot get database fragmentation.");
-                snprintf(output, OS_MAXSTR + 1, "err Cannot get database fragmentation");
-                result = -1;
-            } else {
-                cJSON *json_fragmentation = cJSON_CreateObject();
-                cJSON_AddNumberToObject(json_fragmentation, "fragmentation", state);
-                cJSON_AddNumberToObject(json_fragmentation, "free_pages_percentage", free_pages);
-                char *out = cJSON_PrintUnformatted(json_fragmentation);
-                snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-
-                os_free(out);
-                cJSON_Delete(json_fragmentation);
-                result = 0;
-            }
-            gettimeofday(&end, 0);
-            timersub(&end, &begin, &diff);
-            w_inc_global_get_fragmentation_time(diff);
-        } else if (strcmp(query, "sleep") == 0) {
-            unsigned long delay_ms;
-            w_inc_global_sleep();
-            gettimeofday(&begin, 0);
-            if (!next || (delay_ms = strtoul(next, NULL, 10)) == ULONG_MAX) {
-                mdebug1("Global DB Invalid DB query syntax.");
-                mdebug2("Global DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
                 result = OS_INVALID;
             } else {
-                w_time_delay(delay_ms);
                 snprintf(output, OS_MAXSTR + 1, "ok ");
+                result = OS_SUCCESS;
             }
             gettimeofday(&end, 0);
             timersub(&end, &begin, &diff);
-            w_inc_global_sleep_time(diff);
+            w_inc_global_commit_time(diff);
         } else {
             mdebug1("Invalid DB query syntax.");
             mdebug2("Global DB query error near: %s", query);
@@ -676,7 +581,7 @@ int wdb_parse(char * input, char * output, int peer) {
                 sql = next;
 
                 gettimeofday(&begin, 0);
-                data = wdb_exec(wdb->db, sql);
+                data = wdb_exec_restricted(wdb->db, sql);
                 gettimeofday(&end, 0);
                 timersub(&end, &begin, &diff);
                 w_inc_mitre_sql_time(diff);
@@ -700,260 +605,6 @@ int wdb_parse(char * input, char * output, int peer) {
         }
         wdb_pool_leave(wdb);
         return result;
-    } else if (strcmp(actor, "task") == 0) {
-        cJSON *parameters_json = NULL;
-        const char *json_err;
-        query = next;
-
-        w_inc_task();
-
-        mdebug2("Task query: %s", query);
-
-        if (wdb = wdb_open_tasks(), !wdb) {
-            mdebug2("Couldn't open DB task: %s/%s.db", WDB_TASK_DIR, WDB_TASK_NAME);
-            snprintf(output, OS_MAXSTR + 1, "err Couldn't open DB task");
-            return OS_INVALID;
-        }
-        // Add the current peer to wdb structure
-        wdb->peer = peer;
-
-        if (next = wstr_chr(query, ' '), !next) {
-            mdebug1("Invalid DB query syntax.");
-            mdebug2("DB query error near: %s", query);
-            snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-            wdb_pool_leave(wdb);
-            return OS_INVALID;
-        }
-
-        *next++ = '\0';
-
-        if (!strcmp("upgrade", query)) {
-            w_inc_task_upgrade();
-            if (!next) {
-                mdebug1("Task DB Invalid DB query syntax.");
-                mdebug2("Task DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            // Detect parameters
-            if (parameters_json = cJSON_ParseWithOpts(next, &json_err, 0), !parameters_json) {
-                snprintf(output, OS_MAXSTR + 1, "err Invalid command parameters, near '%.32s'", next);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            gettimeofday(&begin, 0);
-            result = wdb_parse_task_upgrade(wdb, parameters_json, "upgrade", output);
-            gettimeofday(&end, 0);
-            timersub(&end, &begin, &diff);
-            w_inc_task_upgrade_time(diff);
-            cJSON_Delete(parameters_json);
-
-        } else if (!strcmp("upgrade_custom", query)) {
-            w_inc_task_upgrade_custom();
-            if (!next) {
-                mdebug1("Task DB Invalid DB query syntax.");
-                mdebug2("Task DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            // Detect parameters
-            if (parameters_json = cJSON_ParseWithOpts(next, &json_err, 0), !parameters_json) {
-                snprintf(output, OS_MAXSTR + 1, "err Invalid command parameters, near '%.32s'", next);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            gettimeofday(&begin, 0);
-            result = wdb_parse_task_upgrade(wdb, parameters_json, "upgrade_custom", output);
-            gettimeofday(&end, 0);
-            timersub(&end, &begin, &diff);
-            w_inc_task_upgrade_custom_time(diff);
-            cJSON_Delete(parameters_json);
-
-        } else if (!strcmp("upgrade_get_status", query)) {
-            w_inc_task_upgrade_get_status();
-            if (!next) {
-                mdebug1("Task DB Invalid DB query syntax.");
-                mdebug2("Task DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            // Detect parameters
-            if (parameters_json = cJSON_ParseWithOpts(next, &json_err, 0), !parameters_json) {
-                snprintf(output, OS_MAXSTR + 1, "err Invalid command parameters, near '%.32s'", next);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            gettimeofday(&begin, 0);
-            result = wdb_parse_task_upgrade_get_status(wdb, parameters_json, output);
-            gettimeofday(&end, 0);
-            timersub(&end, &begin, &diff);
-            w_inc_task_upgrade_get_status_time(diff);
-            cJSON_Delete(parameters_json);
-
-        } else if (!strcmp("upgrade_update_status", query)) {
-            w_inc_task_upgrade_update_status();
-            if (!next) {
-                mdebug1("Task DB Invalid DB query syntax.");
-                mdebug2("Task DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            // Detect parameters
-            if (parameters_json = cJSON_ParseWithOpts(next, &json_err, 0), !parameters_json) {
-                snprintf(output, OS_MAXSTR + 1, "err Invalid command parameters, near '%.32s'", next);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            gettimeofday(&begin, 0);
-            result = wdb_parse_task_upgrade_update_status(wdb, parameters_json, output);
-            gettimeofday(&end, 0);
-            timersub(&end, &begin, &diff);
-            w_inc_task_upgrade_update_status_time(diff);
-            cJSON_Delete(parameters_json);
-
-        } else if (!strcmp("upgrade_result", query)) {
-            w_inc_task_upgrade_result();
-            if (!next) {
-                mdebug1("Task DB Invalid DB query syntax.");
-                mdebug2("Task DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            // Detect parameters
-            if (parameters_json = cJSON_ParseWithOpts(next, &json_err, 0), !parameters_json) {
-                snprintf(output, OS_MAXSTR + 1, "err Invalid command parameters, near '%.32s'", next);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            gettimeofday(&begin, 0);
-            result = wdb_parse_task_upgrade_result(wdb, parameters_json, output);
-            gettimeofday(&end, 0);
-            timersub(&end, &begin, &diff);
-            w_inc_task_upgrade_result_time(diff);
-            cJSON_Delete(parameters_json);
-
-        } else if (!strcmp("upgrade_cancel_tasks", query)) {
-            w_inc_task_upgrade_cancel_tasks();
-            if (!next) {
-                mdebug1("Task DB Invalid DB query syntax.");
-                mdebug2("Task DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            // Detect parameters
-            if (parameters_json = cJSON_ParseWithOpts(next, &json_err, 0), !parameters_json) {
-                snprintf(output, OS_MAXSTR + 1, "err Invalid command parameters, near '%.32s'", next);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            gettimeofday(&begin, 0);
-            result = wdb_parse_task_upgrade_cancel_tasks(wdb, parameters_json, output);
-            gettimeofday(&end, 0);
-            timersub(&end, &begin, &diff);
-            w_inc_task_upgrade_cancel_tasks_time(diff);
-            cJSON_Delete(parameters_json);
-
-        } else if (!strcmp("set_timeout", query)) {
-            w_inc_task_set_timeout();
-            if (!next) {
-                mdebug1("Task DB Invalid DB query syntax.");
-                mdebug2("Task DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            // Detect parameters
-            if (parameters_json = cJSON_ParseWithOpts(next, &json_err, 0), !parameters_json) {
-                snprintf(output, OS_MAXSTR + 1, "err Invalid command parameters, near '%.32s'", next);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            gettimeofday(&begin, 0);
-            result = wdb_parse_task_set_timeout(wdb, parameters_json, output);
-            gettimeofday(&end, 0);
-            timersub(&end, &begin, &diff);
-            w_inc_task_set_timeout_time(diff);
-            cJSON_Delete(parameters_json);
-
-        } else if (!strcmp("delete_old", query)) {
-            w_inc_task_delete_old();
-            if (!next) {
-                mdebug1("Task DB Invalid DB query syntax.");
-                mdebug2("Task DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            // Detect parameters
-            if (parameters_json = cJSON_ParseWithOpts(next, &json_err, 0), !parameters_json) {
-                snprintf(output, OS_MAXSTR + 1, "err Invalid command parameters, near '%.32s'", next);
-                wdb_pool_leave(wdb);
-                return OS_INVALID;
-            }
-
-            gettimeofday(&begin, 0);
-            result = wdb_parse_task_delete_old(wdb, parameters_json, output);
-            gettimeofday(&end, 0);
-            timersub(&end, &begin, &diff);
-            w_inc_task_delete_old_time(diff);
-            cJSON_Delete(parameters_json);
-
-        } else if (!strcmp("sql", query)) {
-            w_inc_task_sql();
-            if (!next) {
-                mdebug1("Task DB Invalid DB query syntax.");
-                mdebug2("Task DB query error near: %s", query);
-                snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-                result = OS_INVALID;
-            } else {
-                sql = next;
-
-                gettimeofday(&begin, 0);
-                data = wdb_exec(wdb->db, sql);
-                gettimeofday(&end, 0);
-                timersub(&end, &begin, &diff);
-                w_inc_task_sql_time(diff);
-                if (data) {
-                    out = cJSON_PrintUnformatted(data);
-                    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-                    os_free(out);
-                    cJSON_Delete(data);
-                } else {
-                    mdebug1("Tasks DB Cannot execute SQL query; err database %s/%s.db: %s", WDB_TASK_DIR, WDB_TASK_NAME, sqlite3_errmsg(wdb->db));
-                    mdebug2("Tasks DB SQL query: %s", sql);
-                    snprintf(output, OS_MAXSTR + 1, "err Cannot execute Tasks database query; %s", sqlite3_errmsg(wdb->db));
-                    result = OS_INVALID;
-                }
-            }
-        } else {
-            mdebug1("Invalid DB query syntax.");
-            mdebug2("Task DB query error near: %s", query);
-            snprintf(output, OS_MAXSTR + 1, "err Invalid DB query syntax, near '%.32s'", query);
-            result = OS_INVALID;
-        }
-        wdb_pool_leave(wdb);
-        return result;
     } else {
         mdebug1("Invalid DB query actor: %s", actor);
         snprintf(output, OS_MAXSTR + 1, "err Invalid DB query actor: '%.32s'", actor);
@@ -969,13 +620,17 @@ int wdb_parse_global_insert_agent(wdb_t * wdb, char * input, char * output) {
     cJSON *j_ip = NULL;
     cJSON *j_register_ip = NULL;
     cJSON *j_internal_key = NULL;
+    cJSON *j_reenroll_secret = NULL;
     cJSON *j_group = NULL;
     cJSON *j_date_add = NULL;
 
     agent_data = cJSON_ParseWithOpts(input, &error, TRUE);
     if (!agent_data) {
         mdebug1("Global DB Invalid JSON syntax when inserting agent.");
-        mdebug2("Global DB JSON error near: %s", error);
+        // The offset, not the tail: `error` points into the payload, which carries internal_key and
+        // reenroll_secret, and this log is readable through the API (issue #39078, H05).
+        mdebug2("Global DB JSON syntax error at offset %ld when inserting agent.",
+                error != NULL ? (long)(error - input) : -1L);
         snprintf(output, OS_MAXSTR + 1, "err Invalid JSON syntax, near '%.32s'", input);
         return OS_INVALID;
     } else {
@@ -984,6 +639,7 @@ int wdb_parse_global_insert_agent(wdb_t * wdb, char * input, char * output) {
         j_ip = cJSON_GetObjectItem(agent_data, "ip");
         j_register_ip = cJSON_GetObjectItem(agent_data, "register_ip");
         j_internal_key = cJSON_GetObjectItem(agent_data, "internal_key");
+        j_reenroll_secret = cJSON_GetObjectItem(agent_data, "reenroll_secret");
         j_group = cJSON_GetObjectItem(agent_data, "group");
         j_date_add = cJSON_GetObjectItem(agent_data, "date_add");
 
@@ -998,10 +654,12 @@ int wdb_parse_global_insert_agent(wdb_t * wdb, char * input, char * output) {
             char* ip = cJSON_IsString(j_ip) ? j_ip->valuestring : NULL;
             char* register_ip = cJSON_IsString(j_register_ip) ? j_register_ip->valuestring : NULL;
             char* internal_key = cJSON_IsString(j_internal_key) ? j_internal_key->valuestring : NULL;
+            // Optional (#38993): absent or null for every record that carries no re-enrollment secret.
+            char* reenroll_secret = cJSON_IsString(j_reenroll_secret) ? j_reenroll_secret->valuestring : NULL;
             char* group = cJSON_IsString(j_group) ? j_group->valuestring : NULL;
             int date_add = j_date_add->valueint;
 
-            if (OS_SUCCESS != wdb_global_insert_agent(wdb, id, name, ip, register_ip, internal_key, group, date_add)) {
+            if (OS_SUCCESS != wdb_global_insert_agent(wdb, id, name, ip, register_ip, internal_key, reenroll_secret, group, date_add)) {
                 mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db: %s", WDB2_DIR, WDB_GLOB_NAME, sqlite3_errmsg(wdb->db));
                 snprintf(output, OS_MAXSTR + 1, "err Cannot execute Global database query; %s", sqlite3_errmsg(wdb->db));
                 cJSON_Delete(agent_data);
@@ -1023,48 +681,6 @@ int wdb_parse_global_insert_agent(wdb_t * wdb, char * input, char * output) {
     return OS_SUCCESS;
 }
 
-int wdb_parse_global_update_agent_name(wdb_t * wdb, char * input, char * output) {
-    cJSON *agent_data = NULL;
-    const char *error = NULL;
-    cJSON *j_id = NULL;
-    cJSON *j_name = NULL;
-
-    agent_data = cJSON_ParseWithOpts(input, &error, TRUE);
-    if (!agent_data) {
-        mdebug1("Global DB Invalid JSON syntax when updating agent name.");
-        mdebug2("Global DB JSON error near: %s", error);
-        snprintf(output, OS_MAXSTR + 1, "err Invalid JSON syntax, near '%.32s'", input);
-        return OS_INVALID;
-    } else {
-        j_id = cJSON_GetObjectItem(agent_data, "id");
-        j_name = cJSON_GetObjectItem(agent_data, "name");
-
-        if (cJSON_IsNumber(j_id) &&
-            cJSON_IsString(j_name) && j_name->valuestring) {
-            // Getting each field
-            int id = j_id->valueint;
-            char* name = j_name->valuestring;
-
-            if (OS_SUCCESS != wdb_global_update_agent_name(wdb, id, name)) {
-                mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db: %s", WDB2_DIR, WDB_GLOB_NAME, sqlite3_errmsg(wdb->db));
-                snprintf(output, OS_MAXSTR + 1, "err Cannot execute Global database query; %s", sqlite3_errmsg(wdb->db));
-                cJSON_Delete(agent_data);
-                return OS_INVALID;
-            }
-        } else {
-            mdebug1("Global DB Invalid JSON data when updating agent name.");
-            snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, near '%.32s'", input);
-            cJSON_Delete(agent_data);
-            return OS_INVALID;
-        }
-    }
-
-    snprintf(output, OS_MAXSTR + 1, "ok");
-    cJSON_Delete(agent_data);
-
-    return OS_SUCCESS;
-}
-
 int wdb_parse_global_update_agent_data(wdb_t * wdb, char * input, char * output) {
     cJSON *agent_data = NULL;
     const char *error = NULL;
@@ -1077,12 +693,9 @@ int wdb_parse_global_update_agent_data(wdb_t * wdb, char * input, char * output)
     cJSON *j_os_platform = NULL;
     cJSON *j_os_arch = NULL;
     cJSON *j_version = NULL;
-    cJSON *j_merged_sum = NULL;
-    cJSON *j_node_name = NULL;
     cJSON *j_agent_ip = NULL;
     cJSON *j_connection_status = NULL;
     cJSON *j_sync_status = NULL;
-    cJSON *j_group_config_status = NULL;
 
     agent_data = cJSON_ParseWithOpts(input, &error, TRUE);
     if (!agent_data) {
@@ -1100,12 +713,9 @@ int wdb_parse_global_update_agent_data(wdb_t * wdb, char * input, char * output)
         j_os_platform = cJSON_GetObjectItem(agent_data, "os_platform");
         j_os_arch = cJSON_GetObjectItem(agent_data, "os_arch");
         j_version = cJSON_GetObjectItem(agent_data, "version");
-        j_merged_sum = cJSON_GetObjectItem(agent_data, "merged_sum");
-        j_node_name = cJSON_GetObjectItem(agent_data, "node_name");
         j_agent_ip = cJSON_GetObjectItem(agent_data, "agent_ip");
         j_connection_status = cJSON_GetObjectItem(agent_data, "connection_status");
         j_sync_status = cJSON_GetObjectItem(agent_data, "sync_status");
-        j_group_config_status = cJSON_GetObjectItem(agent_data, "group_config_status");
 
         if (cJSON_IsNumber(j_id)) {
             // Getting each field
@@ -1118,19 +728,16 @@ int wdb_parse_global_update_agent_data(wdb_t * wdb, char * input, char * output)
             char *os_platform = cJSON_IsString(j_os_platform) ? j_os_platform->valuestring : NULL;
             char *os_arch = cJSON_IsString(j_os_arch) ? j_os_arch->valuestring : NULL;
             char *version = cJSON_IsString(j_version) ? j_version->valuestring : NULL;
-            char *merged_sum = cJSON_IsString(j_merged_sum) ? j_merged_sum->valuestring : NULL;
-            char *node_name = cJSON_IsString(j_node_name) ? j_node_name->valuestring : NULL;
             char *agent_ip = cJSON_IsString(j_agent_ip) ? j_agent_ip->valuestring : NULL;
             char *connection_status = cJSON_IsString(j_connection_status) ? j_connection_status->valuestring : NULL;
             char *sync_status = cJSON_IsString(j_sync_status) ? j_sync_status->valuestring : "synced";
-            char *group_config_status = cJSON_IsString(j_group_config_status) ? j_group_config_status->valuestring : NULL;
 
             char *validated_sync_status = wdb_global_validate_sync_status(wdb, id, sync_status);
 
             if (OS_SUCCESS != wdb_global_update_agent_version(wdb, id, os_name, os_version, os_major, os_minor,
                                                               os_type, os_platform, os_arch, version,
-                                                              merged_sum, node_name, agent_ip, connection_status,
-                                                              validated_sync_status, group_config_status)) {
+                                                              agent_ip, connection_status,
+                                                              validated_sync_status)) {
                 mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db: %s", WDB2_DIR, WDB_GLOB_NAME, sqlite3_errmsg(wdb->db));
                 snprintf(output, OS_MAXSTR + 1, "err Cannot execute Global database query; %s", sqlite3_errmsg(wdb->db));
                 cJSON_Delete(agent_data);
@@ -1190,6 +797,55 @@ int wdb_parse_global_update_agent_keepalive(wdb_t * wdb, char * input, char * ou
             os_free(validated_sync_status);
         } else {
             mdebug1("Global DB Invalid JSON data when updating agent keepalive.");
+            snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, near '%.32s'", input);
+            cJSON_Delete(agent_data);
+            return OS_INVALID;
+        }
+    }
+
+    snprintf(output, OS_MAXSTR + 1, "ok");
+    cJSON_Delete(agent_data);
+
+    return OS_SUCCESS;
+}
+
+int wdb_parse_global_set_agent_credentials(wdb_t * wdb, char * input, char * output) {
+    cJSON *agent_data = NULL;
+    const char *error = NULL;
+    cJSON *j_id = NULL;
+    cJSON *j_name = NULL;
+    cJSON *j_register_ip = NULL;
+    cJSON *j_internal_key = NULL;
+    cJSON *j_reenroll_secret = NULL;
+
+    agent_data = cJSON_ParseWithOpts(input, &error, TRUE);
+    if (!agent_data) {
+        mdebug1("Global DB Invalid JSON syntax when setting agent credentials.");
+        // Same rule as inserting an agent: the payload is the whole credential set (issue #39078, H05).
+        mdebug2("Global DB JSON syntax error at offset %ld when setting agent credentials.",
+                error != NULL ? (long)(error - input) : -1L);
+        snprintf(output, OS_MAXSTR + 1, "err Invalid JSON syntax, near '%.32s'", input);
+        return OS_INVALID;
+    } else {
+        j_id = cJSON_GetObjectItem(agent_data, "id");
+        j_name = cJSON_GetObjectItem(agent_data, "name");
+        j_register_ip = cJSON_GetObjectItem(agent_data, "register_ip");
+        j_internal_key = cJSON_GetObjectItem(agent_data, "internal_key");
+        j_reenroll_secret = cJSON_GetObjectItem(agent_data, "reenroll_secret");
+
+        // The five fields are mandatory: this replaces the agent's whole credential set at once (issue
+        // #38993); a partial one would leave a key without its secret, or the other way round.
+        if (cJSON_IsNumber(j_id) && cJSON_IsString(j_name) && cJSON_IsString(j_register_ip) &&
+            cJSON_IsString(j_internal_key) && cJSON_IsString(j_reenroll_secret)) {
+            if (OS_SUCCESS != wdb_global_set_agent_credentials(wdb, j_id->valueint, j_name->valuestring, j_register_ip->valuestring,
+                                                               j_internal_key->valuestring, j_reenroll_secret->valuestring)) {
+                mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db: %s", WDB2_DIR, WDB_GLOB_NAME, sqlite3_errmsg(wdb->db));
+                snprintf(output, OS_MAXSTR + 1, "err Cannot execute Global database query; %s", sqlite3_errmsg(wdb->db));
+                cJSON_Delete(agent_data);
+                return OS_INVALID;
+            }
+        } else {
+            mdebug1("Global DB Invalid JSON data when setting agent credentials.");
             snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, near '%.32s'", input);
             cJSON_Delete(agent_data);
             return OS_INVALID;
@@ -1273,8 +929,10 @@ int wdb_parse_global_update_status_code(wdb_t * wdb, char * input, char * output
         j_status_code = cJSON_GetObjectItem(agent_data, "status_code");
         j_version = cJSON_GetObjectItem(agent_data, "version");
         j_sync_status = cJSON_GetObjectItem(agent_data, "sync_status");
+        cJSON *j_connection_status = cJSON_GetObjectItem(agent_data, "connection_status");
 
-        if (cJSON_IsNumber(j_id) && cJSON_IsNumber(j_status_code) && (j_version == NULL || cJSON_IsString(j_version)) && cJSON_IsString(j_sync_status)) {
+        if (cJSON_IsNumber(j_id) && cJSON_IsNumber(j_status_code) && (j_version == NULL || cJSON_IsString(j_version)) &&
+            (j_connection_status == NULL || cJSON_IsString(j_connection_status)) && cJSON_IsString(j_sync_status)) {
             // Getting each field
             int id = j_id->valueint;
             int status_code = j_status_code->valueint;
@@ -1282,11 +940,16 @@ int wdb_parse_global_update_status_code(wdb_t * wdb, char * input, char * output
             if (j_version != NULL) {
                 version = j_version->valuestring;
             }
+            // Optional: when present, the keepalive is stamped along with the status code.
+            char *connection_status = NULL;
+            if (j_connection_status != NULL) {
+                connection_status = j_connection_status->valuestring;
+            }
             char *sync_status = j_sync_status->valuestring;
 
             char *validated_sync_status = wdb_global_validate_sync_status(wdb, id, sync_status);
 
-            if (OS_SUCCESS != wdb_global_update_agent_status_code(wdb, id, status_code, version, validated_sync_status)) {
+            if (OS_SUCCESS != wdb_global_update_agent_status_code(wdb, id, status_code, version, connection_status, validated_sync_status)) {
                 mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db: %s", WDB2_DIR, WDB_GLOB_NAME, sqlite3_errmsg(wdb->db));
                 snprintf(output, OS_MAXSTR + 1, "err Cannot execute Global database query; %s", sqlite3_errmsg(wdb->db));
                 cJSON_Delete(agent_data);
@@ -1327,27 +990,6 @@ int wdb_parse_global_delete_agent(wdb_t * wdb, char * input, char * output) {
     return OS_SUCCESS;
 }
 
-int wdb_parse_global_select_agent_name(wdb_t * wdb, char * input, char * output) {
-    int agent_id = 0;
-    cJSON *name = NULL;
-    char *out = NULL;
-
-    agent_id = atoi(input);
-
-    if (name = wdb_global_select_agent_name(wdb, agent_id), !name) {
-        mdebug1("Error getting agent name from global.db.");
-        snprintf(output, OS_MAXSTR + 1, "err Error getting agent name from global.db.");
-        return OS_INVALID;
-    }
-
-    out = cJSON_PrintUnformatted(name);
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-    os_free(out);
-    cJSON_Delete(name);
-
-    return OS_SUCCESS;
-}
-
 int wdb_parse_global_select_agent_group(wdb_t * wdb, char * input, char * output) {
     int agent_id = 0;
     cJSON *name = NULL;
@@ -1365,52 +1007,6 @@ int wdb_parse_global_select_agent_group(wdb_t * wdb, char * input, char * output
     snprintf(output, OS_MAXSTR + 1, "ok %s", out);
     os_free(out);
     cJSON_Delete(name);
-
-    return OS_SUCCESS;
-}
-
-int wdb_parse_global_find_agent(wdb_t * wdb, char * input, char * output) {
-    cJSON *agent_data = NULL;
-    const char *error = NULL;
-    cJSON *j_name = NULL;
-    cJSON *j_ip = NULL;
-    cJSON *j_id = NULL;
-    char *out = NULL;
-
-    agent_data = cJSON_ParseWithOpts(input, &error, TRUE);
-    if (!agent_data) {
-        mdebug1("Global DB Invalid JSON syntax when finding agent id.");
-        mdebug2("Global DB JSON error near: %s", error);
-        snprintf(output, OS_MAXSTR + 1, "err Invalid JSON syntax, near '%.32s'", input);
-        return OS_INVALID;
-    } else {
-        j_name = cJSON_GetObjectItem(agent_data, "name");
-        j_ip = cJSON_GetObjectItem(agent_data, "ip");
-
-        if (cJSON_IsString(j_name) && cJSON_IsString(j_ip)) {
-            // Getting each field
-            char *name = j_name->valuestring;
-            char *ip = j_ip->valuestring;
-
-            if (j_id = wdb_global_find_agent(wdb, name, ip), !j_id) {
-                mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db: %s", WDB2_DIR, WDB_GLOB_NAME, sqlite3_errmsg(wdb->db));
-                snprintf(output, OS_MAXSTR + 1, "err Cannot execute Global database query; %s", sqlite3_errmsg(wdb->db));
-                cJSON_Delete(agent_data);
-                return OS_INVALID;
-            }
-        } else {
-            mdebug1("Global DB Invalid JSON data when finding agent id.");
-            snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, near '%.32s'", input);
-            cJSON_Delete(agent_data);
-            return OS_INVALID;
-        }
-    }
-
-    out = cJSON_PrintUnformatted(j_id);
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-    os_free(out);
-    cJSON_Delete(j_id);
-    cJSON_Delete(agent_data);
 
     return OS_SUCCESS;
 }
@@ -1448,25 +1044,6 @@ int wdb_parse_global_insert_agent_group(wdb_t * wdb, char * input, char * output
     }
 
     snprintf(output, OS_MAXSTR + 1, "ok");
-
-    return OS_SUCCESS;
-}
-
-int wdb_parse_global_select_group_belong(wdb_t *wdb, char *input, char *output) {
-    int agent_id = atoi(input);
-    cJSON *agent_groups = NULL;
-
-    if (agent_groups = wdb_global_select_group_belong(wdb, agent_id), !agent_groups) {
-        mdebug1("Error getting agent groups information from global.db.");
-        snprintf(output, OS_MAXSTR + 1, "err Error getting agent groups information from global.db.");
-        return OS_INVALID;
-    }
-
-    char *out = NULL;
-    out = cJSON_PrintUnformatted(agent_groups);
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-    os_free(out);
-    cJSON_Delete(agent_groups);
 
     return OS_SUCCESS;
 }
@@ -1748,37 +1325,6 @@ int wdb_parse_global_sync_agent_info_set(wdb_t * wdb, char * input, char * outpu
     return OS_SUCCESS;
 }
 
-int wdb_parse_get_groups_integrity(wdb_t* wdb, char* input, char* output) {
-    int input_len = strlen(input);
-    if (input_len < OS_SHA1_HEXDIGEST_SIZE) {
-        mdebug1("Hash hex-digest does not have the expected length. Expected (%d) got (%d)",
-                OS_SHA1_HEXDIGEST_SIZE,
-                input_len);
-        snprintf(output,
-                 OS_MAXSTR + 1,
-                 "err Hash hex-digest does not have the expected length. Expected (%d) got (%d)",
-                 OS_SHA1_HEXDIGEST_SIZE,
-                 input_len);
-        return OS_INVALID;
-    }
-
-    os_sha1 hash = {0};
-    strncpy(hash, input, OS_SHA1_HEXDIGEST_SIZE);
-
-    cJSON *j_result = wdb_global_get_groups_integrity(wdb, hash);
-    if (j_result == NULL) {
-        mdebug1("Error getting groups integrity information from global.db.");
-        snprintf(output, OS_MAXSTR + 1, "err Error getting groups integrity information from global.db.");
-        return OS_INVALID;
-    }
-
-    char* out = cJSON_PrintUnformatted(j_result);
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-    os_free(out);
-    cJSON_Delete(j_result);
-    return OS_SUCCESS;
-}
-
 int wdb_parse_global_recalculate_agent_group_hashes(wdb_t* wdb, char* output) {
 
     if (OS_SUCCESS != wdb_global_recalculate_all_agent_groups_hash(wdb)) {
@@ -1815,9 +1361,7 @@ int wdb_parse_global_get_agent_info(wdb_t* wdb, char* input, char* output) {
 
 int wdb_parse_global_get_agents_by_connection_status(wdb_t* wdb, char* input, char* output) {
     int last_id = 0;
-    int limit = 0;
     char *connection_status = NULL;
-    char *node_name = NULL;
     char *next = NULL;
     const char delim[2] = " ";
     char *savedptr = NULL;
@@ -1839,24 +1383,9 @@ int wdb_parse_global_get_agents_by_connection_status(wdb_t* wdb, char* input, ch
     }
     connection_status = next;
 
-    /* Get node name */
-    next = strtok_r(NULL, delim, &savedptr);
-    if (next != NULL) {
-        node_name = next;
-
-        /* Get limit */
-        next = strtok_r(NULL, delim, &savedptr);
-        if (next == NULL) {
-            mdebug1("Invalid arguments 'limit' not found.");
-            snprintf(output, OS_MAXSTR + 1, "err Invalid arguments 'limit' not found");
-            return OS_INVALID;
-        }
-        limit = atoi(next);
-    }
-
     // Execute command
     wdbc_result status = WDBC_UNKNOWN;
-    cJSON* result = wdb_global_get_agents_by_connection_status(wdb, last_id, connection_status, node_name, limit, &status);
+    cJSON* result = wdb_global_get_agents_by_connection_status(wdb, last_id, connection_status, &status);
     if (!result) {
         mdebug1("Error getting agents by connection status from global.db.");
         snprintf(output, OS_MAXSTR + 1, "err Error getting agents by connection status from global.db.");
@@ -1945,17 +1474,6 @@ int wdb_parse_global_get_distinct_agent_groups(wdb_t* wdb, char* input, char* ou
     cJSON_Delete(result);
     os_free(out)
 
-    return OS_SUCCESS;
-}
-
-int wdb_parse_reset_agents_connection(wdb_t * wdb, char* input, char * output) {
-    if (OS_SUCCESS != wdb_global_reset_agents_connection(wdb, input)) {
-        mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db: %s", WDB2_DIR, WDB_GLOB_NAME, sqlite3_errmsg(wdb->db));
-        snprintf(output, OS_MAXSTR + 1, "err Cannot execute Global database query; %s", sqlite3_errmsg(wdb->db));
-        return OS_INVALID;
-    }
-
-    snprintf(output, OS_MAXSTR + 1, "ok");
     return OS_SUCCESS;
 }
 
@@ -2072,299 +1590,24 @@ int wdb_parse_global_restore_backup(wdb_t** wdb, char* input, char* output) {
         snprintf(output, OS_MAXSTR + 1, "err Invalid JSON syntax, near '%.32s'", input);
         return OS_INVALID;
     } else {
-        char* snapshot = cJSON_GetStringValue(cJSON_GetObjectItem(j_parameters, "snapshot"));
+        cJSON* j_snapshot = cJSON_GetObjectItem(j_parameters, "snapshot");
         cJSON* j_save_pre_restore_state = cJSON_GetObjectItem(j_parameters, "save_pre_restore_state");
-        bool save_pre_restore_state = cJSON_IsBool(j_save_pre_restore_state) ? (bool) j_save_pre_restore_state->valueint : false;
-        result = wdb_global_restore_backup(wdb, snapshot, save_pre_restore_state, output);
+
+        /* A key that is present with the wrong type is a malformed request, not an omitted key:
+         * answering it as "restore the most recent backup" would replace the live database. */
+        if (j_snapshot && !cJSON_IsString(j_snapshot)) {
+            mdebug1("Invalid backup JSON: 'snapshot' must be a string.");
+            snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, 'snapshot' must be a string");
+        } else if (j_save_pre_restore_state && !cJSON_IsBool(j_save_pre_restore_state)) {
+            mdebug1("Invalid backup JSON: 'save_pre_restore_state' must be a boolean.");
+            snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, 'save_pre_restore_state' must be a boolean");
+        } else {
+            char* snapshot = cJSON_GetStringValue(j_snapshot);
+            bool save_pre_restore_state = cJSON_IsTrue(j_save_pre_restore_state);
+            result = wdb_global_restore_backup(wdb, snapshot, save_pre_restore_state, output);
+        }
     }
 
     cJSON_Delete(j_parameters);
-    return result;
-}
-
-int wdb_parse_task_upgrade(wdb_t* wdb, const cJSON *parameters, const char *command, char* output) {
-    int result = OS_INVALID;
-    int agent_id = OS_INVALID;
-    char *node = NULL;
-    char *module = NULL;
-
-    cJSON *agent_id_json = cJSON_GetObjectItem(parameters, "agent");
-    if (!agent_id_json || (agent_id_json->type != cJSON_Number)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error insert task: 'parsing agent error'");
-        return OS_INVALID;
-    }
-    agent_id = agent_id_json->valueint;
-
-    cJSON *node_json = cJSON_GetObjectItem(parameters, "node");
-    if (!node_json || (node_json->type != cJSON_String)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error insert task: 'parsing node error'");
-        return OS_INVALID;
-    }
-    node = node_json->valuestring;
-
-    cJSON *module_json = cJSON_GetObjectItem(parameters, "module");
-    if (!module_json || (module_json->type != cJSON_String)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error insert task: 'parsing module error'");
-        return OS_INVALID;
-    }
-    module = module_json->valuestring;
-
-    result = wdb_task_insert_task(wdb, agent_id, node, module, command);
-
-    cJSON *response = cJSON_CreateObject();
-    char *out = NULL;
-
-    if (result >= 0) {
-        cJSON_AddNumberToObject(response, "error", OS_SUCCESS);
-        cJSON_AddNumberToObject(response, "task_id", result);
-        result = OS_SUCCESS;
-    } else {
-        cJSON_AddNumberToObject(response, "error", result);
-    }
-    out = cJSON_PrintUnformatted(response);
-
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-
-    os_free(out);
-    cJSON_Delete(response);
-
-    return result;
-}
-
-int wdb_parse_task_upgrade_get_status(wdb_t* wdb, const cJSON *parameters, char* output) {
-    int result = OS_INVALID;
-    int agent_id = OS_INVALID;
-    char *node = NULL;
-    char *task_status = NULL;
-
-    cJSON *agent_id_json = cJSON_GetObjectItem(parameters, "agent");
-    if (!agent_id_json || (agent_id_json->type != cJSON_Number)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error get upgrade task status: 'parsing agent error'");
-        return OS_INVALID;
-    }
-    agent_id = agent_id_json->valueint;
-
-    cJSON *node_json = cJSON_GetObjectItem(parameters, "node");
-    if (!node_json || (node_json->type != cJSON_String)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error get upgrade task status: 'parsing node error'");
-        return OS_INVALID;
-    }
-    node = node_json->valuestring;
-
-    result = wdb_task_get_upgrade_task_status(wdb, agent_id, node, &task_status);
-
-    cJSON *response = cJSON_CreateObject();
-    char *out = NULL;
-
-    cJSON_AddNumberToObject(response, "error", result);
-    if (result == OS_SUCCESS) {
-        cJSON_AddStringToObject(response, "status", task_status);
-    }
-    out = cJSON_PrintUnformatted(response);
-
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-
-    os_free(out);
-    cJSON_Delete(response);
-
-    os_free(task_status);
-
-    return result;
-}
-
-int wdb_parse_task_upgrade_update_status(wdb_t* wdb, const cJSON *parameters, char* output) {
-    int result = OS_INVALID;
-    int agent_id = OS_INVALID;
-    char *node = NULL;
-    char *status = NULL;
-    char *error = NULL;
-
-    cJSON *agent_id_json = cJSON_GetObjectItem(parameters, "agent");
-    if (!agent_id_json || (agent_id_json->type != cJSON_Number)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error upgrade update status task: 'parsing agent error'");
-        return OS_INVALID;
-    }
-    agent_id = agent_id_json->valueint;
-
-    cJSON *node_json = cJSON_GetObjectItem(parameters, "node");
-    if (!node_json || (node_json->type != cJSON_String)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error upgrade update status task: 'parsing node error'");
-        return OS_INVALID;
-    }
-    node = node_json->valuestring;
-
-    cJSON *status_json = cJSON_GetObjectItem(parameters, "status");
-    if (!status_json || (status_json->type != cJSON_String)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error upgrade update status task: 'parsing status error'");
-        return OS_INVALID;
-    }
-    status = status_json->valuestring;
-
-    cJSON *error_json = cJSON_GetObjectItem(parameters, "error_msg");
-    if (error_json && (error_json->type == cJSON_String)) {
-        error = error_json->valuestring;
-    }
-
-    result = wdb_task_update_upgrade_task_status(wdb, agent_id, node, status, error);
-
-    cJSON *response = cJSON_CreateObject();
-    char *out = NULL;
-
-    cJSON_AddNumberToObject(response, "error", result);
-    out = cJSON_PrintUnformatted(response);
-
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-
-    os_free(out);
-    cJSON_Delete(response);
-
-    return result;
-}
-
-int wdb_parse_task_upgrade_result(wdb_t* wdb, const cJSON *parameters, char* output) {
-    int result = OS_INVALID;
-    int agent_id = OS_INVALID;
-    char *node_result = NULL;
-    char *module_result = NULL;
-    char *command_result = NULL;
-    char *status = NULL;
-    char *error = NULL;
-    int create_time = OS_INVALID;
-    int last_update_time = OS_INVALID;
-
-    cJSON *agent_id_json = cJSON_GetObjectItem(parameters, "agent");
-    if (!agent_id_json || (agent_id_json->type != cJSON_Number)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error upgrade result task: 'parsing agent error'");
-        return OS_INVALID;
-    }
-    agent_id = agent_id_json->valueint;
-
-    result = wdb_task_get_upgrade_task_by_agent_id(wdb, agent_id, &node_result, &module_result, &command_result, &status, &error, &create_time, &last_update_time);
-
-    cJSON *response = cJSON_CreateObject();
-    char *out = NULL;
-
-    if (result >= 0) {
-        cJSON_AddNumberToObject(response, "error", OS_SUCCESS);
-        cJSON_AddNumberToObject(response, "task_id", result);
-        cJSON_AddStringToObject(response, "node", node_result);
-        cJSON_AddStringToObject(response, "module", module_result);
-        cJSON_AddStringToObject(response, "command", command_result);
-        cJSON_AddStringToObject(response, "status", status);
-        cJSON_AddStringToObject(response, "error_msg", error);
-        cJSON_AddNumberToObject(response, "create_time", create_time);
-        cJSON_AddNumberToObject(response, "update_time", last_update_time);
-        result = OS_SUCCESS;
-    } else {
-        cJSON_AddNumberToObject(response, "error", result);
-    }
-    out = cJSON_PrintUnformatted(response);
-
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-
-    os_free(out);
-    cJSON_Delete(response);
-
-    os_free(node_result);
-    os_free(module_result);
-    os_free(command_result);
-    os_free(status);
-    os_free(error);
-
-    return result;
-}
-
-int wdb_parse_task_upgrade_cancel_tasks(wdb_t* wdb, const cJSON *parameters, char* output) {
-    int result = OS_INVALID;
-    char *node = NULL;
-
-    cJSON *node_json = cJSON_GetObjectItem(parameters, "node");
-    if (!node_json || (node_json->type != cJSON_String)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error upgrade cancel task: 'parsing node error'");
-        return OS_INVALID;
-    }
-    node = node_json->valuestring;
-
-    result = wdb_task_cancel_upgrade_tasks(wdb, node);
-
-    cJSON *response = cJSON_CreateObject();
-    char *out = NULL;
-
-    cJSON_AddNumberToObject(response, "error", result);
-    out = cJSON_PrintUnformatted(response);
-
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-
-    os_free(out);
-    cJSON_Delete(response);
-
-    return result;
-}
-
-int wdb_parse_task_set_timeout(wdb_t* wdb, const cJSON *parameters, char* output) {
-    int result = OS_INVALID;
-    int now = OS_INVALID;
-    int interval = OS_INVALID;
-    time_t next_timeout = OS_INVALID;
-
-    cJSON *now_json = cJSON_GetObjectItem(parameters, "now");
-    if (!now_json || (now_json->type != cJSON_Number)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error set timeout task: 'parsing now error'");
-        return OS_INVALID;
-    }
-    now = now_json->valueint;
-
-    cJSON *interval_json = cJSON_GetObjectItem(parameters, "interval");
-    if (!interval_json || (interval_json->type != cJSON_Number)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error set timeout task: 'parsing interval error'");
-        return OS_INVALID;
-    }
-    interval = interval_json->valueint;
-
-    next_timeout = now + interval;
-
-    result = wdb_task_set_timeout_status(wdb, now, interval, &next_timeout);
-
-    cJSON *response = cJSON_CreateObject();
-    char *out = NULL;
-
-    cJSON_AddNumberToObject(response, "error", result);
-    if (result == OS_SUCCESS) {
-        cJSON_AddNumberToObject(response, "timestamp", next_timeout);
-    }
-    out = cJSON_PrintUnformatted(response);
-
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-
-    os_free(out);
-    cJSON_Delete(response);
-
-    return result;
-}
-
-int wdb_parse_task_delete_old(wdb_t* wdb, const cJSON *parameters, char* output) {
-    int result = OS_INVALID;
-    int timestamp = OS_INVALID;
-
-    cJSON *timestamp_json = cJSON_GetObjectItem(parameters, "timestamp");
-    if (!timestamp_json || (timestamp_json->type != cJSON_Number)) {
-        snprintf(output, OS_MAXSTR + 1, "err Error delete old task: 'parsing timestamp error'");
-        return OS_INVALID;
-    }
-    timestamp = timestamp_json->valueint;
-
-    result = wdb_task_delete_old_entries(wdb, timestamp);
-
-    cJSON *response = cJSON_CreateObject();
-    char *out = NULL;
-
-    cJSON_AddNumberToObject(response, "error", result);
-    out = cJSON_PrintUnformatted(response);
-
-    snprintf(output, OS_MAXSTR + 1, "ok %s", out);
-
-    os_free(out);
-    cJSON_Delete(response);
-
     return result;
 }

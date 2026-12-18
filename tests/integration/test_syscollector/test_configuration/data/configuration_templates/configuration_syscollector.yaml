@@ -1,4 +1,17 @@
 - sections:
+    - section: agent
+      elements:
+        - manager:
+            elements:
+                - endpoint:
+                    value: '127.0.0.1:1517'
+        # The agent's default verification_mode is now 'system', which
+        # RemotedSimulator's self-signed cert fails -- opt out explicitly since this
+        # suite is not testing TLS trust.
+        - ssl:
+            elements:
+              - verification_mode:
+                  value: none
     - section: wodle
       attributes:
         - name: syscollector
@@ -33,10 +46,6 @@
             value: SERVICES_SCAN
         - browser_extensions:
             value: BROWSER_EXTENSIONS_SCAN
-        - synchronization:
-            elements:
-              - max_eps:
-                  value: MAX_EPS
 
     - section: syscheck
       elements:

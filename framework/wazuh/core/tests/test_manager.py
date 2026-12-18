@@ -1,8 +1,9 @@
 #!/usr/bin/env python
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import json
 import os
 from datetime import timezone, datetime
 from unittest.mock import patch
@@ -12,6 +13,7 @@ import pytest
 with patch('wazuh.core.common.wazuh_uid'):
     with patch('wazuh.core.common.wazuh_gid'):
         from wazuh.core.manager import *
+        from wazuh.core.utils import get_localtime
 
 test_data_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), 'data', 'manager')
 ossec_log_path = '{0}/ossec_log.log'.format(test_data_path)
@@ -46,7 +48,12 @@ def get_logs(json_log: bool = False):
 ])
 @patch('os.path.exists')
 @patch('wazuh.core.cluster.utils.glob')
-def test_get_status(manager_glob, manager_exists, test_manager, process_status):
+@patch('wazuh.core.configuration.load_manager_conf', return_value={
+    'cluster': {'name': 'wazuh', 'node_name': 'node01', 'node_type': 'master',
+                'key': '9d273b53510fef702b54a92e9cffc82e', 'port': 1516, 'bind_addr': '127.0.0.1',
+                'nodes': ['127.0.0.1'], 'hidden': False},
+    'logging': {'log_format': ['plain']}})
+def test_get_status(manager_conf_mock, manager_glob, manager_exists, test_manager, process_status):
     """Tests core.manager.status()
 
     Tests manager.status() function in two cases:
@@ -75,21 +82,47 @@ def test_get_status(manager_glob, manager_exists, test_manager, process_status):
 
     manager_glob.side_effect = mock_glob
     manager_exists.side_effect = mock_exists
-    manager_status = status()
+    # A restart counts only while the start-script lock's holder is alive, which this test doesn't set up.
+    with patch('wazuh.core.cluster.utils.restart_in_progress', return_value=process_status == 'restarting'):
+        manager_status = status()
     assert isinstance(manager_status, dict)
     assert all(process_status == x for x in manager_status.values())
     if process_status == 'running':
         manager_exists.assert_any_call("/proc/0234")
 
 
-def test_get_wazuh_log_fields():
+def test_get_wazuh_log_fields(monkeypatch):
     """Test get_wazuh_log_fields() method returns a tuple"""
+    monkeypatch.setenv('TZ', 'UTC')
     result = get_wazuh_log_fields('2020/07/14 06:10:40 rootcheck: INFO: Ending rootcheck scan.')
     assert isinstance(result, tuple), 'The result is not a tuple'
     assert result[0] == datetime(2020, 7, 14, 6, 10, 40, tzinfo=timezone.utc)
     assert result[1] == 'wazuh-rootcheck'
     assert result[2] == 'info'
-    assert result[3] == ' Ending rootcheck scan.'
+    assert result[3] == 'Ending rootcheck scan.'
+
+
+@pytest.mark.parametrize('tz, expected_utc', [
+    ('UTC', datetime(2020, 7, 14, 6, 10, 40, tzinfo=timezone.utc)),
+    # CEST (UTC+2) in July.
+    ('Europe/Madrid', datetime(2020, 7, 14, 4, 10, 40, tzinfo=timezone.utc)),
+    # EST (UTC-5) in January.
+    ('America/New_York', datetime(2020, 1, 14, 11, 10, 40, tzinfo=timezone.utc)),
+])
+@pytest.mark.parametrize('log_format', [LoggingFormat.plain, LoggingFormat.json])
+def test_get_wazuh_log_fields_local_time(monkeypatch, tz, expected_utc, log_format):
+    """The manager log is stamped in the host's local time, so the parsed timestamp is converted to UTC."""
+    monkeypatch.setenv('TZ', tz)
+    local = expected_utc.astimezone(get_localtime()).strftime('%Y/%m/%d %H:%M:%S')
+    # The fixture times above are the local wall clock the log carries.
+    assert local.endswith('06:10:40')
+    line = f'{local} wazuh-manager-remoted: INFO: Started.' if log_format == LoggingFormat.plain else \
+        json.dumps({'timestamp': local, 'tag': 'wazuh-manager-remoted', 'level': 'INFO', 'description': 'Started.'})
+
+    result = get_wazuh_log_fields(line, log_format=log_format)
+
+    assert result[0] == expected_utc
+    assert result[3] == 'Started.'
 
 
 def test_get_wazuh_log_fields_ko():
@@ -128,41 +161,53 @@ def test_get_logs_summary(mock_exists, mock_active_logging_format):
                                                      'debug': 2}
 
 
+class _Completed:
+    def __init__(self, returncode, stderr='', stdout=''):
+        self.returncode, self.stderr, self.stdout = returncode, stderr, stdout
+
+
 @patch('wazuh.core.manager.exists', return_value=True)
-@patch('wazuh.core.manager.load_wazuh_xml')
-def test_validate_ossec_conf(mock_load_xml, mock_exists):
-    """Test that validate_ossec_conf validates XML configuration successfully."""
-    # Mock successful XML load
-    mock_load_xml.return_value = None
+@patch('wazuh.core.manager.subprocess.run', return_value=_Completed(0))
+def test_validate_manager_conf(mock_run, mock_exists):
+    """validate_manager_conf() delegates to bin/wazuh-manager-conf validate and reports OK on exit 0."""
+    assert validate_manager_conf() == {'status': 'OK'}
 
-    result = validate_ossec_conf()
+    mock_exists.assert_called_with(common.MANAGER_CONF)
+    command = mock_run.call_args[0][0]
+    # Resolved through manager_conf.cli_path() so a source checkout falls back to src/build/bin
+    # instead of failing the post-write validation with a missing installed binary.
+    assert command[0] == manager_conf.cli_path()
+    assert command[1:] == ['-H', common.WAZUH_PATH, '-f', common.MANAGER_CONF, 'validate']
 
-    assert result == {'status': 'OK'}
-    mock_exists.assert_called_with(common.OSSEC_CONF)
-    mock_load_xml.assert_called_once_with(xml_path=common.OSSEC_CONF)
+    validate_manager_conf('/tmp/other.yml')
+    assert mock_run.call_args[0][0][-2:] == ['/tmp/other.yml', 'validate']
 
 
-@patch('wazuh.core.manager.load_wazuh_xml')
-@patch("wazuh.core.manager.exists")
-def test_validation_ko(mock_exists, mock_load_xml):
-    """Test that validate_ossec_conf handles errors correctly."""
-
-    # Configuration file not exists
+@patch('wazuh.core.manager.subprocess.run')
+@patch('wazuh.core.manager.exists')
+def test_validate_manager_conf_ko(mock_exists, mock_run):
+    """validate_manager_conf() maps the CLI outcome to the framework error codes."""
+    # Configuration file does not exist
     mock_exists.return_value = False
     with pytest.raises(WazuhInternalError, match='.* 1020 .*'):
-        validate_ossec_conf()
+        validate_manager_conf()
 
-    # XML validation error
+    # Invalid configuration: the CLI exits 1 and names the offending option
     mock_exists.return_value = True
-    mock_load_xml.side_effect = WazuhError(1113, 'Invalid XML syntax')
-    with pytest.raises(WazuhError, match='.* 1113 .*'):
-        validate_ossec_conf()
+    mock_run.return_value = _Completed(1, stderr="(1244): Invalid configuration at '/etc/wazuh-manager.conf': "
+                                                 "/vulnerability-detection/pageSize: does not satisfy 'minimum'.\n")
+    with pytest.raises(WazuhError, match='.* 1130 .*') as exc:
+        validate_manager_conf()
+    assert '/vulnerability-detection/pageSize' in str(exc.value)
 
-    # Other exception wrapped as validation error
-    mock_load_xml.side_effect = Exception('Unexpected error')
+    # The validator itself failed (usage error, crash)
+    mock_run.return_value = _Completed(2, stdout='unknown option')
     with pytest.raises(WazuhError, match='.* 1908 .*'):
-        validate_ossec_conf()
+        validate_manager_conf()
 
+    mock_run.side_effect = OSError('No such file or directory')
+    with pytest.raises(WazuhError, match='.* 1908 .*'):
+        validate_manager_conf()
 
 
 @patch('wazuh.core.manager.configuration.api_conf', new={'max_upload_size': 0})

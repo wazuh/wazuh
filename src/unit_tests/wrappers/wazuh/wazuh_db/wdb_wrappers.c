@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -18,10 +18,6 @@ wdb_t* __wrap_wdb_open_global() {
 }
 
 int __wrap_wdb_begin2(__attribute__((unused)) wdb_t* aux) {
-    return mock();
-}
-
-int __wrap_wdb_finalize() {
     return mock();
 }
 
@@ -78,12 +74,20 @@ int __wrap_wdbc_query_ex(int *sock, const char *query, char *response, const int
     return mock();
 }
 
-int __wrap_wdbc_connect_with_attempts(__attribute__((unused)) int max_attempts) {
+int __wrap_wdbc_query_ex_timeout(int *sock, const char *query, char *response, const int len, int timeout) {
+    check_expected(*sock);
+    check_expected(query);
+    check_expected(len);
+    check_expected(timeout);
 
-    if (max_attempts <= 0) {
-        fail_msg("Attempts must be greater than 0.");
-    }
+    snprintf(response, len, "%s", mock_ptr_type(char*));
+
     return mock();
+}
+
+int __wrap_wdbc_close(int *sock) {
+    *sock = -1;
+    return 0;
 }
 
 cJSON* __wrap_wdbc_query_parse_json(__attribute__((unused)) int *sock,
@@ -136,17 +140,23 @@ cJSON* __wrap_wdb_exec(__attribute__((unused)) sqlite3 *db, const char *sql) {
     return mock_ptr_type(cJSON*);
 }
 
+// The restriction is the real function's and has its own test; a caller's test sets the same
+// expectations as for wdb_exec().
+cJSON* __wrap_wdb_exec_restricted(sqlite3 *db, const char *sql) {
+    return __wrap_wdb_exec(db, sql);
+}
+
+bool __wrap_wdb_is_global_database(const char *path) {
+    check_expected(path);
+    return mock();
+}
+
 void __wrap_wdb_leave(__attribute__((unused)) wdb_t *wdb){;}
 
 int __wrap_wdb_sql_exec(__attribute__((unused)) wdb_t *wdb,
                         const char *sql_exec) {
     check_expected(sql_exec);
     return mock();
-}
-
-wdb_t* __wrap_wdb_init(__attribute__((unused)) sqlite3* db, const char* id) {
-    check_expected(id);
-    return mock_ptr_type(wdb_t*);
 }
 
 int __wrap_wdb_close(__attribute__((unused)) wdb_t * wdb, __attribute__((unused))bool commit) {
@@ -159,11 +169,6 @@ int __wrap_wdb_close(__attribute__((unused)) wdb_t * wdb, __attribute__((unused)
     return mock();
 }
 
-int __wrap_wdb_create_global(const char *path) {
-    check_expected(path);
-    return mock();
-}
-
 sqlite3_stmt* __wrap_wdb_init_stmt_in_cache( __attribute__((unused)) wdb_t* wdb, wdb_stmt statement_index){
     check_expected(statement_index);
     return mock_ptr_type(sqlite3_stmt*);
@@ -171,15 +176,6 @@ sqlite3_stmt* __wrap_wdb_init_stmt_in_cache( __attribute__((unused)) wdb_t* wdb,
 
 int __wrap_wdb_exec_stmt_silent(__attribute__((unused)) sqlite3_stmt* stmt) {
     return mock();
-}
-
-int __wrap_wdb_exec_stmt_send(__attribute__((unused)) sqlite3_stmt* stmt, int peer) {
-    check_expected(peer);
-    return mock();
-}
-
-sqlite3_stmt * __wrap_wdb_get_cache_stmt(__attribute__((unused)) wdb_t * wdb, __attribute__((unused)) char const *query) {
-    return mock_ptr_type(sqlite3_stmt*);
 }
 
 cJSON *__wrap_wdb_get_internal_config() {

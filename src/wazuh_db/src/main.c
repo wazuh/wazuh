@@ -1,7 +1,6 @@
 /*
  * Wazuh Database Daemon
- * Copyright (C) 2015, Wazuh Inc.
- * January 03, 2018.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -11,9 +10,11 @@
 
 #include "wazuhdb_op.h"
 #include "wdb_state.h"
+#include "http/wdb_http.h"
 #include "os_net.h"
 #include "config.h"
 #include "wazuh_db-config.h"
+#include "mconf-config.h"
 
 static void wdb_help() __attribute__ ((noreturn));
 static void handler(int signum);
@@ -37,6 +38,7 @@ int main(int argc, char ** argv)
 {
     int test_config = 0;
     int run_foreground = 0;
+    const char *cfg = WAZUHCONF;
     int i;
     int status;
 
@@ -47,10 +49,13 @@ int main(int argc, char ** argv)
 
     OS_SetName(ARGV0);
 
-    // Define current working directory
     char * home_path = w_homedir(argv[0]);
-    if (chdir(home_path) == -1) {
-        merror_exit(CHDIR_ERROR, home_path, errno, strerror(errno));
+
+    // Keep SQLite's temporary files (sorts, VACUUM) under the installation directory's tmp/ instead of the
+    // host's /var/tmp or /tmp. SQLite reads the variable once, on its first initialization, so this must run
+    // before any sqlite3 call; the path is relative because the working directory stays here.
+    if (setenv("SQLITE_TMPDIR", "tmp", 1) != 0) {
+        mwarn("Could not set SQLITE_TMPDIR: %s (%d). SQLite will use the system temporary directory.", strerror(errno), errno);
     }
 
     // Get options
@@ -58,7 +63,7 @@ int main(int argc, char ** argv)
     {
         int c;
 
-        while (c = getopt(argc, argv, "Vdhtf"), c != -1) {
+        while (c = getopt(argc, argv, "Vdhtfc:"), c != -1) {
             switch (c) {
             case 'V':
                 print_version();
@@ -80,10 +85,33 @@ int main(int argc, char ** argv)
                 run_foreground = 1;
                 break;
 
+            case 'c':
+                if (!optarg) {
+                    merror_exit("-c needs an argument");
+                }
+                cfg = optarg;
+                break;
+
             default:
                 wdb_help();
             }
         }
+    }
+
+    /* A relative -c names a file under the directory the command runs from, like any other command's
+     * path argument: resolve it before the chdir() below moves the working directory to the
+     * installation home, where the same relative path would name another file. */
+    char cfg_path[PATH_MAX];
+    if (!isabspath(cfg)) {
+        if (!abspath(cfg, cfg_path, sizeof(cfg_path))) {
+            merror_exit("Cannot resolve the configuration file path '%s': %s (%d)", cfg, strerror(errno), errno);
+        }
+        cfg = cfg_path;
+    }
+
+    // Define current working directory
+    if (chdir(home_path) == -1) {
+        merror_exit(CHDIR_ERROR, home_path, errno, strerror(errno));
     }
 
     // Read internal options
@@ -92,7 +120,7 @@ int main(int argc, char ** argv)
     wconfig.commit_time_min = getDefine_Int_default("wazuh_db", "commit_time_min", 1, 3600, 10);
     wconfig.commit_time_max = getDefine_Int_default("wazuh_db", "commit_time_max", 1, 3600, 60);
     wconfig.open_db_limit = getDefine_Int_default("wazuh_db", "open_db_limit", 1, 4096, 64);
-    nofile = getDefine_Int_default("wazuh_db", "rlimit_nofile", 1024, 1048576, 458752);
+    nofile = getDefine_Int_default("wazuh_db", "rlimit_nofile", 1024, 1048576, 65536);
 
     wconfig.fragmentation_threshold = getDefine_Int_default("wazuh_db", "fragmentation_threshold", 0, 100, 75);
     wconfig.fragmentation_delta = getDefine_Int_default("wazuh_db", "fragmentation_delta", 0, 100, 5);
@@ -100,17 +128,27 @@ int main(int argc, char ** argv)
     wconfig.max_fragmentation = getDefine_Int_default("wazuh_db", "max_fragmentation", 0, 100, 90);
     wconfig.check_fragmentation_interval = getDefine_Int_default("wazuh_db", "check_fragmentation_interval", 1, 30758400, 7200);
 
+    // The options libwazuh reads when it starts a thread, judged here so that -t refuses them
+    w_validate_shared_internal_options();
+
     wconfig.is_worker_node = w_is_worker() == 1;
 
     // Allocating memory for configuration structures and setting default values
     wdb_init_conf();
 
-    int modules = 0;
-    modules |= WAZUHDB;
-
-    // Read wazuh configuration file
-    if (ReadConfig(modules, WAZUHCONF, &gconfig, NULL) < 0) {
+    // Read the manager configuration (/etc/wazuh-manager/wazuh-manager.conf): loaded once, then the `wdb` section as cJSON.
+    if (w_mconf_load(cfg) < 0) {
         merror_exit("Invalid configuration block for Wazuh-DB.");
+    }
+
+    {
+        cJSON *wdb = w_mconf_section("wdb");
+        int ret = Read_WazuhDB_JSON(wdb);
+        cJSON_Delete(wdb);
+
+        if (ret < 0) {
+            merror_exit("Invalid configuration block for Wazuh-DB.");
+        }
     }
 
     if (!isDebug()) {
@@ -124,6 +162,10 @@ int main(int argc, char ** argv)
     mdebug1(WAZUH_HOMEDIR, home_path);
 
     if (test_config) {
+        /* Start-up does not require the certificate files to exist; the test run does. */
+        if (w_mconf_validate(cfg) < 0) {
+            merror_exit("Invalid configuration block for Wazuh-DB.");
+        }
         exit(0);
     }
 
@@ -136,12 +178,9 @@ int main(int argc, char ** argv)
         nowDaemon();
     }
 
-    // Set max open files limit
-    struct rlimit rlimit = { nofile, nofile };
-
-    if (setrlimit(RLIMIT_NOFILE, &rlimit) < 0) {
-        merror("Could not set resource limit for file descriptors to %d: %s (%d)", (int)nofile, strerror(errno), errno);
-    }
+    // Raise the soft file descriptor limit; the hard limit belongs to whoever started the manager.
+    // nofile keeps the configured value; a lower limit in force is logged by w_raise_nofile_limit().
+    w_raise_nofile_limit((long)nofile, "wazuh_db.rlimit_nofile");
 
     // Set user and group
 
@@ -157,11 +196,8 @@ int main(int argc, char ** argv)
             merror_exit(SETGID_ERROR, GROUPGLOBAL, errno, strerror(errno));
         }
 
-        // Change root
-
-        if (Privsep_Chroot(home_path) < 0) {
-            merror_exit(CHROOT_ERROR, home_path, errno, strerror(errno));
-        }
+        // The working directory is the installation directory since the chdir() above, like the other
+        // daemons, and every path below is relative to it.
 
         if (Privsep_SetUser(uid) < 0) {
             merror_exit(SETUID_ERROR, USER, errno, strerror(errno));
@@ -210,16 +246,7 @@ int main(int argc, char ** argv)
 
     os_calloc(wconfig.worker_pool_size, sizeof(pthread_t), worker_pool);
 
-    router_register_api_endpoint("wazuh-manager-db","wdb-http.sock", "GET", "/v1/agents/ids", (void*)&wdb_global_pre, (void*)&wdb_global_post);
-    router_register_api_endpoint("wazuh-manager-db","wdb-http.sock", "GET", "/v1/agents/ids/groups/:name", (void*)&wdb_global_pre, (void*)&wdb_global_post);
-    router_register_api_endpoint("wazuh-manager-db","wdb-http.sock", "GET", "/v1/agents/ids/groups", (void*)&wdb_global_pre, (void*)&wdb_global_post);
-    router_register_api_endpoint("wazuh-manager-db","wdb-http.sock", "GET", "/v1/agents/:agent_id/groups", (void*)&wdb_global_pre, (void*)&wdb_global_post);
-    router_register_api_endpoint("wazuh-manager-db","wdb-http.sock", "POST", "/v1/agents/summary", (void*)&wdb_global_pre, (void*)&wdb_global_post);
-    router_register_api_endpoint("wazuh-manager-db","wdb-http.sock", "GET", "/v1/agents/sync", (void*)&wdb_global_pre, (void*)&wdb_global_post);
-    router_register_api_endpoint("wazuh-manager-db","wdb-http.sock", "POST", "/v1/agents/sync", (void*)&wdb_global_pre, (void*)&wdb_global_post);
-    router_register_api_endpoint("wazuh-manager-db","wdb-http.sock", "POST", "/v1/agents/restartinfo", (void*)&wdb_global_pre, (void*)&wdb_global_post);
-
-    router_start_api("wdb-http.sock");
+    wdb_http_start(mtLoggingFunctionsWrapper, "queue/sockets/wdb-http.sock");
 
     for (i = 0; i < wconfig.worker_pool_size; i++) {
         if (status = pthread_create(worker_pool + i, NULL, run_worker, NULL), status != 0) {
@@ -248,7 +275,7 @@ int main(int argc, char ** argv)
         pthread_join(worker_pool[i], NULL);
     }
 
-    router_stop_api("wdb-http.sock");
+    wdb_http_stop();
 
     wnotify_close(notify_queue);
     free(worker_pool);
@@ -311,15 +338,17 @@ void * run_dealer(__attribute__((unused)) void * args) {
             continue;
         }
         if (wnotify_add(notify_queue, peer, WO_READ) < 0) {
+            /* Drop only this peer: leaving the loop would close and unlink wdb.sock while the
+             * daemon keeps running, and every later client would fail to connect. */
             merror("at run_dealer(): wnotify_add(%d): %s (%d)",
                     peer, strerror(errno), errno);
-            goto error;
+            close(peer);
+            continue;
         }
 
         mdebug1("New client connected (%d).", peer);
     }
 
-error:
     close(sock);
     unlink(WDB_LOCAL_SOCK);
     return NULL;
@@ -480,14 +509,17 @@ void * run_backup(__attribute__((unused)) void * args) {
 void wdb_help() {
     print_header();
 
-    print_out("  %s: -[Vhdtf]", ARGV0);
+    print_out("  %s: -[Vhdtf] [-c config]", ARGV0);
     print_out("    -V          Version and license message.");
     print_out("    -h          This help message.");
     print_out("    -d          Debug mode. Use this parameter multiple times to increase the debug level.");
     print_out("    -t          Test configuration.");
     print_out("    -f          Run in foreground.");
+    print_out("    -c <config> Configuration file to use (default: %s)", WAZUHCONF);
 
-    exit(EXIT_SUCCESS);
+    // Exit non-zero, like remoted and modulesd: this also runs for an unknown option, which must
+    // not read as success to a script.
+    exit(EXIT_FAILURE);
 }
 
 void handler(int signum) {

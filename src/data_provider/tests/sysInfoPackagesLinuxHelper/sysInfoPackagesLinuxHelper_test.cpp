@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * January 28, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -322,6 +321,39 @@ TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgInformation)
     EXPECT_EQ("Ubuntu Developers <ubuntu-devel-discuss@lists.ubuntu.com>", jsPackageInfo["vendor"]);
     EXPECT_EQ("compression library - development", jsPackageInfo["description"]);
     EXPECT_EQ("zlib", jsPackageInfo["source"]);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgInformationMissingOptionalFields)
+{
+    const auto& jsPackageInfo { PackageLinuxHelper::parseDpkg({"Package: zlib1g-dev", "Status: install ok installed"}) };
+    EXPECT_EQ("zlib1g-dev", jsPackageInfo["name"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["priority"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["category"]);
+    EXPECT_EQ(0, jsPackageInfo["size"]);
+    EXPECT_EQ("", jsPackageInfo["multiarch"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["architecture"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["source"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["version_"]);
+    EXPECT_EQ("deb", jsPackageInfo["type"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["path"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["vendor"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["installed"]);
+    EXPECT_EQ(UNKNOWN_VALUE, jsPackageInfo["description"]);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgInformationEmptyOptionalFields)
+{
+    const auto& jsPackageInfo { PackageLinuxHelper::parseDpkg({"Package: zlib1g-dev", "Status: install ok installed", "Priority:", "Architecture:"}) };
+    EXPECT_EQ("", jsPackageInfo["priority"]);
+    EXPECT_EQ("", jsPackageInfo["architecture"]);
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgInformationInvalidSize)
+{
+    EXPECT_THROW(PackageLinuxHelper::parseDpkg({"Package: zlib1g-dev", "Status: install ok installed", "Installed-Size: abc"}),
+                 std::invalid_argument);
+    EXPECT_THROW(PackageLinuxHelper::parseDpkg({"Package: zlib1g-dev", "Status: install ok installed", "Installed-Size: 99999999999999999999"}),
+                 std::out_of_range);
 }
 
 TEST_F(SysInfoPackagesLinuxHelperTest, parseSnapCorrectMapping)

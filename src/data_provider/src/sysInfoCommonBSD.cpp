@@ -1,7 +1,6 @@
 /*
  * Wazuh SysInfo
- * Copyright (C) 2015, Wazuh Inc.
- * October 7, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -25,13 +24,19 @@ nlohmann::json SysInfo::getNetworks() const
     std::map<std::string, std::vector<ifaddrs*>> networkInterfaces;
     Utils::NetworkUnixHelper::getNetworks(interfacesAddress, networkInterfaces);
 
+#ifdef __APPLE__
+    const auto dhcpLeaseInterfaces { std::make_shared<const std::set<std::string>>(NetworkBSDInterface::queryDhcpLeaseInterfaces()) };
+#else
+    const std::shared_ptr<const std::set<std::string>> dhcpLeaseInterfaces;
+#endif
+
     for (const auto& interface : networkInterfaces)
     {
         nlohmann::json ifaddr {};
 
         for (const auto addr : interface.second)
         {
-            const auto networkInterfacePtr { FactoryNetworkFamilyCreator<OSPlatformType::BSDBASED>::create(std::make_shared<NetworkBSDInterface>(addr)) };
+            const auto networkInterfacePtr { FactoryNetworkFamilyCreator<OSPlatformType::BSDBASED>::create(std::make_shared<NetworkBSDInterface>(addr, dhcpLeaseInterfaces)) };
 
             if (networkInterfacePtr)
             {

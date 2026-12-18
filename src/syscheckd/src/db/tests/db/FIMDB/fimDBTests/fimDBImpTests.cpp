@@ -1,7 +1,6 @@
 /*
  * Wazuh Syscheck
- * Copyright (C) 2015, Wazuh Inc.
- * November 23, 2021.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -142,7 +141,16 @@ TEST_F(FimDBFixture, updateItemSuccess)
     nlohmann::json itemJson;
     ResultCallbackData callback;
     EXPECT_CALL(*mockDBSync, syncRow(itemJson, testing::_));
-    fimDBMock.updateItem(itemJson, callback);
+    EXPECT_TRUE(fimDBMock.updateItem(itemJson, callback));
+}
+
+TEST_F(FimDBFixture, updateItemWhileStopping)
+{
+    nlohmann::json itemJson;
+    ResultCallbackData callback;
+    EXPECT_CALL(*mockDBSync, syncRow(testing::_, testing::_)).Times(0);
+    fimDBMock.teardown();
+    EXPECT_FALSE(fimDBMock.updateItem(itemJson, callback));
 }
 
 TEST_F(FimDBFixture, executeQuerySuccess)
@@ -166,6 +174,16 @@ TEST_F(FimDBFixture, executeQueryFailException)
     nlohmann::json itemJson;
     ResultCallbackData callback;
     EXPECT_CALL(*mockDBSync, selectRows(itemJson, testing::_));
+    fimDBMock.executeQuery(itemJson, callback);
+}
+
+TEST_F(FimDBFixture, executeQueryWhileStopping)
+{
+    nlohmann::json itemJson;
+    ResultCallbackData callback;
+    EXPECT_CALL(*mockDBSync, selectRows(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*mockLog, loggingFunction(LOG_DEBUG, "Query not executed: FIMDB is not initialized or is shutting down"));
+    fimDBMock.teardown();
     fimDBMock.executeQuery(itemJson, callback);
 }
 

@@ -1,7 +1,6 @@
 /*
  * Wazuh SQLite integration
- * Copyright (C) 2015, Wazuh Inc.
- * June 06, 2016.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -13,6 +12,7 @@
 #include "wazuhdb_op.h"
 #include "wmodules.h"
 #include "wazuhdb_op.h"
+#include "mconf-config.h"
 
 #ifdef WAZUH_UNIT_TESTING
 // Remove STATIC qualifier from tests
@@ -26,8 +26,6 @@
 
 /* Variables */
 
-_Config gconfig;
-
 static const char *SQL_CREATE_TEMP_TABLE = "CREATE TEMP TABLE IF NOT EXISTS s(rowid INTEGER PRIMARY KEY, pageno INT);";
 static const char *SQL_TRUNCATE_TEMP_TABLE = "DELETE FROM s;";
 static const char *SQL_INSERT_INTO_TEMP_TABLE = "INSERT INTO s(pageno) SELECT pageno FROM dbstat ORDER BY path;";
@@ -39,20 +37,17 @@ static const char *SQL_METADATA_UPDATE_FRAGMENTATION_DATA = "INSERT INTO metadat
 static const char *SQL_METADATA_GET_FRAGMENTATION_DATA = "SELECT key, value FROM metadata WHERE key in ('last_vacuum_time', 'last_vacuum_value');";
 static const char *SQL_BEGIN = "BEGIN;";
 static const char *SQL_COMMIT = "COMMIT;";
-static const char *SQL_ROLLBACK = "ROLLBACK;";
 static const char *SQL_STMT[] = {
-    [WDB_STMT_GLOBAL_INSERT_AGENT] = "INSERT INTO agent (id, name, ip, register_ip, internal_key, date_add, `group`) VALUES (?,?,?,?,?,?,?);",
-    [WDB_STMT_GLOBAL_UPDATE_AGENT_NAME] = "UPDATE agent SET name = ? WHERE id = ?;",
-    [WDB_STMT_GLOBAL_UPDATE_AGENT_VERSION] = "UPDATE agent SET os_name = ?, os_version = ?, os_major = ?, os_minor = ?, os_type = ?, os_platform = ?, os_arch = ?, version = ?, merged_sum = ?, node_name = ?, last_keepalive = STRFTIME('%s', 'NOW'), connection_status = ?, sync_status = ?, group_config_status = ? WHERE id = ?;",
-    [WDB_STMT_GLOBAL_UPDATE_AGENT_VERSION_IP] = "UPDATE agent SET os_name = ?, os_version = ?, os_major = ?, os_minor = ?, os_type = ?, os_platform = ?, os_arch = ?, version = ?, merged_sum = ?, node_name = ?, last_keepalive = STRFTIME('%s', 'NOW'), ip = ?, connection_status = ?, sync_status = ?, group_config_status = ? WHERE id = ?;",
+    [WDB_STMT_GLOBAL_INSERT_AGENT] = "INSERT INTO agent (id, name, ip, register_ip, internal_key, reenroll_secret, date_add, `group`) VALUES (?,?,?,?,?,?,?,?);",
+    [WDB_STMT_GLOBAL_UPDATE_AGENT_VERSION] = "UPDATE agent SET os_name = ?, os_version = ?, os_major = ?, os_minor = ?, os_type = ?, os_platform = ?, os_arch = ?, version = COALESCE(?, version), last_keepalive = STRFTIME('%s', 'NOW'), connection_status = ?, sync_status = ?, disconnection_time = 0, status_code = 0 WHERE id = ?;",
+    [WDB_STMT_GLOBAL_UPDATE_AGENT_VERSION_IP] = "UPDATE agent SET os_name = ?, os_version = ?, os_major = ?, os_minor = ?, os_type = ?, os_platform = ?, os_arch = ?, version = COALESCE(?, version), last_keepalive = STRFTIME('%s', 'NOW'), ip = ?, connection_status = ?, sync_status = ?, disconnection_time = 0, status_code = 0 WHERE id = ?;",
     [WDB_STMT_GLOBAL_UPDATE_AGENT_KEEPALIVE] = "UPDATE agent SET last_keepalive = STRFTIME('%s', 'NOW'), connection_status = ?, sync_status = ?, disconnection_time = 0, status_code = 0 WHERE id = ?;",
+    [WDB_STMT_GLOBAL_SET_AGENT_CREDENTIALS] = "UPDATE agent SET name = ?, register_ip = ?, internal_key = ?, reenroll_secret = ? WHERE id = ?;",
     [WDB_STMT_GLOBAL_UPDATE_AGENT_CONNECTION_STATUS] = "UPDATE agent SET connection_status = ?, sync_status = ?, disconnection_time = ?, status_code = ? WHERE id = ?;",
     [WDB_STMT_GLOBAL_UPDATE_AGENT_STATUS_CODE] = "UPDATE agent SET status_code = ?, version = ?, sync_status = ? WHERE id = ?;",
+    [WDB_STMT_GLOBAL_UPDATE_AGENT_STATUS_CODE_KEEPALIVE] = "UPDATE agent SET status_code = ?, version = ?, sync_status = ?, connection_status = ?, last_keepalive = STRFTIME('%s', 'NOW'), disconnection_time = 0 WHERE id = ?;",
     [WDB_STMT_GLOBAL_DELETE_AGENT] = "DELETE FROM agent WHERE id = ?;",
-    [WDB_STMT_GLOBAL_SELECT_AGENT_NAME] = "SELECT name FROM agent WHERE id = ?;",
-    [WDB_STMT_GLOBAL_FIND_AGENT] = "SELECT id FROM agent WHERE name = ? AND (register_ip = ? OR register_ip LIKE ? || '/_%');",
     [WDB_STMT_GLOBAL_FIND_GROUP] = "SELECT id FROM `group` WHERE name = ?;",
-    [WDB_STMT_GLOBAL_UPDATE_AGENT_GROUPS_HASH] = "UPDATE agent SET group_hash = ? WHERE id = ?;",
     [WDB_STMT_GLOBAL_INSERT_AGENT_GROUP] = "INSERT INTO `group` (name) VALUES(?);",
     [WDB_STMT_GLOBAL_SELECT_GROUP_BELONG] = "SELECT name FROM belongs JOIN `group` ON id = id_group WHERE id_agent = ? order by priority;",
     [WDB_STMT_GLOBAL_INSERT_AGENT_BELONG] = "INSERT OR REPLACE INTO belongs (id_group, id_agent, priority) VALUES(?,?,?);",
@@ -62,14 +57,13 @@ static const char *SQL_STMT[] = {
     [WDB_STMT_GLOBAL_GROUP_BELONG_FIND] = "SELECT id_agent FROM belongs WHERE id_group = (SELECT id FROM 'group' WHERE name = ?);",
     [WDB_STMT_GLOBAL_GROUP_BELONG_GET] = "SELECT id_agent FROM belongs WHERE id_group = (SELECT id FROM 'group' WHERE name = ?) AND id_agent > ?;",
     [WDB_STMT_GLOBAL_SELECT_GROUPS] = "SELECT name FROM `group`;",
-    [WDB_STMT_GLOBAL_SYNC_REQ_FULL_GET] = "SELECT id, name, ip, os_name, os_version, os_major, os_minor, os_type, os_platform, os_arch, version, merged_sum, node_name, last_keepalive, connection_status, disconnection_time, group_config_status, status_code FROM agent WHERE id > ? AND sync_status = 'syncreq' LIMIT 1;",
+    [WDB_STMT_GLOBAL_SYNC_REQ_FULL_GET] = "SELECT id, name, ip, os_name, os_version, os_major, os_minor, os_type, os_platform, os_arch, version, last_keepalive, connection_status, disconnection_time, status_code FROM agent WHERE id > ? AND sync_status = 'syncreq' LIMIT 1;",
     [WDB_STMT_GLOBAL_SYNC_REQ_STATUS_GET] = "SELECT id, last_keepalive, connection_status, disconnection_time, status_code FROM agent WHERE id > ? AND sync_status = 'syncreq_status' LIMIT 1;",
     [WDB_STMT_GLOBAL_SYNC_REQ_KEEPALIVE_GET] = "SELECT id, last_keepalive FROM agent WHERE id > ? AND sync_status = 'syncreq_keepalive' LIMIT 1;",
     [WDB_STMT_GLOBAL_SYNC_GET] = "SELECT sync_status FROM agent WHERE id = ?;",
     [WDB_STMT_GLOBAL_SYNC_SET] = "UPDATE agent SET sync_status = ? WHERE id = ?;",
-    [WDB_STMT_GLOBAL_GROUP_SYNC_REQ_GET] = "SELECT id, name FROM agent WHERE id > ? AND group_sync_status = 'syncreq' AND date_add < ? LIMIT 1;",
-    [WDB_STMT_GLOBAL_GROUP_SYNC_ALL_GET] = "SELECT id, name FROM agent WHERE id > ? AND date_add < ? LIMIT 1;",
-    [WDB_STMT_GLOBAL_GROUP_SYNCREQ_FIND] = "SELECT 1 FROM agent WHERE group_sync_status = 'syncreq';",
+    [WDB_STMT_GLOBAL_GROUP_SYNC_REQ_GET] = "SELECT id, name, register_ip FROM agent WHERE id > ? AND group_sync_status = 'syncreq' AND date_add < ? LIMIT 1;",
+    [WDB_STMT_GLOBAL_GROUP_SYNC_ALL_GET] = "SELECT id, name, register_ip FROM agent WHERE id > ? AND date_add < ? LIMIT 1;",
     [WDB_STMT_GLOBAL_AGENT_GROUPS_NUMBER_GET] = "SELECT count(id_group) groups_number from belongs WHERE id_agent = ?;",
     [WDB_STMT_GLOBAL_GROUP_SYNC_SET] = "UPDATE agent SET group_sync_status = ? WHERE id = ?;",
     [WDB_STMT_GLOBAL_GROUP_PRIORITY_GET] = "SELECT MAX(priority) FROM belongs WHERE id_agent=?;",
@@ -77,28 +71,17 @@ static const char *SQL_STMT[] = {
     [WDB_STMT_GLOBAL_GROUP_CTX_SET] = "UPDATE agent SET 'group' = ?, group_hash = ?, group_sync_status = ? WHERE id = ?;",
     [WDB_STMT_GLOBAL_GROUP_HASH_GET] = "SELECT group_hash FROM agent WHERE id > 0 AND group_hash IS NOT NULL ORDER BY id;",
     [WDB_STMT_GLOBAL_GROUP_HASH_SET] = "UPDATE agent SET 'group' = ?, group_hash = ? WHERE id = ?;",
-    [WDB_STMT_GLOBAL_UPDATE_AGENT_INFO] = "UPDATE agent SET ip = :ip, merged_sum = :merged_sum, name = :name, node_name = :node_name, os_arch = :os_arch, os_major = :os_major, os_minor = :os_minor, os_name = :os_name, os_platform = :os_platform, os_type = :os_type, os_version = :os_version, version = :version, last_keepalive = :last_keepalive, connection_status = :connection_status, disconnection_time = :disconnection_time, group_config_status = :group_config_status, status_code= :status_code, sync_status = :sync_status WHERE id = :id;",
+    [WDB_STMT_GLOBAL_UPDATE_AGENT_INFO] = "UPDATE agent SET ip = :ip, name = :name, os_arch = :os_arch, os_major = :os_major, os_minor = :os_minor, os_name = :os_name, os_platform = :os_platform, os_type = :os_type, os_version = :os_version, version = :version, last_keepalive = :last_keepalive, connection_status = :connection_status, disconnection_time = :disconnection_time, status_code= :status_code, sync_status = :sync_status WHERE id = :id;",
     [WDB_STMT_GLOBAL_GET_GROUPS] = "SELECT DISTINCT `group`, group_hash from agent WHERE id > 0 AND group_hash > ? ORDER BY group_hash;",
     [WDB_STMT_GLOBAL_GET_AGENTS] = "SELECT id FROM agent WHERE id > ?;",
     [WDB_STMT_GLOBAL_GET_AGENTS_AND_GROUP] = "SELECT id, `group` FROM agent WHERE id > ?;",
     [WDB_STMT_GLOBAL_GET_AGENTS_CONTEXT] =
         "SELECT id, version, name, ip, os_arch AS architecture, name AS hostname, os_name, os_platform, "
-        "os_version, `group`, node_name, connection_status FROM agent;",
+        "os_version, `group`, connection_status FROM agent;",
     [WDB_STMT_GLOBAL_GET_AGENTS_BY_CONNECTION_STATUS] = "SELECT id FROM agent WHERE id > ? AND connection_status = ?;",
-    [WDB_STMT_GLOBAL_GET_AGENTS_BY_CONNECTION_STATUS_AND_NODE] = "SELECT id FROM agent WHERE id > ? AND connection_status = ? AND node_name = ? ORDER BY id LIMIT ?;",
     [WDB_STMT_GLOBAL_GET_AGENT_INFO] = "SELECT * FROM agent WHERE id = ?;",
-    [WDB_STMT_GLOBAL_RESET_CONNECTION_STATUS] = "UPDATE agent SET connection_status = 'disconnected', status_code = ?, sync_status = ?, disconnection_time = STRFTIME('%s', 'NOW') where connection_status != 'disconnected' AND connection_status != 'never_connected';",
     [WDB_STMT_GLOBAL_GET_AGENTS_TO_DISCONNECT] = "SELECT id FROM agent WHERE id > ? AND (connection_status = 'active' OR connection_status = 'pending') AND last_keepalive < ?;",
     [WDB_STMT_GLOBAL_AGENT_EXISTS] = "SELECT EXISTS(SELECT 1 FROM agent WHERE id=?);",
-    [WDB_STMT_TASK_INSERT_TASK] = "INSERT INTO TASKS VALUES(NULL,?,?,?,?,?,?,?,?);",
-    [WDB_STMT_TASK_GET_LAST_AGENT_TASK] = "SELECT *, MAX(CREATE_TIME) FROM TASKS WHERE AGENT_ID = ?;",
-    [WDB_STMT_TASK_GET_LAST_AGENT_UPGRADE_TASK] = "SELECT *, MAX(CREATE_TIME) FROM TASKS WHERE AGENT_ID = ? AND (COMMAND = 'upgrade' OR COMMAND = 'upgrade_custom');",
-    [WDB_STMT_TASK_UPDATE_TASK_STATUS] = "UPDATE TASKS SET STATUS = ?, LAST_UPDATE_TIME = ?, ERROR_MESSAGE = ? WHERE TASK_ID = ?;",
-    [WDB_STMT_TASK_GET_TASK_BY_STATUS] = "SELECT * FROM TASKS WHERE STATUS = ?;",
-    [WDB_STMT_TASK_DELETE_OLD_TASKS] = "DELETE FROM TASKS WHERE CREATE_TIME <= ?;",
-    [WDB_STMT_TASK_DELETE_TASK] = "DELETE FROM TASKS WHERE TASK_ID = ?;",
-    [WDB_STMT_TASK_CANCEL_PENDING_UPGRADE_TASKS] = "UPDATE TASKS SET STATUS = '" WM_TASK_STATUS_CANCELLED "', LAST_UPDATE_TIME = ? WHERE NODE = ? AND STATUS = '" WM_TASK_STATUS_PENDING "' AND (COMMAND = 'upgrade' OR COMMAND = 'upgrade_custom');",
-    [WDB_STMT_PRAGMA_JOURNAL_WAL] = "PRAGMA journal_mode=WAL;",
     [WDB_STMT_PRAGMA_ENABLE_FOREIGN_KEYS] = "PRAGMA foreign_keys=ON;",
     [WDB_STMT_PRAGMA_SYNCHRONOUS_NORMAL] = "PRAGMA synchronous=1;",
 };
@@ -193,6 +176,10 @@ wdb_t * wdb_open_global() {
 
         wdb_enable_foreign_keys(wdb->db);
 
+        // NORMAL rather than SQLite's FULL default, which is what this database has always used:
+        // a commit per agent keepalive makes FULL's fsync the dominant write cost, and the state
+        // it protects is re-reported by the agents on reconnect. See wdb_set_synchronous_normal()
+        // for what that trade actually costs -- this database is not in WAL.
         wdb_set_synchronous_normal(wdb);
     }
 
@@ -211,44 +198,14 @@ wdb_t * wdb_open_mitre() {
 
     snprintf(path, sizeof(path), "%s/%s.db", WDB_DIR, WDB_MITRE_NAME);
 
-    if (sqlite3_open_v2(path, &wdb->db, SQLITE_OPEN_READWRITE, NULL)) {
+    // Read-only: the installer builds this database and nothing writes it afterwards, so a
+    // statement that would modify it (`mitre sql` takes any SQL) fails with "attempt to write a
+    // readonly database" instead of changing it
+    if (sqlite3_open_v2(path, &wdb->db, SQLITE_OPEN_READONLY, NULL)) {
         merror("Can't open SQLite database '%s': %s", path, sqlite3_errmsg(wdb->db));
         wdb_close(wdb, false);
         wdb_pool_leave(wdb);
         return NULL;
-    }
-
-    return wdb;
-}
-
-// Opens tasks database and stores it in DB pool. It returns a locked database or NULL
-wdb_t * wdb_open_tasks() {
-    char path[PATH_MAX + 1] = "";
-    wdb_t * wdb = wdb_pool_get_or_create(WDB_TASK_NAME);
-
-    if (wdb->db == NULL) {
-        // Try to open DB
-        snprintf(path, sizeof(path), "%s/%s.db", WDB_TASK_DIR, WDB_TASK_NAME);
-
-        if (sqlite3_open_v2(path, &wdb->db, SQLITE_OPEN_READWRITE, NULL)) {
-            mdebug1("Tasks database not found, creating.");
-            wdb_close(wdb, false);
-
-            // Creating database
-            if (OS_SUCCESS != wdb_create_file(path, schema_task_manager_sql)) {
-                merror("Couldn't create SQLite database '%s'", path);
-                wdb_pool_leave(wdb);
-                return NULL;
-            }
-
-            // Retry to open
-            if (sqlite3_open_v2(path, &wdb->db, SQLITE_OPEN_READWRITE, NULL)) {
-                merror("Can't open SQLite database '%s': %s", path, sqlite3_errmsg(wdb->db));
-                wdb_close(wdb, false);
-                wdb_pool_leave(wdb);
-                return NULL;
-            }
-        }
     }
 
     return wdb;
@@ -302,38 +259,20 @@ int wdb_commit2(wdb_t * wdb) {
     return wdb_write_state_transaction(wdb, 0, wdb_commit);
 }
 
-/* Rollback transaction */
-int wdb_rollback(wdb_t * wdb) {
-    return wdb_any_transaction(wdb, SQL_ROLLBACK);
-}
-
-
 /* Create global database */
 int wdb_create_global(const char *path) {
     return wdb_create_file(path, schema_global_sql);
 }
 
-/* Create new database file from SQL script */
-int wdb_create_file(const char *path, const char *source) {
-    const char *ROOT = "root";
+int wdb_apply_schema(sqlite3 *db, const char *source) {
     const char *sql;
     const char *tail;
-    sqlite3 *db;
     sqlite3_stmt *stmt;
     int result;
-    uid_t uid;
-    gid_t gid;
-
-    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL)) {
-        mdebug1("Couldn't create SQLite database '%s': %s", path, sqlite3_errmsg(db));
-        sqlite3_close_v2(db);
-        return OS_INVALID;
-    }
 
     for (sql = source; sql && *sql; sql = tail) {
         if (sqlite3_prepare_v2(db, sql, -1, &stmt, &tail) != SQLITE_OK) {
             mdebug1("Preparing statement: %s", sqlite3_errmsg(db));
-            sqlite3_close_v2(db);
             return OS_INVALID;
         }
 
@@ -347,12 +286,32 @@ int wdb_create_file(const char *path, const char *source) {
         default:
             mdebug1("Stepping statement: %s", sqlite3_errmsg(db));
             sqlite3_finalize(stmt);
-            sqlite3_close_v2(db);
             return OS_INVALID;
 
         }
 
         sqlite3_finalize(stmt);
+    }
+
+    return OS_SUCCESS;
+}
+
+/* Create new database file from SQL script */
+int wdb_create_file(const char *path, const char *source) {
+    const char *ROOT = "root";
+    sqlite3 *db;
+    uid_t uid;
+    gid_t gid;
+
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL)) {
+        mdebug1("Couldn't create SQLite database '%s': %s", path, sqlite3_errmsg(db));
+        sqlite3_close_v2(db);
+        return OS_INVALID;
+    }
+
+    if (wdb_apply_schema(db, source) != OS_SUCCESS) {
+        sqlite3_close_v2(db);
+        return OS_INVALID;
     }
 
     sqlite3_close_v2(db);
@@ -524,7 +483,6 @@ STATIC int wdb_select_from_temp_table(wdb_t * wdb) {
     return result;
 }
 
-
 wdb_t * wdb_init(const char * id) {
     wdb_t * wdb;
     os_calloc(1, sizeof(wdb_t), wdb);
@@ -602,7 +560,8 @@ void wdb_check_fragmentation() {
             continue;
         }
 
-        if (node->db == NULL) {
+        // The MITRE database is opened read-only (wdb_open_mitre()): it can never be vacuumed
+        if (node->db == NULL || strcmp(node->id, WDB_MITRE_NAME) == 0) {
             wdb_pool_leave(node);
             continue;
         }
@@ -1007,6 +966,54 @@ cJSON* wdb_exec(sqlite3* db, const char * sql) {
     return result;
 }
 
+static int wdb_quick_check_row(void *sound, int columns, char **values, __attribute__((unused)) char **names) {
+    // The check answers one row, "ok", for a file with nothing wrong; anything else describes damage.
+    *(bool *)sound = columns > 0 && values[0] && strcmp(values[0], "ok") == 0;
+    return 0;
+}
+
+bool wdb_is_global_database(const char *path) {
+    sqlite3 *db = NULL;
+    char *error = NULL;
+    bool sound = false;
+    bool valid = false;
+
+    // Read-only: the file is judged as it is, and nothing is created when it does not exist.
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK) {
+        // An empty file is a sound database too, so the agent table is asked for as well.
+        if (sqlite3_exec(db, "PRAGMA quick_check(1);", wdb_quick_check_row, &sound, &error) == SQLITE_OK && sound) {
+            sqlite3_free(error);
+            error = NULL;
+            valid = sqlite3_exec(db, "SELECT 1 FROM agent LIMIT 1;", NULL, NULL, &error) == SQLITE_OK;
+        }
+    }
+
+    if (!valid) {
+        if (error) {
+            mdebug1("'%s' is not a Global database: %s", path, error);
+        } else if (!db || sqlite3_errcode(db) != SQLITE_OK) {
+            mdebug1("'%s' is not a Global database: %s", path, db ? sqlite3_errmsg(db) : "out of memory");
+        } else {
+            mdebug1("'%s' is not a Global database: its integrity check found damage", path);
+        }
+    }
+    sqlite3_free(error);
+    sqlite3_close_v2(db);
+
+    return valid;
+}
+
+cJSON* wdb_exec_restricted(sqlite3* db, const char * sql) {
+    // With no database allowed beside the main one, SQLite refuses ATTACH, and VACUUM with it
+    // (it attaches its target). The statement can read and write this database and no other file.
+    // The limit is put back for the daemon's own statements, which run on the same handle.
+    const int attached = sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, 0);
+    cJSON * result = wdb_exec(db, sql);
+
+    sqlite3_limit(db, SQLITE_LIMIT_ATTACHED, attached);
+    return result;
+}
+
 int wdb_close(wdb_t * wdb, bool commit) {
     int result;
 
@@ -1086,7 +1093,6 @@ int wdb_sql_exec(wdb_t *wdb, const char *sql_exec) {
     return result;
 }
 
-
 int wdb_enable_foreign_keys(sqlite3 *db) {
     char *sql_error = NULL;
 
@@ -1115,60 +1121,6 @@ sqlite3_stmt* wdb_init_stmt_in_cache(wdb_t * wdb, wdb_stmt statement_index) {
     return wdb->stmt[statement_index];
 }
 
-sqlite3_stmt * wdb_get_cache_stmt(wdb_t * wdb, char const *query) {
-    sqlite3_stmt * ret_val = NULL;
-    if (NULL != wdb && NULL != query) {
-        struct stmt_cache_list *node_stmt = NULL;
-        for (node_stmt = wdb->cache_list; node_stmt ; node_stmt=node_stmt->next) {
-            if (node_stmt->value.query) {
-                if (strcmp(node_stmt->value.query, query) == 0)
-                {
-                    if (sqlite3_reset(node_stmt->value.stmt) != SQLITE_OK || sqlite3_clear_bindings(node_stmt->value.stmt) != SQLITE_OK) {
-                        mdebug1("DB(%s) sqlite3_reset() stmt(%s): %s", wdb->id, sqlite3_sql(node_stmt->value.stmt), sqlite3_errmsg(wdb->db));
-                    }
-                    ret_val = node_stmt->value.stmt;
-                    break;
-                }
-            }
-        }
-        bool is_first_element = true;
-        if (NULL == ret_val) {
-            struct stmt_cache_list *new_item = NULL;
-            if (NULL == wdb->cache_list) {
-                os_malloc(sizeof(struct stmt_cache_list), wdb->cache_list);
-                new_item = wdb->cache_list;
-            } else {
-                node_stmt = wdb->cache_list;
-                while (node_stmt->next) {
-                    node_stmt = node_stmt->next;
-                }
-                is_first_element = false;
-                os_malloc(sizeof(struct stmt_cache_list), node_stmt->next);
-                //Add element in the end list
-                new_item = node_stmt->next;
-            }
-            new_item->next = NULL;
-            os_malloc(strlen(query) + 1, new_item->value.query);
-            strcpy(new_item->value.query, query);
-
-            if (sqlite3_prepare_v2(wdb->db, new_item->value.query, -1, &new_item->value.stmt, NULL) != SQLITE_OK) {
-                merror("DB(%s) sqlite3_prepare_v2() : %s", wdb->id, sqlite3_errmsg(wdb->db));
-                os_free(new_item->value.query);
-                if (is_first_element) {
-                    os_free(wdb->cache_list);
-                    wdb->cache_list = NULL;
-                } else {
-                    os_free(node_stmt->next);
-                    node_stmt->next = NULL;
-                }
-            } else {
-                ret_val = new_item->value.stmt;
-            }
-        }
-    }
-    return ret_val;
-}
-
 cJSON* wdb_get_internal_config() {
     cJSON* wazuh_db_config = cJSON_CreateObject();
     cJSON *root = cJSON_CreateObject();
@@ -1188,32 +1140,13 @@ cJSON* wdb_get_internal_config() {
     return root;
 }
 
+/* getconfig "wdb": the effective `wdb` section of /etc/wazuh-manager/wazuh-manager.conf (schema defaults applied),
+ * exactly what Read_WazuhDB_JSON() loaded into wconfig. */
 cJSON* wdb_get_config() {
     cJSON *root = cJSON_CreateObject();
-    cJSON* wdb_config = cJSON_CreateObject();
-    cJSON* j_wdb_backup = cJSON_CreateArray();
+    cJSON *wdb = w_mconf_section("wdb");
 
-    for (int i = 0; i < WDB_LAST_BACKUP; i++) {
-        cJSON* j_wdb_backup_settings_node = cJSON_CreateObject();
-
-        switch (i) {
-            case WDB_GLOBAL_BACKUP:
-                cJSON_AddStringToObject(j_wdb_backup_settings_node, "database", "global");
-                break;
-            default:
-                break;
-        }
-
-        cJSON_AddBoolToObject(j_wdb_backup_settings_node, "enabled", wconfig.wdb_backup_settings[i]->enabled);
-        cJSON_AddNumberToObject(j_wdb_backup_settings_node, "interval", wconfig.wdb_backup_settings[i]->interval);
-        cJSON_AddNumberToObject(j_wdb_backup_settings_node, "max_files", wconfig.wdb_backup_settings[i]->max_files);
-
-        cJSON_AddItemToArray(j_wdb_backup, j_wdb_backup_settings_node);
-    }
-
-    cJSON_AddItemToObject(wdb_config, "backup", j_wdb_backup);
-    cJSON_AddItemToObject(root, "wdb", wdb_config);
-
+    cJSON_AddItemToObject(root, "wdb", wdb != NULL ? wdb : cJSON_CreateObject());
     return root;
 }
 

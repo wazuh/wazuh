@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -12,7 +12,5 @@
 #define WIN_REGISTRY_WRAPPERS_H
 
 void __wrap_fim_registry_scan();
-
-cJSON* __wrap_fim_dbsync_registry_value_json_event();
 
 #endif

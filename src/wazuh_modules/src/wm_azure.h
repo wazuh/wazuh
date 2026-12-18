@@ -1,7 +1,6 @@
 /*
  * Wazuh Module for Azure
- * Copyright (C) 2015, Wazuh Inc.
- * September, 2018.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -54,6 +53,8 @@ typedef struct wm_azure_container_t {
     char * content_type;    // Content type (plain | inline | file)
     char * time_offset;     // Offset to look for logs (minutes, hours, days)
     char * path;          // Prefix to search into
+    char * path_lookback;   // How late a blob can be written to a date folder of the path (minutes, hours, days)
+    unsigned int path_max_folders; // Most date folders of the path listed on each run
     unsigned int timeout;   // Timeout for a single container
     struct wm_azure_container_t *next;
 } wm_azure_container_t;

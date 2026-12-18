@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -19,6 +19,13 @@ int __wrap_wm_sendmsg(int usec,
                       const char *message,
                       const char *locmsg,
                       char loc);
+
+int __wrap_wm_sendmsg_with_reconnect(int usec,
+                                     int *queue_ptr,
+                                     const char *message,
+                                     const char *locmsg,
+                                     char loc,
+                                     const char *tag);
 
 int __wrap_wm_state_io(const char * tag,
                        int op,

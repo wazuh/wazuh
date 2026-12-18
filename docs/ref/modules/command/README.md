@@ -4,9 +4,9 @@ For the full per-option reference (all options, defaults and allowed values veri
 
 ## Introduction
 
-The Wazuh command module executes configured operating system commands at scheduled intervals and can forward their output for analysis. It runs as the `<wodle name="command">` module inside `wazuh-modulesd` on agents and inside `wazuh-manager-modulesd` on the manager.
+The Wazuh command module executes configured operating system commands at scheduled intervals and can forward their output for analysis. It runs as the `<wodle name="command">` module inside `wazuh-modulesd` on agents. The manager does not run it: `wazuh-manager.conf` has no `<wodle>` section.
 
-Use this module for periodic command-based telemetry when a native collector is not available. The module executes the configured command locally on the host where the configuration is applied. On agents the configuration lives in `ossec.conf` (root tag `<ossec_config>`); on the manager it lives in `etc/wazuh-manager.conf` (root tag `<wazuh_config>`), and the log file is `/var/wazuh-manager/logs/wazuh-manager.log` instead of `/var/ossec/logs/ossec.log`.
+Use this module for periodic command-based telemetry when a native collector is not available. The module executes the configured command locally on the agent where the configuration is applied. The configuration lives in `ossec.conf` (root tag `<ossec_config>`) or in the shared `agent.conf`, and the module logs to `/var/ossec/logs/ossec.log`.
 
 ## How it works
 
@@ -56,8 +56,8 @@ Windows example with checksum verification:
 | Option | Required | Default | Description |
 |--------|:--------:|---------|-------------|
 | `disabled` | No | `no` | Disables this command when set to `yes`. |
-| `tag` | No | Empty | Custom tag included in the generated event. It is also used in module log messages. |
-| `command` | Yes | Not set | Command line to execute. The first token is treated as the executable for checksum verification and process metadata. |
+| `tag` | No | Empty | Custom tag included in the generated event. It is also used in module log messages. Omitting it logs `Option <tag> not found at module 'command'.` |
+| `command` | Yes | Not set | Command line to execute. It is not run through a shell (see [How the command runs](#how-the-command-runs)). The first token is treated as the executable for checksum verification and process metadata. |
 | `interval` | No | `2s` | Time interval between executions. Supports `s`, `m`, `h`, `d`, `w`, and `M` suffixes. |
 | `day` | No | Not set | Day of the month for scheduled execution. Cannot be combined with `wday`. |
 | `wday` | No | Not set | Day of the week for scheduled execution. Cannot be combined with `day`. |
@@ -81,6 +81,22 @@ The command module uses the shared Wazuh module scheduler:
 
 When `run_on_start` is `yes`, the first execution happens immediately. When it is `no`, the first execution waits for the next scheduled time.
 
+### How the command runs
+
+On Linux and macOS, `wazuh-modulesd` runs as `root` (group `wazuh`), and so does the command. The command line is
+split into arguments at spaces, where only double quotes group words into one argument (single quotes are passed as
+literal characters), and executed directly, without a shell: pipes, redirections and `$VARIABLES` are passed to the
+program as literal arguments. Wrap them in a script, or name the shell (`/bin/sh -c "..."`). The command starts in
+the agent's installation directory, with standard input from `/dev/null`, at the `wazuh_modules.task_nice` priority
+(10 by default). On Windows it is started with `CreateProcess` from the installation directory, as the account of
+the agent service. A `command` on a network path is refused on Windows, and that command instance does not run.
+
+Standard error is captured together with standard output, in `process.io.text`. A non-zero exit code is logged as
+`Command '<tag>' returned exit code <N>.`; a command killed by a signal reports `128` plus the signal number.
+When `timeout` expires, the command is stopped (on Linux and macOS its process group receives `SIGTERM`, then
+`SIGKILL` after `wazuh_modules.kill_timeout` seconds, 10 by default), `Timeout overtaken.` is logged, and the event
+reports exit code `-1`. The next scheduled run still happens.
+
 ## Centralized configuration
 
 The command module can be configured through `agent.conf`, but remote commands are disabled by default. If a command wodle comes from centralized configuration, the agent only runs it when the `wazuh_command.remote_commands` internal option is enabled.
@@ -97,11 +113,14 @@ When any of `verify_md5`, `verify_sha1`, or `verify_sha256` is configured, the m
 2. Resolves the executable path.
 3. Validates each configured checksum.
 4. Builds the full command line using the resolved executable path and the original arguments.
-5. Revalidates the checksum before each scheduled execution unless `skip_verification` is set to `yes`.
+5. Revalidates the checksum before each scheduled execution, unless `skip_verification` is set to `yes`.
 
 On Windows, the module disables WOW64 file system redirection while resolving and validating the executable.
 
-If verification fails, the command is not executed. When `skip_verification` is set to `yes`, the module logs a warning and continues.
+If the executable cannot be resolved, or a checksum does not match, that command instance stops: it does not run
+now or at any later scheduled time until `wazuh-modulesd` restarts. When `skip_verification` is set to `yes`, a
+mismatch found when the module starts is logged as a warning (`... checksum verification failed for command
+'<command>'. Skipping...`) and the command runs; the check before each execution is then not done.
 
 ## Event format
 
@@ -145,7 +164,20 @@ When `ignore_output` is `no`, the command module sends a JSON event with command
 | `process.exit_code` | Command exit code. Timeout and execution failures use `-1`. |
 | `process.io.text` | Captured command output. |
 
-If the output is too large for a single queue message, the module attempts to truncate `process.io.text`. If the event still does not fit, it sends a metadata-only event with an empty output field.
+### Long output
+
+If the event does not fit in a single queue message (64 KB), the module sends the output in several events. This is the default (`wazuh_command.split_output=1`); with `wazuh_command.split_output=0` it sends only the first part, and `process.io.total_bytes_skipped` reports the rest of the output as dropped. Each event has the same `event.start`, `tags` and `process` fields, and a `process.io.text` that ends on a line boundary, so the parts put together in order give back the whole output. These events add:
+
+| Field | Description |
+|-------|-------------|
+| `trace.id` | Identifier of the run, the same in all of its parts. |
+| `event.sequence` | Number of the part, starting at `1`. |
+| `process.io.total_bytes_captured` | Size of the whole output of the run, in bytes. It is the same in every part. |
+| `process.io.total_bytes_skipped` | Bytes dropped from this part: the rest of a line that does not fit in a message on its own, or the rest of the output with `wazuh_command.split_output=0`. Present only when bytes are dropped. |
+
+The parts of a run share `trace.id`. The run is complete when the `process.io.text` sizes plus the `process.io.total_bytes_skipped` values of its parts add up to `process.io.total_bytes_captured`. An output that fits in one message is sent as a single event without these fields.
+
+Invalid UTF-8 bytes in the output and in the other event fields (such as the tag or the command path) are replaced with U+FFFD before the event is built.
 
 ## Troubleshooting
 
@@ -163,4 +195,5 @@ Common messages:
 | `Cannot check binary: '<binary>'. Cannot stat binary file.` | The executable could not be resolved for checksum verification. |
 | `SHA1 checksum verification failed for command '<command>'.` | The executable hash did not match the configured `verify_sha1` value. |
 | `Timeout overtaken.` | The command exceeded the configured `timeout`. |
-| `Command output is too long to fit in a single message.` | The output was truncated or dropped to keep the event within queue limits. |
+| `Command '<tag>': <N> bytes of output did not fit in the event and were dropped.` | A line of the output did not fit in a message on its own and was cut, or `wazuh_command.split_output` is `0` and the output was truncated. The event says how many bytes were dropped in `process.io.total_bytes_skipped`. |
+| `Command '<tag>': the command details fill the whole message. Sending the event without output.` | The command line and its metadata leave no room for any output in a message. The event is sent with an empty `process.io.text`. |

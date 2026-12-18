@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <gtest/gtest.h>
 
 #include <api/adapter/baseHandler_test.hpp>
 #include <api/dumper/handlers.hpp>
+#include <base/logging.hpp>
 #include <dumper/mockDumper.hpp>
 #include <eMessages/event_dumper.pb.h>
 
@@ -46,10 +48,8 @@ INSTANTIATE_TEST_SUITE_P(
         DumperHandlerT(
             []()
             {
-                httplib::Request req;
-                req.body = "not json proto request";
-                req.set_header("Content-Type", "text/plain");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", "not json proto request", {{"Content-Type", "text/plain"}});
             },
             [](const std::shared_ptr<::dumper::IDumper>& dumper) { return activateDumper(dumper); },
             []()
@@ -81,10 +81,8 @@ INSTANTIATE_TEST_SUITE_P(
         DumperHandlerT(
             []()
             {
-                httplib::Request req;
-                req.body = "not json proto request";
-                req.set_header("Content-Type", "text/plain");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", "not json proto request", {{"Content-Type", "text/plain"}});
             },
             [](const std::shared_ptr<::dumper::IDumper>& dumper) { return deactivateDumper(dumper); },
             []()
@@ -117,10 +115,8 @@ INSTANTIATE_TEST_SUITE_P(
         DumperHandlerT(
             []()
             {
-                httplib::Request req;
-                req.body = "not json proto request";
-                req.set_header("Content-Type", "text/plain");
-                return req;
+                return httpsrv::Request::fromOwned(
+                    httpsrv::Method::POST, "/", "not json proto request", {{"Content-Type", "text/plain"}});
             },
             [](const std::shared_ptr<::dumper::IDumper>& dumper) { return getDumperStatus(dumper); },
             []()
@@ -130,3 +126,29 @@ INSTANTIATE_TEST_SUITE_P(
                     "reque\n^");
             },
             [](auto&) {})));
+
+// Switching full event capture on or off leaves an INFO line
+TEST(DumperHandlerLogTest, ActivateAndDeactivateAreLogged)
+{
+    logging::testInit(logging::Level::Info);
+    auto dumper = std::make_shared<testing::NiceMock<MockDumper>>();
+    auto activate = activateDumper(dumper);
+    auto deactivate = deactivateDumper(dumper);
+
+    httpsrv::Request req;
+    httpsrv::Response res;
+
+    testing::internal::CaptureStdout();
+    activate(req, res);
+    auto logs = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(res.status, 200);
+    EXPECT_NE(logs.find("Event dumper activated"), std::string::npos) << logs;
+
+    testing::internal::CaptureStdout();
+    deactivate(req, res);
+    logs = testing::internal::GetCapturedStdout();
+    EXPECT_EQ(res.status, 200);
+    EXPECT_NE(logs.find("Event dumper deactivated"), std::string::npos) << logs;
+
+    logging::testInit();
+}

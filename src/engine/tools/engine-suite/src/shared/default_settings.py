@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 from enum import Enum
 
 class Constants:
@@ -11,7 +12,7 @@ class Constants:
         DEFAULT_API_TIMEOUT (int): Default timeout (in microseconds) configured on the server
                                    for API requests.
     """
-    SOCKET_PATH: str = '/var/wazuh-manager/queue/sockets/analysis'
+    SOCKET_PATH: str = '/var/wazuh-manager/queue/sockets/engine-api-http.sock'
     DEFAULT_NAMESPACE: str = 'testing'
     DEFAULT_SESSION: str = 'default'
     DEFAULT_NS: str = 'draft'

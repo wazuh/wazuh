@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,7 +14,8 @@
 #include "dynamic_library_wrapper.h"
 #include <memory>
 
-volatile bool event_received = false;
+// Defined in src/ebpf_whodata.cpp
+extern volatile bool event_received;
 volatile bool ebpf_hc_created = false;
 
 class fimebpf
@@ -27,7 +28,7 @@ public:
     }
 
     // Function pointer types for required C functions
-    using fim_configuration_directory_t = directory_t* (*)(const char*, bool);
+    using fim_configuration_directory_t = bool (*)(const char*);
     using get_user_t = char* (*)(int);
     using get_group_t = char* (*)(int);
     using fim_whodata_event_t = void (*)(whodata_evt*);

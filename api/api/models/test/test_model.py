@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -18,6 +18,8 @@ with patch('wazuh.core.common.wazuh_uid'):
     with patch('wazuh.core.common.wazuh_gid'):
         sys.modules['api.authentication'] = MagicMock()
         from api.models import base_model_ as bm
+        from api.models.agent_added_model import AgentAddedModel
+        from api.models.agent_inserted_model import AgentInsertedModel
         from api.util import deserialize_model
         from wazuh import WazuhError
 
@@ -45,14 +47,15 @@ class TestModel(bm.Body):
 
 
 class RequestMock:
-    """Class Request mock."""
+    """Class Request mock. Like connexion's request, it reports a missing Content-Type as `application/octet-stream`."""
 
     def __init__(self, content_type):
         self._content_type = content_type
+        self.headers = {'content-type': content_type} if content_type is not None else {}
 
     @property
     def mimetype(self):
-        return self._content_type
+        return self._content_type or 'application/octet-stream'
 
 
 class ToDictObject:
@@ -190,6 +193,19 @@ def test_body_validate_content_type():
     TestModel.validate_content_type(request, content_type)
 
 
+def test_body_validate_content_type_collection():
+    """Test class Body `validate_content_type` method with several accepted content types."""
+    accepted = ('application/octet-stream', 'application/xml')
+
+    TestModel.validate_content_type(RequestMock('application/xml'), accepted)
+    TestModel.validate_content_type(RequestMock('application/octet-stream'), accepted)
+
+    with pytest.raises(ProblemException) as exc:
+        TestModel.validate_content_type(RequestMock('application/yaml'), accepted)
+
+    assert exc.value.ext['code'] == 6002
+
+
 def test_body_validate_content_type_ko():
     """Test class Body `validate_content_type` method exceptions."""
     request = RequestMock(JSON_CONTENT_TYPE)
@@ -197,6 +213,28 @@ def test_body_validate_content_type_ko():
     with pytest.raises(ProblemException) as exc:
         TestModel.validate_content_type(request, 'application/xml')
 
+    assert exc.value.status == 415
+    assert exc.value.ext['code'] == 6002
+
+
+@pytest.mark.parametrize('content_type', ['', None])
+def test_body_validate_content_type_missing_when_octet_stream_is_accepted(content_type):
+    """A body with no Content-Type is refused even by an operation that accepts `application/octet-stream`, the
+    type the request object reports for a missing header."""
+    with pytest.raises(ProblemException) as exc:
+        TestModel.validate_content_type(RequestMock(content_type), ('application/octet-stream', 'application/xml'))
+
+    assert exc.value.status == 415
+    assert exc.value.ext['code'] == 6002
+
+
+@pytest.mark.parametrize('mimetype', ['', None])
+def test_body_validate_content_type_missing(mimetype):
+    """A body sent with no Content-Type is refused as an unsupported media type (415), not as not acceptable."""
+    with pytest.raises(ProblemException) as exc:
+        TestModel.validate_content_type(RequestMock(mimetype), JSON_CONTENT_TYPE)
+
+    assert exc.value.status == 415
     assert exc.value.ext['code'] == 6002
 
 
@@ -223,3 +261,73 @@ def test_all_models(deserialize_mock, module_name):
                 # Test the only possible overwritten method: `from_dict`
                 getattr(module_class, 'from_dict')('test')
                 deserialize_mock.assert_called_with('test', module_class)
+
+
+INSERT_BODY = {'name': 'test_agent', 'ip': 'any', 'id': '123', 'key': 'k' * 64}
+SCHEMA_DEFAULT_FORCE = {'enabled': True,
+                        'disconnected_time': {'enabled': True, 'value': '1h'},
+                        'after_registration_time': '1h'}
+
+
+@pytest.mark.asyncio
+async def test_agent_inserted_model_force_omitted():
+    """Check that an omitted `force` is not replaced by the model defaults.
+
+    A request that does not carry `force` must reach authd without one, so the manager
+    configuration applies instead of a value the caller never sent.
+    """
+    f_kwargs = await AgentInsertedModel.get_kwargs(dict(INSERT_BODY))
+
+    assert f_kwargs['force'] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('force,expected', [
+    ({}, SCHEMA_DEFAULT_FORCE),
+    ({'enabled': True}, SCHEMA_DEFAULT_FORCE),
+    ({'enabled': True, 'disconnected_time': {'enabled': False}, 'after_registration_time': '0'},
+     {'enabled': True,
+      'disconnected_time': {'enabled': False, 'value': '1h'},
+      'after_registration_time': '0'}),
+])
+async def test_agent_inserted_model_force_provided(force, expected):
+    """Check that a `force` object sent by the caller is honored, filling in the schema defaults."""
+    f_kwargs = await AgentInsertedModel.get_kwargs(dict(INSERT_BODY, force=force))
+
+    assert f_kwargs['force'] == expected
+
+
+@pytest.mark.asyncio
+async def test_agent_added_model_force_disabled_by_default():
+    """Check that `POST /agents` does not enable replacement unless it is requested."""
+    f_kwargs = await AgentAddedModel.get_kwargs({'name': 'test_agent', 'ip': 'any'})
+
+    assert f_kwargs['force']['enabled'] is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('force,expected', [
+    ({}, {'enabled': False,
+          'disconnected_time': {'enabled': True, 'value': '1h'},
+          'after_registration_time': '1h'}),
+    ({'after_registration_time': '2h'}, {'enabled': False,
+                                         'disconnected_time': {'enabled': True, 'value': '1h'},
+                                         'after_registration_time': '2h'}),
+    ({'disconnected_time': {'value': '5m'}}, {'enabled': False,
+                                              'disconnected_time': {'enabled': True, 'value': '5m'},
+                                              'after_registration_time': '1h'}),
+])
+async def test_agent_added_model_force_without_enabled(force, expected):
+    """Check that a `force` object without `enabled` keeps replacement disabled on `POST /agents`."""
+    f_kwargs = await AgentAddedModel.get_kwargs({'name': 'test_agent', 'ip': 'any', 'force': force})
+
+    assert f_kwargs['force'] == expected
+
+
+@pytest.mark.asyncio
+async def test_agent_added_model_force_provided():
+    """Check that `POST /agents` honors a `force` object, which its schema now declares."""
+    f_kwargs = await AgentAddedModel.get_kwargs(
+        {'name': 'test_agent', 'ip': 'any', 'force': {'enabled': True}})
+
+    assert f_kwargs['force'] == SCHEMA_DEFAULT_FORCE

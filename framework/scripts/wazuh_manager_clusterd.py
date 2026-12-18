@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -10,6 +10,7 @@ import contextlib
 import logging
 import os
 import signal
+import stat
 import sys
 
 from wazuh.core.utils import clean_pid_files
@@ -39,6 +40,38 @@ def set_logging(foreground_mode=False, debug_mode=0) -> WazuhLogger:
                                                  tag='%(asctime)s %(levelname)s: [%(tag)s] [%(subtag)s] %(message)s')
     cluster_logger.setup_logger()
     return cluster_logger
+
+
+def get_debug_level(cmd_debug_level: int = None) -> int:
+    """Resolve the cluster debug level.
+
+    A non-zero `wazuh_clusterd.debug` internal option takes precedence over the command-line level; an absent
+    option (or an unreadable internal options file) leaves the command-line level in effect. A value that is
+    not a digit or is outside 0-2 is an error: it is printed to stderr and the daemon exits with 1.
+
+    Parameters
+    ----------
+    cmd_debug_level : int
+        Level given with `-d` (one per flag), or None when the flag was not used.
+
+    Returns
+    -------
+    int
+        Debug level to set the logger with.
+    """
+    from wazuh.core import configuration
+    from wazuh.core.exception import WazuhError
+
+    cmd_debug_level = cmd_debug_level or 0
+    try:
+        option_debug_level = configuration.get_internal_options_value('wazuh_clusterd', 'debug', 2, 0)
+    except WazuhError as e:
+        print(f"Invalid 'wazuh_clusterd.debug' internal option: {e}", file=sys.stderr)
+        sys.exit(1)
+    except Exception:
+        return cmd_debug_level
+
+    return option_debug_level or cmd_debug_level
 
 
 def print_version():
@@ -83,7 +116,6 @@ async def master_main(args: argparse.Namespace, cluster_config: dict, cluster_it
         Cluster logger.
     """
     from wazuh.core.cluster import local_server, master
-    from wazuh.core.cluster.hap_helper.hap_helper import HAPHelper
 
     cluster_utils.context_tag.set('Master')
     my_server = master.Master(performance_test=args.performance_test, concurrency_test=args.concurrency_test,
@@ -98,32 +130,7 @@ async def master_main(args: argparse.Namespace, cluster_config: dict, cluster_it
                                                      configuration=cluster_config,
                                                      cluster_items=cluster_items)
     tasks = [my_server, my_local_server]
-    if not cluster_config.get(cluster_utils.HAPROXY_HELPER, {}).get(cluster_utils.HAPROXY_DISABLED, True):
-        tasks.append(HAPHelper)
-
-    # Handle SIGTERM within the loop so cluster connections can be closed gracefully before the process exits.
-    # This replaces the process-wide handler installed in `signal.signal(signal.SIGTERM, exit_handler)` for the
-    # remainder of the master's lifetime, letting the workers see a clean EOF instead of a connection reset.
-    loop = asyncio.get_running_loop()
-    shutdown_event = asyncio.Event()
-    loop.add_signal_handler(signal.SIGTERM, shutdown_event.set)
-
-    server_task = asyncio.ensure_future(asyncio.gather(*[task.start() for task in tasks]))
-    shutdown_task = asyncio.ensure_future(shutdown_event.wait())
-    done, _ = await asyncio.wait([server_task, shutdown_task], return_when=asyncio.FIRST_COMPLETED)
-
-    if shutdown_task in done:
-        logger.info("SIGNAL [(15)-(SIGTERM)] received. Closing cluster connections gracefully. Exit...")
-        for client in list(my_server.clients.values()) + list(my_local_server.clients.values()):
-            client.transport.close()
-        server_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await server_task
-    else:
-        shutdown_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await shutdown_task
-        await server_task
+    await asyncio.gather(*[task.start() for task in tasks])
 
 
 #
@@ -213,31 +220,91 @@ def get_script_arguments() -> argparse.Namespace:
     parser.add_argument('-r', help="Run as root", action='store_true', dest='root')
     parser.add_argument('-t', help="Test configuration", action='store_true', dest='test_config')
     parser.add_argument('-c', help="Configuration file to use", type=str, metavar='config', dest='config_file',
-                        default=common.OSSEC_CONF)
+                        default=common.MANAGER_CONF)
 
     return parser
+
+
+def fix_cluster_log_ownership():
+    """Give an existing logs/cluster.log to wazuh-manager, mode 0660, as root.
+
+    A log an earlier run created as root could not be written after the privilege drop. logs/ is writable by the
+    wazuh-manager account, so the name may be a link (or hard link, FIFO) that account planted: the file is opened
+    without following a link, without waiting on a FIFO and without creating anything, and its owner and mode are
+    changed through the descriptor, only when it is a regular file with a single link that belongs to this user (the
+    earlier run as root) or already to wazuh-manager. A file of any other user is left as it is and the start is
+    refused, naming the file and its owner: the daemon could not write its log.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
+    log_path = f'{common.WAZUH_PATH}/logs/cluster.log'
+    foreign_owner = None
+    try:
+        fd = os.open(log_path, flags)
+    except OSError:
+        return
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return
+        if st.st_uid not in (os.geteuid(), common.wazuh_uid()):
+            foreign_owner = st.st_uid
+            return
+        os.fchown(fd, common.wazuh_uid(), common.wazuh_gid())
+        os.fchmod(fd, 0o660)  # nosec B103
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+        if foreign_owner is not None:
+            # The daemon could not write its log after the drop: say which file and why instead of failing on it.
+            print(f"Error when trying to start the Wazuh cluster. Refusing a log file that belongs to another user "
+                  f"(uid {foreign_owner}): {log_path}", file=sys.stderr)
+            sys.exit(1)
+
+
+def drop_privileges():
+    """Switch to the wazuh-manager account, unless -r asked to run as root or the process is not root.
+
+    Done before anything else touches the installation: logs/ and queue/ are writable by that account, so whatever
+    the daemon opens or removes there as root could be redirected by a link it planted (the cluster log handler,
+    which keeps its descriptor after the drop, and the clean-up of queue/cluster among them). A process that is not
+    root has nothing to drop, and a -t run by such a user keeps working as it did when -t exited before the drop.
+    """
+    if args.root or os.geteuid() != 0:
+        return
+    fix_cluster_log_ownership()
+    # Clear root's supplementary groups first, or they survive the drop
+    os.setgroups([])
+    os.setgid(common.wazuh_gid())
+    os.setuid(common.wazuh_uid())
 
 
 def main():
     """Main function of the wazuh-manager-clusterd script in charge of starting the cluster process."""
     import wazuh.core.cluster.cluster
 
-    # Set correct permissions on cluster.log file
-    if os.path.exists(f'{common.WAZUH_PATH}/logs/cluster.log'):
-        os.chown(f'{common.WAZUH_PATH}/logs/cluster.log', common.wazuh_uid(), common.wazuh_gid())
-        os.chmod(f'{common.WAZUH_PATH}/logs/cluster.log', 0o660)  # nosec B103
+    def configuration_error(error: Exception):
+        """Log why the configuration was refused and exit 1; under -t, also say it on the terminal.
+
+        A -t run on a copy (-c naming another file) only prints: its verdict is about that copy, and
+        written to the running node's cluster.log it would read as an error of the live configuration."""
+        testing_copy = args.test_config and \
+            os.path.realpath(args.config_file) != os.path.realpath(common.MANAGER_CONF)
+        if not testing_copy:
+            main_logger.error(error)
+        if args.test_config:
+            print(f"ERROR: {error}", file=sys.stderr)
+        sys.exit(1)
 
     try:
         cluster_configuration = cluster_utils.read_config(config_file=args.config_file)
     except Exception as e:
-        main_logger.error(e)
-        sys.exit(1)
+        configuration_error(e)
 
     try:
         wazuh.core.cluster.cluster.check_cluster_config(cluster_configuration)
     except Exception as e:
-        main_logger.error(e)
-        sys.exit(1)
+        configuration_error(e)
 
     if args.test_config:
         sys.exit(0)
@@ -251,11 +318,6 @@ def main():
     # Foreground/Daemon
     if not args.foreground:
         pyDaemonModule.pyDaemon()
-
-    # Drop privileges to wazuh
-    if not args.root:
-        os.setgid(common.wazuh_gid())
-        os.setuid(common.wazuh_uid())
 
     pid = os.getpid()
     pyDaemonModule.create_pid('wazuh-manager-clusterd', pid)
@@ -289,11 +351,11 @@ if __name__ == '__main__':
         print_version()
         sys.exit(0)
 
+    # Before the logger: its handler opens logs/cluster.log as soon as it is built
+    drop_privileges()
+
     # Set logger
-    try:
-        debug_mode_ = configuration.get_internal_options_value('wazuh_clusterd', 'debug', 2, 0) or args.debug_level
-    except Exception:
-        debug_mode_ = 0
+    debug_mode_ = get_debug_level(args.debug_level)
 
     main_logger = set_logging(foreground_mode=args.foreground, debug_mode=debug_mode_)
     main()

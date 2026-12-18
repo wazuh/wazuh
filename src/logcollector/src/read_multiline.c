@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2010 Trend Micro Inc.
  * All right reserved.
  *
@@ -13,9 +13,25 @@
 #include "sha1_op.h"
 
 
+/**
+ * @brief Mark the current position as the start of the next group
+ *
+ * Keeps a copy of the hash context at that position, so the lines of a group that is not complete
+ * when the read stops can be rolled back out of the hash.
+ *
+ * @param group_context Copy of the hash context at the start of the group. NULL if there is no hash.
+ * @param context Current hash context.
+ * @param group_pending Set to false: no line of the next group has been hashed yet.
+ */
+static void multiline_mark_group(EVP_MD_CTX * group_context, EVP_MD_CTX * context, bool * group_pending) {
+    if (group_context != NULL) {
+        EVP_MD_CTX_copy(group_context, context);
+    }
+    *group_pending = false;
+}
+
 /* Read multiline logs */
 void *read_multiline(logreader *lf, int *rc, int drop_it) {
-    int __ms = 0;
     int __ms_reported = 0;
     int linesgot = 0;
     size_t buffer_size = 0;
@@ -25,18 +41,37 @@ void *read_multiline(logreader *lf, int *rc, int drop_it) {
     int size = 0;
     int64_t offset = 0;
     int64_t rbytes = 0;
+    int64_t group_length = 0;
+    bool group_truncated = false;
+    bool group_has_text = false;
+    w_lc_slot_t slot;
 
     *rc = 0;
+
+    w_lc_slot_init(&slot, lf);
 
     /* Obtain context to calculate hash */
     EVP_MD_CTX *context = EVP_MD_CTX_new();
     int64_t current_position = w_ftell(lf->fp);
     bool is_valid_context_file = w_get_hash_context(lf, &context, current_position);
 
-    for (offset = w_ftell(lf->fp); can_read() && (!maximum_lines || lines < maximum_lines) && offset >= 0 && fgets(str, OS_MAX_LOG_SIZE, lf->fp); offset += rbytes) {
+    /* Hash context at current_position, the start of the group being collected */
+    EVP_MD_CTX *group_context = NULL;
+    bool group_pending = false;
+    bool rewound = false;
+
+    if (is_valid_context_file) {
+        group_context = EVP_MD_CTX_new();
+        EVP_MD_CTX_copy(group_context, context);
+    }
+
+    /* Past the line limit, only the open group is read to its end, so a group is never split across reads */
+    for (offset = w_ftell(lf->fp); can_read() && (!maximum_lines || lines < maximum_lines || linesgot > 0) && offset >= 0 &&
+         (drop_it || w_lc_slot_take(&slot)) && fgets(str, OS_MAX_LOG_SIZE, lf->fp); offset += rbytes) {
         rbytes = w_ftell(lf->fp) - offset;
         lines++;
         linesgot++;
+        bool line_dropped = false;
 
         /* Flow control */
         if (rbytes <= 0) {
@@ -46,14 +81,16 @@ void *read_multiline(logreader *lf, int *rc, int drop_it) {
         /* Get the last occurrence of \n */
         if (str[rbytes - 1] == '\n') {
             if (is_valid_context_file) {
-                OS_SHA1_Stream(context, NULL, str);
+                OS_SHA1_Stream_Bytes(context, str, (size_t) rbytes);
             }
+            group_pending = true;
             str[rbytes - 1] = '\0';
 
             if ((int64_t)strlen(str) != rbytes - 1)
             {
-                mdebug2("Line in '%s' contains some zero-bytes (valid=" FTELL_TT " / total=" FTELL_TT "). Dropping line.", lf->file, FTELL_INT64 strlen(str), FTELL_INT64 rbytes - 1);
-                continue;
+                mdebug2("Line in '%s' contains some zero-bytes (valid=" FTELL_TT " / total=" FTELL_TT "). Excluding its text from the event.", lf->file, FTELL_INT64 strlen(str), FTELL_INT64 rbytes - 1);
+                /* The line still belongs to its group: it adds no text, but it can complete the group */
+                line_dropped = true;
             }
         }
 
@@ -63,15 +100,54 @@ void *read_multiline(logreader *lf, int *rc, int drop_it) {
         else if (rbytes == OS_MAX_LOG_SIZE - 1) {
             /* Message size > maximum allowed */
             if (is_valid_context_file) {
-                OS_SHA1_Stream(context, NULL, str);
+                OS_SHA1_Stream_Bytes(context, str, (size_t) rbytes);
             }
-            __ms = 1;
+            group_pending = true;
+
+            /* Discard the rest of the line now, so it is not read as the next line of the group */
+            char rest[OS_SIZE_1024];
+            int64_t rest_offset = offset + rbytes;
+            int64_t rest_bytes;
+
+            while (fgets(rest, sizeof(rest), lf->fp) != NULL) {
+                rest_bytes = w_ftell(lf->fp) - rest_offset;
+
+                /* Flow control */
+                if (rest_bytes <= 0) {
+                    rest_offset += rest_bytes;
+                    break;
+                }
+
+                if (is_valid_context_file) {
+                    OS_SHA1_Stream_Bytes(context, rest, (size_t) rest_bytes);
+                }
+
+                rest_offset += rest_bytes;
+
+                if (rest[rest_bytes - 1] == '\n') {
+                    break;
+                }
+            }
+
+            if (feof(lf->fp)) {
+                /* The line is not complete yet: read the group again next time */
+                mdebug2("Message not complete from '%s'. Trying again: '%.*s'...", lf->file, sample_log_length, str);
+                if (current_position >= 0) {
+                    w_fseek(lf->fp, current_position, SEEK_SET);
+                }
+                rewound = true;
+                break;
+            }
+
+            rbytes = rest_offset - offset;
+            group_truncated = true;
         } else if (feof(lf->fp)) {
             /* Message not complete. Return. */
             mdebug2("Message not complete from '%s'. Trying again: '%.*s'%s", lf->file, sample_log_length, str, rbytes > sample_log_length ? "..." : "");
             if(current_position >= 0) {
                 w_fseek(lf->fp, current_position, SEEK_SET);
             }
+            rewound = true;
             break;
         }
 
@@ -83,17 +159,22 @@ void *read_multiline(logreader *lf, int *rc, int drop_it) {
         }
 #endif
 
+        group_length += rbytes;
+
         /* Add to buffer */
-        buffer_size = strlen(buffer);
-        if (buffer[0] != '\0' && buffer_size < sizeof(buffer) - 1) {
-            buffer[buffer_size] = ' ';
-            buffer_size++;
-        }
+        if (!line_dropped) {
+            group_has_text = true;
+            buffer_size = strlen(buffer);
+            if (buffer[0] != '\0' && buffer_size < sizeof(buffer) - 1) {
+                buffer[buffer_size] = ' ';
+                buffer_size++;
+            }
 
-        size = snprintf(buffer + buffer_size, sizeof(buffer) - buffer_size, "%s", str);
+            size = snprintf(buffer + buffer_size, sizeof(buffer) - buffer_size, "%s", str);
 
-        if ((size_t)size >= sizeof(buffer) - buffer_size) {
-            __ms = 1;
+            if ((size_t)size >= sizeof(buffer) - buffer_size) {
+                group_truncated = true;
+            }
         }
 
         if (linesgot < lf->linecount) {
@@ -101,47 +182,46 @@ void *read_multiline(logreader *lf, int *rc, int drop_it) {
         }
         linesgot = 0;
 
-        /* Check ignore and restrict log regex, if configured. */
-        if (drop_it == 0 && !check_ignore_and_restrict(lf->regex_ignore, lf->regex_restrict, buffer)) {
+        /* A group whose lines were all dropped has nothing to send. Check ignore and restrict log regex, if configured. */
+        if (group_has_text && drop_it == 0 && !check_ignore_and_restrict(lf->regex_ignore, lf->regex_restrict, buffer)) {
             /* Send message to queue */
             mdebug2("Reading message: '%.*s'%s", sample_log_length, buffer, strlen(buffer) > (size_t)sample_log_length ? "..." : "");
-            w_msg_hash_queues_push(buffer, lf->file, strlen(buffer) + 1, lf->log_target, LOCALFILE_MQ);
+            w_msg_hash_queues_push_slot(buffer, lf->file, strlen(buffer) + 1, lf->log_target, LOCALFILE_MQ, &slot);
+        }
+
+        /* Reported only once the group is complete, as it may be read again while it is not */
+        if (group_truncated) {
+            if (!__ms_reported) {
+                merror("Large message size from file '%s' (length = " FTELL_TT "): '%.*s'...", lf->file, FTELL_INT64 group_length, sample_log_length, buffer);
+                __ms_reported = 1;
+            } else {
+                mdebug2("Large message size from file '%s' (length = " FTELL_TT "): '%.*s'...", lf->file, FTELL_INT64 group_length, sample_log_length, buffer);
+            }
         }
 
         buffer[0] = '\0';
+        group_length = 0;
+        group_truncated = false;
+        group_has_text = false;
 
-
-        /* Incorrect message size */
-        if (__ms) {
-            if (!__ms_reported) {
-                merror("Large message size from file '%s' (length = " FTELL_TT "): '%.*s'...", lf->file, FTELL_INT64 rbytes, sample_log_length, str);
-                __ms_reported = 1;
-            } else {
-                mdebug2("Large message size from file '%s' (length = " FTELL_TT "): '%.*s'...", lf->file, FTELL_INT64 rbytes, sample_log_length, str);
-            }
-
-            for (offset += rbytes; fgets(str, sizeof(str), lf->fp) != NULL; offset += rbytes) {
-                rbytes = w_ftell(lf->fp) - offset;
-
-                /* Flow control */
-                if (rbytes <= 0) {
-                    break;
-                }
-
-                if (is_valid_context_file) {
-                    OS_SHA1_Stream(context, NULL, str);
-                }
-
-                /* Get the last occurrence of \n */
-                if (str[rbytes - 1] == '\n') {
-                    break;
-                }
-            }
-            __ms = 0;
-        }
 
         current_position = w_ftell(lf->fp);
+        multiline_mark_group(group_context, context, &group_pending);
     }
+
+    /* Lines of a group that is not complete yet were hashed beyond the stored offset */
+    if (group_pending) {
+        /* The group is read again, from its first line, next time */
+        if (!rewound && current_position >= 0) {
+            w_fseek(lf->fp, current_position, SEEK_SET);
+        }
+        if (group_context != NULL) {
+            EVP_MD_CTX_copy(context, group_context);
+        }
+    }
+    EVP_MD_CTX_free(group_context);
+
+    w_lc_slot_release(&slot);
 
     if (is_valid_context_file) {
         w_update_file_status(lf->file, current_position, context);

@@ -3,7 +3,20 @@
 #include <check_condition_evaluator.hpp>
 #include <sca_utils.hpp>
 
+#include "defer.hpp"
 #include "logging_helper.hpp"
+
+#include <stringHelper.h>
+
+namespace
+{
+    /// @brief The reason as a single log line, its line breaks written as "\n" like in JSON.
+    std::string OnOneLine(std::string reason)
+    {
+        Utils::replaceAll(reason, "\n", "\\n");
+        return reason;
+    }
+} // namespace
 
 SCAPolicy::SCAPolicy(std::string id, Check requirements, std::vector<Check> checks)
     : m_id(std::move(id))
@@ -24,8 +37,13 @@ SCAPolicy::SCAPolicy(SCAPolicy&& other) noexcept
 void SCAPolicy::Run(std::function<void(const CheckResult&)> reportCheckResult)
 {
     m_scanInProgress = true;
+
+    DEFER([this]()
+    {
+        m_scanInProgress = false;
+    });
+
     Scan(reportCheckResult);
-    m_scanInProgress = false;
 }
 
 void SCAPolicy::Scan(
@@ -47,12 +65,13 @@ void SCAPolicy::Scan(
                 return;
             }
 
-            resultEvaluator.AddResult(RuleEvaluationResult(rule->Evaluate(), rule->GetUnresolvedReason()));
+            const auto ruleResult = rule->Evaluate();
+            resultEvaluator.AddResult(RuleEvaluationResult(ruleResult, rule->GetUnresolvedReason(), rule->GetContext().source));
         }
 
         requirementsOk = resultEvaluator.Result();
 
-        if (requirementsOk == sca::CheckResult::NotRun)
+        if (requirementsOk == sca::CheckResult::NotRun || requirementsOk == sca::CheckResult::NotApplicable)
         {
             requirementsReason = resultEvaluator.GetUnresolvedReason();
         }
@@ -66,37 +85,47 @@ void SCAPolicy::Scan(
 
         for (const auto& check : m_checks)
         {
-            auto resultEvaluator = CheckConditionEvaluator::FromString(check.condition);
-
-            for (const auto& rule : check.rules)
+            // A check that fails while it is evaluated or reported must not take the rest of the policy with
+            // it: log it and continue with the next one, as the parser does with a check it cannot load.
+            try
             {
-                if (!m_keepRunning)
+                auto resultEvaluator = CheckConditionEvaluator::FromString(check.condition);
+
+                for (const auto& rule : check.rules)
                 {
-                    return;
+                    if (!m_keepRunning)
+                    {
+                        return;
+                    }
+
+                    const auto ruleResult = rule->Evaluate();
+                    resultEvaluator.AddResult(RuleEvaluationResult(ruleResult, rule->GetUnresolvedReason(), rule->GetContext().source));
                 }
 
-                resultEvaluator.AddResult(RuleEvaluationResult(rule->Evaluate(), rule->GetUnresolvedReason()));
+                const auto result = resultEvaluator.Result();
+                const auto reason = resultEvaluator.Reason();
+
+                // NOLINTBEGIN(bugprone-unchecked-optional-access)
+                LoggingHelper::getInstance().log(
+                    LOG_DEBUG,
+                    "Policy check \"" +
+                    check.id.value() +
+                    "\" evaluation completed for policy \"" +
+                    m_id +
+                    "\", result: " +
+                    sca::CheckResultToString(result) +
+                    (reason.empty() ? "" : ", reason: " + OnOneLine(reason))
+                );
+
+                reportCheckResult({m_id, check.id.value(), sca::CheckResultToString(result), reason});
+                // NOLINTEND(bugprone-unchecked-optional-access)
             }
-
-            const auto result = resultEvaluator.Result();
-            const auto& reason = (result == sca::CheckResult::NotApplicable || result == sca::CheckResult::NotRun)
-                                 ? resultEvaluator.GetUnresolvedReason()
-                                 : std::string{};
-
-            // NOLINTBEGIN(bugprone-unchecked-optional-access)
-            LoggingHelper::getInstance().log(
-                LOG_DEBUG,
-                "Policy check \"" +
-                check.id.value() +
-                "\" evaluation completed for policy \"" +
-                m_id +
-                "\", result: " +
-                sca::CheckResultToString(result) +
-                (reason.empty() ? "" : ", reason: " + reason)
-            );
-
-            reportCheckResult({m_id, check.id.value(), sca::CheckResultToString(result), reason});
-            // NOLINTEND(bugprone-unchecked-optional-access)
+            catch (const std::exception& e)
+            {
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+                LoggingHelper::getInstance().log(LOG_ERROR, "Failed to evaluate check '" + check.id.value() + "' of policy '" +
+                                                 m_id + "'. Skipping it. Error: " + e.what());
+            }
         }
 
         LoggingHelper::getInstance().log(LOG_DEBUG, "Policy checks evaluation completed for policy \"" + m_id + "\"");
@@ -113,6 +142,20 @@ void SCAPolicy::Scan(
     }
     else
     {
+        // Without this a policy whose requirements fail only shows its checks as not
+        // applicable, and the reason is visible at debug level only. A requirement rule that
+        // cannot be evaluated (an invalid rule) is not a failed one, so say which it was.
+        if (requirementsOk == sca::CheckResult::NotApplicable)
+        {
+            LoggingHelper::getInstance().log(LOG_INFO,
+                                             "Policy \"" + m_id + "\" skipped: its requirements could not be evaluated: " +
+                                             requirementsReason);
+        }
+        else
+        {
+            LoggingHelper::getInstance().log(LOG_INFO, "Policy \"" + m_id + "\" skipped: its requirements are not met.");
+        }
+
         for (const auto& check : m_checks)
         {
             // NOLINTNEXTLINE(bugprone-unchecked-optional-access)

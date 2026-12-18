@@ -49,23 +49,23 @@ Responsibilities:
 * **`fim_run_realtime()`** - Platform-specific realtime monitoring thread:
   - **Linux/Unix**: Uses inotify to watch filesystem events (`INOTIFY_ENABLED`)
   - **Windows**: Uses ReadDirectoryChangesW API (`WIN32`)
-  - **Other platforms**: Falls back to polling-based monitoring
+  - **Other platforms**: Realtime is unsupported; the thread logs a warning if a directory requests it and exits
 * Monitors configured directories for changes (create, modify, delete, move)
 * Triggers `fim_checker()` which leads to database transactions and `transaction_callback()`
 * Runs continuously in background thread launched at FIM startup
-* **Respects pause state** - checks `fim_pause_requested` before processing changes
+* **Respects pause state** - the inotify loop reads the inotify descriptor under `fim_realtime_mutex`, so it is held off while a completed pause owns that mutex, and while the sync thread runs the integrity checks and recoveries (see [Realtime monitoring during a recovery](#realtime-monitoring-during-a-recovery))
 
 ### **Integrity Scanning Thread**
 
-Dedicated thread that performs periodic full scans and handles synchronization.
+Dedicated thread that performs the periodic synchronization and the integrity/recovery checks. It is started only when `synchronization` is enabled. The scheduled filesystem scan runs in the daemon's main loop (`start_daemon()`), not in this thread.
 Responsibilities:
 
-* **`fim_run_integrity()`** - Main integrity scanning thread:
-  - Runs periodic full filesystem scans based on configured interval
-  - Manages synchronization with the manager
-  - Handles flush requests by checking `fim_flush_in_progress` flag
-  - **Respects pause state** - checks `fim_pause_requested` before initiating scans
-  - Coordinates with sync protocol for reliable message delivery
+* **`fim_run_integrity()`** - Synchronization and integrity thread:
+  - Waits `syscheck.sync_interval` seconds between cycles (the first cycle runs without delay on a first start)
+  - Runs one `asp_sync_module(MODE_DELTA)` per cycle for the whole module
+  - Handles flush requests by checking the `fim_flush_in_progress` flag
+  - **Respects pause state** - skips the cycle while `fim_pause_requested` is set, except for a pending flush, which it serves without taking the scan mutexes
+  - Runs the agent-ID resync and the integrity/recovery checks under the scan mutexes (see [Recovery Architecture](#recovery-architecture))
 
 ### **Operation State Control**
 
@@ -73,7 +73,7 @@ FIM implements atomic state flags to coordinate operations and enable external c
 
 **State Flags (Atomic Variables):**
 * `fim_pause_requested` - Indicates if a pause has been requested
-* `fim_pausing_is_allowed` - Indicates if FIM has acknowledged the pause (operations stopped)
+* `fim_pausing_is_allowed` - Indicates that a pause was acknowledged: `fim_execute_is_pause_completed()` holds the scan mutexes
 * `fim_flush_in_progress` - Indicates if a flush operation is active
 * `fim_flush_result` - Result of the flush operation (0 = success, -1 = error)
 
@@ -83,7 +83,7 @@ FIM implements atomic state flags to coordinate operations and enable external c
 External Coordination Command (pause)
          │
          ▼
-Set fim_pause_requested = 1 (atomic)
+Set fim_pausing_is_allowed = 0, fim_pause_requested = 1 (atomic)
          │
          ▼
 Return immediately (non-blocking)
@@ -91,21 +91,22 @@ Return immediately (non-blocking)
          ▼
 Caller Polls: fim_execute_is_pause_completed()
          │
-         ├─► Returns 1 (in progress) - FIM threads detecting flag
+         ├─► trylock fim_scan_mutex, fim_realtime_mutex
+         │   (and fim_registry_scan_mutex on Windows)
          │
-         ├─► FIM threads check fim_pause_requested
-         │   └─► Pause at safe points
-         │   └─► Set fim_pausing_is_allowed = 1
+         ├─► Any mutex busy (scan, realtime, or the sync thread's
+         │   resync/integrity checks) ──► release those taken, Returns 1
          │
-         ├─► Returns 1 (in progress) - waiting for acknowledgment
+         ├─► All acquired ──► Set fim_pausing_is_allowed = 1, Returns 0
+         │   (the mutexes stay held until resume)
          │
-         └─► Returns 0 (completed) - both flags set
+         └─► FIM stopping ──► release any held pause, Returns -1
          │
          ▼
 External Coordination Command (resume)
          │
          ▼
-Release mutexes and clear flags
+Release the mutexes (if acknowledged) and clear both flags
          │
          ▼
 FIM threads resume operations
@@ -113,34 +114,27 @@ FIM threads resume operations
 
 **Operation Protection:**
 
-Before starting scan operations, FIM threads check the pause state:
+The sync thread checks the pause flag on every cycle; scans and realtime processing are held off only by the mutexes that a completed pause owns:
 
 ```c
-// In fim_run_integrity (periodic scanning)
-if (atomic_int_get(&syscheck.fim_pause_requested)) {
-    // Set acknowledgment flag
-    atomic_int_set(&syscheck.fim_pausing_is_allowed, 1);
+// In fim_run_integrity, once per cycle
+int pause_requested = atomic_int_get(&syscheck.fim_pause_requested);
 
-    // Wait on mutex (blocking until resume)
-    w_mutex_lock(&syscheck.fim_scan_mutex);
-    w_mutex_unlock(&syscheck.fim_scan_mutex);
-
-    // Clear acknowledgment flag
-    atomic_int_set(&syscheck.fim_pausing_is_allowed, 0);
+if (pause_requested && !flush_request_detected) {
+    mdebug2("FIM is paused, skipping sync iteration");
+    continue;
 }
 
-// Check flush request
-if (atomic_int_get(&fim_flush_in_progress)) {
-    // Perform synchronization immediately
-    bool result = asp_sync_module(...);
+if (pause_requested && flush_request_detected) {
+    // Paused with a pending flush: sync without taking the scan mutexes
+    SyncModuleResult_t sync_result = asp_sync_module(syscheck.sync_handle, MODE_DELTA);
 
-    // Update result and clear in-progress flag
-    atomic_int_set(&fim_flush_result, result ? 0 : -1);
+    atomic_int_set(&fim_flush_result, sync_result.success ? 0 : -1);
     atomic_int_set(&fim_flush_in_progress, 0);
+} else {
+    // Normal cycle: asp_sync_module(), then (with the scan mutexes held)
+    // fim_resync_on_agent_id_change() and fim_recovery_run_integrity_checks()
 }
-
-// Proceed with normal scanning
-perform_integrity_scan();
 ```
 
 ---
@@ -195,16 +189,17 @@ if (notify_scan != 0 && txn_context->event->report_event) {
 
 **Characteristics:**
 - Sent immediately when changes detected
+- Not sent during the first scan after each start (`notify_scan` is `0` until it ends) unless [`notify_first_scan`](configuration.md#notify_first_scan) is `yes`
 - Contain essential alert information
-- No persistence or retry mechanism
-- Lost if network is down or agent restarts
+- No persistence or retry mechanism in FIM
+- Handed to the agent's send queue once; lost if the agent restarts before delivering them
 
 ### Stateful Events (Synchronization State)
 
 Generated with complete data including checksums and persisted for synchronization:
 
 ```c
-persist_syscheck_msg(file_path_sha1, sync_operation, FIM_FILES_SYNC_INDEX, stateful_event);
+persist_syscheck_msg(file_path_sha1, sync_operation, FIM_FILES_SYNC_INDEX, stateful_event, document_version);
 ```
 
 **Characteristics:**
@@ -244,7 +239,7 @@ The `transaction_callback()` function handles the database response:
 - File modifications detected by realtime monitoring
 - New file creation events
 - File attribute changes (permissions, ownership, etc.)
-- Registry key and value changes (Windows)
+- Registry key and value changes (Windows), through `registry_key_transaction_callback()` and `registry_value_transaction_callback()`, which follow the same pattern
 - Scheduled scan results comparing current vs. stored state
 
 #### **File Deletion Exception**
@@ -265,15 +260,15 @@ fim_db_transaction_deleted_rows(db_transaction_handle, transaction_callback, &tx
 
 ## Document Limits
 
-FIM implements a synchronization limit mechanism to control the number of files/registry entries synchronized to the indexer while maintaining unlimited local monitoring.
+FIM implements a synchronization limit mechanism to control the number of files/registry entries synchronized to the indexer, independently of how many it monitors locally. The local database has its own caps, [`file_limit`](configuration.md#file_limit) and [`registry_limit`](configuration.md#registry_limit-windows-only); an entry that does not fit in it generates no event at all.
 
 ### Purpose
 
 Document limits allow agents to:
-- **Track unlimited files/registry entries locally** for complete monitoring coverage
+- **Track every file/registry entry the local database holds** for complete monitoring coverage
 - **Synchronize only a subset** to the indexer to manage resource usage
 - **Continue generating stateless events** for all changes regardless of sync status
-- **Maintain FIFO prioritization** for sync selection (first detected items are synced first)
+- **Prioritize by arrival** while the limit is being filled: a new item gets `sync=1` only while the synced count is below the limit
 
 ### Synchronization Control
 
@@ -338,21 +333,21 @@ if (old_sync == 1) {
 
 ### Promotion and Demotion on Limit Changes
 
-When the manager sends a new sync limit during agent startup or configuration reload, FIM automatically adjusts which documents are synchronized based on the limit change.
+FIM fetches the sync limit from agentd once, when it starts (agent start or restart). If it differs from the one the documents were synced with, FIM automatically adjusts which documents are synchronized based on the limit change.
 
 #### Limit Change Detection (During Initialization)
 
 **Process:**
 1. Count currently synced documents: `synced_docs = fim_db_count_synced_docs(table_name)`
-2. Receive new limit from manager configuration
+2. Receive the new limit from agentd
 3. Compare and adjust:
-   - **Limit increased** (`synced_docs < new_limit`): Promote oldest non-synced documents
-   - **Limit decreased** (`synced_docs > new_limit`): Demote newest synced documents
+   - **Limit increased** (`synced_docs < new_limit`): Promote the first non-synced documents in a fixed order (see Ordering Strategy)
+   - **Limit decreased** (`synced_docs > new_limit`): Demote the first synced documents in a fixed order (see Ordering Strategy)
    - **Special case**: `limit = 0` means unlimited, promote all documents
 
 ### Ordering Strategy
 
-Items are selected for synchronization using **FIFO (First-In-First-Out)** based on database insertion order:
+When a startup limit change promotes documents, the candidates are selected in a fixed order (not insertion order): by path, then architecture and value where the table has them, then version, as in the queries below; during normal operation a new item is synced only while the synced count is below the limit:
 
 **File Table:**
 ```sql
@@ -369,11 +364,11 @@ SELECT * FROM registry_key WHERE sync = 0 ORDER BY path, architecture, version L
 SELECT * FROM registry_data WHERE sync = 0 ORDER BY path, architecture, value, version LIMIT N
 ```
 
-The primary key ordering ensures **deterministic and consistent** selection across agent restarts.
+This fixed ordering ensures **deterministic and consistent** selection across agent restarts. It follows the key columns but not always their declared order: `registry_key`'s primary key is `(architecture, path)`, while the query sorts by `path, architecture`.
 
 ### Configuration
 
-The sync limit is received from the manager during agent handshake and stored globally:
+The limits are set on the manager, not in `ossec.conf`: the internal options `fim.file_limit`, `fim.registry_key_limit` and `fim.registry_value_limit` (default `30000` each, `0` = unlimited; see [Agent module limits](../remoted/configuration.md#agent-module-limits-fim-syscollector-sca)). The manager sends them to the agent in its startup answer, and FIM asks agentd for them (`getdoclimits fim`) when it starts, retrying once per second until agentd has them. Agentd only has them after its first startup exchange with the manager, so FIM does not start its first scan before that. The counts are kept globally:
 
 ```c
 extern int synced_docs_files;           // Current count of synced files
@@ -382,26 +377,41 @@ extern int synced_docs_registry_values;  // Current count of synced registry val
 ```
 
 **Behavior:**
-- **`sync_limit = 0`** (default): Unlimited synchronization - all items have `sync=1`
-- **`sync_limit > 0`**: Sync only first N items by detection order
+- **Limit `0`**: Unlimited synchronization - all items have `sync=1`
+- **Limit `N > 0`** (`30000` by default): Items inserted while the synced count is below N get `sync=1`; the rest are stored with `sync=0`
+
+When the limits the manager sends change, an agent with `<auto_restart>` enabled reloads (`Agent is reloading due to module limits changes.`), so FIM picks the new limits up through the promotion and demotion described above.
 
 ### Recovery with Limits
 
 During recovery operations, only items with `sync=1` are synchronized:
 
-```cpp
-void fim_recovery_persist_table_and_resync(const char* table_name, ...) {
+```c
+bool fim_recovery_persist_table_and_resync(char* table_name, AgentSyncProtocolHandle* handle,
+                                           const OSList* directories_list, const char* retry_note) {
     // Increase version for all entries
     fim_db_increase_each_entry_version(table_name);
 
     // Get only synced entries
     cJSON* items = fim_db_get_every_element(table_name, "WHERE sync=1");
 
-    // Build and persist stateful events for synced items only
-    for (auto& item : items) {
-        cJSON* event = build_stateful_event_file(...);
-        validate_and_persist_fim_event(..., sync_flag=1);
+    // Clear the manager's index for this table. On failure, log the reason; a manager (or local
+    // sync intake) that is not ready is logged at INFO for a few passes of the identity resync
+    // before it becomes a WARNING
+    SyncModuleResult_t clean_result = asp_notify_data_clean_result(handle, clean_indices, 1);
+    if (!clean_result.success) {
+        return false;
     }
+
+    // Build, validate and queue the stateful events for synced items only
+    // (rows no longer covered by the configuration are skipped)
+    cJSON_ArrayForEach(item, items) {
+        asp_persist_diff(handle, hashed_id, OPERATION_CREATE, index, stateful_event_str, document_version);
+    }
+
+    // Nothing is sent here: the caller sends the queued rows after releasing the scan mutexes,
+    // with fim_recovery_sync_recovered_tables()
+    return true;
 }
 ```
 
@@ -539,14 +549,17 @@ If any indices contain data, the agent notifies the manager to remove them from 
 if (indices_count > 0) {
     minfo("Syscheck is disabled, FIM database has entries. Proceeding with data clean notification.");
 
-    bool ret = false;
-    while (!ret) {
-        ret = asp_notify_data_clean(syscheck.sync_handle, indices, indices_count,
-                                    syscheck.sync_response_timeout, FIM_SYNC_RETRIES,
-                                    syscheck.sync_max_eps);
-        if (!ret) {
-            // Wait sync_interval before retry
-            for (uint32_t i = 0; i < syscheck.sync_interval; i++) {
+    // send_data_clean_with_retry() in run_check.c
+    bool dataCleanSent = false;
+    while (!dataCleanSent && !fim_shutdown_process_on()) {
+        w_rwlock_rdlock(&fim_sync_handle_rwlock);
+        if (syscheck.sync_handle) {
+            dataCleanSent = asp_notify_data_clean(syscheck.sync_handle, indices, indices_count);
+        }
+        w_rwlock_unlock(&fim_sync_handle_rwlock);
+        if (!dataCleanSent) {
+            // Wait sync_interval before retry, checking for shutdown every second
+            for (uint32_t i = 0; i < syscheck.sync_interval && !fim_shutdown_process_on(); i++) {
                 sleep(1);
             }
         }
@@ -555,9 +568,8 @@ if (indices_count > 0) {
 ```
 
 **Retry Logic:**
-- Continues retrying until successful
+- Continues retrying until it succeeds or FIM shuts down
 - Waits `syscheck.sync_interval` seconds between retries
-- Uses configured timeout and max events per second limits
 
 #### Step 3: Database Cleanup
 
@@ -639,9 +651,10 @@ void * fim_run_integrity(__attribute__((unused)) void * args) {
         mdebug1("Running inventory synchronization.");
 
         // Trigger synchronization of all pending FIM changes
-        asp_sync_module(syscheck.sync_handle, MODE_DELTA,
-                       syscheck.sync_response_timeout, FIM_SYNC_RETRIES,
-                       syscheck.sync_max_eps);
+        SyncModuleResult_t sync_result = asp_sync_module(syscheck.sync_handle, MODE_DELTA);
+        if (!sync_result.success) {
+            // Logged by severity; see the asp_sync_module() example in api-reference.md
+        }
 
         sleep(syscheck.sync_interval);
     }
@@ -666,7 +679,7 @@ bool ret = asp_parse_response_buffer(syscheck.sync_handle, data, data_len);
 FIM implements an automatic recovery mechanism to detect and resolve database synchronization inconsistencies between agent and manager. The recovery system ensures long-term data consistency by periodically validating synchronization state and triggering full resynchronization when mismatches are detected.
 
 * **`fim_run_integrity()`** - Integrity monitoring thread.
-* Attempts DELTA synchronizations for each table every `syscheck.sync_interval`.
+* Runs one DELTA synchronization (all tables share the same queue) every `syscheck.sync_interval`.
 * Each time `syscheck.integrity_interval` elapses, it performs the integrity validation and full recovery process in case of a checksum mismatch between the agent and the manager's tables.
 * Runs continuously in background thread launched at FIM startup
 
@@ -682,7 +695,16 @@ Run Delta Sync ──► asp_sync_module(MODE_DELTA)
          │
          └─►  Failure? ──► Skip Recovery, Wait for Next Cycle
          │
-         └─►  Success? ──► Continue to Recovery Check
+         └─►  Success? ──► Lock fim_scan_mutex, fim_realtime_mutex
+                           (and fim_registry_scan_mutex on Windows;
+                            retried every second, abandoned on shutdown)
+                                    │
+                                    ▼
+                          Agent ID changed since the last sync?
+                          (fim_resync_on_agent_id_change)
+                                    │
+                                    └─► Yes? ──► DataClean + queue every table not yet
+                                                 resent under the new ID, then record the ID
                                     │
                                     ▼
                           For Each Table (file_entry, registry_key, registry_data):
@@ -697,19 +719,44 @@ Run Delta Sync ──► asp_sync_module(MODE_DELTA)
                                                  ▼
                                         Compare with Manager Checksum
                                             │
-                                            ├─► Match? ──► Update last_sync_time, Done
+                                            ├─► Match? ──► Done
+                                            │
+                                            ├─► Not checked (check failed)? ──► Reported in one
+                                            │     warning, retried in the next integrity_interval
                                             │
                                             └─► Mismatch? ──► Trigger Recovery
                                                                  │
                                                                  ▼
-                                                         Load Entire Table into Memory
+                                                         Load Table Rows with sync=1
                                                                      │
                                                                      ▼
-                                                         Persist All Entries (MODE_FULL)
+                                                         Clear Manager Index (DataClean)
                                                                      │
                                                                      ▼
-                                                         Full Sync with Manager
-    ```
+                                                         Queue the Entries (sent after the unlock)
+
+After every table is checked (last_sync_time is updated whatever the outcome,
+unless a shutdown interrupted the pass):
+         │
+         ▼
+Unlock the mutexes
+         │
+         ▼
+Any table recovered? ──► One Delta Sync for all of them ──► asp_sync_module(MODE_DELTA)
+                         (regular agent.sync_max_blocks_per_cycle limit; whatever is
+                          left is sent by the next cycles and the log says so)
+```
+
+### Realtime monitoring during a recovery
+
+The sync thread holds `fim_realtime_mutex` from the lock to the unlock in the flow above, so realtime monitoring waits for the whole pass:
+
+* **Linux**: the realtime thread reads the inotify descriptor under that mutex. Changes keep arriving in the kernel's inotify queue, which holds `fs.inotify.max_queued_events` events (16384 by default). Once it is full, the kernel drops further events and FIM logs `Real-time inotify kernel queue is full. Some events may be lost. Next scheduled scan will recover lost data.`
+* **Windows**: `RTCallBack()` handles each directory notification under that mutex. A watched directory whose buffer overflows in the meantime is logged as `(6906): Real time process: no data. Probably buffer overflow.`
+
+How long the pass lasts depends on the manager. Each checksum comparison and each DataClean is a round trip that waits for the manager's answer, so a slow or unreachable manager stretches it. An agent that comes back with a new agent ID recovers every table in the same pass.
+
+Realtime does not report the changes the kernel dropped. The next scheduled scan (`frequency`, 12 hours by default) finds them and reports them. See [Real-time changes missed during a recovery](configuration.md#real-time-changes-missed-during-a-recovery) for how to reduce the loss.
 
 ---
 
@@ -731,7 +778,13 @@ The pause command follows this **asynchronous sequence**:
 Pause Command Received (fim_execute_pause)
          │
          ▼
-Set fim_pause_requested = 1 (atomic)
+FIM stopping? ──► Return -1
+         │
+         ▼
+Already requested? ──► Return 0 (idempotent)
+         │
+         ▼
+Set fim_pausing_is_allowed = 0, fim_pause_requested = 1 (atomic)
          │
          ▼
 Return 0 immediately (non-blocking)
@@ -739,17 +792,19 @@ Return 0 immediately (non-blocking)
          ▼
 Caller Polls Status (fim_execute_is_pause_completed)
          │
-         ├─► Returns 1: In progress
-         │   │
-         │   ├─► FIM threads detect fim_pause_requested
-         │   │
-         │   ├─► Threads pause at safe points
-         │   │   └─► Set fim_pausing_is_allowed = 1
-         │   │   └─► Wait on scan mutexes
-         │   │
-         │   └─► Caller waits and polls again
+         ├─► FIM stopping: release any held pause ──► Returns -1
          │
-         └─► Returns 0: Completed (both flags set)
+         ├─► fim_pausing_is_allowed already set ──► Returns 0
+         │
+         ├─► No pause requested ──► Returns 0 (nothing is taken)
+         │
+         ├─► trylock fim_scan_mutex, fim_realtime_mutex
+         │   (and fim_registry_scan_mutex on Windows)
+         │   │
+         │   ├─► Any busy: release those taken ──► Returns 1 (caller polls again)
+         │   │
+         │   └─► All acquired: set fim_pausing_is_allowed = 1 ──► Returns 0
+         │       (the mutexes stay held until resume or shutdown)
 ```
 
 The resume command is **synchronous**:
@@ -758,14 +813,14 @@ The resume command is **synchronous**:
 Resume Command Received (fim_execute_resume)
          │
          ▼
-Check if FIM is paused
+Check if a pause was requested
          │
-         ├─► Not paused → Return (idempotent)
+         ├─► Not requested → Return 0 (idempotent)
          │
-         └─► Paused → Continue
+         └─► Requested → Continue
                  │
                  ▼
-         Release all mutexes:
+         Release the mutexes (only if the pause was acknowledged):
                  │
                  ├─► fim_realtime_mutex
                  ├─► fim_scan_mutex
@@ -789,6 +844,9 @@ Check if FIM is paused
 
 ```
 Flush Command Received (fim_execute_flush)
+         │
+         ▼
+FIM stopping? ──► Return -1
          │
          ▼
 Check if Sync Enabled
@@ -833,8 +891,9 @@ Check if Sync Enabled
          Caller Polls Status (fim_execute_is_flush_completed)
                          │
                          ├─► Returns 1: In progress
-                         ├─► Returns 0: Success
-                         └─► Returns -1: Error
+                         ├─► Returns 0: Success (also when synchronization is disabled)
+                         ├─► Returns -1: Error
+                         └─► Returns -2: FIM is stopping (no result reported)
 ```
 
 ### Thread Safety
@@ -843,14 +902,14 @@ All coordination commands are thread-safe:
 
 - **Atomic operations** (`atomic_int_get`, `atomic_int_set`) ensure consistent flag reads/writes
 - **Mutexes** coordinate between command handlers and FIM threads
-- **Lock-free polling** allows non-blocking status checks
+- **Non-blocking polling**: status checks never wait; `fim_execute_is_pause_completed()` uses `pthread_mutex_trylock()` and returns 1 when a mutex is busy
 - **Idempotent operations** allow safe retries
 
 ---
 
 ## Schema Validation Integration
 
-FIM integrates with the [Schema Validator](../utils/schema-validator/index.html) module to ensure all events conform to the expected Wazuh indexer schema before transmission.
+FIM integrates with the [Schema Validator](../utils/schema-validator/README.md) module to ensure all events conform to the expected Wazuh indexer schema before transmission.
 
 ### Purpose
 
@@ -863,33 +922,34 @@ FIM integrates with the [Schema Validator](../utils/schema-validator/index.html)
 
 Schema validation occurs at two critical points in the FIM lifecycle:
 
-#### 1. During Event Processing (fim_process_event)
+#### 1. During Event Processing (the file and registry transaction callbacks)
 
 When file or registry changes are detected, validation occurs before sending to the sync protocol:
 
 ```c
-// Validate and handle stateful message
-validation_passed = fim_validate_and_handle_stateful(
+// Validate the stateful event and, if it passes, persist it
+validation_passed = validate_and_persist_fim_event(
     stateful_event,
-    fim_index,
-    context,
-    failed_list,
-    failed_item_data
+    file_path_sha1,
+    sync_operation,
+    FIM_FILES_SYNC_INDEX,
+    document_version,
+    item_desc,
+    mark_for_deletion,
+    txn_context->failed_paths,
+    path_copy,
+    sync_flag
 );
-
-if (validation_passed)
-{
-    // Send valid event to sync protocol
-    fim_send_sync(stateful_event, operation, index);
-}
 ```
+
+`validate_and_persist_fim_event()` validates only when synchronization is enabled and the schema validator is initialized. On success, and only if `sync_flag` is `1`, it calls `persist_syscheck_msg()`. A validation failure that is observed while FIM is shutting down is ignored (logged at debug level, nothing is persisted or deleted), because the validator's state may already be torn down.
 
 **Key characteristics:**
 - Validation before sync protocol transmission
 - Failed items are accumulated in `failed_list`
 - Item data is marked for deferred deletion
 
-#### 2. During Recovery (fim_recovery_process)
+#### 2. During Recovery (fim_recovery_persist_table_and_resync)
 
 When performing integrity recovery, only valid items are synchronized:
 
@@ -903,24 +963,26 @@ if (schema_validator_is_initialized())
         // Validation failed - log but don't persist
         if (errorMessage)
         {
-            mdebug2("Schema validation failed for FIM recovery message (index: %s). Error: %s",
-                   index, errorMessage);
-            mdebug2("Raw recovery event that failed validation: %s", stateful_event_str);
-            free(errorMessage);
+            merror("Schema validation failed for recovery event (table: %s, id: %s, index: %s). Errors: %s",
+                   table_name, id_str, index, errorMessage);
+            os_free(errorMessage);
         }
+
+        merror("Raw recovery event that failed validation: %s", stateful_event_str);
+        mdebug1("Skipping persistence of invalid recovery event for %s", id_str);
         validation_passed = false;
     }
 }
 
 if (validation_passed)
 {
-    // Persist for recovery
-    asp_persist_diff_in_memory(sync_handle, id, operation, index, data, version);
+    // Persist for recovery (into the sync protocol's persistent queue, same as any other delta item)
+    asp_persist_diff(handle, hashed_id, OPERATION_CREATE, index, stateful_event_str, document_version);
 }
 ```
 
 **Key characteristics:**
-- Validation before in-memory persistence
+- Validation before persistence
 - Invalid items are skipped (not persisted)
 - Prevents synchronizing invalid recovery data
 
@@ -937,7 +999,7 @@ if (!schema_validator_is_initialized())
 {
     if (schema_validator_initialize())
     {
-        minfo("Schema validator initialized successfully from embedded resources");
+        mdebug1("Schema validator initialized successfully from embedded resources");
     }
     else
     {
@@ -963,7 +1025,7 @@ Validate a JSON message:
 
 ```c
 char* errorMessage = NULL;
-const char* index = "wazuh-states-fim-file";
+const char* index = "wazuh-states-fim-files";
 const char* message = "{\"file\":{\"path\":\"/etc/passwd\"}}";
 
 if (!schema_validator_validate(index, message, &errorMessage))
@@ -1011,13 +1073,15 @@ FIM uses a deferred deletion pattern to safely remove invalid entries:
    ▼
 3. After All Events
    │
-   ├─► fim_delete_failed_items(failed_list)
+   ├─► cleanup_failed_fim_files() / cleanup_failed_registry_keys() /
+   │   cleanup_failed_registry_values()
    │   │
-   │   ├─► For each failed item:
-   │   │   │
-   │   │   └─► fim_db_remove_path()
-   │   │
-   │   └─► Log deletion count
+   │   └─► For each failed item:
+   │       │
+   │       ├─► Log "Deleting <item> from DBSync due to validation failure"
+   │       │
+   │       └─► fim_db_file_delete() / fim_db_registry_key_delete() /
+   │           fim_db_registry_value_delete()
    │
    ├─► OSList_Destroy(failed_list)
    │
@@ -1026,8 +1090,7 @@ FIM uses a deferred deletion pattern to safely remove invalid entries:
 ```
 
 **Why Deferred?**
-- **Avoids nested transactions**: Cannot delete during database callbacks
-- **Improves performance**: Batch deletion instead of multiple deletes
+- **Avoids nested transactions**: Cannot delete during database callbacks; the deletes run after the transaction, one per item
 - **Better error recovery**: Failures don't affect validation process
 
 ### Supported Schemas
@@ -1036,50 +1099,50 @@ FIM validates data for the following Wazuh indices:
 
 | Event Type | Index Pattern | Description |
 |------------|---------------|-------------|
-| File events | `wazuh-states-fim-file` | File creation, modification, deletion |
-| Registry events | `wazuh-states-fim-registry` | Registry key/value changes (Windows) |
+| File events | `wazuh-states-fim-files` | File creation, modification, deletion |
+| Registry key events | `wazuh-states-fim-registry-keys` | Registry key changes (Windows) |
+| Registry value events | `wazuh-states-fim-registry-values` | Registry value changes (Windows) |
 
 #### File Event Structure
 
-- `file.*`: File attributes (path, size, permissions, ownership, timestamps)
-- `file.hash.*`: File checksums (md5, sha1, sha256)
-- `event.*`: Event metadata (action, type, category)
-- `agent.*`: Agent information
-- `host.*`: Host information
+The stateful document the agent validates and persists (`build_stateful_event_file()`):
+
+- `file.path` and, for each enabled `check_*`, `file.size`, `file.permissions`, `file.uid`, `file.owner`, `file.gid`, `file.group`, `file.inode`, `file.device`, `file.mtime`, `file.attributes` (Windows)
+- `file.hash.md5`, `file.hash.sha1`, `file.hash.sha256`: File checksums
+- `checksum.hash.sha1`: Checksum of the whole entry
+- `state.modified_at`, `state.document_version`: When the document was built and its version
 
 #### Registry Event Structure
 
-- `registry.*`: Registry key/value information (path, value_name, value_type, value_data)
-- `registry.hash.*`: Registry checksums
-- `event.*`: Event metadata
-- `agent.*`: Agent information
-- `host.*`: Host information
+The stateful document of a registry key or value (`build_stateful_event_registry()`):
+
+- `registry.path`, `registry.key`, `registry.hive`, `registry.architecture` (`[x32]` or `[x64]`)
+- Keys: `registry.permissions`, `registry.uid`, `registry.owner`, `registry.gid`, `registry.group`, `registry.mtime`
+- Values: `registry.value` (the value name), `registry.size`, `registry.data.type`, `registry.data.hash.md5`, `registry.data.hash.sha1`, `registry.data.hash.sha256`
+- `checksum.hash.sha1`, `state.modified_at`, `state.document_version`, as for files
 
 ### Error Handling
 
 **Initialization:**
 ```
-INFO: Schema validator initialized successfully from embedded resources
+DEBUG: Schema validator initialized successfully from embedded resources
 ```
 
-**Validation Failure (File):**
+**Validation Failure** (`validate_and_persist_fim_event()` in `run_check.c`; `<item>` is `file <path>`, `registry key <path>` or `registry value <path>:<value>`):
 ```
-DEBUG2: Schema validation failed for FIM message (file: /etc/passwd, index: wazuh-states-fim-file). Error: Field 'file.size' expected type 'long', got 'string'
-DEBUG2: Raw event that failed validation: {"file":{"path":"/etc/passwd","size":"1024"}}
-DEBUG: Discarding invalid FIM message (file: /etc/passwd)
-DEBUG: Marking FIM entry for deferred deletion due to validation failure
-```
-
-**Validation Failure (Registry):**
-```
-DEBUG2: Schema validation failed for FIM message (registry: HKEY_LOCAL_MACHINE\Software\Test, index: wazuh-states-fim-registry). Error: Field 'registry.value_type' expected type 'keyword', got 'integer'
-DEBUG2: Raw event that failed validation: {"registry":{"path":"HKEY_LOCAL_MACHINE\\Software\\Test","value_type":1}}
-DEBUG: Discarding invalid FIM message (registry: HKEY_LOCAL_MACHINE\Software\Test)
+ERROR: Schema validation failed for <item> (index: <index>). Errors: <validator errors, one per line>
+ERROR: Raw event that failed validation: <event JSON>
+DEBUG: Skipping persistence of invalid event for <item>
+DEBUG: Marking <item> for deletion from DBSync due to validation failure
 ```
 
-**Batch Deletion:**
+The validator errors use the format in the [schema validator API reference](../utils/schema-validator/api-reference.md), for example `file.size: Expected integer, got string with value: "1024"`.
+
+**Deferred Deletion** (one line per item):
 ```
-DEBUG: Deleted 3 FIM item(s) from database due to validation failure
+DEBUG: Deleting <path> from DBSync due to validation failure
+DEBUG: Deleting registry key <path> from DBSync due to validation failure
+DEBUG: Deleting registry value <path>:<value> from DBSync due to validation failure
 ```
 
 **Graceful Degradation:**
@@ -1089,156 +1152,58 @@ If the schema validator is not initialized:
 - Events are processed normally
 - A warning is logged on startup:
   ```
-  WARN: Failed to initialize schema validator. Schema validation will be disabled.
+  WARNING: Failed to initialize schema validator. Schema validation will be disabled.
   ```
-
-### Memory Management
-
-**Important:** The C API requires manual memory management for error messages:
-
-```c
-char* errorMessage = NULL;
-
-if (!schema_validator_validate(index, message, &errorMessage))
-{
-    if (errorMessage)
-    {
-        // Use error message
-        merror("Validation error: %s", errorMessage);
-
-        // MUST free the error message
-        free(errorMessage);
-    }
-}
-```
-
-**Do not forget to free the error message** - memory leak will occur otherwise.
 
 ### Integration with FIM Database
 
-FIM's database integration with schema validation:
+Validation runs inside the database transaction callbacks, after FIMDB has compared the scanned state with the stored one:
 
 ```
-┌─────────────────────────────────────┐
-│     File System Monitoring         │
-│  (inotify/fanotify/FIM eBPF)       │
-└─────────────┬───────────────────────┘
+Scan / real-time / who-data change
               │
               ▼
-┌─────────────────────────────────────┐
-│      Event Generation               │
-│  (calculate checksums, diffs)       │
-└─────────────┬───────────────────────┘
+FIMDB transaction (compare with stored state)
               │
               ▼
-┌─────────────────────────────────────┐
-│   Schema Validation                 │◄──── Schema Validator Module
-│   (schema_validator_validate)       │
-└─────────────┬───────────────────────┘
+Transaction callback builds the stateless and the stateful event
               │
-         Valid │ Invalid
-              ▼     ▼
-┌──────────────────────────────┐
-│  FIM Database (FIMDB)        │
-│  - Valid events stored       │
-│  - Invalid events marked     │
-└──────────┬───────────────────┘
-           │
-           ▼
-┌──────────────────────────────┐
-│  Batch Deletion              │
-│  (fim_delete_failed_items)   │
-└──────────┬───────────────────┘
-           │
-           ▼
-┌──────────────────────────────┐
-│  Agent Sync Protocol         │
-│  (Send to Manager)           │
-└──────────────────────────────┘
+              ▼
+Schema validation of the stateful event (schema_validator_validate)
+              │
+        Valid │ Invalid
+              │    └─► Not persisted; the row is added to the failed list
+              ▼
+Agent Sync Protocol queue (persist_syscheck_msg, only with sync=1)
+              │
+              ▼
+After the transaction: cleanup_failed_*() deletes the failed rows from FIMDB
 ```
 
 ### Performance Considerations
 
-- **Deferred Deletion**: Batch deletion minimizes database overhead
+- **Deferred Deletion**: Invalid entries are deleted after the transaction, not inside the database callback
 - **Validation Caching**: Validator initialization is done once
-- **Early Exit**: Validation happens before sync protocol (saves queuing overhead)
-- **Real-time Impact**: Validation adds ~0.1-1ms per event (minimal impact on real-time monitoring)
+- **Early Exit**: Validation happens before the sync protocol queue, so an invalid event is never queued
 - **Graceful Degradation**: Validation can be disabled without affecting monitoring
 
 ### Integration Status
 
 **Integration points:**
 - Module initialization (`syscheck.c`)
-- Event processing (`run_check.c`)
+- Event processing (`validate_and_persist_fim_event()` in `run_check.c`, called from `file.c` and `registry.c`)
 - Recovery process (`recovery.c`)
-- File monitoring (`file.c`)
-- Registry monitoring (`registry.c`)
-
-### Real-time Monitoring Impact
-
-Schema validation is designed to have minimal impact on real-time file monitoring:
-
-| Monitoring Mode | Validation Impact |
-|----------------|------------------|
-| inotify/fanotify | < 1ms per event |
-| FIM eBPF | < 0.5ms per event |
-| Scheduled scans | Negligible (batch processing) |
-| Who-data | < 1ms per event |
 
 ### Troubleshooting
 
 #### Validation Always Fails
 
-**Symptom:** All events fail validation
+**Symptom:** Every event logs `Schema validation failed for ...` and nothing reaches the indexer.
 
-**Possible Causes:**
-1. Schema mismatch between agent and manager
-2. Incorrect data format from file system monitoring
-3. Schema validator not properly initialized
-
-**Solution:**
-```c
-// Check initialization
-if (!schema_validator_is_initialized())
-{
-    mwarn("Schema validator not initialized");
-}
-
-// Check for specific validation errors
-char* errorMessage = NULL;
-if (!schema_validator_validate(index, message, &errorMessage))
-{
-    if (errorMessage)
-    {
-        merror("Validation error: %s", errorMessage);
-        merror("Raw message: %s", message);
-        free(errorMessage);
-    }
-}
-```
-
-#### Memory Leaks
-
-**Symptom:** Increasing memory usage over time
-
-**Possible Cause:** Not freeing error messages
-
-**Solution:**
-```c
-// Always free error messages
-char* errorMessage = NULL;
-if (!schema_validator_validate(index, message, &errorMessage))
-{
-    if (errorMessage)
-    {
-        // Use error message
-        free(errorMessage);  // MUST free
-    }
-}
-```
+The validator errors in that line name the field and the mismatch; the `Raw event that failed validation` line that follows holds the whole document. The schemas are embedded in the agent at build time from the index templates (see [Database Schema](database-schema.md#wazuh-common-schema-wcs)), so an agent built against templates that do not match the manager's index templates rejects the documents they disagree on. The C API and its memory contract (`errorMessage` must be freed) are described in the [schema validator API reference](../utils/schema-validator/api-reference.md).
 
 ### References
 
-- [Schema Validator Overview](../utils/schema-validator/index.html)
+- [Schema Validator Overview](../utils/schema-validator/README.md)
 - [Schema Validator API Reference](../utils/schema-validator/api-reference.md)
 - [Schema Validator Integration Guide](../utils/schema-validator/integration-guide.md)

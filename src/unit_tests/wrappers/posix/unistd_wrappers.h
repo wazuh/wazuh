@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -18,6 +18,7 @@
 #define _unlink wrap__unlink
 
 int __wrap_unlink(const char *file);
+void expect_unlink_errno(int err);
 #ifdef WIN32
 int wrap__unlink(const char *file);
 #endif
@@ -43,17 +44,14 @@ ssize_t __wrap_read(int fildes, void *buf, size_t nbyte);
 
 int __wrap_gethostname(char *name, int len);
 
-int __wrap_readlink(void **state);
+ssize_t __wrap_readlink(const char *path, char *buf, size_t bufsiz);
+
+ssize_t __wrap_readlinkat(int dirfd, const char *path, char *buf, size_t bufsiz);
 
 int __wrap_symlink(const char *path1, const char *path2);
-
-int __wrap_link(const char *path1, const char *path2);
 
 int __wrap_rmdir(const char *path);
 
 int __wrap_access (const char *__name, int __type);
-#ifdef WIN32
-int __wrap__access (const char *__name, int __type);
-#endif
 
 #endif

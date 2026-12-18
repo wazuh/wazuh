@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -54,15 +54,13 @@ double __wrap_sqlite3_column_double(sqlite3_stmt *pStmt,
 int __wrap_sqlite3_column_int(sqlite3_stmt *pStmt,
                               int iCol);
 
-sqlite3_int64 __wrap_sqlite3_column_int64(sqlite3_stmt* stmt,
+sqlite3_int64 __wrap_sqlite3_column_int64(sqlite3_stmt *pStmt,
                                           int iCol);
 
 const unsigned char *__wrap_sqlite3_column_text(sqlite3_stmt *pStmt,
                                                 int iCol);
 
 const char *__wrap_sqlite3_errmsg(sqlite3* db);
-
-int __wrap_sqlite3_extended_errcode(__attribute__((unused)) sqlite3* db);
 
 int __wrap_sqlite3_exec(sqlite3* db,                                 /* An open database */
                         const char *sql,                             /* SQL to be evaluated */
@@ -100,8 +98,10 @@ int __wrap_sqlite3_column_type(sqlite3_stmt *pStmt, int i);
 
 const char* __wrap_sqlite3_column_name(sqlite3_stmt *pStmt, int N);
 
-int __wrap_sqlite3_get_autocommit(__attribute__((unused)) sqlite3 * db);
-
 const char* __wrap_sqlite3_sql(sqlite3_stmt *pStmt);
+
+int __wrap_sqlite3_limit(sqlite3 * db, int id, int newVal);
+
+int __wrap_sqlite3_errcode(sqlite3 * db);
 
 #endif

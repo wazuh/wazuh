@@ -4,41 +4,73 @@ Complete configuration reference for the Wazuh agent daemon (agentd).
 
 **Configuration file:** `/var/ossec/etc/ossec.conf` (Linux/Unix) or `C:\Program Files (x86)\ossec-agent\ossec.conf` (Windows)
 
-**XML Sections:** `<client>`, `<client_buffer>`, `<anti_tampering>`
+**XML Sections:** `<agent>`, `<anti_tampering>`
 
 **Module:** Agent-only
 
 **Internal Options:** `agent.*`, `windows.*` (Windows only)
 
-For module overview and architecture, see [Client Module](index.html).
+For module overview and architecture, see [Client Module](README.md).
 
 ---
 
-## Client Configuration (`<client>`)
+## Agent Configuration (`<agent>`)
 
 Configures the agent's connection to the Wazuh manager.
 
-### server
+`<client>` is the 4.X name of this block and is renamed to `<agent>` in 5.0; the inner block is `<manager>`. A configuration left by a 4.X agent still starts, and two things are read out of the legacy block: the manager in `<client><server>`, an `<address>` with the port defaulting to `1517` or an `<endpoint>`, and the whole `<client><enrollment>` sub-block, so an upgraded agent keeps the identity it enrolls with. When the block names several managers the agent connects to one and names the others in a warning. Every other option directly inside `<client>` is ignored and warned about at startup; the other options nested in its `<server>` block, such as `<port>` and `<protocol>`, are dropped without a message. Rename the block to `<agent><manager>` to keep them all.
 
-Manager server configuration block. Multiple `<server>` blocks can be defined for failover.
+### manager
+
+Manager connection configuration block.
 
 **Sub-options:**
 
+#### endpoint
+
+The complete connection target: the manager's address, optionally a port, and optionally the
+URL path prefix it is served under. This one option replaces the separate `address` and `port`
+tags.
+
+```text
+endpoint = [ "https://" ] host [ ":" port ] [ "/" [ prefix ] ]
+```
+
+- **Required:** Yes — `host` is the only mandatory part.
+- **Allowed values:** `host` is an IPv4 address, a hostname, or a **bracketed** IPv6 literal
+  (the brackets keep its colons from reading as the port separator, and are dropped from the
+  stored value). A link-local IPv6 address may carry a zone id with `%` percent-encoded as
+  `%25`; an interface name is resolved to its index while the configuration is parsed, so an
+  unknown name is rejected there. `port` defaults to `1517`. An `https://` scheme is accepted
+  and ignored; any other scheme is rejected.
+- **Example:** `192.168.1.100`, `manager.example.com:8443/gateway`,
+  `[2001:db8::1]:1517`, `[fe80::1%25eth0]:1517`
+- **Note on the prefix:** omitting the slash entirely selects the default prefix
+  `wazuh-manager`, matching a manager whose `<remote><https><global_prefix>` is the shipped
+  `/wazuh-manager/`. A **trailing slash with nothing after it** is the explicit opt-out for a
+  manager serving unprefixed endpoints — so `192.168.1.100` and `192.168.1.100/` mean
+  different things. This mirrors the manager, where `<global_prefix>` is `/` to serve no
+  prefix; on both sides an **empty** value is a configuration error, not an opt-out. A prefix
+  mismatch between the two surfaces as `404`.
+
 #### address
 
-Manager IP address or hostname.
+**DEPRECATED:** folded into `endpoint`. Still read so that an agent upgraded in place — an
+upgrade never rewrites `ossec.conf` — keeps connecting: the agent composes the target from
+`address`, `port` (or its `1517` default) and the default prefix, and logs at `INFO` the single
+`<endpoint>` line that replaces them. If `endpoint` is also present it wins, whatever the order,
+and `address`/`port` are ignored with a warning.
 
-- **Required:** Yes (at least one server must be defined)
 - **Allowed values:** Valid IPv4, IPv6 address, or hostname
 - **Example:** `192.168.1.100`, `manager.example.com`, `::1`
 
 #### port
 
-Manager port number.
+**DEPRECATED:** folded into `endpoint`. See `address`.
 
-- **Default value:** `1514`
+- **Default value:** `1517`
 - **Allowed values:** Valid port number (1-65535)
-- **Example:** `1514`
+- **Note:** A `<port>` inside a legacy `<client><server>` block is not read.
 
 #### protocol
 
@@ -50,69 +82,211 @@ Manager port number.
 
 #### max_retries
 
-Maximum connection retry attempts before failing over to next server.
-
-- **Default value:** `5`
-- **Allowed values:** Positive integer
-- **Note:** Only applicable when multiple servers are configured
+**DEPRECATED:** parsed but ignored. Server rotation and the connection-retry loop were removed
+with the HTTPS transport; the parser accepts the tag so an upgraded configuration does not fail
+and logs that it no longer has any effect.
 
 #### retry_interval
 
-Time in seconds to wait between connection retry attempts.
+**DEPRECATED:** parsed but ignored. See `max_retries`.
 
-- **Default value:** `10`
-- **Allowed values:** Positive integer (seconds)
-- **Note:** Applies when retrying connection to the same server
+### ssl
 
-#### interface_index
+TLS configuration for the agent's HTTPS connection to the manager. Controls how the agent
+verifies the manager's certificate and, optionally, presents its own client certificate.
 
-Network interface index to bind for manager connection.
+**Sub-options:**
 
-- **Default value:** Auto-select
-- **Allowed values:** Positive integer (interface index number)
-- **Note:** Platform-specific; forces agent to use specific network interface
+#### certificate
 
-### ip_update_interval
+Path to an optional client (mTLS) certificate the agent presents to the manager.
 
-Interval in seconds for updating agent's IP address with the manager.
+- **Default value:** None (no client certificate presented)
+- **Allowed values:** Path to a PEM-encoded certificate file, readable by the agent
+- **Note:** Must be set together with `<key>`; setting only one of the two is rejected.
 
-- **Default value:** `0` (disabled)
-- **Allowed values:** `0` (disabled) or positive integer (seconds)
-- **Note:** When `0`, IP updates are disabled; set to positive value (e.g., `3600`) to enable periodic IP update messages
+#### key
+
+Path to the private key matching `<certificate>`.
+
+- **Default value:** None
+- **Allowed values:** Path to a PEM-encoded private key file, readable by the agent
+- **Note:** Must be set together with `<certificate>`; setting only one of the two is rejected.
+
+#### certificate_authorities
+
+Path to the CA bundle used to verify the manager's certificate.
+
+- **Default value:** None in `ossec.conf`. When the option is absent and the resolved mode is
+  `full` or `certificate`, the agent uses the trust anchor described below as the CA, so an
+  agent that bootstrapped from an enrollment token verifies without this option being set at
+  all.
+- **Allowed values:** Path to a PEM-encoded CA bundle file, readable by the agent
+- **Required:** Only when neither this option nor the trust anchor is present and
+  `<verification_mode>` is `full` or `certificate` -- the agent then fails closed (refuses to
+  start) with `(4118)`.
+- **Note:** Must NOT be set when `<verification_mode>` is `system` -- the agent fails closed
+  with `(4120)` if it is, since the OS trust store is used as the anchor instead and a
+  configured CA would go silently unused. Ignored when `<verification_mode>` is `none`.
+- **Note:** A file that is readable but holds no certificate the agent can parse is refused at
+  startup with `(4123)`, rather than at the first handshake. Readable is not usable.
+
+#### verification_mode
+
+How strictly the agent verifies the manager's TLS certificate.
+
+- **Default value:** There is no single default. The mode is resolved at startup from what
+  `<ssl>` says and whether a trust anchor is on disk (`w_agent_resolve_ssl_posture()`):
+
+  | What is configured | Resolved mode |
+  |---|---|
+  | An explicit `<verification_mode>` | That mode, `none` included |
+  | `<certificate_authorities>`, no explicit mode | `certificate` (mirrors the manager's own inference for `<remote><https><ca>`), logged as a warning |
+  | Neither, but the trust anchor is present | `full`, with the anchor as the CA |
+  | Nothing at all | `none` |
+
+  Two consequences worth reading twice:
+
+  * **A stock install with no trust material verifies nothing**, and logs
+    `TLS verification is DISABLED (verification_mode=none)` at warning level. `none` is never chosen over
+    a usable anchor, but it *is* what an agent given nothing falls back to, because `system` could
+    only ever refuse: the manager's certificate is signed by its own `root-ca.pem`, which is in no
+    OS trust store.
+  * **Placing a CA at `etc/certs/root-ca.pem` promotes the agent to `full`**, which includes the
+    hostname check, without any configuration change. Behind a load balancer in TLS passthrough that
+    requires every manager node's certificate to carry the address the agent dials; see
+    [A Wazuh server cluster behind a load balancer](../cluster/lb.md). If it does not, the agent
+    fails with a TLS error and no HTTP status.
+
+- **Allowed values:**
+  - `full` -- verify the certificate against the CA AND check that it matches the manager's
+    hostname (strictest).
+  - `certificate` -- verify the certificate against the CA, but do not check the hostname.
+  - `none` -- no TLS verification at all. Insecure; intended for quick testing only. Does not
+    apply to enrollment with a token, which is always verified (see the note below).
+  - `system` -- verify the certificate (and hostname, like `full`) against the operating
+    system's own trusted CA store instead of `<certificate_authorities>`, the way a web
+    browser trusts a public website. Useful when the manager's certificate is issued by a
+    publicly (or OS-) trusted CA, so a CA bundle does not need to be distributed to every
+    agent by hand. On Windows and macOS this uses the native certificate store (Windows
+    Certificate Store / Keychain); on Linux it probes a fixed set of well-known distribution
+    paths (e.g. `/etc/ssl/certs/ca-certificates.crt` on Debian-family systems,
+    `/etc/pki/tls/certs/ca-bundle.crt` on RHEL-family systems) and fails closed at startup if
+    none is found on the host.
+- **Note:** an explicit `none` is honoured even with an anchor on disk, and warns, since that is the
+  one combination an operator is most likely to have reached by accident:
+
+  ```console
+  WARNING: (4122): <ssl><verification_mode> is 'none' and the trust anchor 'etc/certs/root-ca.pem' is present: TLS verification stays disabled, as configured, and the anchor is not used. Remove <verification_mode>none</verification_mode> to verify against it.
+  ```
+
+- **Note:** the mode applies to the agent's connections after enrollment. Enrollment with a token,
+  on first start or through `wazuh-agent-auth`, is always verified as `full` against the token's
+  CA -- the one it embeds, or the one it pins -- whatever `<verification_mode>` says, so an
+  explicit `none` does not let an agent enroll with a manager whose certificate that CA does not
+  vouch for. Before it enrolls, the agent logs this to `ossec.log` (`wazuh-agent-auth` does not
+  print it):
+
+  ```console
+  WARNING: (4127): <ssl><verification_mode> is 'none', but that only applies once the agent is enrolled: token enrollment still verifies the manager's certificate against the enrollment token's CA.
+  ```
+
+- **Note:** the resolution runs once, at startup. An anchor written while the agent is running is
+  picked up on its next start, except during the enrollment-token bootstrap, which is sequenced to
+  take effect on the same start.
+- **Note:** `<ssl>` cannot be set through centralized configuration. A group's `agent.conf` rejects
+  it, so an agent's verification posture is never remotely settable by the manager it verifies.
+- **Note:** Any value other than the four above is rejected at config-parse time.
+- **Note:** An explicit mode always wins, and that includes turning verification off on a host
+  that could verify. An explicit `none` with a trust anchor present keeps `none` and logs
+  `(4122)` at warning level, naming the anchor it is declining to use.
+
+#### ciphers
+
+TLS 1.3 ciphersuite list to offer during the handshake.
+
+- **Default value:** None (libcurl/OpenSSL default TLS 1.3 ciphersuites)
+- **Allowed values:** Colon-separated list of TLS 1.3 ciphersuite names
+- **Example:** `TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256`
+
+### The trust anchor
+
+The certificate authority the agent verifies the manager against when `<ssl>` does not name
+one. It is a file, not a configuration option, and its presence **is** the default
+verification state -- see the resolution table under `verification_mode` above.
+
+| | Path | Ownership |
+|---|---|---|
+| Linux, macOS | `etc/certs/root-ca.pem`, relative to the installation directory | `0640 wazuh:wazuh`, in a `01770 root:wazuh` directory |
+| Windows | `certs\root-ca.pem` | The inherited ACL of the directory the agent creates |
+
+Four things write it:
+
+- **The enrollment-token bootstrap**, on the agent's first start after a token install, or when
+  `wazuh-agent-auth` enrolls the agent or refreshes its CA with `--certs-only`. It fetches the
+  manager's CA, checks it against the token's pin and installs only the certificate that matched.
+  A token minted with `--embed-ca` installs the certificates it carries instead, with no fetch.
+- **A WPK upgrade from 4.x**, where the manager delivers its CA over the upgrade channel. See
+  [Trust anchor delivery to legacy agents](../../../guide/migration/remote-agent-upgrade.md#trust-anchor-delivery-to-legacy-agents).
+- **An operator**, placing the file by hand or through configuration management.
+- **The manager's CA publication**, while the agent runs. When the manager publishes a newer CA
+  bundle, the agent downloads it over its verified connection and replaces the file with it.
+  This is how an agent enrolled with a pinned token, which starts out trusting a single CA,
+  comes to trust every CA the manager publishes, and how enrolled agents follow a CA rotation.
+  It only applies to this file: an agent whose `<certificate_authorities>` names a different file,
+  or whose `<verification_mode>` is `none` or `system`, is never refreshed.
+
+The agent never edits it in place: it only ever replaces the whole file, which is why the
+directory is group-writable with the sticky bit set -- the agent can replace its own anchor
+but nothing root-owned beside it.
 
 ### config-profile
 
 Agent configuration profile (used with centralized configuration via `agent.conf`).
 
 - **Default value:** None
-- **Allowed values:** Comma-separated profile names (no spaces)
+- **Allowed values:** Any string, usually a comma-separated list of profile names. It is not validated
 - **Example:** `webserver,production,linux`
-- **Usage:** Manager uses this to target specific configurations in `agent.conf`
+- **Usage:** The agent itself applies an `<agent_config profile="...">` block of the shared `agent.conf` only when
+  the block's `profile` pattern matches this value. See [Targeting agents](../agent-management/centralized-configuration.md#targeting-agents)
 
 ### notify_time
 
 Interval between agent keep-alive notifications to the manager.
 
-- **Default value:** `60`
-- **Allowed values:** Positive integer (seconds)
-- **Minimum:** `10`
-- **Note:** Manager considers agent disconnected after 3x this interval
+- **Default value:** `10`
+- **Allowed values:** Non-negative integer (seconds, digits only). `0` means the default (`10`).
+- **Note:** This is not what decides when the agent is marked `disconnected`. The manager uses
+  `<global><agents_disconnection_time>` (default `15m`) against the last keepalive it recorded, so
+  `notify_time` only has to be comfortably below that figure — see
+  [agents_disconnection_time](../task_manager/configuration.md#agents_disconnection_time) and the
+  [manager configuration reference](../../configuration/manager/reference.md#global).
 
 ### time-reconnect
 
-Time to wait before attempting to reconnect after connection loss.
+**DEPRECATED:** parsed but ignored. There is no persistent connection to reconnect under the
+HTTPS transport; the parser accepts the tag so an upgraded configuration does not fail and logs
+that it no longer has any effect.
 
-- **Default value:** `60`
-- **Allowed values:** Positive integer (seconds)
-- **Minimum:** `1`
+### ip_update_interval
+
+**DEPRECATED:** parsed but ignored. The agent no longer sends periodic IP updates; the parser
+accepts the tag so an upgraded configuration does not fail and logs that it no longer has any
+effect.
 
 ### auto_restart
 
-Automatically restart agent when receiving configuration updates from manager.
+Reload the agent when the manager provides a changed shared configuration (`agent.conf` and the group's files), or
+changed module limits.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Note:** Required for centralized configuration updates to take effect
+- **Behavior:** The reload restarts every daemon except `wazuh-agentd` on Linux and macOS, and the whole service on
+  Windows. With `no`, a changed configuration is stored but not applied until the agent restarts, and the agent logs
+  `Agent must restart to apply the new shared configuration; auto_restart is disabled.`
+- **Note:** Not consulted for the configuration the modules are waiting for at startup: a freshly enrolled agent
+  reloads once to apply its group configuration whatever this option says (see
+  [After enrollment](README.md#after-enrollment))
 
 ### crypto_method
 
@@ -124,7 +298,13 @@ Automatically restart agent when receiving configuration updates from manager.
 
 ### enrollment
 
-Agent auto-enrollment configuration block (optional).
+Agent auto-enrollment configuration block (optional). Since 5.0.0 (#38465),
+enrollment runs over the same HTTPS channel and TLS material as every other
+manager endpoint — it dials `<agent><manager>` and presents `<agent><ssl>`,
+instead of opening a second connection to `authd` on port 1515. There is no
+longer a separate address/port/certificate/key/CA/cipher configuration for
+enrollment: the options that used to duplicate that (see **Removed options**
+below) are gone.
 
 **Sub-options:**
 
@@ -134,20 +314,6 @@ Enable automatic agent enrollment.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-
-#### manager_address
-
-Manager address for enrollment (can differ from data connection).
-
-- **Default value:** Value from `<server><address>`
-- **Allowed values:** Valid IPv4, IPv6 address, or hostname
-
-#### port
-
-Manager enrollment port (authd).
-
-- **Default value:** `1515`
-- **Allowed values:** Valid port number (1-65535)
 
 #### agent_name
 
@@ -160,63 +326,130 @@ Custom agent name for enrollment.
 
 Comma-separated list of groups to assign during enrollment.
 
-- **Default value:** `default`
+- **Default value:** None. The request names no group, and the manager assigns the agent to `default`
 - **Allowed values:** Comma-separated group names
+
+#### Enrollment token
+
+Not an `ossec.conf` option: a one-shot file the installer leaves for the agent to consume on
+its first start.
+
+| | Path | Ownership |
+|---|---|---|
+| Linux, macOS | `etc/enrollment_token` | `0600`, readable only by root |
+| Windows | `enrollment_token` | SYSTEM and Administrators |
+
+Written by the installer from `WAZUH_ENROLLMENT_TOKEN` (see
+[Installation](../../getting-started/installation.md#enrollment)).
+An agent enrolled after its install is enrolled with
+[`wazuh-agent-auth`](README.md#enrolling-or-re-pointing-an-agent), which reads a token from any
+path and leaves it alone.
+
+The bootstrap runs at agent start, before the privilege drop, and takes these steps in order:
+decode the token, open an unverified connection to the address it names and fetch the manager's
+CA, compare the SHA-256 of that certificate's SubjectPublicKeyInfo against the token's pin,
+install only the matching certificate as the trust anchor, open a **new** fully verified
+connection, enroll, and delete this file. No credential crosses the unverified connection. A
+pin mismatch aborts with a named error and no enrollment is attempted.
+
+The file is also deleted, unused, whenever it can no longer be consumed -- on an agent that
+already holds an anchor or an identity, and when the manager reports the token as expired,
+revoked, out of uses, or unknown to the master. A worker that has not received the token yet is
+retried instead. It is a credential; it is not left at rest once it is spent.
+
+Failures are split into permanent and transient. A
+transient one -- an unreachable manager, a misprovisioned CA, a `5xx` -- is retried in place, on
+the same ramp as enrollment itself -- the `agent.enrollment_retry_delta` and
+`agent.enrollment_retry_max` internal options under **Enrollment Retry** below -- so an agent
+that starts before its manager does still bootstraps. A `401` from `/enroll` naming
+`token_unknown` or `stale_token` -- a node whose copy of the token store has not caught up yet,
+or clocks that disagree -- is retried on the same ramp for a minute: the first attempt that still
+fails after that stops the agent with an error (75 seconds after the first `401` with the default
+ramp) and keeps the token, so a restart tries again. A refusal the manager's state can change -- a group that
+does not exist yet, a duplicate agent, enrollment disabled -- is retried with the same token on the same ramp,
+with no time limit: the first refusal is logged at `INFO` (`Token bootstrap: the manager refused the enrollment;
+retrying with the same enrollment token.`), the consecutive ones at debug level. A permanent one -- a malformed
+token, a pin mismatch, a `404` from `/cacerts` -- is not retried. The service start does not wait
+for the retries: once the first attempt fails in a way worth retrying, the agent reports itself
+started and keeps retrying in the background.
 
 #### authorization_pass_path
 
 Path to file containing enrollment authorization password.
 
-- **Default value:** None
+- **Default value:** `etc/authd.pass` (`authd.pass` on Windows)
 - **Allowed values:** Valid file path
-- **Note:** Password must match manager's authd password
+- **Note:** Password must match manager's authd password. Re-read on every
+  enrollment attempt, so rotating the file does not require an agent restart.
+- **Removed from the endpoint in 5.0.** This is a *fleet-wide* secret: one value
+  that enrolls any endpoint, stored at rest on every endpoint that has it. Use
+  an enrollment token (`WAZUH_ENROLLMENT_TOKEN` at install time), which is
+  single-use and per-endpoint, and the per-agent re-enrollment secret the
+  manager issues thereafter (see *Re-enrollment* below).
+- A **fresh 5.0 install never creates** `etc/authd.pass`. `WAZUH_REGISTRATION_PASSWORD`
+  is accepted but ignored, and says so in `ossec.log`.
+- The **5.0 package upgrade deletes** an existing `etc/authd.pass` — once, at
+  upgrade, in the package scripts rather than in the agent, so it does not
+  depend on the agent ever reaching a manager. It is overwritten before it is
+  unlinked.
+- Only the compiled default path is removed. A path configured **explicitly**
+  here is operator-owned — a shared mount, a templated file, one kept for
+  re-imaging — and is never touched, so an agent that still reads a password
+  from a path of your choosing keeps working.
+
+#### Re-enrollment
+
+An agent that enrolls against a 5.0 manager receives a **per-agent
+re-enrollment secret** in the `/enroll` response and stores it at
+`etc/reenroll.secret` (`reenroll.secret` on Windows), as `<id> <secret>`. It is
+rotated on every subsequent enrollment.
+
+The secret is what the agent re-enrolls with when the manager reports that its
+key is no longer known, and it replaces the fleet password as the endpoint's
+unattended recovery capability:
+
+- It is **narrower**: it rotates the key of that one agent id and cannot mint a
+  new identity. A stolen secret is worth one endpoint, not the fleet.
+- It gets `client.keys`'s protection (mode `0640`, same owner), because it has
+  `client.keys`'s power. A process that can rewrite the key already owns the
+  agent.
+- It must stay writable by the unprivileged agent user: every rotation is
+  performed by the running daemon, after the privilege drop.
+
+**Agents enrolled before the 5.0 upgrade.** The secret is only ever issued in an
+`/enroll` response, and an agent that is already enrolled has no way to ask for
+one: the manager refuses an enrollment whose `key_hash` matches an agent it
+already knows, and omitting the hash re-registers the agent under a new id. Such
+an agent keeps working on the key it holds, but the upgrade removes its
+`authd.pass`, so it has no unattended recovery left. If it is ever removed on the
+manager, register it again with
+[`wazuh-agent-auth --force-enroll`](README.md#enrolling-or-re-pointing-an-agent).
+
+The agent only discards an identity when the manager explicitly says it is
+unknown. Any other authentication failure — a clock outside the manager's
+accepted window, an enrollment key that has not synced to the node serving the
+request, or a response whose failure class cannot be read — is retried with the
+existing credential. A credential the manager has judged and refused stops the
+retry loop instead of repeating for ever.
+
+#### Moving an agent to another manager or CA
+
+Use [`wazuh-agent-auth`](README.md#enrolling-or-re-pointing-an-agent): `--certs-only` when the
+same deployment rotated its certificate authority or changed its address, `--force-enroll` for a
+deployment that has never seen this agent.
+
+The bootstrap that runs at first start does not repeat once the agent holds a trust anchor or an
+identity, so editing these files by hand does not move an agent.
 
 #### agent_address
 
 Agent's IP address to use for enrollment (overrides auto-detected address).
 
-- **Default value:** Auto-detected
+- **Default value:** None. The request carries no address, and the manager registers `any`, or the
+  connection's source address when its `<auth><use_source_ip>` is enabled
 - **Allowed values:** Valid IPv4 or IPv6 address
-- **Note:** Useful when agent has multiple network interfaces
-
-#### ssl_cipher
-
-SSL/TLS cipher suite for enrollment connection.
-
-- **Default value:** System default
-- **Allowed values:** Valid OpenSSL cipher string
-- **Example:** `HIGH:!aNULL:!MD5`
-
-#### server_ca_path
-
-Path to CA certificate file for verifying manager certificate during enrollment.
-
-- **Default value:** None
-- **Allowed values:** Valid file path
-- **Note:** Required for SSL verification during enrollment
-
-#### agent_certificate_path
-
-Path to agent's client certificate for mutual TLS authentication during enrollment.
-
-- **Default value:** None
-- **Allowed values:** Valid file path
-
-#### agent_key_path
-
-Path to agent's private key for mutual TLS authentication during enrollment.
-
-- **Default value:** None
-- **Allowed values:** Valid file path
-- **Note:** Must correspond to `agent_certificate_path`
-
-#### auto_method
-
-Automatic enrollment method selection.
-
-- **Default value:** `no`
-- **Allowed values:** `yes`, `no`
-- **Note:** When enabled, agent automatically selects best enrollment method
+- **Note:** Useful when agent has multiple network interfaces. Set together with `use_source_ip`, it wins and
+  `use_source_ip` is ignored with a warning.
 
 #### delay_after_enrollment
 
@@ -225,6 +458,9 @@ Delay in seconds after successful enrollment before starting normal agent operat
 - **Default value:** `20`
 - **Allowed values:** Positive integer (seconds) from `1` upward
 - **Note:** Allows time for manager to process new agent before receiving events; `0` is invalid and rejected by parser
+- **Re-enrollment:** applied too when the running agent enrolls again on its own (see
+  [After enrollment](README.md#after-enrollment)).
+- **Enrollment token:** not applied after an enrollment-token bootstrap. The agent connects at once, and a node that has not loaded the new key yet answers `401 unknown_agent`, which the agent retries with that key for up to `agent.https_unknown_agent_retry` (see [HTTPS Connection Timing](#https-connection-timing)) instead of re-enrolling.
 
 #### use_source_ip
 
@@ -232,66 +468,127 @@ Use agent's source IP address for enrollment instead of configured address.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** Useful for NAT scenarios
+- **Note:** The manager registers the source address of the enrollment connection. Useful for NAT scenarios.
+  Ignored, with a warning, when `agent_address` is also set.
 
-#### interface_index
+#### Removed options
 
-Network interface index to bind for enrollment connection.
+The following options are **no longer used**: `manager_address`, `port`,
+`interface_index` (superseded by `<agent><manager>`; the interface for a link-local
+IPv6 manager is now the zone id inside `<endpoint>`, e.g.
+`<endpoint>[fe80::1%25eth0]:1517</endpoint>`) and `ssl_cipher`,
+`server_ca_path`, `agent_certificate_path`, `agent_key_path` (superseded by
+`<agent><ssl>`), and `auto_method` (removed outright: enrollment always negotiates
+TLS 1.3). A configuration carrying them — e.g. left over from a 4.x
+`ossec.conf`, which an in-place upgrade does not rewrite — still starts the
+agent normally: each is recognized and logged at `INFO`, not rejected.
 
-- **Default value:** Auto-select
-- **Allowed values:** Positive integer (interface index number)
-- **Note:** Platform-specific; use `ip link` or `ifconfig` to find interface indices
+### batch
+
+Size and cadence of the accumulator behind the HTTPS `POST /stateless` route. The same size is the ceiling held
+for one `/stateful` session.
+
+```xml
+<agent>
+  <batch>
+    <size>1MB</size>
+    <interval>10s</interval>
+  </batch>
+</agent>
+```
+
+- **`size`** — Default `1MB`. Positive byte count with the usual suffixes, up to `1GB`.
+- **`interval`** — Default `10s`. Positive duration, up to one day.
+- **Note:** `size` has to stay under the manager's request-body caps, which the agent cannot see.
+  Up to `remoted.auth_max_body_size` (5 MiB by default) an oversized batch is answered `413` and the
+  agent splits it and resends smaller without losing events. Above `<remote><https><max_body_size>`
+  (10 MiB by default) the manager closes the connection with no response; the agent reads that as a
+  network failure, keeps the batch and retries it indefinitely, and no further events leave the
+  agent. If this value is raised, raise both manager settings first and keep `size` at or below the
+  auth cap. See [remoted's configuration](../remoted/configuration.md#httpsmax_body_size). Because
+  `size` counts bytes before compression, it must also stay under the manager's decoded-body cap,
+  [`remoted.auth_max_decoded_body_size`](../remoted/configuration.md#remotedauth_max_decoded_body_size)
+  (32 MiB by default). `/stateful` sessions are bounded instead by the agent's byte share on the
+  manager,
+  [`remoted.max_inflight_bytes_per_agent`](../remoted/configuration.md#remotedmax_inflight_bytes_per_agent)
+  (128 MiB by default), which is what a vulnerability-detection first sync, sent unsplit, has to
+  fit in.
+
+### stats_report
+
+Periodic push of the agent's internal statistics to the manager's `/stats` endpoint.
+
+```xml
+<agent>
+  <stats_report>
+    <enabled>yes</enabled>
+    <interval>60s</interval>
+  </stats_report>
+</agent>
+```
+
+- **`enabled`** — Default `no`. Allowed values: `yes`, `no`.
+- **`interval`** — Default `60` seconds. Positive duration with the usual suffixes (`60s`, `5m`, `1h`), up to one day (`86400`). `0` is rejected.
+
+### config_report
+
+Periodic push of the agent's effective configuration to the manager's `/config` endpoint.
+
+```xml
+<agent>
+  <config_report>
+    <enabled>yes</enabled>
+    <interval>1h</interval>
+  </config_report>
+</agent>
+```
+
+- **`enabled`** — Default `yes`. Allowed values: `yes`, `no`.
+- **`interval`** — Default `3600` seconds. Positive duration with the usual suffixes, up to one day (`86400`). `0` is rejected.
+- **Note:** The manager relies on this snapshot even when the configuration was never changed, which is why it ships enabled.
+- **Where it lands:** the manager indexes the report into `wazuh-agent-config`, one document per agent, with each
+  module's configuration under `wazuh.agent.configuration.content.<module>`.
+- **Anti-tampering:** on every agent except Windows the `agent` module carries the effective
+  [`<anti_tampering><package_uninstallation>`](#package_uninstallation) value (`yes` or `no`, after the group's
+  `agent.conf` is applied), at `wazuh.agent.configuration.content.agent.package_uninstallation.package_uninstallation`.
+  The option name appears twice because that is how the agent nests it; the other sections it reports sit under
+  their own section name.
+- **Credentials:** The report keeps the key of an inline credential but shows its value as `*****`: `access_key` and `secret_key` (aws-s3), `api_token` (github), `client_secret` (office365), `secret_value` (ms-graph), `application_key` and `account_key` (azure-logs). A credential that is not set is left out. Paths to a file holding a credential, such as `client_secret_path`, `auth_path` or `credentials_file`, are reported as they are. Free-text options, such as a `command` line, are reported verbatim, so don't put credentials in them. To report the credentials in clear, set `wazuh_modules.unmask_credentials=1` in `local_internal_options.conf` (see [Common Internal Options](../../configuration/agent/README.md#common-internal-options)); the same values then also appear in the index.
 
 ---
 
 ## Client Buffer Configuration (`<client_buffer>`)
 
-Configures event buffering when the manager is unreachable.
-
-### disabled
-
-Enable or disable client buffering.
-
-- **Default value:** `no`
-- **Allowed values:** `yes`, `no`
-- **Note:** When enabled (`no`), events are buffered during manager disconnections
-
-### queue_size
-
-Maximum number of events to buffer.
-
-- **Default value:** `5000`
-- **Allowed values:** Positive integer
-- **Minimum:** `1`
-- **Maximum:** System memory dependent
-- **Note:** Events exceeding this limit are dropped
-
-### events_per_second
-
-Maximum events per second to send when reconnecting (rate limiting).
-
-- **Default value:** `500`
-- **Allowed values:** Positive integer
-- **Minimum:** `1`
-- **Note:** Prevents overwhelming manager during reconnection
+Removed in 5.0.0: buffering and pacing belong to the HTTPS transport's
+accumulator, configured under `<agent><batch>`. The section is still accepted
+and ignored, with the `INFO` line `'client_buffer' is no longer used and will be ignored. Event batching is
+configured under <agent><batch>.`
 
 ---
 
 ## Anti-Tampering Configuration (`<anti_tampering>`)
 
-Protects against unauthorized agent modifications and uninstallation.
+Protects the agent package against uninstallation.
 
-**Platform:** Linux/Unix only (not available on Windows or macOS)
+**Platform:** Linux agents installed from a DEB or RPM package: their uninstaller enforces it. Windows
+agents do not know the section, and a configuration holding it is invalid there.
 
-**Note:** To disable anti-tampering, remove or comment out the entire `<anti_tampering>` block. There is no disable option within the block.
+**Where to set it:** the agent's local `ossec.conf`, or the group's `agent.conf` inside an
+`<agent_config os="Linux">` block (see [Centralized configuration](../agent-management/centralized-configuration.md)).
+A value in the group's `agent.conf` wins over the local one. A commented-out block counts as absent.
+
+**To turn it off:** set `package_uninstallation` to `no`, or remove the block. The section has no other
+option: any other child, `<disabled>` included, makes the configuration invalid.
 
 ### package_uninstallation
 
 Prevent agent package uninstallation.
 
-- **Default value:** `yes`
+- **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Behavior:** When enabled, prevents `apt remove`, `yum remove`, etc.
+- **Behavior:** When `yes`, removing the package (`apt remove`, `yum remove`, ...) is refused unless it is
+  validated against the Server API with the `VALIDATION_HOST` and `VALIDATION_TOKEN` (or
+  `VALIDATION_LOGIN`) variables, from the environment or a root-owned `etc/uninstall_validation.env`.
 
 ---
 
@@ -303,48 +600,133 @@ Additional client settings can be configured in the internal options file.
 
 **Note:** Modify `local_internal_options.conf` instead of `internal_options.conf` to preserve settings across upgrades.
 
-### Connection and Network Settings
+### General Settings
 
 ```ini
 # Debug level for agentd (0=no debug, 1=basic, 2=verbose)
 agent.debug=0
 
-# Receive timeout in seconds (default: 60)
-agent.recv_timeout=60
-
-# Send timeout in seconds (default: 60)
-agent.send_timeout=60
-
-# TCP keep-alive idle time in seconds (default: 30)
-agent.tcp_keepidle=30
-
-# TCP keep-alive interval between probes in seconds (default: 10)
-agent.tcp_keepintvl=10
-
-# TCP keep-alive probe count (default: 3)
-agent.tcp_keepcnt=3
-
-# Maximum retry attempts for failed requests (default: 4)
-agent.max_attempts=4
-
-# Request pool size (default: 1024)
-agent.request_pool=1024
-
-# Request RTO (retransmission timeout) in seconds (default: 1)
-agent.request_rto_sec=1
-
-# Request RTO in milliseconds (default: 0)
-agent.request_rto_msec=0
-
 # Remote configuration enabled (0=no, 1=yes, default: 1)
 agent.remote_conf=1
-
-# Minimum events per second threshold (default: 50)
-agent.min_eps=50
 
 # State reporting interval in seconds (default: 5)
 agent.state_interval=5
 ```
+
+### HTTPS Connection Timing
+
+These control the agent's half of the HTTPS timing contract with the manager. Each one pairs with
+a manager-side deadline, so they should be changed together with the corresponding
+`remoted.*` option rather than on their own — see
+[remoted configuration](../remoted/configuration.md#https-agent-server-remoted_module) for the
+manager half, and
+[connection timing tuning](../remoted/timing-tuning.md) for which pairs must move together and
+what measurably breaks when only one does.
+
+An attempt count is the **total** number of tries, not retries after the first: `1` means "send
+once, never retry". Only retryable failures and back-pressure (`503`) consume an attempt;
+authentication failures, permanent errors and version rejections stop immediately. A step's worst
+case is therefore about `attempts × timeout` plus the jittered backoff between tries — check that
+figure against `<global><agents_disconnection_time>` before raising either.
+
+```ini
+# Per-request budget for /control, /stateless, /stats and /config, in
+# milliseconds (default: 10000, range 1000-600000). Covers DNS, TCP, TLS and
+# transfer -- there is no separate connect or handshake timeout. It does not
+# apply to /enroll, which has its own budget below.
+agent.https_request_timeout=10000
+
+# Per-request budget for POST /enroll, in milliseconds (default: 35000,
+# range 1000-600000). It applies to every enrollment the agent sends: the
+# first-boot token bootstrap, wazuh-agent-auth, and re-enrollment. All of them
+# read it from internal_options.conf / local_internal_options.conf in the
+# installation directory, so an override in local_internal_options.conf holds
+# for each. It has to stay above what the manager still spends on the request
+# -- remoted's http_request_timeout (30 s by default) -- so the agent receives
+# the manager's answer instead of abandoning an enrollment that is applied
+# anyway. Below 30000 the agent logs a warning once.
+agent.https_enroll_timeout=35000
+
+# Per-request budget for large transfers: /stateful and both POST /download
+# kinds, config and WPK (default: 90000, range 1000-3600000)
+agent.https_stateful_timeout=90000
+
+# Retry backoff, full jitter: the delay before attempt n is uniform in
+# [0, min(cap, base * 2^n)], reset on success, tracked per stream.
+agent.https_backoff_base=1000
+agent.https_backoff_cap=60000
+
+# Retry cadence for Startup after the manager rejects the agent's version,
+# in seconds (default: 60, range 1-86400)
+agent.https_rejected_retry_interval=60
+
+# How long a 401 unknown_agent (a manager node that has not synced this
+# agent's key yet) is retried with the current credential before
+# re-enrolling, in milliseconds (default: 30000, range 1000-600000). An
+# attempt started just before the end still runs to its request timeout.
+agent.https_unknown_agent_retry=30000
+
+# Compress request bodies with zstd (default: 1, range 0-1). On a 415 the
+# agent retries once uncompressed and disables compression for that stream;
+# see the remoted timing-tuning page for the manager-side switch.
+agent.https_compression_enabled=1
+
+# Largest WPK accepted by a remote_upgrade download, in bytes
+# (default: 209715200 = 200 MiB)
+agent.https_wpk_max_download_bytes=209715200
+
+# Per-stream retry budgets, total tries (range 1-64)
+agent.https_control_attempts=4
+agent.https_stateless_attempts=5
+agent.https_stateful_attempts=5
+agent.https_download_attempts=2
+
+# Consecutive undeliverable /control steps before event producers pause;
+# one deliverable step releases the pause (default: 2, range 1-1000)
+# Undeliverable means unreachable, a rejected key, a rejected version or connections the
+# manager refuses with HTTP 403. Answers that
+# clear on their own (5xx, 429, 503, 413, 400) are excluded and reset the streak, so
+# persistent 503s never reach this threshold. The pause warning names the cause, and is
+# logged again if the cause changes while paused.
+agent.https_producer_pause_threshold=2
+```
+
+### Enrollment Retry
+
+Not part of the HTTPS request path, but it bounds how long the agent can be held up before it
+next talks to the manager.
+
+```ini
+# Enrollment retry ramp, shared by the initial-enrollment loop and the
+# https_client re-enrollment loop: the delay grows by <delta> seconds after
+# each failed attempt, up to <max>. Both loops read these same two options,
+# so they cannot drift apart.
+agent.enrollment_retry_delta=5
+agent.enrollment_retry_max=60
+```
+
+Both values are resolved once, when the agent starts, and the loops use the resolved value for the
+life of the process. Editing either one on a running agent has no effect until it restarts, and an
+out-of-range value refuses the start rather than terminating the agent later, at its first failed
+re-enrollment.
+
+### Stateful Sync Cycle
+
+```ini
+# Most stateful sync sessions (blocks) one FIM, SCA or Syscollector sync cycle
+# sends (default: 50, range 1-1000). Each block is bounded by <agent><batch><size>.
+agent.sync_max_blocks_per_cycle=50
+```
+
+Whatever is still queued after the last block waits for the module's next synchronization interval,
+so one cycle carries at most about `sync_max_blocks_per_cycle × <batch><size>` (about 50 MiB with the
+defaults). A first synchronization larger than that, such as the Windows registry baseline, takes
+several intervals to reach the indexer, and items queued after it wait their turn. Syscollector's
+vulnerability detection sync is bounded too, but it has no byte budget, so its first block already
+carries everything queued. FIM's recovery resync (after an agent ID change or a failed integrity check)
+queues every entry while it holds the scan locks and sends them after releasing them, in one cycle with
+this same limit; if entries are left, it logs that they will be sent in the next synchronization. The
+value is read once, when the agent starts.
 
 ### Buffer Settings
 
@@ -355,8 +737,8 @@ agent.warn_level=90
 # Normal level for buffer usage percentage (default: 70)
 agent.normal_level=70
 
-# Tolerance for buffer fluctuations (default: 10)
-agent.tolerance=10
+# Seconds the buffer must stay full before the agent reports flooding (1-600, 0 uses the default, default: 15)
+agent.tolerance=15
 ```
 
 ### Log Rotation Settings
@@ -365,16 +747,16 @@ agent.tolerance=10
 # Compress rotated logs (0=no, 1=yes, default: 1)
 monitord.compress=1
 
-# Days to keep rotated logs (default: 365)
-monitord.keep_log_days=365
+# Days to keep rotated logs (0-500, default: 31)
+monitord.keep_log_days=31
 
-# Time of day to rotate logs (hh:mm format, default: 00:00)
-monitord.day_wait=0
+# Seconds to wait after midnight before the daily rotation (0-600, default: 10)
+monitord.day_wait=10
 
-# Maximum log file size in MB before rotation (default: 0 = unlimited)
-monitord.size_rotate=0
+# Log file size in MB that triggers a rotation (0-4096, 0 = no size-based rotation, default: 512)
+monitord.size_rotate=512
 
-# Number of daily rotations to keep (default: 12)
+# Maximum number of rotations per day (1-256, default: 12)
 monitord.daily_rotations=12
 
 # Enable automatic log rotation (0=no, 1=yes, default: 1)
@@ -390,47 +772,14 @@ monitord.rotate_log=1
 Single manager, standard settings:
 
 ```xml
-<client>
-  <server>
-    <address>10.0.0.10</address>
-    <port>1514</port>
-    <protocol>tcp</protocol>
-  </server>
+<agent>
+  <manager>
+    <endpoint>10.0.0.10:1517</endpoint>
+  </manager>
   <config-profile>webserver,production</config-profile>
   <notify_time>60</notify_time>
-  <time-reconnect>60</time-reconnect>
   <auto_restart>yes</auto_restart>
-  <crypto_method>aes</crypto_method>
-</client>
-```
-
-### Failover Configuration
-
-Multiple managers for high availability:
-
-```xml
-<client>
-  <server>
-    <address>manager1.example.com</address>
-    <port>1514</port>
-    <protocol>tcp</protocol>
-    <max_retries>3</max_retries>
-  </server>
-  <server>
-    <address>manager2.example.com</address>
-    <port>1514</port>
-    <protocol>tcp</protocol>
-    <max_retries>3</max_retries>
-  </server>
-  <server>
-    <address>manager3.example.com</address>
-    <port>1514</port>
-    <protocol>tcp</protocol>
-    <max_retries>3</max_retries>
-  </server>
-  <notify_time>30</notify_time>
-  <time-reconnect>30</time-reconnect>
-</client>
+</agent>
 ```
 
 ### Auto-Enrollment Configuration
@@ -438,33 +787,33 @@ Multiple managers for high availability:
 Automatic agent registration:
 
 ```xml
-<client>
+<agent>
   <enrollment>
     <enabled>yes</enabled>
-    <manager_address>manager.example.com</manager_address>
-    <port>1515</port>
     <agent_name>web-server-prod-01</agent_name>
     <groups>webservers,production</groups>
-    <authorization_pass_path>/var/ossec/etc/authd.pass</authorization_pass_path>
   </enrollment>
-  <server>
-    <address>manager.example.com</address>
-    <port>1514</port>
-    <protocol>tcp</protocol>
-  </server>
-</client>
+  <manager>
+    <endpoint>manager.example.com:1517</endpoint>
+  </manager>
+</agent>
 ```
+
+Enrollment dials the address/port from `<manager>` above (and, if configured,
+presents the TLS material from `<ssl>`) — there is no separate
+`manager_address`/`port` to set under `<enrollment>` any more.
 
 ### Client Buffer Configuration
 
 High-volume environment:
 
 ```xml
-<client_buffer>
-  <disabled>no</disabled>
-  <queue_size>50000</queue_size>
-  <events_per_second>1000</events_per_second>
-</client_buffer>
+<agent>
+  <batch>
+    <size>10MB</size>
+    <interval>5s</interval>
+  </batch>
+</agent>
 ```
 
 ### Anti-Tampering Configuration
@@ -483,37 +832,18 @@ Full example with all sections:
 
 ```xml
 <ossec_config>
-  <client>
-    <server>
-      <address>manager1.example.com</address>
-      <port>1514</port>
-      <protocol>tcp</protocol>
-      <max_retries>5</max_retries>
-    </server>
-    <server>
-      <address>manager2.example.com</address>
-      <port>1514</port>
-      <protocol>tcp</protocol>
-      <max_retries>5</max_retries>
-    </server>
+  <agent>
+    <manager>
+      <endpoint>manager1.example.com:1517</endpoint>
+    </manager>
     <config-profile>webserver,production,linux</config-profile>
     <notify_time>60</notify_time>
-    <time-reconnect>60</time-reconnect>
     <auto_restart>yes</auto_restart>
-    <crypto_method>aes</crypto_method>
     <enrollment>
       <enabled>yes</enabled>
-      <manager_address>manager1.example.com</manager_address>
-      <port>1515</port>
       <groups>webservers,production</groups>
     </enrollment>
-  </client>
-
-  <client_buffer>
-    <disabled>no</disabled>
-    <queue_size>10000</queue_size>
-    <events_per_second>600</events_per_second>
-  </client_buffer>
+  </agent>
 
   <anti_tampering>
     <package_uninstallation>yes</package_uninstallation>
@@ -531,10 +861,13 @@ Full example with all sections:
 
 ### disable-active-response
 
-**DEPRECATED:** The `<disable-active-response>` tag within `<client>` is parsed but has no effect.
+**DEPRECATED:** The `<disable-active-response>` tag within `<agent>` is parsed (`yes` or `no`; any other value is a
+configuration error).
 
-- **Status:** Deprecated silent no-op
-- **Behavior:** Parser accepts the tag but does not use the value
+- **Behavior on Linux and macOS:** no effect.
+- **Behavior on Windows:** with `yes`, the current code drops every active-response task the manager sends (logged at
+  debug level as `https_client: active_response task <id> dropped: execd queue not available.`) and does not expire
+  active-response timeouts. Do not set it on Windows agents.
 - **Note:** Active response behavior is controlled by the active-response module configuration, not by this client-side setting
 - **Recommendation:** Remove from configuration; use `<active-response><disabled>` in the active-response module instead
 
@@ -542,7 +875,7 @@ Full example with all sections:
 
 ## See Also
 
-- [Client Module](index.html) - Module overview and architecture
+- [Client Module](README.md) - Module overview and architecture
 - [Remoted Configuration](../remoted/configuration.md) - Manager-side agent listener configuration
 - [Centralized Configuration](../agent-management/centralized-configuration.md) - Group-based configuration
-- [Agent Enrollment](../agent-management/enrollment.md) - Agent registration process
+- [Enrollment lifecycle](../authd/enrollment-lifecycle.md) - Agent registration, end to end

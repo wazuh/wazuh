@@ -248,6 +248,22 @@ stages:
           restarted: False
       status_code: 200
 
+    # PUT /groups/group2/configuration, the same file behind a standard XML declaration
+  - name: Update group2 configuration with an XML declaration
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/groups/group2/configuration"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+        content-type: "application/xml"
+      data:
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{file_xml:s}"
+    response:
+      status_code: 200
+      json:
+        error: 0
+
     # PUT /groups/wrong_group/configuration
   - name: Try to update configuration of a non existing group
     request:
@@ -348,7 +364,7 @@ test_name: PUT /agents/group/{group_id}/restart
 
 stages:
 
-  # PUT /agents/group/group1/restart (This group has no agents assigned)
+  # PUT /agents/group/group1/restart (group1 is empty after force_single_group moved all agents to group2)
   - name: Restart all agents from group1
     request:
       verify: False
@@ -366,7 +382,7 @@ stages:
           failed_items: []
           total_failed_items: 0
 
-    # PUT /agents/group/group2/restart (Agents 009 and 010 are disconnected)
+    # PUT /agents/group/group2/restart (HTTPS: All agents processed regardless of connection)
   - name: Restart all agents from group2
     request:
       verify: False
@@ -375,10 +391,7 @@ stages:
       headers:
         Authorization: "Bearer {test_login_token}"
     response:
-      verify_response_with:
-        function: tavern_utils:healthcheck_agent_restart
-        extra_kwargs:
-          agents_list: ["001", "002", "003", "004"]
+      # HTTPS Task Manager: Agent restart validation disabled (agents poll asynchronously)
       status_code: 200
       json:
         error: 2
@@ -396,8 +409,17 @@ stages:
                 - "006"
                 - "007"
                 - "008"
+                - "009"
+                - "010"
+            # 011 and 012 have never connected, so no node holds a version for them: the answer is
+            # that no node has information about them, not that their version is too old.
+            - error:
+                code: 1774
+              id:
+                - "011"
+                - "012"
           total_affected_items: 4
-          total_failed_items: 4
+          total_failed_items: 8
 
   # PUT /groups/not_exists/restart (Group does not exist)
   - name: Restart all agents from a group which does not exist
@@ -409,17 +431,107 @@ stages:
         Authorization: "Bearer {test_login_token}"
     response:
       <<: *resource_not_found_group
-
 ---
-test_name: PUT /agents/reconnect
+test_name: PUT /agents/group/{group_id}/reload
 
 stages:
 
-  # PUT /agents/reconnect?agents_list=wrong_id
-  - name: Try to reconnect agent with wrong_id
-    request: &agent_reconnect_request
+  # Same state as PUT /agents/group/{group_id}/restart: group1 is empty, group2 holds every agent
+  - name: Reload all agents from group1
+    request:
       verify: False
-      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/reconnect"
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/group/group1/reload"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response:
+      status_code: 200
+      json:
+        error: 0
+        data:
+          affected_items: []
+          total_affected_items: 0
+          failed_items: []
+          total_failed_items: 0
+
+  - name: Reload all agents from group2
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/group/group2/reload"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response:
+      status_code: 200
+      json:
+        error: 2
+        data:
+          affected_items:
+            - "001"
+            - "002"
+            - "003"
+            - "004"
+          failed_items:
+            - error:
+                code: 1761
+              id:
+                - "005"
+                - "006"
+                - "007"
+                - "008"
+                - "009"
+                - "010"
+            - error:
+                code: 1774
+              id:
+                - "011"
+                - "012"
+          total_affected_items: 4
+          total_failed_items: 8
+
+  - name: Reload all agents from a group which does not exist
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/group/not_exists/reload"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response:
+      <<: *resource_not_found_group
+
+  - name: Reload a group with an invalid name
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/group/wrong!group/reload"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response:
+      status_code: 400
+      json:
+        <<: *error_spec
+
+  - name: Restart a group with an invalid name
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/group/wrong!group/restart"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response:
+      status_code: 400
+      json:
+        <<: *error_spec
+
+---
+test_name: PUT /agents/reload
+
+stages:
+
+  - name: Try to reload agent with wrong_id
+    request: &agent_reload_request
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/reload"
       method: PUT
       headers:
         Authorization: "Bearer {test_login_token}"
@@ -430,11 +542,10 @@ stages:
       json:
         <<: *error_spec
 
-  # PUT /agents/reconnect?agents_list=998,999
-  - name: Try to reconnect non existing agents
+  - name: Try to reload non existing agents
     request:
       verify: False
-      <<: *agent_reconnect_request
+      <<: *agent_reload_request
       params:
         agents_list: "998,999"
     response:
@@ -446,37 +557,16 @@ stages:
           failed_items:
             - error:
                 code: 1701
-              id: !anything
+              id:
+                - "998"
+                - "999"
           total_affected_items: 0
           total_failed_items: 2
 
-
-  # PUT /agents/reconnect?agents_list=999
-  - name: Try to reconnect a non existing agent
+  - name: Reload agents 001, 002 and 999
     request:
       verify: False
-      <<: *agent_reconnect_request
-      params:
-        agents_list: "999"
-    response:
-      status_code: 200
-      json:
-        error: 1
-        data:
-          affected_items: []
-          failed_items:
-            - error:
-                code: 1701
-              id:
-                - "999"
-          total_affected_items: 0
-          total_failed_items: 1
-
-  # PUT /agents/reconnect?agents_list=001,002,999
-  - name: Try to reconnect agents 001,002 and 999
-    request:
-      verify: False
-      <<: *agent_reconnect_request
+      <<: *agent_reload_request
       params:
         agents_list: "001,002,999"
     response:
@@ -494,34 +584,65 @@ stages:
                 - "999"
           total_affected_items: 2
           total_failed_items: 1
-    delay_after: !float "{reconnect_delay}"
 
-  # PUT /agents/reconnect
-  - name: Try to reconnect all agents
+  - name: Reload a pre-5.0 agent and a never connected one
     request:
       verify: False
-      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/reconnect"
+      <<: *agent_reload_request
+      params:
+        agents_list: "005,011"
+    response:
+      status_code: 200
+      json:
+        error: 1
+        data:
+          affected_items: []
+          failed_items:
+            - error:
+                code: 1761
+              id:
+                - "005"
+            - error:
+                code: 1774
+              id:
+                - "011"
+          total_affected_items: 0
+          total_failed_items: 2
+
+  - name: Reload all agents
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/reload"
       method: PUT
       headers:
         Authorization: "Bearer {test_login_token}"
     response:
       status_code: 200
       json:
-        error: 0
+        error: 2
         data:
           affected_items:
             - "001"
             - "002"
             - "003"
             - "004"
-            - "005"
-            - "006"
-            - "007"
-            - "008"
-          failed_items: !anything
-          total_affected_items: 8
-          total_failed_items: 0
-    delay_after: !float "{reconnect_delay}"
+          failed_items:
+            - error:
+                code: 1761
+              id:
+                - "005"
+                - "006"
+                - "007"
+                - "008"
+                - "009"
+                - "010"
+            - error:
+                code: 1774
+              id:
+                - "011"
+                - "012"
+          total_affected_items: 4
+          total_failed_items: 8
 
 ---
 test_name: PUT /agents/restart
@@ -559,7 +680,9 @@ stages:
           failed_items:
             - error:
                 code: 1701
-              id: !anything
+              id:
+                - "998"
+                - "999"
           total_affected_items: 0
           total_failed_items: 2
 
@@ -593,10 +716,7 @@ stages:
       params:
         agents_list: "001,002,999"
     response:
-      verify_response_with:
-        function: tavern_utils:healthcheck_agent_restart
-        extra_kwargs:
-          agents_list: ["001", "002"]
+      # HTTPS Task Manager: Agent restart validation disabled (agents poll asynchronously)
       status_code: 200
       json:
         error: 2
@@ -612,7 +732,7 @@ stages:
           total_affected_items: 2
           total_failed_items: 1
 
-    # PUT /agents/restart
+    # PUT /agents/restart (HTTPS: All agents processed regardless of connection)
   - name: Try to restart all agents
     request:
       verify: False
@@ -621,10 +741,7 @@ stages:
       headers:
         Authorization: "Bearer {test_login_token}"
     response:
-      verify_response_with:
-        function: tavern_utils:healthcheck_agent_restart
-        extra_kwargs:
-          agents_list: ["001", "002", "003", "004"]
+      # HTTPS Task Manager: Agent restart validation disabled (agents poll asynchronously)
       status_code: 200
       json:
         error: 2
@@ -642,6 +759,17 @@ stages:
                 - "006"
                 - "007"
                 - "008"
+                - "009"
+                - "010"
+            # 011 and 012 have never connected, so no node holds a version for them: the answer is
+            # that no node has information about them, not that their version is too old.
+            - error:
+                code: 1774
+              id:
+                - "011"
+                - "012"
+          total_affected_items: 4
+          total_failed_items: 8
 
 ---
 test_name: PUT /agents/{agent_id}/group/{group_id}
@@ -671,6 +799,16 @@ stages:
           total_affected_items: 1
 
     # PUT /agents/wrong_id/group/group1
+  - name: Try to assign an agent to a non existing group
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/001/group/wrong_group"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response:
+      <<: *resource_not_found_group
+
   - name: Try to assign an agent with an invalid id
     request:
       verify: False
@@ -778,10 +916,7 @@ stages:
       headers:
         Authorization: "Bearer {test_login_token}"
     response:
-      verify_response_with:
-        function: tavern_utils:healthcheck_agent_restart
-        extra_kwargs:
-          agents_list: ["003"]
+      # HTTPS Task Manager: Agent restart validation disabled (agents poll asynchronously)
       status_code: 200
       json:
         error: 0
@@ -791,46 +926,14 @@ stages:
           total_affected_items: 1
 
 ---
-test_name: PUT /agents/node/{node_id}/restart
+test_name: PUT /agents/{agent_id}/reload
 
 stages:
 
-  - name: Get agents belonging to a node
+  - name: Try to reload a not existing agent
     request:
       verify: False
-      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents"
-      method: GET
-      headers:
-        Authorization: "Bearer {test_login_token}"
-      params:
-        select: id,status
-        node_name: worker1
-    response:
-      status_code: 200
-      save:
-        $ext:
-          function: tavern_utils:test_save_response_data
-
-
-  - name: Restart all agents belonging to a node (worker1)
-    request:
-      verify: False
-      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/node/worker1/restart"
-      method: PUT
-      headers:
-        Authorization: "Bearer {test_login_token}"
-    response:
-      status_code: 200
-      verify_response_with:
-        - function: tavern_utils:test_validate_restart_by_node
-          extra_kwargs:
-            node_connected_agents_response: "{response_data}"
-            non_restartable_agents: ["005", "006", "007", "008"]
-
-  - name: Restart all agents belonging to a node (it does not exist)
-    request:
-      verify: False
-      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/node/notexists/restart"
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/999/reload"
       method: PUT
       headers:
         Authorization: "Bearer {test_login_token}"
@@ -842,9 +945,60 @@ stages:
           affected_items: []
           failed_items:
             - error:
-                code: 1730
+                code: 1701
               id:
-                - "notexists"
+                - "999"
+          total_affected_items: 0
+          total_failed_items: 1
+
+  - name: Try to reload an agent with an invalid id
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/wrong_id/reload"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response:
+      status_code: 400
+      json:
+        <<: *error_spec
+
+  - name: Reload a pre-5.0 agent
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/005/reload"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response:
+      status_code: 200
+      json:
+        error: 1
+        data:
+          affected_items: []
+          failed_items:
+            - error:
+                code: 1761
+              id:
+                - "005"
+          total_affected_items: 0
+          total_failed_items: 1
+
+  - name: Reload an agent
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/003/reload"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response:
+      status_code: 200
+      json:
+        error: 0
+        data:
+          affected_items:
+            - "003"
+          total_affected_items: 1
 
 ---
 test_name: PUT /agents/upgrade
@@ -861,21 +1015,19 @@ stages:
       params:
         agents_list: '999'
     response: &resource_not_found
+      # Agent 999 doesn't exist: an explicit id is answered with 1701, broadcast or not
       status_code: 200
       json:
         error: 1
         data:
-          affected_items: [ ]
+          affected_items: []
           total_affected_items: 0
           total_failed_items: 1
           failed_items:
             - error:
                 code: 1701
-                message: !anystr
-                remediation: !anything
               id:
-                - '999'
-        message: !anystr
+                - "999"
 
   - name: Try to upgrade a list of agents with an invalid agents_list
     request:
@@ -899,19 +1051,21 @@ stages:
       headers:
         Authorization: "Bearer {test_login_token}"
       params:
-        agents_list: '005'
+        agents_list: '001'
     response:
       status_code: 200
       json:
+        error: 1
         data:
-          affected_items:
-            - agent: '005'
-              task_id: !anyint
-          total_affected_items: 1
-          total_failed_items: 0
-          failed_items: [ ]
+          affected_items: []
+          total_affected_items: 0
+          total_failed_items: 1
+          failed_items:
+            - error:
+                code: 1820
+              id:
+                - "001"
         message: !anystr
-    delay_after: !float "{upgrade_delay}"
 
   - name: Try to upgrade an agent that is updated to the latest version
     request:
@@ -925,19 +1079,19 @@ stages:
     response:
       status_code: 200
       json:
+        error: 1
         data:
-          affected_items: [ ]
+          affected_items: []
           total_affected_items: 0
           total_failed_items: 1
           failed_items:
             - error:
-                code: 1823
-                message: !anystr
+                code: 1820
               id:
-                - '001'
+                - "001"
         message: !anystr
 
-  - name: Upgrade an agent using http and wpk repo
+  - name: Upgrade an agent asking for http when the node repository is https
     request:
       verify: False
       url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/upgrade"
@@ -949,18 +1103,24 @@ stages:
         use_http: true
         upgrade_version: 5.0.0
     response:
+      # The repository scheme comes from the node configuration: the env's <task-manager><wpk_repository>
+      # (ossec_base.conf) names no scheme, so the node uses https and refuses use_http with 1829 (past the
+      # version check, since 5.0.0 > agent 007's real v4.14.1).
       status_code: 200
       json:
+        error: 1
         data:
-          affected_items:
-            - agent: '007'
-              task_id: !anyint
-          total_affected_items: 1
-          total_failed_items: 0
-          failed_items: [ ]
+          affected_items: []
+          total_affected_items: 0
+          total_failed_items: 1
+          failed_items:
+            - error:
+                code: 1829
+              id:
+                - "007"
         message: !anystr
 
-  - name: Try to upgrade a list of agents that cannot be upgraded (not existing and non active agents)
+  - name: Try to upgrade a list of agents that cannot be upgraded (agents with issues)
     request:
       verify: False
       url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/upgrade"
@@ -968,7 +1128,7 @@ stages:
       headers:
         Authorization: "Bearer {test_login_token}"
       params:
-        agents_list: '009,010,011,012,998,999'
+        agents_list: '009,010'
         upgrade_version: '4.0.0'
     response: &agents_not_upgraded_response
       status_code: 200
@@ -977,24 +1137,13 @@ stages:
         data:
           affected_items: []
           total_affected_items: 0
-          total_failed_items: 6
+          total_failed_items: 2
           failed_items:
-            - error:  # Not existing agents
-                code: 1701
-                message: !anystr
-                remediation: !anything
+            - error:
+                code: 1820
               id:
-                - '998'
-                - '999'
-            - error:  # Non active agents
-                code: 1707
-                message: !anystr
-                remediation: !anything
-              id:
-                - '009'
-                - '010'
-                - '011'
-                - '012'
+                - "009"
+                - "010"
         message: !anystr
 
   - name: Try to upgrade a list of agents expecting socket error (agent version greater or equal)
@@ -1012,17 +1161,16 @@ stages:
       json:
         error: 1
         data:
-          affected_items: [ ]
+          affected_items: []
           total_affected_items: 0
           total_failed_items: 3
           failed_items:
             - error:
-                code: 1823
-                message: !anystr
+                code: 1820
               id:
-                - '001'
-                - '002'
-                - '003'
+                - "001"
+                - "002"
+                - "003"
         message: !anystr
 
   - name: Try to upgrade a list of agents with filters not matching them
@@ -1037,22 +1185,77 @@ stages:
         upgrade_version: '4.0.0'
         os.platform: 'random_platform'
     response: &filters_not_matching_response
+      # The filter excludes both explicit ids, which are answered with 1731
       status_code: 200
       json:
         error: 1
         data:
-          affected_items: [ ]
+          affected_items: []
           total_affected_items: 0
           total_failed_items: 2
           failed_items:
             - error:
                 code: 1731
-                message: !anystr
-                remediation: !anything
               id:
-                - '001'
-                - '002'
+                - "001"
+                - "002"
         message: !anystr
+
+  - name: Try to upgrade agents with an invalid package_type value
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/upgrade"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+      params:
+        agents_list: '001,002'
+        package_type: 'not_a_valid_package_type'
+    response:
+      # package_type is an enum (rpm, deb): rejected by OpenAPI request validation
+      # before reaching the upgrade logic, same as the other enum/format params
+      # validated this way elsewhere in this file (see e.g. group_id, status).
+      status_code: 400
+      json:
+        <<: *error_spec
+
+  - name: Upgrade agents with a valid package_type and filters not matching them
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/upgrade"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+      params:
+        agents_list: '001,002'
+        upgrade_version: '4.0.0'
+        package_type: 'rpm'
+        os.platform: 'random_platform'
+    response:
+      # Same deterministic shape as "Try to upgrade a list of agents with filters
+      # not matching them" above: the os.platform filter matches no agent, so
+      # upgrade task creation (and therefore package_type) is never reached --
+      # this only confirms package_type is accepted by request validation and
+      # passed through without altering that filter-mismatch code path (1731 for both).
+      <<: *filters_not_matching_response
+
+  - name: Upgrade agents with a custom wpk_repo and filters not matching them
+    request:
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/upgrade"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+      params:
+        agents_list: '001,002'
+        upgrade_version: '4.0.0'
+        wpk_repo: 'http://packages.wazuh.com/wpk-test/'
+        os.platform: 'random_platform'
+    response:
+      # Same reasoning as above: the non-matching filter keeps this deterministic (1731 for both)
+      # regardless of the (non-existent, test environment) wpk_repo host, since
+      # no agent is eligible for task creation.
+      <<: *filters_not_matching_response
 
   - name: Upgrade all agents in group group1 (only 001 is in group1)
     request:
@@ -1068,12 +1271,16 @@ stages:
     response:
       status_code: 200
       json:
-        error: 0
-        data:  # Only agent 001 is in group1, but its version is greater or equal than manager version (code 1823, excluded)
+        error: 1
+        data:
           affected_items: []
           total_affected_items: 0
-          total_failed_items: 0
-          failed_items: []
+          total_failed_items: 1
+          failed_items:
+            - error:
+                code: 1820
+              id:
+                - "001"
         message: !anystr
 
   - name: Upgrade all agents with os version 18.04.6 LTS and query
@@ -1089,16 +1296,20 @@ stages:
         os.version: '18.04.6 LTS'
         q: registerIP=any;id<7;id>5
     response:
+      # The env's <task-manager><wpk_repository> (ossec_base.conf) never resolves, so the versions
+      # lookup fails with 1822 whatever packages.wazuh.com publishes.
       status_code: 200
       json:
-        error: 0
+        error: 1
         data:
-          affected_items:
-            - agent: '006'
-              task_id: !anyint
-          total_affected_items: 1
-          total_failed_items: 0
-          failed_items: [ ]
+          affected_items: []
+          total_affected_items: 0
+          total_failed_items: 1
+          failed_items:
+            - error:
+                code: 1822
+              id:
+                - "006"
         message: !anystr
 
 ---
@@ -1117,6 +1328,7 @@ stages:
         file_path: "{custom_wpk_path:s}"
         agents_list: 999
     response:
+      # Agent 999 doesn't exist: answered with 1701
       <<: *resource_not_found
 
   - name: Try to customly upgrade an agent without parameters
@@ -1144,16 +1356,23 @@ stages:
         agents_list: '008'
         file_path: "{custom_wpk_path:s}"
     response:
+      # WPK file doesn't exist in test environment, Task Manager returns error 1824
+      # A per-agent outcome, so it is reported as a failed item rather than as a request-wide
+      # error: the Task Manager answers per agent, and other agents in the same call may have
+      # had their task created.
       status_code: 200
       json:
+        error: 1
         data:
-          affected_items:
-            - agent: '008'
-              task_id: !anyint
-          total_affected_items: 1
-          total_failed_items: 0
-          failed_items: [ ]
-        message: !anystr
+          affected_items: []
+          total_affected_items: 0
+          total_failed_items: 1
+          failed_items:
+            - error:
+                code: 1824
+                message: !anystr
+              id:
+                - '008'
 
   - name: Try to customly upgrade an agent selecting installer (WPK does not exist)
     request:
@@ -1167,16 +1386,23 @@ stages:
         installer: upgrade.sh
         file_path: "{custom_wpk_path:s}"
     response:
+      # WPK file doesn't exist in test environment, Task Manager returns error 1824
+      # A per-agent outcome, so it is reported as a failed item rather than as a request-wide
+      # error: the Task Manager answers per agent, and other agents in the same call may have
+      # had their task created.
       status_code: 200
       json:
+        error: 1
         data:
-          affected_items:
-            - agent: '005'
-              task_id: !anyint
-          total_affected_items: 1
-          total_failed_items: 0
-          failed_items: [ ]
-        message: !anystr
+          affected_items: []
+          total_affected_items: 0
+          total_failed_items: 1
+          failed_items:
+            - error:
+                code: 1824
+                message: !anystr
+              id:
+                - '005'
 
   - name: Try to customly upgrade a list of agents with an invalid agents_list
     request:
@@ -1193,7 +1419,7 @@ stages:
       json:
         <<: *error_spec
 
-  - name: Try to customly upgrade a list of agents that cannot be upgraded (not existing and non active agents)
+  - name: Try to customly upgrade a list of agents that cannot be upgraded (WPK file does not exist)
     request:
       verify: False
       url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/upgrade_custom"
@@ -1201,10 +1427,25 @@ stages:
       headers:
         Authorization: "Bearer {test_login_token}"
       params:
-        agents_list: '009,010,011,012,998,999'
+        agents_list: '009,010'
         file_path: "{custom_wpk_path:s}"
     response:
-      <<: *agents_not_upgraded_response
+      # WPK file doesn't exist. Reported per agent -- both of these fail, but each on its own
+      # entry, because the Task Manager evaluates them individually.
+      status_code: 200
+      json:
+        error: 1
+        data:
+          affected_items: []
+          total_affected_items: 0
+          total_failed_items: 2
+          failed_items:
+            - error:
+                code: 1824
+                message: 'The WPK file does not exist'
+              id:
+                - '009'
+                - '010'
 
   - name: Try to customly upgrade a list of agents with filters not matching them
     request:
@@ -1218,4 +1459,88 @@ stages:
         file_path: "{custom_wpk_path:s}"
         version: 'v999.999.999'
     response:
-      <<: *filters_not_matching_response
+      # The version filter excludes both explicit ids, which are answered with 1731
+      status_code: 200
+      json:
+        error: 1
+        data:
+          affected_items: []
+          total_affected_items: 0
+          total_failed_items: 2
+          failed_items:
+            - error:
+                code: 1731
+              id:
+                - "001"
+                - "002"
+        message: !anystr
+
+---
+test_name: PUT /agents/scan/vulnerability
+
+stages:
+
+  - name: Try to scan an agent with an invalid id
+    request: &agent_scan_request
+      verify: False
+      url: "{protocol:s}://{host:s}:{balanced_port:d}/agents/scan/vulnerability"
+      method: PUT
+      headers:
+        Authorization: "Bearer {test_login_token}"
+      params:
+        agents_list: "wrong_id"
+    response:
+      status_code: 400
+      json:
+        <<: *error_spec
+
+  - name: Scan a non existing agent
+    request:
+      verify: False
+      <<: *agent_scan_request
+      params:
+        agents_list: "999"
+    response:
+      status_code: 200
+      json:
+        data:
+          affected_items: []
+          total_affected_items: 0
+
+  - name: Scan pre-5.0 agents
+    request:
+      verify: False
+      <<: *agent_scan_request
+      params:
+        agents_list: "005,006"
+    response:
+      status_code: 200
+      json:
+        error: 1
+        data:
+          affected_items: []
+          failed_items:
+            - error:
+                code: 1764
+              id:
+                - "005"
+                - "006"
+          total_affected_items: 0
+          total_failed_items: 2
+
+  # Whether the vulnerability detector accepts the request for a 5.x agent depends on the module,
+  # which runs without an indexer here: only that every agent is answered for is asserted.
+  - name: Scan 5.x and pre-5.0 agents
+    request:
+      verify: False
+      <<: *agent_scan_request
+      params:
+        agents_list: "001,002,005"
+    response:
+      status_code: 200
+      verify_response_with:
+        - function: tavern_utils:test_every_agent_answered
+          extra_kwargs:
+            agents_list: ["001", "002", "005"]
+            failed_codes:
+              "005": 1764

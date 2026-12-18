@@ -35,13 +35,10 @@ include_directories(
   ${SRC_FOLDER}/data_provider/include/
   ${SRC_FOLDER}/wazuh_modules/include/
   ${SRC_FOLDER}/wazuh_modules/src/
-  ${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/
-  ${SRC_FOLDER}/wazuh_modules/src/task_manager/)
+  ${SRC_FOLDER}/wazuh_modules/src/agent_upgrade/)
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-
-add_definitions(-DGROUPGLOBAL="wazuh")
 
 set(LIB_DIR ${CMAKE_BINARY_DIR}/lib)
 set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${LIB_DIR})
@@ -52,7 +49,7 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
   add_executable(verify-agent-conf
                  "${CMAKE_CURRENT_SOURCE_DIR}/src/verify-agent-conf.c")
   set_target_properties(
-    verify-agent-conf PROPERTIES LINKER_LANGUAGE C RUNTIME_OUTPUT_DIRECTORY
+    verify-agent-conf PROPERTIES LINKER_LANGUAGE CXX RUNTIME_OUTPUT_DIRECTORY
                                                    ${SRC_FOLDER}/build/bin)
   target_link_libraries(verify-agent-conf PRIVATE config wazuh_modulesd_lib
                                                   wazuhext pthread wazuh)
@@ -65,4 +62,19 @@ if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
   endif(UNIX)
 
   wazuh_set_runtime_rpath(verify-agent-conf)
+endif()
+
+# Restricted manager service control. Linux-only standalone executable; this
+# directory is only built for the manager (see the NOT IS_AGENT block in
+# src/CMakeLists.txt). Skipped under unit tests: the test target builds this
+# same source itself (see src/unit_tests/util/CMakeLists.txt).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(wazuh-manager-service-control
+                 "${CMAKE_CURRENT_SOURCE_DIR}/manager_service_control/main.c")
+  target_compile_definitions(
+    wazuh-manager-service-control PRIVATE WAZUH_RUNTIME_USER="wazuh-manager")
+  set_target_properties(
+    wazuh-manager-service-control
+    PROPERTIES LINKER_LANGUAGE CXX RUNTIME_OUTPUT_DIRECTORY
+                                 ${SRC_FOLDER}/build/bin)
 endif()

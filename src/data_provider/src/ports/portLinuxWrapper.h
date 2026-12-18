@@ -1,7 +1,6 @@
 /*
  * Wazuh SYSINFO
- * Copyright (C) 2015, Wazuh Inc.
- * November 3, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -118,9 +117,9 @@ class LinuxPortWrapper final : public IPortWrapper
         explicit LinuxPortWrapper(const PortType type, const std::string& row)
             : m_fields{ Utils::split(row, ' ') }
             , m_type { type }
-            , m_remoteAddresses { std::move(Utils::split(m_fields.at(REMOTE_ADDRESS), ':')) }
-            , m_localAddresses { std::move(Utils::split(m_fields.at(LOCAL_ADDRESS), ':')) }
-            , m_queue { std::move(Utils::split(m_fields.at(QUEUE), ':')) }
+            , m_remoteAddresses { Utils::split(m_fields.at(REMOTE_ADDRESS), ':') }
+            , m_localAddresses { Utils::split(m_fields.at(LOCAL_ADDRESS), ':') }
+            , m_queue { Utils::split(m_fields.at(QUEUE), ':') }
         { }
 
         ~LinuxPortWrapper() = default;
@@ -269,7 +268,10 @@ class LinuxPortWrapper final : public IPortWrapper
 
         int32_t pid() const override
         {
-            return {};
+            // -1 marks a socket whose owning process could not be resolved (e.g. it lives
+            // outside the collector's PID namespace); 0 is a valid-looking pid and would be
+            // indistinguishable from a real one.
+            return -1;
         }
 };
 

@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -10,20 +10,91 @@
 #include "agent_sync_protocol.hpp"
 #include "agent_sync_protocol_types.hpp"
 #include "ipersistent_queue.hpp"
-#include "mqueue_transport.hpp"
 #include "persistent_queue.hpp"
 #include "defs.h"
 #include "metadata_provider.h"
+#include "jwt/canonicalAgentId.hpp"
 
 #include <flatbuffers/flatbuffers.h>
+#include "json.hpp"
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
-#include <thread>
 #include <set>
-#include <unistd.h>
+
+namespace
+{
+    // The manager's own error bodies are not consistent about which key carries the error kind
+    // (vdScanLane.cpp uses "error", sessionProcessor.cpp's checksum path uses "status") -- checked
+    // in that order so both shapes resolve. Never throws: a malformed/unexpected body (a proxy
+    // that strips it, a future manager change) must fall back to the caller's default wording, not
+    // crash the sync thread.
+    std::optional<std::string> jsonErrorKind(const std::string& body)
+    {
+        try
+        {
+            const auto json = nlohmann::json::parse(body);
+
+            for (const char* key :
+                    {"error", "status"
+                    })
+            {
+                const auto it = json.find(key);
+
+                if (it != json.end() && it->is_string())
+                {
+                    return it->get<std::string>();
+                }
+            }
+        }
+        catch (const nlohmann::json::exception&)
+        {
+            // Not JSON, or not an object -- treated the same as "no recognizable field" below.
+        }
+
+        return std::nullopt;
+    }
+
+    // "current_version" is only meaningful on the version_mismatch shape; absent otherwise.
+    std::optional<uint64_t> jsonCurrentVersion(const std::string& body)
+    {
+        try
+        {
+            const auto json = nlohmann::json::parse(body);
+            const auto it = json.find("current_version");
+
+            if (it != json.end() && it->is_number_unsigned())
+            {
+                return it->get<uint64_t>();
+            }
+        }
+        catch (const nlohmann::json::exception&)
+        {
+        }
+
+        return std::nullopt;
+    }
+
+    // The one 503 told apart from the rest (vdScanLane.cpp): the manager's
+    // vulnerability feed is still loading, which every new manager answers for a while.
+    bool isFeedNotReadyBody(std::string_view body)
+    {
+        return jsonErrorKind(std::string(body)) == "vulnerability feed not ready";
+    }
+
+    // Wall-clock time, so stored timestamps stay comparable across restarts.
+    int64_t currentTimeMs()
+    {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::system_clock::now().time_since_epoch()).count();
+    }
+} // namespace
 
 // Various synchronization functions write a SyncResult into `m_syncState.lastSyncResult`
 // We use that to generate a std::string message which will be reported as a warning by each module (FIM, SCA, Syscollector, AgentInfo).
-static std::string determineSyncFailureReasonBasedOnSyncResult(SyncResult result)
+static std::string determineSyncFailureReasonBasedOnSyncResult(SyncResult result, bool isFeedBased,
+                                                               const std::string& failureBody)
 {
     std::string failureReason;
 
@@ -39,18 +110,86 @@ static std::string determineSyncFailureReasonBasedOnSyncResult(SyncResult result
             break;
 
         case SyncResult::END_TIMEOUT_ERROR:
-            failureReason = "Timed out waiting for manager response to End message.";
+            failureReason = "Timed out waiting for manager response.";
             break;
 
         case SyncResult::PROTOCOL_ERROR:
-            failureReason = "Manager sent an unexpected or invalid response.";
+            failureReason = "Manager reported synchronization failure.";
             break;
 
         case SyncResult::NO_GROUPS_ERROR:
             failureReason = "No groups available in metadata. Waiting for the server to synchronize the groups. Cannot proceed with synchronization.";
             break;
 
-        // SyncResult::CHECKSUM_ERROR is not returned by either synchronizeModule() or synchronizeMetadataOrGroups()
+        case SyncResult::PAYLOAD_TOO_LARGE:
+            failureReason = "Manager rejected the session as too large (413); it is retried on the next cycle. If this repeats, the session exceeds the manager's budget.";
+            break;
+
+        case SyncResult::FEED_NOT_READY:
+            failureReason = "The manager's vulnerability feed is not ready yet; this synchronization will complete "
+                            "on a later cycle, once it is.";
+            break;
+
+        // Reached by synchronizeModule()/synchronizeMetadataOrGroups() themselves, never by the
+        // dedicated Mode::CHECK integrity flow (requiresFullSync(), which tracks its own
+        // isChecksumMismatch locally and only calls this function for the other results). Do NOT
+        // describe this as triggering a full resync -- that retry-budget mechanism belongs to requiresFullSync()
+        // alone and is not what happens here: this session is simply dropped.
+        //
+        // The manager's own body tells us which of the (at least) two distinct causes this is --
+        // a real feed-offset mismatch (VD) or a data-checksum mismatch (FIM/SCA/agent-info/regular
+        // syscollector) -- so read it instead of guessing from isFeedBased, which only says which
+        // protocol instance this is, not what the manager actually rejected. isFeedBased is kept
+        // as a fallback for a body this code does not recognize (older manager, stripped by a
+        // proxy, or a shape introduced after this code was written).
+        case SyncResult::CHECKSUM_ERROR:
+            {
+                const auto kind = jsonErrorKind(failureBody);
+
+                if (kind == "version_mismatch")
+                {
+                    const auto currentVersion = jsonCurrentVersion(failureBody);
+                    agent_metadata_t metadata {};
+                    const bool haveOwnOffset = metadata_provider_get(&metadata) == 0;
+
+                    failureReason = "Manager reported a feed version mismatch (409) for this session";
+                    std::string separator = ": ";
+
+                    if (haveOwnOffset)
+                    {
+                        failureReason += separator + "agent's feed offset is " + std::to_string(metadata.vd_feed_offset);
+                        separator = ", ";
+                    }
+
+                    if (currentVersion)
+                    {
+                        failureReason += separator + "manager's is " + std::to_string(*currentVersion);
+                    }
+
+                    failureReason += "; it will be retried on the next sync cycle.";
+
+                    // Unconditional and safe regardless of haveOwnOffset: metadata_provider_get()
+                    // only allocates metadata.groups on success (matches every other call site in
+                    // this file, e.g. currentAgentId() above), and metadata_provider_free_metadata()
+                    // is itself a no-op on an already-null groups pointer.
+                    metadata_provider_free_metadata(&metadata);
+                }
+                else if (kind == "checksum_mismatch")
+                {
+                    failureReason = "Manager reported a checksum mismatch (409) for this session.";
+                }
+                else
+                {
+                    // "Checksum mismatch" for the non-feed fallback wording is a deliberate
+                    // simplification, not a literal description of the wire mechanism -- chosen for a
+                    // generic, module-agnostic term shared by FIM/SCA/agent-info alike.
+                    failureReason = isFeedBased
+                                    ? "Manager reported a feed version mismatch (409) for this session; it will be retried on the next sync cycle."
+                                    : "Manager reported a checksum mismatch (409) for this session.";
+                }
+
+                break;
+            }
 
         default:
             break;
@@ -59,16 +198,75 @@ static std::string determineSyncFailureReasonBasedOnSyncResult(SyncResult result
     return failureReason;
 }
 
-AgentSyncProtocol::AgentSyncProtocol(const std::string& moduleName, std::optional<std::string> dbPath, MQ_Functions mqFuncs, LoggerFunc logger, std::chrono::seconds syncEndDelay,
-                                     std::chrono::seconds timeout,
-                                     unsigned int retries, size_t maxEps, std::shared_ptr<IPersistentQueue> queue)
+std::atomic<size_t> AgentSyncProtocol::s_sessionMaxBytes {AgentSyncProtocol::FULLSESSION_MAX_BYTES};
+
+void AgentSyncProtocol::setSessionMaxBytes(size_t maxBytes)
+{
+    if (maxBytes > 0)
+    {
+        s_sessionMaxBytes.store(maxBytes);
+    }
+}
+
+std::atomic<size_t> AgentSyncProtocol::s_maxBlocksPerSync {AgentSyncProtocol::FULLSESSION_MAX_BLOCKS_PER_SYNC};
+
+void AgentSyncProtocol::setMaxBlocksPerSync(size_t maxBlocks)
+{
+    if (maxBlocks > 0)
+    {
+        s_maxBlocksPerSync.store(maxBlocks);
+    }
+}
+
+long AgentSyncProtocol::currentAgentId()
+{
+    agent_metadata_t metadata {};
+
+    if (metadata_provider_get(&metadata) != 0)
+    {
+        // No metadata published yet (agent-info not up, or agentd has not run
+        // w_agentd_populate_metadata()). "Unknown", not "changed".
+        return 0;
+    }
+
+    long id = 0;
+
+    // Ids are validated by OS_IsValidID() before client.keys is written: digits only, at most
+    // 8 characters, so the value always fits a long and strtol cannot overflow here. Parse
+    // defensively anyway -- anything that is not a plain number reads as unknown, never as a
+    // new identity. Zero-padding ("001") does not change which agent this is; what the manager
+    // receives in Start.agentid is the canonical spelling (see waitMetadataAndBuildStart()).
+    if (metadata.agent_id[0] != '\0')
+    {
+        char* end = nullptr;
+        errno = 0;
+        const long parsed = std::strtol(metadata.agent_id, &end, 10);
+
+        if (errno == 0 && end != metadata.agent_id && *end == '\0' && parsed > 0)
+        {
+            id = parsed;
+        }
+    }
+
+    metadata_provider_free_metadata(&metadata);
+
+    return id;
+}
+
+AgentSyncProtocol::AgentSyncProtocol(const std::string& moduleName, std::optional<std::string> dbPath, LoggerFunc logger,
+                                     std::shared_ptr<IPersistentQueue> queue,
+                                     std::shared_ptr<ISyncSessionTransport> syncTransport,
+                                     bool isFeedBased,
+                                     std::optional<std::size_t> flushBatchSize,
+                                     std::optional<std::chrono::milliseconds> flushInterval,
+                                     std::optional<int32_t> walAutocheckpointPages,
+                                     std::optional<int32_t> cacheSizeKiB)
     : m_moduleName(moduleName),
+      m_isFeedBased(isFeedBased),
       m_persistentQueue(nullptr), // Ensure initialized to nullptr
       m_logger(std::move(logger)),
-      m_syncEndDelay(syncEndDelay),
-      m_timeout(timeout),
-      m_retries(retries),
-      m_maxEps(maxEps)
+      m_sessionMaxBytes(s_sessionMaxBytes.load()),
+      m_maxBlocksPerSync(s_maxBlocksPerSync.load())
 {
     if (!m_logger)
     {
@@ -83,17 +281,17 @@ AgentSyncProtocol::AgentSyncProtocol(const std::string& moduleName, std::optiona
         }
         else if (dbPath.has_value())
         {
-            m_persistentQueue = std::make_shared<PersistentQueue>(dbPath.value(), m_logger);
+            m_persistentQueue = std::make_shared<PersistentQueue>(dbPath.value(), m_logger, nullptr, flushBatchSize, flushInterval, walAutocheckpointPages,
+                                                                  cacheSizeKiB);
         }
 
         // else: m_persistentQueue remains nullptr for in-memory-only operation
 
-        m_transport = std::make_unique<MQueueTransport>(moduleName, mqFuncs, m_logger);
-
-        if (!m_transport)
-        {
-            m_logger(LOG_ERROR_EXIT, "Failed to initialize transport.");
-        }
+        // Sessions go over the STREAM socket instead of the DGRAM queue, which is
+        // what removes the 64 KB bound that forced them to be chunked.
+        m_syncTransport = syncTransport
+                          ? std::move(syncTransport)
+                          : std::make_shared<SyncSocketTransport>(SYNCQUEUE, moduleName, m_logger);
     }
     // LCOV_EXCL_START
     catch (const std::exception& ex)
@@ -128,49 +326,38 @@ void AgentSyncProtocol::persistDifference(const std::string& id,
     }
 }
 
-void AgentSyncProtocol::persistDifferenceInMemory(const std::string& id,
-                                                  Operation operation,
-                                                  const std::string& index,
-                                                  const std::string& data,
-                                                  uint64_t version)
-{
-    try
-    {
-        PersistedData persistedData;
-        persistedData.seq = 0;  // Will be assigned during synchronization
-        persistedData.id = id;
-        persistedData.index = index;
-        persistedData.data = data;
-        persistedData.operation = operation;
-        persistedData.version = version;
-
-        m_inMemoryData.push_back(std::move(persistedData));
-    }
-    // LCOV_EXCL_START
-    catch (const std::exception& e)
-    {
-        m_logger(LOG_ERROR, std::string("Failed to persist item in memory: ") + e.what());
-    }
-
-    // LCOV_EXCL_STOP
-}
-
 SyncModuleResult AgentSyncProtocol::synchronizeModule(Mode mode, Option option)
 {
     // Validate synchronization mode
-    if (mode != Mode::FULL && mode != Mode::DELTA)
+    if (mode != Mode::DELTA)
     {
         m_logger(LOG_ERROR, "Invalid synchronization mode: " + std::to_string(static_cast<int>(mode)));
         return {false, {}};
     }
 
-    if (!m_transport->checkStatus())
+    if (!m_syncTransport->checkStatus())
     {
+        // Single read, reused below: trackLocalTransportFailure() must see the same "stopped" this
+        // result reports, or a stop() landing between two separate shouldStop() calls could leave
+        // the two disagreeing (see trackLocalTransportFailure()'s doc).
+        const bool stopped = shouldStop();
+
         // Propagate the reason so the calling module emits a single, informative message at the
         // right level (WARNING on a real failure, INFO "aborted" during shutdown). The transport
         // itself only logs the low-level detail at debug.
-        return {false, "Failed to open the local message queue.", shouldStop()};
+        //
+        // Reported as localTransportUnavailable, not managerNotReady: nothing was sent, so this
+        // says nothing about the manager. It shares the same restart-hiccup-vs-lasting-problem
+        // shape (the module started before wazuh-agentd's https_client finished binding
+        // queue/sockets/queue-sync), but on its own dedicated streak: this never reaches the
+        // handshake, and m_consecutiveSyncFailures is reserved for outcomes that do (see its doc).
+        return {false, "Failed to reach the sync intake socket.", stopped, false,
+                trackLocalTransportFailure(stopped), false, true};
     }
+
+    // Reaching past the check above means the local transport is currently available; whatever
+    // streak of failures to reach it was building has ended.
+    m_consecutiveLocalTransportFailures.store(0, std::memory_order_relaxed);
 
     // Guard against concurrent calls. The timer thread and the AsyncFlushController
     // background thread may both call this method on the same instance. When a sync is
@@ -181,7 +368,10 @@ SyncModuleResult AgentSyncProtocol::synchronizeModule(Mode mode, Option option)
     if (!m_syncInProgress.compare_exchange_strong(expected, true))
     {
         m_logger(LOG_DEBUG, "Synchronization already in progress, skipping concurrent request");
-        return {true, {}};
+        SyncModuleResult skipped;
+        skipped.success = true;
+        skipped.sessionSkipped = true;
+        return skipped;
     }
 
     struct SyncInProgressGuard
@@ -195,141 +385,178 @@ SyncModuleResult AgentSyncProtocol::synchronizeModule(Mode mode, Option option)
 
     clearSyncState();
 
-    std::vector<PersistedData> dataToSync;
+    return synchronizeDeltaByBlocks(option);
+}
 
-    if (mode == Mode::FULL)
+bool AgentSyncProtocol::isUncappedSyncOption(Option option) const
+{
+    return option == Option::VDFIRST || option == Option::VDSYNC;
+}
+
+SyncModuleResult AgentSyncProtocol::synchronizeDeltaByBlocks(Option option)
+{
+    try
     {
-        // For FULL mode, use in-memory data for recovery scenarios
-        dataToSync = m_inMemoryData;
+        if (!m_persistentQueue)
+        {
+            throw std::runtime_error("DELTA mode requires a persistent queue. Initialize AgentSyncProtocol with a valid dbPath.");
+        }
     }
-    else
+    catch (const std::exception& e)
     {
-        // For DELTA mode, use traditional database persistence
+        const std::string reason = std::string("Failed to initialize DELTA sync: ") + e.what();
+        m_logger(LOG_ERROR, reason);
+        return {false, {}};
+    }
+
+    const bool uncapped = isUncappedSyncOption(option);
+    const size_t fetchMaxBytes =
+        uncapped
+        ? 0
+        : (m_sessionMaxBytes > FULLSESSION_PREFILTER_GRACE_BYTES
+           ? m_sessionMaxBytes - FULLSESSION_PREFILTER_GRACE_BYTES
+           : m_sessionMaxBytes);
+    bool success = true;
+    bool sentAny = false;
+    size_t blocksSent = 0;
+
+    while (!shouldStop() && blocksSent < m_maxBlocksPerSync)
+    {
+        std::vector<PersistedData> dataToSync;
+
         try
         {
-            if (!m_persistentQueue)
-            {
-                throw std::runtime_error("DELTA mode requires a persistent queue. Initialize AgentSyncProtocol with a valid dbPath.");
-            }
-
-            dataToSync = m_persistentQueue->fetchAndMarkForSync();
+            dataToSync = m_persistentQueue->fetchAndMarkForSync(fetchMaxBytes);
         }
         catch (const std::exception& e)
         {
             const std::string reason = std::string("Failed to fetch items for sync: ") + e.what();
             m_logger(LOG_ERROR, reason);
-            return {false, {}};
+            success = false;
+            break;
         }
-    }
 
-    if (dataToSync.empty())
-    {
-        const std::string modeStr = (mode == Mode::FULL) ? "FULL" : "DELTA";
-        m_logger(LOG_DEBUG, "No items to synchronize in " + modeStr + " mode");
-        return {true, {}};
-    }
-
-    for (size_t i = 0; i < dataToSync.size(); ++i)
-    {
-        dataToSync[i].seq = i;
-    }
-
-    // Separate DataValue and DataContext items
-    std::vector<PersistedData> dataValueItems;
-    std::vector<PersistedData> dataContextItems;
-
-    for (const auto& item : dataToSync)
-    {
-        if (item.is_data_context)
+        if (dataToSync.empty())
         {
-            dataContextItems.push_back(item);
-        }
-        else
-        {
-            dataValueItems.push_back(item);
-        }
-    }
-
-    // Extract unique indices from dataToSync
-    std::set<std::string> uniqueIndicesSet;
-
-    for (const auto& item : dataValueItems)
-    {
-        uniqueIndicesSet.insert(item.index);
-    }
-
-    std::vector<std::string> uniqueIndices(uniqueIndicesSet.begin(), uniqueIndicesSet.end());
-
-    bool success = false;
-
-    if (sendStartAndWaitAck(mode, dataToSync.size(), uniqueIndices, option))
-    {
-        // Send DataValue messages first
-        if (sendDataMessages(m_syncState.session, dataValueItems))
-        {
-            // Then send DataContext messages if any exist
-            bool dataContextSuccess = true;
-
-            if (!dataContextItems.empty())
+            if (!sentAny)
             {
-                dataContextSuccess = sendDataContextMessages(m_syncState.session, dataContextItems);
+                m_logger(LOG_DEBUG, "No items to synchronize in DELTA mode");
             }
 
-            if (dataContextSuccess && sendEndAndWaitAck(m_syncState.session, dataToSync))
-            {
-                success = true;
-            }
+            break;
         }
-    }
 
-    try
-    {
-        if (success)
+        for (size_t i = 0; i < dataToSync.size(); ++i)
         {
-            m_logger(LOG_DEBUG_VERBOSE, "Synchronization completed successfully.");
+            dataToSync[i].seq = i;
+        }
 
-            if (mode == Mode::FULL)
+        std::vector<PersistedData> dataValueItems;
+        std::vector<PersistedData> dataContextItems;
+        dataValueItems.reserve(dataToSync.size());
+        dataContextItems.reserve(dataToSync.size());
+
+        for (auto& item : dataToSync)
+        {
+            if (item.is_data_context)
             {
-                // For FULL mode, clear the in-memory data after successful sync
-                m_inMemoryData.clear();
+                dataContextItems.push_back(std::move(item));
             }
             else
             {
-                // No need to check m_persistentQueue for nullptr here as it was validated earlier
-                // For DELTA mode, clear database synced items
+                dataValueItems.push_back(std::move(item));
+            }
+        }
+
+        std::set<std::string> uniqueIndicesSet;
+
+        for (const auto& item : dataValueItems)
+        {
+            uniqueIndicesSet.insert(item.index);
+        }
+
+        SessionContent content;
+        content.mode = Mode::DELTA;
+        content.indices.assign(uniqueIndicesSet.begin(), uniqueIndicesSet.end());
+        content.option = option;
+        content.dataValues = std::move(dataValueItems);
+        content.dataContexts = std::move(dataContextItems);
+
+        success = runSession(content);
+
+        try
+        {
+            if (success)
+            {
+                sentAny = true;
+                ++blocksSent;
                 m_persistentQueue->clearSyncedItems();
             }
-        }
-        else
-        {
-            if (mode == Mode::FULL)
-            {
-                m_inMemoryData.clear();
-            }
             else
             {
-                // No need to check m_persistentQueue for nullptr here as it was validated earlier
                 m_persistentQueue->resetSyncingItems();
+                break;
             }
         }
-    }
-    catch (const std::exception& e)
-    {
-        m_logger(LOG_ERROR, std::string("Failed to finalize sync state: ") + e.what());
+        catch (const std::exception& e)
+        {
+            m_logger(LOG_ERROR, std::string("Failed to finalize DELTA sync block: ") + e.what());
+
+            // The upload succeeded but the post-sync DB update failed; rows remain in SYNCING.
+            // Reset them back to PENDING so they are retried on the next cycle.
+            try
+            {
+                m_persistentQueue->resetSyncingItems();
+            }
+            catch (...) {}
+
+            success = false;
+            break;
+        }
     }
 
-    std::string failureReason = determineSyncFailureReasonBasedOnSyncResult(m_syncState.lastSyncResult);
-    // Report whether a stop was requested so the caller can demote an expected
-    // shutdown-time failure from WARNING to INFO/DEBUG.
-    // (shouldStop() reads m_stopRequested, which clearSyncState() does not touch.)
+    if (shouldStop() && !sentAny)
+    {
+        success = false;
+    }
+
+    std::string failureReason;
+    bool managerNotReady = false;
+    bool awaitingPrerequisite = false;
+    bool feedNotReady = false;
+    {
+        // These fields are also written by applyHttpResult() on the response
+        // thread while phase stays WaitingResponse (cleared only by
+        // clearSyncState() below), so reading them without the lock races
+        // against a late/duplicate HCRESULT for this session. (CID 562615)
+        std::lock_guard<std::mutex> lock(m_syncState.mtx);
+        failureReason = determineSyncFailureReasonBasedOnSyncResult(m_syncState.lastSyncResult, m_isFeedBased,
+                                                                    m_syncState.lastSyncFailureBody);
+        managerNotReady = m_syncState.lastSyncManagerNotReady;
+        awaitingPrerequisite = m_syncState.lastSyncAwaitingPrerequisite;
+        feedNotReady = m_syncState.lastSyncResult == SyncResult::FEED_NOT_READY;
+    }
     const bool stopped = shouldStop();
-    const bool managerNotReady = m_syncState.lastSyncManagerNotReady;
-    const unsigned int consecutiveFailures = trackSyncOutcome(success, stopped);
+    const unsigned int consecutiveFailures = trackSyncOutcome(success, stopped || feedNotReady);
     clearSyncState();
-    return {success, std::move(failureReason), stopped, managerNotReady, consecutiveFailures};
+    // Designated on purpose: this struct gains fields from more than one direction, they are all
+    // bool, and a positional list binds by position -- a new field landing between two of these
+    // would silently take another's value without a warning.
+    return {.success = success,
+            .failureReason = std::move(failureReason),
+            .stopped = stopped,
+            .managerNotReady = managerNotReady,
+            .consecutiveFailures = consecutiveFailures,
+            .awaitingPrerequisite = awaitingPrerequisite,
+            .localTransportUnavailable = false,
+            .sentAnything = sentAny,
+            .feedNotReady = feedNotReady,
+            // A VD sync fetches the whole queue in its first block, so reaching the limit
+            // leaves nothing behind.
+            .reachedBlockLimit = !uncapped && success && blocksSent >= m_maxBlocksPerSync};
 }
 
-unsigned int AgentSyncProtocol::trackSyncOutcome(bool success, bool stopped)
+unsigned int AgentSyncProtocol::trackSyncOutcome(bool success, bool expectedFailure)
 {
     if (success)
     {
@@ -337,9 +564,12 @@ unsigned int AgentSyncProtocol::trackSyncOutcome(bool success, bool stopped)
         return 0;
     }
 
-    // A sync aborted because the module is stopping says nothing about the manager, so it must not
-    // count towards the streak: the module is torn down on purpose and will start over on restart.
-    if (stopped)
+    // An expected failure must not count towards the streak. A sync aborted because the module is
+    // stopping says nothing about the manager: the module is torn down on purpose and will start
+    // over on restart. The manager's vulnerability feed still loading is a normal state of a new
+    // manager that lasts several cycles; counting it would push the first different failure after
+    // it (the 409 the first session after the load gets) straight past the tolerance.
+    if (expectedFailure)
     {
         return m_consecutiveSyncFailures.load(std::memory_order_relaxed);
     }
@@ -347,66 +577,260 @@ unsigned int AgentSyncProtocol::trackSyncOutcome(bool success, bool stopped)
     return m_consecutiveSyncFailures.fetch_add(1, std::memory_order_relaxed) + 1;
 }
 
-bool AgentSyncProtocol::requiresFullSync(const std::string& index,
-                                         const std::string& checksum)
+unsigned int AgentSyncProtocol::trackLocalTransportFailure(bool stopped)
 {
-    if (!m_transport->checkStatus())
+    // Takes stopped as an already-computed parameter, mirroring trackSyncOutcome(): a stop in
+    // progress says nothing about the local transport itself, so it must not count towards this
+    // streak either. Reading shouldStop() again here (instead of reusing the caller's read) would
+    // race the single m_stopRequested load against a concurrent stop() -- the caller's "stopped"
+    // field and this streak could then disagree on whether a stop was in flight.
+    if (stopped)
     {
-        return false; // Return false as this is not a checksum error from manager
+        return m_consecutiveLocalTransportFailures.load(std::memory_order_relaxed);
     }
 
-    clearSyncState();
+    return m_consecutiveLocalTransportFailures.fetch_add(1, std::memory_order_relaxed) + 1;
+}
 
-    // Step 1: Send Start message with mode ModuleCheck
-    std::vector<std::string> indices = {index};
-
-    if (!sendStartAndWaitAck(Mode::CHECK, 0, indices))
+IntegrityCheckResult AgentSyncProtocol::requiresFullSync(const std::string& index,
+                                                         const std::string& checksum)
+{
+    if (!m_syncTransport->checkStatus())
     {
-        m_logger(LOG_DEBUG, "Failed to send Start message for integrity check");
-        clearSyncState();
-        return false; // Return false as this is not a checksum error from manager
+        // Nothing was sent, so this says nothing about the checksum or the manager.
+        m_logger(LOG_DEBUG, "Module integrity check not performed for index: " + index +
+                 " - sync intake socket unreachable");
+        return {.status = IntegrityCheckStatus::NOT_CHECKED,
+                .failureReason = "Failed to reach the sync intake socket.",
+                .stopped = shouldStop(),
+                .managerNotReady = false,
+                .localTransportUnavailable = true,
+                .mismatchUnconfirmed = false};
     }
 
-    // Step 2: Send ChecksumModule message
-    if (!sendChecksumMessage(m_syncState.session, index, checksum))
+#ifdef WAZUH_UNIT_TESTING
+    constexpr auto CHECKSUM_RETRY_DELAY = std::chrono::milliseconds(50);
+#else
+    // The indexer may not have caught up with a recent bulk write yet, so a single
+    // 409 isn't trusted as a genuine mismatch on its own -- see
+    // CHECKSUM_MISMATCH_MAX_ATTEMPTS's doc comment for why this budget exists.
+    constexpr auto CHECKSUM_RETRY_DELAY = std::chrono::seconds(10);
+#endif
+
+    // Mismatches reported before a restart still count toward the budget.
+    unsigned int firstAttempt = 1;
+
+    if (const auto progress = loadMismatchProgress(index))
     {
-        m_logger(LOG_DEBUG, "Failed to send ChecksumModule message");
-        clearSyncState();
-        return false; // Return false as this is not a checksum error from manager
+        firstAttempt = progress->mismatches + 1;
+        m_logger(LOG_DEBUG, "Resuming checksum mismatch confirmation for index: " + index + " at attempt " +
+                 std::to_string(firstAttempt) + "/" + std::to_string(CHECKSUM_MISMATCH_MAX_ATTEMPTS));
+
+        const std::chrono::milliseconds elapsed {currentTimeMs() - progress->lastMismatchMs};
+
+        if (elapsed < CHECKSUM_RETRY_DELAY)
+        {
+            std::unique_lock<std::mutex> lock(m_syncState.mtx);
+            m_syncState.cv.waitFor(lock, CHECKSUM_RETRY_DELAY - elapsed, [this] { return shouldStop(); });
+        }
     }
 
-    m_logger(LOG_DEBUG, "ChecksumModule message sent for index: " + index);
-
-    // Step 3: Send End message and wait for EndAck
-    std::vector<PersistedData> emptyData; // No data to send for integrity check
-
-    if (sendEndAndWaitAck(m_syncState.session, emptyData))
+    for (unsigned int attempt = firstAttempt; attempt <= CHECKSUM_MISMATCH_MAX_ATTEMPTS; ++attempt)
     {
-        m_logger(LOG_DEBUG, "Module integrity check completed successfully for index: " + index);
+        // Every attempt past the first one is only made after a 409, so stopping now leaves
+        // that mismatch unconfirmed.
+        const bool mismatchPending = attempt > 1;
+
+        if (shouldStop())
+        {
+            m_logger(LOG_DEBUG, "Module integrity check for index: " + index + " stopped (attempt " +
+                     std::to_string(attempt) + "/" + std::to_string(CHECKSUM_MISMATCH_MAX_ATTEMPTS) + ")");
+            return {.status = IntegrityCheckStatus::NOT_CHECKED,
+                    .failureReason = "Module is stopping.",
+                    .stopped = true,
+                    .managerNotReady = false,
+                    .localTransportUnavailable = false,
+                    .mismatchUnconfirmed = mismatchPending};
+        }
+
         clearSyncState();
-        return false; // Integrity is valid, no sync required
+
+        // The integrity check is Start + ChecksumModule, now one message.
+        SessionContent content;
+        content.mode = Mode::CHECK;
+        content.indices = {index};
+        content.checksums = {{index, checksum}};
+
+        if (runSession(content))
+        {
+            m_logger(LOG_DEBUG, "Module integrity check completed successfully for index: " + index +
+                     " (attempt " + std::to_string(attempt) + "/" +
+                     std::to_string(CHECKSUM_MISMATCH_MAX_ATTEMPTS) + ")");
+            clearSyncState();
+            clearMismatchProgress(index);
+            return {.status = IntegrityCheckStatus::VALID,
+                    .failureReason = {},
+                    .stopped = false,
+                    .managerNotReady = false,
+                    .localTransportUnavailable = false,
+                    .mismatchUnconfirmed = false};
+        }
+
+        // Only spend the retry budget on an explicit checksum mismatch (409). Any other
+        // failure (communication error, manager offline, timeout, stop) ends the check as
+        // NOT_CHECKED right away -- it says nothing about whether the checksum actually matches.
+        bool isChecksumMismatch = false;
+        std::string failureReason;
+        bool managerNotReady = false;
+        {
+            // Locked for the same reason as synchronizeDeltaByBlocks/
+            // synchronizeMetadataOrGroups above: phase is still WaitingResponse
+            // until clearSyncState() below, so a late response can still write
+            // these fields concurrently. (CID 562605)
+            std::lock_guard<std::mutex> lock(m_syncState.mtx);
+            isChecksumMismatch = (m_syncState.lastSyncResult == SyncResult::CHECKSUM_ERROR);
+
+            if (!isChecksumMismatch)
+            {
+                failureReason = determineSyncFailureReasonBasedOnSyncResult(m_syncState.lastSyncResult, m_isFeedBased,
+                                                                            m_syncState.lastSyncFailureBody);
+                managerNotReady = m_syncState.lastSyncManagerNotReady;
+            }
+        }
+        clearSyncState();
+
+        if (!isChecksumMismatch)
+        {
+            // A session ended by stop() fails like any other; report it as the stop it is.
+            const bool stopped = shouldStop();
+
+            if (stopped)
+            {
+                failureReason = "Module is stopping.";
+            }
+            else if (failureReason.empty())
+            {
+                failureReason = "Integrity check session did not complete.";
+            }
+
+            m_logger(LOG_DEBUG, "Module integrity check not completed for index: " + index + " (attempt " +
+                     std::to_string(attempt) + "/" + std::to_string(CHECKSUM_MISMATCH_MAX_ATTEMPTS) + "): " +
+                     failureReason);
+            return {.status = IntegrityCheckStatus::NOT_CHECKED,
+                    .failureReason = std::move(failureReason),
+                    .stopped = stopped,
+                    .managerNotReady = !stopped && managerNotReady,
+                    .localTransportUnavailable = false,
+                    .mismatchUnconfirmed = mismatchPending};
+        }
+
+        if (attempt < CHECKSUM_MISMATCH_MAX_ATTEMPTS)
+        {
+            m_logger(LOG_DEBUG, "Checksum mismatch reported by manager for index: " + index +
+                     " (attempt " + std::to_string(attempt) + "/" +
+                     std::to_string(CHECKSUM_MISMATCH_MAX_ATTEMPTS) +
+                     "); the indexer may not have caught up with a recent write yet, retrying.");
+
+            storeMismatchProgress(index, attempt);
+
+            std::unique_lock<std::mutex> lock(m_syncState.mtx);
+            m_syncState.cv.waitFor(lock, CHECKSUM_RETRY_DELAY, [this] { return shouldStop(); });
+        }
+        else
+        {
+            m_logger(LOG_DEBUG, "Checksum validation failed for index: " + index + " after " +
+                     std::to_string(CHECKSUM_MISMATCH_MAX_ATTEMPTS) +
+                     " attempts - full sync required");
+
+            // Kept until the index is cleaned, so a recovery cut short is retried after one more
+            // 409, with the TTL counted from this one.
+            storeMismatchProgress(index, CHECKSUM_MISMATCH_MAX_ATTEMPTS - 1);
+        }
     }
-    else
+
+    return {.status = IntegrityCheckStatus::MISMATCH,
+            .failureReason = {},
+            .stopped = false,
+            .managerNotReady = false,
+            .localTransportUnavailable = false,
+            .mismatchUnconfirmed = false};
+}
+
+std::optional<IntegrityProgress> AgentSyncProtocol::loadMismatchProgress(const std::string& index)
+{
+    if (!m_persistentQueue)
     {
-        // Only return true if manager explicitly reported Status=Error (CHECKSUM_ERROR)
-        // All other errors (communication, timeout, etc.) should return false
-        bool result = (m_syncState.lastSyncResult == SyncResult::CHECKSUM_ERROR);
+        return std::nullopt;
+    }
 
-        std::string message =
-            (m_syncState.lastSyncResult == SyncResult::CHECKSUM_ERROR)
-            ? "Checksum validation failed, full sync required"
-            : "Manager is offline";
+    try
+    {
+        const auto progress = m_persistentQueue->getIntegrityProgress(index);
 
-        m_logger(LOG_DEBUG, "Module integrity check failed for index: " + index + " - " + message);
+        if (!progress)
+        {
+            return std::nullopt;
+        }
 
-        clearSyncState();
-        return result;
+        // A negative age means the clock moved back, so the age cannot be trusted either.
+        const std::chrono::milliseconds age {currentTimeMs() - progress->lastMismatchMs};
+
+        if (progress->mismatches == 0 || progress->mismatches >= CHECKSUM_MISMATCH_MAX_ATTEMPTS ||
+                age.count() < 0 || age > CHECKSUM_MISMATCH_PROGRESS_TTL)
+        {
+            clearMismatchProgress(index);
+            return std::nullopt;
+        }
+
+        return progress;
+    }
+    catch (const std::exception& ex)
+    {
+        m_logger(LOG_WARNING, "Failed to read the checksum mismatch progress for index: " + index + ": " +
+                 ex.what());
+        return std::nullopt;
     }
 }
 
-void AgentSyncProtocol::clearInMemoryData()
+void AgentSyncProtocol::storeMismatchProgress(const std::string& index, unsigned int mismatches)
 {
-    m_inMemoryData.clear();
+    if (!m_persistentQueue)
+    {
+        return;
+    }
+
+    try
+    {
+        m_persistentQueue->setIntegrityProgress(index, {.mismatches = mismatches, .lastMismatchMs = currentTimeMs()});
+    }
+    catch (const std::exception& ex)
+    {
+        m_logger(LOG_WARNING, "Failed to store the checksum mismatch progress for index: " + index + ": " +
+                 ex.what());
+    }
+}
+
+void AgentSyncProtocol::clearIntegrityProgress(const std::string& index)
+{
+    clearMismatchProgress(index);
+}
+
+void AgentSyncProtocol::clearMismatchProgress(const std::string& index)
+{
+    if (!m_persistentQueue)
+    {
+        return;
+    }
+
+    try
+    {
+        m_persistentQueue->clearIntegrityProgress(index);
+    }
+    catch (const std::exception& ex)
+    {
+        m_logger(LOG_WARNING, "Failed to clear the checksum mismatch progress for index: " + index + ": " +
+                 ex.what());
+    }
 }
 
 SyncModuleResult AgentSyncProtocol::synchronizeMetadataOrGroups(Mode mode,
@@ -421,31 +845,41 @@ SyncModuleResult AgentSyncProtocol::synchronizeMetadataOrGroups(Mode mode,
         return {false, {}};
     }
 
-    if (!m_transport->checkStatus())
+    if (!m_syncTransport->checkStatus())
     {
+        // Single read, reused below: trackLocalTransportFailure() must see the same "stopped" this
+        // result reports, or a stop() landing between two separate shouldStop() calls could leave
+        // the two disagreeing (see trackLocalTransportFailure()'s doc).
+        const bool stopped = shouldStop();
+
         // Propagate the reason so the calling module emits a single, informative message at the
         // right level (WARNING on a real failure, INFO "aborted" during shutdown). The transport
         // itself only logs the low-level detail at debug.
-        return {false, "Failed to open the local message queue.", shouldStop()};
+        //
+        // Reported as localTransportUnavailable, not managerNotReady: nothing was sent, so this
+        // says nothing about the manager. It shares the same restart-hiccup-vs-lasting-problem
+        // shape (the module started before wazuh-agentd's https_client finished binding
+        // queue/sockets/queue-sync), but on its own dedicated streak: this never reaches the
+        // handshake, and m_consecutiveSyncFailures is reserved for outcomes that do (see its doc).
+        return {false, "Failed to reach the sync intake socket.", stopped, false,
+                trackLocalTransportFailure(stopped), false, true};
     }
+
+    // Reaching past the check above means the local transport is currently available; whatever
+    // streak of failures to reach it was building has ended.
+    m_consecutiveLocalTransportFailures.store(0, std::memory_order_relaxed);
 
     clearSyncState();
 
-    // For metadata and group modes, we don't send any data items
-    // We only send Start (with Size=0 and the indices array) and End messages
+    // Metadata and group modes carry no data items: one message with only the Start
+    // (Size=0 and the indices array).
     bool success = false;
 
-    // Step 1: Send Start message and wait for StartAck
-    if (sendStartAndWaitAck(mode, 0, indices, Option::SYNC, globalVersion))
-    {
-        // Step 2: Send End message and wait for EndAck (no Data messages)
-        std::vector<PersistedData> emptyData;
-
-        if (sendEndAndWaitAck(m_syncState.session, emptyData))
-        {
-            success = true;
-        }
-    }
+    SessionContent content;
+    content.mode = mode;
+    content.indices = indices;
+    content.globalVersion = globalVersion;
+    success = runSession(content);
 
     if (success)
     {
@@ -461,30 +895,71 @@ SyncModuleResult AgentSyncProtocol::synchronizeMetadataOrGroups(Mode mode,
         m_logger(LOG_DEBUG, "Synchronization failed for metadata/groups mode");
     }
 
-    std::string failureReason = determineSyncFailureReasonBasedOnSyncResult(m_syncState.lastSyncResult);
+    std::string failureReason;
+    bool managerNotReady = false;
+    bool awaitingPrerequisite = false;
+    {
+        // Same unlocked-read race as synchronizeDeltaByBlocks(); see the
+        // comment there. (CID 562619)
+        std::lock_guard<std::mutex> lock(m_syncState.mtx);
+        failureReason = determineSyncFailureReasonBasedOnSyncResult(m_syncState.lastSyncResult, m_isFeedBased,
+                                                                    m_syncState.lastSyncFailureBody);
+        managerNotReady = m_syncState.lastSyncManagerNotReady;
+        awaitingPrerequisite = m_syncState.lastSyncAwaitingPrerequisite;
+    }
     // Report whether a stop was requested so the caller can demote an expected
     // shutdown-time failure from WARNING to INFO/DEBUG.
     // (shouldStop() reads m_stopRequested, which clearSyncState() does not touch.)
     const bool stopped = shouldStop();
-    const bool managerNotReady = m_syncState.lastSyncManagerNotReady;
     const unsigned int consecutiveFailures = trackSyncOutcome(success, stopped);
     clearSyncState();
-    return {success, std::move(failureReason), stopped, managerNotReady, consecutiveFailures};
+    return {.success = success,
+            .failureReason = std::move(failureReason),
+            .stopped = stopped,
+            .managerNotReady = managerNotReady,
+            .consecutiveFailures = consecutiveFailures,
+            .awaitingPrerequisite = awaitingPrerequisite,
+            .localTransportUnavailable = false};
 }
 
-bool AgentSyncProtocol::notifyDataClean(const std::vector<std::string>& indices,
-                                        Option option)
+SyncModuleResult AgentSyncProtocol::notifyDataClean(const std::vector<std::string>& indices,
+                                                    Option option,
+                                                    bool trackConsecutiveFailures)
 {
     if (indices.empty())
     {
         m_logger(LOG_ERROR, "Cannot notify data clean with empty indices vector");
-        return false;
+        return {false, "Cannot notify data clean with empty indices vector"};
     }
 
-    if (!m_transport->checkStatus())
+    if (!m_syncTransport->checkStatus())
     {
-        return false;
+        // Single read, reused below: trackLocalTransportFailure() must see the same "stopped" this
+        // result reports, or a stop() landing between two separate shouldStop() calls could leave
+        // the two disagreeing (see trackLocalTransportFailure()'s doc).
+        const bool stopped = shouldStop();
+
+        // Propagate the reason so the calling module emits a single, informative message at the
+        // right level (WARNING on a real failure, INFO "aborted" during shutdown). The transport
+        // itself only logs the low-level detail at debug.
+        //
+        // Reported as localTransportUnavailable, not managerNotReady: nothing was sent, so this
+        // says nothing about the manager. Same shape as synchronizeModule()'s equivalent branch.
+        //
+        // Gated by trackConsecutiveFailures for the same reason trackSyncOutcome() is below: unlike
+        // synchronizeModule()/synchronizeMetadataOrGroups() (always a periodic-cycle call, so their
+        // own trackLocalTransportFailure() calls stay unconditional), notifyDataClean() also has ad
+        // hoc callers whose retries are not part of that cycle and would otherwise pump up the same
+        // shared streak faster than the cycle itself fails, causing it to falsely read as past
+        // tolerance on its very next attempt.
+        const unsigned int localTransportFailures = trackConsecutiveFailures ? trackLocalTransportFailure(stopped) : 0;
+        return {false, "Failed to reach the sync intake socket.", stopped, false,
+                localTransportFailures, false, true};
     }
+
+    // Reaching past the check above means the local transport is currently available; whatever
+    // streak of failures to reach it was building has ended.
+    m_consecutiveLocalTransportFailures.store(0, std::memory_order_relaxed);
 
     clearSyncState();
 
@@ -502,21 +977,12 @@ bool AgentSyncProtocol::notifyDataClean(const std::vector<std::string>& indices,
         dataToSync.push_back(std::move(item));
     }
 
-    bool success = false;
-
-    // Step 1: Send Start message with the indices and size
-    if (sendStartAndWaitAck(Mode::DELTA, dataToSync.size(), indices, option))
-    {
-        // Step 2: Send DataClean message for each index
-        if (sendDataCleanMessages(m_syncState.session, dataToSync))
-        {
-            // Step 3: Send End message and wait for EndAck
-            if (sendEndAndWaitAck(m_syncState.session, dataToSync))
-            {
-                success = true;
-            }
-        }
-    }
+    SessionContent content;
+    content.mode = Mode::DELTA;
+    content.indices = indices;
+    content.option = option;
+    content.dataCleans = std::move(dataToSync);
+    bool success = runSession(content);
 
     try
     {
@@ -533,6 +999,7 @@ bool AgentSyncProtocol::notifyDataClean(const std::vector<std::string>& indices,
             for (const auto& index : indices)
             {
                 m_persistentQueue->clearItemsByIndex(index);
+                clearMismatchProgress(index);
             }
         }
         else
@@ -546,15 +1013,37 @@ bool AgentSyncProtocol::notifyDataClean(const std::vector<std::string>& indices,
         success = false;
     }
 
+    std::string failureReason;
+    bool managerNotReady = false;
+    bool awaitingPrerequisite = false;
+    {
+        // Same unlocked-read race as synchronizeModule(); see the comment there. (CID 562619)
+        std::lock_guard<std::mutex> lock(m_syncState.mtx);
+        failureReason = determineSyncFailureReasonBasedOnSyncResult(m_syncState.lastSyncResult, m_isFeedBased,
+                                                                    m_syncState.lastSyncFailureBody);
+        managerNotReady = m_syncState.lastSyncManagerNotReady;
+        awaitingPrerequisite = m_syncState.lastSyncAwaitingPrerequisite;
+    }
+    // Report whether a stop was requested so the caller can demote an expected
+    // shutdown-time failure from WARNING to INFO/DEBUG.
+    // (shouldStop() reads m_stopRequested, which clearSyncState() does not touch.)
+    const bool stopped = shouldStop();
+    // Only feed the shared consecutive-failure streak when the caller opted in: unlike
+    // synchronizeModule(), notifyDataClean() has ad hoc callers (policy-removal cleanup, the
+    // public C-facing wrapper) whose retries are not part of the periodic sync cycle and would
+    // otherwise skew the tolerance window synchronizeModule() relies on for its own log-level
+    // decision. (#38579)
+    const unsigned int consecutiveFailures = trackConsecutiveFailures ? trackSyncOutcome(success, stopped) : 0;
     clearSyncState();
-    return success;
+    return {success, std::move(failureReason), stopped, managerNotReady, consecutiveFailures, awaitingPrerequisite};
 }
 
-bool AgentSyncProtocol::sendStartAndWaitAck(Mode mode,
-                                            size_t dataSize,
-                                            const std::vector<std::string>& uniqueIndices,
-                                            Option option,
-                                            std::optional<uint64_t> globalVersion)
+flatbuffers::Offset<Wazuh::SyncSchema::Start> AgentSyncProtocol::waitMetadataAndBuildStart(
+    flatbuffers::FlatBufferBuilder& builder,
+    Mode mode,
+    const std::vector<std::string>& uniqueIndices,
+    Option option,
+    std::optional<uint64_t> globalVersion)
 {
     // Declare metadata variables outside try block for proper cleanup in catch
     agent_metadata_t metadata{};
@@ -562,8 +1051,6 @@ bool AgentSyncProtocol::sendStartAndWaitAck(Mode mode,
 
     try
     {
-        flatbuffers::FlatBufferBuilder builder;
-
         // Create module name string
         auto module = builder.CreateString(m_moduleName);
 
@@ -579,7 +1066,7 @@ bool AgentSyncProtocol::sendStartAndWaitAck(Mode mode,
             {
                 if (m_stopRequested.load(std::memory_order_acquire))
                 {
-                    return false;
+                    return 0;
                 }
 
                 if (!logged)
@@ -589,7 +1076,7 @@ bool AgentSyncProtocol::sendStartAndWaitAck(Mode mode,
                     logged = true;
                 }
 
-                m_syncState.cv.wait_for(lock, std::chrono::seconds(1));
+                m_syncState.cv.waitFor(lock, std::chrono::seconds(1));
             }
         }
 
@@ -606,16 +1093,31 @@ bool AgentSyncProtocol::sendStartAndWaitAck(Mode mode,
         else
         {
             m_logger(LOG_DEBUG, "No groups available in metadata. Waiting for the server to synchronize the groups. Cannot proceed with synchronization.");
-            m_syncState.lastSyncResult = SyncResult::NO_GROUPS_ERROR;
+            {
+                // Unlocked writes here would race applyHttpResult() on the
+                // response thread, which can still write these same fields
+                // while phase is WaitingResponse. (CID 562608)
+                std::lock_guard<std::mutex> lock(m_syncState.mtx);
+                m_syncState.lastSyncResult = SyncResult::NO_GROUPS_ERROR;
+                m_syncState.lastSyncAwaitingPrerequisite = true;
+            }
 
             if (has_metadata)
             {
                 metadata_provider_free_metadata(&metadata);
             }
 
-            return false;
+            return 0;
         }
 
+        // A VD (VDFirst/VDSync) sync is NOT gated on having a feed offset. The offset is
+        // reported verbatim -- 0 included, which is what it reads as until the manager sends
+        // one -- and the decision about what to do with a session that does not match the
+        // node's own feed belongs to the manager: it answers 503 + Retry-After while its feed
+        // is still loading, and accepts the session (indexing the inventory without scanning
+        // it) when its scanner is not running at all. Deferring here instead would make the
+        // agent guess between those two from the same value, and a manager with vulnerability
+        // detection disabled would never index the agent's packages (#38599).
         m_logger(LOG_DEBUG, "Metadata available. Proceed with synchronization.");
 
         // Create flatbuffer strings from metadata
@@ -627,9 +1129,14 @@ bool AgentSyncProtocol::sendStartAndWaitAck(Mode mode,
         auto osversion = builder.CreateString(metadata.os_version);
         auto agentversion = builder.CreateString(metadata.agent_version);
         auto agentname = builder.CreateString(metadata.agent_name);
-        auto agentid = builder.CreateString(metadata.agent_id);
+        // The manager requires this to be, byte for byte, the id remoted authenticated, and that id is
+        // canonical ("001"): JwtSigner canonicalizes this same client.keys text. A client.keys written
+        // with another spelling ("0001") must still synchronize, so the claim goes out in that same
+        // canonical form. Anything that is not an id goes out verbatim, and the manager rejects it.
+        const auto canonicalAgentId = jwt_profile::v1::CanonicalAgentId::parse(metadata.agent_id);
+        auto agentid =
+            builder.CreateString(canonicalAgentId ? canonicalAgentId->text() : std::string {metadata.agent_id});
         auto clustername = builder.CreateString(metadata.cluster_name);
-        auto clusternode = builder.CreateString(metadata.cluster_node);
 
         auto groups = builder.CreateVector(groups_vec);
 
@@ -646,7 +1153,6 @@ bool AgentSyncProtocol::sendStartAndWaitAck(Mode mode,
         Wazuh::SyncSchema::StartBuilder startBuilder(builder);
         startBuilder.add_module_(module);
         startBuilder.add_mode(protocolMode);
-        startBuilder.add_size(static_cast<uint64_t>(dataSize));
         startBuilder.add_index(indices);
 
         // Translate Option enum to Schema Option
@@ -663,7 +1169,6 @@ bool AgentSyncProtocol::sendStartAndWaitAck(Mode mode,
         startBuilder.add_agentid(agentid);
         startBuilder.add_groups(groups);
         startBuilder.add_cluster_name(clustername);
-        startBuilder.add_cluster_node(clusternode);
 
         // Only add global_version if provided
         if (globalVersion.has_value())
@@ -671,82 +1176,23 @@ bool AgentSyncProtocol::sendStartAndWaitAck(Mode mode,
             startBuilder.add_global_version(globalVersion.value());
         }
 
+        // feed_offset is only meaningful for VD syncs; the gate above already guarantees
+        // it is non-zero whenever this is reached for a VD option. Gating on `option`
+        // rather than "field non-zero" matters because 0 is the flatbuffers scalar
+        // default -- indistinguishable from absent to a consumer that doesn't check it.
+        if (isUncappedSyncOption(option))
+        {
+            startBuilder.add_feed_offset(metadata.vd_feed_offset);
+        }
+
         auto startOffset = startBuilder.Finish();
 
-        auto message = Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::Start, startOffset.Union());
-        builder.Finish(message);
-
-        const uint8_t* buffer_ptr = builder.GetBufferPointer();
-        const size_t buffer_size = builder.GetSize();
-        std::vector<uint8_t> messageVector(buffer_ptr, buffer_ptr + buffer_size);
-
-        {
-            std::lock_guard<std::mutex> lock(m_syncState.mtx);
-            m_syncState.phase = SyncPhase::WaitingStartAck;
-        }
-
-        for (unsigned int attempt = 0; attempt <= m_retries; ++attempt)
-        {
-            if (!sendFlatBufferMessageAsString(messageVector))
-            {
-                // Internal transport retry: the calling module owns the user-facing
-                // warning for a failed synchronization, so log this at debug only.
-                m_logger(LOG_DEBUG, "Failed to send Start message.");
-                continue;
-            }
-
-            if (receiveStartAck(m_timeout))
-            {
-                std::lock_guard<std::mutex> lock(m_syncState.mtx);
-
-                if (m_syncState.syncFailed)
-                {
-                    m_logger(LOG_DEBUG, "Synchronization failed due to manager error.");
-
-                    // Clean up metadata before returning
-                    if (has_metadata)
-                    {
-                        metadata_provider_free_metadata(&metadata);
-                    }
-
-                    return false;
-                }
-
-                m_logger(LOG_DEBUG, "StartAck received. Session: " + std::to_string(m_syncState.session));
-
-                // Clean up metadata before returning success
-                if (has_metadata)
-                {
-                    metadata_provider_free_metadata(&metadata);
-                }
-
-                return true;
-            }
-
-            m_logger(LOG_DEBUG, "Timed out waiting for StartAck. Retrying...");
-        }
-
-        // Clean up metadata if we successfully retrieved it
         if (has_metadata)
         {
             metadata_provider_free_metadata(&metadata);
         }
 
-        if (shouldStop())
-        {
-            // Expected during agent restart/shutdown: keep it as a debug breadcrumb.
-            m_logger(LOG_DEBUG, "Sync Start message retries exhausted because module is stopping.");
-        }
-        else
-        {
-            m_logger(LOG_DEBUG, "Exceeded maximum retries for Start message.");
-            m_syncState.lastSyncResult = SyncResult::START_TIMEOUT_ERROR;
-            // The manager never acknowledged the handshake: expected while it is not ready for this
-            // agent yet (mostly right after a restart). The module retries on its next cycle.
-            m_syncState.lastSyncManagerNotReady = true;
-        }
-
-        return false;
+        return startOffset;
     }
     catch (const std::exception& e)
     {
@@ -756,413 +1202,271 @@ bool AgentSyncProtocol::sendStartAndWaitAck(Mode mode,
             metadata_provider_free_metadata(&metadata);
         }
 
-        m_logger(LOG_ERROR, std::string("Exception when sending Start message: ") + e.what());
+        m_logger(LOG_ERROR, std::string("Exception when building the Start message: ") + e.what());
     }
 
-    return false;
+    return 0;
 }
 
-bool AgentSyncProtocol::receiveStartAck(std::chrono::seconds timeout)
+uint64_t AgentSyncProtocol::nextSessionId()
 {
-    std::unique_lock<std::mutex> lock(m_syncState.mtx);
-    return m_syncState.cv.wait_for(lock, timeout, [&]
-    {
-        return m_syncState.startAckReceived || m_syncState.syncFailed || shouldStop();
-    });
+    // The manager used to hand the session id back in the StartAck. With one
+    // message and one response there is no handshake to carry it, so the agent
+    // picks it; a retried session reuses the same value and the manager dedups
+    // on it. Microseconds since the epoch leave room for a counter in the low
+    // bits, so two sessions started in the same microsecond still differ.
+    static std::atomic<uint64_t> counter {0};
+    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                     .count();
+    return (static_cast<uint64_t>(now) << 12) | (counter.fetch_add(1) & 0xFFF);
 }
 
-bool AgentSyncProtocol::sendDataMessages(uint64_t session,
-                                         const std::vector<PersistedData>& data)
+std::vector<uint8_t> AgentSyncProtocol::buildFullSessionMessage(const SessionContent& content)
 {
     try
     {
-        // OS_MAXSTR is 65536 bytes; reserve 4 KB for queue headers and FlatBuffers alignment.
-        static constexpr size_t MAX_BATCH_PAYLOAD = 60 * 1024;
-        // Conservative per-item overhead: vtable + field slots + string/vector headers + padding.
-        static constexpr size_t FLATBUFFERS_OVERHEAD_PER_ITEM = 80;
-        // DataBatch table + values vector + Message table + FlatBuffer root.
-        static constexpr size_t BATCH_MESSAGE_OVERHEAD = 128;
+        flatbuffers::FlatBufferBuilder builder;
 
-        flatbuffers::FlatBufferBuilder batchBuilder;
-        std::vector<flatbuffers::Offset<Wazuh::SyncSchema::DataValue>> batchOffsets;
-        size_t batchEstimatedSize = BATCH_MESSAGE_OVERHEAD;
+        // Every nested table has to be finished before the parent builder opens,
+        // so Start and all the item vectors are built up front.
+        const auto startOffset = waitMetadataAndBuildStart(builder,
+                                                           content.mode,
+                                                           content.indices,
+                                                           content.option,
+                                                           content.globalVersion);
 
-        auto flushBatch = [&]() -> bool
+        if (startOffset.IsNull())
         {
-            if (batchOffsets.empty())
-                return true;
+            return {};
+        }
 
-            auto valuesVec = batchBuilder.CreateVector(batchOffsets);
-            Wazuh::SyncSchema::DataBatchBuilder dataBatchBuilder(batchBuilder);
-            dataBatchBuilder.add_values(valuesVec);
-            auto dataBatchOffset = dataBatchBuilder.Finish();
+        // One batch holds the lot: the ~60 KB split existed only to fit OS_MAXSTR
+        // on the DGRAM queue, and the STREAM socket has no such bound. The field
+        // stays a vector so a producer may still group if it ever needs to.
+        std::vector<flatbuffers::Offset<Wazuh::SyncSchema::DataValue>> valueOffsets;
+        valueOffsets.reserve(content.dataValues.size());
 
-            auto message = Wazuh::SyncSchema::CreateMessage(
-                batchBuilder, Wazuh::SyncSchema::MessageType::DataBatch, dataBatchOffset.Union());
-            batchBuilder.Finish(message);
-
-            const uint8_t* bufPtr = batchBuilder.GetBufferPointer();
-            std::vector<uint8_t> messageVector(bufPtr, bufPtr + batchBuilder.GetSize());
-
-            m_logger(LOG_DEBUG_VERBOSE,
-                     std::string("Sending DataBatch with ") + std::to_string(batchOffsets.size()) +
-                     " DataValues (~" + std::to_string(batchEstimatedSize) + " bytes).");
-
-            if (!sendFlatBufferMessageAsString(messageVector))
-            {
-                m_logger(LOG_DEBUG, "Failed to send DataBatch message.");
-                return false;
-            }
-
-            batchBuilder.Clear();
-            batchOffsets.clear();
-            batchEstimatedSize = BATCH_MESSAGE_OVERHEAD;
-            return true;
-        };
-
-        for (const auto& item : data)
+        for (const auto& item : content.dataValues)
         {
-            if (shouldStop())
-            {
-                m_logger(LOG_INFO, "Stop requested, aborting data message sending");
-                return false;
-            }
-
-            const size_t itemEstimatedSize =
-                FLATBUFFERS_OVERHEAD_PER_ITEM + item.id.size() + item.index.size() + item.data.size();
-
-            // Flush current batch before adding if this item would overflow it.
-            if (!batchOffsets.empty() && batchEstimatedSize + itemEstimatedSize > MAX_BATCH_PAYLOAD)
-            {
-                if (!flushBatch())
-                    return false;
-            }
-
-            auto idStr = batchBuilder.CreateString(item.id);
-            auto idxStr = batchBuilder.CreateString(item.index);
-            auto dataVec = batchBuilder.CreateVector(
+            auto idStr = builder.CreateString(item.id);
+            auto idxStr = builder.CreateString(item.index);
+            auto dataVec = builder.CreateVector(
                                reinterpret_cast<const int8_t*>(item.data.data()), item.data.size());
 
-            Wazuh::SyncSchema::DataValueBuilder dataValueBuilder(batchBuilder);
-            dataValueBuilder.add_seq(item.seq);
-            dataValueBuilder.add_session(session);
+            Wazuh::SyncSchema::DataValueBuilder dataValueBuilder(builder);
             dataValueBuilder.add_id(idStr);
             dataValueBuilder.add_index(idxStr);
             dataValueBuilder.add_version(item.version);
-
-            // Translate DB operation to Schema operation
-            const auto protocolOperation = (item.operation == Operation::DELETE_)
+            dataValueBuilder.add_operation((item.operation == Operation::DELETE_)
                                            ? Wazuh::SyncSchema::Operation::Delete
-                                           : Wazuh::SyncSchema::Operation::Upsert;
-            dataValueBuilder.add_operation(protocolOperation);
+                                           : Wazuh::SyncSchema::Operation::Upsert);
             dataValueBuilder.add_data(dataVec);
-            batchOffsets.push_back(dataValueBuilder.Finish());
-            batchEstimatedSize += itemEstimatedSize;
+            valueOffsets.push_back(dataValueBuilder.Finish());
         }
 
-        return flushBatch();
-    }
-    catch (const std::exception& e)
-    {
-        m_logger(LOG_ERROR, std::string("Exception when sending Data messages: ") + e.what());
-    }
+        std::vector<flatbuffers::Offset<Wazuh::SyncSchema::DataContext>> contextOffsets;
+        contextOffsets.reserve(content.dataContexts.size());
 
-    return false;
-}
-
-bool AgentSyncProtocol::sendDataContextMessages(uint64_t session,
-                                                const std::vector<PersistedData>& data)
-{
-    try
-    {
-        for (const auto& item : data)
+        for (const auto& item : content.dataContexts)
         {
-            // Check if stop was requested
-            if (shouldStop())
-            {
-                m_logger(LOG_INFO, "Stop requested, aborting DataContext message sending");
-                return false;
-            }
-
-            flatbuffers::FlatBufferBuilder builder;
             auto idStr = builder.CreateString(item.id);
             auto idxStr = builder.CreateString(item.index);
-            auto dataVec = builder.CreateVector(reinterpret_cast<const int8_t*>(item.data.data()), item.data.size());
+            auto dataVec = builder.CreateVector(
+                               reinterpret_cast<const int8_t*>(item.data.data()), item.data.size());
 
             Wazuh::SyncSchema::DataContextBuilder dataContextBuilder(builder);
-            dataContextBuilder.add_seq(item.seq);
-            dataContextBuilder.add_session(session);
             dataContextBuilder.add_id(idStr);
             dataContextBuilder.add_index(idxStr);
             dataContextBuilder.add_data(dataVec);
-            auto dataContextOffset = dataContextBuilder.Finish();
-
-            auto message = Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::DataContext, dataContextOffset.Union());
-            builder.Finish(message);
-
-            const uint8_t* buffer_ptr = builder.GetBufferPointer();
-            const size_t buffer_size = builder.GetSize();
-            std::vector<uint8_t> messageVector(buffer_ptr, buffer_ptr + buffer_size);
-
-            if (!sendFlatBufferMessageAsString(messageVector))
-            {
-                m_logger(LOG_DEBUG, "Failed to send Data context message.");
-                return false;
-            }
+            contextOffsets.push_back(dataContextBuilder.Finish());
         }
 
-        return true;
+        std::vector<flatbuffers::Offset<Wazuh::SyncSchema::DataClean>> cleanOffsets;
+        cleanOffsets.reserve(content.dataCleans.size());
+
+        for (const auto& item : content.dataCleans)
+        {
+            auto idxStr = builder.CreateString(item.index);
+
+            Wazuh::SyncSchema::DataCleanBuilder dataCleanBuilder(builder);
+            dataCleanBuilder.add_index(idxStr);
+            cleanOffsets.push_back(dataCleanBuilder.Finish());
+        }
+
+        // An integrity check always covers a single index/module (see requiresFullSync()),
+        // so content.checksums never holds more than one entry.
+        flatbuffers::Offset<Wazuh::SyncSchema::ChecksumModule> checksumOffset;
+        bool hasChecksum = false;
+
+        if (!content.checksums.empty())
+        {
+            const auto& entry = content.checksums.front();
+            auto idxStr = builder.CreateString(entry.index);
+            auto checksumStr = builder.CreateString(entry.checksum);
+
+            Wazuh::SyncSchema::ChecksumModuleBuilder checksumBuilder(builder);
+            checksumBuilder.add_index(idxStr);
+            checksumBuilder.add_checksum(checksumStr);
+            checksumOffset = checksumBuilder.Finish();
+            hasChecksum = true;
+        }
+
+        // A session carries exactly one of these: a data sync (values and/or
+        // contexts), a clean notification, or a checksum check - never a mix,
+        // so the three go through one union instead of three optional fields.
+        Wazuh::SyncSchema::SessionPayload payloadType = Wazuh::SyncSchema::SessionPayload::NONE;
+        flatbuffers::Offset<void> payloadOffset;
+
+        if (!cleanOffsets.empty())
+        {
+            auto itemsVec = builder.CreateVector(cleanOffsets);
+            Wazuh::SyncSchema::CleansBuilder cleansBuilder(builder);
+            cleansBuilder.add_items(itemsVec);
+            payloadOffset = cleansBuilder.Finish().Union();
+            payloadType = Wazuh::SyncSchema::SessionPayload::Cleans;
+        }
+        else if (hasChecksum)
+        {
+            payloadOffset = checksumOffset.Union();
+            payloadType = Wazuh::SyncSchema::SessionPayload::ChecksumModule;
+        }
+        else if (!valueOffsets.empty() || !contextOffsets.empty())
+        {
+            auto valuesVec = builder.CreateVector(valueOffsets);
+            auto contextsVec = builder.CreateVector(contextOffsets);
+            Wazuh::SyncSchema::SyncDataBuilder syncDataBuilder(builder);
+            syncDataBuilder.add_values(valuesVec);
+            syncDataBuilder.add_contexts(contextsVec);
+            payloadOffset = syncDataBuilder.Finish().Union();
+            payloadType = Wazuh::SyncSchema::SessionPayload::SyncData;
+        }
+
+        Wazuh::SyncSchema::FullSessionBuilder fullSessionBuilder(builder);
+        fullSessionBuilder.add_start(startOffset);
+
+        if (payloadType != Wazuh::SyncSchema::SessionPayload::NONE)
+        {
+            fullSessionBuilder.add_payload_type(payloadType);
+            fullSessionBuilder.add_payload(payloadOffset);
+        }
+
+        const auto fullSessionOffset = fullSessionBuilder.Finish();
+
+        auto message = Wazuh::SyncSchema::CreateMessage(
+                           builder, Wazuh::SyncSchema::MessageType::FullSession, fullSessionOffset.Union());
+        builder.Finish(message);
+
+        const uint8_t* bufferPtr = builder.GetBufferPointer();
+        return {bufferPtr, bufferPtr + builder.GetSize()};
     }
     catch (const std::exception& e)
     {
-        m_logger(LOG_ERROR, std::string("Exception when sending DataContext messages: ") + e.what());
+        m_logger(LOG_ERROR, std::string("Exception when building the FullSession message: ") + e.what());
+        std::lock_guard<std::mutex> lock(m_syncState.mtx);
+        m_syncState.lastSyncResult = SyncResult::COMMUNICATION_ERROR;
     }
 
-    return false;
+    return {};
 }
 
-bool AgentSyncProtocol::sendChecksumMessage(uint64_t session,
-                                            const std::string& index,
-                                            const std::string& checksum)
+bool AgentSyncProtocol::runSession(const SessionContent& content)
 {
-    try
+    const uint64_t session = nextSessionId();
+
     {
-        flatbuffers::FlatBufferBuilder builder;
-        auto indexStr = builder.CreateString(index);
-        auto checksumStr = builder.CreateString(checksum);
+        std::lock_guard<std::mutex> lock(m_syncState.mtx);
+        m_syncState.phase = SyncPhase::WaitingResponse;
+        m_syncState.responseReceived = false;
+        m_syncState.syncFailed = false;
+        // Record the session ID so applyHttpResult() can reject stale HCRESULT
+        // callbacks that arrive after a timeout and a subsequent session start.
+        m_syncState.currentSession = session;
+    }
 
-        Wazuh::SyncSchema::ChecksumModuleBuilder checksumBuilder(builder);
-        checksumBuilder.add_session(session);
-        checksumBuilder.add_index(indexStr);
-        checksumBuilder.add_checksum(checksumStr);
-        auto checksumOffset = checksumBuilder.Finish();
+    const auto message = buildFullSessionMessage(content);
 
-        auto message = Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::ChecksumModule, checksumOffset.Union());
-        builder.Finish(message);
+    if (message.empty())
+    {
+        // lastSyncResult is already set (NO_GROUPS_ERROR, or the catch below).
+        return false;
+    }
 
-        const uint8_t* buffer_ptr = builder.GetBufferPointer();
-        const size_t buffer_size = builder.GetSize();
-        std::vector<uint8_t> messageVector(buffer_ptr, buffer_ptr + buffer_size);
+    m_logger(LOG_DEBUG_VERBOSE,
+             "Sending session " + std::to_string(session) + " as one message (" +
+             std::to_string(message.size()) + " bytes).");
 
-        if (!sendFlatBufferMessageAsString(messageVector))
+    // A refused hand-off usually means the intake socket is briefly down (agentd
+    // restart); a short backoff and a small number of retries avoid burning the
+    // budget in a tight connect-refusal burst. The wait uses the state cv so a
+    // stop() call cuts it short.
+    constexpr auto RESEND_BACKOFF = std::chrono::seconds(1);
+
+    for (unsigned int attempt = 0; attempt <= SYNC_HANDOFF_RETRIES; ++attempt)
+    {
+        if (shouldStop())
         {
-            m_logger(LOG_DEBUG, "Failed to send Checksum message.");
             return false;
         }
 
-        return true;
-    }
-    catch (const std::exception& e)
-    {
-        m_logger(LOG_ERROR, std::string("Exception when sending Checksum message: ") + e.what());
-    }
-
-    return false;
-}
-
-bool AgentSyncProtocol::sendDataCleanMessages(uint64_t session,
-                                              const std::vector<PersistedData>& data)
-{
-    try
-    {
-        for (const auto& item : data)
+        if (!m_syncTransport->sendSession(session, message))
         {
-            flatbuffers::FlatBufferBuilder builder;
-            auto indexStr = builder.CreateString(item.index);
-
-            Wazuh::SyncSchema::DataCleanBuilder dataCleanBuilder(builder);
-            dataCleanBuilder.add_seq(item.seq);
-            dataCleanBuilder.add_session(session);
-            dataCleanBuilder.add_index(indexStr);
-            auto dataCleanOffset = dataCleanBuilder.Finish();
-
-            auto message = Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::DataClean, dataCleanOffset.Union());
-            builder.Finish(message);
-
-            const uint8_t* buffer_ptr = builder.GetBufferPointer();
-            const size_t buffer_size = builder.GetSize();
-            std::vector<uint8_t> messageVector(buffer_ptr, buffer_ptr + buffer_size);
-
-            if (!sendFlatBufferMessageAsString(messageVector))
-            {
-                m_logger(LOG_DEBUG, "Failed to send Dataclean message.");
-                return false;
-            }
-        }
-
-        return true;
-    }
-    catch (const std::exception& e)
-    {
-        m_logger(LOG_ERROR, std::string("Exception when sending DataClean messages: ") + e.what());
-    }
-
-    return false;
-}
-
-bool AgentSyncProtocol::sendEndAndWaitAck(uint64_t session,
-                                          const std::vector<PersistedData>& dataToSync)
-{
-    try
-    {
-        flatbuffers::FlatBufferBuilder builder;
-        Wazuh::SyncSchema::EndBuilder endBuilder(builder);
-        endBuilder.add_session(session);
-        auto endOffset = endBuilder.Finish();
-
-        auto message = Wazuh::SyncSchema::CreateMessage(builder, Wazuh::SyncSchema::MessageType::End, endOffset.Union());
-        builder.Finish(message);
-
-        const uint8_t* buffer_ptr = builder.GetBufferPointer();
-        const size_t buffer_size = builder.GetSize();
-        std::vector<uint8_t> messageVector(buffer_ptr, buffer_ptr + buffer_size);
-
-        // Wait for in-flight messages to settle before sending End.
-        // Interruptible: stop() notifies the cv so the wait wakes on shutdown.
-        {
-            std::unique_lock<std::mutex> lock(m_syncState.mtx);
-            m_syncState.phase = SyncPhase::WaitingEndAck;
-
-            if (m_syncState.cv.wait_for(lock, m_syncEndDelay, [&] { return shouldStop(); }))
-            {
-                m_logger(LOG_DEBUG, "Stop requested during sync_end_delay; aborting End send.");
-                return false;
-            }
-        }
-        m_logger(LOG_DEBUG, "Delayed " + std::to_string(m_syncEndDelay.count()) + " seconds before sending End message.");
-
-        unsigned int attempt = 0;
-        bool resendEnd = true;
-
-        while (attempt <= m_retries)
-        {
-            if (resendEnd && !sendFlatBufferMessageAsString(messageVector))
-            {
-                // Internal transport retry: the calling module owns the user-facing
-                // warning for a failed synchronization, so log this at debug only.
-                m_logger(LOG_DEBUG, "Failed to send End message.");
-                attempt++;
-                continue;
-            }
-
-            // Track whether End was actually sent this iteration.
-            // Only a timeout after sending End consumes a retry; timeouts after
-            // Processing or ReqRet retransmission do not.
-            const bool sentEnd = resendEnd;
-            resendEnd = true;
+            m_logger(LOG_DEBUG, "Failed to hand session " + std::to_string(session) + " to the agent.");
 
             std::unique_lock<std::mutex> lock(m_syncState.mtx);
-            const bool gotResponse = m_syncState.cv.wait_for(lock, m_timeout, [&]
+            m_syncState.cv.waitFor(lock, RESEND_BACKOFF, [&]
             {
-                return m_syncState.endAckReceived || m_syncState.syncFailed
-                || m_syncState.reqRetReceived || m_syncState.processingAckReceived
-                || shouldStop();
+                return shouldStop();
             });
-
-            if (!gotResponse || shouldStop())
-            {
-                if (sentEnd)
-                {
-                    m_logger(LOG_DEBUG, "Timeout waiting for EndAck or ReqRet. Retrying...");
-                    attempt++;
-                }
-
-                continue;
-            }
-
-            if (m_syncState.syncFailed)
-            {
-                // Don't log error for checksum mismatch - it's an expected condition
-                if (m_syncState.lastSyncResult != SyncResult::CHECKSUM_ERROR)
-                {
-                    m_logger(LOG_DEBUG, "Synchronization failed: Manager reported an error status.");
-                }
-
-                return false;
-            }
-
-            if (m_syncState.endAckReceived)
-            {
-                m_logger(LOG_DEBUG, "EndAck received.");
-                return true;
-            }
-
-            if (m_syncState.reqRetReceived)
-            {
-                auto ranges = std::move(m_syncState.reqRetRanges);
-                m_syncState.reqRetRanges.clear();
-                m_syncState.reqRetReceived = false;
-                lock.unlock();
-
-                if (ranges.empty())
-                {
-                    m_logger(LOG_DEBUG, "Received ReqRet with empty ranges. Aborting current sync attempt.");
-                    m_syncState.lastSyncResult = SyncResult::PROTOCOL_ERROR;
-                    return false;
-                }
-
-                std::vector<PersistedData> rangeData = filterDataByRanges(dataToSync, ranges);
-
-                if (rangeData.empty())
-                {
-                    m_logger(LOG_DEBUG, "ReqRet asked for ranges that yield no data. Aborting.");
-                    m_syncState.lastSyncResult = SyncResult::PROTOCOL_ERROR;
-                    return false;
-                }
-
-                if (!sendDataMessages(session, rangeData))
-                {
-                    m_logger(LOG_DEBUG, "Failed to resend data for ReqRet.");
-                    m_syncState.lastSyncResult = SyncResult::COMMUNICATION_ERROR;
-                    return false;
-                }
-
-                // Manager auto-enqueues when all gaps are filled and sends EndAck{Ok}
-                // without needing us to resend End. Wait again in the next iteration.
-                /* unique_lock tracks ownership via owns_ flag; destructor will not call
-                 * unlock() again after the explicit lock.unlock() above. */
-                resendEnd = false;
-                // coverity[double_unlock]
-                continue;
-            }
-
-            if (m_syncState.processingAckReceived)
-            {
-                m_syncState.processingAckReceived = false;
-                // Manager confirmed it is processing. Wait again without resending End.
-                // attempt is NOT incremented.
-                resendEnd = false;
-                continue;
-            }
+            continue;
         }
 
-        if (shouldStop())
+        // Session successfully handed off to the transport. The HTTPS client now
+        // owns the send and will fire on_sync_response for EVERY outcome (200,
+        // error, timeout, abort) WITHIN wazuh-agentd, but that result still has to
+        // cross the bridge and a module-local socket to reach this wait, and that
+        // hop can silently drop it. SESSION_RESPONSE_TIMEOUT is a safety net for
+        // that case, not a normal-path timeout. shouldStop() (agent shutdown)
+        // still interrupts the wait early; either way, items are reset to PENDING
+        // and the next periodic cycle retries them.
+        std::unique_lock<std::mutex> lock(m_syncState.mtx);
+#ifdef WAZUH_UNIT_TESTING
+        const auto waitTimeout = std::chrono::seconds(2);
+#else
+        const auto waitTimeout = SESSION_RESPONSE_TIMEOUT;
+#endif
+        const bool conditionMet = m_syncState.cv.waitFor(lock, waitTimeout, [&]
         {
-            // Expected during agent restart/shutdown: keep it as a debug breadcrumb.
-            m_logger(LOG_DEBUG, "Sync End message retries exhausted because module is stopping.");
-        }
-        else
+            return m_syncState.responseReceived || m_syncState.syncFailed || shouldStop();
+        });
+
+        if (!conditionMet)
         {
-            m_logger(LOG_DEBUG, "Exceeded maximum retries for End message.");
+            m_logger(LOG_WARNING, "Session " + std::to_string(session) + " got no response within " +
+                     std::to_string(std::chrono::duration_cast<std::chrono::seconds>(waitTimeout).count()) +
+                     "s; treating as failed so the next cycle can retry.");
             m_syncState.lastSyncResult = SyncResult::END_TIMEOUT_ERROR;
-            // The manager never acknowledged the End message: same expected, self-recovering condition
-            // as the Start timeout above.
             m_syncState.lastSyncManagerNotReady = true;
         }
 
-        return false;
-    }
-    catch (const std::exception& e)
-    {
-        m_logger(LOG_ERROR, std::string("Exception when sending End message: ") + e.what());
+        if (m_syncState.syncFailed)
+        {
+            m_logger(LOG_DEBUG, "Synchronization failed: Manager reported an error status.");
+            return false;
+        }
+
+        if (m_syncState.responseReceived)
+        {
+            return true;
+        }
+
+        return false; // Woken by stop(), or by the SESSION_RESPONSE_TIMEOUT safety net.
     }
 
+    // All hand-off attempts failed: the local sync intake is unavailable.
+    std::lock_guard<std::mutex> lock(m_syncState.mtx);
+    m_syncState.lastSyncResult = SyncResult::COMMUNICATION_ERROR;
     return false;
-}
-
-bool AgentSyncProtocol::sendFlatBufferMessageAsString(const std::vector<uint8_t>& fbData)
-{
-    return m_transport->sendMessage(fbData, m_maxEps);
 }
 
 bool AgentSyncProtocol::parseResponseBuffer(const uint8_t* data, size_t length)
@@ -1175,149 +1479,35 @@ bool AgentSyncProtocol::parseResponseBuffer(const uint8_t* data, size_t length)
 
     try
     {
-        flatbuffers::Verifier verifier(data, length);
-
-        if (!Wazuh::SyncSchema::VerifyMessageBuffer(verifier))
+        // Every sync outcome (success or failure) arrives this way now - there is no
+        // FlatBuffer response message anymore (no EndAck, no per-item acks): the manager
+        // answers a /stateful session with a single HTTP response, routed here as
+        // "HCRESULT:<session>:<http_code>:<body>". The body is the manager's raw JSON
+        // response (may be empty) and may itself contain colons, so only the first two
+        // colons are parsed as delimiters.
+        if (length < HTTP_RESULT_PREFIX.size() ||
+                std::memcmp(data, HTTP_RESULT_PREFIX.data(), HTTP_RESULT_PREFIX.size()) != 0)
         {
-            m_logger(LOG_ERROR, "Invalid FlatBuffer message");
+            m_logger(LOG_ERROR, "Response buffer is not an HCRESULT payload.");
             return false;
         }
 
-        const auto* message = Wazuh::SyncSchema::GetMessage(data);
-        const auto messageType = message->content_type();
+        const std::string remainder(reinterpret_cast<const char*>(data) + HTTP_RESULT_PREFIX.size(),
+                                    length - HTTP_RESULT_PREFIX.size());
+        const auto firstColon = remainder.find(':');
+        const auto secondColon =
+            (firstColon == std::string::npos) ? std::string::npos : remainder.find(':', firstColon + 1);
 
-        std::unique_lock<std::mutex> lock(m_syncState.mtx);
-
-        switch (messageType)
+        if (firstColon == std::string::npos || secondColon == std::string::npos)
         {
-            case Wazuh::SyncSchema::MessageType::StartAck:
-                {
-                    if (m_syncState.phase == SyncPhase::WaitingStartAck)
-                    {
-                        const auto* startAck = message->content_as_StartAck();
-
-                        if (startAck->status() == Wazuh::SyncSchema::Status::Error ||
-                                startAck->status() == Wazuh::SyncSchema::Status::Offline)
-                        {
-                            m_logger(LOG_DEBUG, "Received StartAck with error status. Aborting synchronization.");
-                            m_syncState.lastSyncResult = (startAck->status() == Wazuh::SyncSchema::Status::Offline)
-                                                         ? SyncResult::COMMUNICATION_ERROR
-                                                         : SyncResult::PROTOCOL_ERROR;
-                            // An Offline status means the manager itself reports it cannot serve this
-                            // agent yet: expected and self-recovering. An Error status is not.
-                            m_syncState.lastSyncManagerNotReady = (startAck->status() == Wazuh::SyncSchema::Status::Offline);
-                            m_syncState.syncFailed = true;
-                            m_syncState.cv.notify_all();
-                            break;
-                        }
-
-                        const uint64_t incomingSession = startAck->session();
-                        m_syncState.session = incomingSession;
-                        m_syncState.startAckReceived = true;
-                        m_syncState.cv.notify_all();
-
-                        m_logger(LOG_DEBUG, "Received and accepted for new session: " + std::to_string(m_syncState.session));
-                    }
-                    else
-                    {
-                        m_logger(LOG_DEBUG, "Discarded. Not in WaitingStartAck phase. Current phase: " + std::to_string(static_cast<int>(m_syncState.phase)));
-                    }
-
-                    break;
-                }
-
-            case Wazuh::SyncSchema::MessageType::EndAck:
-                {
-                    const auto* endAck = message->content_as_EndAck();
-                    const uint64_t incomingSession = endAck->session();
-
-                    if (!validatePhaseAndSession(SyncPhase::WaitingEndAck, incomingSession))
-                    {
-                        m_logger(LOG_DEBUG, "Parsing EndAck, invalid phase or session.");
-                        break;
-                    }
-
-                    if (endAck->status() == Wazuh::SyncSchema::Status::Error ||
-                            endAck->status() == Wazuh::SyncSchema::Status::Offline ||
-                            endAck->status() == Wazuh::SyncSchema::Status::ChecksumMismatch)
-                    {
-                        // Store the specific error type for detailed reporting
-                        if (endAck->status() == Wazuh::SyncSchema::Status::Offline)
-                        {
-                            m_syncState.lastSyncResult = SyncResult::COMMUNICATION_ERROR;
-                            // The manager reports it cannot serve this agent: same condition as the
-                            // Offline StartAck above.
-                            m_syncState.lastSyncManagerNotReady = true;
-                            m_logger(LOG_DEBUG, "Received EndAck with Offline status. Aborting synchronization.");
-                        }
-                        else if (endAck->status() == Wazuh::SyncSchema::Status::ChecksumMismatch)
-                        {
-                            m_syncState.lastSyncResult = SyncResult::CHECKSUM_ERROR;
-                            m_logger(LOG_DEBUG, "Checksum mismatch detected by manager, full resync will be triggered.");
-                        }
-                        else if (endAck->status() == Wazuh::SyncSchema::Status::Error)
-                        {
-                            m_syncState.lastSyncResult = SyncResult::PROTOCOL_ERROR;
-                            m_logger(LOG_DEBUG, "Received EndAck with Error status. Aborting synchronization.");
-                        }
-
-                        m_syncState.syncFailed = true;
-                        m_syncState.cv.notify_all();
-                        break;
-                    }
-
-                    if (endAck->status() == Wazuh::SyncSchema::Status::Processing)
-                    {
-                        m_logger(LOG_DEBUG, "Manager is processing session '" + std::to_string(incomingSession) + "'. Waiting...");
-                        m_syncState.processingAckReceived = true;
-                        m_syncState.cv.notify_all();
-                        break;
-                    }
-
-                    m_syncState.lastSyncResult = SyncResult::SUCCESS;
-                    m_syncState.endAckReceived = true;
-                    m_syncState.cv.notify_all();
-
-                    m_logger(LOG_DEBUG, "EndAck session '" + std::to_string(incomingSession) + "' ended" );
-                    break;
-                }
-
-            case Wazuh::SyncSchema::MessageType::ReqRet:
-                {
-                    const auto* reqRet = message->content_as_ReqRet();
-                    const uint64_t incomingSession = reqRet->session();
-
-                    if (!validatePhaseAndSession(SyncPhase::WaitingEndAck, incomingSession))
-                    {
-                        m_logger(LOG_DEBUG, "Parsing ReqRet, invalid phase or session.");
-                        break;
-                    }
-
-                    m_syncState.reqRetRanges.clear();
-
-                    if (reqRet->seq())
-                    {
-                        for (const auto* pair : *reqRet->seq())
-                        {
-                            m_syncState.reqRetRanges.emplace_back(pair->begin(), pair->end());
-                        }
-                    }
-
-                    m_syncState.reqRetReceived = true;
-
-                    m_logger(LOG_DEBUG, "ReqRet received '" + std::to_string(m_syncState.reqRetRanges.size()) + "' ranges" );
-                    m_syncState.cv.notify_all();
-                    break;
-                }
-
-            default:
-                {
-                    m_logger(LOG_DEBUG, "Unknown message type: " + std::to_string(static_cast<int>(messageType)));
-                    return false;
-                }
+            m_logger(LOG_ERROR, "Malformed HCRESULT payload.");
+            return false;
         }
 
-        return true;
+        const uint64_t receivedSession = std::stoull(remainder.substr(0, firstColon));
+        const int httpCode = std::stoi(remainder.substr(firstColon + 1, secondColon - firstColon - 1));
+        const std::string_view body(remainder.data() + secondColon + 1, remainder.size() - secondColon - 1);
+        return applyHttpResult(httpCode, body, receivedSession);
     }
     catch (const std::exception& e)
     {
@@ -1326,23 +1516,115 @@ bool AgentSyncProtocol::parseResponseBuffer(const uint8_t* data, size_t length)
     }
 }
 
-bool AgentSyncProtocol::validatePhaseAndSession(const SyncPhase receivedPhase, const uint64_t incomingSession)
+bool AgentSyncProtocol::applyHttpResult(int httpCode, std::string_view body, uint64_t expectedSession)
 {
-    if (m_syncState.phase != receivedPhase)
+    std::lock_guard<std::mutex> lock(m_syncState.mtx);
+
+    // A response that no longer applies (nothing in flight, or it belongs to a
+    // previous/timed-out session) is an expected race, not a parse failure: return
+    // true so the C-level receiver (wm_sca.c et al.) does not log it as an error.
+    if (m_syncState.phase != SyncPhase::WaitingResponse)
     {
-        m_logger(LOG_DEBUG, "Discarded. Received phase '" + std::to_string(static_cast<int>(receivedPhase)) + "' but current phase is '" + std::to_string(static_cast<int>
-                 (m_syncState.phase)) + "'.");
-        return false;
+        m_logger(LOG_DEBUG, "Discarded response code: protocol is not waiting for a sync answer.");
+        return true;
     }
 
-    if (m_syncState.session != incomingSession)
+    // Transport-level session correlation: reject responses that do not belong to the
+    // session in flight, such as one for a previous (timed-out) session. Every session
+    // id the agent picks is non-zero (nextSessionId()) and the bridge always forwards
+    // it, so a result for session 0 cannot be a real answer and is rejected as well.
+    if (expectedSession != m_syncState.currentSession)
     {
-        m_logger(LOG_DEBUG, "Discarded. Session mismatch. Expected session '" + std::to_string(m_syncState.session) + "' but session received is '" + std::to_string(
-                     incomingSession) + "'.");
-        return false;
+        m_logger(LOG_DEBUG,
+                 "Discarded stale HCRESULT: received session " +
+                 std::to_string(expectedSession) +
+                 " does not match current session " +
+                 std::to_string(m_syncState.currentSession) + ".");
+        return true;
     }
 
+    // The HTTP status code determines the outcome; the body (already valid JSON text
+    // from the manager) only refines it -- which mismatch a 409 is, whether a 503 is the
+    // vulnerability feed still loading -- and gives logging context.
+    // Any 2xx is success, not just 200: the /stateful contract already documents a
+    // future 202 (queued-processing endpoint) as a deliberate accepted-but-not-200
+    // answer (see syncEndpoint.cpp), and this must not fall into the default
+    // protocol-error branch below when the manager starts sending it.
+    if (httpCode >= 200 && httpCode < 300)
+    {
+        m_syncState.lastSyncResult = SyncResult::SUCCESS;
+        m_syncState.responseReceived = true;
+        m_syncState.cv.notifyAll();
+        m_logger(LOG_DEBUG, "Sync response received with success status: " + std::string(body));
+        return true;
+    }
+
+    m_syncState.syncFailed = true;
+
+    switch (httpCode)
+    {
+        case 409: // checksum_mismatch: full resync will be triggered by the caller.
+            m_syncState.lastSyncResult = SyncResult::CHECKSUM_ERROR;
+            m_syncState.lastSyncFailureBody = std::string(body);
+            m_logger(LOG_DEBUG, "Checksum mismatch detected by manager (409): " + std::string(body));
+            break;
+
+        case 413: // Session larger than the manager's total in-flight budget. Not split: it is
+            // retried on the next cycle and keeps failing while it stays over the budget.
+            m_syncState.lastSyncResult = SyncResult::PAYLOAD_TOO_LARGE;
+            m_logger(LOG_WARNING, "Session rejected as too large by the manager (413): " + std::string(body));
+            break;
+
+        case 503: // Manager not ready (indexer down, at capacity, shutting down, or a VD
+            // feed still downloading): retried on the next cycle either way.
+            applyServiceUnavailable(body);
+            break;
+
+        case 415: // Compression rejected. The agent's own RetrySender already reports this
+            // to the shared CompressionGate and retries once, uncompressed, within the same
+            // send() call -- this case is defense-in-depth for the rare compound failure
+            // where that one-shot retry doesn't land within the attempt budget. Treated as
+            // retryable, not a protocol violation: the manager will accept the next attempt
+            // once RetrySender's gate has disabled compression agent-wide.
+            m_syncState.lastSyncResult = SyncResult::COMMUNICATION_ERROR;
+            m_syncState.lastSyncManagerNotReady = true;
+            m_logger(LOG_DEBUG, "Manager rejected the compressed encoding (415): " + std::string(body));
+            break;
+
+        case 0: // No HTTP response at all (timeout/connect/TLS failure/abort).
+            m_syncState.lastSyncResult = SyncResult::COMMUNICATION_ERROR;
+            m_syncState.lastSyncManagerNotReady = true;
+            m_logger(LOG_DEBUG, "No HTTP response received for the sync session.");
+            break;
+
+        default: // 400/403/500 and anything else: a protocol-level failure the caller
+            // does not blindly retry with identical bytes.
+            m_syncState.lastSyncResult = SyncResult::PROTOCOL_ERROR;
+            m_logger(LOG_DEBUG,
+                     "Manager reported a protocol error (" + std::to_string(httpCode) + "): " +
+                     std::string(body));
+            break;
+    }
+
+    m_syncState.cv.notifyAll();
     return true;
+}
+
+void AgentSyncProtocol::applyServiceUnavailable(std::string_view body)
+{
+    m_syncState.lastSyncManagerNotReady = true;
+
+    // The feed is the one cause the body tells apart: it is expected on every new manager and must
+    // not be reported as a communication failure (#40683).
+    if (isFeedNotReadyBody(body))
+    {
+        m_syncState.lastSyncResult = SyncResult::FEED_NOT_READY;
+        m_logger(LOG_DEBUG, "Manager's vulnerability feed is not ready (503): " + std::string(body));
+        return;
+    }
+
+    m_syncState.lastSyncResult = SyncResult::COMMUNICATION_ERROR;
+    m_logger(LOG_DEBUG, "Manager reported not ready (503): " + std::string(body));
 }
 
 void AgentSyncProtocol::clearSyncState()
@@ -1351,43 +1633,10 @@ void AgentSyncProtocol::clearSyncState()
     m_syncState.reset();
 }
 
-std::vector<PersistedData> AgentSyncProtocol::filterDataByRanges(
-    const std::vector<PersistedData>& sourceData,
-    const std::vector<std::pair<uint64_t, uint64_t>>& ranges)
-{
-    std::vector<PersistedData> result;
-
-    if (ranges.empty() || sourceData.empty())
-    {
-        return result;
-    }
-
-    for (const auto& item : sourceData)
-    {
-        for (const auto& range : ranges)
-        {
-            if (range.second < range.first)
-            {
-                m_logger(LOG_ERROR, "Requested set of ranks malformed. Aborting.");
-                return {};
-            }
-
-            if (item.seq >= range.first && item.seq <= range.second)
-            {
-                result.push_back(item);
-                break;
-            }
-        }
-    }
-
-    return result;
-}
-
 Wazuh::SyncSchema::Mode AgentSyncProtocol::toProtocolMode(Mode mode) const
 {
     static const std::unordered_map<Mode, Wazuh::SyncSchema::Mode> modeMap =
     {
-        {Mode::FULL, Wazuh::SyncSchema::Mode::ModuleFull},
         {Mode::DELTA, Wazuh::SyncSchema::Mode::ModuleDelta},
         {Mode::CHECK, Wazuh::SyncSchema::Mode::ModuleCheck},
         {Mode::METADATA_DELTA, Wazuh::SyncSchema::Mode::MetadataDelta},
@@ -1481,7 +1730,7 @@ void AgentSyncProtocol::stop()
     // This prevents crashes when the object is destroyed while waiting
     {
         std::lock_guard<std::mutex> lock(m_syncState.mtx);
-        m_syncState.cv.notify_all();
+        m_syncState.cv.notifyAll();
     }
 
     m_logger(LOG_DEBUG, "Stop requested for sync protocol.");

@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2015, Wazuh Inc.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -11,12 +11,46 @@
 #include <stddef.h>
 #include <setjmp.h>
 #include <cmocka.h>
+#include <unistd.h>
+#include <signal.h>
 
-#include "agentd.h"
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
 #include "../wrappers/wazuh/shared/url_wrappers.h"
+#include "../wrappers/wazuh/shared/validate_op_wrappers.h"
+#include "agentd.h"
+
+/* The <config_report> tests below run the real ClientConf(), which probes AGENT_ANCHOR_CA
+ * relative to this binary's working directory -- shared with test_client_conf_ssl_resolution,
+ * whose anchor tests create and remove a file there. Nothing here asserts on agt->ssl, so a
+ * stale anchor changes no outcome today; it is cleared anyway because that file arriving
+ * silently changes what ClientConf() resolves, and this binary runs first. */
+static int clear_stale_anchor(void **state) {
+    (void) state;
+
+    unlink(AGENT_ANCHOR_CA);
+    rmdir("etc/certs");
+
+    return 0;
+}
 
 #ifdef TEST_AGENT
+
+/* agentd.c calls w_https_client_start()/w_https_client_stop(), which would drag
+ * https_client_bridge.o (and its hc_* module references) into this test binary.
+ * test_agentd does not exercise the client, so stub the two entry points.
+ * The stub reports success: AgentdStart() now merror_exit()s on a false
+ * return, which none of these tests expect. */
+bool __wrap_w_https_client_start(void) { return true; }
+void __wrap_w_https_client_stop(void) {}
+
+/* exit() is noreturn, so the wrapper must not return either: falling back into
+ * agentd_shutdown() after the call would land past an omitted epilogue. Same
+ * mock_assert() convention __wrap__merror_exit() already uses, so every test
+ * below calls it through expect_assert_failure(). */
+void __wrap_exit(int code) {
+    check_expected(code);
+    mock_assert(0, "exit called", __FILE__, __LINE__);
+}
 
 static int setup_group(void **state) {
     curl_response *response;
@@ -349,6 +383,182 @@ void test_read_configuration_invalid(void** state) {
     assert_false(atc->package_uninstallation);
 }
 
+// ----------------------------------------------------------------------------------------------------------------------------------------------
+// AntiTamperingConf
+
+/* The agent library reads AGENTCONFIG as built with CLIENT, its relative etc/shared/agent.conf. This test
+ * is built without CLIENT, where AGENTCONFIG is the manager's path, so it names the agent's file itself. */
+#define AGENT_SHARED_CONF "etc/shared/agent.conf"
+
+char *__wrap_os_read_agent_profile(void) {
+    return strdup("test");
+}
+
+static void write_agent_conf(const char *profile, const char *value) {
+    FILE *fp = fopen(AGENT_SHARED_CONF, "w");
+    assert_non_null(fp);
+    fprintf(fp, "<agent_config profile=\"%s\"><anti_tampering><package_uninstallation>%s</package_uninstallation></anti_tampering></agent_config>", profile, value);
+    fclose(fp);
+    will_return(__wrap_getDefine_Int_default, 1); // <agent><remote_conf>, read before the shared agent.conf
+}
+
+static int setup_anti_tampering_conf(void **state) {
+    os_calloc(1, sizeof(anti_tampering), atc);
+    mkdir("etc", 0755);
+    mkdir("etc/shared", 0755);
+    return 0;
+}
+
+static int teardown_anti_tampering_conf(void **state) {
+    os_free(atc);
+    unlink(AGENT_SHARED_CONF);
+    rmdir("etc/shared");
+    rmdir("etc");
+    return 0;
+}
+
+void test_anti_tampering_conf_shared_match(void **state) {
+    write_agent_conf("test", "yes");
+    expect_string(__wrap__mdebug2, formatted_msg, "Matched agent config profile name [test]");
+
+    assert_int_equal(AntiTamperingConf("test_anti_tampering_no.conf"), 0);
+    assert_true(atc->package_uninstallation);
+}
+
+void test_anti_tampering_conf_shared_no_match(void **state) {
+    write_agent_conf("other", "no");
+    expect_string(__wrap__mdebug2, formatted_msg, "[other] did not match agent config profile name [test]");
+
+    assert_int_equal(AntiTamperingConf("test_anti_tampering.conf"), 0);
+    assert_true(atc->package_uninstallation);
+}
+
+void test_anti_tampering_conf_invalid_local_shared_match(void **state) {
+    write_agent_conf("test", "yes");
+    expect_string(__wrap__merror, formatted_msg, "Invalid content for tag 'package_uninstallation'.");
+    expect_string(__wrap__merror, formatted_msg, "(1202): Configuration error at 'test_anti_tampering_invalid.conf'.");
+    expect_string(__wrap__mdebug2, formatted_msg, "Matched agent config profile name [test]");
+
+    assert_int_equal(AntiTamperingConf("test_anti_tampering_invalid.conf"), OS_INVALID);
+    assert_true(atc->package_uninstallation);
+}
+
+// ----------------------------------------------------------------------------------------------------------------------------------------------
+// ClientConf: <config_report> default posture
+
+static int setup_client_conf(void** state)
+{
+    (void)state;
+    os_calloc(1, sizeof(agent), agt);
+    os_calloc(1, sizeof(anti_tampering), atc);
+
+    return 0;
+}
+
+static int teardown_client_conf(void** state)
+{
+    (void)state;
+    /* agt->enrollment is a by-value struct (#38465); Free_Agent() now frees
+     * its heap fields directly, unlike the old malloc'd enrollment context
+     * this teardown used to have to tear down by hand. */
+    Free_Agent(agt);
+
+    os_free(agt);
+    os_free(atc);
+
+    return 0;
+}
+
+static void expect_valid_server_ip(void)
+{
+    expect_string(__wrap_OS_IsValidIP, ip_address, "10.0.0.1");
+    expect_value(__wrap_OS_IsValidIP, final_ip, NULL);
+    will_return(__wrap_OS_IsValidIP, 1);
+
+    /* #38624: every config_report fixture still spells the manager as the deprecated
+     * <address>/<port> pair, so ClientConf() also logs the single <endpoint> that
+     * replaces it. Asserting the text here pins the suggestion these fixtures produce. */
+    expect_string(__wrap__minfo, formatted_msg,
+                  "<agent><manager><address> and <port> are deprecated. Replace them with a "
+                  "single <endpoint>10.0.0.1:1517/wazuh-manager</endpoint>");
+}
+
+/* ClientConf() now resolves the enrollment retry pair through the defines reader, <max> first and
+ * <delta> second. The fixtures set neither option, so the queued values are the shipped defaults. */
+static void expect_enrollment_retry_reads(void)
+{
+    will_return(__wrap_getDefine_Int_default, 60); // agent.enrollment_retry_max
+    will_return(__wrap_getDefine_Int_default, 5);  // agent.enrollment_retry_delta
+}
+
+/* <config_report> absent -> ClientConf() must leave it enabled, with the
+ * effective intervals (not zero) visible directly on agt: the manager still
+ * needs the periodic /config snapshot from a config nobody touched, and
+ * anything reading agt directly (e.g. the /config JSON dump) should see the
+ * real cadence instead of the transport module's zero-means-unset sentinel. */
+static void test_config_report_enabled_when_absent(void** state)
+{
+    (void)state;
+    expect_valid_server_ip();
+    will_return(__wrap_getDefine_Int, 0); // <agent><remote_conf>
+    expect_enrollment_retry_reads();
+
+    assert_int_equal(ClientConf("test_config_report_default.conf"), 1);
+    assert_int_equal(agt->config_report.enabled, 1);
+    assert_int_equal(agt->config_report.interval, 3600);
+    assert_int_equal(agt->stats_report.interval, 60);
+}
+
+/* An explicit <enabled>no</enabled> must still be able to turn it off. */
+static void test_config_report_explicit_no_is_respected(void** state)
+{
+    (void)state;
+    expect_valid_server_ip();
+    will_return(__wrap_getDefine_Int, 0); // <agent><remote_conf>
+    expect_enrollment_retry_reads();
+
+    assert_int_equal(ClientConf("test_config_report_disabled.conf"), 1);
+    assert_int_equal(agt->config_report.enabled, 0);
+    assert_int_equal(agt->config_report.interval, 3600); // Default untouched: no <interval> tag in this fixture.
+}
+
+/* An explicit <interval> must still override the default ClientConf() seeds. */
+static void test_config_report_custom_interval_is_respected(void** state)
+{
+    (void)state;
+    expect_valid_server_ip();
+    will_return(__wrap_getDefine_Int, 0); // <agent><remote_conf>
+    expect_enrollment_retry_reads();
+
+    assert_int_equal(ClientConf("test_config_report_custom_interval.conf"), 1);
+    assert_int_equal(agt->config_report.enabled, 1);     // No <enabled> tag: stays on the default.
+    assert_int_equal(agt->config_report.interval, 1800); // 30m, overriding the 3600s default.
+}
+
+/* agentd_shutdown */
+
+static void test_agentd_shutdown_sigterm_exits_zero(void **state) {
+    (void) state;
+
+    expect_string(__wrap__minfo, formatted_msg,
+                  "(1225): SIGNAL [(15)-(Terminated)] Received. Exit Cleaning...");
+    expect_value(__wrap_exit, code, 0);
+
+    expect_assert_failure(agentd_shutdown(SIGTERM));
+}
+
+/* The handler must not branch on the signal: every signal StartSIG2() routes to it
+ * is a requested stop. */
+static void test_agentd_shutdown_sigint_exits_zero(void **state) {
+    (void) state;
+
+    expect_string(__wrap__minfo, formatted_msg,
+                  "(1225): SIGNAL [(2)-(Interrupt)] Received. Exit Cleaning...");
+    expect_value(__wrap_exit, code, 0);
+
+    expect_assert_failure(agentd_shutdown(SIGINT));
+}
+
 #endif // TEST_AGENT
 
 int main(void) {
@@ -376,9 +586,24 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_read_configuration_yes, setup_config, teardown_config),
         cmocka_unit_test_setup_teardown(test_read_configuration_no, setup_config, teardown_config),
         cmocka_unit_test_setup_teardown(test_read_configuration_invalid, setup_config, teardown_config),
+        cmocka_unit_test_setup_teardown(test_anti_tampering_conf_shared_match, setup_anti_tampering_conf, teardown_anti_tampering_conf),
+        cmocka_unit_test_setup_teardown(test_anti_tampering_conf_shared_no_match, setup_anti_tampering_conf, teardown_anti_tampering_conf),
+        cmocka_unit_test_setup_teardown(test_anti_tampering_conf_invalid_local_shared_match, setup_anti_tampering_conf, teardown_anti_tampering_conf),
+
+        // ClientConf: <config_report> default posture
+        cmocka_unit_test_setup_teardown(
+            test_config_report_enabled_when_absent, setup_client_conf, teardown_client_conf),
+        cmocka_unit_test_setup_teardown(
+            test_config_report_explicit_no_is_respected, setup_client_conf, teardown_client_conf),
+        cmocka_unit_test_setup_teardown(
+            test_config_report_custom_interval_is_respected, setup_client_conf, teardown_client_conf),
+
+        // agentd_shutdown
+        cmocka_unit_test(test_agentd_shutdown_sigterm_exits_zero),
+        cmocka_unit_test(test_agentd_shutdown_sigint_exits_zero),
 
 #endif // TEST_AGENT
     };
 
-    return cmocka_run_group_tests(tests, NULL, NULL);
+    return cmocka_run_group_tests(tests, clear_stale_anchor, NULL);
 }

@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -14,16 +14,6 @@
 
 #include "utf8_winapi_wrapper.h"
 
-wchar_t* __wrap_auto_to_wide(const char* input);
-
-char* __wrap_wide_to_utf8(const wchar_t* input);
-
-char* __wrap_wide_to_ansi(const wchar_t* input);
-
-char* __wrap_auto_to_utf8(const char* input);
-
-char* __wrap_auto_to_ansi(const char* input);
-
 int __wrap_utf8_stat64(const char* pathname, struct _stat64* statbuf);
 
 HANDLE __wrap_utf8_CreateFile(const char* utf8_path,
@@ -34,9 +24,9 @@ HANDLE __wrap_utf8_CreateFile(const char* utf8_path,
                               DWORD flags,
                               HANDLE h_template);
 
-BOOL __wrap_utf8_ReplaceFile(const char* old_name, const char* new_name, const char* backup_name, DWORD flags);
-
 BOOL __wrap_utf8_DeleteFile(const char* utf8_path);
+
+BOOL __wrap_utf8_RemoveDirectory(const char* utf8_path);
 
 DWORD __wrap_utf8_GetFileAttributes(const char* utf8_path);
 

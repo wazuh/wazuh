@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: AGPL-3.0-or-later
 OLD_PWD="$(pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -14,10 +15,16 @@ export WAZUH_STANDALONE_LOG_LEVEL="info"
 export WAZUH_STORE_PATH="${DATA_PATH}/store"
 export WAZUH_OUTPUTS_PATH="${DATA_PATH}/outputs"
 export WAZUH_KVDB_IOC_PATH="${DATA_PATH}/kvdb-ioc"
+# wazuh-indexer writes its IOC feed to <path.home>/engine/data/iocs.ndjson
+export WAZUH_KVDB_IOC_INPUT_PATH="${DATA_PATH}"
 export WAZUH_CM_RULESET_PATH="${DATA_PATH}/content"
-export WAZUH_SERVER_API_SOCKET="${SOCKET_PATH}/engine-api.sock"
+export WAZUH_SERVER_API_SOCKET="${SOCKET_PATH}/engine-api-http.sock"
 export WAZUH_STREAMLOG_BASE_PATH="${LOG_PATH}"
 export WAZUH_SERVER_ENABLE_EVENT_PROCESSING="false"
+# No block cache for the IoC stores: the bundle has no event pipeline, so the only IoC lookups are the
+# tester's (/logtest), which without a block cache read through the OS page cache. 0 avoids reserving a
+# cache for them.
+export WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES="0"
 export WAZUH_SERVER_API_MAX_RESOURCE_PAYLOAD_SIZE="50000"
 export WAZUH_SERVER_API_MAX_RESOURCE_KVDB_PAYLOAD_SIZE="100000"
 

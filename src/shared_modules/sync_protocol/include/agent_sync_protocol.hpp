@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -10,17 +10,19 @@
 #ifndef AGENT_SYNC_PROTOCOL_HPP
 #define AGENT_SYNC_PROTOCOL_HPP
 
-#include "agent_sync_protocol_c_interface_types.h"
 #include "agent_sync_protocol_types.hpp"
 #include "iagent_sync_protocol.hpp"
-#include "mqueue_transport.hpp"
+#include "monotonicCondition.hpp"
+#include "sync_socket_transport.hpp"
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -30,15 +32,31 @@ class AgentSyncProtocol : public IAgentSyncProtocol
         /// @brief Constructs the synchronization protocol handler.
         /// @param moduleName Name of the module associated with this instance.
         /// @param dbPath Optional path to the SQLite database file for this protocol instance. If not provided, only in-memory synchronization is available.
-        /// @param mqFuncs Functions used to interact with MQueue.
         /// @param logger Logger function
-        /// @param queue Optional persistent queue to use for message storage and retrieval.
-        /// @param syncEndDelay Delay for synchronization end message in seconds
         /// @param timeout Default timeout for synchronization operations.
         /// @param retries Default number of retries for synchronization operations.
-        /// @param maxEps Default maximum events per second for synchronization operations.
-        explicit AgentSyncProtocol(const std::string& moduleName, std::optional<std::string> dbPath, MQ_Functions mqFuncs, LoggerFunc logger, std::chrono::seconds syncEndDelay, std::chrono::seconds timeout,
-                                   unsigned int retries, size_t maxEps, std::shared_ptr<IPersistentQueue> queue = nullptr);
+        /// @param queue Optional persistent queue to use for message storage and retrieval.
+        /// @param syncTransport Optional carrier for whole sessions; defaults to the queue-sync socket.
+        /// @param isFeedBased True when this instance's sessions are checked against a
+        ///        manager-tracked feed position rather than a per-item/global-state checksum --
+        ///        currently only syscollector's dedicated VD sync-protocol instance. Only affects
+        ///        the wording of a 409/CHECKSUM_ERROR failure reason (see
+        ///        determineSyncFailureReasonBasedOnSyncResult()); every other instance (FIM, SCA,
+        ///        agent-info, syscollector's own regular inventory sync) leaves this false.
+        /// @param flushBatchSize Optional override for the persistent queue's flush batch size (see PersistentQueue).
+        /// @param flushInterval Optional override for the persistent queue's flush interval (see PersistentQueue).
+        /// @param walAutocheckpointPages Optional override for the persistent queue's default storage backend's
+        ///                               WAL auto-checkpoint threshold, in pages (see PersistentQueue).
+        /// @param cacheSizeKiB Optional override for the persistent queue's default storage backend's
+        ///                     page cache size, in KiB (see PersistentQueue).
+        explicit AgentSyncProtocol(const std::string& moduleName, std::optional<std::string> dbPath, LoggerFunc logger,
+                                   std::shared_ptr<IPersistentQueue> queue = nullptr,
+                                   std::shared_ptr<ISyncSessionTransport> syncTransport = nullptr,
+                                   bool isFeedBased = false,
+                                   std::optional<std::size_t> flushBatchSize = std::nullopt,
+                                   std::optional<std::chrono::milliseconds> flushInterval = std::nullopt,
+                                   std::optional<int32_t> walAutocheckpointPages = std::nullopt,
+                                   std::optional<int32_t> cacheSizeKiB = std::nullopt);
 
         /// @copydoc IAgentSyncProtocol::persistDifference
         void persistDifference(const std::string& id,
@@ -48,32 +66,23 @@ class AgentSyncProtocol : public IAgentSyncProtocol
                                uint64_t version,
                                bool isDataContext = false) override;
 
-        /// @copydoc IAgentSyncProtocol::persistDifferenceInMemory
-        void persistDifferenceInMemory(const std::string& id,
-                                       Operation operation,
-                                       const std::string& index,
-                                       const std::string& data,
-                                       uint64_t version) override;
-
         /// @copydoc IAgentSyncProtocol::synchronizeModule
         SyncModuleResult synchronizeModule(Mode mode, Option option = Option::SYNC) override;
 
         /// @copydoc IAgentSyncProtocol::requiresFullSync
-        bool requiresFullSync(const std::string& index,
-                              const std::string& checksum) override;
+        IntegrityCheckResult requiresFullSync(const std::string& index,
+                                              const std::string& checksum) override;
 
-        /// @copydoc IAgentSyncProtocol::clearInMemoryData
-        void clearInMemoryData() override;
+        /// @copydoc IAgentSyncProtocol::clearIntegrityProgress
+        void clearIntegrityProgress(const std::string& index) override;
 
         /// @copydoc IAgentSyncProtocol::synchronizeMetadataOrGroups
         SyncModuleResult synchronizeMetadataOrGroups(Mode mode, const std::vector<std::string>& indices, uint64_t globalVersion) override;
 
         /// @copydoc IAgentSyncProtocol::notifyDataClean
-        bool notifyDataClean(const std::vector<std::string>& indices, Option option = Option::SYNC) override;
-
-        /// @copydoc IAgentSyncProtocol::sendDataContextMessages
-        bool sendDataContextMessages(uint64_t session,
-                                     const std::vector<PersistedData>& data) override;
+        SyncModuleResult notifyDataClean(const std::vector<std::string>& indices,
+                                         Option option = Option::SYNC,
+                                         bool trackConsecutiveFailures = false) override;
 
         /// @copydoc IAgentSyncProtocol::fetchPendingItems
         std::vector<PersistedData> fetchPendingItems(bool onlyDataValues = true) override;
@@ -83,6 +92,46 @@ class AgentSyncProtocol : public IAgentSyncProtocol
 
         /// @copydoc IAgentSyncProtocol::deleteDatabase
         void deleteDatabase() override;
+
+        /// @brief Set the ceiling on how many bytes one sync session may carry.
+        ///
+        /// The value belongs to <agent><batch><size>, the same limit that bounds a
+        /// /stateless request, but this library cannot read it: it links neither the
+        /// configuration layer nor an XML parser. The daemon hosting the modules reads
+        /// it and hands it down before any module builds its protocol instance;
+        /// instances take a copy at construction, so a late call never changes a
+        /// session already being planned. Zero leaves the built-in default in place.
+        ///
+        /// @param maxBytes Maximum bytes per session, or 0 to keep the default.
+        static void setSessionMaxBytes(size_t maxBytes);
+
+        /// @brief Set how many blocks one DELTA sync cycle may send before the rest waits for the next cycle.
+        ///
+        /// The value belongs to the agent.sync_max_blocks_per_cycle internal option, which the daemon
+        /// hosting the modules reads and hands down before any module builds its protocol instance, like
+        /// setSessionMaxBytes(). Instances take a copy at construction. Zero leaves the built-in default
+        /// in place. The VD options are bounded too, but they fetch with no byte budget, so their first
+        /// block already carries the whole queue.
+        ///
+        /// @param maxBlocks Maximum blocks per sync cycle, or 0 to keep the default.
+        static void setMaxBlocksPerSync(size_t maxBlocks);
+
+        /// @brief Returns the agent id this process is currently synchronizing under.
+        ///
+        /// Reads the shared-memory metadata provider -- the same source, through the same call,
+        /// that stamps every outgoing session's `Start.agentid` (see buildFullSessionBuffer).
+        /// A module comparing against this value can therefore never force a resync stamped with
+        /// an id different from the one it compared against.
+        ///
+        /// Static, not a member of IAgentSyncProtocol: the agent id is process-global state
+        /// rather than per-instance, and keeping it off the interface leaves every existing mock
+        /// untouched. The C counterpart is asp_get_agent_id().
+        ///
+        /// @return The agent id as a positive integer, or 0 when the provider has published
+        ///         nothing yet or holds a value that is not a plain number. Callers must treat 0
+        ///         as "unknown", never as "changed": an unavailable provider, or one still
+        ///         holding the previous id, must not look like a new identity.
+        static long currentAgentId();
 
         /// @copydoc IAgentSyncProtocol::stop
         void stop() override;
@@ -105,8 +154,14 @@ class AgentSyncProtocol : public IAgentSyncProtocol
         /// @brief Name of the module associated with this instance.
         std::string m_moduleName;
 
-        /// @brief The MQueue message transport.
-        std::unique_ptr<MQueueTransport> m_transport;
+        /// @brief True when this instance's sessions are checked against a manager-tracked feed
+        ///        position (currently only syscollector's VD instance) rather than a
+        ///        per-item/global-state checksum. See the constructor's doc comment.
+        bool m_isFeedBased;
+
+        /// @brief Carries a whole session to the agent over the queue-sync STREAM
+        ///        socket, which has no 64 KB bound.
+        std::shared_ptr<ISyncSessionTransport> m_syncTransport;
 
         /// @brief Persistent message queue used to store and replay differences for synchronization.
         std::shared_ptr<IPersistentQueue> m_persistentQueue;
@@ -114,112 +169,187 @@ class AgentSyncProtocol : public IAgentSyncProtocol
         /// @brief Logger function
         LoggerFunc m_logger;
 
-        /// @brief Delay for synchronization end message in seconds
-        std::chrono::seconds m_syncEndDelay;
-
         /// @brief Stop flag to abort ongoing operations
         std::atomic<bool> m_stopRequested{false};
 
-        /// @brief In-memory vector to store PersistedData for recovery scenarios
-        std::vector<PersistedData> m_inMemoryData;
+        /// @brief Retries for the local sync-socket hand-off.
+        ///
+        /// How many times runSession() re-submits to the HTTPS transport's intake
+        /// socket when that socket is transiently unavailable (e.g. agentd restart).
+        /// Fixed; the HTTP-level retry count lives in the transport layer.
+        static constexpr unsigned int SYNC_HANDOFF_RETRIES = 3;
 
-        /// @brief Default timeout for synchronization operations
-        std::chrono::seconds m_timeout;
+        /// @brief Safety-net ceiling on how long runSession() waits for on_sync_response.
+        ///
+        /// The HTTPS client fires on_sync_response for every outcome WITHIN wazuh-agentd,
+        /// but the result still has to cross the bridge (https_client_bridge.c) and a
+        /// module-local socket to reach this wait - a hop that can silently drop it (no
+        /// route for the session, a full module socket, a send() failure). Without a
+        /// ceiling here that drop wedges this module's sync forever. The value is set well
+        /// above https_client's own worst case for one /stateful session at the defaults (5
+        /// attempts * 90s statefulTimeoutMs + 4 backoff gaps capped at 60s, ~11.5 minutes) so it
+        /// only fires on an actual delivery failure, never on a slow-but-alive manager. Both
+        /// operands are configurable and neither is compared against this constant, so a raised
+        /// https_stateful_attempts or _timeout can still cross it.
+        static constexpr auto SESSION_RESPONSE_TIMEOUT = std::chrono::minutes(15);
 
-        /// @brief Default number of retries for synchronization operations
-        unsigned int m_retries;
+        /// @brief Total attempts for a module integrity check (requiresFullSync()) before
+        ///        trusting a checksum mismatch (409) as genuine.
+        ///
+        /// A bulk write to the indexer may not be visible yet when the manager checks it,
+        /// which used to make the manager retry internally against the indexer up to 5
+        /// times before answering. That loop moved here (2026-08-04, #38117/#38128) so the
+        /// manager stops holding the connection for the whole retry budget: on a 409 the
+        /// agent itself re-sends the same integrity check, spaced by CHECKSUM_RETRY_DELAY,
+        /// and only reports a real mismatch once every attempt in this budget agrees.
+        static constexpr unsigned int CHECKSUM_MISMATCH_MAX_ATTEMPTS = 5;
 
-        /// @brief Default maximum events per second for synchronization operations
-        size_t m_maxEps;
+        /// @brief How long the mismatches already reported for an index keep counting toward
+        ///        CHECKSUM_MISMATCH_MAX_ATTEMPTS after the last of them.
+        ///
+        /// They are kept in the persistent queue so a restart does not discard a confirmation
+        /// in progress, and until the index is cleaned so an interrupted recovery is retried
+        /// after one more 409. Past this age the confirmation starts over, so they only span a
+        /// check cut short by a stop or an integrity_interval shorter than this.
+        static constexpr auto CHECKSUM_MISMATCH_PROGRESS_TTL = std::chrono::hours(1);
 
         /// @brief Updates the consecutive-failure streak with the outcome of a synchronization.
         /// @param success Whether the synchronization succeeded.
-        /// @param stopped Whether it was aborted because a stop was requested.
+        /// @param expectedFailure Whether it failed for an expected reason: a stop was requested,
+        ///        or the manager's vulnerability feed is still loading.
         /// @return Consecutive failed synchronizations including this one, or 0 on success.
         ///
-        /// A stop-induced abort leaves the streak untouched: it reports nothing about the manager.
-        unsigned int trackSyncOutcome(bool success, bool stopped);
+        /// An expected failure leaves the streak untouched: it is not a sign of a problem the
+        /// modules should escalate.
+        unsigned int trackSyncOutcome(bool success, bool expectedFailure);
 
-        /// @brief Sends a start message to the server
+        /// @brief Bumps (or, if a stop was requested, just reads) the consecutive-failure streak
+        ///        for the local sync intake being unreachable.
+        /// @param stopped Whether it was aborted because a stop was requested. Takes this as an
+        ///        already-computed parameter, mirroring trackSyncOutcome(), instead of calling
+        ///        shouldStop() again here: a second, independent read of m_stopRequested could
+        ///        observe a stop() that landed after the caller's own read, leaving the returned
+        ///        SyncModuleResult's "stopped" field and this streak disagreeing about whether one
+        ///        was in flight.
+        /// @return Consecutive checkStatus() failures in a row, including this one.
+        ///
+        /// Separate from @ref m_consecutiveSyncFailures: this fires before the handshake is even
+        /// attempted, and that counter is reserved for outcomes that reach it.
+        unsigned int trackLocalTransportFailure(bool stopped);
+
+        /// @brief Waits for agent metadata to become available - indefinitely,
+        ///        unless a stop is requested - then builds the Start table into
+        ///        an existing FlatBuffer builder. Owns the metadata lifetime end
+        ///        to end.
+        /// @param builder Builder to emit the table into.
         /// @param mode Sync mode
-        /// @param dataSize Size of data to send
         /// @param uniqueIndices Vector of unique indices to be synchronized
         /// @param option Synchronization option.
         /// @param globalVersion Optional global version to include in the Start message
-        /// @return True on success, false on failure or timeout
-        bool sendStartAndWaitAck(Mode mode,
-                                 size_t dataSize,
-                                 const std::vector<std::string>& uniqueIndices,
-                                 Option option = Option::SYNC,
-                                 std::optional<uint64_t> globalVersion = std::nullopt);
+        /// @return The Start offset, or a null offset when metadata or groups are
+        ///         unavailable, or a stop was requested.
+        flatbuffers::Offset<Wazuh::SyncSchema::Start> waitMetadataAndBuildStart(
+            flatbuffers::FlatBufferBuilder& builder,
+            Mode mode,
+            const std::vector<std::string>& uniqueIndices,
+            Option option = Option::SYNC,
+            std::optional<uint64_t> globalVersion = std::nullopt);
 
-        /// @brief Receives a startack message from the server
-        /// @param timeout Timeout to wait for Ack
-        /// @return True on success, false on failure
-        bool receiveStartAck(std::chrono::seconds timeout);
+        /// @brief One checksum declaration inside a session.
+        struct ChecksumEntry
+        {
+            std::string index;
+            std::string checksum;
+        };
 
-        /// @brief Sends data messages to the server
-        /// @param session Session id
-        /// @param data Data to send
-        /// @return True on success, false on failure
-        bool sendDataMessages(uint64_t session,
-                              const std::vector<PersistedData>& data);
+        /// @brief Everything a session carries. All four flows (module sync,
+        ///        metadata/groups, integrity check, data clean) differ only in
+        ///        which of these are populated, so they all go through
+        ///        runSession() and produce one FullSession message.
+        struct SessionContent
+        {
+            Mode mode {Mode::DELTA};
+            std::vector<std::string> indices;
+            Option option {Option::SYNC};
+            std::optional<uint64_t> globalVersion;
+            std::vector<PersistedData> dataValues;
+            std::vector<PersistedData> dataContexts;
+            std::vector<PersistedData> dataCleans;
+            std::vector<ChecksumEntry> checksums;
+        };
 
-        /// @brief Sends a checksum module message to the server
-        /// @param session Session id
-        /// @param index Index name
-        /// @param checksum Checksum value
-        /// @return True on success, false on failure
-        bool sendChecksumMessage(uint64_t session,
-                                 const std::string& index,
-                                 const std::string& checksum);
+        /// @brief Sends one whole session and waits for the manager's answer.
+        ///        Retries resend the entire session under the same id, which is
+        ///        what makes the retry safe: the manager dedups on it.
+        /// @param content What the session carries.
+        /// @return True when the manager accepted it.
+        bool runSession(const SessionContent& content);
 
-        /// @brief Sends DataClean messages to the server for each data item
-        /// @param session Session id
-        /// @param data Vector of PersistedData to send as DataClean messages
-        /// @return True on success, false on failure
-        bool sendDataCleanMessages(uint64_t session,
-                                   const std::vector<PersistedData>& data);
+        /// @brief Whether this synchronization option must bypass FullSession size capping.
+        bool isUncappedSyncOption(Option option) const;
 
-        /// @brief Sends an end message to the server
-        /// @param session Session id
-        /// @param dataToSync The complete vector of data items being synchronized in the current session.
-        /// @return True on success, false on failure or timeout
-        bool sendEndAndWaitAck(uint64_t session,
-                               const std::vector<PersistedData>& dataToSync);
+        /// @brief Splits DELTA sync into capped FullSessions by fetching blocks from the queue,
+        ///        sending at most m_maxBlocksPerSync of them.
+        SyncModuleResult synchronizeDeltaByBlocks(Option option);
 
-        /// @brief Sends a flatbuffer message as a string to the server
-        /// @param fbData Flatbuffer data
-        /// @return True on success, false on failure
-        bool sendFlatBufferMessageAsString(const std::vector<uint8_t>& fbData);
+        /// @brief Applies the /stateful HTTP result received from https_client callback
+        ///        routing. This IS the sync protocol's response path: there is no EndAck
+        ///        FlatBuffer message anymore, so every outcome (success or failure) arrives
+        ///        this way.
+        /// @param httpCode Raw HTTP status code the manager answered with (200, 400, 403,
+        ///        409, 413, 500, 503...). 0 means no HTTP response was received at all
+        ///        (timeout/connect/TLS failure/abort), handled like a 503.
+        /// @param body Raw JSON response body (may be empty). The HTTP code determines the
+        ///        outcome; the body only tells which mismatch a 409 is and whether a 503 is
+        ///        the vulnerability feed still loading, and is logged.
+        /// @param expectedSession Session that this result belongs to. It must match the
+        ///        session in flight, so 0 never does. The check is performed under
+        ///        m_syncState.mtx so it is race-free with a concurrent session start.
+        bool applyHttpResult(int httpCode, std::string_view body, uint64_t expectedSession);
+
+        /// @brief Records a 503 answer: the manager is not ready, and the body tells whether that
+        ///        is its vulnerability feed still loading. Called by applyHttpResult() with
+        ///        m_syncState.mtx held.
+        /// @param body Raw JSON response body (may be empty).
+        void applyServiceUnavailable(std::string_view body);
+
+        /// @brief Picks the id for a new session. The agent chooses it because the
+        ///        single-message exchange has no StartAck to carry one back; a retry
+        ///        reuses the same value so the manager can dedup on it.
+        /// @return A session id unique within this agent.
+        static uint64_t nextSessionId();
+
+        /// @brief Serializes a whole session as one FullSession message.
+        /// @param content What the session carries.
+        /// @return The serialized message, or an empty vector on failure.
+        std::vector<uint8_t> buildFullSessionMessage(const SessionContent& content);
 
         /// @brief Defines the possible phases of a synchronization process.
         enum class SyncPhase
         {
             /// @brief The protocol is not in an active synchronization process.
             Idle,
-            /// @brief A start message has been sent, waiting for the manager's StartAck.
-            WaitingStartAck,
-            /// @brief An end message has been sent, waiting for the manager's EndAck.
-            WaitingEndAck
+            /// @brief The session has been sent, waiting for the manager's answer.
+            WaitingResponse
         };
-
-        /// @brief Validate phase and session
-        /// @param receivedPhase Received synchronization phase
-        /// @param incomingSession Session received in message
-        /// @return True if current phase and session match the expected ones
-        bool validatePhaseAndSession(const SyncPhase receivedPhase, const uint64_t incomingSession);
 
         /// @brief Safely resets the synchronization state by acquiring a lock.
         void clearSyncState();
 
-        /// @brief Filters a vector of persisted data based on a list of sequence number ranges.
-        /// @param sourceData The complete vector of `PersistedData` items.
-        /// @param ranges A vector of pairs [begin, end] inclusive range of sequence numbers.
-        /// @return A new vector containing only the `PersistedData` items that match the requested ranges.
-        std::vector<PersistedData> filterDataByRanges(
-            const std::vector<PersistedData>& sourceData,
-            const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
+        /// @brief Returns the stored mismatch progress of an index while it is still valid.
+        /// @param index The index to look up.
+        /// @return The progress, or std::nullopt if there is none, it expired or it cannot be read.
+        std::optional<IntegrityProgress> loadMismatchProgress(const std::string& index);
+
+        /// @brief Stores the number of mismatches reported in a row for an index.
+        ///        Storage errors are logged and leave the confirmation in memory only.
+        /// @param index The index the mismatches belong to.
+        /// @param mismatches The number of mismatches reported in a row.
+        void storeMismatchProgress(const std::string& index, unsigned int mismatches);
+
+        /// @brief Removes the stored mismatch progress of an index. Storage errors are logged.
+        /// @param index The index whose progress is removed.
+        void clearMismatchProgress(const std::string& index);
 
         /// @brief Converts internal Mode enum to protocol schema Mode.
         /// @param mode The internal Mode enum value.
@@ -243,31 +373,16 @@ class AgentSyncProtocol : public IAgentSyncProtocol
             std::mutex mtx;
 
             /// @brief Condition variable used to signal waiting threads.
-            std::condition_variable cv;
+            MonotonicCondition cv;
 
-            /// @brief Indicates whether a StartAck response has been received.
-            bool startAckReceived = false;
-
-            /// @brief Indicates whether an EndAck response has been received.
-            bool endAckReceived = false;
-
-            /// @brief Indicates that a ReqRet message has been received.
-            bool reqRetReceived = false;
+            /// @brief Indicates whether a terminal response has been received.
+            bool responseReceived = false;
 
             /// @brief Indicates that the manager reported a error, forcing the sync to fail.
             bool syncFailed = false;
 
-            /// @brief Indicates that the manager is still processing the session (EndAck with Processing status).
-            bool processingAckReceived = false;
-
-            /// @brief Ranges requested by the manager via ReqRet message.
-            std::vector<std::pair<uint64_t, uint64_t>> reqRetRanges;
-
             /// @brief Current phase of the synchronization process.
             SyncPhase phase = SyncPhase::Idle;
-
-            /// @brief Unique identifier for the current synchronization session, received from the manager.
-            uint64_t session = 0;
 
             /// @brief Last sync operation result for detailed error reporting.
             SyncResult lastSyncResult = SyncResult::SUCCESS;
@@ -278,6 +393,24 @@ class AgentSyncProtocol : public IAgentSyncProtocol
             /// established session).
             bool lastSyncManagerNotReady = false;
 
+            /// @brief True when the sync was aborted because a prerequisite the manager has to
+            /// supply first (the assigned groups) has not arrived yet. See
+            /// @ref SyncModuleResult::awaitingPrerequisite.
+            bool lastSyncAwaitingPrerequisite = false;
+
+            /// @brief Raw HTTP body of the last non-2xx response, captured for CHECKSUM_ERROR
+            /// (409) so determineSyncFailureReasonBasedOnSyncResult() can tell a real feed-offset
+            /// mismatch apart from a checksum mismatch instead of guessing from isFeedBased alone.
+            std::string lastSyncFailureBody;
+
+            /// @brief Numeric session ID of the current in-flight session.
+            ///
+            /// Set by runSession() before the first send attempt and cleared on reset().
+            /// applyHttpResult() validates incoming HCRESULT payloads against this
+            /// value so that a stale response from a previous (timed-out) session cannot
+            /// satisfy a newer one.
+            uint64_t currentSession = 0;
+
             /// @brief Destructor ensures all waiting threads are woken up before destruction.
             ///
             /// This prevents deadlocks when the condition variable is destroyed while threads are still waiting.
@@ -285,7 +418,7 @@ class AgentSyncProtocol : public IAgentSyncProtocol
             {
                 std::lock_guard<std::mutex> lock(mtx);
                 syncFailed = true;
-                cv.notify_all();
+                cv.notifyAll();
             }
 
             /// @brief Resets all internal flags and clears received ranges.
@@ -293,16 +426,14 @@ class AgentSyncProtocol : public IAgentSyncProtocol
             /// This should be called before starting a new synchronization cycle.
             void reset()
             {
-                startAckReceived = false;
-                endAckReceived = false;
-                reqRetReceived = false;
+                responseReceived = false;
                 syncFailed = false;
-                processingAckReceived = false;
-                reqRetRanges.clear();
                 phase = SyncPhase::Idle;
-                session = 0;
                 lastSyncResult = SyncResult::SUCCESS;
                 lastSyncManagerNotReady = false;
+                lastSyncAwaitingPrerequisite = false;
+                lastSyncFailureBody.clear();
+                currentSession = 0;
             }
         };
 
@@ -335,6 +466,41 @@ class AgentSyncProtocol : public IAgentSyncProtocol
         /// managerNotReady is a manager-wide condition: a real success means the manager is ready, and
         /// resetting the streak on it is correct regardless of which flow observed it.
         std::atomic<unsigned int> m_consecutiveSyncFailures{0};
+
+        /// @brief Consecutive checkStatus() failures in a row, reset the moment it succeeds again.
+        ///
+        /// Deliberately not @ref m_consecutiveSyncFailures: this measures failures to reach the
+        /// local sync intake, which happens before any handshake is attempted, so it says nothing
+        /// about the manager and must not share a counter that is reserved for outcomes that do.
+        std::atomic<unsigned int> m_consecutiveLocalTransportFailures{0};
+
+        /// Built-in ceiling on one session, used until a daemon calls setSessionMaxBytes()
+        /// with what <agent><batch><size> says. Same 1 MiB the HTTPS transport applies to
+        /// a /stateless request when that option is unset, so the limit is one number
+        /// agent-wide however it is reached.
+        static constexpr size_t FULLSESSION_MAX_BYTES = 1U * 1024U * 1024U;
+
+        /// Process-wide, because the limit is one agent-wide decision and the modules
+        /// that build these instances have no configuration of their own to carry it.
+        static std::atomic<size_t> s_sessionMaxBytes;
+
+        /// This instance's copy, taken at construction.
+        size_t m_sessionMaxBytes {FULLSESSION_MAX_BYTES};
+
+        static constexpr size_t FULLSESSION_PREFILTER_GRACE_BYTES = 64U * 1024U;
+
+        /// Built-in number of blocks per DELTA sync cycle, used until a daemon calls
+        /// setMaxBlocksPerSync(). 50 blocks of the 1 MiB default session keep about the
+        /// 50 MiB per cycle that 10 blocks of the former 5 MiB session allowed.
+        static constexpr size_t FULLSESSION_MAX_BLOCKS_PER_SYNC = 50U;
+
+        /// Process-wide for the same reason as @ref s_sessionMaxBytes.
+        static std::atomic<size_t> s_maxBlocksPerSync;
+
+        /// This instance's copy, taken at construction.
+        size_t m_maxBlocksPerSync {FULLSESSION_MAX_BLOCKS_PER_SYNC};
+
+        static constexpr std::string_view HTTP_RESULT_PREFIX = "HCRESULT:";
 };
 
 #endif // AGENT_SYNC_PROTOCOL_HPP

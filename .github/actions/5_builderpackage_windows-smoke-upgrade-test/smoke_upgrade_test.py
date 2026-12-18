@@ -96,6 +96,22 @@ def install_package(package_path):
         except Exception as e:
             print(f"Warning: Unable to process msiexec log file: {e}")
 
+def set_dummy_manager_ip():
+    """
+    5.x packages ignore WAZUH_MANAGER, so the agent keeps the placeholder endpoint
+    (0.0.0.0:1517/wazuh-manager/) and does not start. Set a dummy address, as the
+    Linux upgrade test does.
+    """
+    conf_path = r"C:\Program Files (x86)\ossec-agent\ossec.conf"
+    try:
+        with open(conf_path, "rb") as f:
+            content = f.read()
+        with open(conf_path, "wb") as f:
+            f.write(content.replace(b"<endpoint>0.0.0.0:", b"<endpoint>1.1.1.1:"))
+    except OSError as e:
+        print(f"Error: Unable to set the manager address in {conf_path} -> {e}")
+        sys.exit(1)
+
 def verify_installation(expected_version):
     success_pattern = "Product: Wazuh Agent -- Installation completed successfully"
 
@@ -117,6 +133,19 @@ def verify_installation(expected_version):
         agent_exe = r"C:\Program Files (x86)\ossec-agent\wazuh-agent.exe"
         if not os.path.exists(agent_exe):
             print(f"Error: Wazuh agent not found at {agent_exe}")
+            return False
+
+        start_menu = os.path.join(os.environ.get("PROGRAMDATA", r"C:\ProgramData"),
+                                  "Microsoft", "Windows", "Start Menu", "Programs")
+        gui_shortcut = os.path.join(start_menu, "Wazuh", "Wazuh Agent Manager.lnk")
+        if not os.path.isfile(gui_shortcut):
+            print(f"Error: agent GUI shortcut not found at {gui_shortcut}")
+            return False
+        # The released MSI's own uninstall, which the upgrade runs, removes this folder, so this
+        # does not cover the new cleanup of shortcuts the NSIS installer left there.
+        legacy_folder = os.path.join(start_menu, "OSSEC")
+        if os.path.exists(legacy_folder):
+            print(f"Error: legacy Start menu folder still present at {legacy_folder}: {os.listdir(legacy_folder)}")
             return False
 
         print("Starting Wazuh service...")
@@ -171,6 +200,7 @@ def main():
     # 2. Download & install old package
     old_package_path = download_package(old_package_url)
     install_package(old_package_path)
+    set_dummy_manager_ip()
 
     # 3. Find & install new package
     new_pkg_dir = r"C:\win-agent-base"

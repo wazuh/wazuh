@@ -1,6 +1,5 @@
 # Makefile for Wazuh API
-# Copyright (C) 2015, Wazuh Inc.
-# May 3, 2017
+# Copyright (C) Wazuh Inc.
 #
 # Syntax: make [ all | backup | install | restore | service ]
 
@@ -29,7 +28,6 @@ install:
     # Copy files and create folders
 	$(INSTALL_DIR) $(INSTALLDIR)/api
 	$(INSTALL_RW_DIR) $(INSTALLDIR)/api/configuration
-	$(INSTALL_RW_DIR) $(INSTALLDIR)/api/configuration/ssl
 	$(INSTALL_RW_DIR) $(INSTALLDIR)/api/configuration/security
 
 	$(INSTALL_CONFIG_FILE) api/configuration/api.yaml ${INSTALLDIR}/api/configuration

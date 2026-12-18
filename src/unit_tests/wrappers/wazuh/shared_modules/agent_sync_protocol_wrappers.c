@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -12,20 +12,17 @@
 __attribute__((weak)) void __wrap_asp_sync_module_hook(void) {
 }
 
-AgentSyncProtocolHandle* __wrap_asp_create(const char* module, const char* db_path, const MQ_Functions* mq_funcs, asp_logger_t logger, unsigned int sync_end_delay, unsigned int timeout, unsigned int retries, size_t max_eps) {
+AgentSyncProtocolHandle* __wrap_asp_create(const char* module, const char* db_path, asp_logger_t logger,
+                                           uint64_t flush_batch_size, uint64_t flush_interval_ms,
+                                           uint64_t wal_autocheckpoint_pages, uint64_t cache_size_kib) {
     check_expected_ptr(module);
-    (void)mq_funcs;
     (void)db_path;
     (void)logger;
-    check_expected(sync_end_delay);
-    check_expected(timeout);
-    check_expected(retries);
-    check_expected(max_eps);
+    (void)flush_batch_size;
+    (void)flush_interval_ms;
+    check_expected(wal_autocheckpoint_pages);
+    check_expected(cache_size_kib);
     return mock_ptr_type(AgentSyncProtocolHandle*);
-}
-
-void __wrap_asp_destroy(AgentSyncProtocolHandle* handle) {
-    check_expected_ptr(handle);
 }
 
 void __wrap_asp_persist_diff(AgentSyncProtocolHandle* handle,
@@ -42,35 +39,38 @@ void __wrap_asp_persist_diff(AgentSyncProtocolHandle* handle,
     check_expected(version);
 }
 
+static bool s_asp_sync_module_use_full_result = false;
+
+void __wrap_asp_sync_module_use_full_result(bool enable) {
+    s_asp_sync_module_use_full_result = enable;
+}
+
 SyncModuleResult_t __wrap_asp_sync_module(AgentSyncProtocolHandle* handle,
                             int mode) {
     check_expected_ptr(handle);
     check_expected(mode);
     __wrap_asp_sync_module_hook();
+
+    if (s_asp_sync_module_use_full_result) {
+        return *(SyncModuleResult_t *)mock_type(SyncModuleResult_t *);
+    }
+
     SyncModuleResult_t result = {0};
     result.success = mock_type(bool);
     return result;
 }
 
-void __wrap_asp_persist_diff_in_memory(AgentSyncProtocolHandle* handle,
-                                       const char* id,
-                                       int operation,
-                                       const char* index,
-                                       const char* data) {
-    check_expected_ptr(handle);
-    check_expected_ptr(id);
-    check_expected(operation);
-    check_expected_ptr(index);
-    check_expected_ptr(data);
-}
-
-bool __wrap_asp_requires_full_sync(AgentSyncProtocolHandle* handle,
-                                   const char* index,
-                                   const char* checksum) {
+IntegrityCheckResult_t __wrap_asp_requires_full_sync(AgentSyncProtocolHandle* handle,
+                                                     const char* index,
+                                                     const char* checksum) {
     check_expected_ptr(handle);
     check_expected_ptr(index);
     check_expected_ptr(checksum);
-    return mock_type(bool);
+    return *mock_ptr_type(IntegrityCheckResult_t*);
+}
+
+long __wrap_asp_get_agent_id(void) {
+    return mock_type(long);
 }
 
 bool __wrap_asp_parse_response_buffer(AgentSyncProtocolHandle* handle, const uint8_t* data, size_t length) {
@@ -80,19 +80,6 @@ bool __wrap_asp_parse_response_buffer(AgentSyncProtocolHandle* handle, const uin
     return mock_type(bool);
 }
 
-void __wrap_asp_clear_in_memory_data(AgentSyncProtocolHandle* handle) {
-    check_expected_ptr(handle);
-}
-
-SyncModuleResult_t __wrap_asp_sync_metadata_or_groups(AgentSyncProtocolHandle* handle,
-                                                      int mode) {
-    check_expected_ptr(handle);
-    check_expected(mode);
-    SyncModuleResult_t result = {0};
-    result.success = mock_type(bool);
-    return result;
-}
-
 bool __wrap_asp_notify_data_clean(AgentSyncProtocolHandle* handle,
                                   const char** indices,
                                   size_t indices_count) {
@@ -100,6 +87,15 @@ bool __wrap_asp_notify_data_clean(AgentSyncProtocolHandle* handle,
     check_expected_ptr(indices);
     check_expected(indices_count);
     return mock_type(bool);
+}
+
+SyncModuleResult_t __wrap_asp_notify_data_clean_result(AgentSyncProtocolHandle* handle,
+                                                       const char** indices,
+                                                       size_t indices_count) {
+    check_expected_ptr(handle);
+    check_expected_ptr(indices);
+    check_expected(indices_count);
+    return *mock_ptr_type(SyncModuleResult_t *);
 }
 
 void __wrap_asp_delete_database(AgentSyncProtocolHandle* handle) {

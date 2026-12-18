@@ -1,7 +1,6 @@
 /*
  * Wazuh Syscollector
- * Copyright (C) 2015, Wazuh Inc.
- * November 15, 2020.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -83,9 +82,8 @@ EXPORTED void syscollector_release_resources();
 EXPORTED void syscollector_start();
 
 // Sync protocol C wrapper functions
-EXPORTED void syscollector_init_sync(const char* moduleName, const char* syncDbPath, const char* syncDbPathVD, const MQ_Functions* mqFuncs, unsigned int syncEndDelay, unsigned int timeout,
-                                     unsigned int retries,
-                                     size_t maxEps, uint32_t integrityInterval);
+EXPORTED void syscollector_init_sync(const char* moduleName, const char* syncDbPath, const char* syncDbPathVD,
+                                     uint32_t integrityInterval);
 EXPORTED bool syscollector_sync_module(Mode_t mode);
 EXPORTED void syscollector_persist_diff(const char* id, Operation_t operation, const char* index, const char* data, uint64_t version);
 EXPORTED bool syscollector_parse_response(const unsigned char* data, size_t length);
@@ -143,9 +141,8 @@ typedef void(*syscollector_stop_func)();
 typedef void(*syscollector_release_resources_func)();
 
 // Sync protocol C wrapper functions
-typedef void(*syscollector_init_sync_func)(const char* moduleName, const char* syncDbPath, const char* syncDbPathVD, const MQ_Functions* mqFuncs, unsigned int syncEndDelay, unsigned int timeout,
-                                           unsigned int retries,
-                                           size_t maxEps, uint32_t integrityInterval);
+typedef void(*syscollector_init_sync_func)(const char* moduleName, const char* syncDbPath, const char* syncDbPathVD,
+                                           uint32_t integrityInterval);
 typedef bool(*syscollector_sync_module_func)(Mode_t mode);
 typedef void(*syscollector_persist_diff_func)(const char* id, Operation_t operation, const char* index, const char* data, uint64_t version);
 typedef bool(*syscollector_parse_response_func)(const unsigned char* data, size_t length);

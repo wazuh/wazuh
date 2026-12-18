@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "mmdb.hpp"
 
 namespace builder::builders::mmdb
@@ -108,7 +109,7 @@ MapBuilder getMMDBGeoBuilder(const std::shared_ptr<geo::IManager>& geoManager)
 {
     return [geoManager](const std::vector<OpArg>& opArgs, const std::shared_ptr<const IBuildCtx>& buildCtx) -> MapOp
     {
-        utils::assertSize(opArgs, 1, utils::MAX_OP_ARGS);
+        utils::assertSize(opArgs, 1);
         utils::assertRef(opArgs, 0);
 
         const auto& ipRef = *std::static_pointer_cast<Reference>(opArgs[0]);
@@ -132,7 +133,8 @@ MapBuilder getMMDBGeoBuilder(const std::shared_ptr<geo::IManager>& geoManager)
         auto resDB = geoManager->getLocator(geo::Type::CITY);
         if (resDB.isError())
         {
-            throw std::runtime_error(fmt::format("{} -> Failure: Error getting geo city locator: {}", name, resDB.readableStr()));
+            throw std::runtime_error(
+                fmt::format("{} -> Failure: Error getting geo city locator: {}", name, resDB.readableStr()));
         }
 
         const auto isTestMode = buildCtx->isTestMode();
@@ -164,7 +166,7 @@ MapBuilder getMMDBASNBuilder(const std::shared_ptr<geo::IManager>& geoManager)
     {
         const auto name = buildCtx->context().opName;
 
-        utils::assertSize(opArgs, 1, utils::MAX_OP_ARGS);
+        utils::assertSize(opArgs, 1);
         utils::assertRef(opArgs, 0);
 
         const auto& ipRef = *std::static_pointer_cast<Reference>(opArgs[0]);
@@ -186,7 +188,8 @@ MapBuilder getMMDBASNBuilder(const std::shared_ptr<geo::IManager>& geoManager)
         auto resDB = geoManager->getLocator(geo::Type::ASN);
         if (resDB.isError())
         {
-            throw std::runtime_error(fmt::format("{} -> Failure: Error getting geo asn locator: {}", name, resDB.readableStr()));
+            throw std::runtime_error(
+                fmt::format("{} -> Failure: Error getting geo asn locator: {}", name, resDB.readableStr()));
         }
         const auto isTestMode = buildCtx->isTestMode();
 

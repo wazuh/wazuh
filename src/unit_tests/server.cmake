@@ -36,9 +36,13 @@ set(TEST_DEPS
     -Wl,--start-group
     ${WAZUHLIB}
     ${WAZUHEXT}
-    -lrouter
     -lschema_validator
+    # libconfig's w_mconf_*() (etc/wazuh-manager.conf) wraps the C++ manager_config library.
+    -lmanager_config
+    ${SRC_FOLDER}/external/pugixml/build/libpugixml.a
     -Wl,--end-group
+    -lstdc++
+    -lm
     -lpthread
     -ldl
     -lcmocka
@@ -50,4 +54,4 @@ add_subdirectory(wazuh_db)
 add_subdirectory(os_auth)
 add_subdirectory(os_crypto)
 add_subdirectory(wazuh_modules)
-add_subdirectory(monitord)
+add_subdirectory(util)

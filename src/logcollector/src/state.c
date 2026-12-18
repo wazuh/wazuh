@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * All rights reserved.
  *
  * This program is free software; you can redistribute it
@@ -18,10 +18,13 @@
 
 #ifdef WIN32
 #define localtime_r(x, y) localtime_s(y, x)
+/* No portable gmtime_r on the mingw C runtime; same shim the other C callers
+ * use (see syscheckd/src/file/events.c). */
+#define gmtime_r(x, y) (gmtime_s(y, x) == 0 ? (y) : NULL)
 #endif
 
-#define W_LC_STATE_TIME_FORMAT "%Y-%m-%d %H:%M:%S" ///< Time format for the JSON and the file output
-#define W_LC_STATE_TIME_LENGHT (19 + 1)            ///< Maximum time size
+#define W_LC_STATE_TIME_FORMAT "%Y-%m-%dT%H:%M:%SZ" ///< ISO 8601 UTC, for the JSON and the file output
+#define W_LC_STATE_TIME_LENGHT (20 + 1)              ///< Maximum time size
 
 /* Global variables */
 
@@ -32,6 +35,12 @@ w_lc_state_storage_t * g_lc_states_global;      ///< global state struct storage
 w_lc_state_storage_t * g_lc_states_interval;    ///< interval state struct storage
 pthread_mutex_t g_lc_raw_stats_mutex;  ///< g_lc_states_* structs mutual exclusion mechanism
 pthread_mutex_t g_lc_json_stats_mutex; ///< g_lc_json_stats mutual exclusion mechanism
+
+#define W_LC_STATE_OPEN_WARN_PERIOD 3600 ///< Seconds between warnings while an unexpected open failure persists
+
+STATIC bool g_lc_state_open_failing;   ///< the last state file open failed
+STATIC int g_lc_state_open_errno;      ///< errno of the last failed open
+STATIC time_t g_lc_state_open_warned;  ///< last time an unexpected open failure was reported
 
 /**
  * @brief Trigger the generation of states
@@ -81,6 +90,15 @@ STATIC void _w_logcollector_state_delete_file(w_lc_state_storage_t * state, char
  */
 STATIC void w_logcollector_state_dump();
 
+/**
+ * @brief Report a failure to open the state file
+ *
+ * A new cause is logged as an error. While the same cause repeats, an unexpected entry at the state file path
+ * is warned about every W_LC_STATE_OPEN_WARN_PERIOD seconds, anything else only at debug level.
+ * @param error errno of the failed open
+ */
+STATIC void w_logcollector_state_open_failed(int error);
+
 #ifdef WIN32
 DWORD WINAPI w_logcollector_state_main(void * args) {
 #else
@@ -106,6 +124,31 @@ void * w_logcollector_state_main(void * args) {
 #endif
 }
 
+STATIC void w_logcollector_state_open_failed(int error) {
+
+    const bool unexpected = error == ELOOP || error == EMLINK || error == EINVAL || error == ENXIO || error == EISDIR;
+
+    if (!g_lc_state_open_failing || error != g_lc_state_open_errno) {
+        merror(FOPEN_ERROR, LOGCOLLECTOR_STATE, error, strerror(error));
+        if (unexpected) {
+            g_lc_state_open_warned = time(NULL);
+        }
+    } else if (unexpected) {
+        const time_t now = time(NULL);
+        if (now - g_lc_state_open_warned >= W_LC_STATE_OPEN_WARN_PERIOD) {
+            mwarn(FOPEN_ERROR, LOGCOLLECTOR_STATE, error, strerror(error));
+            g_lc_state_open_warned = now;
+        } else {
+            mdebug2(FOPEN_ERROR, LOGCOLLECTOR_STATE, error, strerror(error));
+        }
+    } else {
+        mdebug2(FOPEN_ERROR, LOGCOLLECTOR_STATE, error, strerror(error));
+    }
+
+    g_lc_state_open_failing = true;
+    g_lc_state_open_errno = error;
+}
+
 STATIC void w_logcollector_state_dump() {
 
     cJSON * lc_state_json = w_logcollector_state_get();
@@ -120,13 +163,14 @@ STATIC void w_logcollector_state_dump() {
 
     FILE * lc_state_file = NULL;
 
-    if (lc_state_file = wfopen(LOGCOLLECTOR_STATE, "w"), lc_state_file != NULL) {
+    if (lc_state_file = w_fopen_nofollow(LOGCOLLECTOR_STATE_DIR, LOGCOLLECTOR_STATE_NAME, "w"), lc_state_file != NULL) {
+        g_lc_state_open_failing = false;
         if (fwrite(lc_state_str, sizeof(char), len + 1, lc_state_file) < 1) {
             merror(FWRITE_ERROR, LOGCOLLECTOR_STATE, errno, strerror(errno));
         }
         fclose(lc_state_file);
     } else {
-        merror(FOPEN_ERROR, LOGCOLLECTOR_STATE, errno, strerror(errno));
+        w_logcollector_state_open_failed(errno);
     }
 
     os_free(lc_state_str);
@@ -411,12 +455,12 @@ cJSON * _w_logcollector_generate_state(w_lc_state_storage_t * state, bool restar
     }
 
     // Convert timestamp to string
-    localtime_r(&state->start, &tm);
+    gmtime_r(&state->start, &tm);
     strftime(timestamp_tmp, sizeof(timestamp_tmp), W_LC_STATE_TIME_FORMAT, &tm);
     cJSON_AddStringToObject(lc_stats_json, "start", timestamp_tmp);
 
     time_t now = time(NULL);
-    localtime_r(&now, &tm);
+    gmtime_r(&now, &tm);
     strftime(timestamp_tmp, sizeof(timestamp_tmp), W_LC_STATE_TIME_FORMAT, &tm);
     cJSON_AddStringToObject(lc_stats_json, "end", timestamp_tmp);
 

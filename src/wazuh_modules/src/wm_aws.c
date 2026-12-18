@@ -1,7 +1,6 @@
 /*
  * Wazuh Module for AWS S3 integration
- * Copyright (C) 2015, Wazuh Inc.
- * January 08, 2018.
+ * Copyright (C) Wazuh Inc.
  *
  * Updated by Jeremy Phillips <jeremy@uranusbytes.com>
  *
@@ -12,6 +11,7 @@
  */
 
 #include "wmodules.h"
+#include "module_report.h"
 
 #ifdef WAZUH_UNIT_TESTING
 /* Remove static qualifier when testing */
@@ -30,6 +30,9 @@ static void wm_aws_check();                             // Check configuration, 
 static void wm_aws_run_s3(wm_aws *aws_config, wm_aws_bucket *bucket);       // Run a s3 bucket
 static void wm_aws_run_service(wm_aws *aws_config, wm_aws_service *service);// Run a AWS service such as Inspector
 static void wm_aws_run_subscriber(wm_aws *aws_config, wm_aws_subscriber *subscriber); //Run an AWS subscriber
+static void wm_aws_report_exec_failure(int status, const char *title); // Log a command wm_exec() could not run
+static int wm_aws_exec(char *command, char **output, int *status, const char *access_key, const char *secret_key); // Run a command, keys out of its arguments
+static char *wm_aws_bucket_title(const wm_aws_bucket *bucket); // Prefix of the log lines about a bucket
 cJSON *wm_aws_dump(const wm_aws *aws_config);
 
 // Command module context definition
@@ -230,8 +233,8 @@ cJSON *wm_aws_dump(const wm_aws *aws_config) {
         for (iter = aws_config->buckets; iter; iter = iter->next) {
             cJSON *buck = cJSON_CreateObject();
             if (iter->bucket) cJSON_AddStringToObject(buck,"name",iter->bucket);
-            if (iter->access_key) cJSON_AddStringToObject(buck,"access_key",iter->access_key);
-            if (iter->secret_key) cJSON_AddStringToObject(buck,"secret_key",iter->secret_key);
+            module_report_add_secret(buck,"access_key",iter->access_key,wm_unmask_credentials);
+            module_report_add_secret(buck,"secret_key",iter->secret_key,wm_unmask_credentials);
             if (iter->aws_profile) cJSON_AddStringToObject(buck,"aws_profile",iter->aws_profile);
             if (iter->iam_role_arn) cJSON_AddStringToObject(buck,"iam_role_arn",iter->iam_role_arn);
             if (iter->iam_role_duration) cJSON_AddStringToObject(buck, "iam_role_duration",iter->iam_role_duration);
@@ -261,8 +264,8 @@ cJSON *wm_aws_dump(const wm_aws *aws_config) {
         for (iter = aws_config->services; iter; iter = iter->next) {
             cJSON *service = cJSON_CreateObject();
             if (iter->type) cJSON_AddStringToObject(service,"type",iter->type); // type is the name of the service
-            if (iter->access_key) cJSON_AddStringToObject(service,"access_key",iter->access_key);
-            if (iter->secret_key) cJSON_AddStringToObject(service,"secret_key",iter->secret_key);
+            module_report_add_secret(service,"access_key",iter->access_key,wm_unmask_credentials);
+            module_report_add_secret(service,"secret_key",iter->secret_key,wm_unmask_credentials);
             if (iter->aws_profile) cJSON_AddStringToObject(service,"aws_profile",iter->aws_profile);
             if (iter->iam_role_arn) cJSON_AddStringToObject(service,"iam_role_arn",iter->iam_role_arn);
             if (iter->iam_role_duration) cJSON_AddStringToObject(service, "iam_role_duration",iter->iam_role_duration);
@@ -392,6 +395,70 @@ static void wm_aws_add_quoted_arg(char **command, const char *value) {
     os_free(quoted);
 }
 
+// Run an AWS command with no timeout: a first scan of a large bucket can legitimately take hours.
+// Inline keys go to the command through its environment, where aws_tools.py reads them, and not
+// on its command line, which any local user can read while it runs and which is logged.
+
+int wm_aws_exec(char *command, char **output, int *status, const char *access_key, const char *secret_key) {
+#ifndef WIN32
+    char *env[3] = { NULL, NULL, NULL };
+    int n = 0;
+    int ret;
+
+    if (access_key) {
+        wm_strcat(&env[n++], WM_AWS_ACCESS_KEY_ENV "=", '\0');
+        wm_strcat(&env[n - 1], access_key, '\0');
+    }
+    if (secret_key) {
+        wm_strcat(&env[n++], WM_AWS_SECRET_KEY_ENV "=", '\0');
+        wm_strcat(&env[n - 1], secret_key, '\0');
+    }
+
+    ret = wm_exec_env(command, output, status, 0, NULL, env);
+
+    os_free(env[0]);
+    os_free(env[1]);
+    return ret;
+#else
+    // The AWS module does not run on Windows
+    (void)access_key;
+    (void)secret_key;
+    return wm_exec(command, output, status, 0, NULL);
+#endif
+}
+
+// Log a command that wm_exec() could not run. It is not fatal to the module: the next bucket,
+// service or subscriber, and the next scan, each get their own attempt.
+
+void wm_aws_report_exec_failure(int status, const char *title) {
+    // The script could not be run. /usr/bin/env, which runs it, also exits with this code when python3 is missing
+    if (status == EXECVE_ERROR) {
+        mterror(WM_AWS_LOGTAG, "%s Could not execute '%s' (exit code %d). Check that it and the python3 interpreter it runs with are installed.",
+                title, WM_AWS_SCRIPT_PATH, status);
+    } else {
+        mterror(WM_AWS_LOGTAG, "%s Internal error running the command.", title);
+    }
+}
+
+// Build the prefix of the log lines about a bucket: "Bucket: <name> [<account id>][(<alias>)] -".
+// The account id and alias are optional, so the bucket name is what identifies the bucket.
+
+static char *wm_aws_bucket_title(const wm_aws_bucket *bucket) {
+    char *title = NULL;
+
+    wm_strcat(&title, "Bucket:", '\0');
+    wm_strcat(&title, bucket->bucket, ' ');
+    wm_strcat(&title, bucket->aws_account_id, ' ');
+    if (bucket->aws_account_alias) {
+        wm_strcat(&title, "(", bucket->aws_account_id ? '\0' : ' ');
+        wm_strcat(&title, bucket->aws_account_alias, '\0');
+        wm_strcat(&title, ")", '\0');
+    }
+    wm_strcat(&title, "-", ' ');
+
+    return title;
+}
+
 // Run a bucket parsing
 #ifdef WAZUH_UNIT_TESTING
 __attribute__((weak))
@@ -423,14 +490,6 @@ void wm_aws_run_s3(wm_aws *aws_config, wm_aws_bucket *exec_bucket) {
     // bucket arguments
     if (exec_bucket->remove_from_bucket) {
         wm_strcat(&command, "--remove", ' ');
-    }
-    if (exec_bucket->access_key) {
-        wm_strcat(&command, "--access_key", ' ');
-        wm_strcat(&command, exec_bucket->access_key, ' ');
-    }
-    if (exec_bucket->secret_key) {
-        wm_strcat(&command, "--secret_key", ' ');
-        wm_strcat(&command, exec_bucket->secret_key, ' ');
     }
     if (exec_bucket->aws_profile) {
         wm_strcat(&command, "--aws_profile", ' ');
@@ -510,29 +569,19 @@ void wm_aws_run_s3(wm_aws *aws_config, wm_aws_bucket *exec_bucket) {
     }
 
     // Execute
-    char *trail_title = NULL;
-    wm_strcat(&trail_title, "Bucket:", ' ');
-    wm_strcat(&trail_title, exec_bucket->aws_account_id, ' ');
-    if(exec_bucket->aws_account_alias){
-        wm_strcat(&trail_title, "(", '\0');
-        wm_strcat(&trail_title, exec_bucket->aws_account_alias, '\0');
-        wm_strcat(&trail_title, ")", '\0');
-    }
-    wm_strcat(&trail_title, " - ", ' ');
+    char *trail_title = wm_aws_bucket_title(exec_bucket);
 
     mtdebug1(WM_AWS_LOGTAG, "Launching S3 Command: %s", command);
 
-    const int wm_exec_ret_code = wm_exec(command, &output, &status, 0, NULL);
+    const int wm_exec_ret_code = wm_aws_exec(command, &output, &status, exec_bucket->access_key, exec_bucket->secret_key);
 
     os_free(command);
 
-    if (wm_exec_ret_code != 0){
-        mterror(WM_AWS_LOGTAG, "Internal error. Exiting...");
+    if (wm_exec_ret_code != 0) {
+        wm_aws_report_exec_failure(status, trail_title);
         os_free(trail_title);
-        if (wm_exec_ret_code > 0) {
-            os_free(output);
-        }
-        pthread_exit(NULL);
+        os_free(output);
+        return;
     } else if (status > 0) {
         mtwarn(WM_AWS_LOGTAG, "%s Returned exit code %d", trail_title, status);
         if(status == 1) {
@@ -566,7 +615,7 @@ void wm_aws_run_s3(wm_aws *aws_config, wm_aws_bucket *exec_bucket) {
     char *line;
     char *save_ptr = NULL;
     for (line = strtok_r(output, "\n", &save_ptr); line; line = strtok_r(NULL, "\n", &save_ptr)) {
-        wm_sendmsg(usec, aws_config->queue_fd, line, WM_AWS_CONTEXT.name, LOCALFILE_MQ);
+        wm_sendmsg_with_reconnect(usec, &aws_config->queue_fd, line, WM_AWS_CONTEXT.name, LOCALFILE_MQ, WM_AWS_LOGTAG);
     }
 
     os_free(trail_title);
@@ -600,14 +649,6 @@ void wm_aws_run_service(wm_aws *aws_config, wm_aws_service *exec_service) {
     wm_strcat(&command, exec_service->type, ' ');
 
     // service arguments
-    if (exec_service->access_key) {
-        wm_strcat(&command, "--access_key", ' ');
-        wm_strcat(&command, exec_service->access_key, ' ');
-    }
-    if (exec_service->secret_key) {
-        wm_strcat(&command, "--secret_key", ' ');
-        wm_strcat(&command, exec_service->secret_key, ' ');
-    }
     if (exec_service->aws_profile) {
         wm_strcat(&command, "--aws_profile", ' ');
         wm_aws_add_quoted_arg(&command, exec_service->aws_profile);
@@ -686,22 +727,19 @@ void wm_aws_run_service(wm_aws *aws_config, wm_aws_service *exec_service) {
         wm_strcat(&service_title, exec_service->aws_account_alias, '\0');
         wm_strcat(&service_title, ")", '\0');
     }
-    wm_strcat(&service_title, " - ", ' ');
+    wm_strcat(&service_title, "-", ' ');
 
     mtdebug1(WM_AWS_LOGTAG, "Launching S3 Command: %s", command);
 
-    const int wm_exec_ret_code = wm_exec(command, &output, &status, 0, NULL);
+    const int wm_exec_ret_code = wm_aws_exec(command, &output, &status, exec_service->access_key, exec_service->secret_key);
 
     os_free(command);
 
-    if (wm_exec_ret_code) {
-        mterror(WM_AWS_LOGTAG, "Internal error. Exiting...");
+    if (wm_exec_ret_code != 0) {
+        wm_aws_report_exec_failure(status, service_title);
         os_free(service_title);
-
-        if (wm_exec_ret_code > 0) {
-            os_free(output);
-        }
-        pthread_exit(NULL);
+        os_free(output);
+        return;
     } else if (status > 0) {
         mtwarn(WM_AWS_LOGTAG, "%s Returned exit code %d", service_title, status);
         if(status == 1) {
@@ -737,7 +775,7 @@ void wm_aws_run_service(wm_aws *aws_config, wm_aws_service *exec_service) {
     char *line;
     char *save_ptr = NULL;
     for (line = strtok_r(output, "\n", &save_ptr); line; line = strtok_r(NULL, "\n", &save_ptr)) {
-        wm_sendmsg(usec, aws_config->queue_fd, line, WM_AWS_CONTEXT.name, LOCALFILE_MQ);
+        wm_sendmsg_with_reconnect(usec, &aws_config->queue_fd, line, WM_AWS_CONTEXT.name, LOCALFILE_MQ, WM_AWS_LOGTAG);
     }
 
     os_free(output);
@@ -830,22 +868,19 @@ void wm_aws_run_subscriber(wm_aws *aws_config, wm_aws_subscriber *exec_subscribe
     wm_strcat(&subscriber_title, exec_subscriber->type, ' ');
     wm_strcat(&subscriber_title, exec_subscriber->sqs_name, ' ');
 
-    wm_strcat(&subscriber_title, " - ", ' ');
+    wm_strcat(&subscriber_title, "-", ' ');
 
     mtdebug1(WM_AWS_LOGTAG, "Launching S3 Subscriber Command: %s", command);
 
-    const int wm_exec_ret_code = wm_exec(command, &output, &status, 0, NULL);
+    const int wm_exec_ret_code = wm_aws_exec(command, &output, &status, NULL, NULL);
 
     os_free(command);
 
-    if (wm_exec_ret_code) {
-        mterror(WM_AWS_LOGTAG, "Internal error. Exiting...");
+    if (wm_exec_ret_code != 0) {
+        wm_aws_report_exec_failure(status, subscriber_title);
         os_free(subscriber_title);
-
-        if (wm_exec_ret_code > 0) {
-            os_free(output);
-        }
-        pthread_exit(NULL);
+        os_free(output);
+        return;
     } else if (status > 0) {
         mtwarn(WM_AWS_LOGTAG, "%s Returned exit code %d", subscriber_title, status);
         if(status == 1) {
@@ -881,7 +916,7 @@ void wm_aws_run_subscriber(wm_aws *aws_config, wm_aws_subscriber *exec_subscribe
     char *line;
     char *save_ptr = NULL;
     for (line = strtok_r(output, "\n", &save_ptr); line; line = strtok_r(NULL, "\n", &save_ptr)) {
-        wm_sendmsg(usec, aws_config->queue_fd, line, WM_AWS_CONTEXT.name, LOCALFILE_MQ);
+        wm_sendmsg_with_reconnect(usec, &aws_config->queue_fd, line, WM_AWS_CONTEXT.name, LOCALFILE_MQ, WM_AWS_LOGTAG);
     }
 
     os_free(output);

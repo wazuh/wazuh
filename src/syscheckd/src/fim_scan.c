@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -66,12 +66,15 @@ time_t fim_scan() {
     mdebug2(FIM_DIFF_FOLDER_SIZE, DIFF_DIR, syscheck.diff_folder_size);
 
     update_wildcards_config();
+#if defined(__linux__) && defined(ENABLE_AUDIT)
+    fim_ebpf_update_dirs();
+#endif
 
     // First file scan
     fim_file_scan();
 
     // Check if a second file scan is needed
-    if (syscheck.file_limit_enabled) {
+    if (syscheck.file_limit_enabled && !fim_shutdown_process_on()) {
         nodes_count = fim_db_get_count_file_entry();
 
         if (nodes_count >= syscheck.file_entry_limit) {
@@ -80,19 +83,22 @@ time_t fim_scan() {
     }
 
 #ifdef WIN32
-    fim_registry_scan();
+    // The file scan above can take minutes, so the stop may well have arrived during it.
+    if (!fim_shutdown_process_on()) {
+        fim_registry_scan();
+    }
 #endif
 
     gettime(&end);
     end_of_scan = time(NULL);
 
-    if (syscheck.file_limit_enabled) {
+    if (syscheck.file_limit_enabled && !fim_shutdown_process_on()) {
         int files_count = fim_db_get_count_file_entry();
         fim_check_db_state(syscheck.file_entry_limit, files_count, &_files_db_state, FIMDB_FILE_TABLE_NAME);
     }
 
 #ifdef WIN32
-    if (syscheck.registry_limit_enabled) {
+    if (syscheck.registry_limit_enabled && !fim_shutdown_process_on()) {
         fim_check_db_state(syscheck.db_entry_registry_limit,
                            fim_db_get_count_registry_key(),
                            &_registry_key_state,
@@ -122,7 +128,7 @@ time_t fim_scan() {
 
     minfo(FIM_FREQUENCY_ENDED);
 
-    if (isDebug()) {
+    if (isDebug() && !fim_shutdown_process_on()) {
         fim_print_info(start, end, cputime_start); // LCOV_EXCL_LINE
     }
     audit_queue_full_reported = 0;
@@ -180,7 +186,6 @@ void fim_whodata_event(whodata_evt * w_evt) {
         // Otherwise, it could be a file deleted or a directory moved (or renamed).
         w_rwlock_rdlock(&syscheck.directories_lock);
         fim_process_missing_entry(w_evt->path, FIM_WHODATA, w_evt);
-        w_rwlock_unlock(&syscheck.directories_lock);
 #ifndef WIN32
         const unsigned long int inode = strtoul(w_evt->inode, NULL, 10);
         const unsigned long int device = strtoul(w_evt->dev, NULL, 10);
@@ -189,6 +194,7 @@ void fim_whodata_event(whodata_evt * w_evt) {
         callback_data.context = w_evt;
         fim_db_file_inode_search(inode, device, callback_data);
 #endif
+        w_rwlock_unlock(&syscheck.directories_lock);
     }
 }
 

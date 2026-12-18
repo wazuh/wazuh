@@ -1,7 +1,6 @@
 /*
  * Authd settings manager
- * Copyright (C) 2015, Wazuh Inc.
- * May 29, 2017.
+ * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
  * and/or modify it under the terms of the GNU General Public
@@ -11,9 +10,6 @@
 
 #ifndef AUTH_CONFIG_H
 #define AUTH_CONFIG_H
-
-#define AD_CONF_UNPARSED 3
-#define AD_CONF_UNDEFINED 2
 
 #define AUTHD_ALLOW_AGENTS_HIGHER_VERSIONS_DEFAULT false    ///< Default allow_higher_versions value (false)
 
@@ -37,8 +33,11 @@ typedef struct authd_flags_t {
     unsigned short clear_removed:1;
     unsigned short use_password:1;
     unsigned short verify_host:1;
-    unsigned short auto_negotiate:1;
     unsigned short remote_enrollment:1;
+    unsigned short legacy_enrollment:1;  ///< Gates only the legacy TCP/TLS listener (port 1515);
+                                          ///< remote_enrollment is the master switch for all remote
+                                          ///< self-enrollment. Unset, it follows remote.legacy.enabled
+                                          ///< (w_authd_resolve_legacy_enrollment()).
 } authd_flags_t;
 
 typedef struct authd_config_t {
@@ -55,6 +54,39 @@ typedef struct authd_config_t {
     bool ipv6;
     bool allow_higher_versions;
     unsigned int max_agents;
+    /// Seconds a deletion waits before its indexer purge may run (internal option
+    /// `authd.purge_delay`). It is the deletion task's initial NEXT_ATTEMPT_AT offset; 0 makes the
+    /// purge eligible immediately, which is only meant for tests.
+    int purge_delay;
+    /// Seconds authd allows for one wazuh-db round trip (internal option `authd.wdb_timeout`).
+    ///
+    /// It exists because the writer thread creates the deletion rows, and the writer is the thread
+    /// that persists client.keys: with an unbounded client a wedged wazuh-db would HANG it, and a
+    /// stuck writer has no next cycle to self-heal from. Bounded, the same failure is a phase that
+    /// simply did not complete, which the journal makes recoverable.
+    int wdb_timeout;
+    /// Deletion tasks that may be outstanding before authd refuses new deletions at the request
+    /// (`wazuh_modules.manager_task_max_pending_deletes`). 0 disables the bound.
+    ///
+    /// Read from the Task Manager's namespace rather than authd's on purpose: it is ONE bound on
+    /// ONE queue, enforced authoritatively by wazuh-db at creation and pre-checked here so the
+    /// caller gets a refusal instead of a deletion that half-succeeds. Two keys would let the two
+    /// halves drift.
+    int max_pending_deletes;
+    /// Accepted age / clock skew, in seconds, of the `wazuh-enroll+jwt` bearer an agent RE-enrolls with
+    /// (issue #38993). Read from remoted's `remoted.jwt_max_age` / `remoted.jwt_clock_skew` internal
+    /// options on purpose: remoted forwards that bearer unverified and authd (on the master) is the one
+    /// that verifies it, so it must apply the very window the agent's other bearers get -- one knob, no
+    /// drift between the two daemons judging the same clocks. Profile defaults 60 / 30, ceiling 43200.
+    int jwt_max_age;
+    int jwt_clock_skew;
+    /// Seconds a worker adds to an enrollment's deadline before forwarding it to the master. The
+    /// cluster hop needs none -- it only makes the master's check later, which is stricter -- so
+    /// the only thing this absorbs is a master clock running ahead of the worker's, which with NTP
+    /// costs at most a discard in the last milliseconds of the budget, and the agent retries. Any
+    /// value above 0 opens an interval of that length in which the master can still apply a request
+    /// the worker already answered 503. Default 0, ceiling 3600.
+    int enroll_deadline_tolerance;
 } authd_config_t;
 
 /**
@@ -68,5 +100,28 @@ typedef struct authd_config_t {
  * @retval OS_INVALID in case of error. OS_SUCCES otherways.
  */
 int get_time_interval(char *source, time_t *interval);
+
+/**
+ * @brief Validates that a colon-separated string only contains TLS 1.3 ciphersuite names
+ *        accepted by SSL_CTX_set_ciphersuites().
+ *
+ * @param ciphers Colon-separated list of TLS 1.3 ciphersuite names.
+ * @retval OS_INVALID if any token is not a recognized TLS 1.3 ciphersuite name. 0 otherwise.
+ */
+int w_authd_validate_ciphers(const char *ciphers);
+
+struct cJSON;
+
+/**
+ * @brief Resolve `legacy_enrollment` when the `auth` section does not set it.
+ *
+ * Unset, the flag follows `remote.legacy.enabled` (false when the `legacy` block is absent), so a
+ * manager without `<remote><legacy>` opens no legacy port at all. An explicit value in `auth` is kept.
+ *
+ * @param config Configuration already filled by Read_Authd_JSON().
+ * @param auth   Effective `auth` section (may be NULL).
+ * @param remote Effective `remote` section (may be NULL).
+ */
+void w_authd_resolve_legacy_enrollment(authd_config_t *config, const struct cJSON *auth, const struct cJSON *remote);
 
 #endif

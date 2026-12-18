@@ -1,4 +1,4 @@
-# Copyright (C) 2015, Wazuh Inc.
+# Copyright (C) Wazuh Inc.
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
@@ -10,6 +10,10 @@ from wazuh.core.common import AGENT_NAME_LEN_LIMIT, MAX_GROUPS_PER_MULTIGROUP, M
 
 GENERIC_ERROR_MSG = "Wazuh Internal Error. See log for more detail"
 DOCU_VERSION = 'current' if __version__ == '' else '.'.join(__version__.split('.')[:2]).lstrip('v')
+# The sections and fields of wazuh-manager.conf are those of the manager configuration schema.
+MANAGER_CONF_REFERENCE_REMEDIATION = ('See the manager configuration reference for the sections and fields of '
+                                      'wazuh-manager.conf, or run `/var/wazuh-manager/bin/wazuh-manager-conf dump` '
+                                      'on the node to list them with their effective values')
 
 class WazuhException(Exception):
     """
@@ -18,9 +22,10 @@ class WazuhException(Exception):
 
     ERRORS = {
         # < 999: API
-        900: 'One of the API child processes terminated abruptly. The API process pool is not usable anymore. '
-             'Please restart the Wazuh API',
-        901: 'API executor subprocess broke. A service restart may be needed',
+        900: 'One of the API child processes terminated abruptly and its process pool is being created again. '
+             'Retry the request; restart the Wazuh API if the error persists',
+        901: 'The API child process running the request terminated abruptly and its process pool is being created '
+             'again. Retry the request; restart the Wazuh API if the error persists',
 
         # Wazuh: 0999 - 1099
         999: 'Incompatible version of Python',
@@ -40,7 +45,6 @@ class WazuhException(Exception):
                'remediation': 'Please, restart Wazuh to restore sockets'},
         1014: {'message': 'Error communicating with socket',
                'remediation': 'Please, restart Wazuh to restore sockets'},
-        1015: 'Agent version is null. Was the agent ever connected?',
         1016: {'message': 'Error moving file',
                'remediation': 'Please, ensure you have the required file permissions in Wazuh directories'},
         1017: 'Some Wazuh daemons are not ready yet in node "{node_name}" ({not_ready_daemons})',
@@ -52,21 +56,14 @@ class WazuhException(Exception):
         # Configuration: 1100 - 1199
         1101: {'message': 'Requested component does not exist'},
         1102: {'message': 'Invalid section',
-               'remediation': f'Please, visit the official documentation (https://documentation.wazuh.com/'
-                              f'{DOCU_VERSION}/user-manual/reference/ossec-conf/index.html) '
-                              'to get more information about configuration sections'},
+               'remediation': MANAGER_CONF_REFERENCE_REMEDIATION},
         1103: {'message': 'Invalid field in section',
-               'remediation': f'Please, visit the official documentation (https://documentation.wazuh.com/'
-                              f'{DOCU_VERSION}/user-manual/reference/ossec-conf/index.html) '
-                              'to get more information about configuration sections'},
+               'remediation': MANAGER_CONF_REFERENCE_REMEDIATION},
         1104: {'message': 'Invalid type',
                'remediation': 'Insert a valid type'},
         1105: 'Error reading API configuration',
         1106: {'message': 'Requested section not present in configuration',
-               'remediation': 'Please, check your configuration file. '
-                              f'You can visit the official documentation (https://documentation.wazuh.com/'
-                              f'{DOCU_VERSION}/user-manual/reference/ossec-conf/index.html) '
-                              'to get more information about configuration sections'},
+               'remediation': f'Please, check your configuration file. {MANAGER_CONF_REFERENCE_REMEDIATION}'},
         1107: 'Internal options file not found',
         1108: 'Value not found in internal_options.conf',
         1109: 'Option must be a digit',
@@ -85,7 +82,7 @@ class WazuhException(Exception):
         1116: {'message': "Requested component configuration does not exist",
                'remediation': f"Please, visit the official documentation (https://documentation.wazuh.com/"
                               f"{DOCU_VERSION}/user-manual/api/reference.html#operation/"
-                              f"api.controllers.agents_controller.get_agent_config) to check available component "
+                              f"api.controllers.cluster_controller.get_node_config) to check available component "
                               f"configurations"},
         1117: {'message': "Unable to connect with component. The component might be disabled."},
         1118: {'message': "Could not request component configuration"},
@@ -99,11 +96,11 @@ class WazuhException(Exception):
                'remediation': f'To solve this issue, please enable the remote commands in the API settings or add an '
                               f'exception: https://documentation.wazuh.com/{DOCU_VERSION}/user-manual/api/'
                               f'configuration.html#remote-commands-localfile-and-wodle-command'},
-        1125: {'message': 'Invalid ossec configuration',
-               'remediation': 'Please, provide a valid ossec configuration'
+        1125: {'message': 'Invalid manager configuration',
+               'remediation': 'Please, provide a valid manager configuration (/etc/wazuh-manager/wazuh-manager.conf)'
                },
-        1126: {'message': 'Error updating ossec configuration',
-               'remediation': 'Please, ensure `WAZUH_PATH/etc/wazuh-manager.conf` has the proper permissions and ownership.'
+        1126: {'message': 'Error updating manager configuration',
+               'remediation': 'Please, ensure `/etc/wazuh-manager/wazuh-manager.conf` has the proper permissions and ownership.'
                },
         1127: {'message': 'Protected section was modified',
                'remediation': 'To solve this, either revert the changes made to this section or disable the protection '
@@ -114,6 +111,22 @@ class WazuhException(Exception):
                'remediation': f'To solve this issue, please enable agents higher versions in the API settings: '
                               f'https://documentation.wazuh.com/{DOCU_VERSION}/user-manual/api/'
                               f'configuration.html#agents'},
+        1130: {'message': 'Configuration does not match the schema',
+               'remediation': 'The message names the offending option as a JSON pointer (e.g. /auth/use_password). '
+                              'Fix it in `/etc/wazuh-manager/wazuh-manager.conf`; `bin/wazuh-manager-conf validate` '
+                              'reports the same problem.'},
+        1131: {'message': 'XML syntax error',
+               'remediation': 'Please, provide a well-formed XML file with the single root <wazuh_config>: unescaped '
+                              '& or <, legacy comments and multiple roots are not accepted.'},
+        1132: {'message': 'Secret option was modified',
+               'remediation': 'Changing the cluster key or the indexer section (hosts, TLS) requires the '
+                              '`cluster:read_secrets` action over the node. Send the key back as returned by the API '
+                              '(masked as `*****`) and the indexer section unchanged to keep the current ones.'},
+        1133: {'message': 'Masked value could not be restored',
+               'remediation': 'A credential option sent back masked (`*****`), as the API returns it to a caller '
+                              'without `cluster:read_secrets`, keeps the value the group\'s current `agent.conf` holds '
+                              'at the same place: the same sections, with the same attributes, and as many options '
+                              'there as now. Send the real value, or leave the option where it is.'},
 
         # Stats: 1300 - 1399
         1307: {'message': 'Invalid parameters',
@@ -152,12 +165,6 @@ class WazuhException(Exception):
         1706: {'message': 'There is an agent with the same IP or the IP is invalid',
                'remediation': 'Please choose another IP'
                },
-        1707: {'message': 'Cannot send request, agent is not active',
-               'remediation': 'Please, check non-active agents connection and try again. Visit '
-                              f'https://documentation.wazuh.com/{DOCU_VERSION}/user-manual/registering/index.html and '
-                              f'https://documentation.wazuh.com/{DOCU_VERSION}/user-manual/agents/agent-connection.'
-                              f'html to obtain more information on registering and connecting agents'
-               },
         1708: {'message': 'There is an agent with the same ID',
                'remediation': 'Please choose another ID'
                },
@@ -165,7 +172,7 @@ class WazuhException(Exception):
                'remediation': 'The necessary size for the key is 64 characters at least'
                },
         1710: {'message': 'The group does not exist',
-               'remediation': 'Please, use `GET /agents/groups` to find all available groups'
+               'remediation': 'Please, use `GET /groups` to find all available groups'
                },
         1711: {'message': 'The group already exists',
                'remediation': 'Please, use another group ID'
@@ -191,7 +198,7 @@ class WazuhException(Exception):
                'remediation': 'Please enable authd or check if there is any error'
                },
         1727: {'message': 'Error listing group files',
-               'remediation': 'Please, use `GET /agents/groups/:group_id/files` to get all available group files'
+               'remediation': 'Please, use `GET /groups/{group_id}/files` to get all available group files'
                },
         1728: {'message': 'Invalid node type',
                'remediation': f'Valid types are `master` and `worker`. Please, visit https://documentation.wazuh.com/'
@@ -206,10 +213,6 @@ class WazuhException(Exception):
         1734: {'message': 'Error removing agent from group',
                'remediation': f'Agent does not belong to specified group, to assign the agent to a group follow: '
                               f'https://documentation.wazuh.com/{DOCU_VERSION}/user-manual/agents/grouping-agents.html'
-               },
-        1735: {'message': 'Agent version is not compatible with this feature',
-               'remediation': 'Please update the agent, in case the problem persists contact us at: https://github.com'
-                              '/wazuh/wazuh/issues'
                },
         1737: {'message': f"Maximum number of groups per multigroup is {MAX_GROUPS_PER_MULTIGROUP}",
                'remediation': 'Please choose another group or remove an agent from the target group'
@@ -230,11 +233,98 @@ class WazuhException(Exception):
                },
         1761: {'message': 'Could not send restart/reload command. This operation via API requires agent version 5.0 or higher.'
                },
+        1762: {'message': 'Could not get statistics from the agent. '
+                          'This daemon statistics query is only available for agents running a '
+                          'version lower than 5.0; agents on 5.0 or higher report their own '
+                          'statistics over HTTPS instead.'
+               },
+        1763: {'message': 'The agent ID cannot be reused yet',
+               'remediation': 'The documents of the agent that previously used this ID are still '
+                              'being deleted from the indexer. Retry in a few seconds, or use a '
+                              'different agent ID'
+               },
+        1764: {'message': 'Vulnerability scanning requires agent version 5.0 or higher.'
+               },
+        1765: {'message': 'The agent ID is not valid',
+               'remediation': 'The agent ID must be a positive integer no greater than 9999999 (seven digits), '
+                              'and other than 0, which is reserved for the manager'
+               },
+        1766: {'message': 'The agent was not deleted: too many deletions are still pending',
+               'remediation': 'The manager is still removing the documents of previously deleted '
+                              'agents from the indexer. The agent is untouched and can be deleted '
+                              'again once the backlog drains; check the indexer is reachable if it '
+                              'does not'
+               },
+        1767: {'message': 'Enrollment token not found',
+               'remediation': 'Check the token id with GET /agents/enrollment-tokens; a revoked token '
+                              'is still listed'
+               },
+        1768: {'message': 'Enrollment token refused',
+               'remediation': 'The detail names the reason. A request field (address, description, prefix, ttl) '
+                              'must be corrected as it says; a refusal about the listener certificate means the '
+                              'address must be one of the names in remote.https.certificate, signed by '
+                              'remote.https.ca_certificate'
+               },
+        1769: {'message': 'Enrollment tokens can only be managed on the master node',
+               'remediation': 'Send the request to the master node; workers only replicate the token store'
+               },
+        1770: {'message': 'Invalid enrollment token purge scope',
+               'remediation': 'Valid scopes are `dead` (revoked, expired or exhausted tokens) and `all`'
+               },
+        1771: {'message': 'The enrollment token store could not be written',
+               'remediation': 'The change is applied on this manager and will be written as soon as the '
+                              'store file is writable again; check the disk and the permissions of '
+                              '/etc/wazuh-manager/enrollment_tokens.json, then retry'
+               },
+        1772: {'message': 'The agent credentials could not be recorded',
+               'remediation': 'The manager refused the enrollment instead of handing out credentials it '
+                              'could not write down; check the disk and the permissions of '
+                              'queue/authd, and whether too many enrollments are still waiting for '
+                              'wazuh-db, then retry'
+               },
+        1773: {'message': 'Enrollment token request refused by the manager',
+               'remediation': 'Check the request against the field limits in the API spec, then retry'
+               },
+        1774: {'message': 'The agent has never connected to this node, which holds no information about it',
+               'remediation': 'The command is queued on this node and will run when the agent connects to it, '
+                              'within task-manager.task_ttl; do not send it again, as a second request creates a '
+                              'second task and the agent would run both. On a cluster the request is sent to '
+                              'every node and an agent only appears on the nodes it has connected to, so check '
+                              'the `nodes` field for the outcome reported by the node the agent does connect to'
+               },
+        1775: {'message': 'The task could not be created',
+               'remediation': 'The Task Manager did not store the command, so nothing is queued for the agent; '
+                              'see the detail for its answer, check that wazuh-manager-modulesd is running, '
+                              'then send the request again'
+               },
+        1776: {'message': 'The operative system of the agent is unknown',
+               'remediation': 'The agent has not reported its operative system yet. Please, use `GET /agents?select='
+                              'id,name,status` to check whether it has ever connected'
+               },
+        1777: {'message': 'The maximum number of agents has been reached',
+               'remediation': 'Remove agents that are no longer needed, or raise `authd.max_agents` in the '
+                              'internal options'
+               },
+        1778: {'message': 'No agent ID is left to assign: the agent ID counter has reached its maximum',
+               'remediation': 'Agent IDs are never reused, so removing agents does not free any. An agent can '
+                              'still be added with an unused ID no greater than 9999999 through '
+                              '`POST /agents/insert`'
+               },
 
         # Manager:
         1901: {'message': 'Control socket has not been created'
                },
         1902: {'message': 'Connection to control socket failed'
+               },
+        1903: {'message': 'The manager service-control request could not be made or its helper could not be run',
+               'remediation': 'Check that `bin/wazuh-manager-service-control` is installed as `root:wazuh-manager` '
+                              'with mode 4750 or, on a systemd host, that the manager runs under `systemctl start '
+                              'wazuh-manager` and `var/service-control` is a `wazuh-manager` directory; or restart '
+                              'the manager on the node with `systemctl restart wazuh-manager`'
+               },
+        1904: {'message': 'The manager service-control helper refused the {action} request ({detail})',
+               'remediation': 'Run `wazuh-manager-control check` as root on the node to see why, fix the cause and '
+                              'send the request again'
                },
         1908: {'message': 'Error validating configuration',
                'remediation': 'Please, fix the corrupted files'
@@ -279,6 +369,18 @@ class WazuhException(Exception):
         2025: {'message': 'Modulesd request timeout'},
         2026: {'message': 'Modulesd connection error'},
         2027: {'message': 'Could not parse modulesd response as JSON'},
+        # Remoted (admin socket):
+        2028: {'message': 'Could not connect to the remoted admin unix socket'},
+        2029: {'message': 'Invalid remoted admin HTTP response'},
+        2030: {'message': 'Remoted admin request timeout'},
+        2031: {'message': 'Remoted admin connection error'},
+        2032: {'message': 'Could not parse remoted admin response as JSON'},
+
+        2033: {'message': 'Could not connect to the wazuh-db unix socket'},
+        2034: {'message': 'Invalid wazuh-db HTTP response'},
+        2035: {'message': 'wazuh-db request timeout'},
+        2036: {'message': 'wazuh-db connection error'},
+        2037: {'message': 'Could not parse wazuh-db response as JSON'},
 
         # Indexer
         2200: {'message': 'Error connecting to the Indexer service'},
@@ -344,23 +446,35 @@ class WazuhException(Exception):
         3038: "Error while processing extra-valid files",
         3039: "Timeout while waiting to receive a file",
         3040: "Error while waiting to receive a file",
-
-        # HAProxy Helper exceptions
-        3041: "Server status check timed out after adding new servers",
-        3042: "User configuration is not valid",
-        3043: "Could not initialize Proxy API",
-        3044: "Could not connect to the HAProxy dataplane API",
-        3045: "Could not connect to HAProxy",
-        3046: "Invalid credentials for the Proxy API",
-        3047: "Invalid HAProxy Dataplane API specification configured",
-        3048: "Could not detect a valid HAProxy process linked to the Dataplane API",
         3050: "Payload size exceeds maximum allowed limit",
         3051: "Too many concurrent divided messages",
         3052: "Invalid cluster file parameter",
+        3053: "Decompressed file exceeds the maximum allowed size",
         3060: {'message': "Invalid node name format",
                'remediation': f"Check and fix [worker names](https://documentation.wazuh.com/{DOCU_VERSION}/"
                               f"user-manual/reference/ossec-conf/cluster.html#node-name)"
                               " and restart the `wazuh-manager` service."},
+        3061: {'message': 'Unknown cluster item key',
+               'remediation': 'The received file metadata refers to a cluster item key which is not defined in the '
+                              'local cluster configuration. Check that every node of the cluster runs the same Wazuh '
+                              'version and check the `WAZUH_HOME/logs/cluster.log` file to identify the rejected '
+                              'item key.'},
+        3062: {'message': 'Rejected by the cluster synchronization guard',
+               'remediation': 'The reported file was not synchronized because it resolves outside its cluster item '
+                              'directory, is listed as an excluded file, or belongs to a cluster item which is not '
+                              'allowed to be synchronized. Check the `WAZUH_HOME/logs/cluster.log` file to identify '
+                              'the rejected file.'},
+        3063: {'message': 'Cluster protocol handshake failed',
+               'remediation': 'The peer did not complete the cluster protocol handshake: it opened the connection '
+                              'with an unsupported preamble, or it sent a frame the handshake does not allow (one '
+                              'before proving the cluster key, or one larger than a single chunk). Check that every '
+                              'node of the cluster runs the same Wazuh version, that only cluster nodes can reach '
+                              'the cluster port, and check the `WAZUH_HOME/logs/cluster.log` file for the rejected '
+                              'connection.'},
+        3064: {'message': 'Cluster message failed session verification',
+               'remediation': 'A message was decrypted but was not the next message of this connection, or its header '
+                              'did not match its contents. The connection was closed; it may indicate replayed or '
+                              'tampered cluster traffic. Check the `WAZUH_HOME/logs/cluster.log` file.'},
 
         # RBAC exceptions
         # The messages of these exceptions are provisional until the RBAC documentation is published.
@@ -372,11 +486,16 @@ class WazuhException(Exception):
         4002: {'message': 'The specified role does not exist',
                'remediation': 'Please, create the specified role with the endpoint POST /security/roles'},
         4003: {'message': 'The specified rule is invalid',
-               'remediation': "The rule must be in JSON format."},
+               'remediation': 'The rule must be a non-empty JSON object whose keys are the logical operators AND, '
+                              'OR and NOT, holding a rule or a non-empty list of rules, or the functions MATCH, '
+                              'MATCH$, FIND and FIND$, holding a non-empty object.'},
         4005: {'message': 'The specified name or rule already exists'},
         4006: {'message': 'The specified policy is invalid',
                'remediation': 'The policy must be in JSON format and its keys must be "actions", "resources" and'
-                              ' "effect". The actions and resources must be split by ":". Example: agent:id:001'},
+                              ' "effect". The actions and resources must be split by ":". Example: agent:id:001. '
+                              'Neither list may be empty, every action and resource type must be one listed by '
+                              'GET /security/actions and GET /security/resources, and the effect must be "allow" '
+                              'or "deny"'},
         4007: {'message': 'The specified policy does not exist',
                'remediation': 'Please, create the specified policy with the endpoint POST /security/policies'},
         4008: {'message': 'The specified resource is required for a correct Wazuh\'s functionality'},
@@ -418,8 +537,8 @@ class WazuhException(Exception):
         5004: {'message': 'The user could not be removed or updated',
                'remediation': 'Administrator users cannot be removed or updated'},
         5007: {'message': 'Insecure user password provided',
-               'remediation': 'The password must contain at least one upper and lower case letter, a number and a '
-                              'symbol.'},
+               'remediation': 'The password must contain at least one letter and one number, and only '
+                              'printable ASCII characters without spaces.'},
         5008: {'message': 'The current user cannot be deleted',
                'remediation': 'You can delete this user with the administrator user (wazuh) or '
                               'any other user with the necessary permissions'},
@@ -439,7 +558,13 @@ class WazuhException(Exception):
                'remediation': f'This limit can be changed in api.yaml file. More information here: https:/'
                               f'/documentation.wazuh.com/{DOCU_VERSION}/user-manual/api/configuration.html#'
                               f'configuration-file'},
-        6002: {'message': 'The body type is not the one specified in the content-type'},
+        6005: {'message': 'Maximum number of unauthenticated requests per minute reached',
+               'remediation': f'This limit can be changed in api.yaml file. More information here: https:/'
+                              f'/documentation.wazuh.com/{DOCU_VERSION}/user-manual/api/configuration.html#'
+                              f'configuration-file'},
+        6006: {'message': 'Too many login attempts are being processed',
+               'remediation': 'Try again later'},
+        6002: {'message': 'The request body has no content-type or one the operation does not accept'},
         6003: {'message': 'Error trying to load the JWT secret',
                'remediation': 'Make sure you have the right permissions: WAZUH_PATH/api/configuration/security/'
                               'jwt_secret'},
@@ -447,9 +572,17 @@ class WazuhException(Exception):
                'remediation': f'You can enable it using the following endpoint: https://documentation.wazuh.com/'
                               f'{DOCU_VERSION}/user-manual/api/reference.html#operation/api.controllers.'
                               f'security_controller.edit_run_as'},
+
+        # Vulnerability scan
+        8001: {'message': 'Vulnerability detection module has not been initialized yet'},
+        8002: {'message': 'Vulnerability detection feed is not ready yet'},
+        8003: {'message': 'Vulnerability scanner is not ready yet'},
+        8004: {'message': 'Indexer is not available for vulnerability scanning'},
+        8005: {'message': 'Vulnerability scan queue is full, please retry later'},
+        8006: {'message': 'Vulnerability scanner module is shutting down'},
     }
 
-    # Reserve agent upgrade custom errors
+    # Reserve vulnerability scan's remaining custom errors
     ERRORS.update({key: {'message': 'Vulnerability scan\'s reserved exception IDs (8001-9000). '
                                     'The error message will be the output of vulnerability scan module'}
                    for key in range(8007, 9000)})
@@ -637,12 +770,6 @@ class WazuhClusterError(WazuhInternalError):
     _default_title = "Wazuh Cluster Error"
 
 
-class WazuhHAPHelperError(WazuhClusterError):
-    """
-    This type of exception is raised inside the HAProxy Helper.
-    """
-    _default_type = "about:blank"
-    _default_title = "HAProxy Helper Error"
 
 
 class WazuhIndexerError(WazuhInternalError):
@@ -736,12 +863,13 @@ class WazuhTooManyRequests(WazuhError):
     _default_title = "Too Many Requests"
 
 
-class WazuhNotAcceptable(WazuhError):
+class WazuhUnsupportedMediaType(WazuhError):
     """
-    This type of exception is raised as a controlled response to a not acceptable request
+    This type of exception is raised as a controlled response to a request body whose content type is missing or is
+    not one the operation accepts
     """
     _default_type = "about:blank"
-    _default_title = "Not Acceptable"
+    _default_title = "Unsupported Media Type"
 
 class IndexerUnavailableError(WazuhIndexerError):
     """
@@ -749,3 +877,11 @@ class IndexerUnavailableError(WazuhIndexerError):
     """
     _default_type = "about:blank"
     _default_title = "Wazuh Indexer Unavailable"
+
+
+class IndexerConfigurationError(IndexerUnavailableError):
+    """
+    Raised when the indexer cannot be used because of the manager's own configuration or credentials (the indexer
+    section, its hosts or TLS material, the keystore entries). Retrying without changing them cannot succeed.
+    """
+    _default_title = "Wazuh Indexer Misconfigured"

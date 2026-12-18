@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All right reserved.
  *
@@ -10,6 +10,7 @@
 
 #include "shared.h"
 #include "remoted.h"
+#include "mconf-config.h"
 #include <openssl/crypto.h>
 #include <unistd.h>
 
@@ -32,7 +33,7 @@ static void help_remoted(char *home_path)
     print_out("    -u <user>   User to run as (default: %s)", USER);
     print_out("    -g <group>  Group to run as (default: %s)", GROUPGLOBAL);
     print_out("    -c <config> Configuration file to use (default: %s)", WAZUHCONF);
-    print_out("    -D <dir>    Directory to chroot into (default: %s)", home_path);
+    print_out("    -D <dir>    Directory to chdir into (default: %s)", home_path);
     print_out("    -m          Avoid creating shared merged file (read only)");
     print_out(" ");
     os_free(home_path);
@@ -57,6 +58,19 @@ int main(int argc, char **argv)
 
     // Define current working directory
     char * home_path = w_homedir(argv[0]);
+
+    /* Isolated-test override: honor the same environment variable the Engine uses
+     * (WAZUH_MANAGER_FORCE_HOME, see engine/source/base/src/process.cpp getWazuhHome()),
+     * so one variable relocates both daemons into the same sandboxed tree.
+     * Takes precedence over WAZUH_MANAGER_HOME (already resolved by w_homedir());
+     * an explicit -D on the command line below still wins over both. */
+    {
+        const char *forced_home = getenv("WAZUH_MANAGER_FORCE_HOME");
+        if (forced_home && *forced_home) {
+            os_free(home_path);
+            os_strdup(forced_home, home_path);
+        }
+    }
 
     const char *cfg = WAZUHCONF;
     const char *user = USER;
@@ -114,6 +128,17 @@ int main(int argc, char **argv)
         }
     }
 
+    /* A relative -c names a file under the directory the command runs from, like any other command's
+     * path argument: resolve it before the chdir() below moves the working directory to the
+     * installation home, where the same relative path would name another file. */
+    char cfg_path[PATH_MAX];
+    if (!isabspath(cfg)) {
+        if (!abspath(cfg, cfg_path, sizeof(cfg_path))) {
+            merror_exit("Cannot resolve the configuration file path '%s': %s (%d)", cfg, strerror(errno), errno);
+        }
+        cfg = cfg_path;
+    }
+
     /* Change working directory */
     if (chdir(home_path) == -1) {
         merror_exit(CHDIR_ERROR, home_path, errno, strerror(errno));
@@ -159,8 +184,19 @@ int main(int argc, char **argv)
             break;
     }
 
+    /* The options libwazuh reads when it starts a thread (wazuh.thread_stack_size): judged here, on both
+     * paths, because the first thread starts after daemonizing, where a refusal no longer reaches -t. */
+    w_validate_shared_internal_options();
+
     /* Exit if test_config is set */
     if (test_config) {
+        /* Start-up does not require the certificate files to exist; the test run does. */
+        if (w_mconf_validate(cfg) < 0) {
+            merror_exit(CONFIG_ERROR, cfg);
+        }
+        /* The http_*, downstream_* and control_* options are resolved in secure.c, on the daemon
+         * path only, so without this '-t' accepts every one of them whatever the value. */
+        w_remoted_validate_module_config();
         exit(0);
     }
 
@@ -190,11 +226,8 @@ int main(int argc, char **argv)
         merror_exit(SETGID_ERROR, group, errno, strerror(errno));
     }
 
-    /* chroot */
-    if (Privsep_Chroot(home_path) < 0) {
-        merror_exit(CHROOT_ERROR, home_path, errno, strerror(errno));
-    }
-    nowChroot();
+    /* The working directory is the installation directory since the chdir() above, like authd, analysisd and
+     * modulesd: every path the daemon and its HTTPS module open is relative to it. */
     os_free(home_path);
 
     /* Start the signal manipulation */

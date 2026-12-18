@@ -1,4 +1,4 @@
-/* Copyright (C) 2015, Wazuh Inc.
+/* Copyright (C) Wazuh Inc.
  * Copyright (C) 2009 Trend Micro Inc.
  * All rights reserved.
  *
@@ -7,22 +7,6 @@
  * License (version 2) as published by the FSF - Free Software
  * Foundation
  */
-
-/*
- *  The stack smashing protector defeats some BoF via: gcc -fstack-protector
- *  Reference: http://gcc.gnu.org/onlinedocs/gcc-4.1.2/cpp.pdf
- */
-
-#if defined(__GNUC__) && (((__GNUC__ == 4) && (__GNUC_MINOR__ >= 1) && (__GNUC_PATCHLEVEL__ >= 2)) || \
-                          ((__GNUC__ == 4) && (__GNUC_MINOR__ >= 2)) || \
-                           (__GNUC__ >= 5))
-
-/* Heuristically enable the stack protector on sensitive functions */
-#define __SSP__ 1
-
-/* FORTIFY_SOURCE is RedHat / Fedora specific */
-#define FORTIFY_SOURCE
-#endif
 
 #ifndef SHARED_H
 #define SHARED_H
@@ -91,6 +75,17 @@
 #include <ws2tcpip.h>
 #include <shlwapi.h>
 #include <direct.h>
+
+/* windows.h (above) pulls in wincrypt.h, which #defines X509_NAME (and a
+ * few other similarly-named X509/PKCS7/OCSP tokens) as plain integer
+ * constants -- silently shadowing OpenSSL's own typedefs of the same names
+ * for any translation unit that already included an OpenSSL X.509 header
+ * before this point (e.g. a header that includes OpenSSL before shared.h).
+ * openssl/types.h carries an explicit, unconditional #undef for
+ * exactly this collision (see the openssl/openssl issue 9981 tracker);
+ * re-including it here re-runs that undef after windows.h, restoring the
+ * correct meaning for the rest of the translation unit. */
+#include <openssl/types.h>
 #endif
 
 #ifdef __cplusplus
@@ -225,6 +220,7 @@ extern const char *__local_name;
 #include "agent_validate_op.h"
 #include "read-agents.h"
 #include "string_op.h"
+#include "b64url_op.h"
 #include "randombytes.h"
 #include "labels_op.h"
 #include "time_op.h"
@@ -245,6 +241,7 @@ extern const char *__local_name;
 #include "information_messages.h"
 #include "warning_messages.h"
 #include "custom_output_search.h"
+#include "os_cert_bundle.h"
 #include "url.h"
 #include "yaml2json.h"
 #include "cluster_utils.h"
@@ -252,7 +249,6 @@ extern const char *__local_name;
 #include "os_utils.h"
 #include "schedule_scan.h"
 #include "bzip2_op.h"
-#include "enrollment_op.h"
 #include "buffer_op.h"
 #include "atomic.h"
 #include "binaries_op.h"

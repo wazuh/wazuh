@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef _BK_RX_EXPRBUILDER_HPP
 #define _BK_RX_EXPRBUILDER_HPP
 
@@ -8,6 +9,7 @@
 #include <base/expression.hpp>
 #include <base/logging.hpp>
 
+#include "../termFailureLog.hpp"
 #include "tracer.hpp"
 
 namespace bk::rx::detail
@@ -48,6 +50,15 @@ private:
         {
             throw std::runtime_error {"Expression is null"};
         }
+
+        // Restore the inherited publisher when leaving this node: the publisher of a traceable subtree must not
+        // leak to the sibling nodes built after it
+        struct PublisherGuard
+        {
+            Publisher& current;
+            Publisher saved;
+            ~PublisherGuard() { current = std::move(saved); }
+        } publisherGuard {params.publisher, params.publisher};
 
         // Create traceable if found and get the publisher function
         auto traceIt = params.traceables.find(expression->getName());
@@ -148,10 +159,15 @@ private:
                     }
                     catch (const std::exception& e)
                     {
-                        LOG_WARNING("[BK::pipeline] Unexpected error processing term: {} in '{}' with {}",
-                                    e.what(),
-                                    name,
-                                    result->payload()->str());
+                        bk::detail::logTermFailure(name, e.what(), result->payload());
+                        const std::string errorMsg =
+                            fmt::format(R"([{}] -> Failure: operation throw exception.)", name);
+                        *result = base::result::makeFailure(result->payload(), errorMsg);
+                    }
+                    catch (...)
+                    {
+                        // Not a std::exception: left uncaught it ends the stream, and with it the process.
+                        bk::detail::logTermFailure(name, "unknown exception", result->payload());
                         const std::string errorMsg =
                             fmt::format(R"([{}] -> Failure: operation throw exception.)", name);
                         *result = base::result::makeFailure(result->payload(), errorMsg);
