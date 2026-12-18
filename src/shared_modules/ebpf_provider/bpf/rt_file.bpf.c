@@ -195,9 +195,8 @@ struct
 struct rt_inflight
 {
     __u64 op_id;
-    __u64 begin_ns;
     __u32 event_type;
-    __u32 _pad;
+    __u32 consumed;
 };
 
 struct
@@ -614,30 +613,33 @@ statfunc bool holds_until_complete(__u16 event_type)
 
 #endif
 
-/* The rename hooks normally run a few microseconds apart. Give them 100 us
- * to share an id while limiting reuse after a missed return probe. Only a
- * rename has two entry events. */
-#define RENAME_REUSE_NS 100000ULL
-
 /* The op id for this thread's current operation.
  *
  * An entry of a DIFFERENT type belongs to an outer operation this one is
  * nested inside. Leaving it alone means the inner event is simply not held,
  * rather than consuming the outer one's completion: returns 0 then.
  *
- * An entry of the SAME type is either the first half of a rename reaching the
- * second program -- both halves share the id, so one completion releases both
- * -- or a stale entry from an operation that was refused before reaching the
- * VFS layer and so never completed. The two are told apart by age: only a
- * rename has a second entry event, and only within RENAME_REUSE_NS. A stale
- * entry is overwritten, and the event it was holding rides out on the
- * consumer's expiry instead of being released by this operation's
- * completion. */
+ * Only a rename has two entry events. Both programs run on the same hook,
+ * but the first program alone can take longer than the gap we would allow
+ * for pairing them by age. Let the second event consume the right to reuse
+ * the id and leave the entry in place for the return probe. One completion
+ * then releases both halves, however far apart they ran.
+ *
+ * Any other entry of the SAME type is stale. An operation refused before
+ * reaching the VFS has no return probe to clear it. Give this operation a
+ * fresh id so its completion leaves the earlier events to the consumer's
+ * expiry.
+ *
+ * There is one exception. The name filter checks the old and new dentries
+ * separately, so only one half may pass. If that rename is then refused
+ * before reaching vfs_rename, the next rename on this thread can consume
+ * the unconsumed entry and share its id. That combination is rare compared
+ * with splitting genuine pairs under process churn, and does not warrant
+ * tracking the two sides separately. */
 statfunc __u64 begin_operation(__u16 event_type)
 {
     __u64 id = bpf_get_current_pid_tgid();
     struct rt_inflight* existing = bpf_map_lookup_elem(&inflight_map, &id);
-    __u64 now = bpf_ktime_get_boot_ns();
 
     if (existing)
     {
@@ -646,16 +648,18 @@ statfunc __u64 begin_operation(__u16 event_type)
             return 0;
         }
 
-        if (event_type == RT_EV_FILE_RENAME && now - existing->begin_ns < RENAME_REUSE_NS)
+        if (event_type == RT_EV_FILE_RENAME && !existing->consumed)
         {
+            existing->consumed = 1;
             return existing->op_id;
         }
     }
 
     /* The low 16 bits hold CPU + 1. They distinguish simultaneous operations
      * across CPUs and keep the id nonzero even when the timestamp wraps. */
+    __u64 now = bpf_ktime_get_boot_ns();
     __u64 op_id = (now << 16) | ((__u64)bpf_get_smp_processor_id() + 1);
-    struct rt_inflight entry = {.op_id = op_id, .begin_ns = now, .event_type = event_type, ._pad = 0};
+    struct rt_inflight entry = {.op_id = op_id, .event_type = event_type, .consumed = 0};
     bpf_map_update_elem(&inflight_map, &id, &entry, BPF_ANY);
     return op_id;
 }

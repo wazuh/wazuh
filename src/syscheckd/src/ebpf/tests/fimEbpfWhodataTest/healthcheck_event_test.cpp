@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include <optional>
+#include <vector>
 #include "ebpf_mock_utils.hpp"
 
 namespace
@@ -211,7 +212,16 @@ TEST_F(HealthcheckEventTest, LaterFailureLeavesEarlierSameTypeEventPending)
         handle_event(&event, nullptr);
         const auto earlier_id = event.op_id;
 
-        boot_ns += RENAME_REUSE_NS + 1;
+        if (type == RT_EV_FILE_RENAME)
+        {
+            /* Both programs ran on the same hook before the rename was
+             * refused, so neither half will get a completion. */
+            strcpy(event.filename, "/earlier-destination");
+            ASSERT_EQ(begin_operation(type), earlier_id);
+            handle_event(&event, nullptr);
+        }
+
+        ++boot_ns;
         strcpy(event.filename, "/later");
         event.op_id = begin_operation(event.event_type);
         ASSERT_NE(event.op_id, earlier_id);
@@ -221,10 +231,32 @@ TEST_F(HealthcheckEventTest, LaterFailureLeavesEarlierSameTypeEventPending)
         std::unique_ptr<dynamic_file_event> copied;
         EXPECT_FALSE(kernelEventQueue.pop(copied, 0));
         flush_pending();
-        ASSERT_TRUE(kernelEventQueue.pop(copied, 0));
-        EXPECT_EQ(copied->filename, "/earlier");
-        EXPECT_FALSE(kernelEventQueue.pop(copied, 0));
+        std::vector<std::string> paths;
+        while (kernelEventQueue.pop(copied, 0))
+        {
+            paths.push_back(copied->filename);
+        }
+        if (type == RT_EV_FILE_RENAME)
+        {
+            EXPECT_THAT(paths, ::testing::UnorderedElementsAre("/earlier", "/earlier-destination"));
+        }
+        else
+        {
+            EXPECT_THAT(paths, ::testing::ElementsAre("/earlier"));
+        }
     }
+}
+
+TEST_F(HealthcheckEventTest, RenameIdCanBeReusedOnlyOnce)
+{
+    const auto first = begin_operation(RT_EV_FILE_RENAME);
+    ASSERT_NE(first, 0u);
+    ++boot_ns;
+    EXPECT_EQ(begin_operation(RT_EV_FILE_RENAME), first);
+    ++boot_ns;
+    const auto next = begin_operation(RT_EV_FILE_RENAME);
+    EXPECT_NE(next, 0u);
+    EXPECT_NE(next, first);
 }
 
 TEST_F(HealthcheckEventTest, OtherReturnProbesLeaveHeldRenamePending)
@@ -242,7 +274,6 @@ TEST_F(HealthcheckEventTest, OtherReturnProbesLeaveHeldRenamePending)
     submit_done(RT_EV_FILE_ATTR, -1);
     EXPECT_FALSE(kernelEventQueue.pop(copied, 0));
 
-    boot_ns += 5000;
     strcpy(event.filename, "/destination");
     ASSERT_EQ(begin_operation(event.event_type), event.op_id);
     handle_event(&event, nullptr);
