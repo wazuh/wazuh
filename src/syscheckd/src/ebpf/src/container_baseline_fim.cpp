@@ -1411,8 +1411,15 @@ namespace
     ///   * exactly one status arrived, and it is this container's;
     ///   * the scan reported itself complete (`partial == 0`), so no row cap, no
     ///     unreadable rootfs and no rejected path;
-    ///   * no row was malformed and none was refused by a row budget, either of
-    ///     which breaks the correspondence below;
+    ///   * no row was malformed, which would drop a path from the correspondence
+    ///     below and leave a scanned root looking unseen;
+    ///   * no row was refused by the row budget. That one does NOT break the
+    ///     correspondence -- a path is recorded as seen when the walker reports
+    ///     it, before the row is offered to the database -- so the absence it
+    ///     accompanies is genuinely proved. The objection is to ACTING on it: at
+    ///     the row ceiling the destination's row was turned away, so removing the
+    ///     source's would leave the file with no row at all. The re-walk keeps
+    ///     the pair together instead;
     ///   * every submitted path is accounted for exactly once as either scanned
     ///     or missing;
     ///   * every row names a distinct submitted path, and the rows match the

@@ -229,6 +229,9 @@ namespace
                 targeted_partial = 0;
                 targeted_status = true;
                 container_scans.clear();
+                // Not reset anywhere else, and one earlier test sets it: without
+                // this every later test inherits that container's row ceiling.
+                container_reporting_test_row_limit(0);
                 configured_recursion_level = 0;
                 extra_configured.clear();
                 fim_db_init(FIM_DB_MEMORY, [](modules_log_level_t, const char*) {}, 1000, 0, nullptr);
@@ -2569,5 +2572,53 @@ TEST_F(ContainerReportingTest, ASiblingSortingBetweenAPathAndItsChildDoesNotHide
     fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/a", "/etc/a.bak", "/etc/a/b"}));
 
     EXPECT_TRUE(storedRow("a", "/etc/a"));
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ARowForAPathNobodySubmittedProvesNothingAndReWalks)
+{
+    baselineContainerA({"/etc/one"});
+
+    // /etc/one was a regular FILE when the rename fired: rt_file.bpf.c gates
+    // every rename half on is_regular_file(old_dentry->d_inode), so a directory
+    // rename emits no event at all and only a file can reach here. By the time
+    // the batch settles, a directory sits at that name, so the targeted scan
+    // descends and reports its single child instead of the path itself.
+    //
+    // One eligible child is what makes this the dangerous shape: emitLeaf()
+    // checks the row cap BEFORE emitting, so a second child would set
+    // `truncated` and `partial` would stop this on its own. With exactly one,
+    // the scan calls itself complete and every count balances -- one path
+    // submitted, one root scanned, one row. The row just names a path nobody
+    // asked about, which is no statement about /etc/one.
+    container_children = {{"/etc/one", {"/etc/one/file"}}};
+    container_files.clear();
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ARenameWhoseDestinationRowIsRefusedKeepsTheSourceRow)
+{
+    baselineContainerA({"/etc/one"});
+
+    // `mv /etc/one /etc/two` with the container already at its stored-row
+    // ceiling. The destination is looked at and reported, so its path IS seen --
+    // m_seen_paths records what the walker emitted, before the row is offered to
+    // the database -- and the ceiling then turns the row away.
+    //
+    // So the counts balance and /etc/one really is gone. The refusal is not what
+    // makes the absence unproven; it is what makes acting on it destructive.
+    // Deleting /etc/one's row would leave the file with NO row at all: /etc/two
+    // is on disk, its row was refused, and the only record of the file has just
+    // been retracted. The re-walk is the fallback that keeps the pair together.
+    container_reporting_test_row_limit(1);
+    container_files = {"/etc/two"};
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one", "/etc/two"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
     EXPECT_EQ(1u, rewalks());
 }
