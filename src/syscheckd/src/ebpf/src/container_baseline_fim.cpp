@@ -1332,9 +1332,13 @@ namespace
                 root.pop_back();
             }
 
-            // The root itself is not a file to re-read; PathIsUnder() accepts it,
-            // so a rename naming a configured directory falls back to the walk.
-            if (path.size() <= root.size()) return false;
+            // PathIsUnder() accepts the entry itself, and an entry is not a file
+            // this can re-read as one. `continue`, not `return`: a single file is
+            // an ordinary <directories> entry, so with both /etc/passwd and /etc
+            // configured a rename of /etc/passwd matches the first entry exactly
+            // and still has to be judged against the second. Returning here left
+            // the whole feature switched off for that configuration.
+            if (path.size() <= root.size()) continue;
 
             const size_t prefix = (root == "/") ? 0 : root.size();
             long separators = 0;
@@ -1462,10 +1466,30 @@ namespace
 
             if (deletable.count(path) == 0) continue;
 
-            for (const auto& other : submitted)
+            // Every path strictly beneath `path` starts with `path` + '/', and
+            // those sort as one run, so one lookup settles it. Comparing `path`
+            // against every other submitted path instead is quadratic: measured
+            // at 135 ms for a package upgrade renaming 2048 files, all of it
+            // under container_state_mutex, and PathIsUnder() allocates a string
+            // per comparison on top.
+            //
+            // Searching from `path` itself would NOT do: '.' (0x2E) sorts below
+            // '/' (0x2F), so "/etc/a.bak" falls between "/etc/a" and "/etc/a/b"
+            // and would hide the descendant -- and `mv /etc/a /etc/a.bak` puts
+            // exactly that pair in one batch.
+            //
+            // "/" would be the one path this cannot answer, since every path is
+            // beneath it but none starts with "//". It never reaches here:
+            // PathIsUnder("/", root) is false for every root, so SelectReconcile-
+            // Paths() cannot put it in `submitted`.
+            const std::string below = path + "/";
+            const auto first = submitted_set.lower_bound(below);
+
+            // compare() clamps to the shorter string, so a candidate shorter than
+            // `below` is simply unequal rather than out of range.
+            if (first != submitted_set.end() && first->compare(0, below.size(), below) == 0)
             {
-                // Strictly beneath: PathIsUnder() also accepts the path itself.
-                if (other != path && PathIsUnder(other, path.c_str())) return std::nullopt;
+                return std::nullopt;
             }
 
             absent.push_back(path);
@@ -1697,10 +1721,19 @@ namespace
             // an unreadable one: delete detection is allowed, still gated on the
             // scan being reported complete.
             //
-            // A lambda because a rename reconcile falls back to it. That fallback
-            // is what keeps this change from ever being worse than escalating
-            // every rename was: whenever the targeted re-read cannot PROVE what
-            // happened, the container is re-walked exactly as it used to be.
+            // A lambda because a rename reconcile falls back to it: whenever the
+            // targeted re-read cannot PROVE what happened, the container is
+            // re-walked exactly as it used to be.
+            //
+            // That keeps the CORRECTNESS the escalation had, not its cost. A
+            // proof that fails only after the scan has run pays for the targeted
+            // re-read as well as the walk. The checks that can be made before the
+            // scan are made there (see rename_paths_reconcilable below); the rest
+            // -- a partial scan, an unreachable connector, counts that do not add
+            // up -- cannot be known without looking. One case is systematic
+            // rather than occasional: a container at its stored-row limit refuses
+            // every new row, VerifiedAbsentPaths() rejects the batch on
+            // driver.refused(), and so it re-walks on every rename.
             const auto rewalkContainer = [&](const char* why)
             {
                 BaselineDriver driver{/*may_detect_deletions=*/true, CB_FIM_ORIGIN_EVENT};

@@ -151,7 +151,7 @@ namespace fim_container_events
         unsigned long long settle_early{0};  /* paths released early: the writer had exited */
         unsigned long long settle_expired{0};/* paths released on the settle delay instead */
         unsigned long long unlinked{0};      /* paths the kernel reported unlinked */
-        unsigned long long renamed{0};       /* paths a rename named, staged for verification */
+        unsigned long long renamed{0};       /* staged entries that acquired the verification flag */
     };
 
     /* Is this pid still alive? Injected so the buffer stays testable without
@@ -269,7 +269,17 @@ namespace fim_container_events
                          * newer pid, so the liveness probe asks about the writer
                          * that is actually holding the file now. */
                         staged->second.pid = pid;
-                        staged->second.verify = staged->second.verify || verify_absence;
+
+                        /* Counted here too, not only on first staging: a file
+                         * written and then renamed -- what an atomic-write editor
+                         * does -- takes this branch, and leaving it uncounted made
+                         * the commonest rename of all invisible in the stats. */
+                        if (verify_absence && !staged->second.verify)
+                        {
+                            staged->second.verify = true;
+                            ++m_stats.renamed;
+                        }
+
                         ++m_stats.deduplicated;
                         return;
                     }

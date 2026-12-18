@@ -688,3 +688,37 @@ TEST(ContainerEventStaging, ADropEscalationDiscardsStagedRenames)
     EXPECT_TRUE(batches[0].suspect);
     EXPECT_TRUE(batches[0].verify.empty());
 }
+
+TEST(ContainerEventStaging, ARenameAfterAWriteIsCountedAsRenamed)
+{
+    ContainerEventStaging staging(1024, 128);
+
+    // An atomic-write editor writes a temporary file and then renames it, so
+    // this order is the commonest rename there is. Counting it only on first
+    // staging left it invisible.
+    staging.onEvent("c1", "/etc/passwd.tmp");
+    staging.onRename("c1", "/etc/passwd.tmp");
+
+    EXPECT_EQ(1u, staging.stats().renamed);
+
+    // Sticky, and counted once however many events follow.
+    staging.onRename("c1", "/etc/passwd.tmp");
+    staging.onEvent("c1", "/etc/passwd.tmp");
+    EXPECT_EQ(1u, staging.stats().renamed);
+
+    staging.release();
+    const auto batches = drainAll(staging);
+
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_EQ((std::vector<std::string> {"/etc/passwd.tmp"}), batches[0].verify);
+}
+
+TEST(ContainerEventStaging, AWriteToAPathNeverStagedByARenameIsNotCountedAsRenamed)
+{
+    ContainerEventStaging staging(1024, 128);
+
+    staging.onEvent("c1", "/etc/hosts");
+    staging.onEvent("c1", "/etc/hosts");
+
+    EXPECT_EQ(0u, staging.stats().renamed);
+}

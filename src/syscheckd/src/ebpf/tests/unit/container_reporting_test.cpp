@@ -163,6 +163,11 @@ namespace
      * /etc/sub/b unreachable below. */
     int  configured_recursion_level = 0;
 
+    /* Extra <directories> entries, listed BEFORE /etc. Listing a single file is
+     * ordinary Wazuh configuration, and it used to switch the whole rename
+     * verification off for that file. */
+    std::vector<std::string> extra_configured;
+
     int  targeted_ret = 1;
     int  targeted_partial = 0;
     bool targeted_status = true;
@@ -225,6 +230,7 @@ namespace
                 targeted_status = true;
                 container_scans.clear();
                 configured_recursion_level = 0;
+                extra_configured.clear();
                 fim_db_init(FIM_DB_MEMORY, [](modules_log_level_t, const char*) {}, 1000, 0, nullptr);
                 fim_container_doc_budget_release("a");
                 fim_container_doc_budget_release("b");
@@ -382,11 +388,24 @@ extern "C" void __wrap__mwarn(const char*, int, const char*, const char* format,
 
 extern "C" int __wrap_fim_collect_container_monitored_paths(cb_monitored_path_t** paths, size_t* count)
 {
-    static cb_monitored_path_t path {};
-    path.internal_path = "/etc";
-    path.recursion_level = configured_recursion_level;
-    *paths = &path;
-    *count = 1;
+    static std::vector<cb_monitored_path_t> configured;
+    configured.clear();
+
+    for (const auto& extra : extra_configured)
+    {
+        cb_monitored_path_t entry {};
+        entry.internal_path   = extra.c_str();
+        entry.recursion_level = configured_recursion_level;
+        configured.push_back(entry);
+    }
+
+    cb_monitored_path_t etc {};
+    etc.internal_path   = "/etc";
+    etc.recursion_level = configured_recursion_level;
+    configured.push_back(etc);
+
+    *paths = configured.data();
+    *count = configured.size();
     return 0;
 }
 
@@ -2514,5 +2533,41 @@ TEST_F(ContainerReportingTest, ARenameNamingAConfiguredDirectoryItselfReWalksIns
 
     EXPECT_TRUE(storedRow("a", "/etc/one"));
     EXPECT_EQ(0u, targetedScans());
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ARenameOfAFileThatIsItselfAConfiguredEntryIsStillVerified)
+{
+    // <directories>/etc/passwd</directories> alongside <directories>/etc</directories>
+    // is ordinary configuration. The exact match on the first entry must not
+    // abandon the search: judged against /etc, /etc/passwd is a plain file a
+    // walk reaches, so the targeted re-read stands in for the walk as usual.
+    extra_configured = {"/etc/passwd"};
+    baselineContainerA({"/etc/passwd"});
+    container_files.clear();
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/passwd"}));
+
+    EXPECT_FALSE(storedRow("a", "/etc/passwd"));
+    EXPECT_EQ(1u, targetedScans());
+    EXPECT_EQ(0u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ASiblingSortingBetweenAPathAndItsChildDoesNotHideTheChild)
+{
+    configured_recursion_level = 2;
+    baselineContainerA({"/etc/a", "/etc/a.bak"});
+
+    // '.' sorts below '/', so /etc/a.bak falls between /etc/a and /etc/a/b.
+    // Searching the sorted path set from /etc/a itself would stop at /etc/a.bak
+    // and conclude /etc/a has nothing beneath it -- then delete its row while
+    // /etc/a/b proves the walk emitted that row for the directory, not for
+    // /etc/a. `mv /etc/a /etc/a.bak` puts exactly this pair in one batch.
+    container_children = {{"/etc/a", {"/etc/a/b"}}};
+    container_files = {"/etc/a.bak"};
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/a", "/etc/a.bak", "/etc/a/b"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/a"));
     EXPECT_EQ(1u, rewalks());
 }
