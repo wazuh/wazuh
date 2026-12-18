@@ -1248,7 +1248,7 @@ paths:
       tags:
       - Content
       summary: Create or replace a resource
-      description: Creates or replaces a resource in a namespace. `jsonContent` must be a JSON object.
+      description: Creates or replaces a resource in a namespace. `jsonContent` must be a JSON object. An integration or a KVDB is replaced by its `id`; a `metadata.title` other than the stored one renames it (listings, lookups by name and the stored file use the new title, and the old one becomes free), and is refused when another resource of the same type already has that title. A decoder that still calls `kvdb_lookup` with a renamed KVDB's old title no longer builds. A decoder, filter or output is replaced by its `name`; giving an existing `id` another name is refused.
       requestBody:
         required: true
         content:

@@ -705,7 +705,7 @@ TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_CreateWhenUUIDDoesNot
     EXPECT_CALL(*nsPtr, assetExistsByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8")).Times(1).WillOnce(Return(false));
 
     EXPECT_CALL(*nsPtr, createResource("windows", ResourceType::INTEGRATION, _)).Times(1);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
 }
@@ -727,7 +727,7 @@ TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_UpdateWhenUUIDExists)
         .Times(1)
         .WillOnce(Return(std::make_tuple("windows", ResourceType::INTEGRATION)));
 
-    EXPECT_CALL(*nsPtr, updateResourceByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8", _)).Times(1);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8", "windows", _)).Times(1);
     EXPECT_CALL(*nsPtr, createResource("windows", ResourceType::INTEGRATION, _)).Times(0);
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
@@ -758,7 +758,31 @@ TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_AcceptsJsonPayloadAnd
                                               && getStringOrEmpty(content, "/metadata/title") == "windows";
                                    })))
         .Times(1);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
+}
+
+// The title in the payload is the name the store keeps, even when it differs from the stored one
+TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_UpdatePassesNewTitle)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    ON_CALL(*nsPtr, getNamespaceId()).WillByDefault(testing::ReturnRef(nsId));
+    EXPECT_CALL(*store, getNS(Truly([&nsId](const NamespaceId& id) { return id.toStr() == nsId.toStr(); })))
+        .Times(1)
+        .WillOnce(Return(nsPtr));
+
+    EXPECT_CALL(*validator, softIntegrationValidate(_, _)).Times(1).WillOnce(Return(base::noError()));
+
+    EXPECT_CALL(*nsPtr, assetExistsByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8")).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*nsPtr, resolveNameFromUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8"))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("windows_old", ResourceType::INTEGRATION)));
+
+    EXPECT_CALL(*nsPtr, updateResourceByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8", "windows", _)).Times(1);
+    EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
 }
@@ -780,7 +804,7 @@ TEST_F(CrudServiceUpsertIntegrationTest, UpsertIntegration_UUIDOfAnotherTypeIsRe
         .Times(1)
         .WillOnce(Return(std::make_tuple("some_kvdb", ResourceType::KVDB)));
 
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
     EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
 
     EXPECT_THROW(service->upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)),
@@ -803,7 +827,7 @@ TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_CreateWhenUUIDDoesNotExist)
     EXPECT_CALL(*nsPtr, assetExistsByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f")).Times(1).WillOnce(Return(false));
 
     EXPECT_CALL(*nsPtr, createResource("windows_kerberos_status_code_to_code_name", ResourceType::KVDB, _)).Times(1);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
 }
@@ -822,8 +846,35 @@ TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_UpdateWhenUUIDExists)
         .Times(1)
         .WillOnce(Return(std::make_tuple("windows_kerberos_status_code_to_code_name", ResourceType::KVDB)));
 
-    EXPECT_CALL(*nsPtr, updateResourceByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f", _)).Times(1);
+    EXPECT_CALL(
+        *nsPtr,
+        updateResourceByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f", "windows_kerberos_status_code_to_code_name", _))
+        .Times(1);
     EXPECT_CALL(*nsPtr, createResource("windows_kerberos_status_code_to_code_name", ResourceType::KVDB, _)).Times(0);
+
+    EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
+}
+
+// The title in the payload is the name the store keeps, even when it differs from the stored one
+TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_UpdatePassesNewTitle)
+{
+    const NamespaceId nsId {"dev"};
+    auto nsPtr = std::make_shared<NiceMock<MockICMstoreNS>>();
+
+    EXPECT_CALL(*store, getNS(Truly([&nsId](const NamespaceId& id) { return id.toStr() == nsId.toStr(); })))
+        .Times(1)
+        .WillOnce(Return(nsPtr));
+
+    EXPECT_CALL(*nsPtr, assetExistsByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f")).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*nsPtr, resolveNameFromUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f"))
+        .Times(1)
+        .WillOnce(Return(std::make_tuple("kerberos_codes_old", ResourceType::KVDB)));
+
+    EXPECT_CALL(
+        *nsPtr,
+        updateResourceByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f", "windows_kerberos_status_code_to_code_name", _))
+        .Times(1);
+    EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
 
     EXPECT_NO_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
 }
@@ -843,7 +894,7 @@ TEST_F(CrudServiceUpsertKVDBTest, UpsertKVDB_UUIDOfAnotherTypeIsRejected)
         .Times(1)
         .WillOnce(Return(std::make_tuple("decoder/syslog/0", ResourceType::DECODER)));
 
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
     EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
 
     EXPECT_THROW(service->upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)), std::runtime_error);
