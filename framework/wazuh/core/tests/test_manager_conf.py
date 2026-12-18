@@ -168,6 +168,26 @@ def test_locate_values_cli_unavailable_is_1908(tmp_path):
             manager_conf.locate_values('cluster: {}\n', ['/cluster/key'])
 
 
+@pytest.mark.parametrize('call', [lambda: manager_conf.locate_values('cluster: {}\n', ['/cluster/key']),
+                                  lambda: manager_conf.load_manager_conf_text('cluster: {}\n')])
+def test_text_commands_without_a_usable_tmp_dir_are_1908(tmp_path, call):
+    """The temporary file the CLI reads cannot be created: the same error as a CLI that cannot run, not an OSError."""
+    with patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_path / 'missing')), \
+            patch('wazuh.core.manager_conf.subprocess.run') as run:
+        with pytest.raises(WazuhError, match='.* 1908 .*'):
+            call()
+    run.assert_not_called()
+
+
+def test_text_commands_temporary_file_not_written_is_1908(tmp_path):
+    """A temporary file that cannot be written (a full tmp/) is the same error, and the file is not left behind."""
+    with patch('wazuh.core.common.OSSEC_TMP_PATH', new=str(tmp_path)), \
+            patch('wazuh.core.manager_conf.os.fdopen', side_effect=OSError(28, 'No space left on device')):
+        with pytest.raises(WazuhError, match='.* 1908 .*'):
+            manager_conf.load_manager_conf_text('cluster: {}\n')
+    assert list(tmp_path.iterdir()) == []
+
+
 @_needs_cli
 @pytest.mark.parametrize('written', [f'"{_KEY}"', f"'{_KEY}'", _KEY])
 def test_mask_secrets_masks_the_value_and_every_copy(real_cli, written):

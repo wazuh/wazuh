@@ -977,6 +977,37 @@ def test_read_manager_conf_raw_unreadable_text_is_not_served(tmp_path):
     assert result.render()['data']['failed_items'][0]['error']['code'] == 1131
 
 
+@pytest.mark.parametrize('read_secrets', [False, True])
+def test_read_manager_conf_raw_without_a_usable_tmp_dir(tmp_path, read_secrets):
+    """The masking cannot run without its temporary file, so the file is refused with 1908; a caller who may read the
+    secrets still gets it, since only the audit of which secrets it holds needed the file (every one is named)."""
+    result, lines = _audit_lines_of_raw_read(_MANAGER_CONF_WITH_CLUSTER_KEY, read_secrets=read_secrets,
+                                             tmp_dir=tmp_path / 'missing')
+
+    if read_secrets:
+        assert result == _MANAGER_CONF_WITH_CLUSTER_KEY
+        assert len(lines) == 1 and 'cluster.key' in lines[0]
+    else:
+        assert isinstance(result, AffectedItemsWazuhResult), 'No expected result type'
+        assert result.render()['data']['failed_items'][0]['error']['code'] == 1908
+
+
+@pytest.mark.parametrize('read_secrets', [False, True])
+def test_read_manager_conf_raw_file_not_in_utf8_is_not_served(tmp_path, read_secrets):
+    """A file that is not UTF-8 is refused as the YAML reader refuses it (1131), whoever reads it."""
+    conf = tmp_path / 'wazuh-manager.yml'
+    conf.write_bytes(_MANAGER_CONF_WITH_CLUSTER_KEY.replace('"wazuh"', '"se\xf1al"').encode('latin-1'))
+    with patch('wazuh.rbac.decorators.can_read_secrets', return_value=read_secrets), \
+            patch('wazuh.manager.can_read_secrets', return_value=read_secrets), \
+            patch('wazuh.core.common.MANAGER_CONF', new=str(conf)):
+        result = read_manager_conf(raw=True)
+
+    assert isinstance(result, AffectedItemsWazuhResult), 'No expected result type'
+    error = result.render()['data']['failed_items'][0]['error']
+    assert error['code'] == 1131
+    assert 'not valid UTF-8' in error['message']
+
+
 def test_read_manager_conf_raw_secret_under_a_mistyped_section_is_not_served(tmp_path):
     """A second key under a mistyped section is at no pointer the masking covers: the file is refused with the
     validation error naming that section, and neither key is served."""

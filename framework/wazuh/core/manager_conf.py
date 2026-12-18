@@ -169,12 +169,18 @@ def load_manager_conf_text(text: str) -> dict:
 
 def _run_cli_on_text(text: str, command: list) -> subprocess.CompletedProcess:
     """Run a CLI command on `text` through a temporary file (UTF-8, as the CLI reads it), removed afterwards. The
-    certificate/key files the text names are not required to exist."""
-    fd, tmp_file = tempfile.mkstemp(prefix='wazuh-manager.yml.', dir=common.OSSEC_TMP_PATH)
+    certificate/key files the text names are not required to exist. A temporary file that cannot be created or
+    written (tmp/ missing, full or read-only) raises WazuhError(1908), as a CLI that cannot run does."""
+    try:
+        fd, tmp_file = tempfile.mkstemp(prefix='wazuh-manager.yml.', dir=common.OSSEC_TMP_PATH)
+    except OSError as e:
+        raise WazuhError(1908, extra_message=str(e))
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as f:
             f.write(text)
         return _run_cli(['-H', common.WAZUH_PATH, '-f', tmp_file, '--skip-file-checks', *command])
+    except OSError as e:
+        raise WazuhError(1908, extra_message=str(e))
     finally:
         if os.path.exists(tmp_file):
             os.remove(tmp_file)

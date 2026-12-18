@@ -581,8 +581,12 @@ def read_manager_conf(section: str = None, field: str = None, raw: bool = False,
 
     try:
         if raw:
-            with open(common.MANAGER_CONF, encoding='utf-8') as f:
-                text = f.read()
+            try:
+                with open(common.MANAGER_CONF, encoding='utf-8') as f:
+                    text = f.read()
+            except UnicodeDecodeError as e:
+                # The YAML reader refuses such a file too, and a text that is not UTF-8 cannot be served.
+                raise WazuhError(1131, extra_message=f'invalid YAML: byte {e.start}: not valid UTF-8')
             # The decorator's masking and audit read values, which YAML text is not: the secrets are masked, or their
             # disclosure recorded, here, by position.
             if not can_read_secrets():
