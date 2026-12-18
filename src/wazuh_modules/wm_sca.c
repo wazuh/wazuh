@@ -16,6 +16,10 @@
 #include "expression.h"
 #include "shared.h"
 
+#ifdef WIN32
+#include "wm_sca_winerror_utf8.h"
+#endif
+
 #undef minfo
 #undef mwarn
 #undef merror
@@ -2383,12 +2387,8 @@ static int wm_sca_test_key(char * subkey,
         merror("Access denied for registry '%s'", full_key_name);
         return RETURN_INVALID;
     } else if (err != ERROR_SUCCESS) {
-        char error_msg[OS_SIZE_1024 + 1];
-        error_msg[OS_SIZE_1024] = '\0';
-        FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS
-                    | FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                    NULL, err, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                    (LPTSTR) &error_msg, OS_SIZE_1024, NULL);
+        char error_msg[4 * OS_SIZE_1024 + 1];
+        wm_sca_winerror_utf8((DWORD)err, error_msg, sizeof(error_msg));
 
         mdebug2("Unable to read registry '%s': %s", full_key_name, error_msg);
 
@@ -2460,12 +2460,8 @@ static int wm_sca_winreg_querykey(HKEY hKey,
                          NULL, NULL, NULL, NULL);
 
     if (rc != ERROR_SUCCESS) {
-        char error_msg[OS_SIZE_1024 + 1];
-        error_msg[OS_SIZE_1024] = '\0';
-        FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS
-                    | FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                    NULL, rc, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                    (LPTSTR) &error_msg, OS_SIZE_1024, NULL);
+        char error_msg[4 * OS_SIZE_1024 + 1];
+        wm_sca_winerror_utf8((DWORD)rc, error_msg, sizeof(error_msg));
 
         if (*reason == NULL){
             os_malloc(snprintf(NULL, 0, "Unable to read registry '%s' (%s)", full_key_name, error_msg) + 1, *reason);
@@ -2499,12 +2495,8 @@ static int wm_sca_winreg_querykey(HKEY hKey,
 
             /* No more values available */
             if (rc != ERROR_SUCCESS && rc != ERROR_NO_MORE_ITEMS) {
-                char error_msg[OS_SIZE_1024 + 1];
-                error_msg[OS_SIZE_1024] = '\0';
-                FormatMessage(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS
-                            | FORMAT_MESSAGE_MAX_WIDTH_MASK,
-                            NULL, rc, MAKELANGID(LANG_NEUTRAL, SUBLANG_DEFAULT),
-                            (LPTSTR) &error_msg, OS_SIZE_1024, NULL);
+                char error_msg[4 * OS_SIZE_1024 + 1];
+                wm_sca_winerror_utf8((DWORD)rc, error_msg, sizeof(error_msg));
 
                 if (*reason == NULL){
                     os_malloc(snprintf(NULL, 0, "Unable to enumerate values of registry '%s' (%s)", full_key_name, error_msg) + 1, *reason);
