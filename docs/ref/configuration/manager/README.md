@@ -240,10 +240,12 @@ value like any other: each option's own rules accept or refuse it. NUL alone is 
   - in the JSON sections, the value of `cluster.key`;
   - in the raw file, the value at `cluster.key`, located by its position in the text, and every other copy of the
     current key in the text, comments included. A different, older key left in a comment is not recognised as a
-    secret. In a file that does not validate, a copy is recognised only when the key is written as is (plain or
-    quoted, without escapes or a block scalar). A file that is not valid YAML is not served to that caller (error 1131), since the key cannot be
-    located in it. Nor is a file where nothing stands at `cluster.key` and that does not validate, such as one with
-    `key:` written under another section: that caller gets the validation error (1130) naming the problem instead.
+    secret. A file that is not valid YAML is not served to that caller (error 1131), since the key cannot be located
+    in it. A file that does not validate is served only when all its problems are at `cluster.key` itself (an empty
+    or malformed key while it is being edited) and the key is written as is (plain or quoted, without escapes, not a
+    block scalar), since its copies are then recognised by that writing. Any other such file, for example one with a
+    second `key:` under a mistyped section or with no `cluster.key` at all, is not served: that caller gets the
+    validation error (1130) naming the first problem that is not at the key.
 
   Sending the masked text back keeps the current key, but only where the mask stands as the value of
   `cluster.key`, written quoted (`key: "*****"`); a mask anywhere else is plain text and never receives the key.

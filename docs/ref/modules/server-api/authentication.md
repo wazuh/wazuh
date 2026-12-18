@@ -153,9 +153,11 @@ the schema judges it like any other value.
 
 The raw read (`raw=true`) masks the file by position: the value of `cluster.key`, and every other copy of
 the current key in the text, comments included. A different, older key left in a comment is not
-recognised. In a file that does not validate, a copy is recognised only when the key is written as is
-(plain or quoted, without escapes or a block scalar). A file that is not valid YAML is not served to a caller without `cluster:read_secrets`
-(error `1131`), since the key cannot be located in it.
+recognised. A file that is not valid YAML is not served to a caller without `cluster:read_secrets`
+(error `1131`), since the key cannot be located in it. Nor is a file that does not validate, unless all its
+problems are at `cluster.key` itself and the key is written as is (plain or quoted, without escapes, not a
+block scalar): any other problem, such as a second `key:` under a mistyped section, may hold a key that no
+mask covers, so that caller gets the validation error (`1130`) instead.
 
 It also guards the **indexer section**, which is not a secret but chooses where one goes. Every
 indexer client of the manager (clusterd, modulesd, the engine) authenticates to each `indexer.hosts`

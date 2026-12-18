@@ -132,6 +132,7 @@ def test_parity_with_the_real_cli():
 # ---------------------------------------------------------------------------
 
 _KEY = 'c98b62a9b6169ac5f67dae55ae4a9088'
+_OTHER_KEY = 'fedcba9876543210fedcba9876543210'
 _needs_cli = pytest.mark.skipif(not os.path.isfile(REAL_CLI), reason='src/build/bin/wazuh-manager-conf not built')
 
 
@@ -196,9 +197,11 @@ def test_mask_secrets_masks_the_copies_of_the_value_not_of_its_writing(real_cli,
 
 @_needs_cli
 def test_mask_secrets_flow_style(real_cli):
-    masked = manager_conf.mask_secrets(f'cluster: {{name: "wazuh", key: "{_KEY}"}}\n', ['/cluster/key'], '*****')
+    indexer = 'indexer:\n  hosts: ["https://127.0.0.1:9200"]\n'
+    masked = manager_conf.mask_secrets(f'cluster: {{name: "wazuh", key: "{_KEY}"}}\n' + indexer, ['/cluster/key'],
+                                       '*****')
 
-    assert masked == 'cluster: {name: "wazuh", key: "*****"}\n'
+    assert masked == 'cluster: {name: "wazuh", key: "*****"}\n' + indexer
 
 
 @_needs_cli
@@ -209,10 +212,11 @@ def test_mask_secrets_flow_style(real_cli):
 ])
 def test_mask_secrets_empty_value(real_cli, text, expected):
     """An empty value has a zero-width range: the mask written there is still the option's value, and the text still
-    reads."""
-    masked = manager_conf.mask_secrets(text, ['/cluster/key'], '*****')
+    reads. The empty key is the text's only problem, and it sits at the secret, so the text is served."""
+    indexer = 'indexer:\n  hosts: ["https://127.0.0.1:9200"]\n'
+    masked = manager_conf.mask_secrets(text + indexer, ['/cluster/key'], '*****')
 
-    assert masked == expected
+    assert masked == expected + indexer
     located = manager_conf.locate_values(masked, ['/cluster/key'])
     assert [masked.encode('utf-8')[item['begin']:item['end']] for item in located] == [b'"*****"']
 
@@ -231,11 +235,34 @@ def test_mask_secrets_valid_text_without_the_secret(real_cli):
      '/key: unknown option'),
     (f'cluster:\n  name: "wazuh"\nindexer:\n  key: "{_KEY}"\n  hosts: ["https://127.0.0.1:9200"]\n',
      '/cluster: missing mandatory option'),
+    # The key at its option is located, but a second one under a mistyped section or an unknown option is not.
+    (f'cluster:\n  name: "wazuh"\n  key: "{_KEY}"\nclusterr:\n  key: "{_OTHER_KEY}"\n'
+     'indexer:\n  hosts: ["https://127.0.0.1:9200"]\n', '/clusterr: unknown option'),
+    (f'cluster:\n  name: "wazuh"\n  key: "{_KEY}"\n  extra:\n    key: "{_OTHER_KEY}"\n'
+     'indexer:\n  hosts: ["https://127.0.0.1:9200"]\n', '/cluster/extra: unknown option'),
+    # The reason given is the problem away from the secret, not the empty key the text also has.
+    (f'cluster:\n  name: "wazuh"\n  key:\nclusterr:\n  key: "{_OTHER_KEY}"\n'
+     'indexer:\n  hosts: ["https://127.0.0.1:9200"]\n', '/clusterr: unknown option'),
+    # A problem with no option, such as a missing section, can be anywhere in the text.
+    (f'cluster:\n  name: "wazuh"\n  key: "{_KEY}"\n', 'missing mandatory option'),
 ])
 def test_mask_secrets_misplaced_secret_is_refused(real_cli, text, reason):
     """A key written outside its option is found at no pointer, so nothing would mask it: a text that does not validate
-    is refused with the loader's reason instead of served."""
+    is served only when every problem sits at a located secret, and refused with the first other problem instead."""
     with pytest.raises(WazuhError, match=f'1130 .*{reason}'):
+        manager_conf.mask_secrets(text, ['/cluster/key'], '*****')
+
+
+@_needs_cli
+@pytest.mark.parametrize('written', [f'"\\x{ord(_KEY[0]):02X}{_KEY[1:-1]}"', f'|-\n    {_KEY[:-1]}',
+                                     f"'{_KEY[:-1]}'''"])
+def test_mask_secrets_invalid_secret_not_written_as_its_value_is_refused(real_cli, written):
+    """An invalid key written with escapes or as a block scalar has no parsed value to find its copies by, and its
+    writing is not that value: a copy written as is would be served, so the text is refused at the key."""
+    text = (f'cluster:\n  # previous key: {_KEY[:-1]}\n  key: {written}\n'
+            'indexer:\n  hosts: ["https://127.0.0.1:9200"]\n')
+
+    with pytest.raises(WazuhError, match='1130 .*/cluster/key: '):
         manager_conf.mask_secrets(text, ['/cluster/key'], '*****')
 
 
@@ -265,7 +292,7 @@ def test_restore_masked_secret(real_cli, sent, expected):
 @_needs_cli
 def test_masking_round_trip(real_cli):
     """GET (masked) then PUT of the same text restores the file exactly, comments aside (they keep the mask)."""
-    original = f'cluster:\n  name: "wazuh"\n  key: "{_KEY}"\n'
+    original = f'cluster:\n  name: "wazuh"\n  key: "{_KEY}"\nindexer:\n  hosts: ["https://127.0.0.1:9200"]\n'
 
     masked = manager_conf.mask_secrets(original, ['/cluster/key'], '*****')
 

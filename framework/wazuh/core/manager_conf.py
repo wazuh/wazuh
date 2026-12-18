@@ -70,7 +70,11 @@ def _error_detail(completed: subprocess.CompletedProcess) -> str:
     problem with no option (a syntax error, whose message embeds the line on its own), which is
     dropped. A missing file is the separate 1239 line, which has no quoted subject.
     """
-    detail = (completed.stderr or completed.stdout).strip()
+    return _reduce_error_line((completed.stderr or completed.stdout).strip())
+
+
+def _reduce_error_line(detail: str) -> str:
+    """One CLI error line reduced as `_error_detail` describes."""
     prefix = "Invalid configuration at '"
     start = detail.find(prefix)
     if start != -1:
@@ -239,11 +243,57 @@ def _value_at(document, pointer: str):
     return document
 
 
+def _validation_problems(text: str) -> list:
+    """Every problem `validate` reports in `text`, as (pointer, detail): the option's JSON pointer ('' for a problem
+    with no option) and the line reduced as the loader's errors carry it."""
+    completed = _run_cli_on_text(text, ['validate'])
+    if completed.returncode not in (0, 1):
+        _raise_dump_error(completed, 'the configuration text')
+    prefix = "Invalid configuration at '"
+    problems = []
+    for line in (completed.stderr or completed.stdout).splitlines():
+        start = line.find(prefix)
+        if start != -1:
+            subject = line[start + len(prefix):].split("': ", 1)[0]
+            problems.append(('' if subject == '/' else subject, _reduce_error_line(line)))
+    return problems
+
+
+def _written_as_value(writing: str) -> bool:
+    """Whether a scalar's writing is its value: plain on one line, or quoted with nothing to unescape."""
+    if any(brk in writing for brk in ('\n', '\r', '\x85', '\u2028', '\u2029')):
+        return False
+    if writing[:1] == '"':
+        return '\\' not in writing
+    if writing[:1] == "'":
+        return "''" not in writing[1:-1]
+    return writing[:1] not in ('|', '>', '{', '[', '!', '&', '*')
+
+
+def _refuse_unless_servable(text: str, located_values: list, error: WazuhError):
+    """Raise WazuhError(1130) unless a text that does not validate can be served masked: every problem sits at a
+    located secret (an empty key while editing, say), and each located secret is written as its value, so that its
+    copies are found by their writing. Anything else may hold a secret no range covers (a `key:` under a mistyped
+    section, a copy of an escaped key), so the caller gets the first problem that blocks it instead of the text."""
+    located_pointers = [item['pointer'] for item in located_values]
+    problems = _validation_problems(text)
+    if not problems:
+        raise error
+    for pointer, detail in problems:
+        if not any(pointer == located or pointer.startswith(located + '/') for located in located_pointers):
+            raise WazuhError(1130, extra_message=detail)
+    data = text.encode('utf-8')
+    for item in located_values:
+        if not _written_as_value(data[item['begin']:item['end']].decode('utf-8')):
+            detail = next((detail for pointer, detail in problems if pointer == item['pointer']), problems[0][1])
+            raise WazuhError(1130, extra_message=detail)
+
+
 def mask_secrets(text: str, pointers: list, mask: str) -> str:
     """Replace each secret of `text` with `mask`: the value at its pointer, by its located range, and then every other
     copy of that value, comments included (comments are not values, so no range covers them). A copy is the value the
     text parses to, not its writing (a block scalar, escapes); a text that does not validate gives no parsed value, and
-    the writing, unquoted, stands in for it.
+    the writing, unquoted, stands in for it, so such a text is served only as `_refuse_unless_servable` allows.
 
     Parameters
     ----------
@@ -259,8 +309,8 @@ def mask_secrets(text: str, pointers: list, mask: str) -> str:
     WazuhError(1131), WazuhError(1908)
         As `locate_values`: the text cannot be located, so it is not served.
     WazuhError(1130)
-        No secret is located and the text does not validate: a secret may sit under another key, where nothing would
-        mask it, so the text is not served.
+        The text does not validate and may hold a secret no range covers (see `_refuse_unless_servable`), so it is not
+        served.
 
     Returns
     -------
@@ -268,15 +318,15 @@ def mask_secrets(text: str, pointers: list, mask: str) -> str:
         The text with every copy of each secret replaced; nothing else changes.
     """
     located_values = locate_values(text, pointers)
-    if not located_values:
-        # A file that validates holds its secrets at their pointers (cluster.key is mandatory); one that does not may
-        # hold one under another key, so it is refused with the loader's own reason.
-        load_manager_conf_text(text)
-        return text
     try:
         document = load_manager_conf_text(text)
-    except WazuhError:
+    except WazuhError as error:
+        if error.code != 1130:
+            raise
+        _refuse_unless_servable(text, located_values, error)
         document = None
+    if not located_values:
+        return text
     data = text.encode('utf-8')
     quoted_mask = _yaml_quoted(mask).encode('utf-8')
     copies = set()

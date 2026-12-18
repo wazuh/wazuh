@@ -7018,8 +7018,8 @@ paths:
       summary: "Get node config"
       description: "Return the manager configuration (/etc/wazuh-manager/wazuh-manager.yml) used in node {node_id}: the effective document
       (schema defaults applied) as JSON, or the file as YAML text (application/yaml) with 'raw', where a caller without
-      `cluster:read_secrets` gets the cluster key masked, and a file that does not validate and has no cluster key
-      to mask is refused with the validation error (1130). The 'section' and 'field' parameters will be
+      `cluster:read_secrets` gets the cluster key masked, and a file that does not validate is refused with the
+      validation error (1130) unless all its problems are at the cluster key itself, written as is. The 'section' and 'field' parameters will be
       ignored if 'raw' parameter is provided. 'field' is looked up inside 'section': without it the request is refused
       with error 1103."
       operationId: api.controllers.cluster_controller.get_configuration_node

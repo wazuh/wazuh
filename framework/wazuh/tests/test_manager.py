@@ -930,6 +930,8 @@ cluster:
   # previous key: REAL_CLUSTER_SECRET
   key: "REAL_CLUSTER_SECRET"
   port: 1516
+indexer:
+  hosts: ["https://127.0.0.1:9200"]
 """
 
 
@@ -973,6 +975,20 @@ def test_read_manager_conf_raw_unreadable_text_is_not_served(tmp_path):
 
     assert isinstance(result, AffectedItemsWazuhResult), 'No expected result type'
     assert result.render()['data']['failed_items'][0]['error']['code'] == 1131
+
+
+def test_read_manager_conf_raw_secret_under_a_mistyped_section_is_not_served(tmp_path):
+    """A second key under a mistyped section is at no pointer the masking covers: the file is refused with the
+    validation error naming that section, and neither key is served."""
+    text = _MANAGER_CONF_WITH_CLUSTER_KEY + 'clusterr:\n  key: "ROTATED_CLUSTER_SECRET"\n'
+
+    result = _read_raw(text, read_secrets=False, tmp_dir=tmp_path)
+
+    assert isinstance(result, AffectedItemsWazuhResult), 'No expected result type'
+    error = result.render()['data']['failed_items'][0]['error']
+    assert error['code'] == 1130
+    assert '/clusterr: unknown option' in error['message']
+    assert 'SECRET' not in str(result.render())
 
 
 def _audit_lines_of_raw_read(text: str, read_secrets: bool, tmp_dir) -> tuple:
