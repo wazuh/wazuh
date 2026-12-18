@@ -70,9 +70,37 @@ namespace indexer_client::detail::write
             return 0;
         }
 
+        /// Code point of the well-formed UTF-8 sequence of `length` bytes (utf8SequenceLength) that `text` starts with.
+        char32_t utf8CodePoint(std::string_view text, std::size_t length) noexcept
+        {
+            const auto bits = [text](std::size_t at, unsigned mask)
+            {
+                return static_cast<char32_t>(static_cast<unsigned char>(text[at]) & mask);
+            };
+            switch (length)
+            {
+                case 1: return bits(0, 0x7FU);
+                case 2: return bits(0, 0x1FU) << 6U | bits(1, 0x3FU);
+                case 3: return bits(0, 0x0FU) << 12U | bits(1, 0x3FU) << 6U | bits(2, 0x3FU);
+                default: return bits(0, 0x07U) << 18U | bits(1, 0x3FU) << 12U | bits(2, 0x3FU) << 6U | bits(3, 0x3FU);
+            }
+        }
+
+        /// True for a character a log line must not carry as given: a C0 or C1 control or DEL (a terminal or a log
+        /// viewer may act on it), a line or paragraph separator (U+2028, U+2029: the line would stop being one line),
+        /// a character that changes the direction of the text around it (U+061C, U+200E, U+200F, U+202A to U+202E,
+        /// U+2066 to U+2069: the line would be shown in another order than it was written), and the quote that
+        /// delimits the field.
+        constexpr bool hiddenInLog(char32_t character) noexcept
+        {
+            return character < 0x20U || (character >= 0x7FU && character <= 0x9FU) || character == U'\'' ||
+                   character == 0x061CU || character == 0x200EU || character == 0x200FU ||
+                   (character >= 0x2028U && character <= 0x202EU) || (character >= 0x2066U && character <= 0x2069U);
+        }
+
         /// A caller's field for the fallback WARN, quoted: whole characters up to FALLBACK_SHOWN_MAX bytes, with '?'
-        /// for each control byte, each `'` and each byte that is not well-formed UTF-8, then marked truncated with its
-        /// full size. What it returns is always valid UTF-8 with no quote inside the quotes.
+        /// for each character hiddenInLog() names and each byte that is not well-formed UTF-8, then marked truncated
+        /// with its full size. What it returns is always valid UTF-8 with no quote inside the quotes.
         std::string shownField(std::string_view text)
         {
             std::string shown = "'";
@@ -84,8 +112,7 @@ namespace indexer_client::detail::write
                 {
                     break;
                 }
-                const auto byte = static_cast<unsigned char>(text[at]);
-                if (length == 0 || byte < 0x20U || byte == 0x7FU || byte == '\'')
+                if (length == 0 || hiddenInLog(utf8CodePoint(text.substr(at), length)))
                 {
                     shown += '?';
                 }
