@@ -9,6 +9,10 @@
 #include <optional>
 #include <fstream>
 #include <string>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 
 namespace
 {
@@ -210,6 +214,27 @@ TEST_F(FileSystemWrapperTest, LastWriteTimeFollowsTheModificationTime)
 
     EXPECT_EQ(m_fs.last_write_time(filePath), *before - 86400);
 }
+
+#ifndef _WIN32
+TEST_F(FileSystemWrapperTest, LastWriteTimeAfterYear9999ReturnsNoValue)
+{
+    const auto filePath {m_root / "file.bin"};
+    writeFile(filePath, 1);
+
+    struct timespec times[2] {};
+    times[0].tv_sec = times[1].tv_sec = 253402300800;
+    struct stat info {};
+
+    // ext4 and XFS clamp such a time; tmpfs, btrfs and ZFS keep it
+    if (::utimensat(AT_FDCWD, filePath.c_str(), times, 0) != 0 || ::stat(filePath.c_str(), &info) != 0 ||
+            info.st_mtime != 253402300800)
+    {
+        GTEST_SKIP() << "the file system cannot store a time after year 9999";
+    }
+
+    EXPECT_EQ(m_fs.last_write_time(filePath), std::nullopt);
+}
+#endif
 
 TEST_F(FileSystemWrapperTest, LastWriteTimeOfMissingPathReturnsNoValue)
 {

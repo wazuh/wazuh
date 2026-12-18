@@ -5350,7 +5350,7 @@ TEST_F(SyscollectorImpTest, browserExtensionEpochInstallTimeIsReportedAsISO8601)
     EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
     // Older agents stored epoch seconds, which the index reads as milliseconds (a 1970 date).
-    // A value that is neither epoch seconds nor ISO 8601 is sent as null.
+    // A value that is neither epoch seconds nor ISO 8601 (including milliseconds) is sent as null.
     auto extensionsJson = nlohmann::json::parse(EXPECT_CALL_BROWSER_EXTENSIONS_JSON);
     extensionsJson.at(0)["package_installed"] = "1710489821";
     auto malformed = extensionsJson.at(0);
@@ -5358,6 +5358,11 @@ TEST_F(SyscollectorImpTest, browserExtensionEpochInstallTimeIsReportedAsISO8601)
     malformed["package_path"] = "C:\\malformed";
     malformed["package_installed"] = "abc";
     extensionsJson.push_back(malformed);
+    auto milliseconds = extensionsJson.at(0);
+    milliseconds["package_id"] = "millisecondsinstalltime";
+    milliseconds["package_path"] = "C:\\milliseconds";
+    milliseconds["package_installed"] = "1710489821000";
+    extensionsJson.push_back(milliseconds);
 
     EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
     EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
@@ -5389,7 +5394,7 @@ TEST_F(SyscollectorImpTest, browserExtensionEpochInstallTimeIsReportedAsISO8601)
             {
                 auto jsonData = nlohmann::json::parse(data);
 
-                if (jsonData["package"]["id"] == "malformedinstalltime")
+                if (jsonData["package"]["id"] == "malformedinstalltime" || jsonData["package"]["id"] == "millisecondsinstalltime")
                 {
                     EXPECT_TRUE(jsonData["package"]["installed"].is_null());
                 }
@@ -5403,7 +5408,7 @@ TEST_F(SyscollectorImpTest, browserExtensionEpochInstallTimeIsReportedAsISO8601)
         }
     };
 
-    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-browser-extensions"), testing::_, testing::_)).Times(2);
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-browser-extensions"), testing::_, testing::_)).Times(3);
 
     std::thread t
     {

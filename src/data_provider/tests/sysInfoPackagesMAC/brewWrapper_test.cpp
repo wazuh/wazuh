@@ -92,6 +92,14 @@ TEST_F(BrewWrapperTest, ReceiptTimeOfAnotherTypeIsUnknown)
     EXPECT_EQ(brew.vendor(), "homebrew/core");
 }
 
+TEST_F(BrewWrapperTest, ReceiptTimeAfterYear9999IsUnknown)
+{
+    writeFile(m_versionDir / "INSTALL_RECEIPT.json",
+              R"({"arch":"arm64","time":253402300800,"source":{"tap":"homebrew/core","version":"1.0.1"}})");
+
+    EXPECT_EQ(wrapper().install_time(), UNKNOWN_VALUE);
+}
+
 TEST_F(BrewWrapperTest, ReceiptSymlinkToRegularFileIsRead)
 {
     writeFile(m_dir / "receipt.json", R"({"arch":"x86_64"})");

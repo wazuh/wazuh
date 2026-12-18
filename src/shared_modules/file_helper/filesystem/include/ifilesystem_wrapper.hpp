@@ -129,7 +129,7 @@ class IFileSystemWrapper
         /// @brief Returns the last modification time of a file or directory.
         /// @param path The file or directory to inspect.
         /// @return Seconds since the Unix epoch, or no value when the path cannot be inspected, is a symbolic
-        /// link (or a junction on Windows), or carries a time at or before the epoch.
+        /// link (or a junction on Windows), or carries a time at or before the epoch or after 9999-12-31T23:59:59Z.
         virtual std::optional<int64_t> last_write_time(const std::filesystem::path& path) const = 0;
 };
 // LCOV_EXCL_STOP
