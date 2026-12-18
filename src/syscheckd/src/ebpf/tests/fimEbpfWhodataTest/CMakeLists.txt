@@ -38,13 +38,15 @@ foreach(TEST_FILE ${TEST_FILES})
         fimebpf
     )
 
-    # libfimebpf.so inherits -fsanitize from the agent/unit-test build, which is a
-    # separate CMake configure from this test; link the runtime unconditionally so
-    # its __asan_/__ubsan_ symbols always resolve. Harmless when the lib has none.
-    target_link_libraries(${TEST_NAME}
-        -fsanitize=address
-        -fsanitize=undefined
-    )
+    # libfimebpf.so is built in this same configure and carries sanitizers only
+    # under FSANITIZE. Linking the runtime without it loads ASan into binaries
+    # that valgrind cannot run.
+    if(FSANITIZE)
+        target_link_libraries(${TEST_NAME}
+            -fsanitize=address
+            -fsanitize=undefined
+        )
+    endif(FSANITIZE)
 
     add_test(NAME ${TEST_NAME}
     COMMAND ${TEST_NAME})
