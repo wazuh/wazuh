@@ -68,7 +68,6 @@ on:
       - "!src/**/COPYING"
       - "!src/engine/COPYING-engine"
       - "!src/engine/LICENSE-engine"
-      - "!src/shared_modules/dbsync/images/**"
       - "!src/Doxyfile"
 
 concurrency:
@@ -151,7 +150,7 @@ jobs:
           # Last in every build, so they win over the re-included include/ directories.
           PROSE = [
               "!src/**/*.py", "!src/**/*.md", "!src/**/COPYING", "!src/engine/COPYING-engine",
-              "!src/engine/LICENSE-engine", "!src/shared_modules/dbsync/images/**", "!src/Doxyfile",
+              "!src/engine/LICENSE-engine", "!src/Doxyfile",
           ]
           # Manager-only trees: `if(NOT IS_AGENT)` in src/CMakeLists.txt and the server branch of
           # src/wazuh_modules/CMakeLists.txt add them only when TARGET is not an agent. The include/ directories
