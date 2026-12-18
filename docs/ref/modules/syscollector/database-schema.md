@@ -133,7 +133,7 @@ CREATE TABLE dbsync_packages(
 **Key Fields:**
 - Composite primary key: `(name,version_,architecture,type,path)`
 - `size`: Package size in bytes
-- `installed`: Installation timestamp
+- `installed`: Installation time as an ISO 8601 date. For deb packages it is the modification time of the package's `.list` file in `/var/lib/dpkg/info/`, so it reflects the last install or upgrade
 - `type`: Package type (rpm, deb, msi, etc.)
 
 ---

@@ -21,6 +21,7 @@
 #pragma GCC diagnostic ignored "-Wunused-function"
 
 #include <sstream>
+#include <sys/stat.h>
 
 // Parse helpers for standard Linux packaging systems (rpm, dpkg, ...)
 namespace PackageLinuxHelper
@@ -85,6 +86,38 @@ namespace PackageLinuxHelper
         }
 
         return ret;
+    }
+
+    // dpkg keeps no install time. Its <pkg>.list (or <pkg>:<arch>.list for Multi-Arch: same) file is
+    // rewritten when the package is unpacked, so its mtime is the last install or upgrade.
+    static std::string dpkgInstallTime(const std::string& infoDir, const std::string& name, const std::string& architecture)
+    {
+        if (name.empty() || name.find('/') != std::string::npos || name.front() == '.')
+        {
+            return UNKNOWN_VALUE;
+        }
+
+        std::vector<std::string> candidates;
+
+        if (!architecture.empty() && architecture != UNKNOWN_VALUE && architecture.find('/') == std::string::npos)
+        {
+            candidates.push_back(infoDir + name + ":" + architecture + ".list");
+        }
+
+        candidates.push_back(infoDir + name + ".list");
+
+        for (const auto& path : candidates)
+        {
+            struct stat st {};
+
+            if (::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_mtime > 0)
+            {
+                const auto installed {Utils::rawTimestampToISO8601(std::string_view {std::to_string(st.st_mtime)})};
+                return installed.empty() ? UNKNOWN_VALUE : installed;
+            }
+        }
+
+        return UNKNOWN_VALUE;
     }
 
     static nlohmann::json parseSnap(const nlohmann::json& info)
