@@ -46,6 +46,7 @@ int main(int argc, char **argv)
     struct dirent *entry = NULL;
     int c = 0;
     int error = 0;
+    int file_given = 0;
 
     /* Set the name */
     OS_SetName(ARGV0);
@@ -73,6 +74,7 @@ int main(int argc, char **argv)
                     nowDebug();
                     break;
                 case 'f':
+                    file_given = 1;
                     if (!optarg) {
                         merror("-f needs an argument");
                         helpmsg();
@@ -96,7 +98,13 @@ int main(int argc, char **argv)
             } // switch
         } // while
     }//if
-    else{
+
+    if (optind < argc) {
+        merror("Unexpected argument: '%s'", argv[optind]);
+        helpmsg();
+    }
+
+    if (!file_given) {
         gdir = wopendir(ar);
         if (!gdir) {
             merror("Opening directory: '%s'", ar);
