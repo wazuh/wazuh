@@ -24,7 +24,8 @@ and the underlying schema that defines the event structure.
 10. [Type Compatibility Matrix](#type-compatibility-matrix)
 11. [Value Validators](#value-validators)
 12. [Examples by Registration Pattern](#examples-by-registration-pattern)
-13. [Naming Convention](#naming-convention)
+13. [Reference Arguments](#reference-arguments)
+14. [Naming Convention](#naming-convention)
 
 ---
 
@@ -520,6 +521,35 @@ registry->template add<builders::OpBuilderEntry>("map",
     the mapped value at runtime.
 
 `map` is a `MapBuilder`, so it is the one helper in this list whose runtime validator is actually applied.
+
+---
+
+## Reference Arguments
+
+A `$reference` is parsed by `getHelperRefArgParser()` (`helperParser.hpp`) wherever it appears. The character sets live in `syntax::field` (`syntax.hpp`):
+
+| Set | Value | Meaning |
+|---|---|---|
+| name characters | letters, digits, `NAME_EXTENDED` (`_@#-/:?`) | part of a field name |
+| `SEPARATOR` | `.` | separates the levels of the path |
+| `ESCAPED_CHARS` | `.` `\` `(` `)` `[` `]` `,` | characters a backslash can make part of a field name; any other escape, or a trailing backslash, is the error `Invalid escape sequence` |
+| `STORED_ESCAPED_CHARS` | `.` `\` | escapes kept in the stored path |
+
+**Stored path.** The parser does not keep the text as written. `Reference::dotPath()` holds a path in which only `\.` and `\\` are still escaped; `\(`, `\)`, `\[`, `\]` and `\,` are stored as the plain character. That is the one form that both readers of a path understand: `json::Json::formatJsonPath` (the JSON pointer used on the event, `Reference::jsonPath()`) and `DotPath` (schema lookups, type checks and allowed-field checks, which receive `dotPath()`). So `$obj.Group\(s\)` reads the event key `Group(s)` and validates the same key. A builder must not re-split or re-escape `dotPath()` by hand.
+
+**Display.** `Reference::str()` returns `$` and the path with the `ESCAPED_CHARS` escaped again, so operation names show a reference that can be pasted back into an asset. Messages that name a reference on their own (for example `Reference '…' not found`) print the stored path, `dotPath()`.
+
+**Where a reference ends.** The parser stops at the first character that is neither a name character, a separator nor a valid escape, and succeeds: what follows belongs to the caller.
+
+| Caller | What must follow the reference |
+|---|---|
+| `map` or `check` list value (`baseHelperBuilder` over a string that starts with `$`) | the end of the value: `getEndOfInputParser(true)` allows trailing whitespace only, otherwise the build fails with `Failed to parse helper reference '<target>: <value>'` and `End of string expected at <position>` |
+| helper argument (`getHelperArgParser`) | `,` or `)`, checked by the argument separator parsers |
+| left side of a comparison in a `check` expression (`getOperationParser`) | a comparison operator |
+
+A helper call used as a whole value is stricter: `getHelperParser(true)` ends with `getEndOfInputParser(false)`, so not even whitespace may follow the closing parenthesis.
+
+The target of an operation is not parsed as a reference: it is a plain dotted path built with `Reference(targetStr)`, in which `.` separates and `\.` and `\\` are the supported escapes. A backslash before another character is not rejected and is read differently by `formatJsonPath` (dropped) and by `DotPath` (kept), so it must not be used.
 
 ---
 
