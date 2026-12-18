@@ -28,6 +28,9 @@
 #include "auth.h"
 #include "enrollment_op.h"
 #include "dll_load_notify.h"
+#ifdef WIN32
+#include <openssl/crypto.h>
+#endif
 
 #undef ARGV0
 #define ARGV0 "agent-auth"
@@ -72,6 +75,11 @@ int main(int argc, char **argv)
 #ifdef WIN32
     // This must be always the first instruction
     enable_dll_verification();
+    // Never read an openssl.cnf: Wazuh ships none, and OpenSSL's compiled-in directory is
+    // not ours to trust. Configuration loads once per process, so this first call turns
+    // every later request into a no-op. It loads libwazuhext.dll, so it goes after the
+    // DLL verification is enabled.
+    OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL);
 #endif
 
     int c;
