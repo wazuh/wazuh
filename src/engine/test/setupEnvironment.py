@@ -38,7 +38,7 @@ def setup_engine(engine_src_dir, environment_dir):
     if not tzdb_path.exists():
         print(f"Error: TZDB in {tzdb_path} does not exist, download the dependencies first")
         exit(1)
-    shutil.copytree(tzdb_path, tzdb_dest)
+    shutil.copytree(tzdb_path, tzdb_dest, dirs_exist_ok=True)
 
     # Copy engine binary
     engine_bin = Path(engine_src_dir) / '..' / 'build' / 'engine' / 'wazuh-engine'
