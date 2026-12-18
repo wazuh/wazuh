@@ -391,7 +391,17 @@ namespace remoted::auth
             while (offset < bytesRead)
             {
                 const auto* event = reinterpret_cast<const struct inotify_event*>(buffer + offset);
-                if (event->mask & (IN_IGNORED | IN_MOVE_SELF | IN_DELETE_SELF))
+                // Only "the content behind this path may have changed" events re-arm the watch.
+                // IN_IGNORED is deliberately NOT one of them: it means "the watch was removed",
+                // and the kernel queues it for every successful inotify_rm_watch() below -- the
+                // re-arm's own rm_watch() included. Acting on it would make that rm_watch() queue
+                // the next IN_IGNORED, sustaining an rm_watch -> IN_IGNORED -> rm_watch feedback
+                // loop that pins one thread at 100% CPU while the file sits untouched (#42625).
+                // The genuine invalidation causes are all in kWatchMask and arrive in the same
+                // batch: a moved file reports IN_MOVE_SELF (the watch survives on the moved
+                // inode), and an unlinked one reports IN_DELETE_SELF before the kernel removes
+                // the watch itself -- the trailing IN_IGNORED there carries nothing left to act on.
+                if (event->mask & (IN_MOVE_SELF | IN_DELETE_SELF))
                 {
                     watchInvalidated = true;
                 }
