@@ -293,6 +293,9 @@ class TAppxWindowsWrapper final : public IPackageWrapper
          * Type are:
          *          - x64
          *          - x86
+         *          - arm64
+         *          - arm
+         *          - neutral (not tied to an architecture, reported as unknown)
          *
          * @return Return app architecture.
          */
@@ -307,6 +310,14 @@ class TAppxWindowsWrapper final : public IPackageWrapper
             else if (!field.compare("x86"))
             {
                 architecture = "i686";
+            }
+            else if (!field.compare("arm64"))
+            {
+                architecture = "arm64";
+            }
+            else if (!field.compare("arm"))
+            {
+                architecture = "arm";
             }
 
             return architecture;
