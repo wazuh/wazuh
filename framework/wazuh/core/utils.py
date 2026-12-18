@@ -2248,7 +2248,11 @@ def validate_wazuh_xml(content: str, config_file: bool = False):
     """
     # Text after the last terminator cannot close a comment; scanning it for each '<!' would be quadratic
     end = max((i + len(token) for token in ('-->', '!>') if (i := content.rfind(token)) != -1), default=0)
-    uncommented = re.sub(r'<!.*?(?:-->|!>)', '', content[:end], flags=re.DOTALL) + content[end:]
+    comment = re.compile(r'<!.*?(?:-->|!>)', flags=re.DOTALL)
+    uncommented = comment.sub('', content[:end]) + content[end:]
+    # A quote in place of each comment is text in an element and a syntax error inside a tag, where os_xml reads '<!'
+    # as text. That copy keeps its backslashes as they are: os_xml counts them across comments, the quote splits them
+    marked = comment.sub('"\'"', content[:end]) + content[end:]
     # os_xml reads a '<' preceded by an odd number of backslashes as text
     uncommented = re.sub(r'(?<!\\)((?:\\\\)*)\\<', r'\1\\&lt;', uncommented)
     # -- characters are not allowed in XML comments
@@ -2274,6 +2278,10 @@ def validate_wazuh_xml(content: str, config_file: bool = False):
         incoming_xml = load_wazuh_xml(xml_path='', data=final_xml, raw_entities=config_file)
         # Check if remote commands are allowed if it is a configuration file
         if config_file:
+            # os_xml takes a processing instruction for a tag, and a quote inside one is no syntax error
+            if '<?' in marked:
+                raise WazuhError(1113, extra_message='Processing instructions are not allowed')
+            parseString(f'<root>{marked}</root>'.replace('&', '&amp;'))
             current_xml = load_wazuh_xml(xml_path=common.OSSEC_CONF, raw_entities=True)
             check_remote_commands(incoming_xml, current_xml)
             check_agents_allow_higher_versions(incoming_xml, current_xml)
