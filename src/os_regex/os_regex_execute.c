@@ -17,7 +17,7 @@
 
 /* Internal prototypes */
 static const char *_OS_Regex(const char *pattern, const char *str, const char **prts_closure,
-                             const char **prts_str, int flags) __attribute__((nonnull(1, 2)));
+                             const char **prts_str, int flags, const char *raw) __attribute__((nonnull(1, 2)));
 
 
 const char *OSRegex_Execute(const char *str, OSRegex *reg)
@@ -109,7 +109,7 @@ const char *OSRegex_Execute_ex(const char *str, OSRegex *reg, regex_matching *re
             memset((void*)(*prts_str)[i], 0, (str_sizes) ? str_sizes->prts_str_size[i] : reg->d_size.prts_str_size[i]);
 
             if ((ret = _OS_Regex(reg->patterns[i], str, reg->prts_closure[i],
-                                 (*prts_str)[i], reg->flags[i]))) {
+                                 (*prts_str)[i], reg->flags[i], reg->raw))) {
                 j = 0;
 
                 /* We must always have the open and the close */
@@ -165,7 +165,7 @@ const char *OSRegex_Execute_ex(const char *str, OSRegex *reg, regex_matching *re
 
     /* Loop on all sub patterns */
     for (i = 0; reg->patterns[i]; i++) {
-        if ((ret = _OS_Regex(reg->patterns[i], str, NULL, NULL, reg->flags[i]))) {
+        if ((ret = _OS_Regex(reg->patterns[i], str, NULL, NULL, reg->flags[i], reg->raw))) {
             if (!external_context) {
                 w_mutex_unlock((pthread_mutex_t *)&reg->mutex);
             }
@@ -186,14 +186,16 @@ const char *OSRegex_Execute_ex(const char *str, OSRegex *reg, regex_matching *re
  * Returns 1 on success and 0 on failure.
  * If prts_closure is set, the parenthesis locations will be
  * written on prts_str (which must not be NULL)
+ * raw is the source pattern, as the compiled one is not printable.
  */
 static const char *_OS_Regex(const char *pattern, const char *str, const char **prts_closure,
-                             const char **prts_str, int flags)
+                             const char **prts_str, int flags, const char *raw)
 {
     const char *r_code = str;
 
     int ok_here;
     int _regex_matched = 0;
+    int steps = 0;
 
     int prts_int;
     bool prts_set = false; /* a parenthesis position was recorded in this attempt */
@@ -209,6 +211,11 @@ static const char *_OS_Regex(const char *pattern, const char *str, const char **
 
     /* Will loop the whole string, trying to find a match */
     for (st = str; *st != '\0'; ++st) {
+        if (++steps > OS_REGEX_MAX_STEPS) {
+            mdebug1("Regex '%s' exceeded %d matching steps: no match.", raw, OS_REGEX_MAX_STEPS);
+            return (NULL);
+        }
+
         switch (*pt) {
             case '\0':
                 if (!(flags & END_SET) || ((flags & END_SET) && (*st == '\0'))) {
