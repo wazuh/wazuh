@@ -643,7 +643,7 @@ nlohmann::json SysInfo::getUsers() const
             userItem["login_status"] = 0;
             userItem["login_tty"] = UNKNOWN_VALUE;
             userItem["login_type"] = UNKNOWN_VALUE;
-            userItem["process_pid"] = 0;
+            userItem["process_pid"] = NOT_COLLECTED_VALUE;
             userItem["user_last_login"] = UNKNOWN_VALUE;
         }
 
