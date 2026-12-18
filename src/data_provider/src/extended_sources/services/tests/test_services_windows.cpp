@@ -7,6 +7,8 @@
  * Foundation.
  */
 
+#include <tuple>
+#include <vector>
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include "services_windows.hpp"
@@ -207,6 +209,8 @@ TEST_F(ServicesProviderTest, Collect_Success)
         *pcbBytesNeeded = requiredSize;
         return TRUE;
     }), Return(TRUE)));
+    EXPECT_CALL(*mockServicesHelper, expandEnvStringW(Eq(L"C:\\Path\\A.exe")))
+    .WillOnce(Return(std::nullopt));
     EXPECT_CALL(*mockServicesHelper, readServiceDllFromParameters(Eq(L"ServiceA")))
     .WillOnce(Return(std::make_optional(L"C:\\Path\\ModuleA.dll")));
     EXPECT_CALL(*mockServicesHelper, expandEnvStringW(Eq(L"C:\\Path\\ModuleA.dll")))
@@ -233,6 +237,8 @@ TEST_F(ServicesProviderTest, Collect_Success)
     }), Return(TRUE)));
     EXPECT_CALL(*mockWinSvcWrapper, QueryServiceConfig2WWrapper(fakeSvcHandleB, SERVICE_CONFIG_DESCRIPTION, nullptr, 0, _))
     .WillOnce(DoAll(SetArgPointee<4>(0), Return(FALSE))); // No description for B
+    EXPECT_CALL(*mockServicesHelper, expandEnvStringW(Eq(L"C:\\Path\\B.exe")))
+    .WillOnce(Return(std::nullopt));
     EXPECT_CALL(*mockServicesHelper, readServiceDllFromParameters(Eq(L"ServiceB")))
     .WillOnce(Return(std::nullopt)); // No module path for B
     EXPECT_CALL(*mockWinSvcWrapper, CloseServiceHandleWrapper(fakeSvcHandleB))
@@ -252,7 +258,8 @@ TEST_F(ServicesProviderTest, Collect_Success)
     EXPECT_EQ(svc1["display_name"], "Display Service A");
     EXPECT_EQ(svc1["status"], "RUNNING");
     EXPECT_EQ(svc1["pid"], 111);
-    EXPECT_EQ(svc1["path"], "C:\\Path\\A.exe");
+    EXPECT_EQ(svc1["executable"], "C:\\Path\\A.exe");
+    EXPECT_EQ(svc1["args"], nlohmann::json::array({"C:\\Path\\A.exe"}));
     EXPECT_EQ(svc1["description"], "Desc A.");
     EXPECT_EQ(svc1["module_path"], "C:\\Path\\ModuleA.dll");
 
@@ -262,7 +269,9 @@ TEST_F(ServicesProviderTest, Collect_Success)
     EXPECT_EQ(svc2["display_name"], "Display Service B");
     EXPECT_EQ(svc2["status"], "STOPPED");
     EXPECT_EQ(svc2["pid"], 222);
-    EXPECT_EQ(svc2["path"], "C:\\Path\\B.exe");
+    EXPECT_EQ(svc2["executable"], "C:\\Path\\B.exe");
+    // A driver has no command line.
+    EXPECT_EQ(svc2["args"], nlohmann::json::array());
     EXPECT_EQ(svc2["description"], ""); // No description for B
     EXPECT_EQ(svc2["module_path"], ""); // No module path for B
 }
@@ -368,4 +377,59 @@ TEST(ServicesHelperTest, ServiceDllWithOddByteCount)
     ASSERT_TRUE(result.has_value());
     EXPECT_EQ(path, result.value());
     EXPECT_EQ(L'\0', result->c_str()[result->size()]);
+}
+
+TEST(ServicesProviderImagePathTest, SplitsTheExecutableFromItsArguments)
+{
+    const std::vector<std::tuple<std::wstring, std::wstring, std::vector<std::wstring>>> cases
+    {
+        {
+            LR"(C:\Windows\system32\svchost.exe -k netsvcs -p)", LR"(C:\Windows\system32\svchost.exe)",
+            {LR"(C:\Windows\system32\svchost.exe)", L"-k", L"netsvcs", L"-p"}
+        },
+        {
+            LR"("C:\Program Files\App\app.exe" --config "C:\a b\c.ini")", LR"(C:\Program Files\App\app.exe)",
+            {LR"(C:\Program Files\App\app.exe)", L"--config", LR"(C:\a b\c.ini)"}
+        },
+        // An unquoted path with spaces, as Windows still runs it.
+        {
+            LR"(C:\Program Files\App\app.EXE -run)", LR"(C:\Program Files\App\app.EXE)",
+            {LR"(C:\Program Files\App\app.EXE)", L"-run"}
+        },
+        {LR"(C:\my.exe.d\run.exe -a)", LR"(C:\my.exe.d\run.exe)", {LR"(C:\my.exe.d\run.exe)", L"-a"}},
+        {
+            LR"(C:\Windows\System32\drivers\disk.sys)", LR"(C:\Windows\System32\drivers\disk.sys)",
+            {LR"(C:\Windows\System32\drivers\disk.sys)"}
+        },
+        {LR"(  C:\tools\daemon --x)", LR"(C:\tools\daemon)", {LR"(C:\tools\daemon)", L"--x"}},
+        // Quotes and backslashes, as the C runtime reads them.
+        {
+            LR"(C:\a.exe "a\"b" a\\"b c" d\\e "x""y" "")", LR"(C:\a.exe)",
+            {LR"(C:\a.exe)", LR"(a"b)", LR"(a\b c)", LR"(d\\e)", LR"(x"y)", L""}
+        },
+        {L"", L"", {}},
+        {L"   ", L"", {}}
+    };
+
+    for (const auto& [commandLine, expectedExecutable, expectedArgv] : cases)
+    {
+        std::wstring executable {L"unchanged"};
+        std::vector<std::wstring> argv {L"unchanged"};
+        ServicesProvider::splitImagePath(commandLine, executable, argv);
+        EXPECT_EQ(executable, expectedExecutable) << Utils::EncodingWindowsHelper::wstringToStringUTF8(commandLine);
+        EXPECT_EQ(argv, expectedArgv) << Utils::EncodingWindowsHelper::wstringToStringUTF8(commandLine);
+    }
+}
+
+TEST(ServicesProviderImagePathTest, NormalizesKernelDriverPaths)
+{
+    EXPECT_EQ(ServicesProvider::normalizeImagePath(LR"(\SystemRoot\System32\drivers\a.sys)"),
+              LR"(%SystemRoot%\System32\drivers\a.sys)");
+    EXPECT_EQ(ServicesProvider::normalizeImagePath(LR"(\systemroot\system32\drivers\a.sys)"),
+              LR"(%SystemRoot%\system32\drivers\a.sys)");
+    EXPECT_EQ(ServicesProvider::normalizeImagePath(LR"(System32\drivers\b.sys)"),
+              LR"(%SystemRoot%\System32\drivers\b.sys)");
+    EXPECT_EQ(ServicesProvider::normalizeImagePath(LR"(\??\C:\Drivers\c.sys)"), LR"(C:\Drivers\c.sys)");
+    EXPECT_EQ(ServicesProvider::normalizeImagePath(LR"(C:\Windows\x.exe -a)"), LR"(C:\Windows\x.exe -a)");
+    EXPECT_EQ(ServicesProvider::normalizeImagePath(L""), L"");
 }

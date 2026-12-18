@@ -11,6 +11,7 @@
 
 #include <dbus/dbus.h>
 #include <string>
+#include <vector>
 
 /// @brief Interface for the D-Bus wrapper.
 class IDBusWrapper
@@ -126,7 +127,8 @@ class IDBusWrapper
         /// @param objectPath The object path of the service.
         /// @param interfaceName The interface name of the property.
         /// @param propertyName The name of the property to retrieve.
-        /// @param outValue Reference to a string where the property value will be stored.
+        /// @param outValue Reference to a string where the property value will be stored. A
+        /// uint32 property is stored in decimal.
         /// @return True if the property was successfully retrieved, false otherwise.
         virtual bool getProperty(DBusConnection* conn,
                                  const std::string& busName,
@@ -134,4 +136,21 @@ class IDBusWrapper
                                  const std::string& interfaceName,
                                  const std::string& propertyName,
                                  std::string& outValue) = 0;
+
+        /// @brief Gets the first command of an exec property such as ExecStart (a(sasbttttuii)).
+        /// @param conn Pointer to the DBusConnection.
+        /// @param busName The bus name of the service.
+        /// @param objectPath The object path of the service.
+        /// @param interfaceName The interface name of the property.
+        /// @param propertyName The name of the property to retrieve.
+        /// @param path Receives the path of the executable.
+        /// @param argv Receives the command line, argv[0] included.
+        /// @return True if the property holds at least one command.
+        virtual bool getExecCommand(DBusConnection* conn,
+                                    const std::string& busName,
+                                    const std::string& objectPath,
+                                    const std::string& interfaceName,
+                                    const std::string& propertyName,
+                                    std::string& path,
+                                    std::vector<std::string>& argv) = 0;
 };

@@ -1,8 +1,11 @@
+#include <algorithm>
+#include <cwctype>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "services_windows.hpp"
 #include "services_utils_wrapper.hpp"
@@ -33,6 +36,202 @@ const std::map<int, std::string> K_SERVICE_TYPE = {{0x00000001, "KERNEL_DRIVER"}
     {0x00000110, "OWN_PROCESS(Interactive)"},
     {0x00000120, "SHARE_PROCESS(Interactive)"}
 };
+
+namespace
+{
+    bool isBlank(wchar_t c)
+    {
+        return c == L' ' || c == L'\t';
+    }
+
+    bool startsWithNoCase(const std::wstring& text, const std::wstring& prefix)
+    {
+        if (text.size() < prefix.size())
+        {
+            return false;
+        }
+
+        for (size_t i = 0; i < prefix.size(); ++i)
+        {
+            if (std::towlower(text[i]) != std::towlower(prefix[i]))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // Arguments after argv[0], as the C runtime splits them: 2n backslashes before a quote are n
+    // backslashes and the quote toggles quoting, 2n+1 are n and a literal quote, and "" inside
+    // quotes is a literal quote.
+    void splitArguments(const std::wstring& text, size_t i, std::vector<std::wstring>& argv)
+    {
+        std::wstring current;
+        bool inToken {false};
+        bool inQuotes {false};
+
+        while (i < text.size())
+        {
+            const auto c = text[i];
+
+            if (c == L'\\')
+            {
+                size_t backslashes {0};
+
+                while (i < text.size() && text[i] == L'\\')
+                {
+                    ++backslashes;
+                    ++i;
+                }
+
+                if (i < text.size() && text[i] == L'"')
+                {
+                    current.append(backslashes / 2, L'\\');
+
+                    if (backslashes % 2 == 1)
+                    {
+                        current += L'"';
+                        ++i;
+                    }
+                }
+                else
+                {
+                    current.append(backslashes, L'\\');
+                }
+
+                inToken = true;
+            }
+            else if (c == L'"')
+            {
+                if (inQuotes && i + 1 < text.size() && text[i + 1] == L'"')
+                {
+                    current += L'"';
+                    ++i;
+                }
+                else
+                {
+                    inQuotes = !inQuotes;
+                }
+
+                inToken = true;
+                ++i;
+            }
+            else if (!inQuotes && isBlank(c))
+            {
+                if (inToken)
+                {
+                    argv.push_back(std::move(current));
+                    current.clear();
+                    inToken = false;
+                }
+
+                ++i;
+            }
+            else
+            {
+                current += c;
+                inToken = true;
+                ++i;
+            }
+        }
+
+        if (inToken)
+        {
+            argv.push_back(std::move(current));
+        }
+    }
+}
+
+std::wstring ServicesProvider::normalizeImagePath(const std::wstring& imagePath)
+{
+    if (startsWithNoCase(imagePath, L"\\??\\"))
+    {
+        return imagePath.substr(4);
+    }
+
+    if (startsWithNoCase(imagePath, L"\\SystemRoot\\"))
+    {
+        return L"%SystemRoot%" + imagePath.substr(11);
+    }
+
+    if (startsWithNoCase(imagePath, L"System32\\"))
+    {
+        return L"%SystemRoot%\\" + imagePath;
+    }
+
+    return imagePath;
+}
+
+void ServicesProvider::splitImagePath(const std::wstring& commandLine,
+                                      std::wstring& executable,
+                                      std::vector<std::wstring>& argv)
+{
+    size_t start {0};
+
+    while (start < commandLine.size() && isBlank(commandLine[start]))
+    {
+        ++start;
+    }
+
+    size_t rest {commandLine.size()};
+
+    if (start < commandLine.size() && commandLine[start] == L'"')
+    {
+        const auto closing = commandLine.find(L'"', start + 1);
+        executable = commandLine.substr(start + 1, closing == std::wstring::npos ? std::wstring::npos : closing - start - 1);
+        rest = closing == std::wstring::npos ? commandLine.size() : closing + 1;
+    }
+    else
+    {
+        size_t end {std::wstring::npos};
+        std::wstring lowered {commandLine};
+
+        for (auto& c : lowered)
+        {
+            c = static_cast<wchar_t>(std::towlower(c));
+        }
+
+        static constexpr const wchar_t* EXTENSIONS[] {L".exe", L".sys"};
+
+        for (const auto* extension : EXTENSIONS)
+        {
+            for (auto pos = lowered.find(extension, start); pos != std::wstring::npos; pos = lowered.find(extension, pos + 1))
+            {
+                const auto after = pos + 4;
+
+                if (after == lowered.size() || isBlank(lowered[after]))
+                {
+                    end = std::min(end, after);
+                    break;
+                }
+            }
+        }
+
+        if (end == std::wstring::npos)
+        {
+            end = start;
+
+            while (end < commandLine.size() && !isBlank(commandLine[end]))
+            {
+                ++end;
+            }
+        }
+
+        executable = commandLine.substr(start, end - start);
+        rest = end;
+    }
+
+    argv.clear();
+
+    if (executable.empty())
+    {
+        return;
+    }
+
+    argv.push_back(executable);
+    splitArguments(commandLine, rest, argv);
+}
 
 ServicesProvider::ServicesProvider(std::shared_ptr<IServicesHelper> servicesHelper,
                                    std::shared_ptr<IWinSvcWrapper> winSvcWrapper,
@@ -87,7 +286,23 @@ bool ServicesProvider::getService(SC_HANDLE scmHandle, const ENUM_SERVICE_STATUS
     item["win32_exit_code"] = svc.ServiceStatusProcess.dwWin32ExitCode;
     item["service_exit_code"] = svc.ServiceStatusProcess.dwServiceSpecificExitCode;
     item["start_type"] = K_SERVICE_START_TYPE[config->dwStartType];
-    item["path"] = Utils::EncodingWindowsHelper::wstringToStringUTF8(config->lpBinaryPathName);
+    const std::wstring imagePath {normalizeImagePath(config->lpBinaryPathName ? config->lpBinaryPathName : L"")};
+    std::wstring executable;
+    std::vector<std::wstring> argv;
+    splitImagePath(m_servicesHelper->expandEnvStringW(imagePath).value_or(imagePath), executable, argv);
+
+    item["executable"] = Utils::EncodingWindowsHelper::wstringToStringUTF8(executable);
+    item["args"] = nlohmann::json::array();
+
+    // A driver is loaded by the kernel, not started with a command line.
+    if ((config->dwServiceType & SERVICE_DRIVER) == 0)
+    {
+        for (const auto& argument : argv)
+        {
+            item["args"].push_back(Utils::EncodingWindowsHelper::wstringToStringUTF8(argument));
+        }
+    }
+
     item["user_account"] = Utils::EncodingWindowsHelper::wstringToStringUTF8(config->lpServiceStartName);
 
     if (K_SERVICE_TYPE.count(config->dwServiceType) > 0)

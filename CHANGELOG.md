@@ -64,6 +64,7 @@
 | [#39866](https://github.com/wazuh/wazuh/issues/39866) | Removed trivial compiler warnings from the agent build. |
 | [#40012](https://github.com/wazuh/wazuh/issues/40012) | Reported the CPU name on arm64 and POWER Linux agents, whose `/proc/cpuinfo` has no `model name`, instead of leaving it empty. |
 | [#40909](https://github.com/wazuh/wazuh/issues/40909) | Fixed Logcollector and FIM computing wrong sizes for files of 4 GiB or more on Windows. |
+| [#41804](https://github.com/wazuh/wazuh/issues/41804) | Fixed the Syscollector services inventory reporting the unit file as the executable and pid `0` on Linux, the systemd job as `service.target`, the Windows `ServiceDll` as `service.address` and the full `ImagePath` as the executable, and `0`/`false` for the fields a platform does not have. Services now report the program they run with its arguments, so a changed `ExecStart` is reported. |
 | [#42618](https://github.com/wazuh/wazuh/issues/42618) | Fixed the ports inventory of Windows and macOS agents reporting a single row for all the sessions a server accepts on one port and for all the processes bound to one address. |
 
 ## Prior versions

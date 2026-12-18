@@ -222,6 +222,58 @@ static void sanitizeJsonValue(nlohmann::json& input)
     }
 }
 
+// How a numeric column reaches the document.
+enum class NumberAs
+{
+    Number,
+    Boolean,
+    String
+};
+
+// Copies a numeric column, as null when it is below minimum. Collectors store 0 or a negative
+// value for a field that is unknown or does not apply, because a dbsync column cannot hold NULL
+// without every comparison reporting a change.
+static void setJsonNumberField(nlohmann::json& target,
+                               const nlohmann::json& source,
+                               const std::string& keyPointer,
+                               const std::string& key,
+                               bool createFields,
+                               int64_t minimum,
+                               NumberAs as = NumberAs::Number)
+{
+    const auto it {source.find(key)};
+
+    if (!createFields && it == source.end())
+    {
+        return;
+    }
+
+    const nlohmann::json::json_pointer pointer(keyPointer);
+
+    if (it == source.end() || !it->is_number_integer() || it->get<int64_t>() < minimum)
+    {
+        target[pointer] = nullptr;
+        return;
+    }
+
+    const auto value {it->get<int64_t>()};
+
+    switch (as)
+    {
+        case NumberAs::Boolean:
+            target[pointer] = value != 0;
+            break;
+
+        case NumberAs::String:
+            target[pointer] = std::to_string(value);
+            break;
+
+        default:
+            target[pointer] = *it;
+            break;
+    }
+}
+
 static std::string getItemChecksum(const nlohmann::json& item)
 {
     const auto content{item.dump()};
@@ -244,6 +296,8 @@ static const std::map<std::string, std::vector<std::string>> VOLATILE_FIELDS_BY_
     // overwrites the stored value, while the state document still carries the latest reading.
     {PACKAGES_TABLE, {"size"}},
     {PROCESSES_TABLE, {"utime", "stime"}},
+    // A service's main process changes on every restart, which is not a change to the service.
+    {SERVICES_TABLE, {"process_pid"}},
     {
         NET_IFACE_TABLE,
         {
@@ -639,6 +693,7 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     m_vdRearmRequeued = false;
     m_scanTaskDbError = false;
     m_tablesWithoutBaseline.clear();
+    m_tablesRewrittenByUpgrade.clear();
     m_groups = groups;
     m_users = users;
     m_services = services;
@@ -1521,60 +1576,39 @@ nlohmann::json Syscollector::ecsServicesData(const nlohmann::json& originalData,
     setJsonFieldArrayFromJsonString(ret, originalData, "/process/args", "process_args", createFields);
     setJsonField(ret, originalData, "/process/executable", "process_executable", createFields);
     setJsonField(ret, originalData, "/process/group/name", "process_group_name", createFields);
-    setJsonField(ret, originalData, "/process/pid", "process_pid", createFields);
+    // A stopped service has no process.
+    setJsonNumberField(ret, originalData, "/process/pid", "process_pid", createFields, 1);
     setJsonField(ret, originalData, "/process/root_directory", "process_root_dir", createFields);
     setJsonField(ret, originalData, "/process/user/name", "process_user_name", createFields);
     setJsonField(ret, originalData, "/process/working_directory", "process_working_dir", createFields);
     setJsonField(ret, originalData, "/service/address", "service_address", createFields);
     setJsonField(ret, originalData, "/service/description", "service_description", createFields);
     setJsonField(ret, originalData, "/service/enabled", "service_enabled", createFields);
-    setJsonField(ret, originalData, "/service/exit_code", "service_exit_code", createFields);
+    setJsonNumberField(ret, originalData, "/service/exit_code", "service_exit_code", createFields, 0);
     setJsonField(ret, originalData, "/service/following", "service_following", createFields);
-    setJsonField(ret, originalData, "/service/frequency", "service_frequency", createFields);
+    // A job without a start interval is not started periodically.
+    setJsonNumberField(ret, originalData, "/service/frequency", "service_frequency", createFields, 1);
     setJsonField(ret, originalData, "/service/id", "service_id", createFields);
-    setJsonField(ret, originalData, "/service/inetd_compatibility", "service_inetd_compatibility", createFields, true);
+    setJsonNumberField(ret, originalData, "/service/inetd_compatibility", "service_inetd_compatibility", createFields, 0,
+                       NumberAs::Boolean);
     setJsonField(ret, originalData, "/service/name", "service_name", createFields);
     setJsonField(ret, originalData, "/service/object_path", "service_object_path", createFields);
     setJsonField(ret, originalData, "/service/restart", "service_restart", createFields);
     setJsonField(ret, originalData, "/service/start_type", "service_start_type", createFields);
-    setJsonField(ret, originalData, "/service/starts/on_mount", "service_starts_on_mount", createFields, true);
+    setJsonNumberField(ret, originalData, "/service/starts/on_mount", "service_starts_on_mount", createFields, 0,
+                       NumberAs::Boolean);
     setJsonFieldArrayFromJsonString(ret, originalData, "/service/starts/on_not_empty_directory", "service_starts_on_not_empty_directory", createFields);
     setJsonFieldArrayFromJsonString(ret, originalData, "/service/starts/on_path_modified", "service_starts_on_path_modified", createFields);
     setJsonField(ret, originalData, "/service/state", "service_state", createFields);
     setJsonField(ret, originalData, "/service/sub_state", "service_sub_state", createFields);
     setJsonField(ret, originalData, "/service/target/address", "service_target_address", createFields);
 
-    // Convert service_target_ephemeral_id from number to string for ECS compliance
-    if (createFields || originalData.contains("service_target_ephemeral_id"))
-    {
-        const nlohmann::json::json_pointer pointer("/service/target/ephemeral_id");
-
-        if (originalData.contains("service_target_ephemeral_id"))
-        {
-            const auto& value = originalData["service_target_ephemeral_id"];
-
-            if (value == EMPTY_VALUE || value == UNKNOWN_VALUE)
-            {
-                ret[pointer] = value;
-            }
-            else if (value.is_number())
-            {
-                ret[pointer] = std::to_string(value.get<int>());
-            }
-            else
-            {
-                ret[pointer] = value;
-            }
-        }
-        else
-        {
-            ret[pointer] = nullptr;
-        }
-    }
-
+    // A keyword in the index; no job is 0.
+    setJsonNumberField(ret, originalData, "/service/target/ephemeral_id", "service_target_ephemeral_id", createFields, 1,
+                       NumberAs::String);
     setJsonField(ret, originalData, "/service/target/type", "service_target_type", createFields);
     setJsonField(ret, originalData, "/service/type", "service_type", createFields);
-    setJsonField(ret, originalData, "/service/win32_exit_code", "service_win32_exit_code", createFields);
+    setJsonNumberField(ret, originalData, "/service/win32_exit_code", "service_win32_exit_code", createFields, 0);
 
     return ret;
 }
@@ -2153,7 +2187,9 @@ nlohmann::json Syscollector::getServicesData()
         for (auto& service : services)
         {
             sanitizeJsonValue(service);
-            service["checksum"] = getItemChecksum(service);
+            auto checksumInput = service;
+            eraseVolatileFields(checksumInput, SERVICES_TABLE);
+            service["checksum"] = getItemChecksum(checksumInput);
             ret.push_back(std::move(service));
         }
     }
@@ -4989,12 +5025,18 @@ void Syscollector::promoteItemsAfterScan()
 
 bool Syscollector::tableHasNotifiableBaseline(const std::string& table) const
 {
+    if (m_tablesRewrittenByUpgrade.find(table) != m_tablesRewrittenByUpgrade.end())
+    {
+        return false;
+    }
+
     return m_notifyOnFirstScan || m_tablesWithoutBaseline.find(table) == m_tablesWithoutBaseline.end();
 }
 
 void Syscollector::loadTablesWithoutBaseline()
 {
     m_tablesWithoutBaseline.clear();
+    m_tablesRewrittenByUpgrade.clear();
 
     for (const auto& [tableName, index] : INDEX_MAP)
     {
@@ -5002,9 +5044,14 @@ void Syscollector::loadTablesWithoutBaseline()
 
         // A failed read counts as no baseline, as a failed read of first_scan_completed counts as a
         // first scan: at worst one scan's changes in that table go unreported, never a flood.
-        if (!getMetadataValue(scanBaselineKey(tableName), baseline) || baseline == 0)
+        if (!getMetadataValue(scanBaselineKey(tableName), baseline) || baseline <= 0)
         {
             m_tablesWithoutBaseline.insert(tableName);
+
+            if (SCAN_BASELINE_REWRITTEN == baseline)
+            {
+                m_tablesRewrittenByUpgrade.insert(tableName);
+            }
         }
     }
 }
@@ -5025,6 +5072,7 @@ void Syscollector::recordScanBaseline(const std::vector<std::string>& tables)
         if (updateMetadataValue(scanBaselineKey(table), Utils::getSecondsFromEpoch()))
         {
             m_tablesWithoutBaseline.erase(table);
+            m_tablesRewrittenByUpgrade.erase(table);
         }
     }
 }

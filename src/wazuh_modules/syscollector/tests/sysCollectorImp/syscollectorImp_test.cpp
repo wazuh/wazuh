@@ -129,7 +129,7 @@ void populateTestDb()
 #define EXPECT_CALL_PROCESSES_JSON R"({"name":"kworker/u256:2-","pid":"431625","parent_pid":2,"start":9302261,"state":"I","stime":3,"utime":0})"
 #define EXPECT_CALL_GROUPS_JSON R"([{"group_description": null, "group_id": 1, "group_id_signed": 1, "group_is_hidden": 0, "group_name": "daemon", "group_users": "daemon,pollinate,vboxadd", "group_uuid": null }])"
 #define EXPECT_CALL_USERS_JSON R"([{"host_ip":"192.168.0.84","login_status":0,"login_tty":"pts/0","login_type":"user","process_pid":"129870","user_auth_failed_count":0,"user_auth_failed_timestamp":0,"user_created":0,"user_full_name":"root","user_group_id":0,"user_group_id_signed":0,"user_groups":"root,adm,sudo","user_home":"/root","user_id":0,"user_is_hidden":0,"user_is_remote":1,"user_last_login":"1749605216","user_name":"root","user_password_expiration_date":-1,"user_password_hash_algorithm":"y","user_password_inactive_days":-1,"user_password_last_change":1745971200.0,"user_password_max_days_between_changes":99999,"user_password_min_days_between_changes":0,"user_password_status":"active","user_password_warning_days_before_expiration":7,"user_roles":"sudo","user_shell":"/bin/bash","user_type":null,"user_uid_signed":0,"user_uuid":null}])"
-#define EXPECT_CALL_SERVICES_JSON R"([{"service_id":"wazuh-agent","service_name":"Wazuh Agent","service_description":"Monitors system activity","service_state":"running","service_sub_state":"subState","service_start_type":"auto","service_type":"type","process_pid":1234,"service_exit_code":0,"service_win32_exit_code":0,"process_executable":"/usr/bin/wazuh-agent","service_address":"/lib/systemd/system/wazuh-agent.service","user_name":"root","service_enabled":"enabled","service_following":"following","service_object_path":"objectPath","service_target_ephemeral_id":0,"service_target_type":"jobType","service_target_address":"jobPath","file_path":"sourcePath"}])"
+#define EXPECT_CALL_SERVICES_JSON R"([{"service_id":"wazuh-agent","service_name":"Wazuh Agent","service_description":"Monitors system activity","service_state":"running","service_sub_state":"subState","service_start_type":" ","service_type":" ","service_frequency":0,"service_starts_on_mount":-1,"service_inetd_compatibility":-1,"process_pid":1234,"service_exit_code":-1,"service_win32_exit_code":-1,"process_executable":"/var/ossec/bin/wazuh-control","process_args":"[\"/var/ossec/bin/wazuh-control\",\"start\"]","service_address":" ","process_user_name":"root","service_enabled":"enabled","service_following":"following","service_object_path":"objectPath","service_target_ephemeral_id":0,"service_target_type":" ","service_target_address":" ","file_path":"/usr/lib/systemd/system/wazuh-agent.service"}])"
 #define EXPECT_CALL_BROWSER_EXTENSIONS_JSON R"([{"browser_name":"chrome","user_id":"S-1-5-21-1234567890-987654321-1122334455-1001","package_name":"uBlock Origin","package_id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","package_version_":"1.52.2","package_description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","package_vendor":"Raymond Hill","package_build_version":"","package_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","browser_profile_name":"Default","browser_profile_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","package_reference":"https://clients2.google.com/service/update2/crx","package_permissions":"[\\\"activeTab\\\",\\\"storage\\\",\\\"tabs\\\",\\\"webNavigation\\\"]","package_type":"extension","package_enabled":1,"package_visible":0,"package_autoupdate":1,"package_persistent":0,"package_from_webstore":1,"browser_profile_referenced":1,"package_installed":"1710489821000","file_hash_sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234","scan_time":"2020/12/28 21:49:50"}])"
 
 const auto expected_dbsync_hwinfo
@@ -190,7 +190,7 @@ const auto expected_dbsync_users
 };
 const auto expected_dbsync_services
 {
-    R"({"collector":"dbsync_services","data":{"error":{"log":{"file":{"path":null}}},"event":{"changed_fields":[],"type":"created"},"file":{"path":"sourcePath"},"log":{"file":{"path":null}},"process":{"args":null,"executable":"/usr/bin/wazuh-agent","group":{"name":null},"pid":1234,"root_directory":null,"user":{"name":null},"working_directory":null},"service":{"address":"/lib/systemd/system/wazuh-agent.service","description":"Monitors system activity","enabled":"enabled","exit_code":0,"following":"following","frequency":null,"id":"wazuh-agent","inetd_compatibility":null,"name":"Wazuh Agent","object_path":"objectPath","restart":null,"start_type":"auto","starts":{"on_mount":null,"on_not_empty_directory":null,"on_path_modified":null},"state":"running","sub_state":"subState","target":{"address":"jobPath","ephemeral_id":"0","type":"jobType"},"type":"type","win32_exit_code":0}},"module":"inventory"})"
+    R"({"collector":"dbsync_services","data":{"error":{"log":{"file":{"path":null}}},"event":{"changed_fields":[],"type":"created"},"file":{"path":"/usr/lib/systemd/system/wazuh-agent.service"},"log":{"file":{"path":null}},"process":{"args":["/var/ossec/bin/wazuh-control","start"],"executable":"/var/ossec/bin/wazuh-control","group":{"name":null},"pid":1234,"root_directory":null,"user":{"name":"root"},"working_directory":null},"service":{"address":null,"description":"Monitors system activity","enabled":"enabled","exit_code":null,"following":"following","frequency":null,"id":"wazuh-agent","inetd_compatibility":null,"name":"Wazuh Agent","object_path":"objectPath","restart":null,"start_type":null,"starts":{"on_mount":null,"on_not_empty_directory":null,"on_path_modified":null},"state":"running","sub_state":"subState","target":{"address":null,"ephemeral_id":null,"type":null},"type":null,"win32_exit_code":null}},"module":"inventory"})"
 };
 const auto expected_dbsync_browser_extensions
 {
@@ -415,7 +415,7 @@ static const auto expectedPersistUser
 };
 static const auto expectedPersistService
 {
-    R"({"checksum":{"hash":{"sha1":"daa615e783788aec35ae17eeed912ace3910f209"}},"error":{"log":{"file":{"path":null}}},"file":{"path":"sourcePath"},"log":{"file":{"path":null}},"process":{"args":null,"executable":"/usr/bin/wazuh-agent","group":{"name":null},"pid":1234,"root_directory":null,"user":{"name":null},"working_directory":null},"service":{"address":"/lib/systemd/system/wazuh-agent.service","description":"Monitors system activity","enabled":"enabled","exit_code":0,"following":"following","frequency":null,"id":"wazuh-agent","inetd_compatibility":null,"name":"Wazuh Agent","object_path":"objectPath","restart":null,"start_type":"auto","starts":{"on_mount":null,"on_not_empty_directory":null,"on_path_modified":null},"state":"running","sub_state":"subState","target":{"address":"jobPath","ephemeral_id":"0","type":"jobType"},"type":"type","win32_exit_code":0}})"
+    R"({"checksum":{"hash":{"sha1":"3055258f0630353b35bc64f57d9b44581dbe4beb"}},"error":{"log":{"file":{"path":null}}},"file":{"path":"/usr/lib/systemd/system/wazuh-agent.service"},"log":{"file":{"path":null}},"process":{"args":["/var/ossec/bin/wazuh-control","start"],"executable":"/var/ossec/bin/wazuh-control","group":{"name":null},"pid":1234,"root_directory":null,"user":{"name":"root"},"working_directory":null},"service":{"address":null,"description":"Monitors system activity","enabled":"enabled","exit_code":null,"following":"following","frequency":null,"id":"wazuh-agent","inetd_compatibility":null,"name":"Wazuh Agent","object_path":"objectPath","restart":null,"start_type":null,"starts":{"on_mount":null,"on_not_empty_directory":null,"on_path_modified":null},"state":"running","sub_state":"subState","target":{"address":null,"ephemeral_id":null,"type":null},"type":null,"win32_exit_code":null}})"
 };
 static const auto expectedPersistBrowserExtension
 {
@@ -6349,6 +6349,221 @@ TEST_F(SyscollectorImpTest, volatileCountersRefreshStateWithoutStatelessNoise)
     ASSERT_TRUE(lastStateful.count("wazuh-states-inventory-hardware"));
     EXPECT_GT(lastStateful["wazuh-states-inventory-hardware"]["host"]["memory"]["free"].get<int64_t>(),
               FIRST_MEMORY_FREE);
+}
+
+// A service that restarts gets a new pid. The state document follows it, and no event is
+// reported for it.
+TEST_F(SyscollectorImpTest, servicePidChangeRefreshesStateWithoutStatelessNoise)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    constexpr int64_t FIRST_PID {1234};
+
+    int servicesCallCount{0};
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(testing::Invoke(
+                                                               [&servicesCallCount]()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_SERVICES_JSON);
+        data[0]["process_pid"] = FIRST_PID + servicesCallCount;
+        ++servicesCallCount;
+        return data;
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, users()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).Times(0);
+
+    std::mutex countsMutex;
+    int statefulCount{0};
+    int statelessCount{0};
+    std::set<std::string> statefulIds;
+    nlohmann::json lastStateful;
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&countsMutex, &statefulCount, &statefulIds, &lastStateful](const std::string & id, Operation_t, const std::string & index,
+                                                                    const std::string & data, uint64_t)
+        {
+            if (index == "wazuh-states-inventory-services")
+            {
+                std::lock_guard<std::mutex> lock{countsMutex};
+                ++statefulCount;
+                statefulIds.insert(id);
+                lastStateful = nlohmann::json::parse(data);
+            }
+        }
+    };
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&countsMutex, &statelessCount](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+
+            if (parsed.at("collector") == "dbsync_services")
+            {
+                std::lock_guard<std::mutex> lock{countsMutex};
+                ++statelessCount;
+            }
+        }
+    };
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          1, true, false, false, false, false, false, false, false, false, false, false, true, false, true);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    ASSERT_GT(servicesCallCount, 1);
+
+    // Every scan refreshes the same document.
+    EXPECT_GT(statefulCount, 1);
+    EXPECT_EQ(statefulIds.size(), 1u);
+    ASSERT_TRUE(lastStateful.is_object());
+    EXPECT_GT(lastStateful["process"]["pid"].get<int64_t>(), FIRST_PID);
+
+    // Only the first scan's insert is reported.
+    EXPECT_EQ(statelessCount, 1);
+}
+
+// Fields a platform does not have reach the document as null. Values that only look like the
+// placeholders, such as a 0 exit code, are kept.
+TEST_F(SyscollectorImpTest, serviceNotApplicableValuesAreReportedAsNull)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    auto services = nlohmann::json::parse(EXPECT_CALL_SERVICES_JSON);
+    auto notApplicable = services[0];
+    notApplicable["service_id"] = "stopped.service";
+    notApplicable["process_pid"] = 0;
+    notApplicable["process_working_dir"] = "/srv/app";
+    notApplicable["process_root_dir"] = "/srv/root";
+
+    auto present = services[0];
+    present["service_id"] = "present";
+    present["service_frequency"] = 30;
+    present["service_starts_on_mount"] = 1;
+    present["service_inetd_compatibility"] = 0;
+    present["service_exit_code"] = 0;
+    present["service_win32_exit_code"] = 1077;
+    present["service_target_ephemeral_id"] = 5;
+
+    const auto servicesJson = nlohmann::json::array({notApplicable, present});
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(servicesJson));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(nlohmann::json{}));
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [](const std::string&)
+        {
+        }
+    };
+
+    std::mutex documentsMutex;
+    std::map<std::string, nlohmann::json> documents;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&documentsMutex, &documents](const std::string&, Operation_t, const std::string & index, const std::string & data, uint64_t)
+        {
+            if (index == "wazuh-states-inventory-services")
+            {
+                auto jsonData = nlohmann::json::parse(data);
+                std::lock_guard<std::mutex> lock{documentsMutex};
+                documents[jsonData["service"]["id"].get<std::string>()] = jsonData;
+            }
+        }
+    };
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, false, true, false, false);
+
+            // Initialize sync protocol to enable schema validation
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+
+    ASSERT_EQ(documents.count("stopped.service"), 1u);
+    const auto& stopped = documents["stopped.service"];
+    EXPECT_TRUE(stopped["process"]["pid"].is_null());
+    EXPECT_EQ(stopped["process"]["working_directory"], "/srv/app");
+    EXPECT_EQ(stopped["process"]["root_directory"], "/srv/root");
+    EXPECT_TRUE(stopped["service"]["frequency"].is_null());
+    EXPECT_TRUE(stopped["service"]["starts"]["on_mount"].is_null());
+    EXPECT_TRUE(stopped["service"]["inetd_compatibility"].is_null());
+    EXPECT_TRUE(stopped["service"]["exit_code"].is_null());
+    EXPECT_TRUE(stopped["service"]["win32_exit_code"].is_null());
+    EXPECT_TRUE(stopped["service"]["target"]["ephemeral_id"].is_null());
+
+    ASSERT_EQ(documents.count("present"), 1u);
+    const auto& presentDoc = documents["present"];
+    EXPECT_EQ(presentDoc["process"]["pid"], 1234);
+    EXPECT_EQ(presentDoc["service"]["frequency"], 30);
+    EXPECT_EQ(presentDoc["service"]["starts"]["on_mount"], true);
+    EXPECT_EQ(presentDoc["service"]["inetd_compatibility"], false);
+    EXPECT_EQ(presentDoc["service"]["exit_code"], 0);
+    EXPECT_EQ(presentDoc["service"]["win32_exit_code"], 1077);
+    EXPECT_EQ(presentDoc["service"]["target"]["ephemeral_id"], "5");
 }
 
 // Rows stored by an agent that joined members with ':' must be reported again, split into one

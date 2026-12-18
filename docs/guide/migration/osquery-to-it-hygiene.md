@@ -835,19 +835,23 @@ SELECT id, description, sub_state, load_state, active_state, unit_file_state,
 | — | `sub_state` | `service.sub_state` | Linux systemd substate (`running`, `exited`, …) |
 | `start_type` | — | `service.start_type` | `null` on Linux (not a systemd concept) |
 | — | `unit_file_state` | `service.enabled` | `enabled`, `disabled`, `static`, etc.; no Windows equivalent |
-| `path` | `fragment_path` | `process.executable` | Windows: binary path; Linux: unit file path |
-| — | `source_path` | `file.path` | Drop-in or override unit file path; `null` if not present |
-| `pid` | — | `process.pid` | Always `0` on Linux (not provided by systemd D-Bus API) |
+| `path` | — | `process.executable` | Windows: binary from `ImagePath`, environment variables expanded; Linux: program of the first `ExecStart` command |
+| — | — | `process.args` | Arguments, the program included; Windows drivers report none |
+| `module_path` | `source_path`, `fragment_path` | `file.path` | Windows: `ServiceDll`; Linux: file the unit was generated from, else the unit file |
+| `pid` | — | `process.pid` | Main process; `null` when the service is not running. A change of it is not reported as an event |
 | `user_account` | `user` | `process.user.name` | Service user account |
 | — | `following` | `service.following` | Alias target unit, if any (Linux) |
 | — | `object_path` | `service.object_path` | D-Bus object path (Linux) |
-| — | `job_id` | `service.target.ephemeral_id` | Associated systemd job ID (Linux) |
-| — | `job_type` | `service.target.type` | Associated systemd job type (Linux) |
-| — | `job_path` | `service.target.address` | Associated systemd job path (Linux) |
 
 > **Note:** The `load_state` column present in the OSquery `systemd_units` table is not
 > captured by Wazuh 5.0. Installed service unit files that systemd has not loaded are still
 > reported, read from the unit file, with `service.state` `inactive` and `service.sub_state` `dead`.
+
+> **Note:** Agents before 5.1.0 report `process.pid` as `0` and the unit file as `process.executable`
+> on Linux, fill `service.target.*` with the systemd job of the unit, and report the Windows
+> `ServiceDll` as `service.address`, as in the 5.x example below. From 5.1.0 the systemd job is not
+> reported, and `service.frequency`, `service.starts.on_mount` and `service.inetd_compatibility` are
+> `null` outside macOS.
 
 
 **Example alert 4.x:**

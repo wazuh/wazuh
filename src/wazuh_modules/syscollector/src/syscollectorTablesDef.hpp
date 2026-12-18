@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -36,6 +37,10 @@ constexpr auto OS_SQL_STATEMENT
     version INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (os_name, os_version)) WITHOUT ROWID;)"
 };
+
+// The scan baseline of a table whose rows an upgrade rewrote: the next scan of that table is not
+// reported, even with notify_first_scan, because the rows changed and not the host.
+constexpr int64_t SCAN_BASELINE_REWRITTEN {-1};
 
 // Upgrades of a persistent database created with an older schema, applied in order. Entry N moves
 // a database from schema version N + 1 to N + 2 (a database with no entries is version 1). The
@@ -71,6 +76,11 @@ static const std::vector<std::string> UPGRADE_SQL_STATEMENTS
     "sync, checksum, version FROM dbsync_ports;",
     "DROP TABLE dbsync_ports;",
     "ALTER TABLE dbsync_ports_new RENAME TO dbsync_ports;",
+    // The services row changed shape (file_path, executable, pid, null markers), so every service
+    // changes once. Marking the scan baseline as rewritten updates the state on the next services
+    // scan without reporting each service as modified, deleted or installed.
+    "UPDATE table_metadata SET last_sync_time = " + std::to_string(SCAN_BASELINE_REWRITTEN) +
+    " WHERE table_name = 'scan_baseline:dbsync_services';",
 };
 
 constexpr auto HW_SQL_STATEMENT
