@@ -49,10 +49,14 @@ from wazuh import WazuhError
         ("Group_name-2", _group_names),
         (".group-2", _group_names),
         ("...", _group_names),
+        ("null2", _group_names),
+        ("Null", _group_names),
+        ("xnull", _group_names),
         ("Group_name-2", _group_names_or_all),
         (".Group_name-2", _group_names_or_all),
         ("...", _group_names_or_all),
         ("all", _group_names_or_all),
+        ("null", _group_names_or_all),
         # IPs
         # hashes
         ("e4d909c290d0fb1ca068ffaddf22cbd0", _hashes),
@@ -99,6 +103,7 @@ def test_validation_check_exp_ok(exp, regex_name):
         # names
         ("alphanumeric1_$param2", _alphanumeric_param),
         ("all", _group_names),
+        ("null", _group_names),
         (".", _group_names),
         ("..", _group_names),
         ("解放加大了看", _group_names),
