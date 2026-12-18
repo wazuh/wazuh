@@ -893,9 +893,10 @@ _EFFECTIVE_STUB = {'cluster': {'name': 'wazuh', 'node_name': 'master-node', 'nod
 
 
 @pytest.mark.parametrize('raw', [True, False])
+@patch('wazuh.manager.locate_values', return_value=[])
 @patch('wazuh.manager.can_read_secrets', return_value=True)
 @patch('wazuh.core.configuration.load_manager_conf', return_value=_EFFECTIVE_STUB)
-def test_read_manager_conf(load_mock, read_secrets_mock, raw):
+def test_read_manager_conf(load_mock, read_secrets_mock, locate_mock, raw):
     """Tests read_manager_conf() function works as expected (the masking of the raw text has its own tests below)."""
     result = read_manager_conf(raw=raw)
 
