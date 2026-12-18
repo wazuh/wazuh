@@ -47,6 +47,7 @@ All notable changes to this project will be documented in this file.
 - Fixed two memory leaks in the `wazuh-analysisd` FIM event decoder: it did not release the fields of events that it does not process, nor the previous value of a field when it replaced it. ([#42639](https://github.com/wazuh/wazuh/pull/42639))
 - Fixed the `ossec-alert` decoder in `wazuh-analysisd` keeping a copy of every `srcip` and `user` field of a forwarded alert line that repeats them, instead of only the last one. ([#42726](https://github.com/wazuh/wazuh/pull/42726))
 - Fixed the `ossec-alert` decoders of `wazuh-analysisd` keeping the predecoded program name and timestamp of an event after replacing its log. Alerts from these events no longer include the `predecoder` fields. ([#42691](https://github.com/wazuh/wazuh/pull/42691))
+- Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42764](https://github.com/wazuh/wazuh/pull/42764))
 
 ### Agent
 
