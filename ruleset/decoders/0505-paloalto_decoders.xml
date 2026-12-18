@@ -27,7 +27,7 @@
 
 <!-- Generic Palo Alto decoder -->
 <decoder name="paloalto">
-  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\d+,\w+,</prematch>
+  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\w+,\w+,</prematch>
 </decoder>
 
 <!-- Palo Alto system decoders -->
@@ -37,8 +37,8 @@
 -->
 <decoder name="paloalto-system-fields">
   <parent>paloalto</parent>
-  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\d+,SYSTEM,</prematch>
-  <regex type="pcre2">^[^,]*,(\d+\/\d+\/\d+\s\d+:\d+:\d+),(\d+),(SYSTEM)</regex>
+  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\w+,SYSTEM,</prematch>
+  <regex type="pcre2">^[^,]*,(\d+\/\d+\/\d+\s\d+:\d+:\d+),(\w+),(SYSTEM)</regex>
   <order>receive_time, serial_number, type</order>
 </decoder>
 
@@ -65,8 +65,8 @@
 -->
 <decoder name="paloalto-traffic-fields">
   <parent>paloalto</parent>
-  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\d+,TRAFFIC,</prematch>
-  <regex type="pcre2">^[^,]*,(\d+\/\d+\/\d+\s\d+:\d+:\d+),(\d+),(TRAFFIC)</regex>
+  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\w+,TRAFFIC,</prematch>
+  <regex type="pcre2">^[^,]*,(\d+\/\d+\/\d+\s\d+:\d+:\d+),(\w+),(TRAFFIC)</regex>
   <order>receive_time, serial_number, type</order>
 </decoder>
 
@@ -113,8 +113,8 @@
 -->
 <decoder name="paloalto-config-fields">
   <parent>paloalto</parent>
-  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\d+,CONFIG,</prematch>
-  <regex type="pcre2">^[^,]*,(\d+\/\d+\/\d+\s\d+:\d+:\d+),(\d+),(CONFIG)</regex>
+  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\w+,CONFIG,</prematch>
+  <regex type="pcre2">^[^,]*,(\d+\/\d+\/\d+\s\d+:\d+:\d+),(\w+),(CONFIG)</regex>
   <order>receive_time, serial_number, type</order>
 </decoder>
 
@@ -141,8 +141,8 @@
 -->
 <decoder name="paloalto-threat-fields">
   <parent>paloalto</parent>
-  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\d+,THREAT,</prematch>
-  <regex type="pcre2">^[^,]*,(\d+\/\d+\/\d+\s\d+:\d+:\d+),(\d+),(THREAT)</regex>
+  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\w+,THREAT,</prematch>
+  <regex type="pcre2">^[^,]*,(\d+\/\d+\/\d+\s\d+:\d+:\d+),(\w+),(THREAT)</regex>
   <order>receive_time, serial_number, type</order>
 </decoder>
 
@@ -185,7 +185,7 @@
 <!-- Generic decoder for others modules not decoded further-->
 <decoder name="paloalto-others">
   <parent>paloalto</parent>
-  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\d+,\w+,</prematch>
-  <regex type="pcre2">^[^,]*,(\d+\/\d+\/\d+\s\d+:\d+:\d+),(\d+),(\w+)</regex>
+  <prematch type="pcre2">^[^,]*,\d+\/\d+\/\d+\s\d+:\d+:\d+,\w+,\w+,</prematch>
+  <regex type="pcre2">^[^,]*,(\d+\/\d+\/\d+\s\d+:\d+:\d+),(\w+),(\w+)</regex>
   <order>receive_time, serial_number, type</order>
 </decoder>
