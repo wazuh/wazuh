@@ -414,6 +414,27 @@ TEST_F(DpkgInstallTimeTest, ListFileMtimeIsTheInstallTime)
     EXPECT_EQ("2024-03-15T08:03:41.000Z", PackageLinuxHelper::dpkgInstallTime(m_infoDir, "sl", "amd64"));
 }
 
+TEST_F(DpkgInstallTimeTest, InfoDirectoryWithoutTrailingSeparatorIsJoined)
+{
+    createList("sl.list", 1710489821);
+    const auto infoDir {m_infoDir.substr(0, m_infoDir.size() - 1)};
+    EXPECT_EQ("2024-03-15T08:03:41.000Z", PackageLinuxHelper::dpkgInstallTime(infoDir, "sl", "amd64"));
+}
+
+TEST_F(DpkgInstallTimeTest, ListFileTimeAfterYear9999IsUnknown)
+{
+    createList("sl.list", 253402300800);
+    struct stat info {};
+
+    // ext4 and XFS clamp such a time; tmpfs, btrfs and ZFS keep it
+    if (::stat((m_infoDir + "sl.list").c_str(), &info) != 0 || info.st_mtime != 253402300800)
+    {
+        GTEST_SKIP() << "the file system cannot store a time after year 9999";
+    }
+
+    EXPECT_EQ(UNKNOWN_VALUE, PackageLinuxHelper::dpkgInstallTime(m_infoDir, "sl", "amd64"));
+}
+
 TEST_F(DpkgInstallTimeTest, MultiArchSameListFileIsPreferred)
 {
     createList("libc6.list", 1000000000);

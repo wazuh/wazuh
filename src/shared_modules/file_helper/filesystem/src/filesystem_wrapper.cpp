@@ -248,7 +248,8 @@ namespace file_system
             return std::nullopt;
         }
 
-        if (info.st_mtime <= 0)
+        // Later than 9999-12-31T23:59:59Z cannot be written as an ISO 8601 date
+        if (info.st_mtime <= 0 || info.st_mtime > 253402300799)
         {
             return std::nullopt;
         }
