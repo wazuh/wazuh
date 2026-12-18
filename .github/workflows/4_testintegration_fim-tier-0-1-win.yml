@@ -132,3 +132,12 @@ jobs:
           NET START wazuh
           cd C:\wazuh\tests\integration
           python -m pytest --tier 0 --tier 1 test_fim\
+      - name: Upload the logs of the failed tests
+        if: failure()
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          aws_region: ${{ secrets.CI_AWS_REGION }}
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          name: failed-tests-logs
+          path: C:\wazuh\tests\integration\failed_tests_logs

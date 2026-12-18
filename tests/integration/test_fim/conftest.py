@@ -30,6 +30,17 @@ from wazuh_testing.utils.callbacks import generate_callback
 from wazuh_testing.utils.services import get_service
 
 
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item) -> None:
+    """Keep the Wazuh log of a failed test."""
+    report = (yield).get_result()
+
+    if report.failed and report.when != "teardown":
+        logs_path = Path(item.config.rootpath, "failed_tests_logs")
+        logs_path.mkdir(exist_ok=True)
+        file.copy(WAZUH_LOG_PATH, Path(logs_path, re.sub(r"[^\w.-]+", "_", item.nodeid) + ".log"))
+
+
 @pytest.fixture()
 def file_to_monitor(test_metadata: dict) -> Any:
     path = test_metadata.get("file_to_monitor")
