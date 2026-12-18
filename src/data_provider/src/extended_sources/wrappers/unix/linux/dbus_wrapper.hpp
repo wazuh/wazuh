@@ -182,7 +182,8 @@ class DBusWrapper : public IDBusWrapper
         /// @param objectPath The object path of the service.
         /// @param interfaceName The interface name of the property.
         /// @param propertyName The name of the property to retrieve.
-        /// @param outValue Reference to a string where the property value will be stored.
+        /// @param outValue Reference to a string where the property value will be stored. A
+        /// uint32 property is stored in decimal.
         /// @return True if the property was successfully retrieved, false otherwise.
         bool getProperty(DBusConnection* conn,
                          const std::string& busName,
@@ -191,6 +192,111 @@ class DBusWrapper : public IDBusWrapper
                          const std::string& propertyName,
                          std::string& outValue) override
         {
+            DBusMessageIter variantIter;
+            DBusMessage* reply = getPropertyVariant(conn, busName, objectPath, interfaceName, propertyName, variantIter);
+
+            if (!reply)
+            {
+                return false;
+            }
+
+            const auto type = message_iter_get_arg_type(&variantIter);
+
+            if (type == DBUS_TYPE_STRING)
+            {
+                const char* value = nullptr;
+                message_iter_get_basic(&variantIter, &value);
+
+                if (value)
+                {
+                    outValue = value;
+                }
+            }
+            else if (type == DBUS_TYPE_UINT32)
+            {
+                dbus_uint32_t value {0};
+                message_iter_get_basic(&variantIter, &value);
+                outValue = std::to_string(value);
+            }
+
+            message_unref(reply);
+            return !outValue.empty();
+        }
+
+        /// @brief Gets the first command of an exec property such as ExecStart (a(sasbttttuii)).
+        /// @param conn Pointer to the DBusConnection.
+        /// @param busName The bus name of the service.
+        /// @param objectPath The object path of the service.
+        /// @param interfaceName The interface name of the property.
+        /// @param propertyName The name of the property to retrieve.
+        /// @param path Receives the path of the executable.
+        /// @param argv Receives the command line, argv[0] included.
+        /// @return True if the property holds at least one command.
+        bool getExecCommand(DBusConnection* conn,
+                            const std::string& busName,
+                            const std::string& objectPath,
+                            const std::string& interfaceName,
+                            const std::string& propertyName,
+                            std::string& path,
+                            std::vector<std::string>& argv) override
+        {
+            DBusMessageIter variantIter;
+            DBusMessage* reply = getPropertyVariant(conn, busName, objectPath, interfaceName, propertyName, variantIter);
+
+            if (!reply)
+            {
+                return false;
+            }
+
+            DBusMessageIter commandsIter;
+            DBusMessageIter commandIter;
+
+            if (message_iter_get_arg_type(&variantIter) == DBUS_TYPE_ARRAY)
+            {
+                message_iter_recurse(&variantIter, &commandsIter);
+
+                if (message_iter_get_arg_type(&commandsIter) == DBUS_TYPE_STRUCT)
+                {
+                    message_iter_recurse(&commandsIter, &commandIter);
+
+                    if (message_iter_get_arg_type(&commandIter) == DBUS_TYPE_STRING)
+                    {
+                        const char* value = nullptr;
+                        message_iter_get_basic(&commandIter, &value);
+                        path = value ? value : "";
+
+                        if (message_iter_next(&commandIter) && message_iter_get_arg_type(&commandIter) == DBUS_TYPE_ARRAY)
+                        {
+                            DBusMessageIter argvIter;
+                            message_iter_recurse(&commandIter, &argvIter);
+
+                            while (message_iter_get_arg_type(&argvIter) == DBUS_TYPE_STRING)
+                            {
+                                value = nullptr;
+                                message_iter_get_basic(&argvIter, &value);
+                                argv.emplace_back(value ? value : "");
+                                message_iter_next(&argvIter);
+                            }
+                        }
+                    }
+                }
+            }
+
+            message_unref(reply);
+            return !path.empty();
+        }
+
+    private:
+        /// @brief Calls org.freedesktop.DBus.Properties.Get.
+        /// @param variantIter Receives an iterator on the value of the property.
+        /// @return The reply, which the caller must unreference, or nullptr on failure.
+        DBusMessage* getPropertyVariant(DBusConnection* conn,
+                                        const std::string& busName,
+                                        const std::string& objectPath,
+                                        const std::string& interfaceName,
+                                        const std::string& propertyName,
+                                        DBusMessageIter& variantIter)
+        {
             DBusMessage* msg = message_new_method_call(busName,
                                                        objectPath,
                                                        "org.freedesktop.DBus.Properties",
@@ -198,7 +304,7 @@ class DBusWrapper : public IDBusWrapper
 
             if (!msg)
             {
-                return false;
+                return nullptr;
             }
 
             const char* iface = interfaceName.c_str();
@@ -223,39 +329,18 @@ class DBusWrapper : public IDBusWrapper
                 }
 
                 error_free(&err);
-                return false;
+                return nullptr;
             }
 
             DBusMessageIter iter;
 
-            if (!message_iter_init(reply, &iter))
+            if (!message_iter_init(reply, &iter) || message_iter_get_arg_type(&iter) != DBUS_TYPE_VARIANT)
             {
                 message_unref(reply);
-                return false;
+                return nullptr;
             }
 
-            if (message_iter_get_arg_type(&iter) != DBUS_TYPE_VARIANT)
-            {
-                message_unref(reply);
-                return false;
-            }
-
-            DBusMessageIter variantIter;
             message_iter_recurse(&iter, &variantIter);
-
-            const char* value = nullptr;
-
-            if (message_iter_get_arg_type(&variantIter) == DBUS_TYPE_STRING)
-            {
-                message_iter_get_basic(&variantIter, &value);
-
-                if (value)
-                {
-                    outValue = value;
-                }
-            }
-
-            message_unref(reply);
-            return !outValue.empty();
+            return reply;
         }
 };

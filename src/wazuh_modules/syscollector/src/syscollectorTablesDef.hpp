@@ -71,6 +71,10 @@ static const std::vector<std::string> UPGRADE_SQL_STATEMENTS
     "sync, checksum, version FROM dbsync_ports;",
     "DROP TABLE dbsync_ports;",
     "ALTER TABLE dbsync_ports_new RENAME TO dbsync_ports;",
+    // The services row changed shape (file_path, executable, pid, null markers), so every service
+    // changes once. Dropping the scan baseline sends the next services scan as a first scan: the
+    // state is updated without reporting each service as modified, deleted or installed.
+    "UPDATE table_metadata SET last_sync_time = 0 WHERE table_name = 'scan_baseline:dbsync_services';",
 };
 
 constexpr auto HW_SQL_STATEMENT

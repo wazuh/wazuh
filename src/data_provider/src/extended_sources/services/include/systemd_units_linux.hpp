@@ -39,6 +39,11 @@ struct SystemdUnit
     std::string sourcePath;
     std::string user;
     std::string unitFileState;
+    uint32_t mainPid {0};
+
+    // First ExecStart command
+    std::string execPath;
+    std::vector<std::string> execArgv;
 };
 
 /// @brief Values read from a unit file for units systemd has not loaded.
@@ -48,6 +53,10 @@ struct UnitFileValues
     std::string user;
     std::string sourcePath;
     bool dynamicUser {false};
+
+    /// @brief First [Service] ExecStart command; an empty assignment clears it.
+    std::string execPath {};
+    std::vector<std::string> execArgv {};
 };
 
 /// @brief Host-dependent settings of SystemdUnitsProvider, replaceable in tests.
@@ -102,8 +111,8 @@ class SystemdUnitsProvider
         /// @brief Failed unit file listings in a row that throw before the loaded units are reported.
         static constexpr unsigned int MAX_CONSECUTIVE_FAILURES {3};
 
-        /// @brief Reads [Unit] Description and SourcePath, and [Service] User and DynamicUser, from a
-        /// unit file.
+        /// @brief Reads [Unit] Description and SourcePath, and [Service] User, DynamicUser and
+        /// ExecStart, from a unit file.
         /// @param input Stream with the unit file contents.
         /// @param values Values from previously parsed files (the fragment before its drop-ins).
         /// @param expand Expands the specifiers of a value in place; returning false ignores the
@@ -112,6 +121,19 @@ class SystemdUnitsProvider
         static UnitFileValues parseUnitFile(std::istream& input,
                                             UnitFileValues values = {},
                                             const std::function<bool(std::string&)>& expand = {});
+
+        /// @brief Splits an ExecStart value as systemd does, keeping its first command.
+        /// @param value The value as written in the unit file.
+        /// @param path Receives the executable, without the prefixes "-@:+!|".
+        /// @param argv Receives the command line, argv[0] included; with "@" it is the second word.
+        /// @param expand Expands the specifiers of each word, after unquoting; returning false
+        /// rejects the value. Empty: words kept literal.
+        /// @return False if systemd would reject the value: no command, a bad quote or escape, or
+        /// a specifier it cannot resolve.
+        static bool parseExecStart(const std::string& value,
+                                   std::string& path,
+                                   std::vector<std::string>& argv,
+                                   const std::function<bool(std::string&)>& expand = {});
 
         /// @brief Unit file state systemd reports for an instance enabled through a link.
         /// @param linkPath Path of the link in a .wants, .requires or .upholds directory.
@@ -149,6 +171,7 @@ class SystemdUnitsProvider
             {"SourcePath", "source_path", "org.freedesktop.systemd1.Unit"},
             {"User", "user", "org.freedesktop.systemd1.Service"},
             {"UnitFileState", "unit_file_state", "org.freedesktop.systemd1.Unit"},
+            {"MainPID", "main_pid", "org.freedesktop.systemd1.Service"},
         };
 
         /// @brief Retrieves systemd units from the system using D-Bus.
