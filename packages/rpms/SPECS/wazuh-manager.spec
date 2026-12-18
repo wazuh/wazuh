@@ -15,7 +15,7 @@ URL:         https://www.wazuh.com/
 BuildRoot:   %{_tmppath}/%{name}-%{version}-%{release}-root-%(%{__id_u} -n)
 Vendor:      Wazuh <info@wazuh.com>
 Packager:    Wazuh <info@wazuh.com>
-Requires(pre):    /usr/sbin/groupadd /usr/sbin/useradd
+Requires(pre):    /usr/sbin/groupadd /usr/sbin/useradd /usr/bin/iconv
 Requires(postun): /usr/sbin/groupdel /usr/sbin/userdel
 Conflicts:   ossec-hids ossec-hids-agent
 Obsoletes: wazuh-api < 4.0.0
@@ -372,6 +372,14 @@ if [ "$1" -eq 2 ] && [ -f ${CONF_DIR}/wazuh-manager.conf ] && [ ! -e ${CONF_DIR}
       -f ${CONF_DIR}/wazuh-manager.conf > /dev/null; then
     echo "ERROR: ${CONF_DIR}/wazuh-manager.conf is not a valid manager configuration (see above). This version" >&2
     echo "ERROR: converts it to wazuh-manager.yml during the upgrade: fix it and upgrade again. Nothing was changed." >&2
+    exit 1
+  fi
+  # 5.0 does not check the encoding, and YAML cannot carry a value that is not UTF-8: the values are
+  # checked as 5.0 dumps them, so a comment, which the conversion drops, is not.
+  if ! %{_localstatedir}/bin/wazuh-manager-conf --skip-file-checks -H %{_localstatedir} dump \
+      -f ${CONF_DIR}/wazuh-manager.conf | iconv -f UTF-8 -t UTF-8 > /dev/null 2>&1; then
+    echo "ERROR: ${CONF_DIR}/wazuh-manager.conf has a value that is not valid UTF-8, which wazuh-manager.yml" >&2
+    echo "ERROR: cannot carry: re-encode the file as UTF-8 and upgrade again. Nothing was changed." >&2
     exit 1
   fi
 fi

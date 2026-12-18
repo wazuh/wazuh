@@ -39,10 +39,12 @@ A 5.0 manager is upgraded in place, like any other 5.x upgrade (see [Upgrade](..
 packages (DEB and RPM) and `install.sh` convert the XML `wazuh-manager.conf` to `wazuh-manager.yml` on their own:
 
 1. **Before anything is stopped**, they check the XML file: the packages with the installed 5.0
-   `wazuh-manager-conf validate`, `install.sh` with the new `migrate-to-yml --check`. An invalid file aborts the
-   upgrade, and the 5.0 manager keeps running with nothing changed. Fix the problems the upgrade prints, then
-   run it again. A file the 5.0 CLI accepts but the converter refuses passes the packages' check and fails at
-   step 3, after the manager was stopped.
+   `wazuh-manager-conf validate` plus a check that every value is valid UTF-8 (5.0 does not check the encoding,
+   and YAML cannot carry anything else), `install.sh` with the new `migrate-to-yml --check`. An invalid file
+   aborts the upgrade, and the 5.0 manager keeps running with nothing changed. Fix the problems the upgrade
+   prints, then run it again. One file passes the packages' check and fails at step 3, after the manager was
+   stopped: one within a few hundred bytes of the 1 MiB limit whose YAML comes out larger than 1 MiB. Only
+   shorter values make it fit: comments never reach the YAML.
 2. **After the configuration directory is restored**, they run
    `/var/wazuh-manager/bin/wazuh-manager-conf migrate-to-yml --replace`. It writes
    `/etc/wazuh-manager/wazuh-manager.yml` with the original's owner and mode, and renames the original to
