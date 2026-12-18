@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace invsync::sync
 {
@@ -29,11 +30,14 @@ namespace invsync::sync
      *
      * Entries are keyed by (agentId, index, _id). A capture fills a Walk: what it keeps is charged at once but
      * stays invisible until publish(), so a reader never sees half a capture. Visible entries expire `ttl` after
-     * the add() that kept them, and a bounded total (`maxBytes`, inclusive) caps the memory of the whole store.
+     * the add() that kept them, and a bounded total (`maxBytes`, inclusive) caps the memory of the whole store:
+     * every entry is charged its strings plus ENTRY_OVERHEAD_BYTES.
      *
      * Thread-safe behind one mutex; no thread and no I/O. Its state lives in a block every Walk also holds, so a
      * walk may outlive the stash object. The clock is only ever called with that mutex held, so its calls are
-     * serialized; it must not call back into the stash. A Walk is for the exclusive use of one thread at a time
+     * serialized; it must not call back into the stash, and it must not go backwards (a steady clock does not):
+     * the entries are kept in the order of their add(), which is then the order of their expiries, and an eviction
+     * stops at the first entry that has not expired. A Walk is for the exclusive use of one thread at a time
      * (handing it to another thread through a synchronized hand-off is fine).
      */
     class CaseStash final
@@ -90,17 +94,57 @@ namespace invsync::sync
         struct Entry
         {
             std::string value;
-            std::size_t charge {0}; ///< Bytes of the three key strings and the value.
+            std::size_t charge {0}; ///< ENTRY_OVERHEAD_BYTES plus the bytes of the three key strings and the value.
             std::chrono::steady_clock::time_point expiry;
             std::uint64_t generation {0};
+            /// Its neighbours in the Order of its owner (a walk's pending entries, or the visible ones); null at
+            /// either end.
+            std::pair<const Key, Entry>* older {nullptr};
+            std::pair<const Key, Entry>* newer {nullptr};
         };
 
         /// One node type for the visible entries and every walk's pending ones, so publish() moves nodes.
         using Map = std::map<Key, Entry, KeyLess>;
 
+        /**
+         * @brief Entries threaded in the order of their generations, the oldest first: with a clock that does not go
+         *        backwards that is the order of their expiries, so what has expired is always at the oldest end.
+         *
+         * It owns nothing and allocates nothing: the links live in the entries, whose addresses a map node keeps
+         * while it moves from a walk to the visible entries.
+         */
+        struct Order
+        {
+            Map::value_type* oldest {nullptr};
+            Map::value_type* newest {nullptr};
+
+            /// Links @p node right after @p where, or as the oldest when @p where is null.
+            void insertAfter(Map::value_type* where, Map::value_type& node) noexcept
+            {
+                auto* const next = where != nullptr ? where->second.newer : oldest;
+                node.second.older = where;
+                node.second.newer = next;
+                (where != nullptr ? where->second.newer : oldest) = &node;
+                (next != nullptr ? next->second.older : newest) = &node;
+            }
+
+            void unlink(Map::value_type& node) noexcept
+            {
+                (node.second.older != nullptr ? node.second.older->second.newer : oldest) = node.second.newer;
+                (node.second.newer != nullptr ? node.second.newer->second.older : newest) = node.second.older;
+                node.second.older = nullptr;
+                node.second.newer = nullptr;
+            }
+        };
+
     public:
         using TimePoint = std::chrono::steady_clock::time_point;
         using Clock = std::function<TimePoint()>;
+
+        /// What an entry costs besides the bytes of its strings: its map node (the key and entry objects, the tree
+        /// links) and the allocator's bookkeeping for the node and for the strings kept outside it. Part of every
+        /// entry's charge, so `maxBytes` bounds the memory of the store and not only its text.
+        static constexpr std::size_t ENTRY_OVERHEAD_BYTES {256};
 
         struct Limits
         {
@@ -173,6 +217,7 @@ namespace invsync::sync
             std::string m_agentId;
             std::string m_index;
             Map m_pending;
+            Order m_order; ///< m_pending in add() order.
             bool m_lossy {false};
         };
 
@@ -184,7 +229,7 @@ namespace invsync::sync
         CaseStash& operator=(const CaseStash&) = delete;
 
         /**
-         * @brief Evicts every expired entry and opens a capture of (@p agentId, @p index).
+         * @brief Evicts the expired entries and opens a capture of (@p agentId, @p index).
          *
          * Precondition, the caller's: at most one live walk per (agentId, index). A throw leaves the total and
          * the entries as before the call.
@@ -228,6 +273,12 @@ namespace invsync::sync
 
         /// Erases every visible entry. Generations are never reused and the expired count is kept.
         void clear() noexcept;
+
+        /**
+         * @brief Evicts the visible entries that have expired and says how many: the cost is that of the entries it
+         *        evicts, and one comparison when there is none. The clock may throw; nothing changes then.
+         */
+        std::size_t evictExpired();
 
         /**
          * @brief Whether no entry is visible, without taking the mutex: entries a walk holds do not count, and an

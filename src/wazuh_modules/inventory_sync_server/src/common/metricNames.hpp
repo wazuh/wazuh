@@ -101,8 +101,8 @@ namespace invsync::metrics
         "Inventory upserts that carried a kept wazuh.case annotation and found their document present (it keeps "
         "its own)"};
     constexpr auto CASE_STASH_RESTORES_SKIPPED_DESCRIPTION {
-        "Kept wazuh.case annotations given up because their document did not fit with them or the indexer refused "
-        "it for size"};
+        "Kept wazuh.case annotations given up because their document did not fit with them, or the indexer refused "
+        "it for size or naming a field of the annotation"};
 
     // -- transport diagnostics (pull metrics over IUdsHttpServer::diagnostics(), U10) --------
     constexpr auto SERVER_BUDGET_AVAILABLE_BYTES {"server.budget.available.bytes"};

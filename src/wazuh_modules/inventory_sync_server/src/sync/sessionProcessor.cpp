@@ -414,6 +414,21 @@ namespace invsync::sync
             }
         }
 
+        // An annotation nobody restored leaves the stash at its expiry here too, not only at the next clean: once
+        // per session and only while the stash holds something, at the cost of the entries it evicts. A stash with
+        // nothing left to restore then stops sending every upsert through the restoring call, and its gauges follow.
+        if (m_caseStash && !m_caseStash->empty())
+        {
+            guarded(
+                [this]
+                {
+                    if (m_caseStash->evictExpired() > 0)
+                    {
+                        publishStashGauges();
+                    }
+                });
+        }
+
         // Manager-controlled metadata, built once and merged over every upsert. Any field the agent
         // tries to set under these keys gets clobbered, so the agent cannot impersonate another agent
         // or another cluster (as the 5.0 facade did). That holds for the nested spelling only,
@@ -828,9 +843,14 @@ namespace invsync::sync
                 if (result.end == End::Failed)
                 {
                     // This index and the following ones are neither invalidated nor deleted: the agent retries the
-                    // clean and the annotations are still in the indexer.
+                    // clean and the annotations are still in the indexer. Whatever stopped the read (a denial, a
+                    // point in time or an index that went away, a request the indexer refused), the clean answers
+                    // as unavailable: nothing was deleted and the same clean can be sent again.
                     ++tally.failed;
-                    throw indexer::ConnectorError(result.reason, result.cause);
+                    throw indexer::ConnectorError(result.reason,
+                                                  result.cause == indexer::ConnectorError::Cause::RetryExhausted
+                                                      ? result.cause
+                                                      : indexer::ConnectorError::Cause::Unavailable);
                 }
 
                 switch (result.end)

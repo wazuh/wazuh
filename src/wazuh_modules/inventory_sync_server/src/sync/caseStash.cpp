@@ -10,7 +10,6 @@
 
 #include "sync/caseStash.hpp"
 
-#include <algorithm>
 #include <atomic>
 #include <limits>
 #include <mutex>
@@ -35,9 +34,7 @@ namespace invsync::sync
         std::size_t bytes {0};            ///< Visible and pending charges. Guarded by mutex.
         std::uint64_t nextGeneration {1}; ///< Never reused. Guarded by mutex.
         std::uint64_t expired {0};        ///< Evictions since construction. Guarded by mutex.
-        /// No visible entry expires before this instant: lowered by publish(), recomputed by every eviction scan.
-        /// A drop may leave it lower than the real earliest expiry; the next scan corrects it. Guarded by mutex.
-        TimePoint earliestExpiry {TimePoint::max()};
+        Order order;                      ///< `visible` in generation order. Guarded by mutex.
         /// The number of visible entries, expired ones included until evicted; written under mutex after every change
         /// of `visible`, read without it by empty().
         std::atomic<std::size_t> visibleCount {0};
@@ -54,42 +51,41 @@ namespace invsync::sync
             return charge <= limits.maxBytes && bytes <= limits.maxBytes - charge;
         }
 
+        /// Under mutex: releases the charge of a visible entry and erases it; the caller counts afterwards.
+        Map::iterator eraseVisible(const Map::iterator it) noexcept
+        {
+            bytes -= it->second.charge;
+            order.unlink(*it);
+            return visible.erase(it);
+        }
+
         /// Under mutex: erases from @p first while @p inScope holds for the key.
         template<typename InScope>
         void eraseWhile(Map::iterator first, const InScope& inScope) noexcept
         {
             while (first != visible.end() && inScope(first->first))
             {
-                bytes -= first->second.charge;
-                first = visible.erase(first);
+                first = eraseVisible(first);
             }
             countVisible();
         }
 
-        /// Under mutex: an entry expires at its expiry instant. Returns at once when nothing can have expired.
-        void evictExpired(const TimePoint now) noexcept
+        /// Under mutex: an entry expires at its expiry instant. Only the expired entries are visited: they are the
+        /// oldest ones of `order`. Returns how many it evicted.
+        std::size_t evictExpired(const TimePoint now) noexcept
         {
-            if (now < earliestExpiry)
+            std::size_t evicted {0};
+            while (order.oldest != nullptr && order.oldest->second.expiry <= now)
             {
-                return;
+                eraseVisible(visible.find(order.oldest->first));
+                ++evicted;
             }
-            auto earliest = TimePoint::max();
-            for (auto it = visible.begin(); it != visible.end();)
+            if (evicted > 0)
             {
-                if (it->second.expiry <= now)
-                {
-                    bytes -= it->second.charge;
-                    ++expired;
-                    it = visible.erase(it);
-                }
-                else
-                {
-                    earliest = std::min(earliest, it->second.expiry);
-                    ++it;
-                }
+                expired += evicted;
+                countVisible();
             }
-            earliestExpiry = earliest;
-            countVisible();
+            return evicted;
         }
     };
 
@@ -119,10 +115,12 @@ namespace invsync::sync
         , m_agentId {std::move(other.m_agentId)}
         , m_index {std::move(other.m_index)}
         , m_pending {std::move(other.m_pending)}
+        , m_order {other.m_order}
         , m_lossy {other.m_lossy}
     {
         other.m_state.reset();
         other.m_pending.clear();
+        other.m_order = {};
         other.m_lossy = false;
     }
 
@@ -143,6 +141,7 @@ namespace invsync::sync
             m_state->bytes -= pending.second.charge;
         }
         m_pending.clear();
+        m_order = {};
     }
 
     CaseStash::AddResult CaseStash::Walk::add(const std::string_view id, std::string value)
@@ -160,6 +159,7 @@ namespace invsync::sync
             {
                 std::lock_guard<std::mutex> lock(state.mutex);
                 state.bytes -= it->second.charge;
+                m_order.unlink(*it);
                 m_pending.erase(it);
             }
             m_lossy = true;
@@ -171,7 +171,16 @@ namespace invsync::sync
             return reject(AddResult::TooLarge);
         }
 
-        std::size_t charge {0};
+        // What is kept takes what is charged. A value built by appending can hold much more than its text, and
+        // neither shrink_to_fit() nor an assignment has to let that go: a new string of exactly its text, swapped
+        // in, does. Its allocation may throw, before anything changes.
+        if (value.capacity() > value.size())
+        {
+            std::string exact {value.data(), value.size()};
+            value.swap(exact);
+        }
+
+        std::size_t charge {ENTRY_OVERHEAD_BYTES};
         if (!addChecked(charge, m_agentId.size()) || !addChecked(charge, m_index.size()) ||
             !addChecked(charge, id.size()) || !addChecked(charge, value.size()))
         {
@@ -180,7 +189,8 @@ namespace invsync::sync
 
         // The node first, outside the lock: its allocation may throw before anything changes.
         Map staging;
-        staging.emplace(Key {m_agentId, m_index, std::string {id}}, Entry {std::move(value), charge, {}, 0});
+        staging.emplace(Key {m_agentId, m_index, std::string {id}},
+                        Entry {std::move(value), charge, {}, 0, nullptr, nullptr});
         auto node = staging.extract(staging.begin());
 
         std::lock_guard<std::mutex> lock(state.mutex);
@@ -204,6 +214,7 @@ namespace invsync::sync
         if (const auto it = m_pending.find(node.key()); it != m_pending.end())
         {
             state.bytes -= it->second.charge;
+            m_order.unlink(*it);
             m_pending.erase(it);
         }
         // Generations are never reused: once the counter is exhausted nothing more is kept.
@@ -224,7 +235,8 @@ namespace invsync::sync
         }
         state.bytes += charge;
         node.mapped().generation = state.nextGeneration++;
-        m_pending.insert(std::move(node));
+        // The newest of the walk: generations only grow.
+        m_order.insertAfter(m_order.newest, *m_pending.insert(std::move(node)).position);
         return AddResult::Kept;
     }
 
@@ -272,17 +284,30 @@ namespace invsync::sync
         }
         {
             std::lock_guard<std::mutex> lock(m_state->mutex);
-            while (!walk.m_pending.empty())
+            // From the walk's newest entry to its oldest: each one goes after the newest visible entry of a lower
+            // generation, found by walking back from where the previous one went. The visible entries stay in
+            // generation order whatever the order two walks publish in, at the cost of the entries passed once.
+            auto* after = m_state->order.newest;
+            for (auto* pending = walk.m_order.newest; pending != nullptr;)
             {
-                auto node = walk.m_pending.extract(walk.m_pending.begin());
+                auto* const older = pending->second.older;
+                auto node = walk.m_pending.extract(walk.m_pending.find(pending->first));
                 if (const auto it = m_state->visible.find(node.key()); it != m_state->visible.end())
                 {
-                    m_state->bytes -= it->second.charge;
-                    m_state->visible.erase(it);
+                    if (after == &*it)
+                    {
+                        after = it->second.older;
+                    }
+                    m_state->eraseVisible(it);
                 }
-                m_state->earliestExpiry = std::min(m_state->earliestExpiry, node.mapped().expiry);
-                m_state->visible.insert(std::move(node));
+                while (after != nullptr && after->second.generation > node.mapped().generation)
+                {
+                    after = after->second.older;
+                }
+                m_state->order.insertAfter(after, *m_state->visible.insert(std::move(node)).position);
+                pending = older;
             }
+            walk.m_order = {};
             m_state->countVisible();
         }
         walk.m_state.reset();
@@ -310,8 +335,7 @@ namespace invsync::sync
         std::lock_guard<std::mutex> lock(m_state->mutex);
         if (const auto it = m_state->visible.find(KeyView {agentId, index, id}); it != m_state->visible.end())
         {
-            m_state->bytes -= it->second.charge;
-            m_state->visible.erase(it);
+            m_state->eraseVisible(it);
             m_state->countVisible();
         }
     }
@@ -325,8 +349,7 @@ namespace invsync::sync
         if (const auto it = m_state->visible.find(KeyView {agentId, index, id});
             it != m_state->visible.end() && it->second.generation == generation)
         {
-            m_state->bytes -= it->second.charge;
-            m_state->visible.erase(it);
+            m_state->eraseVisible(it);
             m_state->countVisible();
         }
     }
@@ -349,6 +372,12 @@ namespace invsync::sync
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
         m_state->eraseWhile(m_state->visible.begin(), [](const Key&) { return true; });
+    }
+
+    std::size_t CaseStash::evictExpired()
+    {
+        std::lock_guard<std::mutex> lock(m_state->mutex);
+        return m_state->evictExpired(m_state->clock());
     }
 
     bool CaseStash::empty() const noexcept

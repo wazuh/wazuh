@@ -19,11 +19,15 @@
 #include <cstdio>
 #include <functional>
 #include <future>
+#include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 using invsync::sync::CaseStash;
@@ -37,11 +41,11 @@ namespace
     constexpr auto OTHER_INDEX {"wazuh-states-inventory-system"};
     constexpr std::chrono::hours TTL {1};
 
-    /// What the stash charges for one entry: the three key strings and the value.
+    /// What the stash charges for one entry: its fixed overhead, the three key strings and the value.
     std::size_t
     chargeOf(const std::string& agentId, const std::string& index, const std::string& id, const std::string& value)
     {
-        return agentId.size() + index.size() + id.size() + value.size();
+        return CaseStash::ENTRY_OVERHEAD_BYTES + agentId.size() + index.size() + id.size() + value.size();
     }
 
     /// One visible entry: a capture of one value, published.
@@ -1124,4 +1128,314 @@ TEST_F(CaseStashTest, EmptyFollowsVisibleEntries)
     EXPECT_FALSE(stash->empty());
     stash->clear();
     EXPECT_TRUE(stash->empty());
+}
+
+// Two walks may publish in the opposite order of their captures. The visible entries stay in the order of their
+// expiries, so a sweep evicts what has expired and nothing else. Mutants: an entry published late is placed as the
+// newest (the sweep stops at the entry before it and leaves it behind); the sweep takes the oldest published first.
+TEST_F(CaseStashTest, EvictionFollowsExpiryWhateverThePublishOrder)
+{
+    auto stash = make();
+    auto early = stash->beginCapture(AGENT, INDEX);
+    ASSERT_EQ(AddResult::Kept, early.add("a", "va"));
+    const auto later = std::chrono::minutes {10};
+    at(t0 + later);
+    auto late = stash->beginCapture(OTHER_AGENT, INDEX);
+    ASSERT_EQ(AddResult::Kept, late.add("b", "vb"));
+    at(t0 + 2 * later);
+    ASSERT_EQ(AddResult::Kept, early.add("c", "vc"));
+
+    stash->publish(std::move(late));
+    stash->publish(std::move(early));
+    ASSERT_EQ(3U, stash->stats().entries);
+
+    at(t0 + TTL);
+    EXPECT_EQ(1U, stash->evictExpired()) << "only `a` has expired";
+    EXPECT_FALSE(stash->find(AGENT, INDEX, "a").has_value());
+    EXPECT_TRUE(stash->find(OTHER_AGENT, INDEX, "b").has_value());
+    EXPECT_TRUE(stash->find(AGENT, INDEX, "c").has_value());
+    EXPECT_EQ(chargeOf(OTHER_AGENT, INDEX, "b", "vb") + chargeOf(AGENT, INDEX, "c", "vc"), stash->stats().bytes);
+
+    at(t0 + later + TTL);
+    EXPECT_EQ(1U, stash->evictExpired()) << "then `b`, published first and captured second";
+    EXPECT_TRUE(stash->find(AGENT, INDEX, "c").has_value());
+
+    at(t0 + 2 * later + TTL);
+    EXPECT_EQ(1U, stash->evictExpired());
+    const auto stats = stash->stats();
+    EXPECT_EQ(0U, stats.entries);
+    EXPECT_EQ(0U, stats.bytes);
+    EXPECT_EQ(3U, stats.expired);
+    EXPECT_TRUE(stash->empty());
+}
+
+// evictExpired() is the sweep a caller runs outside a capture: it reads the clock once, evicts what has expired, says
+// how many and leaves the stash empty when that was all. With nothing expired it changes nothing, and a throwing
+// clock leaves everything as it was. Mutants: the count not returned; the eviction not counted in `expired`; empty()
+// not following the sweep.
+TEST_F(CaseStashTest, EvictExpiredSweepsOutsideACapture)
+{
+    auto stash = make();
+    EXPECT_EQ(0U, stash->evictExpired()) << "an empty stash";
+    seed(*stash, AGENT, INDEX, "x", "vx");
+    seed(*stash, AGENT, OTHER_INDEX, "y", "vy");
+
+    at(t0 + TTL - std::chrono::nanoseconds {1});
+    const auto calls = m_clockCalls.load();
+    EXPECT_EQ(0U, stash->evictExpired()) << "one tick before the expiry";
+    EXPECT_EQ(calls + 1, m_clockCalls.load()) << "one clock read";
+    EXPECT_EQ(2U, stash->stats().entries);
+
+    at(t0 + TTL);
+    m_throw.store(true);
+    EXPECT_THROW(stash->evictExpired(), std::runtime_error);
+    m_throw.store(false);
+    EXPECT_EQ(2U, stash->stats().entries) << "a throwing clock evicts nothing";
+    EXPECT_FALSE(stash->empty());
+
+    EXPECT_EQ(2U, stash->evictExpired()) << "the expiry instant is inclusive";
+    const auto stats = stash->stats();
+    EXPECT_EQ(0U, stats.entries);
+    EXPECT_EQ(0U, stats.bytes);
+    EXPECT_EQ(2U, stats.expired);
+    EXPECT_TRUE(stash->empty());
+    EXPECT_EQ(0U, stash->evictExpired());
+}
+
+// Every way an entry leaves the visible ones -- a drop of the oldest, of one in the middle and of the newest, a drop
+// by generation, the drop of an index, a replacement by a later capture -- leaves the rest in expiry order: each later
+// sweep evicts exactly what has expired. Mutants: an erased entry left linked (the sweep would follow a dead link);
+// a replacement placed where the entry it replaces was.
+TEST_F(CaseStashTest, DropsAndReplacementsKeepTheExpiryOrder)
+{
+    auto stash = make();
+    const auto step = std::chrono::minutes {1};
+    const std::vector<std::string> ids {"a", "b", "c", "d", "e", "f", "g"};
+    for (std::size_t i = 0; i < ids.size(); ++i)
+    {
+        at(t0 + i * step);
+        seed(*stash, AGENT, i == 5 ? OTHER_INDEX : INDEX, ids[i], "v");
+    }
+
+    stash->drop(AGENT, INDEX, "a");
+    stash->drop(AGENT, INDEX, "d");
+    stash->drop(AGENT, INDEX, "g");
+    const auto generation = stash->find(AGENT, INDEX, "c")->generation;
+    stash->dropIf(AGENT, INDEX, "c", generation + 1);
+    EXPECT_TRUE(stash->find(AGENT, INDEX, "c").has_value()) << "another generation: kept";
+    stash->dropIndex(AGENT, OTHER_INDEX);
+    ASSERT_EQ(3U, stash->stats().entries) << "b, c and e are left";
+
+    // `b` is captured again: its new entry is the newest of all, and the old one leaves the order.
+    at(t0 + 30 * step);
+    seed(*stash, AGENT, INDEX, "b", "v2");
+    ASSERT_EQ(3U, stash->stats().entries);
+
+    at(t0 + 1 * step + TTL);
+    EXPECT_EQ(0U, stash->evictExpired()) << "the replaced `b` no longer expires at its first instant";
+    at(t0 + 2 * step + TTL);
+    EXPECT_EQ(1U, stash->evictExpired());
+    EXPECT_FALSE(stash->find(AGENT, INDEX, "c").has_value());
+    at(t0 + 4 * step + TTL);
+    EXPECT_EQ(1U, stash->evictExpired());
+    EXPECT_FALSE(stash->find(AGENT, INDEX, "e").has_value());
+    EXPECT_EQ("v2", stash->find(AGENT, INDEX, "b")->value);
+    at(t0 + 30 * step + TTL);
+    EXPECT_EQ(1U, stash->evictExpired());
+    const auto stats = stash->stats();
+    EXPECT_EQ(0U, stats.entries);
+    EXPECT_EQ(0U, stats.bytes);
+    EXPECT_EQ(3U, stats.expired);
+}
+
+// A walk's own entries leave its order too: an id added twice keeps the later value only, and a rejected add releases
+// what the walk held for the id. What is published afterwards expires in the order of the adds that were kept.
+// Mutants: the replaced or rejected pending entry left linked in the walk.
+TEST_F(CaseStashTest, WalkReplacementsAndRejectionsKeepItsOrder)
+{
+    auto stash = make(64U * 1024U * 1024U, 8);
+    const auto step = std::chrono::minutes {1};
+    auto walk = stash->beginCapture(AGENT, INDEX);
+    ASSERT_EQ(AddResult::Kept, walk.add("a", "v"));
+    at(t0 + step);
+    ASSERT_EQ(AddResult::Kept, walk.add("b", "v"));
+    at(t0 + 2 * step);
+    ASSERT_EQ(AddResult::Kept, walk.add("c", "v"));
+    at(t0 + 3 * step);
+    ASSERT_EQ(AddResult::Kept, walk.add("a", "v2")) << "`a` is now the newest";
+    at(t0 + 4 * step);
+    ASSERT_EQ(AddResult::TooLarge, walk.add("b", std::string(9, 'x'))) << "and `b` is no longer held";
+    stash->publish(std::move(walk));
+    ASSERT_EQ(2U, stash->stats().entries);
+    EXPECT_FALSE(stash->find(AGENT, INDEX, "b").has_value());
+
+    at(t0 + 2 * step + TTL);
+    EXPECT_EQ(1U, stash->evictExpired()) << "`c`, the oldest add that was kept";
+    EXPECT_EQ("v2", stash->find(AGENT, INDEX, "a")->value);
+    at(t0 + 3 * step + TTL);
+    EXPECT_EQ(1U, stash->evictExpired());
+    EXPECT_EQ(0U, stash->stats().bytes);
+    EXPECT_TRUE(stash->empty());
+}
+
+// The same sequence of captures, publications in any order, drops and sweeps, run against a plain model of what must
+// be visible: after every sweep the stash holds exactly the entries the model has not expired, and charges exactly
+// their bytes. The sequence is fixed (a seeded generator).
+TEST_F(CaseStashTest, RandomSequenceMatchesTheModel)
+{
+    struct Kept
+    {
+        std::string value;
+        TimePoint expiry;
+    };
+    using ModelKey = std::tuple<std::string, std::string, std::string>;
+    auto stash = make();
+    std::map<ModelKey, Kept> model;
+    std::mt19937 random {20261218U};
+    const auto pick = [&random](const std::size_t below)
+    {
+        return static_cast<std::size_t>(random() % below);
+    };
+    const std::vector<std::string> agents {AGENT, OTHER_AGENT};
+    const std::vector<std::string> indices {INDEX, OTHER_INDEX};
+    auto now = t0;
+    std::uint64_t evictedByModel {0};
+    std::uint64_t expiredAtStart {0};
+
+    for (int round = 0; round < 300; ++round)
+    {
+        // Up to three captures at once, each of its own (agent, index), filled in interleaved steps.
+        struct Open
+        {
+            std::string agent;
+            std::string index;
+            CaseStash::Walk walk;
+            std::map<std::string, Kept> pending;
+        };
+        std::vector<std::unique_ptr<Open>> open;
+        for (std::size_t slot = 0; slot < 4; ++slot)
+        {
+            if (pick(2) == 0)
+            {
+                const auto& agent = agents[slot / 2];
+                const auto& index = indices[slot % 2];
+                open.push_back(std::unique_ptr<Open> {new Open {agent, index, stash->beginCapture(agent, index), {}}});
+            }
+        }
+        // beginCapture() swept at `now`.
+        for (auto it = model.begin(); it != model.end();)
+        {
+            if (it->second.expiry <= now)
+            {
+                ++evictedByModel;
+                it = model.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        for (int add = 0; add < 12 && !open.empty(); ++add)
+        {
+            now += std::chrono::minutes {static_cast<int>(pick(4))};
+            at(now);
+            auto& capture = *open[pick(open.size())];
+            const auto id = "id" + std::to_string(pick(9));
+            const auto value = "v" + std::to_string(round) + "-" + std::to_string(add);
+            ASSERT_EQ(AddResult::Kept, capture.walk.add(id, value));
+            capture.pending[id] = Kept {value, now + TTL};
+        }
+        while (!open.empty())
+        {
+            const auto which = pick(open.size());
+            auto& capture = *open[which];
+            stash->invalidate(capture.walk, true);
+            stash->publish(std::move(capture.walk));
+            for (auto& [id, kept] : capture.pending)
+            {
+                model[ModelKey {capture.agent, capture.index, id}] = std::move(kept);
+            }
+            open.erase(open.begin() + static_cast<std::ptrdiff_t>(which));
+        }
+        if (!model.empty() && pick(3) == 0)
+        {
+            auto victim = model.begin();
+            std::advance(victim, static_cast<std::ptrdiff_t>(pick(model.size())));
+            stash->drop(std::get<0>(victim->first), std::get<1>(victim->first), std::get<2>(victim->first));
+            model.erase(victim);
+        }
+
+        now += std::chrono::minutes {static_cast<int>(pick(40))};
+        at(now);
+        std::size_t due {0};
+        for (auto it = model.begin(); it != model.end();)
+        {
+            if (it->second.expiry <= now)
+            {
+                ++due;
+                it = model.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+        evictedByModel += due;
+        ASSERT_EQ(due, stash->evictExpired()) << "round " << round;
+
+        std::size_t bytes {0};
+        for (const auto& [key, kept] : model)
+        {
+            const auto found = stash->find(std::get<0>(key), std::get<1>(key), std::get<2>(key));
+            ASSERT_TRUE(found.has_value()) << "round " << round << ", id " << std::get<2>(key);
+            ASSERT_EQ(kept.value, found->value) << "round " << round;
+            bytes += chargeOf(std::get<0>(key), std::get<1>(key), std::get<2>(key), kept.value);
+        }
+        const auto stats = stash->stats();
+        ASSERT_EQ(model.size(), stats.entries) << "round " << round;
+        ASSERT_EQ(bytes, stats.bytes) << "round " << round;
+        ASSERT_EQ(expiredAtStart + evictedByModel, stats.expired) << "round " << round;
+    }
+    EXPECT_GT(evictedByModel, 100U) << "the sequence must exercise the eviction";
+}
+
+// The charge of an entry is its strings plus a fixed overhead, so the cap bounds the entries the store can hold even
+// when their strings are tiny. Mutants: the overhead left out of the charge; the overhead charged on a rejected add.
+TEST_F(CaseStashTest, ChargeCountsTheEntryOverhead)
+{
+    const std::string agent {"1"};
+    const std::string index {"i"};
+    const auto one = CaseStash::ENTRY_OVERHEAD_BYTES + 4;
+    ASSERT_EQ(one, chargeOf(agent, index, "a", "v"));
+    auto stash = make(3 * one);
+    auto walk = stash->beginCapture(agent, index);
+    EXPECT_EQ(AddResult::Kept, walk.add("a", "v"));
+    EXPECT_EQ(AddResult::Kept, walk.add("b", "v"));
+    EXPECT_EQ(AddResult::Kept, walk.add("c", "v"));
+    EXPECT_EQ(3 * one, stash->stats().bytes) << "the cap is inclusive";
+    EXPECT_EQ(AddResult::Full, walk.add("d", "v")) << "four bytes of text, and no room for its overhead";
+    EXPECT_EQ(3 * one, stash->stats().bytes) << "a rejected add charges nothing";
+    stash->publish(std::move(walk));
+    EXPECT_EQ(3U, stash->stats().entries);
+
+    // The overhead is released with its entry, once, on every way out: a drop, a replacement by a later capture, a
+    // walk that is abandoned, and the removal of everything.
+    EXPECT_EQ(256U, CaseStash::ENTRY_OVERHEAD_BYTES);
+    stash->drop(agent, index, "a");
+    EXPECT_EQ(2 * one, stash->stats().bytes);
+    {
+        auto again = stash->beginCapture(agent, index);
+        EXPECT_EQ(AddResult::Kept, again.add("b", "w"));
+        EXPECT_EQ(3 * one, stash->stats().bytes) << "the replacement is charged beside the entry it will replace";
+        stash->publish(std::move(again));
+    }
+    EXPECT_EQ(2 * one, stash->stats().bytes) << "the replaced entry gave its charge back";
+    {
+        auto abandoned = stash->beginCapture(agent, index);
+        EXPECT_EQ(AddResult::Kept, abandoned.add("e", "v"));
+        EXPECT_EQ(3 * one, stash->stats().bytes);
+    }
+    EXPECT_EQ(2 * one, stash->stats().bytes) << "an abandoned walk gave its charge back";
+    stash->clear();
+    EXPECT_EQ(0U, stash->stats().bytes);
 }

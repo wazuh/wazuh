@@ -4133,8 +4133,14 @@ TEST_F(IndexerClientSyncAdapter, RestoringUpsertCarriesTheCreateValue)
 }
 
 /// Each kept value staged with an upsert is settled from its own item's result: created (applied), updated or noop
-/// (settled), a 413 of the item or of the request (skipped) drop the entry; any other result keeps it. The sessions
-/// get today's outcomes for the same results.
+/// (settled), a 413 of the item or of the request, and a 400 of the item in which the indexer names a field of the
+/// annotation as the one it refuses (skipped) drop the entry; any other result keeps it, a permanent one included: an
+/// index that does not exist, a denial, another field refused, and a reason that only quotes the path (in the
+/// document's id, in the rejected value, in a field name), is cut before its end, or is as long as a reason is kept
+/// (it may be cut). The sessions get today's outcomes
+/// for the same results. Mutants: a refused annotation keeps its entry (every resend would carry it again, and fail
+/// again, until the entry expires); any permanent failure drops the entry; the path found anywhere in the reason
+/// drops the entry; the status not looked at.
 TEST_F(IndexerClientSyncAdapter, RestoreSettledFromItemResults)
 {
     const auto doc = document('r');
@@ -4194,6 +4200,95 @@ TEST_F(IndexerClientSyncAdapter, RestoreSettledFromItemResults)
            {false, S::DocumentRejected, 0, 0, 1, false},
            true);
     runOne("request 413 of a single op", BulkScript::tooLarge(), {false, S::DocumentRejected, 0, 0, 1, false}, true);
+    const auto rejected = [](const char* type, std::string reason)
+    {
+        return BulkScript::items({{0, BulkItem::failed(400, type, std::move(reason))}});
+    };
+    const Expected dropped {false, S::DocumentRejected, 0, 0, 1, false};
+    const Expected stillKept {false, S::DocumentRejected, 0, 0, 0, true};
+    runOne("a field of the annotation the mapping cannot parse",
+           rejected("mapper_parsing_exception",
+                    "failed to parse field [wazuh.case.created_at] of type [date] in document with id 'K'. Preview of "
+                    "field's value: 'yesterday'"),
+           dropped,
+           true);
+    runOne("the annotation itself cannot be parsed",
+           rejected("mapper_parsing_exception", "failed to parse field [wazuh.case] of type [object]"),
+           dropped,
+           true);
+    runOne("a field of the annotation the strict mapping does not define",
+           rejected("strict_dynamic_mapping_exception",
+                    "mapping set to strict, dynamic introduction of [note] within [wazuh.case] is not allowed"),
+           dropped,
+           true);
+    runOne("a field deeper in the annotation the strict mapping does not define",
+           rejected("strict_dynamic_mapping_exception",
+                    "mapping set to strict, dynamic introduction of [pinned] within [wazuh.case.comments] is not "
+                    "allowed"),
+           dropped,
+           true);
+    // What follows names the annotation somewhere, but not as the field the indexer refuses: all of them keep it.
+    runOne("another field rejected",
+           rejected("mapper_parsing_exception", "failed to parse field [file.size] of type [long]"),
+           stillKept,
+           false);
+    runOne("another field, whose rejected value quotes the path",
+           rejected("mapper_parsing_exception",
+                    "failed to parse field [file.size] of type [long] in document with id 'K'. Preview of field's "
+                    "value: 'failed to parse field [wazuh.case]'"),
+           stillKept,
+           false);
+    runOne("another field, in a document whose id quotes the path",
+           rejected("mapper_parsing_exception",
+                    "failed to parse field [file.size] of type [long] in document with id 'wazuh.case'. Preview of "
+                    "field's value: 'x'"),
+           stillKept,
+           false);
+    runOne("a field whose name only starts like the path",
+           rejected("mapper_parsing_exception", "failed to parse field [wazuh.cases.total] of type [long]"),
+           stillKept,
+           false);
+    runOne("a field that holds the path further down",
+           rejected("mapper_parsing_exception", "failed to parse field [file.wazuh.case] of type [keyword]"),
+           stillKept,
+           false);
+    runOne("a strict refusal under another parent, whose field name quotes the path",
+           rejected("strict_dynamic_mapping_exception",
+                    "mapping set to strict, dynamic introduction of [a] within [wazuh.case] within [file] is not "
+                    "allowed"),
+           stillKept,
+           false);
+    runOne("a strict refusal of the annotation cut before its end",
+           rejected("strict_dynamic_mapping_exception",
+                    "mapping set to strict, dynamic introduction of [note] within [wazuh.case"),
+           stillKept,
+           false);
+    {
+        // A strict refusal under another parent whose field name is long enough for the cut at the length the
+        // library keeps to fall right after a text that reads like the annotation's message.
+        const std::string head {"mapping set to strict, dynamic introduction of ["};
+        const std::string forged {"] within [wazuh.case] is not allowed"};
+        const std::string cut =
+            head + std::string(indexer_client::OpResult::MAX_REASON - head.size() - forged.size(), 'a') + forged;
+        ASSERT_EQ(indexer_client::OpResult::MAX_REASON, cut.size());
+        runOne("a strict refusal cut where it reads like the annotation's",
+               rejected("strict_dynamic_mapping_exception", cut + "] within [file] is not allowed"),
+               stillKept,
+               false);
+    }
+    runOne("another wording that names the path",
+           rejected("illegal_argument_exception", "object mapping for [wazuh.case] tried to parse field as object"),
+           stillKept,
+           false);
+    runOne("the index does not exist",
+           BulkScript::items({{0, BulkItem::failed(404, "index_not_found_exception", "no such index")}}),
+           stillKept,
+           false);
+    runOne("a denial worded like a refused field of the annotation",
+           BulkScript::items(
+               {{0, BulkItem::failed(403, "security_exception", "failed to parse field [wazuh.case.status]")}}),
+           stillKept,
+           false);
     {
         // Every attempt answers 500 for the item: retried until the bucket's attempts run out.
         SCOPED_TRACE("item 500 until the retries are exhausted");
@@ -4246,7 +4341,7 @@ TEST_F(IndexerClientSyncAdapter, RestoreSettledFromItemResults)
                       restoringLines("D", doc, KEPT),
                   bodies[0]);
         EXPECT_FALSE(kit.kept("A"));
-        EXPECT_TRUE(kit.kept("C")) << "a permanent failure that is not a 413 keeps the entry";
+        EXPECT_TRUE(kit.kept("C")) << "a permanent failure that does not name the annotation keeps the entry";
         EXPECT_FALSE(kit.kept("D"));
         EXPECT_EQ(1U, kit.applied());
         EXPECT_EQ(1U, kit.settled());
@@ -4553,9 +4648,11 @@ TEST_F(IndexerClientSyncAdapter, RestoreFallsBackWithoutTheValueOnSize)
             const auto warnings = restoreWarnings();
             ASSERT_EQ(1U, warnings.size());
             EXPECT_NE(std::string::npos,
-                      warnings[0].find("1 kept wazuh.case annotation(s) not carried by the upsert of their document "
-                                       "since the last warning: the document does not fit with its annotation (first: "
-                                       "index 'wazuh-states-inventory-packages', _id 'b')."))
+                      warnings[0].find(
+                          "1 kept wazuh.case annotation(s) not carried by the upsert of their document "
+                          "since the last warning: the document does not fit with its annotation, or the indexer "
+                          "refused it naming a field of the annotation (first: index "
+                          "'wazuh-states-inventory-packages', _id 'b')."))
                 << warnings[0];
         }
     }
@@ -5005,6 +5102,57 @@ TEST_F(IndexerClientSyncAdapter, RestoreFallbackKeepsTheSkipRequest)
     ASSERT_EQ(1U, bodies.size());
     EXPECT_EQ(withoutValue, bodies[0]);
     EXPECT_EQ(1U, kit.skipped());
+}
+
+/// An annotation nobody restored leaves the stash at its expiry with the next session staged, without waiting for a
+/// clean: that session and the following ones use today's call again, and the gauges show an empty stash. Before the
+/// expiry nothing is evicted and the restoring call is used. Mutants: no sweep when a session is staged (an expired
+/// entry would keep every later upsert on the restoring call, and the gauges would report it for ever); the gauges not
+/// published after the sweep.
+TEST_F(SessionProcessorRestore, ExpiredAnnotationsLeaveTheStashAtTheNextSession)
+{
+    using invsync::test::ConnectorEvents;
+    using invsync::test::FakeIndexerConnectorSync;
+    auto ticks = std::make_shared<std::atomic<std::chrono::steady_clock::rep>>(0);
+    CaseStash::Limits limits;
+    limits.ttl = std::chrono::hours {1};
+    auto stash = std::make_shared<CaseStash>(
+        limits, [ticks] { return CaseStash::TimePoint {std::chrono::steady_clock::duration {ticks->load()}}; });
+    auto walk = stash->beginCapture(AGENT_002, INDEX);
+    ASSERT_EQ(CaseStash::AddResult::Kept, walk.add("kept-for-another-agent", KEPT));
+    stash->publish(std::move(walk));
+
+    auto metrics = std::make_shared<wazuh::metrics::Manager>();
+    const invsync::sync::SessionProcessor processor {CLUSTER, metrics, 0, stash};
+    const auto gauge = [&metrics](const char* name)
+    {
+        return metrics->getOrCreateGaugeInt(name, "", "")->get();
+    };
+    const auto upserts =
+        invsync::test::buildSyncDataSession(invsync::test::SessionSpec {}, {invsync::test::ValueSpec {}});
+    const auto restoringCalls = [&]
+    {
+        auto events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync connector {events, "sync", "w0"};
+        const auto session = prepare(upserts);
+        EXPECT_EQ(200, processor.stageBulk(session, connector).status);
+        return events->restoringOps().size();
+    };
+
+    const auto ttl = std::chrono::duration_cast<std::chrono::steady_clock::duration>(limits.ttl).count();
+    ticks->store(ttl - 1);
+    EXPECT_EQ(1U, restoringCalls()) << "one tick before the expiry the entry is still kept";
+    EXPECT_FALSE(stash->empty());
+    EXPECT_EQ(0U, stash->stats().expired);
+
+    ticks->store(ttl);
+    EXPECT_EQ(0U, restoringCalls()) << "the session that finds the entry expired already uses today's call";
+    EXPECT_TRUE(stash->empty());
+    EXPECT_EQ(1U, stash->stats().expired);
+    EXPECT_EQ(0, gauge(invsync::metrics::CASE_STASH_ENTRIES));
+    EXPECT_EQ(0, gauge(invsync::metrics::CASE_STASH_BYTES));
+    EXPECT_EQ(1, gauge(invsync::metrics::CASE_STASH_EXPIRED));
+    EXPECT_EQ(0U, restoringCalls());
 }
 
 /// An upsert uses the restoring call, with the session's agent and today's body and version, only while the stash

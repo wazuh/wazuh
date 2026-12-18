@@ -13,6 +13,7 @@
 #include "common/jsonNestingDepth.hpp"
 #include "common/metricNames.hpp"
 #include "common/utf8.hpp"
+#include "indexer/connectorFailure.hpp"
 #include "inventory_sync_server.h"
 #include "sync/caseStash.hpp"
 #include "sync/fullSessionValidator.hpp"
@@ -1666,6 +1667,49 @@ TEST_F(SessionProcessorCleans, FailedCaptureStopsBeforeItsDelete)
     }
 }
 
+/// Whatever stopped the read of an index, its clean fails as a failure the agent retries: the cause the pipeline
+/// answers 503 for, since nothing was deleted and the same clean can be sent again. Only an exhausted retry keeps its
+/// own cause, which answers 503 as well. Mutants: the cause of the read passed on as it came (a point in time that
+/// went away, or a request the indexer refused, would answer 500).
+TEST_F(SessionProcessorCleans, FailedCaptureAnswersAsUnavailable)
+{
+    using Cause = invsync::indexer::ConnectorError::Cause;
+    struct Row
+    {
+        Cause reported;
+        Cause thrown;
+    };
+    for (const auto& row : {Row {Cause::Other, Cause::Unavailable},
+                            Row {Cause::DocumentRejected, Cause::Unavailable},
+                            Row {Cause::ConflictsExhausted, Cause::Unavailable},
+                            Row {Cause::Unavailable, Cause::Unavailable},
+                            Row {Cause::RetryExhausted, Cause::RetryExhausted}})
+    {
+        SCOPED_TRACE(static_cast<int>(row.reported));
+        events = std::make_shared<ConnectorEvents>();
+        FakeIndexerConnectorSync local {events, "sync", "w0"};
+        metrics = std::make_shared<wazuh::metrics::Manager>();
+        useStash(std::make_shared<CaseStash>());
+        events->scriptCapture(threeIndices[0], {End::Failed, {}, row.reported, {}});
+
+        const auto prepared = prepare(cleansOf(threeIndices));
+        std::optional<Cause> cause;
+        try
+        {
+            processor->executeImmediate(prepared.session, local);
+        }
+        catch (const invsync::indexer::ConnectorError& e)
+        {
+            cause = e.cause();
+        }
+        ASSERT_TRUE(cause.has_value()) << "the clean did not fail";
+        EXPECT_EQ(row.thrown, *cause);
+        EXPECT_EQ(503, invsync::indexer::failureResponse(*cause, 1).status);
+        EXPECT_TRUE(deletedIndices().empty()) << "nothing is deleted after a failed read";
+        EXPECT_EQ(1U, counter(invsync::metrics::CASE_STASH_CAPTURES_FAILED));
+    }
+}
+
 /// An incomplete capture still deletes: its index's carried entries are gone at the delete's entry, what it kept is
 /// published, the next index is captured; one counter and one WARN for its reason.
 TEST_F(SessionProcessorCleans, IncompleteCapturesStillDelete)
@@ -1816,9 +1860,10 @@ TEST_F(SessionProcessorCleans, TimeCutAndCapSkipLaterCaptures)
     {
         SCOPED_TRACE("Full from the stash on index 1");
         // Room for exactly one 100-byte value of agent 001 in index 1 (the carried entries are dropped first).
-        const std::size_t charge = 3 + threeIndices[0].size() + 2 + 100;
+        const std::size_t overhead = CaseStash::ENTRY_OVERHEAD_BYTES;
+        const std::size_t charge = overhead + 3 + threeIndices[0].size() + 2 + 100;
         CaseStash::Limits limits;
-        limits.maxBytes = 3 * (3 + threeIndices[0].size() + 30 + 12) + charge;
+        limits.maxBytes = 3 * (overhead + 3 + threeIndices[0].size() + 30 + 12) + charge;
         reset(std::make_shared<CaseStash>(limits));
         FakeIndexerConnectorSync local {events, "sync", "w0"};
         events->scriptCapture(threeIndices[0],
@@ -2015,7 +2060,7 @@ TEST_F(SessionProcessorCleans, OversizeValueMakesTheWalkLossy)
         FakeIndexerConnectorSync local {events, "sync", "w0"};
         const std::string oldValue(100, 'o');
         const std::string newValue(150, 'n');
-        const std::size_t keyBytes = 3 + std::string {PACKAGES}.size() + 1;
+        const std::size_t keyBytes = CaseStash::ENTRY_OVERHEAD_BYTES + 3 + std::string {PACKAGES}.size() + 1;
         CaseStash::Limits limits;
         limits.maxBytes = keyBytes + oldValue.size() + keyBytes + newValue.size() - 1;
         useStash(std::make_shared<CaseStash>(limits));
@@ -2037,8 +2082,8 @@ TEST_F(SessionProcessorCleans, OversizeValueMakesTheWalkLossy)
 TEST_F(SessionProcessorCleans, TwoCleansShareTheCap)
 {
     const std::string value(200, 'v');
-    const std::size_t charge =
-        std::string {"001"}.size() + std::string {PACKAGES}.size() + std::string {"doc"}.size() + value.size();
+    const std::size_t charge = CaseStash::ENTRY_OVERHEAD_BYTES + std::string {"001"}.size() +
+                               std::string {PACKAGES}.size() + std::string {"doc"}.size() + value.size();
     CaseStash::Limits limits;
     limits.maxBytes = charge;
     useStash(std::make_shared<CaseStash>(limits));

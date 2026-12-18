@@ -464,7 +464,49 @@ namespace invsync::indexer
             }
         }
 
-        /// A kept value given up for a document that does not fit with it: counted, warned at most once per interval.
+        /// Whether an item's result is the indexer naming a field of the annotation as the one it refuses, in one of
+        /// the two messages it has for that: `failed to parse field [<field>] ...`, read at the fixed start, and
+        /// `mapping set to strict, dynamic introduction of [<name>] within [<parent>] is not allowed`, read at the
+        /// fixed end. The field, or the parent, must be the preserved path or lie inside it. Nothing else of the
+        /// reason is looked at, because the rest can quote the document's id and the rejected value. Any other
+        /// permanent result keeps the kept value: an index that does not exist, a denial, another field, a response
+        /// that could not be read, a reason in another wording, and a strict-mapping reason as long as the library
+        /// keeps one (it may have been cut there, and what is left could end like the message by accident).
+        static bool rejectsTheAnnotation(const indexer_client::OpResult& result) noexcept
+        {
+            if (result.cause != indexer_client::Cause::ItemPermanent || result.httpStatus != 400)
+            {
+                return false;
+            }
+            const auto inAnnotation = [](const std::string_view path)
+            {
+                return path.substr(0, PRESERVED_PATH.size()) == PRESERVED_PATH &&
+                       (path.size() == PRESERVED_PATH.size() || path[PRESERVED_PATH.size()] == '.');
+            };
+            const std::string_view reason {result.reason};
+            constexpr std::string_view PARSE {"failed to parse field ["};
+            if (reason.substr(0, PARSE.size()) == PARSE)
+            {
+                const auto end = reason.find(']', PARSE.size());
+                return end != std::string_view::npos && inAnnotation(reason.substr(PARSE.size(), end - PARSE.size()));
+            }
+            constexpr std::string_view STRICT {"mapping set to strict, dynamic introduction of ["};
+            constexpr std::string_view WITHIN {"] within ["};
+            constexpr std::string_view TAIL {"] is not allowed"};
+            if (reason.substr(0, STRICT.size()) == STRICT && reason.size() >= STRICT.size() + TAIL.size() &&
+                reason.size() < indexer_client::OpResult::MAX_REASON &&
+                reason.substr(reason.size() - TAIL.size()) == TAIL)
+            {
+                const auto body = reason.substr(0, reason.size() - TAIL.size());
+                const auto within = body.rfind(WITHIN);
+                return within != std::string_view::npos && within >= STRICT.size() &&
+                       inAnnotation(body.substr(within + WITHIN.size()));
+            }
+            return false;
+        }
+
+        /// A kept value given up for a document that does not fit with it, or one the indexer refused naming a field
+        /// of the annotation: counted, warned at most once per interval.
         void noteSkip(std::string_view index, std::string_view id)
         {
             count(restoresSkipped);
@@ -488,12 +530,14 @@ namespace invsync::indexer
             {
                 return;
             }
-            LOGFN_WARN(logFn(),
-                       "%zu kept wazuh.case annotation(s) not carried by the upsert of their document since the last "
-                       "warning: the document does not fit with its annotation (first: index '%s', _id '%s').",
-                       skipsUnreported,
-                       firstSkipIndex.c_str(),
-                       firstSkipId.c_str());
+            LOGFN_WARN(
+                logFn(),
+                "%zu kept wazuh.case annotation(s) not carried by the upsert of their document since the last "
+                "warning: the document does not fit with its annotation, or the indexer refused it naming a field "
+                "of the annotation (first: index '%s', _id '%s').",
+                skipsUnreported,
+                firstSkipIndex.c_str(),
+                firstSkipId.c_str());
             lastSkipWarning = now;
             skipsUnreported = 0;
             firstSkipKnown = false;
@@ -551,8 +595,13 @@ namespace invsync::indexer
                         }
                     }
                     else if (result.status == indexer_client::Status::Failed &&
-                             (result.httpStatus == 413 || result.cause == indexer_client::Cause::PayloadTooLarge))
+                             (result.httpStatus == 413 || result.cause == indexer_client::Cause::PayloadTooLarge ||
+                              rejectsTheAnnotation(result)))
                     {
+                        // Too large with the value, or refused by the indexer naming a field of the value: the
+                        // same write would get the same answer. Keeping the entry would send the value again with
+                        // every resend until it expires, and the document would not be created meanwhile; without
+                        // it the next resend goes without the annotation.
                         drop();
                         noteSkip(restore.index, restore.id);
                     }
