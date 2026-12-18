@@ -21,6 +21,7 @@
 #include "stringHelper.h"
 #include "filesystemHelper.h"
 #include "safe_file_reader.hpp"
+#include "browser_paths.hpp"
 #include "json_field_helpers.hpp"
 
 #define MAX_PATH_LENGTH 4096
@@ -49,8 +50,8 @@ namespace chrome
             return false;
         }
 
-        return Utils::existsRegular(Utils::joinPaths(profilePath, PREFERENCES_FILE)) ||
-               Utils::existsRegular(Utils::joinPaths(profilePath, SECURE_PREFERENCES_FILE));
+        return browser_extensions::existsRegular(Utils::joinPaths(profilePath, PREFERENCES_FILE)) ||
+               browser_extensions::existsRegular(Utils::joinPaths(profilePath, SECURE_PREFERENCES_FILE));
     }
 
     std::string ChromeExtensionsProvider::jsonArrayToString(const nlohmann::json& jsonArray)
@@ -133,7 +134,7 @@ namespace chrome
         std::string defaultLocalePath = Utils::joinPaths(localesPath, extension.default_locale);
         std::string messagesFilePath = Utils::joinPaths(defaultLocalePath, EXTENSION_LOCALES_MESSAGES_FILE);
 
-        if (Utils::existsRegular(messagesFilePath))
+        if (browser_extensions::existsRegular(messagesFilePath))
         {
             std::string nameKey = Utils::rightTrim(Utils::leftTrim(extension.name, "__MSG_"), "__");
             std::string descriptionKey = Utils::rightTrim(Utils::leftTrim(extension.description, "__MSG_"), "__");;
@@ -395,7 +396,7 @@ namespace chrome
 
     ChromeExtensionList ChromeExtensionsProvider::getExtensionsFromPreferences(const std::string& profilePath, const std::string& preferencesFilePath, const std::string& profileName)
     {
-        if (!Utils::existsRegular(preferencesFilePath))
+        if (!browser_extensions::existsRegular(preferencesFilePath))
         {
             // TODO: Improve handling this error.
             // std::cerr << "Preferences file does not exist: " << preferencesFilePath << std::endl;
@@ -434,7 +435,7 @@ namespace chrome
             {
                 std::string extensionPath = getStringField(item.value(), "path");
 
-                const bool insideProfile = !Utils::isAbsolutePath(extensionPath);
+                const bool insideProfile = !browser_extensions::isAbsolutePath(extensionPath);
                 const std::string extensionsDir = Utils::joinPaths(profilePath, EXTENSIONS_DIR);
                 const std::string relativePath = extensionPath;
 
@@ -462,7 +463,7 @@ namespace chrome
                 std::string manifestPath = Utils::joinPaths(extensionPath, EXTENSION_MANIFEST_FILE);
                 std::string manifestContent;
 
-                if (Utils::existsDir(extensionPath) &&
+                if (browser_extensions::existsDir(extensionPath) &&
                         (!insideProfile || browser_extensions::isPlainDirectoryChain(extensionsDir, relativePath)) &&
                         browser_extensions::readRegularFile(manifestPath, manifestContent, m_currentOwnerUid))
                 {
@@ -502,14 +503,14 @@ namespace chrome
     {
         std::string profileName = "";
 
-        if (!Utils::existsRegular(preferencesFilePath))
+        if (!browser_extensions::existsRegular(preferencesFilePath))
         {
             // TODO: Improve handling this error.
             // std::cerr << "Preferences file does not exist: " << preferencesFilePath << std::endl;
             return profileName;
         }
 
-        if (!Utils::existsRegular(securePreferencesFilePath))
+        if (!browser_extensions::existsRegular(securePreferencesFilePath))
         {
             // TODO: Improve handling this error.
             // std::cerr << "Preferences file does not exist: " << preferencesFilePath << std::endl;
@@ -588,7 +589,7 @@ namespace chrome
     {
         std::string extensionPath = Utils::joinPaths(profilePath, EXTENSIONS_DIR);
 
-        if (!Utils::existsDir(extensionPath))
+        if (!browser_extensions::existsDir(extensionPath))
         {
             // TODO: Improve handling this error.
             // std::cerr << "Extensions folder does not exist: " << extensionPath << std::endl;
@@ -598,14 +599,14 @@ namespace chrome
         std::string preferencesFilePath = Utils::joinPaths(profilePath, PREFERENCES_FILE);
         std::string securePreferencesFilePath = Utils::joinPaths(profilePath, SECURE_PREFERENCES_FILE);
 
-        if (!Utils::existsRegular(preferencesFilePath))
+        if (!browser_extensions::existsRegular(preferencesFilePath))
         {
             // TODO: Improve handling this error.
             // std::cerr << "Preferences file does not exist: " << preferencesFilePath << std::endl;
             return {};
         }
 
-        if (!Utils::existsRegular(securePreferencesFilePath))
+        if (!browser_extensions::existsRegular(securePreferencesFilePath))
         {
             // TODO: Improve handling this error.
             // std::cerr << "Preferences file does not exist: " << securePreferencesFilePath << std::endl;
@@ -615,17 +616,17 @@ namespace chrome
         std::string profileName = getProfileFromPreferences(preferencesFilePath, securePreferencesFilePath);
         ChromeExtensionList extensions;
 
-        for (const auto& entry : Utils::enumerateDir(extensionPath))
+        for (const auto& entry : browser_extensions::enumerateDir(extensionPath))
         {
             const std::string subDir = Utils::joinPaths(extensionPath, entry);
 
-            if (!Utils::existsDir(subDir) || !browser_extensions::isPlainDirectory(subDir)) continue;
+            if (!browser_extensions::existsDir(subDir) || !browser_extensions::isPlainDirectory(subDir)) continue;
 
-            for (const auto& subEntry : Utils::enumerateDir(subDir))
+            for (const auto& subEntry : browser_extensions::enumerateDir(subDir))
             {
                 std::string subSubDir = Utils::joinPaths(subDir, subEntry);
 
-                if (!Utils::existsDir(subSubDir) || !browser_extensions::isPlainDirectory(subSubDir)) continue;
+                if (!browser_extensions::existsDir(subSubDir) || !browser_extensions::isPlainDirectory(subSubDir)) continue;
 
                 std::string manifestPath = Utils::joinPaths(subSubDir, EXTENSION_MANIFEST_FILE);
 
@@ -727,7 +728,7 @@ namespace chrome
     {
         std::string homePath = m_chromeExtensionsWrapper->getHomePath();
 
-        for (const auto& user : Utils::enumerateDir(homePath))
+        for (const auto& user : browser_extensions::enumerateDir(homePath))
         {
             // ignore ".", ".." and hidden directories
             if (Utils::startsWith(user, "."))
@@ -758,7 +759,7 @@ namespace chrome
             {
                 const std::string profilePath = Utils::joinPaths(userHomePath, browserPath);
 
-                if (!Utils::existsDir(profilePath))
+                if (!browser_extensions::existsDir(profilePath))
                 {
                     // std::cerr << "Chrome path does not exist\n";
                     continue;
@@ -773,11 +774,11 @@ namespace chrome
                 }
                 else
                 {
-                    for (const auto& entry : Utils::enumerateDir(profilePath))
+                    for (const auto& entry : browser_extensions::enumerateDir(profilePath))
                     {
                         const std::string subDirectory = Utils::joinPaths(profilePath, entry);
 
-                        if (Utils::existsDir(subDirectory) && isValidChromeProfile(subDirectory))
+                        if (browser_extensions::existsDir(subDirectory) && isValidChromeProfile(subDirectory))
                         {
                             getExtensionsFromPath(extensions, subDirectory);
                         }

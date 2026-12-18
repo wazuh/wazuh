@@ -11,6 +11,7 @@
 #include "json_field_helpers.hpp"
 #include <fstream>
 #include "safe_file_reader.hpp"
+#include "browser_paths.hpp"
 
 using JsonFieldHelpers::getBoolField;
 using JsonFieldHelpers::getObjectField;
@@ -50,7 +51,7 @@ nlohmann::json FirefoxAddonsProvider::toJson(const FirefoxAddons& addons)
 
 bool FirefoxAddonsProvider::isValidFirefoxProfile(const std::string& profilePath)
 {
-    return Utils::existsRegular(Utils::joinPaths(profilePath, FIREFOX_ADDONS_FILE));
+    return browser_extensions::existsRegular(Utils::joinPaths(profilePath, FIREFOX_ADDONS_FILE));
 }
 
 bool FirefoxAddonsProvider::isValidPath(const std::string& path)
@@ -76,7 +77,7 @@ FirefoxAddons FirefoxAddonsProvider::getAddons()
         return firefoxAddons;
     }
 
-    for (const auto& userDir : Utils::enumerateDir(homePath))
+    for (const auto& userDir : browser_extensions::enumerateDir(homePath))
     {
         // Ignore ".", ".." and hidden directories
         if (Utils::startsWith(userDir, "."))
@@ -87,7 +88,7 @@ FirefoxAddons FirefoxAddonsProvider::getAddons()
         const std::string userHome = Utils::joinPaths(homePath, userDir);
 
         // Looking for profiles inside a home that is not mounted yet would mount it
-        if (m_firefoxAddonsWrapper->isUnmountedAutomountPoint(userHome) || !Utils::existsDir(userHome) ||
+        if (m_firefoxAddonsWrapper->isUnmountedAutomountPoint(userHome) || !browser_extensions::existsDir(userHome) ||
                 !isValidPath(userHome))
         {
             continue;
@@ -101,16 +102,16 @@ FirefoxAddons FirefoxAddonsProvider::getAddons()
         {
             const std::string firefoxInstallationPath = Utils::joinPaths(userHome, path);
 
-            if (!Utils::existsDir(firefoxInstallationPath) || !isValidPath(firefoxInstallationPath))
+            if (!browser_extensions::existsDir(firefoxInstallationPath) || !isValidPath(firefoxInstallationPath))
             {
                 continue;
             }
 
-            for (const auto& entry : Utils::enumerateDir(firefoxInstallationPath))
+            for (const auto& entry : browser_extensions::enumerateDir(firefoxInstallationPath))
             {
                 const std::string entity = Utils::joinPaths(firefoxInstallationPath, entry);
 
-                if (!Utils::existsDir(entity) || !browser_extensions::isPlainDirectory(entity) || !isValidPath(entity))
+                if (!browser_extensions::existsDir(entity) || !browser_extensions::isPlainDirectory(entity) || !isValidPath(entity))
                 {
                     continue;
                 }
