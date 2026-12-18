@@ -1721,7 +1721,7 @@ nlohmann::json SysInfo::getUsers() const
         // Only Macos
         userItem["user_is_hidden"] = 0;
         userItem["user_created"] = UNKNOWN_VALUE;
-        userItem["user_auth_failed_count"] = 0;
+        userItem["user_auth_failed_count"] = NOT_COLLECTED_VALUE;
         userItem["user_auth_failed_timestamp"] = UNKNOWN_VALUE;
 
         auto matched = false;
@@ -1782,18 +1782,28 @@ nlohmann::json SysInfo::getUsers() const
             userItem["login_status"] = 0;
             userItem["login_tty"] = UNKNOWN_VALUE;
             userItem["login_type"] = UNKNOWN_VALUE;
-            userItem["process_pid"] = 0;
+            userItem["process_pid"] = NOT_COLLECTED_VALUE;
             userItem["user_last_login"] = UNKNOWN_VALUE;
         }
 
         userItem["user_password_expiration_date"] = UNKNOWN_VALUE;
         userItem["user_password_hash_algorithm"] = UNKNOWN_VALUE;
-        userItem["user_password_inactive_days"] = 0;
+        userItem["user_password_inactive_days"] = NOT_COLLECTED_VALUE;
         userItem["user_password_last_change"] = user["password_last_change"];
-        userItem["user_password_max_days_between_changes"] = 0;
-        userItem["user_password_min_days_between_changes"] = 0;
-        userItem["user_password_status"] = UNKNOWN_VALUE;
-        userItem["user_password_warning_days_before_expiration"] = 0;
+        userItem["user_password_max_days_between_changes"] = NOT_COLLECTED_VALUE;
+        userItem["user_password_min_days_between_changes"] = NOT_COLLECTED_VALUE;
+
+        // null: account state unreadable (e.g. SYSTEM, domain accounts)
+        if (user["account_disabled"].is_boolean())
+        {
+            userItem["user_password_status"] = user["account_disabled"].get<bool>() ? "locked" : "active";
+        }
+        else
+        {
+            userItem["user_password_status"] = UNKNOWN_VALUE;
+        }
+
+        userItem["user_password_warning_days_before_expiration"] = NOT_COLLECTED_VALUE;
 
         result.push_back(std::move(userItem));
     }

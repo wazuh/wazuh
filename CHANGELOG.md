@@ -63,6 +63,7 @@
 | [#39866](https://github.com/wazuh/wazuh/issues/39866) | Removed trivial compiler warnings from the agent build. |
 | [#40012](https://github.com/wazuh/wazuh/issues/40012) | Reported the CPU name on arm64 and POWER Linux agents, whose `/proc/cpuinfo` has no `model name`, instead of leaving it empty. |
 | [#40909](https://github.com/wazuh/wazuh/issues/40909) | Fixed Logcollector and FIM computing wrong sizes for files of 4 GiB or more on Windows. |
+| [#41805](https://github.com/wazuh/wazuh/issues/41805) | Fixed Syscollector users inventory reporting a Windows group id that changed with group membership, a fixed `cmd.exe` shell, unexpanded service account home paths and no account status, and reporting values it does not collect as `0` or `-1` instead of null; added `user.password.last_set_time` with the date of the last password change. |
 
 ## Prior versions
 

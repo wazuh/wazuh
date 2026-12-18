@@ -446,7 +446,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
 | `user_last_login` | `user.last_login` |
 | `user_auth_failed_count` | `user.auth_failures.count` |
 | `user_auth_failed_timestamp` | `user.auth_failures.timestamp` |
-| `user_password_last_change` | `user.password.last_change` |
+| `user_password_last_change` | `user.password.last_change`, `user.password.last_set_time` (date) |
 | `user_password_expiration_date` | `user.password.expiration_date` |
 | `user_password_hash_algorithm` | `user.password.hash_algorithm` |
 | `user_password_inactive_days` | `user.password.inactive_days` |
@@ -462,7 +462,11 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
 
 On macOS, `user.groups` holds the account's primary group, the local groups that list the account as a member, and the groups a directory service such as Active Directory or LDAP gives the account, as `getgrouplist()` returns them. A local group the account reaches only through local nested groups is not listed, so a group that nests `everyone` does not change every account. A local group that nests a group of the directory service, directly or through other local groups, as `admin` does with the groups chosen in "Allow administration by", is listed for the accounts that are in that directory group. `group.users` follows the same rule. `user.roles` follows every nested group, as `sudo` does. When the group memberships cannot be read after the accounts were listed, the users and groups inventories are not updated in that scan (an error is logged) and keep their stored values; the next scan reads the directory again. A local group record that cannot be read in a scan is treated as having no members in that scan, so the accounts that list it as a group other than their primary group lose it in `user.groups` and `group.users` (an account whose primary group it is keeps it); a user record that cannot be read only loses the memberships listed by GUID. The accounts and groups stay in the inventory, and these changes are reported as modified, and again when the record reads again. When no group or user record can be read, including when the directory returns none, the memberships count as unreadable.
 
-On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2` database and any session open at scan time, and is `null` where the host records none. `user.auth_failures.count` counts the `btmp` records, including the rotated generation, that are newer than the account's last login, and is `-1` (not collected) where the host keeps no usable record of either; `user.auth_failures.timestamp` is `null` when no failure is counted.
+On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2` database and any session open at scan time, and is `null` where the host records none. `user.auth_failures.count` counts the `btmp` records, including the rotated generation, that are newer than the account's last login, and is `null` (not collected) where the host keeps no usable record of either; `user.auth_failures.timestamp` is `null` when no failure is counted.
+
+Numbers a platform does not provide are `null`, not `0` or `-1`: `user.auth_failures.count` (on macOS an unreadable count is still reported as `0`), `process.pid` when the account has no open session, the `user.password.*_days` fields and `user.password.last_change` and `user.password.last_set_time` when no change date is known. `user.password.last_set_time` is the date of the last password change. On Linux, a shadow change time of `0` ("password must be changed at next login") is reported as no change date. `user.password.last_change` is `null` when the change date is after 2038-01-19T03:14:07Z (it does not fit the indexer integer); `user.password.last_set_time` still carries the date.
+
+On Windows, `user.group.id` is the account's primary group id, which does not change with local group membership (the user id when the primary group cannot be read, as for domain and roaming accounts), `user.password.status` is `locked` when the account is disabled, `active` when it is enabled and `null` when the account state cannot be read (for example SYSTEM, LOCAL SERVICE, NETWORK SERVICE and domain accounts), `user.shell` is `null` because Windows accounts have no login shell, and `user.home` has its environment variables expanded.
 
 ```json
 {
@@ -510,8 +514,9 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "password": {
                 "expiration_date": "2026-10-28T00:00:00.000Z",
                 "hash_algorithm": "y",
-                "inactive_days": -1,
+                "inactive_days": null,
                 "last_change": 1745971200,
+                "last_set_time": "2025-04-30T00:00:00.000Z",
                 "max_days_between_changes": 99999,
                 "min_days_between_changes": 0,
                 "status": "active",
