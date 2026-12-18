@@ -1167,6 +1167,58 @@ static void test_token_create_bounds_the_free_text_it_persists(void **state) {
     assert_int_equal(etoken_store_count(), before);
 }
 
+static void test_token_create_counts_the_description_in_characters(void **state) {
+    (void)state;
+    EXPECT_LOG_INFO();
+    EXPECT_LOG_WARN();
+    // The API's maxLength counts characters: 256 four-byte characters (1024 bytes) mint, 257 do not.
+    const char *emoji = "\xF0\x9F\x98\x80";
+    char description[(ETOKEN_DESCRIPTION_MAX + 1) * 4 + 1] = "";
+    char arguments[sizeof(description) + 64];
+
+    for (int i = 0; i < ETOKEN_DESCRIPTION_MAX; i++) {
+        strcat(description, emoji);
+    }
+    snprintf(arguments, sizeof(arguments), "{\"address\":\"wazuh-1\",\"description\":\"%s\"}", description);
+    cJSON *response = mint(arguments);
+    const char *id = data_string(response, "id");
+
+    cJSON *list = dispatch("{\"function\":\"token_list\"}");
+    cJSON *token = NULL;
+    const char *stored = NULL;
+    cJSON_ArrayForEach(token, cJSON_GetObjectItem(list, "data")) {
+        if (strcmp(cJSON_GetObjectItem(token, "id")->valuestring, id) == 0) {
+            stored = cJSON_GetStringValue(cJSON_GetObjectItem(token, "description"));
+        }
+    }
+    assert_string_equal(stored, description);
+    cJSON_Delete(list);
+    cJSON_Delete(response);
+
+    int before = etoken_store_count();
+    strcat(description, emoji);
+    char request[sizeof(arguments) + 64];
+    snprintf(request, sizeof(request),
+             "{\"function\":\"token_create\",\"arguments\":{\"address\":\"wazuh-1\",\"description\":\"%s\"}}",
+             description);
+    response = dispatch(request);
+    assert_int_equal(response_error(response), 9025);
+    assert_non_null(strstr(response_message(response), "description is longer than the 256 characters accepted"));
+    cJSON_Delete(response);
+
+    // Stray continuation bytes start no character, but they still cannot outgrow 4 bytes a character.
+    memset(description, 0x80, ETOKEN_DESCRIPTION_MAX * 4 + 1);
+    description[ETOKEN_DESCRIPTION_MAX * 4 + 1] = '\0';
+    snprintf(request, sizeof(request),
+             "{\"function\":\"token_create\",\"arguments\":{\"address\":\"wazuh-1\",\"description\":\"%s\"}}",
+             description);
+    response = dispatch(request);
+    assert_int_equal(response_error(response), 9025);
+    assert_non_null(strstr(response_message(response), "description is longer than"));
+    cJSON_Delete(response);
+    assert_int_equal(etoken_store_count(), before);
+}
+
 static void test_token_verbs_on_worker_9015(void **state) {
     (void)state;
     EXPECT_LOG_INFO(); // caller-fault refusals log at INFO
@@ -3520,6 +3572,7 @@ int main(void) {
         cmocka_unit_test(test_token_create_refuses_a_description_that_could_forge_a_log_line),
         cmocka_unit_test(test_token_create_refuses_an_address_that_could_forge_a_log_line),
         cmocka_unit_test(test_token_create_bounds_the_free_text_it_persists),
+        cmocka_unit_test(test_token_create_counts_the_description_in_characters),
         cmocka_unit_test(test_token_verbs_on_worker_9015),
         cmocka_unit_test(test_token_list_and_revoke),
         cmocka_unit_test(test_token_purge_removes_and_reports),
