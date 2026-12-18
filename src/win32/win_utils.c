@@ -18,6 +18,7 @@
 #include "sym_load.h"
 #include "../os_net/os_net.h"
 #include "dll_load_notify.h"
+#include <openssl/crypto.h>
 
 #ifdef WAZUH_UNIT_TESTING
 #include "unit_tests/wrappers/windows/libc/kernel32_wrappers.h"
@@ -78,6 +79,11 @@ int local_start()
 {
     // This must be always the first instruction
     enable_dll_verification();
+    // Never read an openssl.cnf: Wazuh ships none, and OpenSSL's compiled-in directory is
+    // not ours to trust. Configuration loads once per process, so this first call turns
+    // every later request into a no-op. It loads libwazuhext.dll, so it goes after the
+    // DLL verification is enabled.
+    OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG, NULL);
 
     char *cfg = OSSECCONF;
     WSADATA wsaData;
