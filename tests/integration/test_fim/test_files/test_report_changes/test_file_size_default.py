@@ -231,7 +231,7 @@ def test_file_size_default(
         )
 
     # Increase the size of the file over the configured value
-    to_write = generate_string(int(size_limit), "1")
+    to_write = (b"1" * 127 + b"\n") * ((size_limit + translate_size("1MB")) // 128)
     write_file(file_to_monitor, data=to_write)
 
     wazuh_log_monitor.start(callback=generate_callback(DIFF_FOLDER_DELETED), timeout=60)
