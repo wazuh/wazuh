@@ -369,23 +369,39 @@ void reset_foreign_mnt_ns_report()
     foreign_mnt_ns_reported = false;
 }
 
+/* Whether an operation is expected to leave nothing at the path it names.
+ *
+ * The kernel reports these at an entry hook, before the operation, but this
+ * agent only reads them a ring poll later, by which time the file is
+ * normally gone: an unlink that finds its target still present is the
+ * exception, not the rule. A rename is worse, because its two halves carry
+ * no marker saying which is which (rt_event_contract.h), so the half whose
+ * path has just been vacated cannot be told from the half that now holds the
+ * file. Both are treated as vacating. */
+static bool may_leave_nothing_behind(unsigned short event_type)
+{
+    return event_type == RT_EV_FILE_UNLINK || event_type == RT_EV_FILE_RENAME;
+}
+
 /* Whether the event's path names something other than the file it would be
  * reported as. Only ever asked of an event from another mount namespace, so
  * the lstat() costs nothing on the ordinary path.
  *
- * The event is built at an entry hook, before the operation, so even an
- * unlink's target is still there when the kernel reports it. Nothing of ours
- * at the path means the event is about a file this agent does not have, which
- * is the case the filter exists for -- a container writing its own
- * /etc/passwd over a private mount.
+ * Nothing of ours at the path means the event is about a file this agent does
+ * not have, which is the case the filter exists for -- a container writing
+ * its own /etc/passwd over a private mount.
  *
- * shortcut: a host file removed or replaced between the kernel event and this
- * lstat() reads as "not ours" and its event is dropped. The window is one
- * ring poll and the event must also come from another mount namespace.
- * Keeping it on an lstat() failure is not the answer -- that failure is
- * exactly how the container case is recognised. Upgrade when the kernel side
- * can report the namespace the path was resolved in, which would let the
- * identity check be skipped rather than guessed.
+ * Except after a deletion or a rename, where an empty path is the expected
+ * result of the very operation being reported, so it identifies nothing and
+ * the event is kept. That costs no false alert: FIM resolves the path against
+ * its own database, and a path it never held produces nothing. The container
+ * case survives, because a container deleting its own file at a path a host
+ * file also occupies finds that host file here -- the lstat() succeeds and
+ * the inode settles it.
+ *
+ * An lstat() that fails for any other reason -- no permission to the
+ * directory, an unreadable filesystem -- has identified nothing either way,
+ * and an unknown is kept, as it is everywhere else in this filter.
  *
  * The device comes from the parent directory, as every other device this file
  * reports does, because the kernel's s_dev and the st_dev userspace sees are
@@ -396,7 +412,8 @@ static bool names_another_file(const struct rt_file_event* e)
 
     if (lstat(e->filename, &st) != 0)
     {
-        return true;
+        const bool nothing_at_path = errno == ENOENT || errno == ENOTDIR;
+        return nothing_at_path && !may_leave_nothing_behind(e->event_type);
     }
 
     return st.st_ino != e->inode || st.st_dev != get_st_dev(e->filename, e->dev);

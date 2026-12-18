@@ -545,12 +545,59 @@ int main(int argc, char** argv)
         }
         fs::remove(inherited);
 
+        /* The same namespace, deleting a real host file. Reported at the
+         * kernel's entry hook but read a ring poll later, by which time the
+         * file is gone: judging the event by what is at its path then
+         * silenced every cross-namespace deletion, so `unshare -m rm` walked
+         * past whodata entirely. */
+        const fs::path victim = dir / "inherited-ns-victim";
+        fs::remove(victim);
+        close(open(victim.c_str(), O_CREAT | O_WRONLY | O_EXCL, 0644));
+        const pid_t victim_pid = fork();
+        if (victim_pid == 0)
+        {
+            if (unshare(CLONE_NEWNS) != 0 || mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0)
+            {
+                _exit(DECOY_NO_NAMESPACE);
+            }
+            _exit(unlink(victim.c_str()) == 0 ? DECOY_OK : DECOY_WRITE_FAILED);
+        }
+        int victim_status = 0;
+        pid_t victim_waited = -1;
+        while (victim_pid > 0 && (victim_waited = waitpid(victim_pid, &victim_status, 0)) == -1 && errno == EINTR)
+        {
+        }
+
+        const bool victim_reaped =
+            victim_pid > 0 && victim_waited == victim_pid && WIFEXITED(victim_status);
+        const int victim_result = victim_reaped ? WEXITSTATUS(victim_status) : DECOY_WRITE_FAILED;
+
+        if (victim_reaped && victim_result == DECOY_NO_NAMESPACE)
+        {
+            printf("skipped: this runner could not create a private mount namespace\n");
+        }
+        else if (victim_result != DECOY_OK)
+        {
+            errors.emplace_back("the deletion from an inherited mount namespace could not be performed");
+        }
+        else if (fs::exists(victim))
+        {
+            errors.emplace_back("the inherited-namespace deletion did not remove the host file");
+        }
+        else if (!wait_event(victim_pid, victim.native()))
+        {
+            errors.emplace_back("a real deletion of a monitored host file was dropped because the writer "
+                                "was in another mount namespace");
+        }
+        fs::remove(victim);
+
         /* A namespace this runner could not build is skipped and counts
          * nothing. One it did build counts its check either way: a write that
          * failed inside it is a failed check, not an absent one, and leaving
          * it out would report one more failure than there were checks. */
         checks += 2 + static_cast<int>(decoy_result != DECOY_NO_NAMESPACE) +
-                  static_cast<int>(inherited_result != DECOY_NO_NAMESPACE);
+                  static_cast<int>(inherited_result != DECOY_NO_NAMESPACE) +
+                  static_cast<int>(victim_result != DECOY_NO_NAMESPACE);
         failures += static_cast<int>(errors.size());
         for (const auto& error : errors)
         {

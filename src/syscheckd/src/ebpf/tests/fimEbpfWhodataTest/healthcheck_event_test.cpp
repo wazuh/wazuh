@@ -500,9 +500,11 @@ TEST_F(HealthcheckEventTest, ForeignMountNamespaceEventIsNeverHeldPending)
         GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
     }
 
+    /* An attribute change, not an unlink: a dropped event must still never be
+     * held, and an unlink is the one operation whose vacated path is kept. */
     rt_file_event event {};
     strcpy(event.filename, "/monitored/file");
-    event.event_type = RT_EV_FILE_UNLINK;
+    event.event_type = RT_EV_FILE_ATTR;
     event.op_id = 31;
     event.mnt_ns = own + 1U;
     handle_event(&event, nullptr);
@@ -639,6 +641,82 @@ TEST_F(HealthcheckEventTest, ForeignNamespaceEventNamingTheSameFileIsKept)
     event.inode = st.st_ino + 1U;
     handle_event(&event, nullptr);
     EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "an event naming a different file was reported";
+
+    std::remove(path.c_str());
+}
+
+/* The case the identity check got wrong at first. A deletion is reported at
+ * the kernel's entry hook but read a ring poll later, when the file it named
+ * is normally already gone, so an empty path proves nothing about whose file
+ * it was. Dropping on that silenced every cross-namespace deletion of a real
+ * host file -- `unshare -m rm /etc/<monitored>` raised no alert at all. */
+TEST_F(HealthcheckEventTest, ForeignNamespaceDeletionOfAVanishedPathIsKept)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    rt_file_event event {};
+    /* Nothing is at this path, exactly as after the deletion being reported. */
+    strcpy(event.filename, "/tmp/wz-foreign-ns-deleted");
+    event.mnt_ns = own + 1U;
+    event.inode = 424242U;
+
+    std::unique_ptr<dynamic_file_event> copied;
+
+    for (const auto type : {RT_EV_FILE_UNLINK, RT_EV_FILE_RENAME})
+    {
+        event.event_type = static_cast<unsigned short>(type);
+        handle_event(&event, nullptr);
+        ASSERT_TRUE(kernelEventQueue.pop(copied, 0))
+                << "a cross-namespace deletion or rename of a host file was dropped";
+        EXPECT_EQ(copied->filename, "/tmp/wz-foreign-ns-deleted");
+    }
+
+    /* Only those two. Anything else is expected to leave the file in place,
+     * so an empty path still means the file is not one of ours. */
+    event.event_type = RT_EV_FILE_OPEN;
+    handle_event(&event, nullptr);
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0)) << "a foreign create at an absent path was reported";
+}
+
+/* The rule above must not reopen the hole it was built around: a container
+ * deleting its own file at a path a host file also occupies still finds that
+ * host file here, so the inode settles it and the event is dropped. */
+TEST_F(HealthcheckEventTest, ForeignNamespaceDeletionOfAnotherFileAtALivePathIsDropped)
+{
+    const unsigned int own = own_mnt_ns();
+
+    if (own == 0U)
+    {
+        GTEST_SKIP() << "no readable /proc/self/ns/mnt, so the check is off by design";
+    }
+
+    const std::string path = "/tmp/wz-foreign-ns-collision";
+    std::ofstream(path) << "host";
+    struct stat st = {};
+    ASSERT_EQ(stat(path.c_str(), &st), 0);
+
+    rt_file_event event {};
+    strcpy(event.filename, path.c_str());
+    event.event_type = RT_EV_FILE_UNLINK;
+    event.mnt_ns = own + 1U;
+    event.inode = st.st_ino + 1U;
+    event.dev = (major(st.st_dev) << 20) | minor(st.st_dev);
+    handle_event(&event, nullptr);
+
+    std::unique_ptr<dynamic_file_event> copied;
+    EXPECT_FALSE(kernelEventQueue.pop(copied, 0))
+            << "a container deleting its own file was reported as a host deletion";
+
+    /* The host's own file, at the same path: that deletion is ours. */
+    event.inode = st.st_ino;
+    handle_event(&event, nullptr);
+    ASSERT_TRUE(kernelEventQueue.pop(copied, 0)) << "a real host deletion was dropped";
+    EXPECT_EQ(copied->filename, path);
 
     std::remove(path.c_str());
 }
