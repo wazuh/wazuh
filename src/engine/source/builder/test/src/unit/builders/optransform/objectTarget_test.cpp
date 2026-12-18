@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <gtest/gtest.h>
 
 #include <schemf/schema.hpp>
@@ -30,6 +31,17 @@ protected:
         m_schema.addField("dns.answers", schemf::Field::Parameters {.type = ST::NESTED});
         m_schema.addField("dns.answers.ttl", schemf::Field::Parameters {.type = ST::LONG});
         m_schema.addField("labels", schemf::Field::Parameters {.type = ST::OBJECT});
+        for (const auto* member : {"file.path",
+                                   "file.name",
+                                   "file.ext",
+                                   "url.original",
+                                   "url.domain",
+                                   "url.path",
+                                   "url.scheme",
+                                   "url.fragment"})
+        {
+            m_schema.addField(member, schemf::Field::Parameters {.type = ST::KEYWORD});
+        }
 
         EXPECT_CALL(*mocks->ctx, validator()).WillRepeatedly(testing::ReturnRef(m_schema));
         EXPECT_CALL(*mocks->ctx, context()).Times(testing::AnyNumber());
@@ -53,6 +65,13 @@ protected:
         EXPECT_FALSE(result.success());
         EXPECT_THAT(result.trace(), testing::HasSubstr(trace));
         EXPECT_EQ(*result.payload(), original);
+    }
+
+    static std::string stringAt(const TransformResult& result, const char* path)
+    {
+        std::string value;
+        EXPECT_EQ(result.payload()->getString(value, path), json::RetGet::Success) << path;
+        return value;
     }
 
     static void expectMapped(const TransformOp& op, const char* event, const char* expected)
@@ -175,7 +194,7 @@ TEST_F(ObjectTargetTest, ParseThatFailsLeavesTheEventAsItWas)
 {
     auto op = build(optransform::jsonParseBuilder, "dns", {makeRef("_j")});
 
-    expectRefused(op, R"({"_j":"not json","dns":{"question":{"name":"kept"}}})", " -> ");
+    expectRefused(op, R"({"_j":"not json","dns":{"question":{"name":"kept"}}})", "failed at");
 }
 
 TEST_F(ObjectTargetTest, MergeAndParseIntoObjectFieldWithoutDeclaredMembers)
@@ -214,5 +233,64 @@ TEST_F(ObjectTargetTest, KeyValueParseIntoObjectField)
                  R"({"_kv":"resolved_ip=192.0.2.10","dns":{"resolved_ip":"192.0.2.10"}})");
     expectRefused(
         op, R"({"_kv":"bogus=1"})", "schema validation failed: Field 'dns.bogus' is not defined in WCS schema");
+}
+// The parsers below write their target member by member instead of replacing it
+TEST_F(ObjectTargetTest, FileParseIntoObjectField)
+{
+    auto op = build(optransform::filePathParseBuilder, "file", {makeRef("_p")});
+
+    auto mapped = op(std::make_shared<json::Json>(R"({"_p":"/usr/local/bin/test.sh"})"));
+    ASSERT_TRUE(mapped.success()) << mapped.trace();
+    EXPECT_EQ(stringAt(mapped, "/file/name"), "test.sh");
+    EXPECT_EQ(stringAt(mapped, "/file/ext"), "sh");
+    EXPECT_TRUE(mapped.payload()->exists("/file/path"));
+
+    // "dns" declares none of the members a path is parsed into
+    auto intoDns = build(optransform::filePathParseBuilder, "dns", {makeRef("_p")});
+    expectRefused(intoDns, R"({"_p":"/usr/local/bin/test.sh"})", "schema validation failed: Field 'dns.");
+    expectRefused(intoDns,
+                  R"({"_p":"/usr/local/bin/test.sh","dns":{"question":{"name":"kept"}}})",
+                  "is not defined in WCS schema");
+    expectRefused(intoDns, R"({"_p":"/usr/local/bin/test.sh","dns":"text"})", "schema validation failed: Field 'dns.");
+}
+
+TEST_F(ObjectTargetTest, UriParseIntoObjectField)
+{
+    auto op = build(optransform::uriParseBuilder, "url", {makeRef("_u")});
+
+    auto mapped = op(std::make_shared<json::Json>(R"({"_u":"https://example.com/index"})"));
+    ASSERT_TRUE(mapped.success()) << mapped.trace();
+    EXPECT_EQ(stringAt(mapped, "/url/domain"), "example.com");
+    EXPECT_EQ(stringAt(mapped, "/url/scheme"), "https");
+    EXPECT_EQ(stringAt(mapped, "/url/path"), "/index");
+
+    // What is validated is what the parser writes: a member it does not write stays in the target
+    auto kept = op(std::make_shared<json::Json>(R"({"_u":"https://example.com/index","url":{"fragment":"kept"}})"));
+    ASSERT_TRUE(kept.success()) << kept.trace();
+    EXPECT_EQ(stringAt(kept, "/url/fragment"), "kept");
+    EXPECT_EQ(stringAt(kept, "/url/domain"), "example.com");
+
+    // The query is a member "url" does not declare in this schema
+    const std::string trace = "schema validation failed: Field 'url.query' is not defined in WCS schema";
+    expectRefused(op, R"({"_u":"https://example.com/index?q=1"})", trace);
+    expectRefused(op, R"({"_u":"https://example.com/index?q=1","url":{"domain":"kept"}})", trace);
+    expectRefused(op, R"({"_u":"https://example.com/index?q=1","url":["kept"]})", trace);
+}
+
+TEST_F(ObjectTargetTest, RefusedOutsideTestModeToo)
+{
+    EXPECT_CALL(*mocks->ctx, isTestMode()).WillRepeatedly(testing::Return(false));
+
+    // No trace is produced outside test mode: the result and the event are what count
+    expectRefused(build(optransform::jsonParseBuilder, "dns", {makeRef("_j")}),
+                  R"({"_j":"{\"resolved_data\":\"x\"}","dns":{"question":{"name":"kept"}}})",
+                  "");
+    expectRefused(build(optransform::uriParseBuilder, "url", {makeRef("_u")}),
+                  R"({"_u":"https://example.com/index?q=1","url":{"domain":"kept"}})",
+                  "");
+    expectRefused(build(opBuilderHelperMerge, "dns.answers", {makeRef("_t")}),
+                  R"({"dns":{"answers":[{"ttl":1}]},"_t":[{"bogus":1}]})",
+                  "");
+    expectRefused(build(opBuilderHelperRenameField, "dns", {makeRef("_t")}), R"({"_t":{"resolved_data":"x"}})", "");
 }
 } // namespace
