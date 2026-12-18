@@ -11,7 +11,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the `ossec-alert` decoders of `wazuh-analysisd` keeping the predecoded program name and timestamp of an event after replacing its log. Alerts from these events no longer include the `predecoder` fields. ([#42690](https://github.com/wazuh/wazuh/pull/42690))
 - Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42727](https://github.com/wazuh/wazuh/pull/42727))
 - Fixed `wazuh-remoted` message workers waiting to send `#ping` replies. ([#42682](https://github.com/wazuh/wazuh/pull/42682))
-- Fixed the validation of the configuration uploaded through `PUT /manager/configuration` and `PUT /cluster/{node_id}/configuration` so that it handles comment markers inside tags the way the daemons do. Processing instructions are now rejected. ([#TBD](https://github.com/wazuh/wazuh/pull/TBD))
+- Fixed the validation of the configuration uploaded through `PUT /manager/configuration` and `PUT /cluster/{node_id}/configuration` so that it handles comment markers inside tags the way the daemons do. Processing instructions are now rejected. ([#42762](https://github.com/wazuh/wazuh/pull/42762))
 
 ### Agent
 
