@@ -5150,5 +5150,24 @@
                 "captured_groups": []
             }
         ]
+    },
+    {
+        "description": "[Functionality] Matching steps are bounded: a pattern gives up after OS_REGEX_MAX_STEPS steps.",
+        "batch_test": [
+            {
+                "description": "Several \\S+ separated by a literal of the same class. Match.",
+                "pattern": "\\S+,\\S+,\\S+,\\S+,\\S+;",
+                "log": "a,b,c,d,e;",
+                "end_match": ";",
+                "captured_groups": []
+            },
+            {
+                "description": "Same pattern on a long string that only fails at its end. It does not match.",
+                "pattern": "\\S+,\\S+,\\S+,\\S+,\\S+;",
+                "log": "a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a,a, b",
+                "end_match": null,
+                "captured_groups": []
+            }
+        ]
     }
 ]
