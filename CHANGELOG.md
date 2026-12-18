@@ -9,6 +9,7 @@ All notable changes to this project will be documented in this file.
 
 - Fixed the `ossec-alert` decoder in `wazuh-analysisd` keeping a copy of every `srcip` and `user` field of a forwarded alert line that repeats them, instead of only the last one. ([#42698](https://github.com/wazuh/wazuh/pull/42698))
 - Fixed the `ossec-alert` decoders of `wazuh-analysisd` keeping the predecoded program name and timestamp of an event after replacing its log. Alerts from these events no longer include the `predecoder` fields. ([#42690](https://github.com/wazuh/wazuh/pull/42690))
+- Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42727](https://github.com/wazuh/wazuh/pull/42727))
 
 ### Agent
 
