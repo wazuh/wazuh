@@ -2524,7 +2524,7 @@ STATIC void printRuleinfo(const RuleInfo *rule, int node)
 }
 
 /* Add rule to hash */
-int AddHash_Rule(RuleNode *node)
+int AddHash_Rule(RuleNode *node, OSHash *rules_hash)
 {
     char id_key[15] = {'\0'};
 
@@ -2533,12 +2533,12 @@ int AddHash_Rule(RuleNode *node)
 
         /* Add key to hash */
         /* Ignore if the key is already stored */
-        if (!OSHash_Add(Config.g_rules_hash, id_key, node->ruleinfo)) {
+        if (!OSHash_Add(rules_hash, id_key, node->ruleinfo)) {
             merror("At AddHash_Rule(): OSHash_Add() failed");
             break;
         }
 
-        if (node->child) AddHash_Rule(node->child);
+        if (node->child) AddHash_Rule(node->child, rules_hash);
 
         node = node->next;
     }
