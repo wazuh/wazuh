@@ -2208,10 +2208,11 @@ def validate_wazuh_xml(content: str, config_file: bool = False):
     """
     # Text after the last terminator cannot close a comment; scanning it for each '<!' would be quadratic
     end = max((i + len(token) for token in ('-->', '!>') if (i := content.rfind(token)) != -1), default=0)
+    comment = re.compile(r'<!.*?(?:-->|!>)', flags=re.DOTALL)
+    uncommented = comment.sub('', content[:end]) + content[end:]
     # A quote in place of each comment is text in an element and a syntax error inside a tag, where os_xml reads '<!'
     # as text. That copy keeps its backslashes as they are: os_xml counts them across comments, the quote splits them
-    uncommented, marked = (re.sub(r'<!.*?(?:-->|!>)', mark, content[:end], flags=re.DOTALL) + content[end:]
-                           for mark in ('', '"\'"'))
+    marked = comment.sub('"\'"', content[:end]) + content[end:]
     # os_xml reads a '<' preceded by an odd number of backslashes as text
     uncommented = re.sub(r'(?<!\\)((?:\\\\)*)\\<', r'\1\\&lt;', uncommented)
     # -- characters are not allowed in XML comments
