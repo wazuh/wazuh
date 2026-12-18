@@ -605,6 +605,10 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
 | `log_file_path` | `log.file.path` |
 | `error_log_file_path` | `error.log.file.path` |
 
+`process.executable` is the program the service runs and `process.args` its arguments, the program included. On Linux they come from the unit's first `ExecStart` command, and `file.path` is the file the unit was generated from or, if none, the unit file. On Windows they come from the service's `ImagePath`, with environment variables expanded, and `file.path` is the `ServiceDll` that a shared service process loads; kernel drivers report no arguments. `process.pid` is the service's main process, `null` when it is not running; a change of it updates the state document without reporting an event.
+
+Fields the platform does not have are `null`: `service.frequency`, `service.starts.on_mount` and `service.inetd_compatibility` outside macOS, `service.exit_code` and `service.win32_exit_code` outside Windows, and `service.address` and `service.target.*` everywhere but on macOS, where `service.address` is the job's Mach service.
+
 ```json
 {
     "collector": "dbsync_services",
@@ -623,7 +627,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "type": "created"
         },
         "file": {
-            "path": "/lib/systemd/system/wazuh-agent.service"
+            "path": "/usr/lib/systemd/system/wazuh-agent.service"
         },
         "log": {
             "file": {
@@ -631,8 +635,11 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             }
         },
         "process": {
-            "args": null,
-            "executable": "/usr/bin/wazuh-agent",
+            "args": [
+                "/var/ossec/bin/wazuh-control",
+                "start"
+            ],
+            "executable": "/var/ossec/bin/wazuh-control",
             "group": {
                 "name": null
             },
@@ -644,10 +651,10 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "working_directory": null
         },
         "service": {
-            "address": "/lib/systemd/system/wazuh-agent.service",
+            "address": null,
             "description": "Wazuh agent",
             "enabled": "enabled",
-            "exit_code": 0,
+            "exit_code": null,
             "following": null,
             "frequency": null,
             "id": "wazuh-agent",
@@ -655,7 +662,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "name": "wazuh-agent.service",
             "object_path": "/org/freedesktop/systemd1/unit/wazuh_2dagent_2eservice",
             "restart": null,
-            "start_type": "auto",
+            "start_type": null,
             "starts": {
                 "on_mount": null,
                 "on_not_empty_directory": null,
@@ -665,11 +672,11 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "sub_state": "running",
             "target": {
                 "address": null,
-                "ephemeral_id": "0",
+                "ephemeral_id": null,
                 "type": null
             },
-            "type": "systemd",
-            "win32_exit_code": 0
+            "type": null,
+            "win32_exit_code": null
         }
     }
 }

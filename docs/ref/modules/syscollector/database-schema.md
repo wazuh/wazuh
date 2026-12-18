@@ -393,6 +393,10 @@ CREATE TABLE dbsync_services (
 **Key Fields:**
 - Composite primary key: `(service_id, file_path)`
 - Comprehensive service configuration and runtime information
+- `process_pid` is volatile: it is left out of `checksum`, so a restarted service updates its row without reporting a change
+- Integer columns a platform does not have hold `-1` (`0` for `service_frequency` and `service_target_ephemeral_id`), reported as `null`
+
+`file_path` holds, on Linux, the file the unit was generated from or the unit file, and on Windows the service's `ServiceDll`. Earlier agents stored a different value there, so an upgraded agent stores every service under a new key on its first scan. That first scan of the services table is not reported (`UPGRADE_SQL_STATEMENTS` clears its scan baseline); the state documents are still replaced.
 
 ---
 
