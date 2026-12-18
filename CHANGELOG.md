@@ -78,6 +78,7 @@
 | [#42483](https://github.com/wazuh/wazuh/issues/42483) | Fixed `verify-agent-conf` reporting success without checking anything when run with `-d` alone or with a path given without `-f`. `-d` now only adds debug output and every group's `agent.conf` is still checked, and a path without `-f` is refused with the usage and exit `1`. |
 | [#42475](https://github.com/wazuh/wazuh/issues/42475) | Fixed authd counting the 256-character limit of an enrollment token's `description` and `prefix` in bytes. A description with accented letters, CJK text or emoji is now accepted up to 256 characters, as the Server API schema, the documentation and the refusal message state, instead of being refused with `description is longer than the 256 characters accepted` once it passed 256 bytes. |
 | [#42498](https://github.com/wazuh/wazuh/issues/42498) | Fixed `PUT /agents/{agent_id}/group/{group_id}` and `PUT /agents/group` with `force_single_group=true` being refused with error `1737` when the agent already had 128 groups. The limit now applies only when a group is appended, since forcing a single group leaves the agent with one. |
+| [#42508](https://github.com/wazuh/wazuh/issues/42508) | Fixed `agent_upgrade` printing a Python traceback and `Internal error` for a `-v` value that is not a version (`5.0`, `5.0.0-rc3`) or a `--package_type` other than `rpm` or `deb`. Both arguments are now checked as the Server API checks them, and an invalid value is refused with a usage error that names the argument (exit code 2). |
 
 ### Agent
 
