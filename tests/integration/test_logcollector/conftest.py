@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import warnings
 from datetime import datetime
 from os.path import join as path_join
 
@@ -120,6 +121,33 @@ def save_logcollector_start_diagnostics(test_name):
     return output_path
 
 
+def leftover_agent_processes():
+    """List the agent processes that are not the one the service runs.
+
+    On Windows the service reports that it stopped before its process exits. A process that is still running a while
+    after the service started again was left over by a previous stop: it keeps the files of the agent open, so the new
+    instance can fail to start.
+
+    Returns:
+        list(str): Description of each leftover process. Empty on other platforms.
+    """
+    if sys.platform != WINDOWS:
+        return []
+
+    try:
+        service_pid = psutil.win_service_get('WazuhSvc').pid()
+    except Exception:
+        # Without the service process the new instance cannot be told apart from a leftover one.
+        return []
+
+    leftovers = []
+    for proc in psutil.process_iter(['pid', 'name', 'create_time']):
+        if (proc.info['name'] or '').lower() == 'wazuh-agent.exe' and proc.info['pid'] != service_pid:
+            created = datetime.fromtimestamp(proc.info['create_time']).isoformat() if proc.info['create_time'] else '-'
+            leftovers.append(f"pid={proc.info['pid']} created={created}")
+    return leftovers
+
+
 def print_log_tail(log_path, lines):
     """Print the last lines of a log, so they reach the CI job log even when the diagnostics are not downloaded."""
     try:
@@ -143,6 +171,14 @@ def wait_for_logcollector_start(request):
     # Wait for logcollector thread to start
     log_monitor = FileMonitor(WAZUH_LOG_PATH)
     log_monitor.start(callback=callbacks.generate_callback(LOGCOLLECTOR_MODULE_START))
+
+    # Checked after the wait, so that a process that was only finishing its exit when the service started again is
+    # not reported. The test does not fail for it: the warning shows how often a stop leaves the process behind.
+    leftovers = leftover_agent_processes()
+    if leftovers:
+        warnings.warn(f"{request.node.name}: agent processes left over by a previous stop are still running: "
+                      f"{', '.join(leftovers)}")
+
     if log_monitor.callback_result is None:
         # Collecting the diagnostics must never replace the original failure with another error.
         try:
