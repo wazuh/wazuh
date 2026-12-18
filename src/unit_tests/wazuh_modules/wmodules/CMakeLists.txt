@@ -52,6 +52,10 @@ list(APPEND wmodules_flags "-Wl,--wrap,exit -Wl,--wrap,nanosleep -Wl,--wrap,_mer
 list(APPEND wmodules_names "test_wm_main_signal")
 list(APPEND wmodules_flags "-Wl,--wrap,OSList_AddData -Wl,--wrap,_mdebug2 -Wl,--wrap,_minfo")
 
+# The download module request dispatcher
+list(APPEND wmodules_names "test_wm_download")
+list(APPEND wmodules_flags "-Wl,--wrap,wurl_get -Wl,--wrap,_mtdebug1 -Wl,--wrap,_mtdebug2")
+
 # Compilig tests
 list(LENGTH wmodules_names count)
 math(EXPR count "${count} - 1")

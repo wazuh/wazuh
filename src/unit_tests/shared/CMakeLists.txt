@@ -369,7 +369,8 @@ set(url_flags "-Wl,--wrap,curl_slist_free_all -Wl,--wrap,curl_easy_cleanup \
                -Wl,--wrap,curl_slist_append -Wl,--wrap,curl_easy_perform \
                -Wl,--wrap,curl_easy_getinfo -Wl,--wrap,FileSize ${DEBUG_OP_WRAPPERS}")
 if(NOT ${TARGET} STREQUAL "winagent")
-    string(APPEND url_flags " -Wl,--wrap,OS_ConnectUnixDomain -Wl,--wrap,send -Wl,--wrap,recv -Wl,--wrap,close -Wl,--wrap,getpid")
+    string(APPEND url_flags " -Wl,--wrap,OS_ConnectUnixDomain -Wl,--wrap,send -Wl,--wrap,recv -Wl,--wrap,close -Wl,--wrap,getpid \
+                             -Wl,--wrap,w_fopen_nofollow_ex -Wl,--wrap,unlink")
 endif()
 list(APPEND shared_tests_flags "${url_flags}")
 

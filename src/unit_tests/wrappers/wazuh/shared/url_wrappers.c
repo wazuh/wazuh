@@ -42,6 +42,25 @@ int __wrap_wurl_request(const char * url,
     return mock();
 }
 
+int __wrap_wurl_get(const char * url, const char * dest, const char * header, const char * data, const long timeout) {
+    check_expected(url);
+    check_expected(dest);
+
+    if (header) {
+        check_expected(header);
+    }
+
+    if (data) {
+        check_expected(data);
+    }
+
+    if (timeout) {
+        check_expected(timeout);
+    }
+
+    return mock();
+}
+
 char* __wrap_wurl_http_get(const char * url, __attribute__((unused)) size_t max_size, long timeout) {
     check_expected(url);
 
