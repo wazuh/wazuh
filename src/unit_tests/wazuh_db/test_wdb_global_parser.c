@@ -508,6 +508,27 @@ void test_wdb_parse_global_insert_agent_id_not_positive(void **state)
                                 "err Invalid JSON data, 'id' must be greater than 0");
 }
 
+void test_wdb_parse_global_insert_agent_id_not_integer(void **state)
+{
+    test_struct_t *data  = (test_struct_t *)*state;
+    char fractional_id[OS_BUFFER_SIZE] = "global insert-agent {\"id\":1.9,\"name\":\"test_name\",\"date_add\":123}";
+    char below_one_id[OS_BUFFER_SIZE] = "global insert-agent {\"id\":0.9,\"name\":\"test_name\",\"date_add\":123}";
+
+    assert_insert_agent_refused(data, fractional_id, "Global DB Invalid agent id when inserting agent: not an integer.",
+                                "err Invalid JSON data, 'id' must be an integer");
+    assert_insert_agent_refused(data, below_one_id, "Global DB Invalid agent id when inserting agent: not an integer.",
+                                "err Invalid JSON data, 'id' must be an integer");
+}
+
+void test_wdb_parse_global_insert_agent_name_empty(void **state)
+{
+    test_struct_t *data  = (test_struct_t *)*state;
+    char query[OS_BUFFER_SIZE] = "global insert-agent {\"id\":1,\"name\":\"\",\"date_add\":123}";
+
+    assert_insert_agent_refused(data, query, "Global DB Invalid agent name when inserting agent: empty.",
+                                "err Invalid JSON data, 'name' must not be empty");
+}
+
 void test_wdb_parse_global_insert_agent_name_too_long(void **state)
 {
     test_struct_t *data  = (test_struct_t *)*state;
@@ -4395,6 +4416,8 @@ int main()
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_invalid_json, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_compliant_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_id_not_positive, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_id_not_integer, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_name_empty, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_name_too_long, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_name_at_limit, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_wdb_parse_global_insert_agent_query_error, test_setup, test_teardown),
