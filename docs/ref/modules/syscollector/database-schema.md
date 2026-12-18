@@ -225,14 +225,16 @@ CREATE TABLE dbsync_ports (
     interface_state TEXT,
     process_pid BIGINT,
     process_name TEXT,
+    port_key TEXT NOT NULL DEFAULT '',
     sync INTEGER DEFAULT 0,
     checksum TEXT,
     version INTEGER NOT NULL DEFAULT 1,
-    PRIMARY KEY (file_inode, network_transport, source_ip, source_port)) WITHOUT ROWID;
+    PRIMARY KEY (file_inode, network_transport, source_ip, source_port, port_key)) WITHOUT ROWID;
 ```
 
 **Key Fields:**
-- Composite primary key: `(file_inode, network_transport, source_ip, source_port)`
+- Composite primary key: `(file_inode, network_transport, source_ip, source_port, port_key)`
+- `port_key` is empty for a socket with an inode (most Linux sockets). Windows and macOS report no inode (`file_inode` is 0), nor does Linux for half-open (`syn_recv`) and orphaned sockets, so there it holds the remote address and port (`destination_ip:destination_port`), and for a socket with no remote end (UDP, listening) also the process ID (`destination_ip:destination_port:process_pid`): each session a server accepts on one port, and each process bound to one address, is its own row. A session held by several processes (inherited, or passed by `launchd`) is one row; a listening or UDP socket held by several processes (forked workers, `launchd` and its service) is one row per process, since the process is what tells sockets on one address apart. For the same reason, a listening or UDP socket opened again by a restarted process is reported as a new row, and the old one as deleted. Sockets in `time_wait` keep an empty `port_key`, as on Linux, where they have no inode either. It is not sent to the manager.
 - Links ports to processes via `process_pid` and `process_name`
 
 ---
