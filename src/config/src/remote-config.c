@@ -11,6 +11,7 @@
 #include "shared.h"
 #include "remote-config.h"
 #include "config.h"
+#include "manager_config/legacy_local_ip.h"
 
 #ifdef WAZUH_UNIT_TESTING
 // Remove STATIC qualifier from tests
@@ -425,21 +426,23 @@ int Read_Remote_JSON(const struct cJSON *remote, void *d1)
         /* The address must be of the listener's family: one the socket cannot use would leave it
          * bound to every interface. 0.0.0.0 on an IPv6 listener asks for exactly that. */
         if (logr->lip != NULL) {
-            const bool lip_is_ipv6 = strchr(logr->lip, ':') != NULL;
             /* The message names the address as it was written, not the expanded form kept in lip */
             const cJSON *written = cJSON_GetObjectItem(legacy, "local_ip");
             const char *lip_written = cJSON_IsString(written) && written->valuestring != NULL ? written->valuestring : logr->lip;
 
-            if (logr->ipv6 && !lip_is_ipv6) {
-                if (strcmp(logr->lip, REMOTED_LEGACY_LOCAL_IP_DEFAULT) == 0) {
-                    os_free(logr->lip);
-                } else {
-                    merror(REMOTED_LOCAL_IP_FAMILY, lip_written, "IPv4", "yes");
-                    return (OS_INVALID);
-                }
-            } else if (!logr->ipv6 && lip_is_ipv6) {
+            /* The verdict is the configuration validator's: both call the same function. */
+            switch (mconf_legacy_local_ip_family(logr->lip, logr->ipv6 != 0)) {
+            case MCONF_LEGACY_LOCAL_IP_EVERY_INTERFACE:
+                os_free(logr->lip);
+                break;
+            case MCONF_LEGACY_LOCAL_IP_IPV4_ON_IPV6_LISTENER:
+                merror(REMOTED_LOCAL_IP_FAMILY, lip_written, "IPv4", "yes");
+                return (OS_INVALID);
+            case MCONF_LEGACY_LOCAL_IP_IPV6_ON_IPV4_LISTENER:
                 merror(REMOTED_LOCAL_IP_FAMILY, lip_written, "IPv6", "no");
                 return (OS_INVALID);
+            case MCONF_LEGACY_LOCAL_IP_MATCHES:
+                break;
             }
         }
         if (logr->lip == NULL && !logr->ipv6) {

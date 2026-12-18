@@ -14,6 +14,7 @@
 #include "defs.h"
 #include "metadata_provider.h"
 #include "jwt/canonicalAgentId.hpp"
+#include "shared_modules/common/vdFeedNotReady.hpp"
 
 #include <flatbuffers/flatbuffers.h>
 #include "json.hpp"
@@ -78,9 +79,10 @@ namespace
 
     // The one 503 told apart from the rest (vdScanLane.cpp): the manager's
     // vulnerability feed is still loading, which every new manager answers for a while.
+    // The text is the manager's own, from the header both sides include.
     bool isFeedNotReadyBody(std::string_view body)
     {
-        return jsonErrorKind(std::string(body)) == "vulnerability feed not ready";
+        return jsonErrorKind(std::string(body)) == VD_FEED_NOT_READY_ERROR;
     }
 
     // Wall-clock time, so stored timestamps stay comparable across restarts.

@@ -7591,7 +7591,11 @@ paths:
         - Cluster
       summary: "Restart nodes"
       description: "Restart all nodes in the cluster or a list of them. This operation is answered while a core daemon is down (no error 1017), so a node can be
-      recovered remotely. Each node hands the action to the manager's control module; when its control
+      recovered remotely. A successful answer means the request was handed over, not that the node was
+      restarted: on a systemd installation the configuration and credentials check runs after the answer,
+      whichever way the request is made, so its refusal is never an API error: the manager keeps running
+      and the reason is in wazuh-manager.log and in the journal of
+      wazuh-manager-service-control@restart.service. Each node hands the action to the manager's control module; when its control
       socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node does it
       itself and logs a WARNING. On a systemd installation it writes a request that systemd hands to the
       service-control helper; a request it cannot make (the action's path unit is not active, or the file
@@ -7647,7 +7651,11 @@ paths:
       summary: "Reload Wazuh manager"
       description: "Restart Wazuh manager daemons in all nodes in the cluster or a list of them, keeping active
       agent connections. This operation is answered while a core daemon is down (no error 1017), so a node can be
-      recovered remotely. Each node hands the action to the manager's control module; when its control
+      recovered remotely. A successful answer means the request was handed over, not that the node was
+      reloaded: on a systemd installation the configuration and credentials check runs after the answer,
+      whichever way the request is made, so its refusal is never an API error: the manager keeps running
+      and the reason is in wazuh-manager.log and in the journal of
+      wazuh-manager-service-control@reload.service. Each node hands the action to the manager's control module; when its control
       socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node does it
       itself and logs a WARNING. On a systemd installation it writes a request that systemd hands to the
       service-control helper; a request it cannot make (the action's path unit is not active, or the file
