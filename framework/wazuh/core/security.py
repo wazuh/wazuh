@@ -28,12 +28,12 @@ def load_spec():
 
 
 def update_security_conf(new_config: dict):
-    """Update dict and write it in the configuration file.
+    """Write the given fields in the configuration file, keeping the rest of its content.
 
     Parameters
     ----------
     new_config : dict
-        Dictionary with the new configuration.
+        Dictionary with the fields to change.
 
     Raises
     ------
@@ -45,10 +45,14 @@ def update_security_conf(new_config: dict):
     if new_config:
         try:
             # Created for the service user and its group only, and brought back to that if it was wider.
-            fd = os.open(SECURITY_CONFIG_PATH, os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC, 0o640)
-            with os.fdopen(fd, 'w+') as f:
+            fd = os.open(SECURITY_CONFIG_PATH, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o640)
+            with os.fdopen(fd, 'r+') as f:
                 os.fchmod(fd, 0o640)
-                yaml.dump(new_config, f)
+                # Fields left out of `new_config` keep the value already in the file.
+                config = (yaml.safe_load(f) or {}) | new_config
+                f.seek(0)
+                f.truncate()
+                yaml.dump(config, f)
         except IOError:
             raise WazuhInternalError(1005)
     else:
