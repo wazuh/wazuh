@@ -32,4 +32,5 @@ class MockFileSystemWrapper : public IFileSystemWrapper
                     directory_size,
                     (const std::filesystem::path& path, std::uintmax_t maxEntries, std::chrono::milliseconds deadline),
                     (const, override));
+        MOCK_METHOD(std::optional<int64_t>, last_write_time, (const std::filesystem::path& path), (const, override));
 };
