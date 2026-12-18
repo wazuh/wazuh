@@ -173,7 +173,7 @@ LIST(APPEND analysisd_names "test_limits")
 LIST(APPEND analysisd_flags "-Wl,--wrap,_minfo -Wl,--wrap,_mwarn")
 
 list(APPEND analysisd_names "test_ossecalert_decoder")
-list(APPEND analysisd_flags "-Wl,--wrap,strdup -Wl,--wrap,free")
+list(APPEND analysisd_flags "${DEBUG_OP_WRAPPERS} -Wl,--wrap,strdup -Wl,--wrap,free")
 
 list(APPEND analysisd_names "test_analysisd_dodiff")
 list(APPEND analysisd_flags "${DEBUG_OP_WRAPPERS}")

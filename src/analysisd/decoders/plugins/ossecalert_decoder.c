@@ -139,6 +139,9 @@ void *OSSECAlert_Decoder_Exec(Eventinfo *lf, OSHash *rules_hash, __attribute__((
     lf->full_log = NULL;
     os_strdup(tmpstr_buffer, lf->full_log);
     lf->log = lf->full_log;
+    /* Predecoder pointers may alias the freed buffer. */
+    lf->program_name = NULL;
+    lf->dec_timestamp = NULL;
 
     /* Rule that generated. */
     lf->generated_rule = rule_pointer;
