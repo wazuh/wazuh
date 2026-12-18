@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-analysisd` parsing the alert agent IP from event locations that do not follow the `(name) ip->location` format. ([#42723](https://github.com/wazuh/wazuh/pull/42723))
 - Fixed the validation of the configuration uploaded through `PUT /manager/configuration` and `PUT /cluster/{node_id}/configuration` so that it matches the configuration the daemons read in more cases. Processing instructions are now rejected. ([#42763](https://github.com/wazuh/wazuh/pull/42763))
 - Fixed `wazuh-analysisd` logtest sessions adding their rules to the rule index of the running ruleset, where they stayed after the session closed. ([#42772](https://github.com/wazuh/wazuh/pull/42772))
+- Fixed OS_Regex matching time not being bounded. A pattern now gives up after 10 million matching steps and does not match.
 
 ### Agent
 
