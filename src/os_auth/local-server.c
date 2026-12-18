@@ -141,12 +141,6 @@ void* run_local_server(__attribute__((unused)) void *arg) {
 
         case 0:
             mdebug2("Empty message from local client.");
-            close(peer);
-            break;
-
-        case OS_MAXLEN:
-            merror("Received message > %i", MAX_DYN_STR);
-            close(peer);
             break;
 
         default:
