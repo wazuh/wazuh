@@ -234,6 +234,16 @@ def build_decoder_json_with_id(name: str, uuid: str, updated: bool = False) -> s
     return json.dumps(payload, separators=(",", ":"))
 
 
+def build_kvdb_json(uuid: str, title: str) -> str:
+    payload = {
+        "id": uuid,
+        "metadata": {"title": title},
+        "enabled": True,
+        "content": {"k": "v"},
+    }
+    return json.dumps(payload, separators=(",", ":"))
+
+
 # ============================================================
 # POLICY HELPERS
 # ============================================================
@@ -483,6 +493,12 @@ def step_impl(context, rtype, space):
 def step_impl(context, uuid, name, space):
     payload = build_decoder_json_with_id(name, uuid)
     context.res_error_msg, context.res_response = request_resource_upsert(space, "decoder", payload)
+
+
+@when('I send a request to upsert a "kvdb" resource with id "{uuid}" titled "{title}" in namespace "{space}"')
+def step_impl(context, uuid, title, space):
+    payload = build_kvdb_json(uuid, title)
+    context.res_error_msg, context.res_response = request_resource_upsert(space, "kvdb", payload)
 
 
 @when('I send a request to create a "decoder" resource with an id containing a control character named "{name}" in namespace "{space}"')

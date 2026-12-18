@@ -216,8 +216,8 @@ The constructor throws `std::invalid_argument` on a null store or validator. Dep
 
 1. Resolve the namespace (`getNamespaceStore`).
 2. Branch by `ResourceType`:
-   - **INTEGRATION** — `integrationFromDocument(…, requireUUID=false)`, `validateIntegration()`, then `updateResourceByUUID` if `existsByUUIDWithType()` else `createResource`.
-   - **KVDB** — `kvdbFromDocument(…, requireUUID=false)` (no validator call), then update by UUID or create, same rule.
+   - **INTEGRATION** — `integrationFromDocument(…, requireUUID=false)`, `validateIntegration()`, then `updateResourceByUUID(uuid, name, …)` if `existsByUUIDWithType()` else `createResource`. A title (`/metadata/title`) that differs from the stored name renames the integration: the store moves its file, its name index entry and the lookups by name to the new title, and refuses a title another integration already has.
+   - **KVDB** — `kvdbFromDocument(…, requireUUID=false)` (no validator call), then update by UUID or create, same rule; a new title renames the KVDB the same way. A decoder that still calls `kvdb_lookup` with the old name no longer builds.
    - **DECODER / FILTER / OUTPUT** — adapt via `adaptDecoder/Filter/Output()`, check the name prefix matches the type, `validateAsset()`, then `updateResourceByName` if `assetExistsByName()` else `createResource`.
 3. On any failure, throw `std::runtime_error`.
 

@@ -213,7 +213,7 @@ TEST(CrudService_Component, UpsertIntegration_Success_EndToEnd)
     EXPECT_CALL(*nsPtr, assetExistsByUUID("5c1df6b6-1458-4b2e-9001-96f67a8b12c8")).Times(1).WillOnce(Return(false));
 
     EXPECT_CALL(*nsPtr, createResource("windows", ResourceType::INTEGRATION, _)).Times(1);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     EXPECT_NO_THROW(stack.service.upsertResource(nsId, ResourceType::INTEGRATION, makeJsonPayload(kIntegrationJson)));
 }
@@ -241,7 +241,7 @@ TEST(CrudService_Component, UpsertIntegration_BuilderErrorIsPropagated)
 
     EXPECT_CALL(*nsPtr, assetExistsByUUID(_)).Times(0);
     EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     try
     {
@@ -275,7 +275,7 @@ TEST(CrudService_Component, UpsertKVDB_Success_EndToEnd)
     EXPECT_CALL(*nsPtr, assetExistsByUUID("82e215c4-988a-4f64-8d15-b98b2fc03a4f")).Times(1).WillOnce(Return(false));
 
     EXPECT_CALL(*nsPtr, createResource("windows_kerberos_status_code_to_code_name", ResourceType::KVDB, _)).Times(1);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     EXPECT_NO_THROW(stack.service.upsertResource(nsId, ResourceType::KVDB, makeJsonPayload(kKVDBJson)));
 }
@@ -391,7 +391,7 @@ TEST(CrudService_Component, UpsertKVDB_ContentNotObject_Throws_NoMutation)
     // No store mutation should happen if schema fails
     EXPECT_CALL(*nsPtr, assetExistsByUUID(_)).Times(0);
     EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     static constexpr const char* kBadKvdbYaml = R"({
       "id": "82e215c4-988a-4f64-8d15-b98b2fc03a4f",
@@ -425,7 +425,7 @@ TEST(CrudService_Component, UpsertKVDB_NonV4UUID_Stored)
     // The identifier is opaque to the engine: a UUIDv5 is stored like any other identifier
     EXPECT_CALL(*nsPtr, assetExistsByUUID("6093809a-6285-5cf8-9284-63bd68f796e9")).WillOnce(Return(false));
     EXPECT_CALL(*nsPtr, createResource(_, ResourceType::KVDB, _)).Times(1);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     static constexpr const char* kV5KvdbUuidYaml = R"({
       "id": "6093809a-6285-5cf8-9284-63bd68f796e9",
@@ -458,7 +458,7 @@ TEST(CrudService_Component, UpsertIntegration_InvalidCategory_Throws_NoValidator
 
     EXPECT_CALL(*nsPtr, assetExistsByUUID(_)).Times(0);
     EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     static constexpr const char* kBadCategoryIntegrationYaml = R"({
       "id": "5c1df6b6-1458-4b2e-9001-96f67a8b12c8",
@@ -496,7 +496,7 @@ TEST(CrudService_Component, UpsertIntegration_EmptyDecoderUUID_Throws_NoValidato
 
     EXPECT_CALL(*nsPtr, assetExistsByUUID(_)).Times(0);
     EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     static constexpr const char* kEmptyDecoderUuidIntegrationYaml = R"({
       "id": "5c1df6b6-1458-4b2e-9001-96f67a8b12c8",
@@ -534,7 +534,7 @@ TEST(CrudService_Component, UpsertIntegration_EmptyKVDBUUID_Throws_NoValidator_N
 
     EXPECT_CALL(*nsPtr, assetExistsByUUID(_)).Times(0);
     EXPECT_CALL(*nsPtr, createResource(_, _, _)).Times(0);
-    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _)).Times(0);
+    EXPECT_CALL(*nsPtr, updateResourceByUUID(_, _, _)).Times(0);
 
     static constexpr const char* kEmptyKvdbUuidIntegrationYaml = R"({
       "id": "5c1df6b6-1458-4b2e-9001-96f67a8b12c8",
