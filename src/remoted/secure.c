@@ -617,7 +617,8 @@ STATIC void HandleSecureMessage(const message_t *message, int *wdb_sock) {
                 retval = sendto(logr.udp_sock, msg, msg_size, MSG_DONTWAIT, (struct sockaddr *)&message->addr, logr.peer_size) == msg_size ? 0 : -1;
             } else {
                 // Queued for the event loop, which sends it without blocking, like the other messages to the
-                // peer. The reply is best effort: if the queue is full it is dropped and the connection is kept.
+                // peer. The reply is best effort: if another message is still pending it is dropped, and the
+                // connection is kept.
                 retval = nb_queue_nowait(&netbuffer_send, message->sock, msg, (size_t)msg_size);
             }
 
