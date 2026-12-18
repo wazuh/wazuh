@@ -1602,7 +1602,7 @@ A value that does not start with `$` is not a reference, and a value that starts
 
 The escapes above are written as the engine reads them. A YAML plain or single-quoted scalar keeps the backslash as it is (`group.name: $obj.Group\(s\)`); in a YAML double-quoted string and in JSON the backslash itself must be doubled (`"$obj.Group\\(s\\)"`).
 
-The target of an operation (the field on the left) is not a reference and does not use these escapes: there, a dot separates levels, `\.` is a dot inside a field name, `\\` is a backslash, and every other character is taken as it is (`_tmp.Group(s): $obj.Group\(s\)`).
+The target of an operation (the field on the left) is not a reference and does not use these escapes: there, a dot separates levels, `\.` is a dot inside a field name and `\\` is a backslash; parentheses, brackets, commas and the other characters need no escape (`_tmp.Group(s): $obj.Group\(s\)`). A backslash before any other character is not supported in a target.
 
 #### Parsing rules
 When using a helper function in a map or check operation:
