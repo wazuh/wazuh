@@ -325,6 +325,50 @@ TEST_F(OrchestratorTest, TheSameRequestTwiceCreatesTheTaskOnce)
     EXPECT_EQ(m_store->takePendingAgentTasks("005", 10).size(), 1U);
 }
 
+TEST_F(OrchestratorTest, TwoDifferentRequestsInTheSameSecondCreateTwoTasks)
+{
+    // request_time is whole seconds; a second request for another WPK must not be merged into the
+    // first one's row and still be reported as created.
+    m_dir.writeFile("first.wpk", CONTENT);
+    m_dir.writeFile("second.wpk", CONTENT);
+    m_hostOps.agentRows[1] = ubuntuRow();
+
+    UpgradeCustomRequest request;
+    request.requestTime = REQUEST_TIME;
+    request.agentIds = {1};
+
+    request.filePath = m_dir.path() + "first.wpk";
+    ASSERT_EQ(m_orchestrator->process(request, permissive(), m_stop).front().error, UpgradeError::Success);
+    request.filePath = m_dir.path() + "second.wpk";
+    ASSERT_EQ(m_orchestrator->process(request, permissive(), m_stop).front().error, UpgradeError::Success);
+
+    const auto tasks {m_store->takePendingAgentTasks("001", 10)};
+    ASSERT_EQ(tasks.size(), 2U);
+    EXPECT_NE(tasks[0].taskId, tasks[1].taskId);
+    EXPECT_NE(tasks[0].payload, tasks[1].payload);
+}
+
+TEST_F(OrchestratorTest, TheSameWpkWithAnotherInstallerInTheSameSecondCreatesTwoTasks)
+{
+    // Only the installer tells these two requests apart.
+    m_dir.writeFile("custom.wpk", CONTENT);
+    m_hostOps.agentRows[1] = ubuntuRow();
+
+    UpgradeCustomRequest request;
+    request.requestTime = REQUEST_TIME;
+    request.agentIds = {1};
+    request.filePath = m_dir.path() + "custom.wpk";
+
+    request.installer = "first.sh";
+    ASSERT_EQ(m_orchestrator->process(request, permissive(), m_stop).front().error, UpgradeError::Success);
+    request.installer = "second.sh";
+    ASSERT_EQ(m_orchestrator->process(request, permissive(), m_stop).front().error, UpgradeError::Success);
+
+    const auto tasks {m_store->takePendingAgentTasks("001", 10)};
+    ASSERT_EQ(tasks.size(), 2U);
+    EXPECT_NE(tasks[0].taskId, tasks[1].taskId);
+}
+
 // ---- per-agent verdicts --------------------------------------------------------------------------
 
 TEST_F(OrchestratorTest, OneAgentsFailureDoesNotAffectTheOthers)

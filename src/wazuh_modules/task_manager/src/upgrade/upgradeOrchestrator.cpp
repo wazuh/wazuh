@@ -370,10 +370,16 @@ namespace task_manager::upgrade
             const auto agentId {formatAgentId(candidate.agentId)};
 
             AgentTask row;
-            // No source_id, matching the retired producer exactly: the id is derived from the four
-            // remaining fields, and request_time is what makes every cluster node derive the SAME
-            // one for the same request.
-            row.taskId = taskId::forAgentTask({}, agentId, REMOTE_UPGRADE_TASK_TYPE, createTime);
+            // request_time is what makes every cluster node derive the SAME id for the same request.
+            // What the request asks for goes in as source_id: request_time is whole seconds, and two
+            // different upgrades of one agent in the same second must not collapse into one row (a
+            // duplicate id is stored as success). wpk_sha1 stays out because a custom file is hashed
+            // on each node's own disk.
+            row.taskId =
+                taskId::forAgentTask(candidate.wpkFile + ':' + candidate.installer + ':' + candidate.wpkVersion,
+                                     agentId,
+                                     REMOTE_UPGRADE_TASK_TYPE,
+                                     createTime);
             row.agentId = agentId;
             row.taskType = REMOTE_UPGRADE_TASK_TYPE;
             row.createTime = createTime;
