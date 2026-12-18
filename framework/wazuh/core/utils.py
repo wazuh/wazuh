@@ -352,7 +352,7 @@ def sort_array(array: list, sort_by: list = None, sort_ascending: bool = True,
                 items_with_missing_keys = list()
                 copy_array = deepcopy(array)
                 for item in array:
-                    set(sort_by) & set(item.keys()) and items_with_missing_keys.append(
+                    any(item.get(a) is None for a in sort_by) and items_with_missing_keys.append(
                         copy_array.pop(copy_array.index(item)))
 
                 sorted_array = sorted(copy_array, key=lambda o: tuple(
