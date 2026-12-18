@@ -729,6 +729,8 @@ void test_nb_queue_nowait_ok(void ** state) {
     will_return(__wrap_wnet_order, 0b00110001001100100011001100110100); //1234
 
     expect_function_call(__wrap_pthread_mutex_lock);
+    expect_memory(__wrap_bqueue_used, queue, (bqueue_t *)send_netbuffer.buffers[sock].bqueue, sizeof(bqueue_t *));
+    will_return(__wrap_bqueue_used, 0);
     expect_push(&send_netbuffer, "4321#pong", 9, 0);
 
     expect_memory(__wrap_bqueue_used, queue, (bqueue_t *)send_netbuffer.buffers[sock].bqueue, sizeof(bqueue_t *));
@@ -744,25 +746,22 @@ void test_nb_queue_nowait_ok(void ** state) {
     assert_int_equal(nb_queue_nowait(&send_netbuffer, sock, "#pong", 5), 0);
 }
 
-// Queued behind other data: the socket is already watched for writability.
-void test_nb_queue_nowait_ok_not_first(void ** state) {
+// Something is already queued: the reply is dropped, so a connection holds at most one pending reply.
+void test_nb_queue_nowait_pending(void ** state) {
     (void)state;
 
     expect_value(__wrap_wnet_order, value, 5);
     will_return(__wrap_wnet_order, 0b00110001001100100011001100110100); //1234
 
     expect_function_call(__wrap_pthread_mutex_lock);
-    expect_push(&send_netbuffer, "4321#pong", 9, 0);
-
     expect_memory(__wrap_bqueue_used, queue, (bqueue_t *)send_netbuffer.buffers[sock].bqueue, sizeof(bqueue_t *));
-    will_return(__wrap_bqueue_used, 18);
-
+    will_return(__wrap_bqueue_used, 9);
     expect_function_call(__wrap_pthread_mutex_unlock);
 
-    assert_int_equal(nb_queue_nowait(&send_netbuffer, sock, "#pong", 5), 0);
+    assert_int_equal(nb_queue_nowait(&send_netbuffer, sock, "#pong", 5), -1);
 }
 
-// A full buffer is reported at once: no sleep, no retry, no discarded counter, no warning.
+// A reply that does not fit is reported at once: no sleep, no retry, no discarded counter, no warning.
 void test_nb_queue_nowait_full(void ** state) {
     (void)state;
 
@@ -770,6 +769,8 @@ void test_nb_queue_nowait_full(void ** state) {
     will_return(__wrap_wnet_order, 0b00110001001100100011001100110100); //1234
 
     expect_function_call(__wrap_pthread_mutex_lock);
+    expect_memory(__wrap_bqueue_used, queue, (bqueue_t *)send_netbuffer.buffers[sock].bqueue, sizeof(bqueue_t *));
+    will_return(__wrap_bqueue_used, 0);
     expect_push(&send_netbuffer, "4321#pong", 9, -1);
     expect_function_call(__wrap_pthread_mutex_unlock);
 
@@ -833,7 +834,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_nb_unassociated_seq_open_associate_twice_close, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_unassociated_seq_associate_after_close, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_queue_nowait_ok, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_nb_queue_nowait_ok_not_first, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_nb_queue_nowait_pending, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_queue_nowait_full, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_queue_nowait_not_open, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_queue_nowait_out_of_range, test_setup, test_teardown),
