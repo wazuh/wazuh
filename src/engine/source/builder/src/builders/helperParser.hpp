@@ -310,6 +310,33 @@ inline parsec::Parser<HelperToken> getHelperParser(bool eof = false)
 
         // Skip whitespace
         auto next = pos + 1;
+/**
+ * @brief Parser that succeeds only at the end of the input
+ *
+ * @param allowTrailingSpaces if true, whitespace left before the end is skipped; any other character fails
+ * @return parsec::Parser<std::string> Fails with the position of the first unexpected character
+ */
+inline parsec::Parser<std::string> getEndOfInputParser(bool allowTrailingSpaces)
+{
+    return [allowTrailingSpaces](auto sv, auto pos) -> parsec::Result<std::string>
+    {
+        if (allowTrailingSpaces)
+        {
+            while (pos < sv.size() && std::isspace(static_cast<unsigned char>(sv[pos])))
+            {
+                ++pos;
+            }
+        }
+
+        if (pos < sv.size())
+        {
+            return parsec::makeError<std::string>("End of string expected", pos);
+        }
+
+        return parsec::makeSuccess<std::string>({}, pos);
+    };
+}
+
         while (next < sv.size() && std::isspace(sv[next]))
         {
             ++next;
@@ -402,20 +429,10 @@ inline parsec::Parser<HelperToken> getHelperParser(bool eof = false)
         return oneOrMoreArgsParser(sv, pos);
     };
 
-    parsec::Parser<std::string> eofParser = [](auto sv, auto pos) -> parsec::Result<std::string>
-    {
-        if (pos < sv.size())
-        {
-            return parsec::makeError<std::string>("End of string expected", pos);
-        }
-
-        return parsec::makeSuccess<std::string>({}, pos);
-    };
-
     auto helperParser = nameParser & argsParser;
     if (eof)
     {
-        helperParser = helperParser << eofParser;
+        helperParser = helperParser << getEndOfInputParser(false);
     }
 
     auto finalParser = parsec::fmap<HelperToken, std::tuple<std::string, parsec::Values<builders::OpArg>>>(
