@@ -168,8 +168,7 @@ int main(int argc, char **argv)
 #endif
 
     if (cmdimport) {
-        k_import(cmdimport);
-        exit(0);
+        exit(k_import(cmdimport) ? 0 : 1);
     }
 
     /* Little shell */
