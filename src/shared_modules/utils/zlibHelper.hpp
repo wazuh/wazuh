@@ -242,7 +242,8 @@ namespace Utils
                 // outputDir with a trailing separator instead - except when the entry resolves
                 // to outputDir itself, which has no trailing separator to match.
                 const auto outputFilepath {(outputDir / std::string(filename)).lexically_normal()};
-                if (outputFilepath != outputDir && !Utils::startsWith(outputFilepath, outputDir / ""))
+                if (outputFilepath != outputDir &&
+                    !Utils::startsWith(outputFilepath.string(), (outputDir / "").string()))
                 {
                     throw std::runtime_error {"A potentially insecure path was found: " + outputFilepath.string()};
                 }
