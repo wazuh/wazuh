@@ -15,9 +15,14 @@
 
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <mutex>
+#include <poll.h>
 #include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <system_error>
 #include <thread>
 #include <unistd.h>
@@ -234,6 +239,183 @@ namespace wazuh::uds_http::test
         }
         head += "Content-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n";
         return head + body;
+    }
+
+    /// Why a deadline read stopped.
+    enum class ReadEnd
+    {
+        Eof,     ///< recv() returned 0: the server closed its side after everything was drained.
+        Timeout, ///< The absolute deadline passed first.
+        Error    ///< poll() or recv() failed; see DeadlineRead::error.
+    };
+
+    /// Everything a deadline read collected, and why it stopped.
+    struct DeadlineRead
+    {
+        std::string bytes;
+        ReadEnd end {ReadEnd::Error};
+        int error {0}; ///< errno of the failing call when end == ReadEnd::Error.
+    };
+
+    /**
+     * @brief A Unix stream client on a raw descriptor, closed on destruction.
+     *
+     * Only readUntilEof() is bounded by a deadline; writeAll() uses a blocking send(), which can block
+     * and has no deadline of its own.
+     *
+     * Unlike sendRaw() it keeps the three steps apart (connect, write, read) so a test can connect
+     * and read WITHOUT writing, and it reports how the read ended instead of folding a timeout into
+     * an EOF.
+     */
+    class UnixClient
+    {
+    public:
+        UnixClient() = default;
+        UnixClient(const UnixClient&) = delete;
+        UnixClient& operator=(const UnixClient&) = delete;
+
+        ~UnixClient()
+        {
+            close();
+        }
+
+        /// Connects to @p socketPath; false (with errno preserved) on any failure.
+        bool connect(const std::string& socketPath)
+        {
+            close();
+            sockaddr_un address {};
+            address.sun_family = AF_UNIX;
+            if (socketPath.size() >= sizeof(address.sun_path))
+            {
+                errno = ENAMETOOLONG;
+                return false;
+            }
+            std::memcpy(address.sun_path, socketPath.c_str(), socketPath.size() + 1);
+
+            m_fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+            if (m_fd < 0)
+            {
+                return false;
+            }
+            if (::connect(m_fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0)
+            {
+                close();
+                return false;
+            }
+            return true;
+        }
+
+        /// Writes every byte of @p bytes, retrying short writes and EINTR. Never raises SIGPIPE. send() may block
+        /// and there is no deadline.
+        bool writeAll(const std::string& bytes)
+        {
+            std::size_t sent {0};
+            while (sent < bytes.size())
+            {
+                const auto n = ::send(m_fd, bytes.data() + sent, bytes.size() - sent, MSG_NOSIGNAL);
+                if (n < 0)
+                {
+                    if (errno == EINTR)
+                    {
+                        continue;
+                    }
+                    return false;
+                }
+                sent += static_cast<std::size_t>(n);
+            }
+            return true;
+        }
+
+        /**
+         * @brief Reads until recv() returns 0, the absolute deadline passes, or a call fails.
+         *
+         * The deadline is taken once on the monotonic clock and the remaining time is recomputed on
+         * every turn, EINTR included, so an interrupted poll never extends the wait. POLLHUP does
+         * not end the read on its own: recv() is called until it returns 0, so bytes queued before
+         * the hang-up are never lost.
+         */
+        DeadlineRead readUntilEof(std::chrono::milliseconds timeout)
+        {
+            DeadlineRead result;
+            const auto deadline = std::chrono::steady_clock::now() + timeout;
+            std::array<char, 4096> buffer {};
+
+            for (;;)
+            {
+                const auto remaining =
+                    std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
+                if (remaining.count() <= 0)
+                {
+                    result.end = ReadEnd::Timeout;
+                    return result;
+                }
+
+                pollfd entry {m_fd, POLLIN, 0};
+                const auto ready = ::poll(&entry, 1, static_cast<int>(remaining.count()));
+                if (ready < 0)
+                {
+                    if (errno == EINTR)
+                    {
+                        continue;
+                    }
+                    result.end = ReadEnd::Error;
+                    result.error = errno;
+                    return result;
+                }
+                if (ready == 0)
+                {
+                    continue; // the next turn sees the deadline passed
+                }
+
+                const auto n = ::recv(m_fd, buffer.data(), buffer.size(), MSG_DONTWAIT);
+                if (n > 0)
+                {
+                    result.bytes.append(buffer.data(), static_cast<std::size_t>(n));
+                    continue;
+                }
+                if (n == 0)
+                {
+                    result.end = ReadEnd::Eof;
+                    return result;
+                }
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+                {
+                    continue;
+                }
+                result.end = ReadEnd::Error;
+                result.error = errno;
+                return result;
+            }
+        }
+
+        void close() noexcept
+        {
+            if (m_fd >= 0)
+            {
+                ::close(m_fd);
+                m_fd = -1;
+            }
+        }
+
+    private:
+        int m_fd {-1};
+    };
+
+    /// Connects, writes @p bytes (nothing when empty) and reads to EOF under one deadline.
+    inline DeadlineRead roundTrip(const std::string& socketPath,
+                                  const std::string& bytes,
+                                  std::chrono::milliseconds timeout = std::chrono::seconds {10})
+    {
+        UnixClient client;
+        if (!client.connect(socketPath))
+        {
+            return DeadlineRead {{}, ReadEnd::Error, errno};
+        }
+        if (!bytes.empty() && !client.writeAll(bytes))
+        {
+            return DeadlineRead {{}, ReadEnd::Error, errno};
+        }
+        return client.readUntilEof(timeout);
     }
 
 } // namespace wazuh::uds_http::test

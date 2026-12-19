@@ -15,7 +15,9 @@ include_directories(${SRC_FOLDER}/external/googletest/googlemock/include/)
 
 link_directories(${SRC_FOLDER}/external/googletest/lib/)
 
-file(GLOB UNIT_SRC_FILES ${CMAKE_CURRENT_LIST_DIR}/unit/*.cpp)
+# CONFIGURE_DEPENDS: a test file added or removed is picked up by the next build, without a manual
+# configure step (an existing build tree would otherwise keep compiling the old list).
+file(GLOB UNIT_SRC_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/unit/*.cpp)
 
 add_executable(uds_http_server_utest ${UNIT_SRC_FILES})
 
