@@ -119,7 +119,10 @@ space '<space>' by the shutdown: <error>`; the commit is rejected and rolled bac
 
 One `IocTypeSink` per IOC type. It stages into a KVDB named `iocsync_<type>_staging`, writes each
 document under its lower-cased `document.name`, and on commit hot-swaps it onto the live database,
-creating that database first if it does not exist.
+creating that database first if it does not exist. A repeated name is appended to an array by
+`ioc::kvdb::details::updateValueInDB()`, which reads the previous value with
+`IKVDBManager::getForLoad()`, so a download does not fill the shared block cache with blocks only
+the load reads.
 
 The staging name is fixed per type: two cycles of a type never run at once, and a fixed name is one
 the next session can still find and remove after a crash. Pages are only `Accepted` — a partial
@@ -157,7 +160,9 @@ cmcontent/
 ├── src/                        # One .cpp per header
 └── test/
     ├── mocks/cmcontent/fakeContentTopic.hpp   # FakeTopicRegistry
-    └── src/unit/                              # One test per component
+    └── src/
+        ├── unit/                              # One test per component
+        └── component/iocTypeSink_load_test.cpp # IocTypeSink over a real KVDBManager
 ```
 
 ## CMake Targets
@@ -167,6 +172,7 @@ cmcontent/
 | `cmcontent_cmcontent` | STATIC | `cmcontent::cmcontent` | `base`, `cmcrud::icmcrud`, `router::irouter`, `iockvdb::ikvdb`, `content_manager` |
 | `cmcontent_mocks` | INTERFACE | `cmcontent::mocks` | `GTest::gmock`, `cmcontent::cmcontent` |
 | `cmcontent_utest` | Executable | — | `cmcontent::cmcontent`, `iockvdb::mocks`, `cmcrud::mocks`, `router::mocks`, GTest |
+| `cmcontent_ctest` | Executable | — | `cmcontent::cmcontent`, `iockvdb::kvdb`, `store::mocks`, `rocksdb`, GTest |
 
 ## Testing
 
@@ -182,6 +188,13 @@ cmcontent/
   hot-swap, rollback, abort, leftover staging cleanup, an unregistered staging handle.
 - **engineTokenStore** — delegation, clear as an empty token, failures reported by value, callback
   exceptions contained.
+
+`cmcontent_ctest` (`iocTypeSink_load_test.cpp`) runs a full reload of an `IocTypeSink` over a real
+`KVDBManager` (8 MiB block cache, temporary directory, mocked store): the pages deliver 60 000
+unique `url_domain` documents of ~400 B (enough for the first memtable to be on disk) and then 1 000
+repeated keys. Right after the commit no data block is cached; then the repeated keys are served as
+2-element arrays, a sample of early unique keys is served as objects, and those `get()` reads do
+fill the cache.
 
 ## Consumers
 

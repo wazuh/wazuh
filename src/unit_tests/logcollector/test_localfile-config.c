@@ -1470,6 +1470,63 @@ void test_Read_Localfile_reserved_label_last(void ** state) {
     free_test_nodes(nodes);
 }
 
+static void read_localfile_future(const char * future, const char * max_size, int exp_future, long exp_limit,
+                                  const char * warning) {
+    const char * const pairs_none[] = {"location", "/var/log/test.log", "log_format", "syslog", NULL};
+    const char * const pairs_set[] = {"location", "/var/log/test.log", "log_format", "syslog",
+                                      "only-future-events", "", NULL};
+    xml_node ** nodes = build_test_nodes(future ? pairs_set : pairs_none);
+    logreader_config config = { .agent_cfg = 0, .accept_remote = 0 };
+
+    if (future) {
+        os_free(nodes[2]->content);
+        os_strdup(future, nodes[2]->content);
+        if (max_size) {
+            set_test_node_attribute(nodes[2], "max-size", max_size);
+        }
+    }
+
+    if (warning) {
+        expect_string(__wrap__mwarn, formatted_msg, warning);
+    }
+
+    assert_int_equal(Read_Localfile(nodes, &config, NULL), 0);
+    assert_int_equal(config.config[0].future, exp_future);
+    assert_int_equal(config.config[0].diff_max_size, exp_limit);
+
+    Free_Localfile(&config);
+    free_test_node_attributes(nodes);
+    free_test_nodes(nodes);
+}
+
+void test_Read_Localfile_future_missing_default_limit(void ** state) {
+    read_localfile_future(NULL, NULL, 1, DIFF_DEFAULT_SIZE, NULL);
+}
+
+void test_Read_Localfile_future_yes_default_limit(void ** state) {
+    read_localfile_future("yes", NULL, 1, DIFF_DEFAULT_SIZE, NULL);
+}
+
+void test_Read_Localfile_future_no_default_limit(void ** state) {
+    read_localfile_future("no", NULL, 0, DIFF_DEFAULT_SIZE, NULL);
+}
+
+void test_Read_Localfile_future_max_size_attr(void ** state) {
+    read_localfile_future("yes", "1MB", 1, 1024 * 1024, NULL);
+}
+
+void test_Read_Localfile_future_max_size_zero_keeps_default(void ** state) {
+    read_localfile_future("no", "0", 0, DIFF_DEFAULT_SIZE,
+                          "(8000): Invalid value '0' for attribute 'max-size' in 'only-future-events' option. "
+                          "Default value will be used.");
+}
+
+void test_Read_Localfile_future_max_size_over_max_keeps_default(void ** state) {
+    read_localfile_future("no", "3G", 0, DIFF_DEFAULT_SIZE,
+                          "(8000): Invalid value '3G' for attribute 'max-size' in 'only-future-events' option. "
+                          "Default value will be used.");
+}
+
 /* main */
 
 int main(void) {
@@ -1584,6 +1641,12 @@ int main(void) {
         cmocka_unit_test(test_Read_Localfile_remote_accepted_undefined_target),
         cmocka_unit_test(test_Read_Localfile_reserved_label_skipped),
         cmocka_unit_test(test_Read_Localfile_reserved_label_last),
+        cmocka_unit_test(test_Read_Localfile_future_missing_default_limit),
+        cmocka_unit_test(test_Read_Localfile_future_yes_default_limit),
+        cmocka_unit_test(test_Read_Localfile_future_no_default_limit),
+        cmocka_unit_test(test_Read_Localfile_future_max_size_attr),
+        cmocka_unit_test(test_Read_Localfile_future_max_size_zero_keeps_default),
+        cmocka_unit_test(test_Read_Localfile_future_max_size_over_max_keeps_default),
 
     };
     return cmocka_run_group_tests(tests, setup_group, teardown_group);

@@ -127,9 +127,9 @@ namespace task_manager::execution
 
         /// @brief Ask every worker to finish its current task and exit, then join them.
         ///
-        /// Rows still in flight stay `claimed` on purpose: the next boot's startup sweep reclaims
-        /// them, and every handler is idempotent. Forcing them back to pending here would race the
-        /// handler that is still returning.
+        /// A handler that returns because of the stop has its outcome recorded like any other. Rows
+        /// claimed but not yet started stay `claimed` on purpose: the next boot's startup sweep
+        /// reclaims them, and every handler is idempotent.
         void stop();
 
         /// @brief Tell the pool that `taskType` may have work due right now.

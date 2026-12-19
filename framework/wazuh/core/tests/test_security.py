@@ -246,3 +246,26 @@ def test_is_valid_security_rule(rule, expected):
     from wazuh.core.security import is_valid_security_rule
 
     assert is_valid_security_rule(rule) is expected
+
+
+@pytest.mark.parametrize('existing_mode', [None, 0o644])
+def test_update_security_conf_file_mode(tmp_path, existing_mode):
+    """The security configuration is written 0640 whatever the umask, and brought back to it if it was wider."""
+    from wazuh.core import security as core_security
+
+    conf_path = tmp_path / 'security.yaml'
+    if existing_mode is not None:
+        conf_path.write_text('rbac_mode: black\n')
+        conf_path.chmod(existing_mode)
+
+    previous_umask = os.umask(0o022)
+    try:
+        with patch('wazuh.core.security.SECURITY_CONFIG_PATH', str(conf_path)), \
+                patch('wazuh.core.security.change_keypair'), \
+                patch('wazuh.core.security.TokenManager'):
+            core_security.update_security_conf({'rbac_mode': 'white'})
+    finally:
+        os.umask(previous_umask)
+
+    assert conf_path.stat().st_mode & 0o777 == 0o640
+    assert yaml.safe_load(conf_path.read_text()) == {'rbac_mode': 'white'}

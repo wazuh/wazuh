@@ -276,8 +276,22 @@ Notes:
 - An agent of one address family never matches an entry of the other.
 - An IPv6 zone id is ignored on both sides: a peer reported as `fe80::1%eth0` matches an entry written
   as `fe80::1`, and vice versa. The zone names a local interface, not the address being compared.
-- A line whose `ip` column is not a valid address or range is **skipped**, with a warning naming the
-  line number, and that agent is then treated as unknown. The rest of the file still loads.
+- A line whose `ip` column is not a valid address or range is **skipped** by the HTTPS listener, with a
+  warning naming the line number, and that agent is then treated as unknown. The rest of the file still
+  loads. The legacy key loader, which serves the legacy channel, `wazuh-manager-authd` and
+  `wazuh-manager-modulesd`, does the same with a line whose address it does not accept (an IPv6 address
+  with a zone id included): it logs
+  `WARNING: … client.keys line <n>: the address '<value>' registered for agent '<id>' is not a valid address or range; the agent is ignored until it is fixed.`,
+  leaves that agent out and loads every other one. The agent stays registered meanwhile: the line is
+  kept when `wazuh-manager-authd` rewrites the file (moved to its end), the agent keeps its row in the
+  manager's database, and neither its id nor its name is given to another agent (an insertion that
+  asks for either is refused as a duplicate). It can be deleted like any other agent
+  (`DELETE /agents`), which also removes its line. To fix it instead, **stop the manager on the master**, correct the
+  line and start the manager again: `wazuh-manager-authd` rewrites `client.keys` from memory, so a
+  correction made while it runs is lost. `client.keys` is replicated by the cluster, so the workers
+  follow. An agent that was refused for longer than its retry window may need a restart to connect
+  again. Enrollment and the
+  Server API refuse such an address, so only a hand-edited or restored file carries one.
 - The peer address is **not** part of the token. A NAT rewrite between agent and manager therefore
   does not invalidate it; the address gates authorization on top of authentication, it is not part
   of it.
@@ -376,6 +390,27 @@ that lands on such a worker right after enrolling (for example behind a round-ro
 recovers on its own once the key has arrived — by retrying, or, where it took the answer for the loss
 of its identity, by enrolling again; nothing has to be done on the manager.
 
+The same delay applies to every other change of `client.keys`, because a worker authenticates with
+its own copy of the file and that copy follows the master's by one integrity sync (normally 5 to 20
+seconds, longer while a sync is slow or the master is unreachable):
+
+- **After a re-enrollment** (the agent keeps its id and gets a new key) a worker that has not
+  received the file yet still holds the previous key. It answers `invalid_signature` to a token
+  signed with the new key, and would still accept one signed with the previous key. The agent keeps
+  its identity on `invalid_signature`: it logs the refusal
+  (`the manager refused this request's credential (401, invalid_signature); keeping the current
+  identity and retrying`), keeps the batch and sends it again on its next attempt, which succeeds as
+  soon as the worker has the new key. No event is lost and the agent does not enroll again. The
+  class is the same one a wrong key gets for good, so one such line right after a re-enrollment is
+  expected, and a line that keeps repeating for longer than a sync takes is not.
+- **After a removal** (the agent is deleted, or its entry disabled, on the master) a worker keeps
+  accepting that agent's token until the file arrives, and answers `unknown_agent` from then on. To
+  confirm that an agent is cut off on every node, check that its entry is gone from `client.keys`
+  on each worker once the sync has run.
+
+Both intervals end on their own with the next integrity sync; they are not shortened by restarting
+`wazuh-manager-remoted`, which reads the same local file.
+
 Everything below the `401` rows keeps a numeric `code` equal to the HTTP status.
 
 | Condition                                                                                                                                                                               | HTTP  | `error` message                             |
@@ -405,7 +440,10 @@ closed. The `429` bodies of the rate-limited routes are documented with each rou
 Before forwarding, remoted checks only the literal `H ` prefix and the 8 KiB limit on the
 following bytes before the first LF (or end of body). It does not parse JSON. A missing prefix or
 oversized slice returns `400 Invalid event batch` locally. Otherwise remoted forwards the decoded
-body unchanged, with `X-Wazuh-Agent-Id` set from the verified JWT identity.
+body unchanged, with `X-Wazuh-Agent-Id` set from the verified JWT identity and
+`X-Wazuh-Agent-Metadata` carrying the agent's name and groups as the manager holds them. The engine
+uses those for `wazuh.agent.name` and `wazuh.agent.groups` of the events, not the ones in the `H`
+line: see [which fields the manager vouches for](event-protocol.md#which-fields-the-manager-vouches-for).
 
 The engine validates the H-line JSON and identity before enqueueing. Each step of
 `/wazuh/agent/id` must appear exactly once, and the string id must equal the trusted carrier
@@ -653,6 +691,7 @@ the throttled log line can only sample:
 | Deferred-work slots exhausted | `remoted.max_deferred_requests` | `remoted.forwarder.deferred.rejected.total` (+ `deferred.inflight` vs `deferred.capacity`) |
 | Closed connection(s) that did not complete the TLS handshake in time | `remoted.http_read_timeout` — usually a client holding connection slots without speaking TLS, not a setting to raise | `remoted.server.handshake.timeouts.total` (+ `connections.handshaking`) |
 | Refused connection(s): too many TLS handshakes in progress from one address | `remoted.max_handshakes_per_source` | `remoted.server.handshake.rejected_per_source.total` |
+| Closed connection(s) that had not authenticated for over a second, to make room for new ones | `remoted.max_parallel_connections`, `remoted.max_handshakes_per_source` — usually clients holding connections without sending a valid request, not a setting to raise | `remoted.server.connections.evicted_unauthenticated.total`, `remoted.server.handshake.evicted_per_source.total` (+ `connections.unauthenticated`) |
 | Downstream call to the `<service>` failed (`connect_timeout` / `write_timeout` / `response_timeout`) | `remoted.downstream_connect_timeout`, `_write_timeout`, `_response_timeout` (on `/stateful`, `remoted.downstream_stateful_response_timeout`) | `remoted.forwarder.error.connect_timeout` / `.write_timeout` / `.response_timeout` |
 | Downstream call to the `<service>` failed (`response_too_large`) | `remoted.downstream_max_response_body_size` | `remoted.forwarder.error.response_too_large` |
 | Tokens outside the accepted time window (agent clock drift) | `remoted.jwt_max_age`, `remoted.jwt_clock_skew` | `remoted.auth.reject.clock_skew` |
@@ -669,8 +708,9 @@ Two more, about a registered address that no longer matches:
   90-second window as everything above.
 - **`client.keys line N: the address '<value>' registered for agent M is not a valid address or
   range`** (WARNING) means that line was skipped, so that agent is now treated as unknown. Fix the
-  column or re-enroll the agent. Not throttled: logged once per offending line each time
-  `client.keys` is (re)loaded.
+  column, or delete the agent and enroll it again: while the line is there its id and its name stay taken. Not throttled: logged once per offending line each time
+  `client.keys` is (re)loaded. The legacy key loader logs its own line for an address it does not
+  accept (see [the `ip` column rules](#registered-address-ip-column)).
 
 Seven more that are not about tuning:
 
@@ -1382,6 +1422,7 @@ agent. It is handed out exactly once per enrollment; each successful re-enrollme
 | `authd` refused a caller-supplied key or id (9019/9020) | `400` | unreachable from `/enroll` (self-enrollment never sends a key or an id); mapped for completeness |
 | Any other `authd` error code | `500` | Passed through with `authd`'s own code and message. |
 | `authd` `max_agents` reached (9013) | `503` | Server-wide capacity condition, not a rate limit — that one is the `429` row below. |
+| `authd` has no agent ID left (9033) | `503` | The id counter is at its maximum; ids are never reused, so removing agents does not clear it. |
 | Endpoint rate limit exceeded | `429` | `{"error":{"code":0,"message":"Enrollment is rate limited on this manager, retry later"}}`. Decided by remoted after the credential check and before `authd` is contacted, from the bucket of what the request proved: a verified password or enrollment token with uses left is charged after its body and version checks; anything else (a re-enrollment, no credential, a token the replica counts as exhausted) is charged right after the credential check, before the body is decoded. Carries `Retry-After` in whole seconds. Each ceiling is node-wide, so during a mass enrollment many agents can see this at once; each retries with its own backoff. See [`https.enroll_rate_limit`](configuration.md#httpsenroll_rate_limit). |
 | Re-enrollment already in progress (9030) | `409` | Retry after the pending rotation is committed; no second rotation is performed. |
 | Identity transition could not be recorded (9031) | `503` | No credential is handed out. See [journal admission and recovery limitations](../authd/architecture.md#the-identity-journal). |
@@ -1656,6 +1697,12 @@ the report. Every other root member is dropped.
 A report is **all or nothing** on both routes: one malformed module rejects the whole document rather
 than indexing a partial report the agent could not tell apart from a complete one.
 
+The sync server also bounds the fields a report names below `modules`: at most 1000 distinct fields,
+16 levels of member names and 255 bytes per name, and no member name that is empty, holds a control
+character or has an empty dotted segment. A report outside them is rejected with the same `400`; the
+counting rules are in the sync server's
+[API reference](../inventory-sync-server/api-reference.md#field-bounds-stats-and-config).
+
 ### Responses
 
 Both routes acknowledge the report with an empty JSON object:
@@ -1676,7 +1723,8 @@ the downstream body to a fixed local message.
 > `wazuh.agent.statistics` or `wazuh.agent.configuration.content` is mapped by a dynamic template from
 > the type of its first value (object, boolean, long, double, or `keyword` for a string), so an
 > agent-side addition needs no change to this endpoint, and none in the index template. This is by
-> design: neither remoted nor the sync server restricts the module names or keys an agent reports, and
+> design: neither remoted nor the sync server restricts the module names or keys an agent reports,
+> beyond the bounds on their number, length and depth given under [Request](#request-3), and
 > every key mapped this way counts against the field limit of an index all agents share. A key outside
 > those paths, or a value whose type conflicts with the existing mapping, makes the indexer reject the
 > whole document, and the previous one stays. Watch the sync server's own metrics rather than the

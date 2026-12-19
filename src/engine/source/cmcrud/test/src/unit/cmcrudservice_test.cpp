@@ -325,7 +325,8 @@ TEST_F(CrudServiceNamespaceTest, DeleteNamespace_StoreFailureIsWrapped)
 
 TEST_F(CrudServiceNamespaceTest, DeleteNamespace_LongIdIsTruncatedInTheError)
 {
-    const std::string longId(5000, 'a');
+    // The longest namespace id
+    const std::string longId(255, 'a');
     const NamespaceId nsId {longId};
 
     EXPECT_CALL(*store, deleteNamespace(_)).Times(1).WillOnce(Throw(std::runtime_error {"low-level error"}));
@@ -340,7 +341,7 @@ TEST_F(CrudServiceNamespaceTest, DeleteNamespace_LongIdIsTruncatedInTheError)
         const std::string what {e.what()};
         EXPECT_EQ(what.find(longId), std::string::npos);
         EXPECT_THAT(what,
-                    ::testing::HasSubstr("Failed to delete namespace '" + std::string(128, 'a') + "... (5000 bytes)'"));
+                    ::testing::HasSubstr("Failed to delete namespace '" + std::string(128, 'a') + "... (255 bytes)'"));
         EXPECT_THAT(what, ::testing::HasSubstr("low-level error"));
     }
 }

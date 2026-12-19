@@ -81,6 +81,12 @@ int __wrap_w_msg_hash_queues_push(const char *str, __attribute__((unused)) char 
     return 0;
 }
 
+/* read_syslog pushes through the slot variant since lines wait for queue room */
+int __wrap_w_msg_hash_queues_push_slot(const char *str, char *file, unsigned long size, logtarget * targets, char queue_mq,
+                                       __attribute__((unused)) w_lc_slot_t * slot) {
+    return __wrap_w_msg_hash_queues_push(str, file, size, targets, queue_mq);
+}
+
 /* Helpers */
 
 typedef struct {

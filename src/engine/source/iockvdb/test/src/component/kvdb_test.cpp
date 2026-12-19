@@ -1,21 +1,27 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
+#include <rocksdb/advanced_cache.h>
 #include <rocksdb/db.h>
 #include <rocksdb/options.h>
 #include <rocksdb/table_properties.h>
 
 #include <base/logging.hpp>
+#include <iockvdb/helpers.hpp>
 #include <iockvdb/manager.hpp>
+#include <iockvdb/types.hpp>
 #include <store/mockStore.hpp>
 
 namespace fs = std::filesystem;
@@ -2468,4 +2474,437 @@ TEST_F(KVDBComponentTest, AddRollbackConcurrentAttempts)
     auto result = manager.get("concurrent-db", "test");
     EXPECT_TRUE(result.has_value());
     EXPECT_EQ(result->getInt("/value").value(), 42);
+}
+
+// ============================================================================
+// SHARED BLOCK CACHE
+// ============================================================================
+
+namespace
+{
+constexpr std::size_t kTestBlockCacheBytes = 8ULL * 1024 * 1024;
+
+std::string blockCacheTestValue(const std::string& db, int i)
+{
+    return fmt::format(R"({{"db":"{}","i":{},"pad":"{}"}})", db, i, std::string(64, 'x'));
+}
+
+std::string blockCacheTestDb(const json::Json& value)
+{
+    std::string db;
+    value.getString(db, "/db");
+    return db;
+}
+} // namespace
+
+// Every store (live, temporary and the ones that survive a hot swap) reads through the manager's single cache
+TEST_F(KVDBComponentTest, SharedBlockCacheAcrossStoresAndHotSwap)
+{
+    // Without the third argument the manager gets the documented default capacity
+    {
+        ioc::kvdb::KVDBManager defaultManager(testDir / "default", store);
+        ASSERT_NE(defaultManager.blockCache(), nullptr);
+        EXPECT_EQ(defaultManager.blockCache()->GetCapacity(), 64ULL * 1024 * 1024);
+    }
+
+    ioc::kvdb::KVDBManager manager(testDir, store, kTestBlockCacheBytes);
+
+    const auto cache = manager.blockCache();
+    ASSERT_NE(cache, nullptr);
+    EXPECT_EQ(cache->GetCapacity(), kTestBlockCacheBytes);
+
+    constexpr int kStores = 6;
+    constexpr int kKeys = 20;
+    std::vector<std::string> live;
+    std::vector<std::string> temp;
+    for (int s = 0; s < kStores; ++s)
+    {
+        live.push_back(fmt::format("ioc_{}", s));
+        temp.push_back(fmt::format("tmp_{}", s));
+    }
+
+    for (int s = 0; s < kStores; ++s)
+    {
+        ASSERT_NO_THROW(manager.add(live[s]));
+        ASSERT_NO_THROW(manager.add(temp[s]));
+        for (int i = 0; i < kKeys; ++i)
+        {
+            ASSERT_NO_THROW(manager.put(live[s], fmt::format("k{}", i), blockCacheTestValue(live[s], i)));
+            ASSERT_NO_THROW(manager.put(temp[s], fmt::format("k{}", i), blockCacheTestValue(temp[s], i)));
+        }
+    }
+
+    for (const auto* names : {&live, &temp})
+    {
+        for (const auto& name : *names)
+        {
+            EXPECT_EQ(manager.blockCacheOf(name), cache) << name;
+            EXPECT_EQ(manager.blockCacheCapacityOf(name), std::optional<std::uint64_t> {kTestBlockCacheBytes}) << name;
+        }
+    }
+
+    for (int s = 0; s < kStores; ++s)
+    {
+        ASSERT_NO_THROW(manager.hotSwap(temp[s], live[s]));
+    }
+
+    for (int s = 0; s < kStores; ++s)
+    {
+        EXPECT_FALSE(manager.exists(temp[s]));
+        EXPECT_EQ(manager.blockCacheOf(live[s]), cache) << live[s];
+        EXPECT_EQ(manager.blockCacheCapacityOf(live[s]), std::optional<std::uint64_t> {kTestBlockCacheBytes})
+            << live[s];
+        for (int i = 0; i < kKeys; ++i)
+        {
+            // After the swap the live name serves the temporary store's data
+            auto value = manager.get(live[s], fmt::format("k{}", i));
+            ASSERT_TRUE(value.has_value());
+            EXPECT_EQ(blockCacheTestDb(*value), temp[s]);
+            EXPECT_EQ(value->getInt("/i").value(), i);
+        }
+    }
+}
+
+// Stores reopened at start-up from the persisted state use the new manager's cache, and their reads fill it
+TEST_F(KVDBComponentTest, SharedBlockCacheSurvivesReopen)
+{
+    std::shared_ptr<json::Json> persistedState;
+    auto mockStore = std::make_shared<::testing::NiceMock<store::mocks::MockStore>>();
+    ON_CALL(*mockStore, existsDoc(::testing::_)).WillByDefault(::testing::Return(false));
+    ON_CALL(*mockStore, readDoc(::testing::_)).WillByDefault(::testing::Return(base::Error {"not found"}));
+    EXPECT_CALL(*mockStore, upsertDoc(::testing::_, ::testing::_))
+        .WillRepeatedly(
+            ::testing::DoAll(::testing::Invoke([&persistedState](const base::Name&, const json::Json& j)
+                                               { persistedState = std::make_shared<json::Json>(j.str().c_str()); }),
+                             ::testing::Return(std::nullopt)));
+
+    const std::vector<std::string> names {"ioc_a", "ioc_b"};
+    constexpr int kKeys = 2000;
+
+    {
+        ioc::kvdb::KVDBManager manager(testDir, mockStore, kTestBlockCacheBytes);
+        for (const auto& name : names)
+        {
+            ASSERT_NO_THROW(manager.add(name));
+            for (int i = 0; i < kKeys; ++i)
+            {
+                ASSERT_NO_THROW(manager.put(name, fmt::format("k{}", i), blockCacheTestValue(name, i)));
+            }
+        }
+        // Destroying the manager flushes every store, so the reopened ones read from SST files
+    }
+    ASSERT_NE(persistedState, nullptr);
+
+    EXPECT_CALL(*mockStore, existsDoc(::testing::_)).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*mockStore, readDoc(::testing::_)).WillOnce(::testing::Return(*persistedState));
+
+    ioc::kvdb::KVDBManager manager(testDir, mockStore, kTestBlockCacheBytes);
+    const auto cache = manager.blockCache();
+    ASSERT_NE(cache, nullptr);
+
+    for (const auto& name : names)
+    {
+        ASSERT_TRUE(manager.exists(name)) << name;
+        EXPECT_EQ(manager.blockCacheOf(name), cache) << name;
+        EXPECT_EQ(manager.blockCacheCapacityOf(name), std::optional<std::uint64_t> {kTestBlockCacheBytes}) << name;
+    }
+
+    const auto usageBefore = cache->GetUsage();
+    for (const auto& name : names)
+    {
+        for (int i = 0; i < kKeys; ++i)
+        {
+            auto value = manager.get(name, fmt::format("k{}", i));
+            ASSERT_TRUE(value.has_value()) << name << " k" << i;
+            EXPECT_EQ(blockCacheTestDb(*value), name);
+            EXPECT_EQ(value->getInt("/i").value(), i);
+        }
+    }
+    const auto usageAfter = cache->GetUsage();
+
+    EXPECT_GT(usageAfter, usageBefore);
+}
+
+// A manager with capacity 0 also reopens persisted stores without a block cache (the indexer's engine runs this way)
+TEST_F(KVDBComponentTest, ZeroCapacityAppliesToReopenedStores)
+{
+    std::shared_ptr<json::Json> persistedState;
+    auto mockStore = std::make_shared<::testing::NiceMock<store::mocks::MockStore>>();
+    ON_CALL(*mockStore, existsDoc(::testing::_)).WillByDefault(::testing::Return(false));
+    ON_CALL(*mockStore, readDoc(::testing::_)).WillByDefault(::testing::Return(base::Error {"not found"}));
+    EXPECT_CALL(*mockStore, upsertDoc(::testing::_, ::testing::_))
+        .WillRepeatedly(
+            ::testing::DoAll(::testing::Invoke([&persistedState](const base::Name&, const json::Json& j)
+                                               { persistedState = std::make_shared<json::Json>(j.str().c_str()); }),
+                             ::testing::Return(std::nullopt)));
+
+    {
+        ioc::kvdb::KVDBManager manager(testDir, mockStore, kTestBlockCacheBytes);
+        ASSERT_NO_THROW(manager.add("ioc_a"));
+        ASSERT_NO_THROW(manager.put("ioc_a", "key", blockCacheTestValue("ioc_a", 1)));
+    }
+    ASSERT_NE(persistedState, nullptr);
+
+    EXPECT_CALL(*mockStore, existsDoc(::testing::_)).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*mockStore, readDoc(::testing::_)).WillOnce(::testing::Return(*persistedState));
+
+    ioc::kvdb::KVDBManager manager(testDir, mockStore, 0);
+    EXPECT_EQ(manager.blockCache(), nullptr);
+    ASSERT_TRUE(manager.exists("ioc_a"));
+    EXPECT_EQ(manager.blockCacheOf("ioc_a"), nullptr);
+    EXPECT_EQ(manager.blockCacheCapacityOf("ioc_a"), std::nullopt);
+
+    auto value = manager.get("ioc_a", "key");
+    ASSERT_TRUE(value.has_value());
+    EXPECT_EQ(blockCacheTestDb(*value), "ioc_a");
+}
+
+// The diagnostic accessors reject a store that does not exist or has no live instance instead of returning a null
+TEST_F(KVDBComponentTest, BlockCacheAccessorsThrowForMissingStoreOrInstance)
+{
+    const auto errorOf = [](const auto& call) -> std::string
+    {
+        try
+        {
+            call();
+        }
+        catch (const std::runtime_error& e)
+        {
+            return e.what();
+        }
+        return "no exception";
+    };
+
+    {
+        ioc::kvdb::KVDBManager manager(testDir, store, kTestBlockCacheBytes);
+        EXPECT_THAT(errorOf([&] { manager.blockCacheOf("missing"); }), ::testing::HasSubstr("not found"));
+        EXPECT_THAT(errorOf([&] { manager.blockCacheCapacityOf("missing"); }), ::testing::HasSubstr("not found"));
+    }
+
+    // A persisted store whose RocksDB cannot be opened stays registered, without an instance
+    auto fakePath = testDir / "noinstance" / "0000";
+    fs::create_directories(fakePath);
+    json::Json state;
+    state.setArray();
+    json::Json entry;
+    entry.setString("noinstance", "/name");
+    entry.setString("noinstance/0000", "/instance_path");
+    entry.setInt64(1234567890, "/created");
+    state.appendJson(entry);
+
+    ioc::kvdb::KVDBManager manager(testDir, makeStoreWithPersistedState(state), kTestBlockCacheBytes);
+    EXPECT_THAT(errorOf([&] { manager.blockCacheOf("noinstance"); }), ::testing::HasSubstr("has no instance"));
+    EXPECT_THAT(errorOf([&] { manager.blockCacheCapacityOf("noinstance"); }), ::testing::HasSubstr("has no instance"));
+}
+
+// The capacity line is what an operator (and the runtime checks) read to know how the IoC stores are bounded
+TEST_F(KVDBComponentTest, BlockCacheCapacityIsLogged)
+{
+    const auto previous = logging::getLevel();
+    logging::setLevel(logging::Level::Info);
+
+    testing::internal::CaptureStdout();
+    {
+        ioc::kvdb::KVDBManager shared(testDir / "shared", store, kTestBlockCacheBytes);
+        ioc::kvdb::KVDBManager disabled(testDir / "disabled", store, 0);
+    }
+    const auto out = testing::internal::GetCapturedStdout();
+    logging::setLevel(previous);
+
+    EXPECT_NE(out.find("[IOC::KVDB] block cache: 8388608 bytes shared by all IoC stores"), std::string::npos) << out;
+    EXPECT_NE(out.find("[IOC::KVDB] block cache: disabled (capacity 0)"), std::string::npos) << out;
+}
+
+// A capacity of 0 leaves every store without a block cache instead of falling back to RocksDB's per-store default
+TEST_F(KVDBComponentTest, ZeroCapacityDisablesBlockCache)
+{
+    ioc::kvdb::KVDBManager manager(testDir, store, 0);
+    EXPECT_EQ(manager.blockCache(), nullptr);
+
+    for (const std::string name : {"ioc_a", "ioc_b"})
+    {
+        ASSERT_NO_THROW(manager.add(name));
+        ASSERT_NO_THROW(manager.put(name, "key", blockCacheTestValue(name, 1)));
+
+        auto value = manager.get(name, "key");
+        ASSERT_TRUE(value.has_value());
+        EXPECT_EQ(blockCacheTestDb(*value), name);
+
+        EXPECT_EQ(manager.blockCacheOf(name), nullptr) << name;
+        EXPECT_EQ(manager.blockCacheCapacityOf(name), std::nullopt) << name;
+    }
+}
+
+// ============================================================================
+// LOAD READS (getForLoad)
+// ============================================================================
+
+namespace
+{
+// Data blocks currently held by the cache; index and filter blocks are not counted.
+std::size_t dataBlocksIn(const std::shared_ptr<rocksdb::Cache>& cache)
+{
+    std::size_t count = 0;
+    cache->ApplyToAllEntries(
+        [&count](
+            const rocksdb::Slice&, rocksdb::Cache::ObjectPtr, std::size_t, const rocksdb::Cache::CacheItemHelper* h)
+        {
+            if (h != nullptr && h->role == rocksdb::CacheEntryRole::kDataBlock)
+            {
+                ++count;
+            }
+        },
+        {});
+    return count;
+}
+
+// Message of the std::runtime_error a call throws, or a marker when it throws nothing or something else.
+template<typename Call>
+std::string runtimeErrorOf(const Call& call)
+{
+    try
+    {
+        call();
+    }
+    catch (const std::runtime_error& e)
+    {
+        return e.what();
+    }
+    catch (...)
+    {
+        return "unexpected exception type";
+    }
+    return "no exception";
+}
+
+// Store whose upserts keep the last persisted registry, so a second manager can reopen what the first one wrote.
+std::shared_ptr<::testing::NiceMock<store::mocks::MockStore>>
+makeRecordingStore(std::shared_ptr<json::Json>& persistedState)
+{
+    auto mockStore = std::make_shared<::testing::NiceMock<store::mocks::MockStore>>();
+    ON_CALL(*mockStore, existsDoc(::testing::_)).WillByDefault(::testing::Return(false));
+    ON_CALL(*mockStore, readDoc(::testing::_)).WillByDefault(::testing::Return(base::Error {"not found"}));
+    ON_CALL(*mockStore, upsertDoc(::testing::_, ::testing::_))
+        .WillByDefault(
+            ::testing::DoAll(::testing::Invoke([&persistedState](const base::Name&, const json::Json& j)
+                                               { persistedState = std::make_shared<json::Json>(j.str().c_str()); }),
+                             ::testing::Return(std::nullopt)));
+    return mockStore;
+}
+} // namespace
+
+// A load that merges every key of a store read from SST files leaves no data block in the cache; enrichment's get
+// still fills it afterwards.
+TEST_F(KVDBComponentTest, LoadReadsDoNotFillBlockCache)
+{
+    std::shared_ptr<json::Json> persistedState;
+    auto mockStore = makeRecordingStore(persistedState);
+
+    const std::string name {"ioc_a"};
+    constexpr int kKeys = 2000;
+
+    {
+        ioc::kvdb::KVDBManager manager(testDir, mockStore, kTestBlockCacheBytes);
+        ASSERT_NO_THROW(manager.add(name));
+        for (int i = 0; i < kKeys; ++i)
+        {
+            ASSERT_NO_THROW(manager.put(name, fmt::format("k{}", i), blockCacheTestValue(name, i)));
+        }
+        // Destroying the manager flushes the store, so the reopened one reads from SST files
+    }
+    ASSERT_NE(persistedState, nullptr);
+
+    EXPECT_CALL(*mockStore, existsDoc(::testing::_)).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*mockStore, readDoc(::testing::_)).WillOnce(::testing::Return(*persistedState));
+
+    auto manager = std::make_shared<ioc::kvdb::KVDBManager>(testDir, mockStore, kTestBlockCacheBytes);
+    const auto cache = manager->blockCache();
+    ASSERT_NE(cache, nullptr);
+    ASSERT_TRUE(manager->exists(name));
+
+    const std::shared_ptr<ioc::kvdb::IKVDBManager> loader = manager;
+    for (int i = 0; i < kKeys; ++i)
+    {
+        json::Json repeated(blockCacheTestValue(name, i).c_str());
+        ASSERT_NO_THROW(ioc::kvdb::details::updateValueInDB(loader, name, fmt::format("k{}", i), repeated));
+    }
+
+    // Counted before any get: a lookup would fill the cache itself
+    EXPECT_EQ(dataBlocksIn(cache), 0U);
+
+    for (int i = 0; i < kKeys; ++i)
+    {
+        auto value = manager->get(name, fmt::format("k{}", i));
+        ASSERT_TRUE(value.has_value()) << "k" << i;
+        ASSERT_TRUE(value->isArray()) << "k" << i;
+        EXPECT_EQ(value->size(), 2U) << "k" << i;
+    }
+}
+
+// getForLoad returns what get returns and fails the same way; only the caching of the blocks read differs.
+TEST_F(KVDBComponentTest, GetForLoadMatchesGet)
+{
+    std::shared_ptr<json::Json> persistedState;
+    auto mockStore = makeRecordingStore(persistedState);
+
+    constexpr int kKeys = 50;
+    {
+        ioc::kvdb::KVDBManager manager(testDir, mockStore, kTestBlockCacheBytes);
+        ASSERT_NO_THROW(manager.add("ioc_a"));
+        for (int i = 0; i < kKeys; ++i)
+        {
+            ASSERT_NO_THROW(manager.put("ioc_a", fmt::format("k{}", i), blockCacheTestValue("ioc_a", i)));
+        }
+        ASSERT_NO_THROW(manager.put("ioc_a", "bad-key", "{broken json"));
+    }
+    ASSERT_NE(persistedState, nullptr);
+
+    EXPECT_CALL(*mockStore, existsDoc(::testing::_)).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*mockStore, readDoc(::testing::_)).WillOnce(::testing::Return(*persistedState));
+
+    ioc::kvdb::KVDBManager manager(testDir, mockStore, kTestBlockCacheBytes);
+    ASSERT_TRUE(manager.exists("ioc_a"));
+
+    for (int i = 0; i < kKeys; ++i)
+    {
+        const auto key = fmt::format("k{}", i);
+        const auto viaGet = manager.get("ioc_a", key);
+        const auto viaLoad = manager.getForLoad("ioc_a", key);
+        ASSERT_TRUE(viaGet.has_value()) << key;
+        ASSERT_TRUE(viaLoad.has_value()) << key;
+        EXPECT_EQ(viaLoad->str(), viaGet->str()) << key;
+        EXPECT_EQ(viaLoad->getInt("/i").value(), i) << key;
+    }
+
+    EXPECT_EQ(manager.get("ioc_a", "absent"), std::nullopt);
+    EXPECT_EQ(manager.getForLoad("ioc_a", "absent"), std::nullopt);
+
+    const auto missingGet = runtimeErrorOf([&] { manager.get("missing", "k0"); });
+    EXPECT_THAT(missingGet, ::testing::HasSubstr("not found"));
+    EXPECT_EQ(runtimeErrorOf([&] { manager.getForLoad("missing", "k0"); }), missingGet);
+
+    const auto badJsonGet = runtimeErrorOf([&] { manager.get("ioc_a", "bad-key"); });
+    EXPECT_THAT(badJsonGet, ::testing::HasSubstr("JSON parse error"));
+    EXPECT_EQ(runtimeErrorOf([&] { manager.getForLoad("ioc_a", "bad-key"); }), badJsonGet);
+}
+
+// A persisted store whose RocksDB cannot be opened stays registered without an instance: both reads reject it alike.
+TEST_F(KVDBComponentTest, GetForLoadMatchesGetWithoutInstance)
+{
+    auto fakePath = testDir / "testdb" / "0000";
+    fs::create_directories(fakePath);
+
+    json::Json state;
+    state.setArray();
+    json::Json entry;
+    entry.setString("testdb", "/name");
+    entry.setString("testdb/0000", "/instance_path");
+    entry.setInt64(1234567890, "/created");
+    state.appendJson(entry);
+
+    ioc::kvdb::KVDBManager manager(testDir, makeStoreWithPersistedState(state), kTestBlockCacheBytes);
+
+    const auto viaGet = runtimeErrorOf([&] { manager.get("testdb", "key"); });
+    EXPECT_THAT(viaGet, ::testing::HasSubstr("no instance available"));
+    EXPECT_EQ(runtimeErrorOf([&] { manager.getForLoad("testdb", "key"); }), viaGet);
 }

@@ -102,7 +102,8 @@ A handler reports one of seven outcomes (`ok`, `retryable`, `timeout`, `terminal
 | incomplete | back to `pending`, eligible immediately | no |
 
 For the two routed types the outcome comes from the consumer's answer: `2xx` is ok; a refused
-connection (including a socket that does not exist) is not ready; a timeout is timeout; any other
+connection (including a socket that does not exist) is not ready; a timeout is timeout; a request
+aborted because the manager is stopping is not ready; any other
 transport error is retryable; `409` is busy; `5xx`, `408` and `429` are retryable; any other `4xx`
 is terminal — or retryable when the body carries `"retryable": true`, or for a type that does not
 allow terminal failure; any other non-`2xx` status is retryable.
@@ -143,7 +144,9 @@ attempt. It then retires every pending row whose type this build has no handler 
 that overruns is reported, not stopped. What handlers do get is a cooperative stop token, checked
 between units of work, which is what lets a multi-batch sweep honour modulesd's shutdown budget
 instead of only stopping between tasks: the shutdown runs on modulesd's main thread, which joins the
-module threads until 28 s after the signal (T0+28 s) and then exits. The stall report runs on the
+module threads until 28 s after the signal (T0+28 s) and then exits. A routed handler has no units
+to check between: its client aborts the request within about a second of the stop, and the row is
+recorded as not ready, which costs it a deferral but no attempt. The stall report runs on the
 sweep's cadence (`manager_task_sweep_interval`, 60 s): a handler running more than 30 s past its type's budget is
 reported at WARN on every sweep until it finishes — see [If a run overruns](schedules.md#if-a-run-overruns).
 

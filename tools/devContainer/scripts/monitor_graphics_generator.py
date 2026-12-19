@@ -456,6 +456,9 @@ REMOTED_MODULE_METRICS = [
     ("server_connections_handshaking", "Public Transport — Connections in TLS Handshake", "Connections"),
     ("server_handshake_timeouts_total", "Public Transport — Handshakes Timed Out", "Count"),
     ("server_handshake_rejected_per_source_total", "Public Transport — Handshakes Refused (per-source cap)", "Count"),
+    ("server_connections_unauthenticated", "Public Transport — Connections Not Authenticated", "Connections"),
+    ("server_handshake_evicted_per_source_total", "Public Transport — Handshakes Closed to Admit Another (per-source cap)", "Count"),
+    ("server_connections_evicted_unauthenticated_total", "Public Transport — Unauthenticated Connections Closed to Make Room", "Count"),
     ("admin_sessions_live",       "Admin Socket — Live Connections",      "Connections"),
 ]
 

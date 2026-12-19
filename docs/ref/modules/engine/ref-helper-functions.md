@@ -26694,6 +26694,7 @@ Notes:
 - The input field does not exist or is not a string.
 - The input does not match the format.
 - The %Z zone name of the input is not a known IANA zone.
+- The resulting UTC date is outside the years 0000 to 9999.
 
 ## Examples
 

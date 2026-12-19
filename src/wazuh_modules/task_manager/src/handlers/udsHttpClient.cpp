@@ -43,6 +43,14 @@ namespace
         // failure -- the body is discarded past the limit, not treated as an error.
         return incoming;
     }
+
+    int abortOnStop(void* userData, curl_off_t downloadTotal, curl_off_t downloadNow, curl_off_t, curl_off_t)
+    {
+        // libcurl calls this once more after the last byte, and aborting there would discard an
+        // answer that is already complete (a body with its Content-Length).
+        const bool answered {downloadTotal > 0 && downloadNow == downloadTotal};
+        return (!answered && static_cast<const task_manager::StopToken*>(userData)->stopRequested()) ? 1 : 0;
+    }
 } // namespace
 
 namespace task_manager::handlers
@@ -88,7 +96,8 @@ namespace task_manager::handlers
     UdsHttpClient::UdsHttpClient(UdsHttpClient&&) noexcept = default;
     UdsHttpClient& UdsHttpClient::operator=(UdsHttpClient&&) noexcept = default;
 
-    registry::TransportResult UdsHttpClient::post(const std::string& path, const std::string& body)
+    registry::TransportResult
+    UdsHttpClient::post(const std::string& path, const std::string& body, const StopToken& stop)
     {
         // Zeroed before every call. The mapper's "request was never sent" sentinel is exactly
         // "-1 with this struct untouched", so reusing a populated struct would present the
@@ -121,6 +130,11 @@ namespace task_manager::handlers
         // Mandatory in a threaded process: without it libcurl installs signal handlers and can use
         // SIGALRM, and this daemon wires SIGALRM to a TERMINATING handler.
         curl_easy_setopt(handle, CURLOPT_NOSIGNAL, 1L);
+
+        // Lets a stop end a transfer that would otherwise wait out the whole request timeout.
+        curl_easy_setopt(handle, CURLOPT_XFERINFOFUNCTION, abortOnStop);
+        curl_easy_setopt(handle, CURLOPT_XFERINFODATA, &stop);
+        curl_easy_setopt(handle, CURLOPT_NOPROGRESS, 0L);
 
         const auto code {curl_easy_perform(handle)};
 

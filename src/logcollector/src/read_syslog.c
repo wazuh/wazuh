@@ -23,9 +23,12 @@ void *read_syslog(logreader *lf, int *rc, int drop_it) {
     int lines = 0;
     int64_t offset = 0;
     int64_t rbytes = 0;
+    w_lc_slot_t slot;
 
     str[OS_MAXSTR] = '\0';
     *rc = 0;
+
+    w_lc_slot_init(&slot, lf);
 
     /* Obtain context to calculate hash */
     current_position = w_ftell(lf->fp);
@@ -33,7 +36,8 @@ void *read_syslog(logreader *lf, int *rc, int drop_it) {
     EVP_MD_CTX *context = EVP_MD_CTX_new();
     bool is_valid_context_file = w_get_hash_context(lf, &context, current_position);
 
-    for (offset = w_ftell(lf->fp); can_read() && (!maximum_lines || lines < maximum_lines) && offset >= 0 && fgets(str, OS_MAXSTR - OS_LOG_HEADER, lf->fp); offset += rbytes) {
+    for (offset = w_ftell(lf->fp); can_read() && (!maximum_lines || lines < maximum_lines) && offset >= 0 &&
+         (drop_it || w_lc_slot_take(&slot)) && fgets(str, OS_MAXSTR - OS_LOG_HEADER, lf->fp); offset += rbytes) {
         rbytes = w_ftell(lf->fp) - offset;
         lines++;
 
@@ -140,11 +144,13 @@ void *read_syslog(logreader *lf, int *rc, int drop_it) {
         /* Check ignore and restrict log regex, if configured. */
         if (drop_it == 0 && !check_ignore_and_restrict(lf->regex_ignore, lf->regex_restrict, str)) {
             /* Send message to queue */
-            w_msg_hash_queues_push(str, lf->file, rbytes, lf->log_target, LOCALFILE_MQ);
+            w_msg_hash_queues_push_slot(str, lf->file, rbytes, lf->log_target, LOCALFILE_MQ, &slot);
         }
 
         current_position = w_ftell(lf->fp);
     }
+
+    w_lc_slot_release(&slot);
 
     if (is_valid_context_file) {
         w_update_file_status(lf->file, current_position, context);

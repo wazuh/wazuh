@@ -208,6 +208,21 @@ TEST(SyncEndpointTest, AnIdentityMismatchIs403)
     EXPECT_NE(std::string::npos, responder->captured->body.find("identity mismatch"));
 }
 
+/// A session built for another cluster name gets the same answer as one built for another agent.
+TEST(SyncEndpointTest, AClusterNameMismatchIs403)
+{
+    HandlerUnderTest fixture;
+    auto responder = std::make_shared<CapturingResponder>();
+    SessionSpec spec;
+    spec.clusterName = "renamed-cluster";
+
+    fixture.handler(makeRequest(invsync::test::buildSyncDataSession(spec, {invsync::test::ValueSpec {}})), responder);
+
+    ASSERT_TRUE(responder->captured.has_value());
+    EXPECT_EQ(403, responder->captured->status);
+    EXPECT_NE(std::string::npos, responder->captured->body.find("identity mismatch"));
+}
+
 /// Admission no longer refuses a VD session while the feed is not ready: the lane indexes its
 /// inventory and answers the 503 + Retry-After for the scan.
 TEST(SyncEndpointTest, AVDSessionWhileTheFeedIsNotReadyIsIndexedThenAnswered503WithRetryAfter)

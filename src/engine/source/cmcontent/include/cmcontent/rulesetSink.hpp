@@ -24,8 +24,8 @@ namespace cmcontent
  */
 struct RulesetDeployment
 {
-    bool available {false};      ///< A route serves the space.
-    std::string hash;            ///< Hash of the deployed ruleset; "" when no route serves it.
+    bool available {false};      ///< An enabled route serves the space.
+    std::string hash;            ///< Hash of the deployed ruleset; "" when the space has no route.
     std::optional<bool> enabled; ///< Whether the remote policy is enabled, as last probed; empty before.
     bool policyMissing {false};  ///< The last probe found no policy for the space in the indexer.
 };

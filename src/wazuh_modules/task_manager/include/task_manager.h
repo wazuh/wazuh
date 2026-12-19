@@ -241,8 +241,9 @@ extern "C"
      * @brief Stop the module: stops accepting, drains in-flight work within the shutdown budget,
      *        flushes pending writes and closes the database. Idempotent; safe if never started.
      *
-     * In-flight rows are deliberately left `claimed` -- the next boot's startup sweep reclaims
-     * them, and every handler is idempotent.
+     * A handler that returns because of the stop has its outcome recorded like any other. Rows
+     * claimed but not yet started are deliberately left `claimed` -- the next boot's startup sweep
+     * reclaims them, and every handler is idempotent.
      */
     EXPORTED void task_manager_stop(void);
 

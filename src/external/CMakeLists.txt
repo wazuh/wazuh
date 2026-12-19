@@ -259,11 +259,17 @@ if(EXISTS ${EXTERNAL_DIR}/libyaml/src/.libs/libyaml.a)
   message(STATUS "Using precompiled libyaml library")
   add_custom_target(libyaml_external)
 else()
+  # configure writes libyaml's private config.h into include/, the directory consumers add to their include
+  # path, where it would shadow config/include/config.h: once the library is built, rename it to
+  # config.h.generated, which no #include names.
   ExternalProject_Add(
     libyaml_external
     SOURCE_DIR ${EXTERNAL_DIR}/libyaml
     CONFIGURE_COMMAND ${LIBYAML_CONFIGURE_CMD}
     BUILD_COMMAND ${CMAKE_MAKE_PROGRAM}
+    COMMAND ${CMAKE_COMMAND} -E rename
+            ${EXTERNAL_DIR}/libyaml/include/config.h
+            ${EXTERNAL_DIR}/libyaml/include/config.h.generated
     BUILD_IN_SOURCE TRUE
     INSTALL_COMMAND ""
     BUILD_BYPRODUCTS ${EXTERNAL_DIR}/libyaml/src/.libs/libyaml.a)

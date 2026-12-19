@@ -364,12 +364,15 @@ static void test_local_add_rejects_a_malformed_explicit_key(void **state) {
     cJSON_Delete(response);
 }
 
-/* A caller-supplied id outside [1, 99999999] -- an explicit agent id has at most eight digits -- or
- * equal to 0, is refused up front with 9020, before any keystore lookup */
+/* A caller-supplied id above AGENT_INSERT_ID_MAX, or equal to 0, is refused up front with 9020,
+ * before any keystore lookup: the seven-digit cap keeps the automatic ids that follow an insertion
+ * within the eight digits agents accept */
 static void test_local_add_rejects_an_out_of_range_or_reserved_id(void **state) {
     (void) state;
     cJSON *response;
-    const char *invalid_ids[] = {"100000000", "2147483647", "2147483648", "4294967296", "0", "000", "abc"};
+    const char *invalid_ids[] = {"10000000", "99999999", "2147483647", "2147483648", "4294967296", "0", "000", "abc"};
+    unsigned int keysize = keys.keysize;
+    int id_counter = keys.id_counter;
     size_t i;
 
     expect_any_always(__wrap__mdebug2, formatted_msg);
@@ -381,6 +384,8 @@ static void test_local_add_rejects_an_out_of_range_or_reserved_id(void **state) 
         assert_string_equal(cJSON_GetObjectItem(response, "message")->valuestring, "Invalid agent ID");
         cJSON_Delete(response);
     }
+    assert_int_equal(keys.keysize, keysize);
+    assert_int_equal(keys.id_counter, id_counter);
 }
 
 static void test_storable_agent_name_accepts_ordinary_names(void **state) {
@@ -1576,6 +1581,97 @@ static void test_local_add_stores_a_caller_supplied_id_in_its_canonical_spelling
     response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"alias-agent\",\"ip\":\"any\",\"id\":\"42\"}}");
     assert_int_equal(response_error(response), 9012);
     cJSON_Delete(response);
+}
+
+/* The highest insertable id is stored as given. It raises the group's shared id counter, so the case
+ * puts the counter back. */
+static void test_local_add_accepts_the_highest_insertable_id(void **state) {
+    (void)state;
+    int id_counter = keys.id_counter;
+    EXPECT_LOG_INFO();
+    EXPECT_LOG_DEBUG2();
+    expect_any(__wrap_OS_IsValidIP, ip_address);
+    expect_any(__wrap_OS_IsValidIP, final_ip);
+    will_return(__wrap_OS_IsValidIP, -1);
+    expect_string(__wrap_manager_task_agent_status, agent_id, "9999999");
+    will_return(__wrap_manager_task_agent_status, MANAGER_TASK_STATUS_NONE);
+
+    cJSON *response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"cap-agent\",\"ip\":\"any\",\"id\":\"9999999\"}}");
+    assert_int_equal(response_error(response), 0);
+    assert_string_equal(data_string(response, "id"), "9999999");
+    cJSON_Delete(response);
+    assert_true(OS_IsAllowedID(&keys, "9999999") >= 0);
+
+    keys.id_counter = id_counter;
+}
+
+/* An exhausted id counter is not the operator's max_agents: it answers 9033, not 9013. */
+static void test_local_add_reports_an_exhausted_id_counter_as_9033(void **state) {
+    (void)state;
+    unsigned int keysize = keys.keysize;
+    int id_counter = keys.id_counter;
+    keys.id_counter = AGENT_ID_MAX;
+    EXPECT_LOG_DEBUG2();
+    expect_string(__wrap__merror, formatted_msg,
+                  "Unable to add agent: full-agent. No automatic agent ID is left (the last one is 99999999).");
+
+    cJSON *response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"full-agent\",\"ip\":\"any\"}}");
+    assert_int_equal(response_error(response), 9033);
+    assert_string_equal(cJSON_GetObjectItem(response, "message")->valuestring, "No agent ID left");
+    cJSON_Delete(response);
+    assert_int_equal(keys.keysize, keysize);
+    assert_int_equal(keys.id_counter, AGENT_ID_MAX);
+
+    keys.id_counter = id_counter;
+}
+
+/* An agent whose client.keys line was left out for its address is still registered: its id and its name
+ * stay taken, and it is deleted like any other, the removal queued with what its line says. */
+static void test_a_skipped_agent_keeps_its_id_and_name_and_can_be_deleted(void **state) {
+    (void)state;
+    EXPECT_LOG_INFO();
+    EXPECT_LOG_DEBUG1();
+    EXPECT_LOG_DEBUG2();
+    EXPECT_LOG_WARN();
+
+    free_keynode_queue(&queue_remove);
+    remove_tail = &queue_remove;
+
+    // An id no earlier test of the group was given: the agent is only in the skipped line
+    assert_int_equal(OS_IsAllowedID(&keys, "88888"), -1);
+
+    os_realloc(keys.removed_keys, (keys.removed_keys_size + 1) * sizeof(char *), keys.removed_keys);
+    os_strdup("88888 skipped-agent 300.1.1.1 2b7e151628aed2a6abf7158809cf4f3c2b7e151628aed2a6abf7158809cf4f3c",
+              keys.removed_keys[keys.removed_keys_size]);
+    keys.removed_keys_size++;
+
+    expect_string(__wrap_manager_task_agent_status, agent_id, "88888");
+    will_return(__wrap_manager_task_agent_status, MANAGER_TASK_STATUS_NONE);
+    cJSON *response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"other-agent\",\"ip\":\"any\",\"id\":\"88888\"}}");
+    assert_int_equal(response_error(response), 9012);
+    cJSON_Delete(response);
+
+    response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"skipped-agent\",\"ip\":\"any\"}}");
+    assert_int_equal(response_error(response), 9008);
+    cJSON_Delete(response);
+    assert_int_equal(OS_IsSkippedKey(&keys, "88888", "skipped-agent"), 1);
+    assert_null(queue_remove);
+
+    response = dispatch("{\"function\":\"remove\",\"arguments\":{\"id\":\"88888\",\"purge\":true}}");
+    assert_int_equal(response_error(response), 0);
+    cJSON_Delete(response);
+    assert_int_equal(OS_IsSkippedKey(&keys, "88888", NULL), 0);
+    assert_non_null(queue_remove);
+    assert_string_equal(queue_remove->id, "88888");
+    assert_string_equal(queue_remove->name, "skipped-agent");
+    assert_string_equal(queue_remove->ip, "300.1.1.1");
+
+    response = dispatch("{\"function\":\"remove\",\"arguments\":{\"id\":\"88888\",\"purge\":true}}");
+    assert_int_equal(response_error(response), 9011);
+    cJSON_Delete(response);
+
+    free_keynode_queue(&queue_remove);
+    remove_tail = &queue_remove;
 }
 
 static void test_local_add_returns_and_queues_a_reenroll_secret(void **state) {
@@ -3380,6 +3476,9 @@ int main(void) {
         cmocka_unit_test(test_worker_adds_the_tolerance_only_when_there_is_a_deadline),
         cmocka_unit_test(test_reenroll_on_worker_forwards_kid_and_bearer),
         cmocka_unit_test(test_local_dispatch_unknown_function_is_9003),
+        cmocka_unit_test(test_local_add_accepts_the_highest_insertable_id),
+        cmocka_unit_test(test_local_add_reports_an_exhausted_id_counter_as_9033),
+        cmocka_unit_test(test_a_skipped_agent_keeps_its_id_and_name_and_can_be_deleted),
     };
     int failed = cmocka_run_group_tests(tests, NULL, NULL);
     failed += cmocka_run_group_tests(token_tests, setup_token_env, teardown_token_env);

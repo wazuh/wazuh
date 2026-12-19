@@ -78,6 +78,8 @@ namespace remoted::http
         /// log it. Runs on an I/O thread: it must not block. May be empty.
         void (*onRefused)(const std::string& peer) {nullptr};
         void (*onTimedOut)(const std::string& peer) {nullptr};
+        /// Told about a connection closed to make room for a new one (handshakeLedger.hpp).
+        void (*onEvicted)(const std::string& peer) {nullptr};
     };
 
     /**
@@ -146,7 +148,56 @@ namespace remoted::http
             std::string peer;
             bool finished {false}; ///< The handshake completed (either way); the deadline is moot.
             bool expired {false};  ///< The deadline fired first; the handshake's error is ours.
+            bool evicted {false};  ///< Closed to make room for another connection; the error is ours.
         };
+
+        /// Looks at the connection ceiling again after `delay`, and again for as long as the ledger asks.
+        template<typename Executor>
+        void recheckCeilingAfter(const Executor& executor,
+                                 std::shared_ptr<HandshakeLedger> ledger,
+                                 std::chrono::milliseconds delay)
+        {
+            auto timer = std::make_shared<restinio::asio_ns::steady_timer>(executor);
+            timer->expires_after(delay);
+            timer->async_wait(
+                [timer, executor, ledger = std::move(ledger)](const restinio::asio_ns::error_code& ec)
+                {
+                    if (ec)
+                    {
+                        return;
+                    }
+                    const auto room = ledger->makeRoom();
+                    for (const auto& close : room.evicted)
+                    {
+                        close();
+                    }
+                    if (room.recheckAfter.count() > 0)
+                    {
+                        recheckCeilingAfter(executor, ledger, room.recheckAfter);
+                    }
+                });
+        }
+
+        /// Ends the handshake the socket is in; the handshake's handler then closes the connection.
+        /// Runs on the handshake's strand.
+        template<typename Socket>
+        void shutDown(Socket& socket)
+        {
+            restinio::asio_ns::error_code ignored;
+            socket.lowest_layer().shutdown(restinio::asio_ns::ip::tcp::socket::shutdown_both, ignored);
+            socket.lowest_layer().cancel(ignored);
+        }
+
+        /// Ends an established connection. Runs on the connection's strand. Nothing is cancelled:
+        /// RESTinio ignores an operation that ends as aborted and would then drop the connection
+        /// without its closed notice, which is what uncounts it. With the socket shut down the
+        /// pending read ends as a closed stream (and a write as an error) and RESTinio closes it.
+        template<typename Socket>
+        void shutDownEstablished(Socket& socket)
+        {
+            restinio::asio_ns::error_code ignored;
+            socket.lowest_layer().shutdown(restinio::asio_ns::ip::tcp::socket::shutdown_both, ignored);
+        }
     } // namespace detail
 
     /**
@@ -170,8 +221,75 @@ namespace remoted::http
         const auto endpoint = socket.lowest_layer().remote_endpoint(endpointError);
         std::string peer = endpointError ? std::string {} : endpoint.address().to_string();
 
-        auto share = policy.ledger->beginHandshake(con.connection_id(), peer);
-        if (!share)
+        auto state =
+            std::make_shared<detail::HandshakeState>(asio::make_strand(asio::any_io_executor {socket.get_executor()}),
+                                                     policy.ledger,
+                                                     HandshakeLedger::Share {},
+                                                     peer);
+
+        // How the ledger closes this connection when it makes room for a newer one. It holds nothing
+        // alive, and nothing of the io_context either: a connection that is gone needs no closing,
+        // and the ledger outlives the server run (so `con` and `socket` are only touched while the
+        // connection is locked). While the handshake is in progress the
+        // socket belongs to the handshake's strand, and the state says so; afterwards the state is
+        // gone and the socket belongs to the connection's strand, where RESTinio's pending read or
+        // write then fails and RESTinio closes the connection.
+        const auto owner = con.shared_from_this();
+        using Owner = typename decltype(owner)::element_type;
+        auto closeHandle = [weakState = std::weak_ptr<detail::HandshakeState> {state},
+                            weakCon = std::weak_ptr<Owner> {owner},
+                            &socket,
+                            &con,
+                            onEvicted = policy.onEvicted,
+                            peer]()
+        {
+            auto connection = weakCon.lock();
+            if (!connection)
+            {
+                return;
+            }
+            if (onEvicted != nullptr)
+            {
+                onEvicted(peer);
+            }
+            auto closeEstablished = [connection, &socket, &con]()
+            {
+                asio::post(con.get_executor(), [connection, &socket]() { detail::shutDownEstablished(socket); });
+            };
+            if (auto handshake = weakState.lock())
+            {
+                asio::post(handshake->strand,
+                           [handshake, connection, &socket, closeEstablished]()
+                           {
+                               if (handshake->finished)
+                               {
+                                   closeEstablished();
+                                   return;
+                               }
+                               if (handshake->expired)
+                               {
+                                   return; // the deadline got there first
+                               }
+                               handshake->evicted = true;
+                               detail::shutDown(socket);
+                           });
+                return;
+            }
+            closeEstablished();
+        };
+
+        auto admission = policy.ledger->admit(con.connection_id(), peer, std::move(closeHandle));
+        // Each handle posts to the strand of the connection it closes; nothing runs inline here.
+        for (const auto& close : admission.evicted)
+        {
+            close();
+        }
+        if (admission.recheckAfter.count() > 0)
+        {
+            // Every slot may be taken by now, in which case no further accept would look again.
+            detail::recheckCeilingAfter(socket.get_executor(), policy.ledger, admission.recheckAfter);
+        }
+        if (!admission.share)
         {
             if (policy.onRefused != nullptr)
             {
@@ -182,32 +300,30 @@ namespace remoted::http
             failed_cb(asio::error::make_error_code(asio::error::connection_refused));
             return;
         }
-
-        auto state =
-            std::make_shared<detail::HandshakeState>(asio::make_strand(asio::any_io_executor {socket.get_executor()}),
-                                                     policy.ledger,
-                                                     std::move(share),
-                                                     std::move(peer));
+        state->share = std::move(admission.share);
 
         state->timer.expires_after(policy.timeout);
         // The connection is kept alive by both handlers, like RESTinio's own handshake handler does:
         // `socket` is one of its members.
         state->timer.async_wait(
-            [state, &socket, onTimedOut = policy.onTimedOut, con = con.shared_from_this()](const asio::error_code& ec)
+            [state,
+             &socket,
+             onTimedOut = policy.onTimedOut,
+             connectionId = con.connection_id(),
+             con = con.shared_from_this()](const asio::error_code& ec)
             {
-                if (ec || state->finished)
+                if (ec || state->finished || state->evicted)
                 {
-                    return; // cancelled by a completed handshake, or it completed in the meantime
+                    return; // cancelled by a completed handshake, it completed in the meantime, or
+                            // the connection is already being closed to make room
                 }
                 state->expired = true;
-                state->ledger->recordTimeout();
+                state->ledger->recordTimeout(connectionId);
                 if (onTimedOut != nullptr)
                 {
                     onTimedOut(state->peer);
                 }
-                asio::error_code ignored;
-                socket.lowest_layer().shutdown(asio::ip::tcp::socket::shutdown_both, ignored);
-                socket.lowest_layer().cancel(ignored);
+                detail::shutDown(socket);
             });
 
         socket.async_handshake(
@@ -231,7 +347,9 @@ namespace remoted::http
                                     else
                                     {
                                         failed_cb(state->expired ? asio::error::make_error_code(asio::error::timed_out)
-                                                                 : ec);
+                                                  : state->evicted
+                                                      ? asio::error::make_error_code(asio::error::connection_aborted)
+                                                      : ec);
                                     }
                                 }));
     }

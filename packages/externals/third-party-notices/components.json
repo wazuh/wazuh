@@ -334,7 +334,7 @@
       "readme_license": "MIT License",
       "dir": "libyaml",
       "files": [
-        "libyaml/LICENSE"
+        "libyaml/License"
       ]
     },
     {

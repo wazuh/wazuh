@@ -232,6 +232,21 @@ namespace
         }
     }
 
+    void logConnectionEvicted(const std::string& peer)
+    {
+        static remoted::common::LogThrottle throttle;
+        if (const auto evicted = throttle.record())
+        {
+            LOGFN_WARN(logFn(),
+                       "Closed %llu connection(s) %s that had not authenticated for over a second, to make "
+                       "room for new ones (last one: %s). See 'remoted.max_parallel_connections' and "
+                       "'remoted.max_handshakes_per_source'.",
+                       static_cast<unsigned long long>(evicted.total),
+                       evicted.period().c_str(),
+                       peer.empty() ? "unknown" : peer.c_str());
+        }
+    }
+
     void logHandshakeTimedOut(const std::string& peer)
     {
         static remoted::common::LogThrottle throttle;
@@ -1639,6 +1654,7 @@ namespace remoted::http
                 auto streamGate = m_streamGate;
                 auto* budget = m_budget.get();
                 auto rejectedConnections = m_rejectedConnections;
+                auto handshakeLedger = m_handshakeLedger;
                 auto* budgetThrottle = &m_budgetRejectThrottle;
                 auto handler = route.handler;
                 const auto method = route.method;
@@ -1682,6 +1698,7 @@ namespace remoted::http
                     routePath,
                     restinio::path2regex::options_t {}.sensitive(true),
                     [pool,
+                     handshakeLedger,
                      streamGate,
                      budget,
                      budgetThrottle,
@@ -1764,6 +1781,13 @@ namespace remoted::http
                             // the reservation (empty/no-op for exempt routes). This is the single resident copy.
                             auto context = std::make_shared<RequestContext>(
                                 RequestContext {makeHttpRequest(method, request), std::move(reservation)});
+                            // How the auth layer tells the ledger that this connection is an agent's,
+                            // which keeps it from being closed to make room for new ones.
+                            context->request.onAuthenticated =
+                                [ledger = handshakeLedger, connectionId = request->connection_id()]()
+                            {
+                                ledger->markAuthenticated(connectionId);
+                            };
 
                             if (responseMode == remoted::http::ResponseMode::Streamable)
                             {
@@ -1922,6 +1946,9 @@ namespace remoted::http
         d.connectionsHandshaking = handshakes.handshaking;
         d.handshakeTimeoutsTotal = handshakes.timeoutsTotal;
         d.handshakeRejectedPerSourceTotal = handshakes.rejectedPerSourceTotal;
+        d.connectionsUnauthenticated = handshakes.unauthenticated;
+        d.handshakeEvictedPerSourceTotal = handshakes.evictedPerSourceTotal;
+        d.connectionsEvictedUnauthenticatedTotal = handshakes.evictedUnauthenticatedTotal;
         return d;
     }
 
@@ -2127,6 +2154,7 @@ namespace remoted::http
         // this run start over, so nothing it counted may survive into this one.
         m_impl->m_handshakeLedger->reset();
         m_impl->m_handshakeLedger->setMaxPerSource(config.maxHandshakesPerSource);
+        m_impl->m_handshakeLedger->setMaxConnections(config.maxParallelConnections);
 
         // RESTinio arms no timer before the TLS handshake has succeeded: without this deadline a
         // peer that connects and sends nothing holds its max_parallel_connections slot until it
@@ -2137,6 +2165,7 @@ namespace remoted::http
         handshakeGuard->ledger = m_impl->m_handshakeLedger;
         handshakeGuard->onRefused = &logHandshakeRefused;
         handshakeGuard->onTimedOut = &logHandshakeTimedOut;
+        handshakeGuard->onEvicted = &logConnectionEvicted;
         settings.handshake_guard(std::move(handshakeGuard));
 
         settings.address(config.bindAddress)

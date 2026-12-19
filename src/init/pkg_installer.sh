@@ -519,9 +519,10 @@ validate_ca_certificate() {
     # a host west of UTC would compute an epoch shifted later than the real
     # notBefore/notAfter (east of UTC, shifted earlier), silently rejecting a
     # genuinely-valid, freshly-issued CA as "not yet valid".
+    # LC_ALL=C: %b only matches the locale's month names, openssl prints English ones.
     if [[ "$OS" == "Darwin" ]]; then
-        CA_NOT_BEFORE_EPOCH=$(TZ=UTC date -j -f "%b %e %T %Y %Z" "${CA_NOT_BEFORE}" +%s 2>/dev/null)
-        CA_NOT_AFTER_EPOCH=$(TZ=UTC date -j -f "%b %e %T %Y %Z" "${CA_NOT_AFTER}" +%s 2>/dev/null)
+        CA_NOT_BEFORE_EPOCH=$(LC_ALL=C TZ=UTC date -j -f "%b %e %T %Y %Z" "${CA_NOT_BEFORE}" +%s 2>/dev/null)
+        CA_NOT_AFTER_EPOCH=$(LC_ALL=C TZ=UTC date -j -f "%b %e %T %Y %Z" "${CA_NOT_AFTER}" +%s 2>/dev/null)
     else
         CA_NOT_BEFORE_EPOCH=$(date -d "${CA_NOT_BEFORE}" +%s 2>/dev/null)
         CA_NOT_AFTER_EPOCH=$(date -d "${CA_NOT_AFTER}" +%s 2>/dev/null)
@@ -1315,14 +1316,20 @@ if [ -f "./bin/wazuh-control" ]; then
             #
             # Checked via wazuh-agentd's own liveness (matching the deb/rpm branch below),
             # not 'launchctl print system/com.wazuh.agent': the generated LaunchDaemon has no
-            # KeepAlive, and its Wazuh-launcher wrapper swallows a failed 'wazuh-control start'
-            # without exiting (falls straight into its request-polling loop regardless) -- so
-            # the launchd job can read as loaded/running even when wazuh-agentd itself never
-            # came up, which would wrongly skip the restart below.
+            # KeepAlive, so the job stays loaded after its Wazuh-launcher wrapper exits on a
+            # failed 'wazuh-control start' -- the launchd job can read as loaded even when
+            # wazuh-agentd itself never came up, which would wrongly skip the restart below.
             echo "$(date +"%Y/%m/%d %H:%M:%S") - Wazuh Agent is already running (restarted by the package installer); skipping redundant restart." >> ./logs/upgrade.log
         else
             echo "$(date +"%Y/%m/%d %H:%M:%S") - Restarting Wazuh Agent." >> ./logs/upgrade.log
-            launchctl bootstrap system /Library/LaunchDaemons/com.wazuh.agent.plist >> ./logs/upgrade.log 2>&1 || true
+            # A job still loaded (its launcher exited on a failed start) can't be bootstrapped
+            # again: bootstrap fails with "5: Input/output error". kickstart starts it.
+            if launchctl print system/com.wazuh.agent > /dev/null 2>&1; then
+                launchctl kickstart system/com.wazuh.agent >> ./logs/upgrade.log 2>&1
+            else
+                launchctl bootstrap system /Library/LaunchDaemons/com.wazuh.agent.plist >> ./logs/upgrade.log 2>&1
+            fi
+            echo "$(date +"%Y/%m/%d %H:%M:%S") - launchctl returned $?." >> ./logs/upgrade.log
         fi
     elif [ "${PACKAGE_MANAGER_HANDLES_RESTART}" = "1" ] && [ -n "${AGENTD_AFTER_INSTALL}" ] \
         && [ "${AGENTD_AFTER_INSTALL}" != "${AGENTD_BEFORE_INSTALL}" ] \

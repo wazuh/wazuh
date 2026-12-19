@@ -10,9 +10,16 @@
 
 #include "execution/executor.hpp"
 #include "execution/sweeper.hpp"
+#include "handlers/httpHandler.hpp"
 #include "testDoubles.hpp"
+#include "upgradeDoubles.hpp"
 
 #include <gtest/gtest.h>
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <set>
@@ -391,6 +398,93 @@ TEST_F(ExecutorTest, StoppingLeavesAnInFlightRowClaimedForTheNextBoot)
 
     handler->holdRuns(false);
     m_executor->stop();
+}
+
+namespace
+{
+    /// @brief A consumer on a Unix socket that answers only what the test writes.
+    struct ScriptedConsumer
+    {
+        ScriptedConsumer()
+        {
+            sockaddr_un address {};
+            address.sun_family = AF_UNIX;
+            path.copy(address.sun_path, sizeof(address.sun_path) - 1);
+            ::bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address));
+            ::listen(listener, 1);
+        }
+
+        ~ScriptedConsumer()
+        {
+            ::close(peer);
+            ::close(listener);
+        }
+
+        /// @return true once a request has arrived and its worker has had time to park in libcurl's
+        ///         wait. A stop landing before that aborts at once and skips the wait under test.
+        bool waitForRequest()
+        {
+            pollfd incoming {listener, POLLIN, 0};
+            if (::poll(&incoming, 1, static_cast<int>(WAIT.count())) == 1)
+            {
+                peer = ::accept(listener, nullptr, nullptr);
+            }
+            pollfd request {peer, POLLIN, 0};
+            const bool arrived {::poll(&request, 1, static_cast<int>(WAIT.count())) == 1};
+            std::this_thread::sleep_for(150ms);
+            return arrived;
+        }
+
+        TempDir dir;
+        std::string path {dir.path() + "consumer.sock"};
+        int listener {::socket(AF_UNIX, SOCK_STREAM, 0)};
+        int peer {-1};
+    };
+} // namespace
+
+TEST_F(ExecutorTest, StoppingAbortsAnUnansweredRequestAndKeepsAnAnswerThatArrived)
+{
+    struct Case
+    {
+        const char* id;
+        std::string_view answer; ///< Written by the consumer 50 ms after the stop is requested.
+        TaskStatus expected;
+    };
+
+    for (const auto& [id, answer, expected] :
+         {Case {"answered", "HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"status\":\"ok\"}", TaskStatus::Completed},
+          Case {"unanswered", {}, TaskStatus::Pending}})
+    {
+        SCOPED_TRACE(id);
+        ScriptedConsumer consumer;
+
+        handlers::HttpHandler::Options options;
+        options.socketPath = consumer.path;
+        // Past the bound below, and short enough that a stop which waits fails instead of hanging.
+        options.requestTimeout = 30s;
+
+        m_store->createManagerTask(pendingRow(id));
+        startExecutor(registryWith(std::make_shared<handlers::HttpHandler>(std::move(options))), 1);
+        m_executor->notify("test_type");
+        ASSERT_TRUE(consumer.waitForRequest());
+
+        const auto started {std::chrono::steady_clock::now()};
+        std::thread stopper {[this] { m_executor->stop(); }};
+        if (!answer.empty())
+        {
+            // About 800 ms before libcurl's next tick, so the worker finds stop and answer together.
+            std::this_thread::sleep_for(50ms);
+            ::send(consumer.peer, answer.data(), answer.size(), MSG_NOSIGNAL);
+        }
+        stopper.join();
+        const auto elapsed {std::chrono::steady_clock::now() - started};
+
+        EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 5000);
+        const auto row {m_store->getManagerTask(id)};
+        ASSERT_TRUE(row.has_value());
+        EXPECT_EQ(row->status, expected);
+        EXPECT_EQ(row->attempts, 0) << "a stop must not charge the row an attempt";
+    }
 }
 
 // ---- the ownership sweep -----------------------------------------------------------------------

@@ -73,4 +73,19 @@ target_link_libraries(${TEST_TARGET_NAME}
 )
 gtest_discover_tests(${TEST_TARGET_NAME})
 
+# Component tests (IocTypeSink over a real KVDBManager on RocksDB, mocked store)
+add_executable(cmcontent_ctest
+    ${TEST_SRC_DIR}/component/iocTypeSink_load_test.cpp
+)
+target_link_libraries(cmcontent_ctest
+    PRIVATE
+    cmcontent::cmcontent
+    iockvdb::kvdb
+    store::mocks
+    rocksdb
+    GTest::gtest_main
+    GTest::gmock
+)
+gtest_discover_tests(cmcontent_ctest)
+
 endif(ENGINE_BUILD_TEST)

@@ -312,6 +312,48 @@ TEST(AuthGatewayTest, ValidAuthReachesHandlerWithVerifiedRequest)
 // value must come from the verified token alone. An agent that sends a header of the same name has no
 // way to reach a handler with it: the gateway hands the handler only the authenticated id (the
 // AuthenticatedRequest carries no request headers at all).
+// The transport learns which connections are agents' from the gateway: a valid bearer says so, and
+// nothing else does.
+TEST(AuthGatewayTest, OnlyAValidBearerMarksTheConnectionAuthenticated)
+{
+    FakeHttpServer server;
+    auto gateway = makeGateway();
+    gateway.addAuthenticatedRoute(
+        server,
+        Method::Post,
+        "/stateless",
+        [](std::shared_ptr<const remoted::auth::AuthenticatedRequest>, std::shared_ptr<IHttpResponder> responder)
+        { responder->send(HttpResponse {200, "", {}}); });
+
+    int marked = 0;
+
+    HttpRequest refused;
+    refused.method = Method::Post;
+    refused.target = "/stateless";
+    refused.headers.emplace("protocol-version", "1");
+    refused.headers.emplace("authorization", "Bearer not-a-token");
+    refused.onAuthenticated = [&marked]
+    {
+        ++marked;
+    };
+    auto refusedResponder = std::make_shared<CapturingResponder>();
+    server.dispatch(Method::Post, "/stateless", refused, refusedResponder);
+    ASSERT_TRUE(refusedResponder->captured.has_value());
+    EXPECT_EQ(refusedResponder->captured->status, 401);
+    EXPECT_EQ(marked, 0);
+
+    auto accepted = signedRequest("some-body");
+    accepted.onAuthenticated = [&marked]
+    {
+        ++marked;
+    };
+    auto acceptedResponder = std::make_shared<CapturingResponder>();
+    server.dispatch(Method::Post, "/stateless", accepted, acceptedResponder);
+    ASSERT_TRUE(acceptedResponder->captured.has_value());
+    EXPECT_EQ(acceptedResponder->captured->status, 200);
+    EXPECT_EQ(marked, 1);
+}
+
 TEST(AuthGatewayTest, AgentSuppliedIdentityHeaderIsNotPropagated)
 {
     FakeHttpServer server;

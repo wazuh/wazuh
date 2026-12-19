@@ -15,7 +15,29 @@ from datetime import date
 from wazuh.core import common, utils
 
 
-class TimeBasedFileRotatingHandler(logging.handlers.TimedRotatingFileHandler):
+# Mode of a live log file: the service user and its group write it, nobody else reads it.
+LOG_FILE_MODE = 0o660
+
+
+class ServiceLogFileMixin:
+    """Give every log file the handler opens `LOG_FILE_MODE`.
+
+    The daemons create their log before the handlers exist, but a rollover opens a new one, which
+    would otherwise get whatever the process umask leaves.
+    """
+
+    def _open(self):
+        """Open the log file as the base handler does and set its mode through the open descriptor."""
+        stream = super()._open()
+        try:
+            os.fchmod(stream.fileno(), LOG_FILE_MODE)  # nosec B103 - the service group writes the log
+        except (OSError, ValueError, AttributeError):
+            # Not this user's file, or a stream without a descriptor: logging goes on with the file as it is.
+            pass
+        return stream
+
+
+class TimeBasedFileRotatingHandler(ServiceLogFileMixin, logging.handlers.TimedRotatingFileHandler):
     """
     Wazuh log rotation. It rotates the log at midnight and sets the appropriate permissions to the new log file.
     """
@@ -57,7 +79,7 @@ class TimeBasedFileRotatingHandler(logging.handlers.TimedRotatingFileHandler):
         return os.path.join(log_path, f"{os.path.basename(self.baseFilename)}-{day}.gz")
 
 
-class SizeBasedFileRotatingHandler(logging.handlers.RotatingFileHandler):
+class SizeBasedFileRotatingHandler(ServiceLogFileMixin, logging.handlers.RotatingFileHandler):
     """Wazuh log rotation. It rotates when the logging file size exceeds the maximum number of bytes configured."""
 
     def doRollover(self):

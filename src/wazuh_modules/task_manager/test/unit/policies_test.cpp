@@ -266,6 +266,13 @@ TEST(HttpResultMapper, TimeoutIsItsOwnOutcome)
               Outcome::Timeout);
 }
 
+TEST(HttpResultMapper, ARequestAbortedByAStopDefersRatherThanRetrying)
+{
+    // Retrying would charge the row an attempt on every restart that finds it in flight.
+    const auto aborted {transport(-CURLE_ABORTED_BY_CALLBACK_CODE, CURLE_ABORTED_BY_CALLBACK_CODE, 0)};
+    EXPECT_EQ(classifyTransportResult(aborted, true).outcome, Outcome::NotReady);
+}
+
 TEST(HttpResultMapper, OtherTransportErrorsRetry)
 {
     // Mid-transfer over a Unix socket: the peer died with the request in flight.

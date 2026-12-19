@@ -39,9 +39,9 @@ static const char *date_line_text(const char *str) {
 }
 
 /* Queue the alert, unless the ignore and restrict regexes of the localfile drop it, or drop_it is set */
-static void send_alert(logreader *lf, const char *message, int drop_it) {
+static void send_alert(logreader *lf, const char *message, int drop_it, w_lc_slot_t *slot) {
     if (drop_it == 0 && !check_ignore_and_restrict(lf->regex_ignore, lf->regex_restrict, message)) {
-        w_msg_hash_queues_push(message, lf->file, strlen(message) + 1, lf->log_target, LOCALFILE_MQ);
+        w_msg_hash_queues_push_slot(message, lf->file, strlen(message) + 1, lf->log_target, LOCALFILE_MQ, slot);
     }
 }
 
@@ -226,6 +226,7 @@ typedef struct {
     int64_t position;          /* End of the last line used */
     int lines;                 /* Lines used */
     alert_start_t alert_start;
+    w_lc_slot_t slot;          /* Agent queue slot for the next alert, taken between alerts */
 } read_state_t;
 
 static void begin_read(read_state_t *state, logreader *lf) {
@@ -238,6 +239,7 @@ static void begin_read(read_state_t *state, logreader *lf) {
     state->alert_start.position = state->position;
     state->alert_start.lines = 0;
     state->alert_start.context = NULL;
+    w_lc_slot_init(&state->slot, lf);
 }
 
 /* Move the position past the line just read, adding the line to the hash if the file has one */
@@ -263,6 +265,7 @@ static bool save_alert_start(read_state_t *state) {
 
 /* Keep the offset and the hash for the next read and for a restart. The status table takes the context */
 static void store_state(read_state_t *state) {
+    w_lc_slot_release(&state->slot);
     if (state->has_hash) {
         w_update_file_status(state->lf->file, state->position, state->context);
     } else {
@@ -306,7 +309,8 @@ void *read_snortfull(logreader *lf, int *rc, int drop_it) {
     alert.stage = ALERT_NONE; /* The header line starts the message */
     begin_read(&state, lf);
 
-    while (can_read() && !line_limit_reached(state.lines, &alert) && fgets(str, sizeof(str), lf->fp)) {
+    while (can_read() && !line_limit_reached(state.lines, &alert) && (drop_it || w_lc_slot_take(&state.slot)) &&
+           fgets(str, sizeof(str), lf->fp)) {
 
         /* Read it again whole, once the writer finishes it */
         if (is_unfinished_line(lf, str)) {
@@ -333,7 +337,7 @@ void *read_snortfull(logreader *lf, int *rc, int drop_it) {
         }
 
         if (result == ALERT_COMPLETE) {
-            send_alert(lf, alert.message, drop_it);
+            send_alert(lf, alert.message, drop_it, &state.slot);
         }
     }
 

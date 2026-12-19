@@ -261,7 +261,9 @@ def callback_detect_service_event_processed(expected_results, service_type):
         regex = re.compile(fr"{DEBUG_MESSAGE} {expected_results} {EVENTS_COLLECTED}")
     else:
         regex = re.compile(fr"{DEBUG_ANALYSISD_MESSAGE} {expected_results} {ANALYSISD_EVENT}")
-    return lambda line: regex.match(line)
+    # The module logs the wodle output as one message, which the agent writes on a single line with its
+    # line breaks escaped: the wodle's lines are found anywhere in it, not only at its start
+    return lambda line: regex.search(line)
 
 
 def callback_event_sent_to_analysisd(line):

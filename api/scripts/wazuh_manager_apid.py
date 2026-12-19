@@ -469,6 +469,7 @@ def start(params: dict):
     app.add_error_handler(403, error_handler.problem_error_handler)
     app.add_error_handler(RecursionError, error_handler.recursion_error_handler)
     app.add_error_handler(UnicodeDecodeError, error_handler.unicode_decode_error_handler)
+    app.add_error_handler(WazuhException, error_handler.wazuh_error_handler)
 
     # API configuration logging
     logger.debug(f'Loaded API configuration: {api_conf}')
@@ -652,6 +653,7 @@ if __name__ == '__main__':
     from connexion.options import SwaggerUIOptions
     from content_size_limit_asgi.errors import ContentSizeExceeded
     from wazuh.core import common, pyDaemonModule, utils
+    from wazuh.core.exception import WazuhException
     from wazuh.rbac.orm import DB_FILE, check_database_integrity
 
     from api import __path__ as api_path

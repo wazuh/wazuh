@@ -2,6 +2,7 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+import logging
 import asyncio  # noqa
 import struct
 from unittest.mock import patch, AsyncMock, MagicMock, call
@@ -193,6 +194,23 @@ def test_failed_send_private(send_mock, connect_mock):
         mywdb = WazuhDBConnection()
         with pytest.raises(exception.WazuhException, match=".* 2009 .*"):
             mywdb._send('test_msg')
+
+
+@pytest.mark.parametrize('kwargs, level', [({}, logging.ERROR), ({'error_log_level': logging.DEBUG}, logging.DEBUG)])
+@patch("socket.socket.connect")
+@patch("socket.socket.send")
+def test_failed_send_log_level(send_mock, connect_mock, kwargs, level):
+    """A refusal is an ERROR line unless the caller, who retries it, asks for a lower level."""
+    def recv_mock(size_to_receive, flags=0):
+        error_string = b'err An error occurred during the set of the groups'
+        return format_msg(error_string) if size_to_receive == 4 else error_string
+
+    with patch('socket.socket.recv', side_effect=recv_mock), patch('wazuh.core.wdb.logger') as logger_mock:
+        with pytest.raises(exception.WazuhException, match=".* 2003 .*"):
+            WazuhDBConnection().send('test_msg', **kwargs)
+
+    logger_mock.log.assert_called_once_with(
+        level, 'wazuh-db returned an error: An error occurred during the set of the groups')
 
 
 @patch("socket.socket.connect")

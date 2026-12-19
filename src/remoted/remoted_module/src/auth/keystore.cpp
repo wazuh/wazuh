@@ -533,12 +533,14 @@ namespace remoted::auth
                                "agent's requests will be rejected. Re-enroll it.",
                                lineNumber,
                                *agentId);
-                    loaded.insert_or_assign(*agentId, AgentEntry {std::move(decoded), std::move(*addressRule)});
+                    loaded.insert_or_assign(*agentId,
+                                            AgentEntry {std::move(decoded), std::move(*addressRule), std::move(name)});
                     ++skipped;
                     continue;
                 }
 
-                loaded.insert_or_assign(*agentId, AgentEntry {std::move(decoded), std::move(*addressRule)});
+                loaded.insert_or_assign(*agentId,
+                                        AgentEntry {std::move(decoded), std::move(*addressRule), std::move(name)});
                 ++count;
             }
             file.close();
@@ -594,6 +596,17 @@ namespace remoted::auth
         // Key copied and rule evaluated under the same lock, so the two answers always describe the
         // same entry and no reference into the table escapes.
         return AgentLookup {it->second.key, it->second.address.matches(peerIp)};
+    }
+
+    std::optional<std::string> Keystore::name(AgentId agentId) const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_keys.find(agentId);
+        if (it == m_keys.end())
+        {
+            return std::nullopt;
+        }
+        return it->second.name;
     }
 
 } // namespace remoted::auth

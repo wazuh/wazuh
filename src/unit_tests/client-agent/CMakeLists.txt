@@ -109,6 +109,13 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
 list(APPEND client-agent_names "test_startup_gate")
 list(APPEND client-agent_flags "-Wl,--wrap,OS_SHA256_File ${DEBUG_OP_WRAPPERS}")
 
+# POSIX-only: agcom_main() is the agent's local socket server. Own binary, so wrapping close and
+# accept does not reach the other client-agent tests.
+list(APPEND client-agent_names "test_agcom_main")
+list(APPEND client-agent_flags "-Wl,--wrap,close -Wl,--wrap,accept -Wl,--wrap,select -Wl,--wrap,FOREVER \
+                                -Wl,--wrap,OS_BindUnixDomain -Wl,--wrap,OS_RecvSecureTCP \
+                                -Wl,--wrap,OS_SendSecureTCP ${DEBUG_OP_WRAPPERS}")
+
 # POSIX-only: the Windows branch dispatches in-process via control_dispatch(), no
 # socket/retry involved. Wraps the OS_ConnectUnixDomain/sleep boundary controlAgent()
 # retries against, same convention as test_agent_report.c.

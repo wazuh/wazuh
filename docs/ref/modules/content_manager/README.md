@@ -118,6 +118,7 @@ indexer is reported once, by that client, under the host's own indexer tag. Line
 | `Content cycle for '<topic>' created (detection=<mode>, indices=<n>, slices=<n>, pageSize=<n>)` | The topic was registered |
 | `Consumer '<id>' in '<index>' is still not ready (<status>); content download is deferred.` | The CTI consumer is still indexing the content |
 | `Consumer '<id>' is not present in '<index>' yet; content cannot be downloaded until the indexer publishes it.` | The consumer document is missing — the normal state of a fresh install |
+| `Consumer '<id>' in '<index>' is ready again; content download resumes.` | The consumer became ready after one of the not-ready lines had been logged; it closes that line |
 | `Content update for '<topic>' completed: <n> document(s), token '<token>'.` | An update finished and its new position was stored |
 | `Content update for '<topic>' deferred: <reason>. Retrying in <n>s.` | The update could not start yet and will be retried |
 | `Content update for '<topic>' failed: <error>. Retrying in <n>s.` | The update failed and will be retried |

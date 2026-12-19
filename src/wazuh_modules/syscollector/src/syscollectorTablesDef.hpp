@@ -44,6 +44,33 @@ static const std::vector<std::string> UPGRADE_SQL_STATEMENTS
 {
     // host.os.distribution.release was replaced by host.os.display_version.
     "ALTER TABLE dbsync_osinfo RENAME COLUMN os_distribution_release TO os_display_version;",
+    // Ports without an inode (Windows, macOS) are told apart by port_key, which is part of the
+    // primary key. Copied rows get an empty port_key, which keeps their ID: the first scan reports
+    // the ones it now keys differently as deleted under that ID and added under the new one.
+    R"(CREATE TABLE dbsync_ports_new (
+       network_transport TEXT,
+       source_ip TEXT,
+       source_port BIGINT,
+       destination_ip TEXT,
+       destination_port BIGINT,
+       host_network_egress_queue BIGINT,
+       host_network_ingress_queue BIGINT,
+       file_inode BIGINT,
+       interface_state TEXT,
+       process_pid BIGINT,
+       process_name TEXT,
+       port_key TEXT NOT NULL DEFAULT '',
+       sync INTEGER DEFAULT 0,
+       checksum TEXT,
+       version INTEGER NOT NULL DEFAULT 1,
+       PRIMARY KEY (file_inode, network_transport, source_ip, source_port, port_key)) WITHOUT ROWID;)",
+    "INSERT INTO dbsync_ports_new (network_transport, source_ip, source_port, destination_ip, destination_port, "
+    "host_network_egress_queue, host_network_ingress_queue, file_inode, interface_state, process_pid, process_name, "
+    "sync, checksum, version) SELECT network_transport, source_ip, source_port, destination_ip, destination_port, "
+    "host_network_egress_queue, host_network_ingress_queue, file_inode, interface_state, process_pid, process_name, "
+    "sync, checksum, version FROM dbsync_ports;",
+    "DROP TABLE dbsync_ports;",
+    "ALTER TABLE dbsync_ports_new RENAME TO dbsync_ports;",
 };
 
 constexpr auto HW_SQL_STATEMENT
@@ -127,10 +154,11 @@ constexpr auto PORTS_SQL_STATEMENT
        interface_state TEXT,
        process_pid BIGINT,
        process_name TEXT,
+       port_key TEXT NOT NULL DEFAULT '',
        sync INTEGER DEFAULT 0,
        checksum TEXT,
        version INTEGER NOT NULL DEFAULT 1,
-       PRIMARY KEY (file_inode, network_transport, source_ip, source_port)) WITHOUT ROWID;)"
+       PRIMARY KEY (file_inode, network_transport, source_ip, source_port, port_key)) WITHOUT ROWID;)"
 };
 
 constexpr auto NETIFACE_SQL_STATEMENT
@@ -343,7 +371,7 @@ constexpr auto HW_PK_FIELDS                 { "serial_number" };
 constexpr auto HOTFIXES_PK_FIELDS           { "hotfix_name" };
 constexpr auto PACKAGES_PK_FIELDS           { "name, version_, architecture, type, path" };
 constexpr auto PROCESSES_PK_FIELDS          { "pid" };
-constexpr auto PORTS_PK_FIELDS              { "file_inode, network_transport, source_ip, source_port" };
+constexpr auto PORTS_PK_FIELDS              { "file_inode, network_transport, source_ip, source_port, port_key" };
 constexpr auto NET_IFACE_PK_FIELDS          { "interface_name, interface_alias, interface_type" };
 constexpr auto NET_PROTOCOL_PK_FIELDS       { "interface_name, network_type" };
 constexpr auto NET_ADDRESS_PK_FIELDS        { "interface_name, network_type, network_ip" };

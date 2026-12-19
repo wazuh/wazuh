@@ -1280,6 +1280,7 @@ predefined, and locale-aware parsing. Automatically applied to schema fields def
   database does not hold (for example `CEST`) makes the parse fail. When the format carries no time zone information,
   the time is taken as UTC.
 - Standardization: Successfully parsed dates are written as `YYYY-MM-DDTHH:MM:SS.sssZ`.
+- Range: the date, once converted to UTC, must be in the years 0000 to 9999; outside them the parse fails.
 - Custom Field Applicability: Can be manually applied to temporary fields where specific date parsing is required.
 - Does not require a specific end token: it consumes what the format matches.
 

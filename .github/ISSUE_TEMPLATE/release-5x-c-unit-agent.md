@@ -33,6 +33,12 @@ workflows:
     workflow: "5_testunit_macos.yml"
     ref: "{{TAG}}"
     inputs: {}
+  - name: "Agent installer scripts unit tests"
+    type: "github"
+    repository: "wazuh/wazuh"
+    workflow: "5_testunit_agent-installer-scripts.yml"
+    ref: "{{TAG}}"
+    inputs: {}
   - name: "agent_info RTR"
     type: "github"
     repository: "wazuh/wazuh"
@@ -43,6 +49,12 @@ workflows:
     type: "github"
     repository: "wazuh/wazuh"
     workflow: "5_testcomponent_agent_metadata-rtr.yml"
+    ref: "{{TAG}}"
+    inputs: {}
+  - name: "https_client RTR"
+    type: "github"
+    repository: "wazuh/wazuh"
+    workflow: "5_testcomponent_https_client-rtr.yml"
     ref: "{{TAG}}"
     inputs: {}
   - name: "sca RTR"
@@ -90,8 +102,10 @@ List every new or known issue that appeared while testing this task, with its li
 |---|---|---|---|---|
 |  | Linux and Windows C unit tests |  |  |  |
 |  | macOS C unit tests |  |  |  |
+|  | Agent installer scripts unit tests |  |  |  |
 |  | agent_info RTR |  |  |  |
 |  | agent_metadata RTR |  |  |  |
+|  | https_client RTR |  |  |  |
 |  | sca RTR |  |  |  |
 |  | schema_validator RTR |  |  |  |
 |  | shared_modules_file_helper RTR |  |  |  |

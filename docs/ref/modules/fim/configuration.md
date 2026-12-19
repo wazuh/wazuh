@@ -1048,6 +1048,13 @@ The following use cases describe concrete end-to-end test scenarios for verifyin
 - On Linux, check that `inotify` watches are not exhausted: `cat /proc/sys/fs/inotify/max_user_watches`. Increase with `sysctl -w fs.inotify.max_user_watches=524288`.
 - If using NFS or virtual filesystems, note that `realtime` does not work on those. Use scheduled scans instead.
 
+### Real-time changes missed during a recovery
+
+- While an integrity check or a recovery runs, realtime monitoring waits for it, including every round trip to the manager (see [Realtime monitoring during a recovery](architecture.md#realtime-monitoring-during-a-recovery)). Changes made in the meantime are reported when it ends.
+- On Linux, `Real-time inotify kernel queue is full. Some events may be lost.` in the agent log means the kernel dropped changes while realtime was waiting. On Windows the message is `(6906): Real time process: no data. Probably buffer overflow.` The next scheduled scan reports those changes.
+- On Linux, raise the kernel's inotify queue so it holds more changes: `sysctl -w fs.inotify.max_queued_events=65536`, then restart the agent: the kernel applies the limit when FIM opens its inotify descriptor. Add the setting to a file under `/etc/sysctl.d/` to keep it after a reboot.
+- Lower `<frequency>` if dropped changes must be found sooner, at the cost of more scans.
+
 ### Who-data showing no user information
 
 - On Linux with `ebpf`: look for `(6959): The eBPF healthcheck has failed.` in the agent log; FIM then uses `audit` instead.

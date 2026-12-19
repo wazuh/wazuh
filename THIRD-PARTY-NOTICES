@@ -99,7 +99,7 @@ Contents
  89. libmaxminddb 1.9.1 (Apache-2.0)
  90. libpcre2 10.42 (BSD-3-Clause)
  91. libstdc++ GCC 14 (GPL-3.0-or-later WITH GCC-exception-3.1)
- 92. libYAML 0.2.1 (MIT)
+ 92. libYAML 0.2.5 (MIT)
  93. llhttp 9.4.2 (MIT)
  94. nlohmann 3.11.2 (MIT)
  95. OpenSSL 3.6.2 (Apache-2.0)
@@ -12653,16 +12653,16 @@ presumption that third-party software is unaffected by the copyleft
 requirements of the license of GCC.
 
 ==============================================================================
-libYAML 0.2.1
+libYAML 0.2.5
 ==============================================================================
 License:     MIT
 Homepage:    https://github.com/yaml/libyaml
 Included in: manager, standalone
 
 ------------------------------------------------------------------------------
-[ libyaml/LICENSE ]
+[ libyaml/License ]
 ------------------------------------------------------------------------------
-Copyright (c) 2017-2018 Ingy döt Net
+Copyright (c) 2017-2020 Ingy döt Net
 Copyright (c) 2006-2016 Kirill Simonov
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of

@@ -29,8 +29,8 @@ MAX_LOGGED_BODY_SIZE = 8 * 1024
 # `client_secret`, `x-api-key` and `accessToken` are all covered without the false positives
 # (`keyword`, `monkey`, `tokenizer`) a plain substring test would bring.
 SENSITIVE_FIELD_NAMES = frozenset({
-    'authorization', 'bearer', 'cookie', 'credential', 'credentials', 'key', 'passphrase', 'passwd',
-    'password', 'pwd', 'secret', 'session_id', 'token',
+    'auth', 'authorization', 'bearer', 'cookie', 'credential', 'credentials', 'key', 'pass', 'passphrase',
+    'passwd', 'password', 'pwd', 'secret', 'session_id', 'token',
 })
 SENSITIVE_FIELD_SUFFIXES = tuple(f'_{name}' for name in SENSITIVE_FIELD_NAMES)
 # Words that mark a secret anywhere in a compound name, not only at its tail: `api_secret_value`,

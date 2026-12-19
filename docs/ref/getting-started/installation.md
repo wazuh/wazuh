@@ -576,6 +576,8 @@ Verify the agent is running:
 sudo /Library/Ossec/bin/wazuh-control status
 ```
 
+If a daemon does not start, the service stops the ones that did and exits: `sudo launchctl print system/com.wazuh.agent` shows `state = not running` and `last exit code = 1`. The start output, including the line `<daemon> did not start`, is in `/Library/Ossec/Wazuh-launcher.log`. Once the cause is fixed, start the agent again with `sudo launchctl kickstart system/com.wazuh.agent`, or with `sudo /Library/Ossec/bin/wazuh-control start`, which hands over to it while the job is loaded. The job is still loaded, so `launchctl bootstrap` fails with `5: Input/output error`. Once the log passes 1 MiB, the launcher moves it to `Wazuh-launcher.log.1`, at the next service start or before the next reload or restart.
+
 ### Windows
 
 In the commands below, replace `<MSI_PATH>` with the full path of the downloaded MSI (see [Package paths by format](packages.md#package-paths-by-format) for the file name). `Start-Process -Wait` returns only when the installer finishes, and the command prints the msiexec exit code: `0` or `3010` (restart pending) mean success, and any other value is a [Windows Installer error code](https://learn.microsoft.com/en-us/windows/win32/msi/error-codes).
@@ -716,7 +718,7 @@ That is the **Package** and **From sources** methods: the agent is installed but
 ```console
 wazuh-agentd: ERROR: (4112): Invalid server address found: 'MANAGER_IP'
 wazuh-agentd: ERROR: (4128): This agent is not enrolled yet. Enroll it as root before starting it: echo '<TOKEN>' | /var/ossec/bin/wazuh-agent-auth
-wazuh-agentd: ERROR: (1215): No client configured. Exiting.
+wazuh-agentd: ERROR: (1215): Invalid agent configuration (see the error above). Exiting.
 ```
 
 Register it with [`wazuh-agent-auth`](../modules/client/README.md#enrolling-or-re-pointing-an-agent), which installs the trust anchor, enrolls, and writes the manager address the token names. Pipe the token into it, then start the agent:
