@@ -13,6 +13,7 @@
 
 #include "json.hpp"
 #include "sharedDefs.h"
+#include <file_io_utils.hpp>
 #include <filesystem>
 #include <functional>
 #include <iostream>
@@ -170,6 +171,20 @@ class PackageMetadataFileIO
                     break;
                 }
             }
+        }
+};
+
+/**
+ * @brief File IO utils that read lines through PackageMetadataFileIO, so only non-empty regular files within the
+ * size limit are read.
+ */
+class PackageMetadataFileIOUtils final : public file_io::FileIOUtils
+{
+    public:
+        void readLineByLine(const std::filesystem::path& filePath,
+                            const std::function<bool(const std::string&)>& callback) const override
+        {
+            PackageMetadataFileIO::readLineByLine(filePath, callback);
         }
 };
 

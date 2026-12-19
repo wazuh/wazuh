@@ -32,6 +32,7 @@ constexpr auto DPKG_STATUS_PATH {"/var/lib/dpkg/status"};
 
 constexpr auto RPM_PATH {"/var/lib/rpm/"};
 constexpr auto SNAP_PATH {"/var/lib/snapd"};
+constexpr auto PACMAN_LOCAL_PATH {"/var/lib/pacman/local"};
 
 constexpr auto UNKNOWN_VALUE {" "};
 

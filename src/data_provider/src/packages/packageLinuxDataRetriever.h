@@ -17,6 +17,7 @@
 #include "json.hpp"
 #include "sharedDefs.h"
 #include "utilsWrapperLinux.hpp"
+#include "packagesPacman.hpp"
 
 /**
  * @brief Fills a JSON object with all available rpm-related information
@@ -70,6 +71,11 @@ class FactoryPackagesCreator final
             if (fs.is_directory(SNAP_PATH))
             {
                 getSnapInfo(callback);
+            }
+
+            if (fs.is_directory(PACMAN_LOCAL_PATH))
+            {
+                Pacman().getPackages(PACMAN_LOCAL_PATH, callback);
             }
         }
 
