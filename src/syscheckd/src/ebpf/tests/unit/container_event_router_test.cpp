@@ -302,60 +302,102 @@ TEST(ContainerEventRouterTest, AQuietCycleEscalatesNothing)
     EXPECT_EQ(0u, f.router.stats().global_escalations);
 }
 
-TEST(ContainerEventRouterTest, ARenameReWalksItsContainerBecauseTheSourcePathIsNeverReported)
+TEST(ContainerEventRouterTest, BothHalvesOfARenameAreStagedForVerificationInsteadOfReWalking)
 {
     Fixture f;
     f.router.applyContainerList({{160, "container-a"}});
 
-    // The engine names only the destination. If this staged /etc/passwd.bak and
-    // stopped there, the stored row for /etc/passwd would describe a file that
-    // no longer exists and nothing would ever correct it.
-    f.router.onRename(160);
+    // The two events arrive in no order and neither says which side it is, so
+    // both are staged the same way. The reconcile decides from the filesystem:
+    // the half that is still there is upserted, the half that is not has its
+    // row removed. Staging them as ordinary paths would be wrong -- the stored
+    // row for /etc/passwd would be refreshed for a file that no longer exists.
+    f.router.onRename(160, "/etc/passwd.bak");
+    f.router.onRename(160, "/etc/passwd");
 
     f.staging.release();
     const auto batches = DrainBatches(f.staging);
 
     ASSERT_EQ(1u, batches.size());
     EXPECT_EQ("container-a", batches[0].container_id);
+    EXPECT_FALSE(batches[0].suspect);
+    EXPECT_TRUE(batches[0].paths.empty());
+    EXPECT_EQ((std::vector<std::string>{"/etc/passwd", "/etc/passwd.bak"}), batches[0].verify);
+    EXPECT_EQ(2u, f.router.stats().renames_routed);
+}
+
+TEST(ContainerEventRouterTest, ARenameWithNoUsableFilenameStillReWalksItsContainer)
+{
+    Fixture f;
+    f.router.applyContainerList({{165, "container-a"}});
+
+    // Nothing to verify, so the only honest action is the one every rename used
+    // to take.
+    f.router.onRename(165);
+
+    f.staging.release();
+    const auto batches = DrainBatches(f.staging);
+
+    ASSERT_EQ(1u, batches.size());
     EXPECT_TRUE(batches[0].suspect);
     EXPECT_EQ(1u, f.router.stats().renames_routed);
 }
 
-TEST(ContainerEventRouterTest, ManyRenamesCoalesceIntoOneReWalk)
+TEST(ContainerEventRouterTest, ManyRenamesOfOnePathCoalesceIntoOneVerification)
 {
     Fixture f;
     f.router.applyContainerList({{170, "container-busy"}});
 
-    // A package upgrade renaming a thousand files must not cost a thousand
-    // re-walks; Suspect is a set keyed by container.
+    // A rotation renaming the same path a thousand times must not cost a
+    // thousand reconciles; the staging map is keyed by path.
     for (int i = 0; i < 1000; ++i)
     {
-        f.router.onRename(170);
+        f.router.onRename(170, "/var/log/app.log");
     }
 
     f.staging.release();
     const auto batches = DrainBatches(f.staging);
 
-    EXPECT_EQ(1u, batches.size());
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_EQ(1u, batches[0].verify.size());
     EXPECT_EQ(1000u, f.router.stats().renames_routed);
 }
 
-TEST(ContainerEventRouterTest, ARenameSupersedesPathsAlreadyStagedForThatContainer)
+TEST(ContainerEventRouterTest, ARenameDoesNotDiscardPathsAlreadyStagedForThatContainer)
 {
     Fixture f;
     f.router.applyContainerList({{180, "container-a"}});
 
     f.router.onEvent(180, "/etc/hosts");
-    f.router.onRename(180);
+    f.router.onRename(180, "/etc/passwd");
 
     f.staging.release();
     const auto batches = DrainBatches(f.staging);
 
-    // The re-walk covers /etc/hosts too, so keeping the path list as well would
-    // be duplicated work, not extra safety.
+    // One batch, so one connector call: an ordinary write settling alongside a
+    // rename must not cost a second round trip.
     ASSERT_EQ(1u, batches.size());
-    EXPECT_TRUE(batches[0].suspect);
+    EXPECT_FALSE(batches[0].suspect);
+    EXPECT_EQ((std::vector<std::string>{"/etc/hosts"}), batches[0].paths);
+    EXPECT_EQ((std::vector<std::string>{"/etc/passwd"}), batches[0].verify);
+}
+
+TEST(ContainerEventRouterTest, AnOrdinaryEventDoesNotDowngradeAnAlreadyStagedRename)
+{
+    Fixture f;
+    f.router.applyContainerList({{185, "container-a"}});
+
+    // Downgrading would leave the stale row behind with nothing to correct it:
+    // the rename still has to be settled, write or no write.
+    f.router.onRename(185, "/etc/passwd");
+    f.router.onEvent(185, "/etc/passwd");
+
+    f.staging.release();
+    const auto batches = DrainBatches(f.staging);
+
+    ASSERT_EQ(1u, batches.size());
     EXPECT_TRUE(batches[0].paths.empty());
+    EXPECT_EQ((std::vector<std::string>{"/etc/passwd"}), batches[0].verify);
 }
 
 TEST(ContainerEventRouterTest, AHostCgroupsRenameIsDiscarded)
@@ -363,12 +405,32 @@ TEST(ContainerEventRouterTest, AHostCgroupsRenameIsDiscarded)
     Fixture f;
     f.router.applyNotContainer(190);
 
-    f.router.onRename(190);
+    f.router.onRename(190, "/etc/passwd");
 
     f.staging.release();
     EXPECT_TRUE(DrainBatches(f.staging).empty());
     EXPECT_EQ(0u, f.router.stats().renames_routed);
     EXPECT_EQ(0u, f.router.stats().global_escalations);
+}
+
+TEST(ContainerEventRouterTest, AnUnknownCgroupsRenameIsFiledRatherThanStaged)
+{
+    Fixture f;
+
+    f.router.onRename(195, "/etc/passwd");
+
+    f.staging.release();
+    EXPECT_TRUE(DrainBatches(f.staging).empty());
+    EXPECT_EQ(0u, f.router.stats().renames_routed);
+    EXPECT_EQ(1u, f.router.stats().unattributed);
+
+    // Filed, so identifying the cgroup later escalates it and the re-walk finds
+    // both sides of the rename.
+    f.router.applyContainerList({{195, "container-late"}});
+    const auto batches = DrainBatches(f.staging);
+
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_TRUE(batches[0].suspect);
 }
 
 /* --- kernel-side filtering --------------------------------------------------

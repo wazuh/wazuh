@@ -549,16 +549,34 @@ Note the event is not useless: it carries `inode`/`dev` read from `old_dentry->d
 stale row that way — but `rt_event_contract.h` documents `inode`/`dev` as diagnostic-only, and FIM's
 `file_entry` is keyed by path, so this is not a usable lookup today.
 
-Handled in `container_event_router.hpp` by escalating the container to Suspect on any rename rather
-than staging the destination. That is cheaper than it sounds — Suspect is a set keyed by container
-in the staging buffer, so a package upgrade renaming a thousand files coalesces into one re-walk,
-costing exactly what a single rename costs (`ManyRenamesCoalesceIntoOneReWalk`).
+**Superseded by the source-half program.** `rt_file.bpf.c` now attaches a second program to each
+rename hook (`path_rename_old_dpath`, `path_rename_old_walk`, `kprobe/vfs_rename_old`), so the
+source path IS named — see §27. Both halves arrive as independent `RT_EV_FILE_RENAME` records in no
+guaranteed order, and nothing in the record says which half it is, so the destination event and the
+source event remain indistinguishable from each other and from an ordinary write.
 
-The real fix belongs in the engine: append the source path to `struct rt_file_event`, which ADR-003
-makes a MINOR bump (purely additive, old consumers ignore the tail). It is **not free** and should
-be measured before being taken — the record grows from 12,416 to ~16,512 bytes, cutting the 8 MiB
-ring from ~675 records to ~508 for *every* event class in order to fix one. Whether that trade is
-worth it depends on the rename rate a real node sees, which nothing has measured yet.
+That is enough. The first fix escalated the container to Suspect on any rename, which was correct
+and cost a full re-walk of the container on every rename — expensive on a node doing log rotation
+or package upgrades. **#42607** replaced it with a symmetric rule that needs neither the side of a
+half nor a pairing between the two: each rename path is staged for *verification*
+(`ContainerEventStaging::onRename`), re-read in the same connector call as that container's ordinary
+paths, and its stored row is removed only where that re-read **proves** the path absent
+(`VerifiedAbsentPaths()` in `container_baseline_fim.cpp`).
+
+The proof is the walker's own arithmetic, not an inference: `rootfs_file_walker.cpp` counts a root
+as `root_missing` only on `ENOENT`/`ENOTDIR` with the rootfs still addressable, and as
+`root_unreadable` — which feeds `partial` — for every other failure. A row is removed only when the
+container was scanned, the scan reported itself complete, every submitted path is accounted for
+exactly once as scanned or missing, and the rows match the scanned count. Anything short of that
+keeps every row and falls back to the re-walk, so the change can never be worse than escalating
+was.
+
+Labelling the halves in the record, or pairing them by `op_id`, would not have shortened this: the
+positive check is mandatory regardless, because a rename can fail after its event is emitted (an
+LSM denial never reaches the VFS), because `begin_operation()` can let a stale entry ride on a
+later completion, and because `RENAME_EXCHANGE` and same-inode renames leave the source name in
+place. Once the check is mandatory, knowing which half is which changes no outcome — which is why
+#42607 is a consumer-only change with no ABI bump and no BPF edit.
 
 ## C22 — Attribute-change events on a container's rootfs carry a *host* path
 

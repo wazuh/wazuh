@@ -26,7 +26,9 @@ extern "C"
 #include <cstdarg>
 #include <thread>
 #include <json.hpp>
+#include <algorithm>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -136,6 +138,55 @@ namespace
     bool fail_txn_start = false;
     int file_size = 1;
 
+    /* --- the single-container connector entry point -------------------------
+     *
+     * Only a targeted re-read may remove a row, and only when this call's own
+     * accounting PROVES the path gone, so the tests have to be able to produce
+     * every shape the real walker can: a path that is there, a path that is
+     * genuinely absent, a path that exists but yields no row (a FIFO, a socket,
+     * an empty directory), an incomplete scan, and an unreachable connector. */
+
+    /* Paths that exist inside the container and produce a row. */
+    std::set<std::string> container_files;
+
+    /* Paths that exist but produce NO row -- counted scanned, not missing. The
+     * walker does this for every leaf that is neither a regular file nor a
+     * symlink, and for a directory with nothing eligible under it. */
+    std::set<std::string> container_rowless;
+
+    /* Rows the walk emits that name something other than the submitted path:
+     * what walking a submitted DIRECTORY produces. */
+    std::map<std::string, std::vector<std::string>> container_children;
+
+    /* The depth the one configured directory is monitored at. 0 is the walker's
+     * "this directory's own files, do not descend", which is what makes
+     * /etc/sub/b unreachable below. */
+    int  configured_recursion_level = 0;
+
+    /* Extra <directories> entries, listed BEFORE /etc. Listing a single file is
+     * ordinary Wazuh configuration, and it used to switch the whole rename
+     * verification off for that file. */
+    std::vector<std::string> extra_configured;
+
+    int  targeted_ret = 1;
+    int  targeted_partial = 0;
+    bool targeted_status = true;
+
+    /* One entry per call, true when it was a whole-container re-walk. The
+     * targeted re-read hands the connector one zero-recursion entry per file
+     * (max_files == 1); a re-walk hands it the configured directories. */
+    std::vector<bool> container_scans;
+
+    std::size_t targetedScans()
+    {
+        return static_cast<std::size_t>(std::count(container_scans.begin(), container_scans.end(), false));
+    }
+
+    std::size_t rewalks()
+    {
+        return static_cast<std::size_t>(std::count(container_scans.begin(), container_scans.end(), true));
+    }
+
     class ContainerReportingTest : public testing::Test
     {
         protected:
@@ -171,6 +222,18 @@ namespace
                 fail_distinct_ids = false;
                 fail_txn_start = false;
                 file_size = 1;
+                container_files.clear();
+                container_rowless.clear();
+                container_children.clear();
+                targeted_ret = 1;
+                targeted_partial = 0;
+                targeted_status = true;
+                container_scans.clear();
+                // Not reset anywhere else, and one earlier test sets it: without
+                // this every later test inherits that container's row ceiling.
+                container_reporting_test_row_limit(0);
+                configured_recursion_level = 0;
+                extra_configured.clear();
                 fim_db_init(FIM_DB_MEMORY, [](modules_log_level_t, const char*) {}, 1000, 0, nullptr);
                 fim_container_doc_budget_release("a");
                 fim_container_doc_budget_release("b");
@@ -328,10 +391,24 @@ extern "C" void __wrap__mwarn(const char*, int, const char*, const char* format,
 
 extern "C" int __wrap_fim_collect_container_monitored_paths(cb_monitored_path_t** paths, size_t* count)
 {
-    static cb_monitored_path_t path {};
-    path.internal_path = "/etc";
-    *paths = &path;
-    *count = 1;
+    static std::vector<cb_monitored_path_t> configured;
+    configured.clear();
+
+    for (const auto& extra : extra_configured)
+    {
+        cb_monitored_path_t entry {};
+        entry.internal_path   = extra.c_str();
+        entry.recursion_level = configured_recursion_level;
+        configured.push_back(entry);
+    }
+
+    cb_monitored_path_t etc {};
+    etc.internal_path   = "/etc";
+    etc.recursion_level = configured_recursion_level;
+    configured.push_back(etc);
+
+    *paths = configured.data();
+    *count = configured.size();
     return 0;
 }
 
@@ -448,6 +525,93 @@ extern "C" int __wrap_cbaseline_run_fim_dbsync(const char*,
     if (inside_walk) inside_walk();
 
     return static_cast<int>(files.size());
+}
+
+extern "C" int __wrap_cbaseline_run_fim_dbsync_container(const char*,
+                                                         const char* container_id,
+                                                         const cb_monitored_path_t* paths,
+                                                         int path_count,
+                                                         cb_dbsync_row_sink_t sink,
+                                                         cb_container_context_sink_t context_sink,
+                                                         cb_container_status_sink_t status,
+                                                         cb_rate_limit_fn,
+                                                         void* ctx)
+{
+    const std::string id{container_id ? container_id : ""};
+
+    /* SelectReconcilePaths() builds one zero-recursion entry per file and caps
+     * it at a single row; the re-walk passes the configured directories
+     * through untouched. */
+    const bool rewalk = !(path_count > 0 && paths != nullptr && paths[0].max_files == 1);
+    container_scans.push_back(rewalk);
+
+    auto [context, inserted] = contexts.try_emplace(
+                                   id, nlohmann::json{{"container", {{"id", id}}}}.dump());
+    static_cast<void>(inserted);
+
+    if (context_sink && context_sink(id.c_str(), context->second.c_str(), ctx) != 0) return 0;
+
+    const auto emit = [&](const std::string& path)
+    {
+        const nlohmann::json row = {{"container_id", id}, {"path", path}, {"version", 1}, {"size", file_size}};
+        sink(id.c_str(), "file_entry", row.dump().c_str(), ctx);
+    };
+
+    cb_container_status_t result {};
+    result.container_id = id.c_str();
+
+    if (rewalk)
+    {
+        /* A walk reads whole directories, so it reports every file the
+         * container still has and delete detection ages out the rest. */
+        for (const auto& path : files[id]) emit(path);
+
+        result.roots_scanned = path_count;
+
+        if (status) status(&result, ctx);
+
+        return 1;
+    }
+
+    for (int i = 0; i < path_count; ++i)
+    {
+        const std::string path{paths[i].internal_path};
+
+        const auto children = container_children.find(path);
+
+        if (children != container_children.end())
+        {
+            for (const auto& child : children->second) emit(child);
+
+            ++result.roots_scanned;
+            continue;
+        }
+
+        if (container_rowless.count(path) != 0)
+        {
+            /* Looked at, nothing to report: counted SCANNED, which is what
+             * makes the row count stop matching and suppresses any deletion. */
+            ++result.roots_scanned;
+            continue;
+        }
+
+        if (container_files.count(path) != 0)
+        {
+            emit(path);
+            ++result.roots_scanned;
+            continue;
+        }
+
+        /* ENOENT with the rootfs still addressable: the walker's own statement
+         * that the path is not in this container. */
+        ++result.roots_missing;
+    }
+
+    result.partial = targeted_partial;
+
+    if (status && targeted_status) status(&result, ctx);
+
+    return targeted_ret;
 }
 
 TEST_F(ContainerReportingTest, ASettledVerdictAppliesTheCapWhileAnotherSourceIsSilent)
@@ -2072,4 +2236,389 @@ TEST_F(ContainerReportingTest, EveryConsumerModeRechecksShutdownAfterTheDatabase
         if (result == 0) container_reporting_test_scan_unlock();
     }
     container_reporting_test_shutdown(false);
+}
+
+/* --- renamed paths: the verified removal -----------------------------------
+ *
+ * A rename reaches this consumer as two independent events, in no order, with
+ * nothing saying which half each one is. Both are re-read, and the stored row
+ * is removed only for the half the re-read PROVES is gone. Removing a row is
+ * the one irreversible thing here, so every test below that keeps a row is
+ * pinning a case where the proof is not available -- and in each of those the
+ * container is re-walked instead, which is what every rename used to cost.
+ */
+
+namespace
+{
+    /* Stores one row per path for container "a", so the tests below have
+     * something a removal can actually take away. */
+    /* Whether the container still holds a row for this path. The sync COLUMN
+     * cannot answer that: a row stored past the reporting cap sits at sync=0
+     * and is still a row, so reading the flag would call a perfectly good row
+     * missing. A removal is what these tests are about, so they ask about the
+     * row. */
+    bool storedRow(const char* container, const char* path)
+    {
+        const std::string filter = std::string("WHERE container_id='") + container + "' AND path='" + path + "'";
+        cJSON* rows = fim_db_get_every_element(FIMDB_FILE_TABLE_NAME, filter.c_str());
+        const bool exists = cJSON_GetArrayItem(rows, 0) != nullptr;
+        cJSON_Delete(rows);
+        return exists;
+    }
+
+    void baselineContainerA(const std::vector<std::string>& paths)
+    {
+        // Above the number of rows any of these tests stores, so the reporting
+        // cap cannot turn an upsert into a refusal and suppress the very
+        // deletion under test.
+        container_reporting_test_host(10);
+        admission = {{"a", true}};
+        files = {{"a", paths}};
+        fim_run_container_baseline();
+
+        for (const auto& path : paths)
+        {
+            EXPECT_TRUE(storedRow("a", path.c_str()))
+                    << "the baseline must have stored " << path;
+        }
+
+        persisted.clear();
+        container_scans.clear();
+    }
+
+    fim_container_events::ReconcileRequest RenameRequest(const std::vector<std::string>& renamed,
+                                                         const std::vector<std::string>& ordinary = {})
+    {
+        fim_container_events::ReconcileRequest request;
+        request.mode = fim_container_events::ReconcileMode::rereadPaths;
+        request.container_id = "a";
+        request.paths = ordinary;
+        request.verify_paths = renamed;
+        return request;
+    }
+} // namespace
+
+TEST_F(ContainerReportingTest, ARenamedPathThatIsStillThereKeepsItsRow)
+{
+    baselineContainerA({"/etc/one"});
+    container_files = {"/etc/one"};
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one"}));
+
+    // The destination half of `mv /etc/two /etc/one`, or a rename that failed
+    // after its event was emitted. Either way the file is there.
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(1u, targetedScans());
+    EXPECT_EQ(0u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ARenamedPathProvenAbsentLosesItsRowWithoutAReWalk)
+{
+    baselineContainerA({"/etc/one"});
+    container_files.clear(); // /etc/one is gone
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one"}));
+
+    // -1 is "no such row": syncFlag() reads the column off a row that is no
+    // longer there.
+    EXPECT_FALSE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(persisted, (std::vector<std::pair<std::string, int>> {{"a:/etc/one", OPERATION_DELETE}}));
+
+    // The whole point: no walk of the container.
+    EXPECT_EQ(1u, targetedScans());
+    EXPECT_EQ(0u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, BothHalvesOfOneRenameAreSettledInASingleScan)
+{
+    baselineContainerA({"/etc/one"});
+    container_files = {"/etc/two"}; // mv /etc/one /etc/two
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one", "/etc/two"}));
+
+    EXPECT_FALSE(storedRow("a", "/etc/one"));
+    EXPECT_TRUE(storedRow("a", "/etc/two"));
+
+    // One connector round trip for the pair, and no walk.
+    EXPECT_EQ(1u, targetedScans());
+    EXPECT_EQ(0u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, AnOrdinaryPathIsNeverRemovedEvenWhenTheReReadFindsNothing)
+{
+    baselineContainerA({"/etc/one"});
+    container_files.clear();
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({}, {"/etc/one"}));
+
+    // D15: a path staged from an open or an attribute change says nothing about
+    // whether the file still exists, and a failed read has causes that are not
+    // deletion. Only a rename earns the removal, and nothing here is escalated
+    // either -- there is no removal to miss.
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_TRUE(persisted.empty());
+    EXPECT_EQ(0u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, AnIncompleteScanKeepsTheRowAndReWalksInstead)
+{
+    baselineContainerA({"/etc/one"});
+    container_files.clear();
+    targeted_partial = 1;
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one"}));
+
+    // partial means the walker could not look -- a row cap, an unreadable
+    // rootfs, a rejected path. Absence proves nothing then, so the fallback is
+    // exactly what a rename cost before this change.
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, AnUnreachableConnectorKeepsTheRowAndReWalksInstead)
+{
+    baselineContainerA({"/etc/one"});
+    container_files.clear();
+    targeted_ret = -1;
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one"}));
+
+    // -1 and 0 both mean "keep the rows" (container_baseline.h). Collapsing
+    // them into "the file is gone" is the mass false delete that header warns
+    // about, one container at a time.
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, AContainerThatWasNotScannedKeepsTheRowAndReWalksInstead)
+{
+    baselineContainerA({"/etc/one"});
+    container_files.clear();
+    targeted_ret = 0;
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, AMissingStatusKeepsTheRowAndReWalksInstead)
+{
+    baselineContainerA({"/etc/one"});
+    container_files.clear();
+    targeted_status = false;
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one"}));
+
+    // Without a status there is no account of what the walker managed to look
+    // at, and the absence of a row is then just an absence of a row.
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, APathThatExistsButYieldsNoRowKeepsEveryRowInItsBatch)
+{
+    baselineContainerA({"/etc/one", "/etc/sock"});
+
+    // /etc/sock is a socket: the walker looks at it, counts it SCANNED and
+    // emits nothing. /etc/one really is gone. The counts stop agreeing with the
+    // rows, so neither is removed and the container is re-walked.
+    container_rowless = {"/etc/sock"};
+    container_files.clear();
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one", "/etc/sock"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/sock"));
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, APathWithAnotherSubmittedPathBeneathItIsNeverRemoved)
+{
+    baselineContainerA({"/etc/dir", "/etc/dir/file"});
+
+    // Submit a directory and a file inside it. Walking /etc/dir emits the
+    // file's row while the file's own lookup finds it already gone, so the
+    // counts balance while attributing the absence to the wrong path. Deleting
+    // /etc/dir's row here would be a false removal of a directory that exists.
+    container_children = {{"/etc/dir", {"/etc/dir/file"}}};
+    container_files.clear();
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/dir", "/etc/dir/file"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/dir"));
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ARenamedPathOutsideEveryConfiguredDirectoryReWalksInstead)
+{
+    baselineContainerA({"/etc/one"});
+    container_files.clear();
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/var/lib/x"}));
+
+    // C22: the event may name the file by its HOST path while the stored row is
+    // keyed by the internal one, so the row that should go is under a name this
+    // never saw. Escalating is what a rename did before this change.
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(0u, targetedScans());
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, OrdinaryAndRenamedPathsCostOneConnectorCall)
+{
+    baselineContainerA({"/etc/one", "/etc/two"});
+    container_files = {"/etc/two"};
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one"}, {"/etc/two"}));
+
+    // A write settling alongside a rename must not double the round trips.
+    EXPECT_EQ(1u, targetedScans());
+    EXPECT_EQ(0u, rewalks());
+    EXPECT_FALSE(storedRow("a", "/etc/one"));
+    EXPECT_TRUE(storedRow("a", "/etc/two"));
+}
+
+TEST_F(ContainerReportingTest, ARenamedPathDeeperThanTheConfiguredRecursionReWalksInstead)
+{
+    baselineContainerA({"/etc/one"});
+    container_files = {"/etc/sub/b"};
+
+    // /etc is configured at depth 0, so a walk emits /etc's own files and never
+    // descends into /etc/sub. Submitting /etc/sub/b as an individual file would
+    // store a row no walk can refresh, and the next scheduled baseline would
+    // delete it again -- one spurious creation and one spurious deletion per
+    // rename.
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/sub/a", "/etc/sub/b"}));
+
+    EXPECT_FALSE(storedRow("a", "/etc/sub/b"));
+    EXPECT_EQ(0u, targetedScans());
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ARenamedPathWithinTheConfiguredRecursionIsVerifiedNormally)
+{
+    configured_recursion_level = 1;
+    baselineContainerA({"/etc/one"});
+    container_files = {"/etc/sub/b"};
+
+    // Same paths, one level of recursion configured: now a walk would reach
+    // them, so the targeted re-read is allowed to stand in for it.
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/sub/a", "/etc/sub/b"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/sub/b"));
+    EXPECT_EQ(1u, targetedScans());
+    EXPECT_EQ(0u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, AFilteredRenameReWalksEvenWhenAnOrdinaryPathSurvives)
+{
+    baselineContainerA({"/etc/one"});
+    container_files = {"/etc/one"};
+
+    // The ordinary write survives selection, so the scan would succeed and prove
+    // nothing whatsoever about the discarded rename. Verifying what happens to
+    // be in scope and silently dropping the rest is how the stale row this
+    // whole change exists to remove would survive.
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/var/lib/x"}, {"/etc/one"}));
+
+    EXPECT_EQ(0u, targetedScans());
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ARenameNamingAConfiguredDirectoryItselfReWalksInstead)
+{
+    baselineContainerA({"/etc/one"});
+    container_files.clear();
+
+    // A configured root is not a file to re-read, and reading it as one would
+    // submit a whole directory with a one-row cap.
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(0u, targetedScans());
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ARenameOfAFileThatIsItselfAConfiguredEntryIsStillVerified)
+{
+    // <directories>/etc/passwd</directories> alongside <directories>/etc</directories>
+    // is ordinary configuration. The exact match on the first entry must not
+    // abandon the search: judged against /etc, /etc/passwd is a plain file a
+    // walk reaches, so the targeted re-read stands in for the walk as usual.
+    extra_configured = {"/etc/passwd"};
+    baselineContainerA({"/etc/passwd"});
+    container_files.clear();
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/passwd"}));
+
+    EXPECT_FALSE(storedRow("a", "/etc/passwd"));
+    EXPECT_EQ(1u, targetedScans());
+    EXPECT_EQ(0u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ASiblingSortingBetweenAPathAndItsChildDoesNotHideTheChild)
+{
+    configured_recursion_level = 2;
+    baselineContainerA({"/etc/a", "/etc/a.bak"});
+
+    // '.' sorts below '/', so /etc/a.bak falls between /etc/a and /etc/a/b.
+    // Searching the sorted path set from /etc/a itself would stop at /etc/a.bak
+    // and conclude /etc/a has nothing beneath it -- then delete its row while
+    // /etc/a/b proves the walk emitted that row for the directory, not for
+    // /etc/a. `mv /etc/a /etc/a.bak` puts exactly this pair in one batch.
+    container_children = {{"/etc/a", {"/etc/a/b"}}};
+    container_files = {"/etc/a.bak"};
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/a", "/etc/a.bak", "/etc/a/b"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/a"));
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ARowForAPathNobodySubmittedProvesNothingAndReWalks)
+{
+    baselineContainerA({"/etc/one"});
+
+    // /etc/one was a regular FILE when the rename fired: rt_file.bpf.c gates
+    // every rename half on is_regular_file(old_dentry->d_inode), so a directory
+    // rename emits no event at all and only a file can reach here. By the time
+    // the batch settles, a directory sits at that name, so the targeted scan
+    // descends and reports its single child instead of the path itself.
+    //
+    // One eligible child is what makes this the dangerous shape: emitLeaf()
+    // checks the row cap BEFORE emitting, so a second child would set
+    // `truncated` and `partial` would stop this on its own. With exactly one,
+    // the scan calls itself complete and every count balances -- one path
+    // submitted, one root scanned, one row. The row just names a path nobody
+    // asked about, which is no statement about /etc/one.
+    container_children = {{"/etc/one", {"/etc/one/file"}}};
+    container_files.clear();
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(1u, rewalks());
+}
+
+TEST_F(ContainerReportingTest, ARenameWhoseDestinationRowIsRefusedKeepsTheSourceRow)
+{
+    baselineContainerA({"/etc/one"});
+
+    // `mv /etc/one /etc/two` with the container already at its stored-row
+    // ceiling. The destination is looked at and reported, so its path IS seen --
+    // m_seen_paths records what the walker emitted, before the row is offered to
+    // the database -- and the ceiling then turns the row away.
+    //
+    // So the counts balance and /etc/one really is gone. The refusal is not what
+    // makes the absence unproven; it is what makes acting on it destructive.
+    // Deleting /etc/one's row would leave the file with NO row at all: /etc/two
+    // is on disk, its row was refused, and the only record of the file has just
+    // been retracted. The re-walk is the fallback that keeps the pair together.
+    container_reporting_test_row_limit(1);
+    container_files = {"/etc/two"};
+
+    fim_container_reconcile_batch_for_testing(RenameRequest({"/etc/one", "/etc/two"}));
+
+    EXPECT_TRUE(storedRow("a", "/etc/one"));
+    EXPECT_EQ(1u, rewalks());
 }

@@ -112,6 +112,19 @@ namespace fim_container_events
          * remove). One list, because the mode already says which it is. */
         std::vector<std::string> paths;
 
+        /* rereadPaths only: paths a RENAME named. Re-read in the SAME pass as
+         * `paths`, and additionally eligible to have their row removed -- but
+         * only where that one pass PROVES the path absent, which means the
+         * container was scanned, the scan reported itself complete, and the
+         * walker accounted for every submitted path. Anything short of that
+         * keeps every row and re-walks the container instead.
+         *
+         * A separate list rather than a flag per path because only these may be
+         * deleted: a path staged from an open or an attribute change says
+         * nothing about whether it still exists, and treating the two alike
+         * would widen row deletion to every path reconcile. */
+        std::vector<std::string> verify_paths;
+
         /* Whether this action may use delete detection AT ALL. False for every
          * path reconcile, without exception — see this file's header. */
         bool may_detect_deletions{false};
@@ -122,7 +135,12 @@ namespace fim_container_events
          * exact inference D15 forbids. */
         bool empty() const
         {
-            return (mode == ReconcileMode::rereadPaths || mode == ReconcileMode::deletePaths) && paths.empty();
+            if (mode == ReconcileMode::rereadPaths)
+            {
+                return paths.empty() && verify_paths.empty();
+            }
+
+            return mode == ReconcileMode::deletePaths && paths.empty();
         }
     };
 
@@ -177,6 +195,7 @@ namespace fim_container_events
 
         request.mode = ReconcileMode::rereadPaths;
         request.paths = batch.paths;
+        request.verify_paths = batch.verify;
         return request;
     }
 

@@ -209,33 +209,36 @@ namespace fim_container_events
 
             /* A rename. BOTH halves arrive: the engine emits one
              * RT_EV_FILE_RENAME naming the source and one naming the destination,
-             * in no guaranteed order, each filtered independently — and nothing in
-             * the record says which side a given event is. The two share an op_id,
-             * but only when the handle asked for completion records, which this
-             * consumer does not.
+             * in no guaranteed order — and nothing in the record says which side a
+             * given event is. The two share an op_id, but only when the handle
+             * asked for completion records, which this consumer does not.
              *
-             * Staging those paths as ordinary modifications would therefore be
-             * silently wrong: for `mv /etc/passwd /etc/passwd.bak` inside a
-             * container, the source event is indistinguishable from a write to
-             * /etc/passwd, so the stored row would be refreshed for a file that no
-             * longer exists, with nothing to ever correct it. A deletion that FIM
-             * never reports is the worst class of bug this consumer can have. The
-             * directory and name filters can also drop one half and keep the other,
-             * so even pairing by arrival would not be safe.
+             * Neither the side nor the pairing is needed, because the reconcile
+             * has to go and LOOK either way. Staging a rename path as an ordinary
+             * modification would be silently wrong -- for
+             * `mv /etc/passwd /etc/passwd.bak` the source event is
+             * indistinguishable from a write to /etc/passwd, so the stored row
+             * would be refreshed for a file that no longer exists -- but staging
+             * it for VERIFICATION is not: the re-read of the source finds nothing
+             * where the walker can still read its directory, which is the kernel's
+             * own statement that the path is gone, and the row goes with it. The
+             * destination half runs the same rule and is found, so it is upserted.
              *
-             * So a rename escalates its container instead. That sounds expensive and
-             * is not: Suspect is a set keyed by container in the staging buffer, so
-             * any number of renames between two consumer batches coalesces into one
-             * re-walk. A package upgrade renaming a thousand files costs exactly
-             * what one renaming a single file costs.
+             * Labelling the halves would not shorten that work. The issue's own
+             * analysis requires the positive check before any deletion regardless,
+             * because a rename can fail after its event is emitted (an LSM denial
+             * never reaches the VFS), because `begin_operation()` can let a stale
+             * entry ride on a later completion, and because RENAME_EXCHANGE and
+             * same-inode renames leave the source name in place. Once the check is
+             * mandatory, knowing which half is which changes no outcome.
              *
-             * The real fix belongs in the engine — labelling each half so a consumer
-             * can tell source from destination and pair the two, then applying the
-             * deletion and the creation directly instead of re-walking. That is its
-             * own piece of work: a flag in the record, and reconciliation that has
-             * to stay correct when only one half survives the filters.
+             * `path` empty means the record carried no usable filename. There is
+             * then nothing to verify, so this falls back to what every rename used
+             * to do: escalate the container to a re-walk, which finds both sides
+             * by itself. The same fallback covers a verification that cannot reach
+             * a clean verdict -- see fim_container_reconcile_batch().
              */
-            void onRename(std::uint64_t cgroup_id)
+            void onRename(std::uint64_t cgroup_id, const std::string& path = {}, unsigned int pid = 0)
             {
                 const auto resolution = m_map.classify(cgroup_id);
 
@@ -243,7 +246,16 @@ namespace fim_container_events
                 {
                     case CgroupClass::container:
                         bump(m_stats.renames_routed);
-                        m_staging.onDrops(resolution.container_id);
+
+                        if (path.empty())
+                        {
+                            m_staging.onDrops(resolution.container_id);
+                        }
+                        else
+                        {
+                            m_staging.onRename(resolution.container_id, path, pid);
+                        }
+
                         return;
 
                     case CgroupClass::notContainer:

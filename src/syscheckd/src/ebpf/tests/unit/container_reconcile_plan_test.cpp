@@ -58,6 +58,15 @@ namespace
         return batch;
     }
 
+    Batch RenameBatch(const std::string& container_id, const std::vector<std::string>& renamed)
+    {
+        Batch batch;
+        batch.container_id = container_id;
+        batch.verify = renamed;
+        batch.suspect = false;
+        return batch;
+    }
+
 } // namespace
 
 TEST(ContainerReconcilePlanTest, APathBatchBecomesARereadOfExactlyThosePaths)
@@ -207,4 +216,82 @@ TEST(ContainerReconcilePlanTest, ARemovalIsNeverPromotedToAWalk)
         EXPECT_NE(ReconcileMode::rebaselineAll, request.mode);
         EXPECT_FALSE(request.may_detect_deletions);
     }
+}
+
+TEST(ContainerReconcilePlanTest, ARenameBatchBecomesARereadCarryingTheVerifyPaths)
+{
+    const auto request = PlanFor(RenameBatch("container-a", {"/etc/passwd", "/etc/passwd.bak"}));
+
+    // Same mode as any other path reconcile: the paths are re-read, and only the
+    // ones listed here may additionally have their row removed once that re-read
+    // proves them gone.
+    EXPECT_EQ(ReconcileMode::rereadPaths, request.mode);
+    EXPECT_EQ("container-a", request.container_id);
+    EXPECT_TRUE(request.paths.empty());
+    ASSERT_EQ(2u, request.verify_paths.size());
+    EXPECT_EQ("/etc/passwd", request.verify_paths[0]);
+    EXPECT_EQ("/etc/passwd.bak", request.verify_paths[1]);
+
+    // may_detect_deletions governs whether a WALK may derive deletions from rows
+    // it did not refresh. This is not a walk, and the rows it removes are named.
+    EXPECT_FALSE(request.may_detect_deletions);
+}
+
+TEST(ContainerReconcilePlanTest, ARenameOnlyBatchIsNotEmpty)
+{
+    // empty() drops a path batch that resolved to nothing. A batch carrying only
+    // renamed paths has real work -- including, possibly, a row to remove -- so
+    // being swallowed by that rule would lose the deletion entirely.
+    EXPECT_FALSE(PlanFor(RenameBatch("container-a", {"/etc/passwd"})).empty());
+
+    Batch nothing;
+    nothing.container_id = "container-a";
+    EXPECT_TRUE(PlanFor(nothing).empty());
+}
+
+TEST(ContainerReconcilePlanTest, OrdinaryAndRenamedPathsTravelInOneRequest)
+{
+    Batch batch;
+    batch.container_id = "container-a";
+    batch.paths = {"/etc/hosts"};
+    batch.verify = {"/etc/passwd"};
+
+    const auto request = PlanFor(batch);
+
+    // One request means one connector call. Splitting them would double the
+    // round trips whenever a write settles alongside a rename.
+    EXPECT_EQ(ReconcileMode::rereadPaths, request.mode);
+    EXPECT_EQ((std::vector<std::string>{"/etc/hosts"}), request.paths);
+    EXPECT_EQ((std::vector<std::string>{"/etc/passwd"}), request.verify_paths);
+}
+
+TEST(ContainerReconcilePlanTest, AnUnlinkBatchStillWinsOverEverythingElse)
+{
+    // The kernel STATED the removal, so it supersedes any re-read. Pinned here
+    // because verify_paths must not be able to smuggle paths past that branch.
+    Batch batch;
+    batch.container_id = "container-a";
+    batch.unlinked = {"/etc/gone"};
+    batch.paths = {"/etc/hosts"};
+    batch.verify = {"/etc/passwd"};
+
+    const auto request = PlanFor(batch);
+
+    EXPECT_EQ(ReconcileMode::deletePaths, request.mode);
+    EXPECT_EQ((std::vector<std::string>{"/etc/gone"}), request.paths);
+    EXPECT_TRUE(request.verify_paths.empty());
+    EXPECT_FALSE(request.may_detect_deletions);
+}
+
+TEST(ContainerReconcilePlanTest, ASuspectBatchStillWinsOverRenamedPaths)
+{
+    Batch batch;
+    batch.container_id = "container-a";
+    batch.suspect = true;
+    batch.verify = {"/etc/passwd"};
+
+    const auto request = PlanFor(batch);
+
+    EXPECT_EQ(ReconcileMode::rewalkContainer, request.mode);
+    EXPECT_TRUE(request.verify_paths.empty());
 }

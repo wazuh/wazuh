@@ -43,6 +43,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42607](https://github.com/wazuh/wazuh/issues/42607) | A rename inside a monitored container no longer re-walks that container's whole filesystem. Both halves of the rename are re-read instead, and the stored row for a path is removed only where that re-read proves the path is gone; when it cannot, the container is re-walked as before. |
 | [#39304](https://github.com/wazuh/wazuh/issues/39304) | Unified byte-to-hex conversion into a single shared implementation. |
 | [#39306](https://github.com/wazuh/wazuh/issues/39306) | Replaced the duplicated `expandAbsolutePath` helper with `FileSystemUtils`. |
 | [#39307](https://github.com/wazuh/wazuh/issues/39307) | Removed duplicated join code in the agent data provider. |

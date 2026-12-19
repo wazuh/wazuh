@@ -580,3 +580,145 @@ TEST(ContainerEventStaging, LifecycleWorkIsHeldUntilRelease)
     const auto batches = drainAll(staging);
     ASSERT_EQ(2u, batches.size()) << "lifecycle work raised before release() was lost";
 }
+
+/* --- renamed paths ---------------------------------------------------------
+ *
+ * A rename emits one event per path with nothing saying which half it is, so
+ * both are staged for verification and the reconcile decides from the
+ * filesystem. These pin the properties that would fail silently: a verification
+ * downgraded to a plain re-read (the stale row then survives forever), and a
+ * rename split into its own batch (one connector call per batch is the whole
+ * reason verification is affordable).
+ */
+
+TEST(ContainerEventStaging, ARenamedPathIsServedApartFromOrdinaryPaths)
+{
+    ContainerEventStaging staging(1024, 128);
+
+    staging.onEvent("c1", "/etc/hosts");
+    staging.onRename("c1", "/etc/passwd");
+    staging.release();
+
+    const auto batches = drainAll(staging);
+
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_EQ((std::vector<std::string> {"/etc/hosts"}), batches[0].paths);
+    EXPECT_EQ((std::vector<std::string> {"/etc/passwd"}), batches[0].verify);
+    EXPECT_EQ(1u, staging.stats().renamed);
+}
+
+TEST(ContainerEventStaging, AnOrdinaryEventNeverDowngradesAStagedRename)
+{
+    ContainerEventStaging staging(1024, 128);
+
+    staging.onRename("c1", "/etc/passwd", 1234);
+    staging.onEvent("c1", "/etc/passwd", 5678);
+    staging.release();
+
+    const auto batches = drainAll(staging);
+
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_TRUE(batches[0].paths.empty());
+    EXPECT_EQ((std::vector<std::string> {"/etc/passwd"}), batches[0].verify);
+}
+
+TEST(ContainerEventStaging, ARenameUpgradesAnAlreadyStagedOrdinaryPath)
+{
+    ContainerEventStaging staging(1024, 128);
+
+    staging.onEvent("c1", "/etc/passwd");
+    staging.onRename("c1", "/etc/passwd");
+    staging.release();
+
+    const auto batches = drainAll(staging);
+
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_TRUE(batches[0].paths.empty());
+    EXPECT_EQ((std::vector<std::string> {"/etc/passwd"}), batches[0].verify);
+}
+
+TEST(ContainerEventStaging, RenamedPathsShareTheContainerPathBudgetAndEscalateWithIt)
+{
+    ContainerEventStaging staging(2, 128);
+
+    staging.onRename("c1", "/a");
+    staging.onRename("c1", "/b");
+    staging.onRename("c1", "/c");
+    staging.release();
+
+    const auto batches = drainAll(staging);
+
+    // Suspect supersedes: the re-walk finds every one of those renames, so
+    // overflowing the budget is an upgrade rather than a loss.
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_TRUE(batches[0].suspect);
+    EXPECT_TRUE(batches[0].verify.empty());
+    EXPECT_EQ(1u, staging.stats().path_overflows);
+}
+
+TEST(ContainerEventStaging, AnUnlinkSupersedesAStagedRenameOfTheSamePath)
+{
+    ContainerEventStaging staging(1024, 128);
+
+    staging.onRename("c1", "/etc/passwd");
+    staging.onUnlink("c1", "/etc/passwd");
+    staging.release();
+
+    const auto batches = drainAll(staging);
+
+    // The kernel STATED the removal, so there is nothing left to verify and no
+    // reason to pay for a re-read that can only find nothing.
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_EQ((std::vector<std::string> {"/etc/passwd"}), batches[0].unlinked);
+    EXPECT_TRUE(batches[0].verify.empty());
+    EXPECT_TRUE(batches[0].paths.empty());
+}
+
+TEST(ContainerEventStaging, ADropEscalationDiscardsStagedRenames)
+{
+    ContainerEventStaging staging(1024, 128);
+
+    staging.onRename("c1", "/etc/passwd");
+    staging.onDrops("c1");
+    staging.release();
+
+    const auto batches = drainAll(staging);
+
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_TRUE(batches[0].suspect);
+    EXPECT_TRUE(batches[0].verify.empty());
+}
+
+TEST(ContainerEventStaging, ARenameAfterAWriteIsCountedAsRenamed)
+{
+    ContainerEventStaging staging(1024, 128);
+
+    // An atomic-write editor writes a temporary file and then renames it, so
+    // this order is the commonest rename there is. Counting it only on first
+    // staging left it invisible.
+    staging.onEvent("c1", "/etc/passwd.tmp");
+    staging.onRename("c1", "/etc/passwd.tmp");
+
+    EXPECT_EQ(1u, staging.stats().renamed);
+
+    // Sticky, and counted once however many events follow.
+    staging.onRename("c1", "/etc/passwd.tmp");
+    staging.onEvent("c1", "/etc/passwd.tmp");
+    EXPECT_EQ(1u, staging.stats().renamed);
+
+    staging.release();
+    const auto batches = drainAll(staging);
+
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_EQ((std::vector<std::string> {"/etc/passwd.tmp"}), batches[0].verify);
+}
+
+TEST(ContainerEventStaging, AWriteToAPathNeverStagedByARenameIsNotCountedAsRenamed)
+{
+    ContainerEventStaging staging(1024, 128);
+
+    staging.onEvent("c1", "/etc/hosts");
+    staging.onEvent("c1", "/etc/hosts");
+
+    EXPECT_EQ(0u, staging.stats().renamed);
+}

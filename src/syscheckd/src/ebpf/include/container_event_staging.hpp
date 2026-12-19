@@ -93,6 +93,23 @@ namespace fim_container_events
         /* Paths to re-read, empty when `suspect` is set or `unlinked` is used. */
         std::vector<std::string> paths;
 
+        /* Paths a RENAME named. Re-read exactly like `paths`, in the SAME pass,
+         * and additionally allowed to have their stored row removed -- but only
+         * when the re-read PROVES the path absent. A rename emits one event for
+         * the source and one for the destination, in no order and with nothing
+         * saying which is which, so both arrive here and the same rule settles
+         * both: the destination is found and upserted, the source is not found
+         * and its row goes. Pairing the two would add nothing, because the
+         * proof has to be obtained either way -- a rename can fail after its
+         * event is emitted, and RENAME_EXCHANGE and same-inode renames leave
+         * the source name in place.
+         *
+         * Carried beside `paths` rather than instead of them so one container's
+         * settled work stays ONE batch and therefore one scan: splitting them
+         * would double the connector round trips whenever ordinary writes and a
+         * rename settle together. */
+        std::vector<std::string> verify;
+
         /* Paths the KERNEL reported unlinked. Not a re-read: the file is gone and
          * an RT_EV_FILE_UNLINK event says so, so the stored row is reported deleted
          * and removed. A batch carries either `paths` or `unlinked`, never both, so
@@ -134,6 +151,7 @@ namespace fim_container_events
         unsigned long long settle_early{0};  /* paths released early: the writer had exited */
         unsigned long long settle_expired{0};/* paths released on the settle delay instead */
         unsigned long long unlinked{0};      /* paths the kernel reported unlinked */
+        unsigned long long renamed{0};       /* staged entries that acquired the verification flag */
     };
 
     /* Is this pid still alive? Injected so the buffer stays testable without
@@ -187,8 +205,16 @@ namespace fim_container_events
 
             /* Stage one changed path, triggered by `pid` (0 when unknown, which
              * simply means the settle falls back to its delay). Never blocks on the
-             * consumer, and allocates at most one string. */
-            void onEvent(const std::string& container_id, const std::string& path, unsigned int pid = 0)
+             * consumer, and allocates at most one string.
+             *
+             * `verify_absence` marks the path as one whose row may be DELETED if
+             * the re-read proves it gone -- see Batch::verify. It is sticky: an
+             * ordinary write to an already-staged renamed path must not downgrade
+             * it, because the rename still has to be settled either way, and a
+             * downgrade would leave the stale row behind with nothing to correct
+             * it. */
+            void onEvent(const std::string& container_id, const std::string& path, unsigned int pid = 0,
+                         bool verify_absence = false)
             {
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
@@ -243,6 +269,17 @@ namespace fim_container_events
                          * newer pid, so the liveness probe asks about the writer
                          * that is actually holding the file now. */
                         staged->second.pid = pid;
+
+                        /* Counted here too, not only on first staging: a file
+                         * written and then renamed -- what an atomic-write editor
+                         * does -- takes this branch, and leaving it uncounted made
+                         * the commonest rename of all invisible in the stats. */
+                        if (verify_absence && !staged->second.verify)
+                        {
+                            staged->second.verify = true;
+                            ++m_stats.renamed;
+                        }
+
                         ++m_stats.deduplicated;
                         return;
                     }
@@ -257,11 +294,26 @@ namespace fim_container_events
                         return;
                     }
 
-                    it->second.emplace(path, PathState{pid, Clock::now() + m_settle_delay});
+                    it->second.emplace(path, PathState{pid, Clock::now() + m_settle_delay, verify_absence});
                     ++m_stats.staged;
+
+                    if (verify_absence)
+                    {
+                        ++m_stats.renamed;
+                    }
                 }
 
                 notify();
+            }
+
+            /* One half of a rename (RT_EV_FILE_RENAME), naming either the source
+             * or the destination -- the record does not say which, and this does
+             * not need to know. Staged exactly like an ordinary change, with the
+             * verification flag set so the reconcile may remove the row if the
+             * re-read proves the path gone. See Batch::verify. */
+            void onRename(const std::string& container_id, const std::string& path, unsigned int pid = 0)
+            {
+                onEvent(container_id, path, pid, /*verify_absence=*/true);
             }
 
             /* The kernel reported this path UNLINKED (RT_EV_FILE_UNLINK).
@@ -565,6 +617,10 @@ namespace fim_container_events
             {
                 unsigned int      pid{0};
                 Clock::time_point deadline{};
+
+                /* This path came from a rename, so the reconcile may delete its
+                 * row once the re-read proves it absent. See Batch::verify. */
+                bool verify{false};
             };
 
             using PathStates = std::map<std::string, PathState>;
@@ -613,6 +669,7 @@ namespace fim_container_events
                 }
 
                 out.paths.clear();
+                out.verify.clear();
                 out.unlinked.clear();
                 out.lifecycle = Batch::Lifecycle::none;
 
@@ -686,12 +743,13 @@ namespace fim_container_events
                 for (auto container = m_pending.begin(); container != m_pending.end(); ++container)
                 {
                     std::vector<std::string> settled;
+                    std::vector<std::string> settled_verify;
 
                     for (auto path = container->second.begin(); path != container->second.end();)
                     {
                         if (isSettledLocked(path->second, now, probes))
                         {
-                            settled.push_back(path->first);
+                            (path->second.verify ? settled_verify : settled).push_back(path->first);
                             path = container->second.erase(path);
                         }
                         else
@@ -700,7 +758,7 @@ namespace fim_container_events
                         }
                     }
 
-                    if (settled.empty())
+                    if (settled.empty() && settled_verify.empty())
                     {
                         continue;
                     }
@@ -708,6 +766,7 @@ namespace fim_container_events
                     out.container_id = container->first;
                     out.suspect = false;
                     out.paths = std::move(settled);
+                    out.verify = std::move(settled_verify);
 
                     /* Anything still settling keeps the container pending, so the
                      * remainder is served in a later batch rather than dropped. */
