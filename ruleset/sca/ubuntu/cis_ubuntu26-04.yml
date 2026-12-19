@@ -5673,7 +5673,7 @@ checks:
     rules:
       - "f:/etc/cron.allow"
       - 'c:stat -Lc "%a" /etc/cron.allow -> r:640|600|400'
-      - 'c:stat -Lc "%U %G" /etc/cron.allow -> r:^root root$'
+      - 'c:stat -Lc "%U %G" /etc/cron.allow -> r:^root root$|^root crontab$'
 
   # 2.4.2.1 Ensure at is restricted to authorized users. (Automated)
   - id: 41601
