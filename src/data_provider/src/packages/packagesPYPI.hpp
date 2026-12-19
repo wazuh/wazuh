@@ -29,20 +29,6 @@
 
 const static std::map<std::string, std::string> FILE_MAPPING_PYPI {{"egg-info", "PKG-INFO"}, {"dist-info", "METADATA"}};
 
-/**
- * @brief File IO utils that read lines through PackageMetadataFileIO, so only non-empty regular files within the
- * size limit are read.
- */
-class PackageMetadataFileIOUtils final : public file_io::FileIOUtils
-{
-    public:
-        void readLineByLine(const std::filesystem::path& filePath,
-                            const std::function<bool(const std::string&)>& callback) const override
-        {
-            PackageMetadataFileIO::readLineByLine(filePath, callback);
-        }
-};
-
 class PYPI final
 {
         std::unique_ptr<IFileIOUtils> m_fileIOUtils;

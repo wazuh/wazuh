@@ -122,6 +122,7 @@
 | [#42469](https://github.com/wazuh/wazuh/issues/42469) | Fixed FIM reporting 2147483647 as the size of files of 2 GiB or more in the previous size of modified events, in deleted events, and in file inventory documents rebuilt from the FIM database. |
 | [#42614](https://github.com/wazuh/wazuh/issues/42614) | Fixed the macOS agent package upgrade test in CI skipping every step and always reporting success. |
 | [#42717](https://github.com/wazuh/wazuh/pull/42717) | Fixed SCA checks that failed compliant hosts, passed non-compliant ones or were never evaluated in 27 policies: the GRUB 2 paths of the Amazon Linux 2023, Amazon Linux 2 and CentOS 8, 9 and 10 bootloader checks, a missing `r:` prefix in the AlmaLinux and CentOS crypto policy check, the spacing around ` -> ` and ` && `, the IIS request filtering limits, the MaxSessions and umask comparisons of the Oracle Linux 9 and 10 and RHEL 6 policies, regular expressions that never matched or did not compile, backslashes lost inside `sh -c` commands, the Ubuntu 26.04 drop-in globs, the Amazon Linux 2023 LogLevel and faillock checks, and the Amazon Linux 2023 SSH checks, which now accept settings in `/etc/ssh/sshd_config.d`. |
+| [#42818](https://github.com/wazuh/wazuh/issues/42818) | Fixed the agent listing none of the packages of Arch Linux and the distributions built on it since libalpm was removed (#35987). They are read again, from pacman's local database, without libalpm. |
 
 ## Prior versions
 
