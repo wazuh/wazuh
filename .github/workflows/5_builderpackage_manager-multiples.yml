@@ -78,6 +78,8 @@ on:
       - ".github/actions/check_files/check_files.py"
       - ".github/actions/check_files/requirements.txt"
       - ".github/actions/check_files/manager_base.csv"
+      - ".github/actions/check_files/manager_systemd.csv"
+      - ".github/actions/check_files/check_manager_systemd.py"
       - ".github/actions/5_builderpackage_manager-upgrade-rules-test/**"
       # The build job uploads the .deb with it (if: always()) and the integration job installs the
       # package that download_package fetches back: the hand-off between the two jobs.

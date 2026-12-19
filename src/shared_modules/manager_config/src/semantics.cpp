@@ -9,6 +9,8 @@
  */
 #include "semantics.hpp"
 
+#include "manager_config/legacy_local_ip.h"
+
 #include "managerConfDir.hpp"
 #include "systemCaBundle.hpp"
 
@@ -211,18 +213,20 @@ namespace manager_config::detail
         if (const std::string address = str(get(doc, "/remote/legacy/local_ip"));
             legacyEnabled && !address.empty() && (ipv6Option == nullptr || ipv6Option->IsBool()))
         {
-            const bool ipv6 = boolean(ipv6Option, false);
-            const bool isIpv6 = address.find(':') != std::string::npos;
-            if (!ipv6 && isIpv6)
+            // The verdict is the one remoted's reader reaches: both call the same function.
+            switch (mconf_legacy_local_ip_family(address.c_str(), boolean(ipv6Option, false)))
             {
-                errors.push_back(
-                    {"/remote/legacy/local_ip", "an IPv6 address needs <ipv6>yes</ipv6>: the legacy listener is IPv4"});
-            }
-            else if (ipv6 && !isIpv6 && address != "0.0.0.0")
-            {
-                errors.push_back({"/remote/legacy/local_ip",
-                                  "an IPv4 local_ip requires <ipv6>no</ipv6>; with <ipv6>yes</ipv6>, configure an "
-                                  "IPv6 local_ip. Use 0.0.0.0 or omit local_ip only to listen on every interface"});
+                case MCONF_LEGACY_LOCAL_IP_IPV6_ON_IPV4_LISTENER:
+                    errors.push_back({"/remote/legacy/local_ip",
+                                      "an IPv6 address needs <ipv6>yes</ipv6>: the legacy listener is IPv4"});
+                    break;
+                case MCONF_LEGACY_LOCAL_IP_IPV4_ON_IPV6_LISTENER:
+                    errors.push_back({"/remote/legacy/local_ip",
+                                      "an IPv4 local_ip requires <ipv6>no</ipv6>; with <ipv6>yes</ipv6>, configure an "
+                                      "IPv6 local_ip. Use 0.0.0.0 or omit local_ip only to listen on every interface"});
+                    break;
+                case MCONF_LEGACY_LOCAL_IP_MATCHES:
+                case MCONF_LEGACY_LOCAL_IP_EVERY_INTERFACE: break;
             }
         }
 

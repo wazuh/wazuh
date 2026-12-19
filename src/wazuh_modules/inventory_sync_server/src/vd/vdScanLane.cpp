@@ -12,6 +12,7 @@
 
 #include "json.hpp"
 #include "loggerHelper.h"
+#include "vdFeedNotReady.hpp"
 
 #include <uds_http_server/logThrottle.hpp>
 #include <wazuh_metrics/manager.hpp>
@@ -38,7 +39,8 @@ namespace
     /* A scan that failed because the indexer is unreachable is retryable, so it answers 503 rather
      * than the 500 an agent logs as a protocol error. */
     constexpr auto SCAN_INDEXER_UNAVAILABLE_BODY {R"({"error":"Service unavailable","code":503})"};
-    constexpr auto FEED_NOT_READY_BODY {R"({"error":"vulnerability feed not ready","code":503})"};
+    /* The agent recognizes this answer by its `error` text, which both sides take from vdFeedNotReady.hpp. */
+    constexpr auto FEED_NOT_READY_BODY {"{\"error\":\"" VD_FEED_NOT_READY_ERROR "\",\"code\":503}"};
 
     /* On-demand scan outcomes. The caller is the Task Manager's dispatcher, which classifies by
      * STATUS first and reads `error` only for the log line, so the statuses carry the meaning:
