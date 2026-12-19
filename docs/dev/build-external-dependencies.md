@@ -27,7 +27,7 @@ Implementation details for whoever changes the scripts or the workflow are in [M
 
 ## Bump a dependency
 
-1. Edit its entry in `dependencies.json`: `version`, `revision`, `url`, `upstream_sha256` (`curl -fsSL <url> | sha256sum`) and `patches` if they change. The `version` of `cpython` must match `framework/.python-version`; the `revision` of `libbpf-bootstrap` must match `LIBBPF_TAG` in `packages/externals/ebpf/build_ebpf.sh`.
+1. Edit its entry in `dependencies.json`: `version`, `revision`, `url`, `upstream_sha256` (`curl -fsSL <url> | sha256sum`) and `patches` if they change. The `version` of `cpython` must match `framework/.python-version`; the `revision` of `libbpf-bootstrap` must match `LIBBPF_TAG` in `packages/externals/ebpf/build_ebpf.sh`; the `version` of `gcc-runtime` must match `GCC_VERSION` in `packages/externals/runtime/build_gcc_runtime.sh`, and both follow the compiler of the manager builder images.
 2. Regenerate and commit `dependencies.json`, `src/deps.lock.mk` and `README.md`:
    ```bash
    python3 packages/externals/deps.py check
@@ -103,7 +103,7 @@ make -C src deps TARGET=manager DEPS_POOL_URL=file:///tmp/pool
 
 The GeoIP databases the manager embeds are not in the inventory. `make deps TARGET=manager` downloads the two the manifest at `GEO_DB_MANIFEST_URL` lists (default `https://api.cloud.wazuh.com/maxmind_geoip/manifest.json`) into `src/external/geo_db/`, checks each against the md5 of the manifest and fails if it cannot, so a package carries the export of the day it was built. An existing `src/external/geo_db/manifest.json` is not downloaded again: for an offline build, copy that directory from a tree where `make deps` ran.
 
-To build everything from sources instead of precompiled tarballs: `make deps EXTERNAL_SRC_ONLY=yes`. `cpython` still comes built, from its `sources/`. On the Linux agent it skips `libbpf-bootstrap`, which has no sources, and prints `[!] Dependency libbpf-bootstrap skipped: ...`, so the agent runs without eBPF whodata. Only the dependencies built from sources take the project's build type: with `DEBUG=yes` they build in Debug (`-g -O0`), and `EXTERNAL_SANITIZE=yes` together with `FSANITIZE=yes` or `TSANITIZE=yes` also instruments them, which only C++ module tests can use (the C executables that link `libwazuhext` no longer link). Run `make clean-external` when switching between Release, Debug and a sanitizer. Pool artifacts are always Release and uninstrumented: `build_external.sh` refuses to run with `DEBUG`, `FSANITIZE`, `TSANITIZE` or `EXTERNAL_SANITIZE` set.
+To build everything from sources instead of precompiled tarballs: `make deps EXTERNAL_SRC_ONLY=yes`. `cpython` still comes built, from its `sources/`, and `gcc-runtime` is skipped: the compiler of the system then builds every C++ dependency, so its own runtime is the right one. On the Linux agent it skips `libbpf-bootstrap`, which has no sources, and prints `[!] Dependency libbpf-bootstrap skipped: ...`, so the agent runs without eBPF whodata. Only the dependencies built from sources take the project's build type: with `DEBUG=yes` they build in Debug (`-g -O0`), and `EXTERNAL_SANITIZE=yes` together with `FSANITIZE=yes` or `TSANITIZE=yes` also instruments them, which only C++ module tests can use (the C executables that link `libwazuhext` no longer link). Run `make clean-external` when switching between Release, Debug and a sanitizer. Pool artifacts are always Release and uninstrumented: `build_external.sh` refuses to run with `DEBUG`, `FSANITIZE`, `TSANITIZE` or `EXTERNAL_SANITIZE` set.
 
 To reproduce a workflow leg: pull its image with `GHCR_TOKEN=<token> GITHUB_ACTOR=<user> bash packages/externals/pull_builder_image.sh pkg_rpm_agent_builder_amd64 linux agent amd64`, which prints `<local_name>:<tag> = <image> = <digest>`, and run `bash packages/externals/generate_external.sh --system rpm --architecture amd64 --target agent --tag <tag> --verbose`. `DEPS_BUILD="curl openssl"` builds only those and takes the rest from the pool. The output lands in `packages/output_externals/pool/`. `libbpf-bootstrap` builds on `ubuntu:24.04` with `libelf-dev`, `zlib1g-dev`, git, make, curl, python3 and the clang 20 and Zig versions the script pins: `bash packages/externals/ebpf/build_ebpf.sh` writes `output/<arch>/libbpf-bootstrap.tar.gz` under the current directory.
 
@@ -122,7 +122,7 @@ deps/pool/<name>/<version>-<key>/
 └── windows/<name>.tar.gz
 ```
 
-Header-only libraries, test frameworks and data (`built: false`) have `sources/` only; `binaries` limits the platforms that get a tarball. `libbpf-bootstrap` has no `sources/` and also ships `linux/{arm32,i386,ppc64le}/`. `cpython` ships its built tree under `sources/` and the interpreter under `linux/`.
+Header-only libraries, test frameworks and data (`built: false`) have `sources/` only; `binaries` limits the platforms that get a tarball. `libbpf-bootstrap` has no `sources/` and also ships `linux/{arm32,i386,ppc64le}/`. `gcc-runtime` has no `sources/` either. `cpython` ships its built tree under `sources/` and the interpreter under `linux/`.
 
 `manifest.json` records the inventory entry, the full `inputs_hash`, the refs of its links, the sha256 of every file, the toolchain of each build leg, and the run and commit that built it.
 
@@ -136,11 +136,12 @@ The key is the first 12 hex digits of a sha256 over everything that decides the 
 | Its patches and overlay files | that library and the ones that link it |
 | Its block in `src/external/CMakeLists.txt` | that library and the ones that link it |
 | The text outside the blocks, the `# deps-recipe` blocks of `src/CMakeLists.txt`, `src/Makefile` and `src/cmake/WazuhExternalFlags.cmake` | every compiled library |
-| The `# deps-recipe` blocks of `build_external.sh`, `generate_external.sh`, `consolidate.sh` | every library except cpython and libbpf-bootstrap |
+| The `# deps-recipe` blocks of `build_external.sh`, `generate_external.sh`, `consolidate.sh` | every library except cpython, libbpf-bootstrap and gcc-runtime |
 | A `# deps-entry <name>` block of those scripts | that library and the ones that link it |
 | The macOS runners and Xcode version in `builder-images.json` | every library built on macOS |
 | `framework/cpython/compile.sh`, `framework/cpython/custom/**`, `framework/requirements.txt`, `framework/.python-version`, the `# cpython-recipe` block of `src/Makefile` | cpython |
 | `ebpf/build_ebpf.sh`, `src/syscheckd/src/ebpf/src/modern.bpf.c` | libbpf-bootstrap |
+| `runtime/build_gcc_runtime.sh` | gcc-runtime |
 | `KEY_EPOCH` in `deps.py` | everything |
 
 Whole-line `#` comments of those files are ignored, so a comment or header edit gives no new ref (`#!` lines, patches, overlays and C sources count as they are). The `# deps-recipe` blocks wrap only what reaches the external build; product settings around them (Wazuh include directories, SELinux, audit, jemalloc options) are left out, and so are the test, Debug and sanitizer options (`TEST`, `ENGINE_TEST`, `DEBUG`, `FSANITIZE`, `TSANITIZE`, `EXTERNAL_SANITIZE`, the Debug flags and the Debug branch of `WazuhExternalFlags.cmake`), since the pool is never built with them: `build_external.sh` clears them and fails if the configured cache has any of them. Header-only targets in `src/external/CMakeLists.txt` sit in the `# deps-entry` block of their `built: false` entry, which goes into no key. The plumbing of the pipeline scripts (logging, leg selection, argument handling, toolchain records, guards that only abort) is left out too. What one library needs from the pipeline scripts (the expat workaround of `dbus`, the Perl modules of `openssl`, the autotools of `libplist`, the `sqlite`, `cJSON` and `procps` fixes) goes in a `# deps-entry <name>` block there, whose name must be an inventory entry not built by its own script. Nothing checks where a new setting goes: one that changes how the dependencies compile must go inside a block. Linking is declared in `links` and must match the `DEPENDS` of the library's `ExternalProject_Add`; `deps.py check` fails when a block uses a library its `links` do not reach.
@@ -152,7 +153,8 @@ Runs on pull requests (drafts included) that touch the key paths, `packages/exte
 ```
 check ─► build-externals (7 legs) ─┐                                    ┌─► smoke-build (7) ───┐
   │                                ├─► consolidate ─► cpython (2) ─► pool ─┤                      ├─► publish ─► verify
-  └────► build-ebpf ───────────────┘                                    └─► smoke-sources (2) ─┘
+  ├────► build-ebpf ───────────────┘                                 ▲  └─► smoke-sources (2) ─┘
+  └────► gcc-runtime (2) ────────────────────────────────────────────┘
 ```
 
 | Job | What it does |
@@ -160,6 +162,7 @@ check ─► build-externals (7 legs) ─┐                                    
 | `check` | `lock --check` and `plan`: which refs are missing. Nothing else runs if none is. |
 | `build-externals` | One leg per system, arch and target, in the builder image `builder-images.json` names, with the tag of the `VERSION.json` version (macOS natively). Builds the missing libraries; the rest come from the pool. |
 | `build-ebpf` | Builds `libbpf-bootstrap` for every Linux arch with clang 20 and Zig. |
+| `gcc-runtime` | Copies `libstdc++.so.6` and `libgcc_s.so.1` out of the manager builder image, for amd64 and arm64. |
 | `consolidate` | Merges the legs into one pool tree and writes the manifests. |
 | `cpython` | Builds the interpreter and its wheels against the other refs, for amd64 and arm64 (manager only). |
 | `pool` | Packs every new ref into `pool-new`; later jobs check its sha256. |
@@ -171,6 +174,8 @@ check ─► build-externals (7 legs) ─┐                                    
 Build legs: agent on `rpm-amd64` (CentOS 6 image, glibc 2.12), `rpm-arm64` (CentOS 7 image), `macos-intel64`, `macos-arm64` and `windows-i686` (MinGW, in `compile_windows_agent`); manager on `rpm-amd64` and `rpm-arm64` (CentOS 7 image). There are no deb legs and no macOS or Windows manager. Intermediate artifacts go to the CI internal S3 bucket.
 
 `cpython` and `libbpf-bootstrap` are built by their own scripts (`framework/cpython/compile.sh`, `ebpf/build_ebpf.sh`). Like `build_external.sh` for the rest, both download the release tarball of their inventory `url` and check it against `upstream_sha256`. A wheel bump in `framework/requirements.txt` rebuilds only cpython.
+
+`gcc-runtime` is not compiled. `runtime/build_gcc_runtime.sh` runs in the manager builder image of each architecture and packs the `libstdc++.so.6` and `libgcc_s.so.1` of its compiler, the one that builds every manager ref, with the `libstdc++.so` and `libgcc_s.so` the linker looks for. It fails when that compiler is not the `version` of the entry, whose `url` and `upstream_sha256` name the GCC release for the record and are not downloaded. `make deps TARGET=manager` extracts it to `src/external/gcc-runtime/`. `src/Makefile` uses it only where the `libstdc++` of the system is older (its newest `GLIBCXX` version is lower): it then puts that directory first on the link line and copies those two files to `build/lib`, from where `install.sh` installs them. This is what lets the precompiled C++ dependencies link on RHEL 9. Since the builder images stay out of the keys, a compiler change in them needs the entry bumped together with `KEY_EPOCH`.
 
 ### Publishing
 
@@ -257,6 +262,7 @@ A ref no branch uses stays in the pool. Every week the manager scan of internal-
 | libbpf-bootstrap | x | - | - | - | linux bin only |
 | libplist | - | - | x | - | bin |
 | cpython | - | x | - | - | bin |
+| gcc-runtime | - | x | - | - | linux bin only |
 | libffi, jemalloc, rocksdb, simdjson, abseil-cpp, re2, spdlog, yaml-cpp, pugixml, libmaxminddb, protobuf, date, fmt, llhttp | - | x | - | - | bin |
 | asio, expected-lite, restinio, RxCpp, taskflow, concurrentqueue, fast_float, cpp-httplib | - | x | - | - | src (header-only) |
 | tzdata | - | x | - | - | src (data) |
@@ -275,7 +281,7 @@ Details for whoever changes the build scripts, the workflow or `deps.py`. Each b
 - The values `deps.py flatten` hands `build_external.sh` for the entry, except the URL, are keyed too.
 - Patch files are hashed as text (CRLF read as LF). Overlay files are hashed raw with their executable bit, because `build_external.sh` copies them as is: a checkout that converts line endings in `packages/externals/overlay/` computes other keys.
 - Builders: the macOS runners and Xcode version, for an entry built on macOS. The Linux and Windows images are pulled by the tag of the branch version and stay out of the key: rebuilding an image from the same Dockerfile, which moves the tag, rebuilds nothing. When a builder image changes what it compiles with (compiler, base system), raise `KEY_EPOCH` in a pull request opened once the push to the branch has published the new image, so every ref is built with it.
-- `cpython` takes the `libwazuhext` block of `src/external/CMakeLists.txt`. A block whose name is no inventory entry counts as outside text. The block of a `built: false` entry goes into no key. `deps.py lock` fails when a built library other than `libbpf-bootstrap` has no block.
+- `cpython` takes the `libwazuhext` block of `src/external/CMakeLists.txt`. A block whose name is no inventory entry counts as outside text. The block of a `built: false` entry goes into no key. `deps.py lock` fails when a built library other than `libbpf-bootstrap` and `gcc-runtime` has no block.
 
 </details>
 
@@ -291,7 +297,7 @@ The run fails without writing a manifest if an entry not built by its own script
 
 From `$(DEPS_POOL_URL)/<ref>/`: `sources/<name>.tar.gz` always, unless the precompiled tarball already extracted the tree, and `<os>/<arch>/<name>.tar.gz` unless `EXTERNAL_SRC_ONLY` is set. A missing platform tarball is not an error: CMake builds that dependency from source. A missing source tarball fails. Transient errors are retried; a 403 or 404 is not.
 
-The precompiled rules never fail `make deps`. The generic rule prints `[!] Precompiled <dep> is not a valid archive: it is built from sources` for a tarball that does not extract, and `[!] Precompiled <dep> could not be downloaded (curl exit <n>, HTTP <code>): it is built from sources` for any other download error; a 403 or 404, which is how a platform without binaries looks, and a missing file in a `file://` pool stay silent, and the cpython rule is silent in every case. That is why `smoke-build` fails on any recompiled dependency.
+The precompiled rules never fail `make deps`. The `gcc-runtime` rule prints `[!] Dependency gcc-runtime is not available for <os>/<arch>: the build uses the C++ runtime of this system` when its tarball cannot be downloaded or extracted. The generic rule prints `[!] Precompiled <dep> is not a valid archive: it is built from sources` for a tarball that does not extract, and `[!] Precompiled <dep> could not be downloaded (curl exit <n>, HTTP <code>): it is built from sources` for any other download error; a 403 or 404, which is how a platform without binaries looks, and a missing file in a `file://` pool stay silent, and the cpython rule is silent in every case. That is why `smoke-build` fails on any recompiled dependency.
 
 `deps.py mirror` downloads only `sources/` and the given platform from the pool and checks every file against its manifest; a ref taken from `--local` is copied whole once its `inputs_hash` matches. It accepts `agent`, `manager` and `winagent` as `--target`, and stops if the lock is stale.
 
@@ -304,7 +310,7 @@ A dependency is downloaded for the targets that compile it, with three exception
 - The manager image builds a few libraries the agent image cannot. Both Linux legs build the agent set, and `consolidate.sh` keeps the agent copy where both produced one, so the amd64 binaries run with glibc 2.12 (the arm64 agent image is CentOS 7, like the manager's). A leg packs a platform tarball only for a library that produced a compiled file (`.a`, `.so`, `.lib`, `.dylib`). Sources are the same on every leg and the first copy is kept. `consolidate.sh` fails if a leg of the matrix left no tarball (`EXPECTED_LEGS`).
 - Builder images are pulled by `pull_builder_image.sh` with the tag of the `VERSION.json` version, and tagged locally with the first 12 digits of their digest (`BUILDER_TAG`); the full digest goes to the toolchain of the leg (`BUILDER_IMAGE`). Artifacts in the CI bucket: `externals-<leg>-<target>`, `libbpf-bootstrap`, `externals-all`, `cpython-<arch>`, `pool-new`, `smoke-build-<target>-<arch>`, `smoke-sources-<target>-<arch>`.
 - `smoke-build` lays out with `deps.py mirror --local` every ref the target needs: the new ones from `pool-new`, the rest from the pool. The macOS agent builds natively, prepared like the package job (`generate_wazuh_packages.sh -i`) with the runner's default Xcode, so a clash with the Xcode the legs pin shows up before publishing. The Windows leg catches host tools shipped under `windows/` (for example `flatc`) built against a newer glibc than the consumer image.
-- `smoke-sources` builds in two phases, `make deps EXTERNAL_SRC_ONLY=yes` plus `make build-external`, then the product: the engine looks for the built abseil directory at configure time and data_provider's services module does not wait for dbus, so one pass does not work. It fails if the dependency phase consumed anything precompiled. `cpython` comes built from `sources/` and `libbpf-bootstrap` is skipped.
+- `smoke-sources` builds in two phases, `make deps EXTERNAL_SRC_ONLY=yes` plus `make build-external`, then the product: the engine looks for the built abseil directory at configure time and data_provider's services module does not wait for dbus, so one pass does not work. It fails if the dependency phase consumed anything precompiled. `cpython` comes built from `sources/`, and `libbpf-bootstrap` and `gcc-runtime` are skipped.
 
 </details>
 

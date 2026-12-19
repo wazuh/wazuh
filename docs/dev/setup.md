@@ -33,7 +33,7 @@ apt install checkpolicy semodule-utils     # optional: agent SELinux policy
 apt install libcmocka-dev lcov             # C unit tests
 ```
 
-### Installation on Rocky Linux 9
+### Installation on RHEL 9
 
 Install the required packages and enable the GCC toolset:
 
@@ -47,6 +47,8 @@ dnf install dnf-plugins-core
 dnf config-manager --enable crb
 dnf install libcmocka-devel
 ```
+
+The precompiled C++ dependencies of the manager are built with GCC 14 and need its `libstdc++`, which is newer than the one of RHEL 9. `make deps` downloads that library with them (`gcc-runtime`, see [Build External Dependencies](build-external-dependencies.md)) and the build links and installs it in place of the system one, so the manager builds with the commands above and no other package.
 
 ### Windows Agent Build Requirements
 
@@ -286,7 +288,7 @@ If GDB is not installed:
 
 ```bash
 apt-get install gdb  # Ubuntu/Debian
-yum install gdb      # Rocky Linux/RHEL
+yum install gdb      # RHEL
 ```
 
 ### Compilation Errors
