@@ -9,6 +9,7 @@
  */
 #include "sysInfoParsers_test.h"
 #include "osinfo/sysOsParsers.h"
+#include "sharedDefs.h"
 
 void SysInfoParsersTest::SetUp() {};
 
@@ -112,6 +113,47 @@ TEST_F(SysInfoParsersTest, UnixArch)
     EXPECT_TRUE(spParser->parseFile(info, output));
     EXPECT_EQ("Arch Linux", output["os_name"]);
     EXPECT_EQ("arch", output["os_platform"]);
+}
+
+TEST_F(SysInfoParsersTest, UnixWithoutVersionGivesUnknownVersion)
+{
+    // Arch and the systems built on it (CachyOS, Manjaro) are rolling releases: no VERSION, no VERSION_ID.
+    constexpr auto UNIX_RELEASE_FILE
+    {
+        R"(
+        NAME="Arch Linux"
+        PRETTY_NAME="Arch Linux"
+        ID=arch
+        BUILD_ID=rolling
+        )"
+    };
+    nlohmann::json output;
+    std::stringstream info{UNIX_RELEASE_FILE};
+    const auto spParser{FactorySysOsParser::create("unix")};
+    EXPECT_TRUE(spParser->parseFile(info, output));
+    EXPECT_EQ(UNKNOWN_VALUE, output["os_version"]);
+    EXPECT_EQ("rolling", output["os_build"]);
+    EXPECT_FALSE(output.contains("os_major"));
+}
+
+TEST_F(SysInfoParsersTest, UnixDebianSidWithoutVersion)
+{
+    constexpr auto UNIX_RELEASE_FILE
+    {
+        R"(
+        PRETTY_NAME="Debian GNU/Linux trixie/sid"
+        NAME="Debian GNU/Linux"
+        VERSION_CODENAME=trixie
+        ID=debian
+        )"
+    };
+    nlohmann::json output;
+    std::stringstream info{UNIX_RELEASE_FILE};
+    const auto spParser{FactorySysOsParser::create("unix")};
+    EXPECT_TRUE(spParser->parseFile(info, output));
+    EXPECT_EQ(UNKNOWN_VALUE, output["os_version"]);
+    EXPECT_EQ("trixie", output["os_codename"]);
+    EXPECT_EQ("debian", output["os_platform"]);
 }
 
 TEST_F(SysInfoParsersTest, UnixAlpine)

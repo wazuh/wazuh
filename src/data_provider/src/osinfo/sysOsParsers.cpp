@@ -152,6 +152,13 @@ bool UnixOsParser::parseFile(std::istream& in, nlohmann::json& info)
             info["os_version"] = info["version_id"];
             findMajorMinorVersionInString(info["os_version"], info);
         }
+        else
+        {
+            // Rolling releases (Arch, CachyOS, Manjaro, Debian testing and sid) give neither VERSION nor VERSION_ID.
+            // The OS is still reported: syscollector's OS table keys on (os_name, os_version) and refuses a row
+            // without a version, so no system document would be sent at all.
+            info["os_version"] = UNKNOWN_VALUE;
+        }
 
         // RHCOS up to OpenShift 4.19 reports the OpenShift release in VERSION/VERSION_ID; the RHEL base is only in RHEL_VERSION.
         if (info.contains("os_platform") && info.at("os_platform") == "rhcos" && info.contains("rhel_version"))
