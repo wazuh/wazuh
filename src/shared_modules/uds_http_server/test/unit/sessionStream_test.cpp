@@ -24,9 +24,9 @@
 // library's own hidden-by-default build that difference in visibility only draws -Wattributes.
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wattributes"
-#include "inFlightBudget.hpp"
 #include "serverState.hpp"
 #include "session.hpp"
+#include <uds_http_server/inFlightBudget.hpp>
 #pragma GCC diagnostic pop
 
 #include "probeStream.hpp"

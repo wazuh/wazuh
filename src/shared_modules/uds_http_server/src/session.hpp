@@ -12,10 +12,10 @@
 #define _WAZUH_UDS_HTTP_SESSION_HPP
 
 #include "connectionStream.hpp"
-#include "inFlightBudget.hpp"
 #include "requestParser.hpp"
 #include "serverState.hpp"
 #include <uds_http_server/IUdsHttpServer.hpp>
+#include <uds_http_server/inFlightBudget.hpp>
 
 #include <asio.hpp>
 

@@ -1,5 +1,5 @@
 /*
- * Wazuh remoted module (C++ worker bridge)
+ * Wazuh shared UDS HTTP server library
  * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
@@ -8,34 +8,38 @@
  * Foundation.
  */
 
-#ifndef _REMOTED_HTTP_IN_FLIGHT_BUDGET_HPP
-#define _REMOTED_HTTP_IN_FLIGHT_BUDGET_HPP
+#ifndef _WAZUH_UDS_HTTP_IN_FLIGHT_BUDGET_HPP
+#define _WAZUH_UDS_HTTP_IN_FLIGHT_BUDGET_HPP
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 
-namespace remoted::http
+namespace wazuh::uds_http
 {
 
     /**
-     * @brief Global byte budget for in-flight (unprocessed) request payloads.
+     * @brief Global byte budget for in-flight request payloads.
      *
-     * The transport reserves bytes the moment a request is admitted and holds the
-     * reservation for the request's whole in-flight life (queued on the worker pool
-     * + running the handler + waiting on a deferred response). When the budget is
-     * exhausted the transport rejects new requests with 503 instead of letting the
-     * worker-pool queue grow without bound -- the backpressure the raw asio pool
-     * lacks.
+     * The transport reserves bytes at headers-complete, from the DECLARED Content-Length and
+     * before a single body byte is read, then holds the reservation for as long as the payload
+     * is resident (reading the body + running the handler + waiting on a deferred response).
+     * When the budget is exhausted the transport rejects new requests with 503 instead of
+     * letting memory grow without bound.
      *
-     * A reservation is an RAII token: it releases its bytes (and decrements the live
-     * request counter) in its destructor, so accounting is automatic and
-     * exception-safe no matter which queue/pipeline the request travels through.
+     * Each caller decides when it reserves. The Unix transport reserves at headers-complete,
+     * from the declared Content-Length, so for it this budget bounds the READ-phase peak too. A
+     * caller that reserves only once the whole body has been received (remoted's agent server)
+     * bounds the read phase separately.
      *
-     * All operations are lock-free (atomics). A maxBytes of 0 disables the byte
-     * limit (every request is admitted) while still keeping the live counter, so the
-     * observability path works even when the limit is turned off.
+     * A reservation is an RAII token: it releases its bytes (and decrements the live request
+     * counter) in its destructor, so accounting is automatic and exception-safe no matter which
+     * queue/pipeline the request travels through.
+     *
+     * All operations are lock-free (atomics). A maxBytes of 0 disables the byte limit (every
+     * request is admitted) while still keeping the live counter, so the observability path works
+     * even when the limit is turned off.
      */
     class InFlightBudget final
     {
@@ -328,6 +332,6 @@ namespace remoted::http
         std::atomic<std::uint64_t> m_rejectedTotal {0}; ///< Admissions refused by tryReserve().
     };
 
-} // namespace remoted::http
+} // namespace wazuh::uds_http
 
-#endif // _REMOTED_HTTP_IN_FLIGHT_BUDGET_HPP
+#endif // _WAZUH_UDS_HTTP_IN_FLIGHT_BUDGET_HPP

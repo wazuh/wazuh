@@ -11,13 +11,13 @@
 #include "asioUdsHttpServer.hpp"
 
 #include "httpWire.hpp"
-#include "inFlightBudget.hpp"
 #include "loggerHelper.h"
 #include "proc.hpp"
 #include "requestParser.hpp"
 #include "serverState.hpp"
 #include "session.hpp"
 #include "unixStream.hpp"
+#include <uds_http_server/inFlightBudget.hpp>
 #include <uds_http_server/logThrottle.hpp>
 #include <uds_http_server/udsHttpServerFactory.hpp>
 
@@ -1062,7 +1062,7 @@ namespace wazuh::uds_http
         if (state.budget && state.budget->enabled())
         {
             snapshot.budgetAvailableBytes = state.budget->availableBytes();
-            snapshot.budgetInFlightBytes = state.budget->capacityBytes() - snapshot.budgetAvailableBytes;
+            snapshot.budgetInFlightBytes = state.budget->maxBytes() - snapshot.budgetAvailableBytes;
             snapshot.budgetInFlightCount = state.budget->inFlightCount();
         }
         snapshot.liveSessions = state.liveSessions.load(std::memory_order_relaxed);

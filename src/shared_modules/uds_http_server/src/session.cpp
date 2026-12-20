@@ -11,10 +11,10 @@
 #include "session.hpp"
 
 #include "httpWire.hpp"
-#include "inFlightBudget.hpp"
 #include "loggerHelper.h"
 #include "requestParser.hpp"
 #include <uds_http_server/IUdsHttpServer.hpp>
+#include <uds_http_server/inFlightBudget.hpp>
 
 #include <asio.hpp>
 
@@ -126,7 +126,7 @@ namespace wazuh::uds_http::detail
                      SessionStrand strand,
                      std::unique_ptr<IConnectionStream> stream)
         // m_runtime is declared FIRST in the member list below, so it is destroyed LAST:
-        // ~stream and ~steady_timer always run while the io_context is still alive (I1).
+        // ~stream and ~steady_timer always run while the io_context is still alive.
         : m_runtime {std::move(runtime)}
         , m_state {std::move(state)}
         , m_strand {std::move(strand)}

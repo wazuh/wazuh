@@ -39,7 +39,7 @@ target_link_libraries(
 
 target_include_directories(
   uds_http_server_utest
-  PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src # white-box targets: inFlightBudget.hpp, requestParser.hpp
+  PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../src # white-box targets: requestParser.hpp
           ${SRC_FOLDER}/shared_modules/utils # loggerHelper.h
           # The server tests drive a raw UDS client with standalone Asio directly. The library
           # links asio/llhttp PRIVATE, so neither propagates to this target.

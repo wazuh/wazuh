@@ -11,9 +11,9 @@
 #ifndef _WAZUH_UDS_HTTP_SERVER_STATE_HPP
 #define _WAZUH_UDS_HTTP_SERVER_STATE_HPP
 
-#include "inFlightBudget.hpp"
 #include "loggerHelper.h"
 #include <uds_http_server/IUdsHttpServer.hpp>
+#include <uds_http_server/inFlightBudget.hpp>
 #include <uds_http_server/logThrottle.hpp>
 
 #include <asio.hpp>
