@@ -22,16 +22,14 @@ namespace wazuh::uds_http
     /**
      * @brief Global byte budget for in-flight request payloads.
      *
-     * The transport reserves bytes at headers-complete, from the DECLARED Content-Length and
-     * before a single body byte is read, then holds the reservation for as long as the payload
-     * is resident (reading the body + running the handler + waiting on a deferred response).
-     * When the budget is exhausted the transport rejects new requests with 503 instead of
-     * letting memory grow without bound.
-     *
-     * Each caller decides when it reserves. The Unix transport reserves at headers-complete,
-     * from the declared Content-Length, so for it this budget bounds the READ-phase peak too. A
-     * caller that reserves only once the whole body has been received (remoted's agent server)
-     * bounds the read phase separately.
+     * Each caller decides when it reserves, and holds the reservation while the payload is
+     * resident: running the handler and waiting on a deferred response, and, for a caller that
+     * reserves before the body arrives, reading the body too. The Unix transport reserves at
+     * headers-complete, from the DECLARED Content-Length and before a single body byte is read,
+     * so for it this budget bounds the READ-phase peak too; a caller that reserves only once the
+     * whole body has been received (remoted's agent server) bounds the read phase separately.
+     * When the budget is exhausted the caller rejects new requests with 503 instead of letting
+     * memory grow without bound.
      *
      * A reservation is an RAII token: it releases its bytes (and decrements the live request
      * counter) in its destructor, so accounting is automatic and exception-safe no matter which
