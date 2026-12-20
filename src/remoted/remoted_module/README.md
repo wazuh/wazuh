@@ -3349,8 +3349,62 @@ run. They need `--gtest_also_run_disabled_tests`; use an optimized build for mea
 
 ```bash
 # From the repository root, after configuring src/build with -DUNIT_TEST=ON and building the target:
-ctest --test-dir src/build -R '^remoted_module_utest$' -V
+ctest --test-dir src/build -L remoted_module_utest -V
 ```
+
+The one `remoted_module_utest` binary is registered as two ctest entries, `remoted_module_wire_utest`
+(the wire characterization matrix below, with `WIRE_MATRIX_GATE=1`) and `remoted_module_utest` (every
+other case, the negation of the matrix's filter); both carry the label `remoted_module_utest`, so
+`-L` runs them together.
+
+### Wire characterization matrix
+
+The agent listener, wired by a copy of what `RemotedModuleFacade` builds (see `agentWireFacade_test.cpp`
+below for what holds the copy to the facade), is driven over real TLS connections by a wire client that
+reports how each connection ended. Every sub-row (T1-T18 transport,
+G1-G11 bearer gateway, E1-E9 `POST /enroll`, C1-C4 `GET /cacerts`, O1-O4 outcomes under load and
+downstream failures) is one request script plus a **frozen row**: the status line, header fields in
+order and spelling, framing, body, persistence and end of the transport the server produces today. The
+suites are parametrized by backend profile (`Backend/<Suite>.<Case>/<Profile>`).
+
+| File | What it pins |
+|---|---|
+| `wireRow.hpp` | The row format: an observation is a whole `Response`, a `TransportEnd` (ended before any HTTP byte, with its cause) or `Silence` (no event during a window); anything else is a harness failure, never an outcome. The `Frozen` expectation, the comparison between the two, `BackendProfile` and the record of which sub-rows were asserted |
+| `wireTlsClient.hpp` | The TLS client of the matrix: why a connection ended seen from both sides (bytes moved, first error and the operation it surfaced in, TLS alert), a per-operation deadline that leaves the socket open so a silence window can be followed by more reads, and responses delimited by their own framing so back-to-back responses are never merged |
+| `wireTlsClient_test.cpp` | The client's own contract against a scripted asio + OpenSSL server: close_notify, truncation, reset, timeout with the connection open, the selected ALPN, a handshake alert, an alert after the handshake, a close while the client is still writing, two contiguous responses split, a read continued after a silence, a body without a length complete only after close_notify, a clean close towards a peer that reset failing without SIGPIPE |
+| `fakeAuthdServer.hpp` | authd's local socket as `AuthdClient` sees it: size-header framing, one request per connection, closed after each reply; scripted per agent name (a grant, an error code or no answer), records each request with its `deadline_ms`, can hold the requests of a name, and answers an error to any `function` other than `add` |
+| `facadeWireFixture.hpp` | The real facade started through `remoted_module_start` in a temporary working directory of its own (it refuses to start if authd's socket already exists there), optionally with a scripted authd bound at `queue/sockets/auth.sock`; plus the hand-written list of facade routes |
+| `agentListenerHarness.hpp` | The agent listener on any `IHttpServer` a profile's factory returns: `wire()` copies the facade's `startHttpServer()` route by route, with the deviations marked in comments; scripted fake services behind it, test-only `/test/...` routes (holds, a throwing handler, a worker blocker, a budget holder) and read-only synchronisation signals |
+| `agentListenerHarness_test.cpp` | The harness and its fakes: the scripted authd, the scripted service's header fields, the thread pools the base configuration fixes instead of sizing them by the host, and each synchronisation signal changing in the state it names. Not what the listener answers |
+| `wireCases.hpp` | The single table of sub-rows (ID, bytes or generator, harness options, precondition, milestones), the reference `Restinio` profile, `backendProfiles()`, the reader that runs a sub-row and `runAndAssertCase()`. No response literal lives here (the profile's transport ends and the comparison against a frozen row do); this file holds the T and G sub-rows |
+| `wireCasesEnroll.hpp` | The E and C sub-rows with their scripts and generators: enrollment credentials, zstd frames above the enrollment cap, `/cacerts` CA bundles; what authd received goes in the observation's `forwarded` |
+| `wireCasesOutcomes.hpp` | The O sub-rows: the in-flight budget against every admission failure, downstream failures as the agent sees them, a client that leaves while its request waits on a service or for a worker; plus the `/enroll` sub-row in open mode the facade checks need |
+| `wireFrozenRows.hpp` | Hands out the frozen rows by sub-row ID (T, G, E or C) and under a profile (its exception, otherwise the common row), so a check that runs a sub-row elsewhere is held to the same literal |
+| `wireManifest.hpp` | The hand-written list of sub-row IDs and test cases the matrix must have, not generated from the table; the parametrized names are each case crossed with each profile name |
+| `wireCases_test.cpp` | The matrix checking itself: table against manifest, expected cases registered, the zstd frames' window and size, the `Date` parser rejecting what does not round-trip; at the end of an unfiltered or gated run, every (profile, sub-row) pair asserted exactly once and every expected case run and passed, written to the XML report |
+| `agentWireTransport_test.cpp` | T1-T18: transport behaviour (framing, persistence, end cause, ALPN, alerts), asserted against the frozen rows |
+| `agentWireGateway_test.cpp` | G1-G11: the bearer gateway's rejections and successes, what each service behind the listener received, and the plain text a compressed request delivers |
+| `agentWireEnroll_test.cpp` | E1-E9: `POST /enroll` answers plus what the fake authd received (nothing, or one `add` with the row's exact fields and a deadline, bounded by the script's wall-clock marks for the deadline rows) |
+| `agentWireCacerts_test.cpp` | C1-C4: `GET /cacerts` answers; a PEM body is compared with this run's fixture bytes, its `Content-Length` with their number and `Wazuh-CA-Generation` with the row's literal |
+| `agentWireOutcomes_test.cpp` | O1-O4: the in-flight budget's refusal, downstream failures, a client leaving mid-request, and whether the slot and deferred counters return to zero within their deadline |
+| `agentWireFacade_test.cpp` | The harness against the real facade: both register the same routes (a missing route is the transport's 404 signature), and the sub-rows the facade can answer without fake services are held to the same frozen rows. For the routes behind the bearer gateway the cross-check ends at the gateway's `401` (the facade reads the host's `client.keys`): the handler, downstream socket, response mode and decoder of those routes match the facade because the harness copies them, not because a test compares them |
+| `agentSlotRelease_test.cpp` | The order the wire cannot show: `AdmittedResponder` hands the reply to the inner responder first and releases the agent's slot only after that call returns |
+| `fakeUdsServer.hpp` | Gained `setReplyOrSilence()` (a responder that may leave a request unanswered while the connection keeps reading) and `setOnReplyClosed()` (a hook run right after a reply was written and the connection closed by `setCloseAfterReply(true)`) |
+
+`WIRE_MATRIX_GATE` (set to anything but empty or `0`; ctest sets it on `remoted_module_wire_utest`)
+makes the matrix check its own selection when a run starts: the gtest filter must select every case the
+manifest names and nothing else, and at least one case, otherwise `wireCases_test.cpp` fails. With it
+the end-of-run check also runs under a filter. A sharded run (`GTEST_TOTAL_SHARDS` above 1) only checks
+that it selects nothing foreign. Without the gate, the end-of-run check acts only on the default `*`
+filter.
+
+A new server backend joins the matrix by adding a `BackendProfile` to `backendProfiles()` in
+`wireCases.hpp`: its `factory` returning the `IHttpServer`, how the transport ends after a response
+that does not persist and when it closes without answering, the effective pipeline depth, where a
+request's slot is counted and a rejection made, whether `Upgrade` reaches the route and the worker
+queue bound. Every suite is instantiated from that list and the manifest's names are generated from it,
+so no case name is repeated. A sub-row whose answer differs under the backend gets its own frozen row in
+the profile's `exceptions` map, with the documented reason for the difference; the common literals stay.
 
 ### Manual / end-to-end (`tools/send_stateless.py`)
 
