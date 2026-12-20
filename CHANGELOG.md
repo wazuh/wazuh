@@ -28,6 +28,7 @@
 | Issue | Comment |
 |-------|---------|
 | [#41991](https://github.com/wazuh/wazuh/issues/41991) | Fixed the Task Manager stop waiting for the HTTP request a worker had in flight: a consumer that did not answer held the `wazuh-manager-modulesd` shutdown until the request timed out. The request is now aborted within about a second of the stop and the task is deferred without spending a retry attempt. |
+| | Fixed `OS_SendSecureTCPCluster()` accepting a command that fills the 12-byte command field of the cluster header: the space that follows the command was written one byte past the message buffer, and the length of the `-` padding wrapped to `SIZE_MAX`. A command is now limited to 11 bytes, the limit the cluster's own sender applies. |
 
 ### Agent
 
