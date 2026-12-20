@@ -21,6 +21,7 @@ All notable changes to this project will be documented in this file.
 - Fixed Windows Syscollector sometimes reporting package names and versions with random characters at the end, or made only of random characters, when their registry values have an odd or empty length or are not text, and Microsoft Store app install times built from random data when their registry value is shorter than 8 bytes. ([#42366](https://github.com/wazuh/wazuh/pull/42366))
 - Fixed the Linux packages inventory dropping every package read after a malformed `/var/lib/dpkg/status` entry or snap. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
+- Fixed the Windows `eventchannel` reader losing the events written while the agent was stopped, with `only-future-events` set to `no`, when the stop left the bookmark file of the channel empty. The bookmark is now replaced in one step, so a stop keeps the last complete one, and the agent warns about a bookmark that is empty or that Windows refuses. ([#42784](https://github.com/wazuh/wazuh/issues/42784))
 
 ### Manager
 

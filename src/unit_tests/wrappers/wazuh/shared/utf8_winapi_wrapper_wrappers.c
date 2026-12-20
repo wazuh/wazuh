@@ -88,6 +88,14 @@ BOOL __wrap_utf8_ReplaceFile(const char* old_name, const char* new_name, const c
     return mock_type(BOOL);
 }
 
+BOOL __wrap_utf8_MoveFileEx(const char* old_name, const char* new_name, DWORD flags) {
+    check_expected(old_name);
+    check_expected(new_name);
+    check_expected(flags);
+
+    return mock_type(BOOL);
+}
+
 BOOL __wrap_utf8_DeleteFile(const char* utf8_path) {
     check_expected(utf8_path);
 

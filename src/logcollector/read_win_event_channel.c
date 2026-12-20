@@ -75,6 +75,7 @@ typedef struct _os_channel {
     char *bookmark_name;
     char bookmark_enabled;
     char bookmark_filename[OS_MAXSTR];
+    char bookmark_tmp_filename[OS_MAXSTR];
     char *query;
     int reconnect_time;
     EVT_HANDLE subscription;
@@ -287,6 +288,10 @@ EVT_HANDLE read_bookmark(os_channel *channel)
 
     /* Make sure bookmark data was read */
     if (size == 0) {
+        mwarn(
+            "The bookmark (%s) for (%s) is empty. Only new events will be collected.",
+            channel->bookmark_filename,
+            channel->evt_log);
         return (NULL);
     }
 
@@ -376,10 +381,13 @@ int update_bookmark(EVT_HANDLE evt, os_channel *channel)
         goto cleanup;
     }
 
-    if ((fp = wfopen(channel->bookmark_filename, "w")) == NULL) {
+    /* Write a temporary file and rename it over the bookmark, so an agent that stops in between keeps the last
+     * complete one. A leftover temporary file is overwritten by the next event of the channel.
+     */
+    if ((fp = wfopen(channel->bookmark_tmp_filename, "w")) == NULL) {
         mwarn(
             "Could not wfopen() bookmark (%s) for (%s) which returned [(%d)-(%s)]",
-            channel->bookmark_filename,
+            channel->bookmark_tmp_filename,
             channel->evt_log,
             errno,
             strerror(errno));
@@ -389,15 +397,39 @@ int update_bookmark(EVT_HANDLE evt, os_channel *channel)
     if ((fwrite(buffer, 1, size, fp)) < size) {
         merror(
             "Could not fwrite() to bookmark (%s) for (%s) which returned [(%d)-(%s)]",
-            channel->bookmark_filename,
+            channel->bookmark_tmp_filename,
             channel->evt_log,
             errno,
             strerror(errno));
         goto cleanup;
     }
 
-    fclose(fp);
+    /* The data may only reach the file here, so a failure means that it is not complete */
+    result = fclose(fp);
     fp = NULL;
+
+    if (result != 0) {
+        merror(
+            "Could not fclose() bookmark (%s) for (%s) which returned [(%d)-(%s)]",
+            channel->bookmark_tmp_filename,
+            channel->evt_log,
+            errno,
+            strerror(errno));
+        goto cleanup;
+    }
+
+    /* MoveFileEx() replaces the bookmark in one step, but fails while another process has it open. rename_ex() still
+     * works if that process shares deletion, but it has a moment without a bookmark, so it only comes second.
+     */
+    if (!utf8_MoveFileEx(channel->bookmark_tmp_filename, channel->bookmark_filename, MOVEFILE_REPLACE_EXISTING) &&
+        rename_ex(channel->bookmark_tmp_filename, channel->bookmark_filename) != 0) {
+        mwarn(
+            "Could not replace the bookmark (%s) for (%s) which returned (%lu)",
+            channel->bookmark_filename,
+            channel->evt_log,
+            GetLastError());
+        goto cleanup;
+    }
 
     /* Success */
     status = 1;
@@ -656,6 +688,9 @@ int win_start_event_channel(char *evt_log, char future, char *query, int reconne
         snprintf(channel->bookmark_filename,
                  sizeof(channel->bookmark_filename), "%s/%s", BOOKMARKS_DIR,
                  channel->bookmark_name);
+        snprintf(channel->bookmark_tmp_filename,
+                 sizeof(channel->bookmark_tmp_filename), "%s/%s.tmp", BOOKMARKS_DIR,
+                 channel->bookmark_name);
 
         /* Try to read existing bookmark */
         if ((bookmark = read_bookmark(channel)) != NULL) {
@@ -673,6 +708,8 @@ int win_start_event_channel(char *evt_log, char future, char *query, int reconne
                           flags);
 
     if (channel->subscription == NULL && flags == EvtSubscribeStartAfterBookmark) {
+        unsigned long id = GetLastError();
+
         channel->subscription = EvtSubscribe(NULL,
                               NULL,
                               wchannel,
@@ -681,6 +718,14 @@ int win_start_event_channel(char *evt_log, char future, char *query, int reconne
                               channel,
                               (EVT_SUBSCRIBE_CALLBACK)event_channel_callback,
                               EvtSubscribeToFutureEvents);
+
+        if (channel->subscription != NULL) {
+            mwarn(
+                "Could not EvtSubscribe() with the bookmark (%s) for (%s) which returned (%lu). Only new events will be collected.",
+                channel->bookmark_filename,
+                channel->evt_log,
+                id);
+        }
     }
 
     if (channel->subscription == NULL) {
