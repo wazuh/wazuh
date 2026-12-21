@@ -666,7 +666,7 @@ RuleResult DirRuleEvaluator::CheckDirectoryForContents(const std::string& path)
 
     if (!unresolvedFileReason.empty())
     {
-        m_lastUnresolvedReason = unresolvedFileReason;
+        m_lastUnresolvedReason = std::move(unresolvedFileReason);
         return RuleResult::Invalid;
     }
 
