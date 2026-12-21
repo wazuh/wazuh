@@ -308,7 +308,21 @@ namespace manager_config::detail
                               [](unsigned char x, unsigned char y) { return std::tolower(x) == std::tolower(y); });
         }
 
-        const std::regex INT_RE {"^[-+]?(0|[1-9][0-9]*)$"};
+        /// Whether the text is an integer as the configuration writes one: an optional sign, then
+        /// either a lone 0 or digits that do not start with 0. One pass over a text that may be as
+        /// long as the whole document, which is why this is not a regular expression.
+        bool isIntegerLiteral(std::string_view text)
+        {
+            if (!text.empty() && (text.front() == '-' || text.front() == '+'))
+            {
+                text.remove_prefix(1);
+            }
+            if (text.empty() || (text.front() == '0' && text.size() > 1))
+            {
+                return false;
+            }
+            return std::all_of(text.begin(), text.end(), [](const char c) { return c >= '0' && c <= '9'; });
+        }
 
         void typedScalar(const std::string& text,
                          const Allowed& allowed,
@@ -320,7 +334,7 @@ namespace manager_config::detail
                 out.SetBool(sameCaseInsensitive(text, "yes"));
                 return;
             }
-            if ((allowed.integer || allowed.number) && std::regex_match(text, INT_RE))
+            if ((allowed.integer || allowed.number) && isIntegerLiteral(text))
             {
                 errno = 0;
                 const long long value = std::strtoll(text.c_str(), nullptr, 10);
