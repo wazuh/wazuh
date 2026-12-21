@@ -339,17 +339,13 @@ def ossec_log(level: str = None, tag: str = None, offset: int = 0, limit: int = 
                                       none_msg=f"Could not read logs"
                                                f"{' in specified node' if node_id != 'manager' else ''}"
                                       )
-    logs = get_wazuh_logs()
-
-    query = []
-    level and query.append(f'level={level}')
-    tag and query.append(f'tag={tag}')
-    q and query.append(q)
-    query = ';'.join(query)
+    # level and tag are applied apart from q: q has no grouping, so an OR in it would escape them
+    logs = [log for log in get_wazuh_logs()
+            if (not level or log['level'] == level) and (not tag or log['tag'] == tag)]
 
     data = process_array(logs, search_text=search_text, search_in_fields=search_in_fields,
                          complementary_search=complementary_search, sort_by=sort_by,
-                         sort_ascending=sort_ascending, offset=offset, limit=limit, q=query,
+                         sort_ascending=sort_ascending, offset=offset, limit=limit, q=q,
                          select=select, allowed_select_fields=WAZUH_LOG_FIELDS, distinct=distinct)
     result.affected_items.extend(data['items'])
     result.total_affected_items = data['totalItems']
