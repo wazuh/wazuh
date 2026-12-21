@@ -137,7 +137,7 @@ endif()
 # fim_diff_changes.c tests
 set(FIM_DIFF_CHANGES_BASE_FLAGS "-Wl,--wrap,lstat -Wl,--wrap,stat \
                                  -Wl,--wrap,fopen -Wl,--wrap,fread -Wl,--wrap,fclose -Wl,--wrap,fwrite -Wl,--wrap,wfopen \
-                                 -Wl,--wrap,w_compress_gzfile -Wl,--wrap,IsDir -Wl,--wrap,mkdir_ex -Wl,--wrap,mkdir -Wl,--wrap,fflush \
+                                 -Wl,--wrap,w_compress_gzfile -Wl,--wrap,IsDir -Wl,--wrap,IsFile -Wl,--wrap,mkdir_ex -Wl,--wrap,mkdir -Wl,--wrap,fflush \
                                  -Wl,--wrap,w_uncompress_gzfile -Wl,--wrap,OS_MD5_File -Wl,--wrap,File_DateofChange \
                                  -Wl,--wrap,rename -Wl,--wrap=fim_diff_exec -Wl,--wrap,fseek -Wl,--wrap,remove,--wrap=fprintf \
                                  -Wl,--wrap=fgets -Wl,--wrap,atexit -Wl,--wrap,getpid,--wrap=_mdebug2,--wrap=rmdir_ex,--wrap=rename_ex \
@@ -516,7 +516,7 @@ set(CREATE_DB_BASE_FLAGS "-Wl,--wrap,send_syscheck_msg -Wl,--wrap,persist_sysche
                           -Wl,--wrap,get_group,--wrap,mdebug2 -Wl,--wrap,wfopen \
                           -Wl,--wrap,send_log_msg -Wl,--wrap,IsDir \
                           -Wl,--wrap,DirSize -Wl,--wrap,seechanges_get_diff_path -Wl,--wrap,stat \
-                          -Wl,--wrap,fim_file_diff -Wl,--wrap,fim_diff_process_delete_file \
+                          -Wl,--wrap,fim_file_diff -Wl,--wrap,fim_diff_process_delete_file -Wl,--wrap,fim_file_diff_baseline \
                           -Wl,--wrap,fim_db_get_count_entries \
                           -Wl,--wrap,fim_db_file_is_scanned -Wl,--wrap,fim_db_data_exists \
                           -Wl,--wrap,fim_db_append_paths_from_inode -Wl,--wrap,pthread_rwlock_wrlock \

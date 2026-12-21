@@ -713,6 +713,14 @@ long unsigned int WINAPI state_checker(__attribute__((unused)) void* _void);
 char* fim_file_diff(const char* filename, const directory_t* configuration);
 
 /**
+ * @brief Stores the report_changes snapshot of a file if it has none, without computing a diff
+ *
+ * @param filename Path of file monitored
+ * @param configuration Configuration associated with the given path.
+ */
+void fim_file_diff_baseline(const char* filename, const directory_t* configuration);
+
+/**
  * @brief Deletes the filename diff folder and modify diff_folder_size if disk_quota enabled
  *
  * @param filename Path of the file that has been deleted
