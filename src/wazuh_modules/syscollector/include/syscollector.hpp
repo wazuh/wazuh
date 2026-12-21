@@ -300,6 +300,7 @@ class EXPORTED Syscollector final
                                              const std::string& sourceKey,
                                              bool createFields);
 
+        std::optional<int> countRows(const std::string& tableName);
         bool hasDataInTable(const std::string& tableName);
         void checkDisabledCollectorsIndicesWithData();
         void clearTablesForIndices(const std::vector<std::string>& indices);
