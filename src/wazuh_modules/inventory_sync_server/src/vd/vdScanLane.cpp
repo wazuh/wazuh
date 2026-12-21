@@ -13,6 +13,7 @@
 #include "json.hpp"
 #include "loggerHelper.h"
 
+#include <uds_http_server/logThrottle.hpp>
 #include <wazuh_metrics/manager.hpp>
 
 #include <algorithm>
@@ -193,8 +194,9 @@ namespace invsync::vd
             m_cv.notify_all();
         }
 
-        // A worker inside a scan finishes it (no cancellation point in VD); everything else exits
-        // promptly on the stop flag.
+        // A worker inside a scan finishes it (no cancellation point in VD); one inside an inventory
+        // flush finishes the flush and answers 503 without scanning; everything else exits promptly
+        // on the stop flag.
         for (auto& worker : m_workers)
         {
             if (worker.joinable())
@@ -258,6 +260,26 @@ namespace invsync::vd
                 available ? 500 : 503,
                 available ? R"({"error":"Internal error","code":500})"
                           : R"({"error":"Service unavailable","code":503})");
+    }
+
+    void VdScanLane::respondFeedNotReady(Item& item)
+    {
+        if (!item.responder)
+        {
+            return;
+        }
+        auto response = wazuh::uds_http::HttpResponse::json(503, FEED_NOT_READY_BODY);
+        response.headers.emplace_back("Retry-After", std::to_string(m_config.retryAfterSeconds));
+        m_retryAfterTotal->add();
+        m_requestCounters.count(503);
+        // The one send that cannot go through respond() (the header), so it takes its lane-time
+        // sample here -- the histogram covers ALL outcomes.
+        observeLaneTime(item);
+        item.responder->send(std::move(response));
+        // The caller's finish() must not answer twice. The reset is ALSO what keeps finish(0, "")
+        // out of the metrics: with a live responder it would count a bogus
+        // sync.requests.total.other and a duplicate lane-time sample.
+        item.responder.reset();
     }
 
     void VdScanLane::workerLoop(std::size_t index)
@@ -341,44 +363,29 @@ namespace invsync::vd
                 continue;
             }
 
-            // Indexer availability re-check BEFORE the scan: a scan whose inventory could never
-            // land would waste minutes to answer a 503 the connector already knows.
+            // Indexer availability first: an inventory that could not land, or a scan that could not
+            // write its findings, would only end in the 503 the connector already knows.
             if (!connector.isAvailable())
             {
                 finish(503, R"({"error":"Service unavailable","code":503})");
                 continue;
             }
 
-            // D17 re-check at dispatch: the feed can become unready between admission and here
-            // (a new feed download started). Rejected without processing, with the Retry-After.
-            if (!m_scanner->feedReady())
-            {
-                auto response = wazuh::uds_http::HttpResponse::json(503, FEED_NOT_READY_BODY);
-                response.headers.emplace_back("Retry-After", std::to_string(m_config.retryAfterSeconds));
-                if (item.responder)
-                {
-                    m_retryAfterTotal->add();
-                    m_requestCounters.count(503);
-                    // This is the one send that cannot go through respond() (the header), so it
-                    // takes its lane-time sample here -- the histogram covers ALL outcomes.
-                    observeLaneTime(item);
-                    item.responder->send(std::move(response));
-                    // finish() must not answer twice. The reset is ALSO what keeps finish(0, "")
-                    // out of the metrics: with a live responder it would count a bogus
-                    // sync.requests.total.other and a duplicate lane-time sample.
-                    item.responder.reset();
-                }
-                finish(0, "");
-                continue;
-            }
-
             // The on-demand rescan. It parts company with a session here: there is no inventory
-            // to index afterwards -- VD reads the agent's stored packages and writes its findings
-            // with its own connector -- so the scan's outcome IS the answer. Everything above this
-            // point applies to it unchanged (shutdown, indexer health, feed readiness); everything
-            // below is session-shaped and does not.
+            // to index -- VD reads the agent's stored packages and writes its findings with its own
+            // connector -- so once the feed is ready the scan's outcome IS the answer. Everything
+            // below this branch is session-shaped and does not apply to it.
             if (item.kind == Item::Kind::VdScanRequest)
             {
+                // The feed can become unready between admission and here (a new feed download
+                // started). Rejected without scanning, with the Retry-After.
+                if (!m_scanner->feedReady())
+                {
+                    respondFeedNotReady(item);
+                    finish(0, "");
+                    continue;
+                }
+
                 const auto scanStart = std::chrono::steady_clock::now();
                 const auto outcome = m_scanner->scanAgent(item.session.agentId);
 
@@ -446,23 +453,126 @@ namespace invsync::vd
                 continue;
             }
 
+            // The session's inventory is indexed BEFORE anything about its scan is decided: it belongs
+            // in the indexer whatever the feed or the scanner do, and the scan reads the session
+            // itself, not the indexer. What waits for the scan is the answer: a 200 tells the agent
+            // its first-scan session is done, so it only leaves once the scan has returned. Every
+            // other answer makes the agent re-send the same session and retries the scan. No group
+            // commit here -- one VD session at a time per worker, staged and flushed within the
+            // request.
+            //
+            // While the feed is not ready, the agent re-sends the session unchanged on every cycle until
+            // it loads, so its documents are staged asking the indexer to skip the ones identical to
+            // what it stores. With the feed ready they are written like any other session: the
+            // comparison would only cost the indexer work. The feed is read again below for the answer;
+            // a feed that changes state in between only means one write staged the other way, with
+            // the same stored result.
+            const auto unchanged =
+                m_scanner->feedReady() ? indexer::UnchangedDocument::Write : indexer::UnchangedDocument::Skip;
+            sync::ProcessOutcome staging;
+            // Documents the indexer rejected (a mapping error, say) do not stop the scan: it reads the
+            // session, not the indexer, and the same documents would be rejected on every re-send, so
+            // stopping here would leave the agent without findings until they change. The session still
+            // gets the failure answer, after the scan, as when the inventory was indexed after it.
+            bool documentsRejected {false};
+            try
+            {
+                staging =
+                    m_processor.stageBulk(item.session, connector, sync::SessionProcessor::Staging::First, unchanged);
+                if (staging.staged)
+                {
+                    connector.flush();
+                    staging.staged = false;
+                }
+            }
+            catch (const std::exception& e)
+            {
+                try
+                {
+                    connector.flush(); // drain any partial staging; the re-POST overwrites it
+                }
+                catch (...)
+                {
+                }
+                const auto* typed = dynamic_cast<const indexer::ConnectorError*>(&e);
+                documentsRejected = typed && typed->cause() == indexer::ConnectorError::Cause::DocumentRejected;
+                if (!documentsRejected)
+                {
+                    LOGFN_WARN(logFn(),
+                               "Indexing the inventory of agent %s failed: %s. Nothing was scanned; the agent will "
+                               "retry.",
+                               item.session.agentId.c_str(),
+                               e.what());
+                    respondConnectorFailure(item, connector);
+                    // Same contract as respondFeedNotReady(): the reset keeps finish(0, "") from counting
+                    // a bogus sync.requests.total.other / duplicate lane-time sample.
+                    item.responder.reset();
+                    finish(0, "");
+                    continue;
+                }
+                LOGFN_WARN(logFn(),
+                           "The indexer rejected part of the inventory of agent %s: %s. The session goes on to the "
+                           "vulnerability scan checks, but it is not acknowledged and the agent will send it again.",
+                           item.session.agentId.c_str(),
+                           e.what());
+            }
+
+            // A protocol error (an operation outside the enum) staged nothing and is final: the
+            // re-sent session would be refused the same way, so there is nothing to scan for.
+            if (!documentsRejected && staging.status != 200)
+            {
+                finish(staging.status, staging.body);
+                continue;
+            }
+
+            // The flush can wait on the indexer for a long time, and stop() may have been called
+            // meanwhile. Checked again before the scan, which has no cancellation point: stop() joins
+            // this worker. The inventory is stored, and the agent sends the session again.
+            if (m_stopping.load(std::memory_order_acquire))
+            {
+                finish(503, SHUTTING_DOWN_BODY);
+                continue;
+            }
+
+            // The feed is checked at dispatch, not at admission: a session queued while it loads is
+            // still indexed. The 503 body is the one the agent recognizes, and it keeps the agent's
+            // first-scan marker unset, so the re-sent session gets its first scan once the feed is
+            // ready.
+            if (!m_scanner->feedReady())
+            {
+                // Summarised in one line per window, because every agent re-sends on each cycle until the
+                // feed loads. A function-local static, like the endpoint's throttles: one summary per process.
+                static wazuh::uds_http::LogThrottle feedNotReadyThrottle;
+                if (const auto decision = feedNotReadyThrottle.record())
+                {
+                    LOGFN_DEBUG1(logFn(),
+                                 "Indexed the inventory of %llu vulnerability-detection session(s) %s and answered "
+                                 "503 + Retry-After for their scan: the CVE feed is not ready, or the scanner is still "
+                                 "starting up.",
+                                 static_cast<unsigned long long>(decision.total),
+                                 decision.period().c_str());
+                }
+                respondFeedNotReady(item);
+                finish(0, "");
+                continue;
+            }
+
             // Offset gate: reject a VDFirst/VDSync session built against a feed offset this node
             // doesn't currently have, mirroring /scan/vd's version check on the REST on-demand
-            // path. Non-VD sessions don't carry a meaningful feed_offset.
+            // path. Its inventory is already indexed; only the scan waits for the offsets to align.
+            // Non-VD sessions don't carry a meaningful feed_offset.
             //
             // Only while this node runs a scanner, though. Without one -- vulnerability detection
             // disabled, or failed to start -- there is no version to disagree about, so the
-            // session is admitted and takes the legitimate-skip path below, which indexes the
-            // agent's inventory without scanning it. Rejecting it instead would leave agents that
-            // hold an offset from before the module was disabled unable to index their packages
-            // at all (#38599).
+            // session takes the legitimate-skip path below and is answered 200 without a scan.
+            // Rejecting it instead would leave agents that hold an offset from before the module
+            // was disabled re-sending forever.
             //
             // Gated on the scanner, not on the offset reading 0: a running scanner reports 0 too
             // while the content manager's offset store is not answering yet (a window on every
-            // restart with a feed already on disk), and skipping the check there would index an
-            // agent's packages unscanned on a node whose vulnerability detection is enabled. A
-            // feed that is merely still loading never reaches this point either way (D17 answers
-            // it 503 above).
+            // restart with a feed already on disk), and skipping the check there would answer 200
+            // for an agent whose packages were never scanned on a node whose vulnerability detection
+            // is enabled.
             if (item.session.isVD && m_scanner->scannerRunning())
             {
                 // Read once: two loads could disagree if a feed update lands between them.
@@ -471,7 +581,8 @@ namespace invsync::vd
                 {
                     LOGFN_DEBUG1(logFn(),
                                  "VD session offset mismatch for agent %s: session=%llu, current=%llu. "
-                                 "Rejecting with 409 so the agent retries once offsets align.",
+                                 "Inventory indexed; rejecting with 409 so the agent retries the scan once offsets "
+                                 "align.",
                                  item.session.agentId.c_str(),
                                  item.session.feedOffset,
                                  currentOffset);
@@ -481,7 +592,7 @@ namespace invsync::vd
                 }
             }
 
-            // THE gating of D22: scan first; only an OK (or a legitimate skip) may index.
+            // The scan decides the answer: only an OK (or a legitimate skip) answers 200.
             ScanVerdict verdict {};
             const auto scanStart = std::chrono::steady_clock::now();
             const auto observeScanDuration = [this, &scanStart]
@@ -504,19 +615,19 @@ namespace invsync::vd
                 {
                     LOGFN_WARN(logFn(),
                                "The vulnerability scan for agent %s failed and the indexer is unreachable: %s. "
-                               "Answering 503 with NOTHING indexed; the agent will retry scan and ingest together.",
+                               "Answering 503; its inventory is indexed and the agent will re-send the session for "
+                               "the scan.",
                                item.session.agentId.c_str(),
                                e.what());
                     finish(503, SCAN_INDEXER_UNAVAILABLE_BODY);
                 }
                 else
                 {
-                    LOGFN_WARN(
-                        logFn(),
-                        "The vulnerability scan for agent %s failed: %s. Answering 500 with NOTHING indexed; the "
-                        "agent will retry scan and ingest together.",
-                        item.session.agentId.c_str(),
-                        e.what());
+                    LOGFN_WARN(logFn(),
+                               "The vulnerability scan for agent %s failed: %s. Answering 500; its inventory is "
+                               "indexed and the agent will re-send the session for the scan.",
+                               item.session.agentId.c_str(),
+                               e.what());
                     finish(500, SCAN_FAILED_BODY);
                 }
                 continue;
@@ -526,7 +637,7 @@ namespace invsync::vd
             {
                 m_scansSkipped->add();
                 LOGFN_DEBUG1(logFn(),
-                             "Vulnerability scan for agent %s skipped legitimately; indexing its inventory anyway.",
+                             "Vulnerability scan for agent %s skipped legitimately; its inventory is indexed.",
                              item.session.agentId.c_str());
             }
             else
@@ -534,37 +645,15 @@ namespace invsync::vd
                 m_scansOk->add();
             }
 
-            // Scan OK (or skip): NOW the inventory may be indexed. No group commit here -- one VD
-            // session at a time per worker, staged and flushed within the request.
-            try
+            if (documentsRejected)
             {
-                auto outcome = m_processor.stageBulk(item.session, connector);
-                if (outcome.staged)
-                {
-                    connector.flush();
-                    outcome.staged = false;
-                }
-                finish(outcome.status, outcome.body);
-            }
-            catch (const std::exception& e)
-            {
-                LOGFN_WARN(logFn(),
-                           "Indexing the inventory of agent %s after its scan failed: %s. The agent will retry.",
-                           item.session.agentId.c_str(),
-                           e.what());
-                try
-                {
-                    connector.flush(); // drain any partial staging; the re-POST overwrites it
-                }
-                catch (...)
-                {
-                }
                 respondConnectorFailure(item, connector);
-                // Same contract as the feed-not-ready path above: the reset keeps finish(0, "")
-                // from counting a bogus sync.requests.total.other / duplicate lane-time sample.
                 item.responder.reset();
                 finish(0, "");
+                continue;
             }
+
+            finish(staging.status, staging.body);
         }
     }
 

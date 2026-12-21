@@ -13,6 +13,7 @@
 #ifndef _INDEXER_CONNECTOR_HPP
 #define _INDEXER_CONNECTOR_HPP
 
+#include <cstdint>
 #include <functional>
 #include <json.hpp>
 #include <memory>
@@ -161,6 +162,20 @@ struct IndexerBulkRequestStats
     uint64_t requests {0};        ///< `_bulk` POSTs sent (full buffers and split chunks alike).
     uint64_t bytes {0};           ///< NDJSON payload bytes those POSTs carried.
     uint64_t conflictRetries {0}; ///< by-query version conflict waits spent, delete and update alike.
+};
+
+/**
+ * @brief What a versioned bulkIndex() does with a document identical to the stored one.
+ *
+ * `Write` stores it again as a new document version, like any other admitted write. `Skip` compares the stored
+ * and the sent document first and leaves an identical one untouched (the bulk item reports a no-op). The
+ * comparison costs the indexer work on every admitted write, so only a caller that expects to resend unchanged
+ * documents asks for it.
+ */
+enum class UnchangedDocument : std::uint8_t
+{
+    Write,
+    Skip
 };
 
 /**
@@ -353,9 +368,11 @@ public:
      * @brief Bulk index with version.
      *
      * Not OpenSearch external versioning: with a non-empty @p version the document is written by a
-     * scripted upsert that replaces it only when its stored `state.document_version` is absent or
-     * less than or equal to @p version, and is a no-op otherwise. OpenSearch's own `_version` is
-     * not involved. An empty @p version falls back to a plain `index` operation.
+     * scripted upsert that creates a missing document and replaces an existing one only when its
+     * stored `state.document_version` is absent or less than or equal to @p version; it is a no-op
+     * when the stored version is newer. A document identical to the stored one is written again
+     * (UnchangedDocument::Write). OpenSearch's own `_version` is not involved. An empty @p version
+     * falls back to a plain `index` operation.
      *
      * @param id ID. Required when @p version is not empty.
      * @param index Index name.
@@ -366,6 +383,28 @@ public:
      * @throw IndexerConnectorException if @p version is not empty and @p id is.
      */
     void bulkIndex(std::string_view id, std::string_view index, std::string_view data, std::string_view version);
+
+    /**
+     * @brief Bulk index with version, choosing what happens to a document identical to the stored one.
+     *
+     * Same as the overload without @p unchanged, which uses UnchangedDocument::Write. With
+     * UnchangedDocument::Skip an admitted document that is identical to the stored one is left
+     * untouched instead of being written again.
+     *
+     * @param id ID. Required when @p version is not empty.
+     * @param index Index name.
+     * @param data Data.
+     * @param version Document version (see the overload above).
+     * @param unchanged Whether an identical document is written again or skipped. Ignored when
+     *                  @p version is empty.
+     *
+     * @throw IndexerConnectorException if @p version is not empty and @p id is.
+     */
+    void bulkIndex(std::string_view id,
+                   std::string_view index,
+                   std::string_view data,
+                   std::string_view version,
+                   UnchangedDocument unchanged);
 
     /**
      * @brief Flush the bulk data.

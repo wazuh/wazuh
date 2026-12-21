@@ -173,6 +173,22 @@ TEST(SyncPipelineTest, ABulkSessionIsStagedFlushedAndAnswered200)
     EXPECT_EQ(0, responder->extraSends());
 }
 
+/// Regular sessions never ask the indexer to compare documents: identical ones are written again.
+TEST(SyncPipelineTest, ARegularSessionWritesUnchangedDocuments)
+{
+    PipelineUnderTest fixture;
+    auto responder = std::make_shared<FutureResponder>();
+
+    ValueSpec value;
+    value.version = 4;
+    ASSERT_TRUE(
+        fixture.pipeline->enqueue(makeItem(invsync::test::buildSyncDataSession(SessionSpec {}, {value}), responder)));
+
+    EXPECT_EQ(200, responder->get().status);
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Write},
+              fixture.events->unchangedModes());
+}
+
 /**
  * R-08 observability: sync.bulk.flushes counts group commits, but one group commit can be several
  * real `_bulk` requests (splits, retries, auto-flushes). The pipeline drains the connector's own

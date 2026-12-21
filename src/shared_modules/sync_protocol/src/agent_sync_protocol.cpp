@@ -76,7 +76,7 @@ namespace
         return std::nullopt;
     }
 
-    // The one 503 told apart from the rest (syncEndpoint.cpp, vdScanLane.cpp): the manager's
+    // The one 503 told apart from the rest (vdScanLane.cpp): the manager's
     // vulnerability feed is still loading, which every new manager answers for a while.
     bool isFeedNotReadyBody(std::string_view body)
     {
@@ -126,8 +126,8 @@ static std::string determineSyncFailureReasonBasedOnSyncResult(SyncResult result
             break;
 
         case SyncResult::FEED_NOT_READY:
-            failureReason = "The manager's vulnerability feed is not ready yet; packages and OS inventory will be "
-                            "synchronized once it is.";
+            failureReason = "The manager's vulnerability feed is not ready yet; this synchronization will complete "
+                            "on a later cycle, once it is.";
             break;
 
         // Reached by synchronizeModule()/synchronizeMetadataOrGroups() themselves, never by the

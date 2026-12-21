@@ -100,7 +100,6 @@ namespace
         wazuh::uds_http::RouteHandler handler;
 
         explicit HandlerUnderTest(invsync::sync::SyncPipelineConfig config = {},
-                                  int retryAfter = 60,
                                   invsync::vd::VdScanLaneConfig laneConfig = {},
                                   std::shared_ptr<invsync::sync::AgentSessionLimiter> agentSessions = nullptr)
         {
@@ -117,10 +116,8 @@ namespace
                 invsync::endpoints::sync::Dependencies {pipeline,
                                                         admission,
                                                         invsync::common::ClusterIdentity {CLUSTER, false},
-                                                        retryAfter,
                                                         lane,
                                                         scanner,
-                                                        {},
                                                         {},
                                                         std::move(agentSessions)});
         }
@@ -211,22 +208,28 @@ TEST(SyncEndpointTest, AnIdentityMismatchIs403)
     EXPECT_NE(std::string::npos, responder->captured->body.find("identity mismatch"));
 }
 
-TEST(SyncEndpointTest, AVDSessionWhileTheFeedIsNotReadyGets503WithRetryAfter)
+/// Admission no longer refuses a VD session while the feed is not ready: the lane indexes its
+/// inventory and answers the 503 + Retry-After for the scan.
+TEST(SyncEndpointTest, AVDSessionWhileTheFeedIsNotReadyIsIndexedThenAnswered503WithRetryAfter)
 {
-    HandlerUnderTest fixture {{}, 120};
+    invsync::vd::VdScanLaneConfig laneConfig;
+    laneConfig.retryAfterSeconds = 120;
+    HandlerUnderTest fixture {{}, laneConfig};
     fixture.events->m_vdFeedReady.store(false);
     auto responder = std::make_shared<CapturingResponder>();
 
     SessionSpec spec;
     spec.option = invsync::test::fb::Option_VDFirst;
-    fixture.handler(makeRequest(invsync::test::buildSyncDataSession(spec, {invsync::test::ValueSpec {}})), responder);
+    invsync::test::ValueSpec value;
+    value.version = 2;
+    fixture.handler(makeRequest(invsync::test::buildSyncDataSession(spec, {value})), responder);
 
-    ASSERT_TRUE(responder->captured.has_value());
-    EXPECT_EQ(503, responder->captured->status);
-    EXPECT_NE(std::string::npos, responder->captured->body.find("vulnerability feed not ready"));
+    const auto response = responder->await();
+    EXPECT_EQ(503, response.status);
+    EXPECT_NE(std::string::npos, response.body.find("vulnerability feed not ready"));
 
     bool hasRetryAfter {false};
-    for (const auto& [name, value] : responder->captured->headers)
+    for (const auto& [name, value] : response.headers)
     {
         if (name == "Retry-After")
         {
@@ -235,7 +238,12 @@ TEST(SyncEndpointTest, AVDSessionWhileTheFeedIsNotReadyGets503WithRetryAfter)
         }
     }
     EXPECT_TRUE(hasRetryAfter);
-    EXPECT_TRUE(fixture.events->syncOps().empty()) << "a rejected VD session must not touch the indexer";
+    const auto ops = fixture.events->syncOps();
+    ASSERT_EQ(1U, ops.size()) << "the inventory is indexed, the scan is not run";
+    EXPECT_EQ("bulkIndex", std::get<0>(ops[0]));
+    // The agent re-sends this session unchanged until the feed loads: identical documents are skipped.
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Skip},
+              fixture.events->unchangedModes());
 }
 
 TEST(SyncEndpointTest, AVDSessionWithTheFeedReadyRidesTheScanLane)
@@ -245,14 +253,19 @@ TEST(SyncEndpointTest, AVDSessionWithTheFeedReadyRidesTheScanLane)
 
     SessionSpec spec;
     spec.option = invsync::test::fb::Option_VDSync;
-    fixture.handler(makeRequest(invsync::test::buildSyncDataSession(spec, {invsync::test::ValueSpec {}})), responder);
+    invsync::test::ValueSpec value;
+    value.version = 2;
+    fixture.handler(makeRequest(invsync::test::buildSyncDataSession(spec, {value})), responder);
 
     const auto response = responder->await();
     EXPECT_EQ(200, response.status);
     const auto ops = fixture.events->syncOps();
     ASSERT_EQ(2U, ops.size());
-    EXPECT_EQ("scan", std::get<0>(ops[0])) << "D22: the scan must gate the indexing";
-    EXPECT_EQ("bulkIndex", std::get<0>(ops[1]));
+    EXPECT_EQ("bulkIndex", std::get<0>(ops[0])) << "the inventory is indexed before the scan";
+    EXPECT_EQ("scan", std::get<0>(ops[1]));
+    // With the feed ready the session is written like any other: no document comparison.
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Write},
+              fixture.events->unchangedModes());
 }
 
 TEST(SyncEndpointTest, AVDSessionAgainstAFullLaneGets503ScanCapacity)
@@ -260,7 +273,7 @@ TEST(SyncEndpointTest, AVDSessionAgainstAFullLaneGets503ScanCapacity)
     invsync::vd::VdScanLaneConfig laneConfig;
     laneConfig.workers = 1;
     laneConfig.queueSlots = 1;
-    HandlerUnderTest fixture {{}, 60, laneConfig};
+    HandlerUnderTest fixture {{}, laneConfig};
     fixture.events->closeScanGate();
 
     SessionSpec spec;
@@ -370,7 +383,7 @@ TEST(SyncEndpointTest, ASessionAfterTheAdmissionConnectorIsGoneIs503)
     std::shared_ptr<invsync::indexer::IIndexerConnectorSync> admission {
         std::make_shared<FakeIndexerConnectorSync>(events, "admission")};
     auto handler = invsync::endpoints::sync::makeHandler(invsync::endpoints::sync::Dependencies {
-        pipeline, admission, invsync::common::ClusterIdentity {CLUSTER, false}, 60, lane, scanner});
+        pipeline, admission, invsync::common::ClusterIdentity {CLUSTER, false}, lane, scanner});
     admission.reset(); // stop() clearing the connector
 
     auto responder = std::make_shared<CapturingResponder>();
@@ -475,7 +488,7 @@ TEST(SyncEndpointTest, AnAgentOverItsPendingSessionCapIs503UntilOneIsAnswered)
     laneConfig.workers = 1;
     laneConfig.queueSlots = 4;
     const auto sessions = std::make_shared<invsync::sync::AgentSessionLimiter>(2);
-    HandlerUnderTest fixture {{}, 60, laneConfig, sessions};
+    HandlerUnderTest fixture {{}, laneConfig, sessions};
     fixture.events->closeScanGate();
 
     SessionSpec spec;
@@ -538,7 +551,7 @@ TEST(SyncEndpointTest, ASessionShedAfterAdmissionGivesItsSlotBack)
     invsync::sync::SyncPipelineConfig config;
     config.maxQueueBytes = 1;
     const auto sessions = std::make_shared<invsync::sync::AgentSessionLimiter>(1);
-    HandlerUnderTest fixture {config, 60, {}, sessions};
+    HandlerUnderTest fixture {config, {}, sessions};
 
     for (int i = 0; i < 3; ++i)
     {

@@ -21,6 +21,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <json.hpp>
@@ -108,6 +109,17 @@ namespace
         return invsync::test::buildSyncDataSession(spec, {value});
     }
 
+    /// The operations the sync connector and the scanner recorded, in order, by name only.
+    std::vector<std::string> opNames(ConnectorEvents& events)
+    {
+        std::vector<std::string> names;
+        for (const auto& op : events.syncOps())
+        {
+            names.push_back(std::get<0>(op));
+        }
+        return names;
+    }
+
     bool waitFor(const std::function<bool()>& condition)
     {
         const auto deadline = std::chrono::steady_clock::now() + WAIT;
@@ -151,10 +163,10 @@ namespace
 } // namespace
 
 /**
- * THE D22 contract in one test: the scan runs FIRST, and only its success lets the inventory
- * reach the indexer -- in that order, then the 200.
+ * The contract in one test: the inventory is indexed and flushed FIRST, then the scan runs, and only
+ * its success answers 200 -- the answer that tells the agent its session is done.
  */
-TEST(VdScanLaneTest, ScanOkIndexesAndAnswers200InThatOrder)
+TEST(VdScanLaneTest, TheInventoryIsIndexedBeforeTheScanAndTheScanBeforeThe200)
 {
     LaneUnderTest fixture;
     auto responder = std::make_shared<FutureResponder>();
@@ -167,13 +179,13 @@ TEST(VdScanLaneTest, ScanOkIndexesAndAnswers200InThatOrder)
 
     const auto ops = fixture.events->syncOps();
     ASSERT_EQ(2U, ops.size());
-    EXPECT_EQ("scan", std::get<0>(ops[0])) << "the scan gates the indexing, so it must come first";
-    EXPECT_EQ("001", std::get<1>(ops[0]));
-    EXPECT_EQ("bulkIndex", std::get<0>(ops[1]));
+    EXPECT_EQ("bulkIndex", std::get<0>(ops[0])) << "the inventory is indexed whatever the scan does";
+    EXPECT_EQ("scan", std::get<0>(ops[1]));
+    EXPECT_EQ("001", std::get<1>(ops[1]));
     EXPECT_EQ(1, fixture.events->m_syncFlushes.load()) << "the 200 must mean flushed";
 }
 
-TEST(VdScanLaneTest, AFailedScanAnswers500WithZeroDocumentsIndexed)
+TEST(VdScanLaneTest, AFailedScanAnswers500WithTheInventoryIndexed)
 {
     LaneUnderTest fixture;
     {
@@ -187,21 +199,24 @@ TEST(VdScanLaneTest, AFailedScanAnswers500WithZeroDocumentsIndexed)
     const auto response = responder->get();
     EXPECT_EQ(500, response.status);
     EXPECT_NE(std::string::npos, response.body.find("vulnerability scan failed"));
-    EXPECT_TRUE(fixture.events->syncOps().empty()) << "the gating of D22: a failed scan indexes NOTHING";
-    EXPECT_EQ(0, fixture.events->m_syncFlushes.load());
+    // The scan threw, so it recorded nothing: the inventory is what stays, and the 500 makes the agent
+    // re-send the session for the scan.
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events));
+    EXPECT_EQ(1, fixture.events->m_syncFlushes.load());
 }
 
 /// Same split the indexing failures already make: a scan that failed while the indexer is
 /// unreachable is a transient outage the agent should back off from, so it answers 503 and not the
-/// 500 the agent logs as a protocol error. Nothing is indexed either way.
+/// 500 the agent logs as a protocol error. The indexer was up when the inventory was written and
+/// goes away during the scan, which is what makes the scan fail.
 TEST(VdScanLaneTest, AFailedScanWithAnUnavailableIndexerAnswers503)
 {
     LaneUnderTest fixture;
     {
         std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
         fixture.events->m_syncThrowOn = "scan";
+        fixture.events->m_syncAvailableOnThrow = false;
     }
-    fixture.events->m_syncAvailable.store(false);
     auto responder = std::make_shared<FutureResponder>();
 
     ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
@@ -209,8 +224,8 @@ TEST(VdScanLaneTest, AFailedScanWithAnUnavailableIndexerAnswers503)
     const auto response = responder->get();
     EXPECT_EQ(503, response.status);
     EXPECT_NE(std::string::npos, response.body.find("Service unavailable"));
-    EXPECT_TRUE(fixture.events->syncOps().empty()) << "a failed scan still indexes NOTHING";
-    EXPECT_EQ(0, fixture.events->m_syncFlushes.load());
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events));
+    EXPECT_EQ(1, fixture.events->m_syncFlushes.load());
 }
 
 TEST(VdScanLaneTest, ALegitimateSkipStillIndexesAndAnswers200)
@@ -222,12 +237,9 @@ TEST(VdScanLaneTest, ALegitimateSkipStillIndexesAndAnswers200)
     ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
 
     EXPECT_EQ(200, responder->get().status);
-    const auto ops = fixture.events->syncOps();
     // The feed-update fleet scan reads packages FROM THE INDEXER, so a skipped session must still
-    // deliver its inventory.
-    ASSERT_EQ(2U, ops.size());
-    EXPECT_EQ("scan", std::get<0>(ops[0]));
-    EXPECT_EQ("bulkIndex", std::get<0>(ops[1]));
+    // deliver its inventory -- and, with no scan to wait for, be answered 200.
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex", "scan"}), opNames(*fixture.events));
 }
 
 TEST(VdScanLaneTest, AFullQueueRefusesAtAdmission)
@@ -295,9 +307,10 @@ TEST(VdScanLaneTest, FeedTurningUnreadyBetweenAdmissionAndDispatchAnswers503With
             EXPECT_EQ("99", value);
         }
     }
-    EXPECT_TRUE(hasRetryAfter) << "the D17 re-check at dispatch must carry the Retry-After too";
-    // Only doc-1 was scanned+indexed; doc-2 was rejected without processing.
-    EXPECT_EQ(1, fixture.events->m_syncFlushes.load());
+    EXPECT_TRUE(hasRetryAfter) << "the feed check at dispatch must carry the Retry-After";
+    // Both inventories were indexed; only doc-1 was scanned.
+    EXPECT_EQ(2, fixture.events->m_syncFlushes.load());
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex", "scan", "bulkIndex"}), opNames(*fixture.events));
 }
 
 // The dispatch-time feed gate is a lane outcome like any other: counted once in the shared
@@ -470,15 +483,15 @@ TEST(VdScanLaneTest, AnAgentMidScanCannotBeQuiescedInstantlyButPauseSucceedsOnce
 }
 
 /**
- * The scan succeeded, the INDEXING did not. That is not a scan failure and must not be reported as
- * one: the outcome depends on whether the connector still considers itself usable, because the two
- * answers mean different things to the agent. A reachable indexer failing one bulk is OUR problem
- * (500); an unreachable one is a transient outage the agent should back off from (503).
+ * The INDEXING failed, so the session ends there: nothing is scanned, and the outcome depends on
+ * whether the connector still considers itself usable, because the two answers mean different
+ * things to the agent. A reachable indexer failing one bulk is OUR problem (500); an unreachable
+ * one is a transient outage the agent should back off from (503).
  *
  * Either way the lane must flush whatever it had staged before answering -- the re-POST re-stages
  * the whole session, so leftover partial staging would be indexed twice.
  */
-TEST(VdScanLaneTest, IndexingFailingAfterAGoodScanAnswers500WhileTheIndexerLooksHealthy)
+TEST(VdScanLaneTest, IndexingFailingAnswers500WithoutScanningWhileTheIndexerLooksHealthy)
 {
     LaneUnderTest fixture;
     {
@@ -494,9 +507,8 @@ TEST(VdScanLaneTest, IndexingFailingAfterAGoodScanAnswers500WhileTheIndexerLooks
     EXPECT_EQ(500, response.status);
     EXPECT_NE(std::string::npos, response.body.find("Internal error"));
 
-    const auto ops = fixture.events->syncOps();
-    ASSERT_FALSE(ops.empty());
-    EXPECT_EQ("scan", std::get<0>(ops[0])) << "the scan ran and passed; only the indexing broke";
+    const auto names = opNames(*fixture.events);
+    EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan")) << "an indexing failure scans nothing";
     EXPECT_EQ(1, fixture.events->m_syncFlushes.load()) << "partial staging is drained before answering";
 
     EXPECT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }))
@@ -518,6 +530,255 @@ TEST(VdScanLaneTest, IndexingFailingWithAnUnavailableIndexerAnswers503)
     const auto response = responder->get();
     EXPECT_EQ(503, response.status);
     EXPECT_NE(std::string::npos, response.body.find("Service unavailable"));
+    const auto names = opNames(*fixture.events);
+    EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan")) << "an indexing failure scans nothing";
+}
+
+/// The failure answer goes out through respondConnectorFailure(), not finish(): it must still count
+/// one request by its status and take one lane-time sample, not a second "other" one.
+TEST(VdScanLaneTest, AnIndexingFailureIsCountedOnceAndSampledOnce)
+{
+    auto metrics = std::make_shared<wazuh::metrics::Manager>();
+    LaneUnderTest fixture {VdScanLaneConfig {}, metrics};
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "bulkIndex";
+    }
+    fixture.events->m_syncAvailable.store(true);
+    auto responder = std::make_shared<FutureResponder>();
+    auto item = makeItem(vdDeltaBody(), responder);
+    item.enqueuedAt = std::chrono::steady_clock::now();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(std::move(item)));
+    EXPECT_EQ(500, responder->get().status);
+    ASSERT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+
+    const auto valueOf = [&metrics](const char* name)
+    {
+        return static_cast<uint64_t>(metrics->get(name)->value());
+    };
+    EXPECT_EQ(1U, valueOf("sync.requests.total.500"));
+    EXPECT_EQ(0U, valueOf("sync.requests.total.other"));
+    const auto laneTime = std::dynamic_pointer_cast<wazuh::metrics::IHistogram>(metrics->get("vd.lane.time"));
+    ASSERT_NE(nullptr, laneTime);
+    EXPECT_EQ(1U, laneTime->snapshot().count);
+}
+
+/// A flush that fails after the staging succeeded ends the session the same way: no scan.
+TEST(VdScanLaneTest, AFlushFailureAnswers500WithoutScanning)
+{
+    LaneUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+    }
+    fixture.events->m_syncAvailable.store(true);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
+
+    EXPECT_EQ(500, responder->get().status);
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events));
+    EXPECT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+}
+
+/**
+ * Documents the indexer REJECTED (a mapping error) are not a connector failure: the same documents come
+ * back on every re-send, so stopping at them would leave the agent without a scan for as long as they do
+ * not change. The scan still runs, and the session is answered as failed after it.
+ */
+TEST(VdScanLaneTest, RejectedDocumentsStillScanAndAnswer500AfterTheScan)
+{
+    LaneUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::DocumentRejected;
+    }
+    fixture.events->m_syncAvailable.store(true);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
+
+    const auto response = responder->get();
+    EXPECT_EQ(500, response.status);
+    EXPECT_NE(std::string::npos, response.body.find("Internal error"));
+    const auto names = opNames(*fixture.events);
+    EXPECT_NE(names.end(), std::find(names.begin(), names.end(), "scan"))
+        << "rejected documents must not stop the scan";
+    EXPECT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+}
+
+TEST(VdScanLaneTest, RejectedDocumentsWhileTheFeedIsNotReadyGetTheFeedAnswer)
+{
+    LaneUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::DocumentRejected;
+    }
+    fixture.events->m_vdFeedReady.store(false);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
+
+    const auto response = responder->get();
+    EXPECT_EQ(503, response.status);
+    EXPECT_NE(std::string::npos, response.body.find("vulnerability feed not ready"));
+    const auto names = opNames(*fixture.events);
+    EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan"));
+}
+
+/// The offset check applies to a session with rejected documents as to any other: no scan, and the 409.
+TEST(VdScanLaneTest, RejectedDocumentsWithAStaleFeedOffsetGetTheVersionMismatch)
+{
+    LaneUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::DocumentRejected;
+    }
+    fixture.events->m_syncAvailable.store(true);
+    fixture.events->m_vdCurrentOffset.store(100);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted,
+              fixture.lane->tryEnqueue(makeItem(
+                  vdDeltaBody("doc-1", invsync::test::fb::Option_VDFirst, "001", /*feedOffset=*/50), responder)));
+
+    const auto response = responder->get();
+    EXPECT_EQ(409, response.status);
+    EXPECT_NE(std::string::npos, response.body.find("version_mismatch"));
+    const auto names = opNames(*fixture.events);
+    EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan"));
+    EXPECT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+}
+
+/// The failure answer after the scan goes out through respondConnectorFailure() too: one request by
+/// its status and one lane-time sample, with the scan counted as run.
+TEST(VdScanLaneTest, RejectedDocumentsAreCountedOnceAndSampledOnceAfterTheScan)
+{
+    auto metrics = std::make_shared<wazuh::metrics::Manager>();
+    LaneUnderTest fixture {VdScanLaneConfig {}, metrics};
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::DocumentRejected;
+    }
+    fixture.events->m_syncAvailable.store(true);
+    auto responder = std::make_shared<FutureResponder>();
+    auto item = makeItem(vdDeltaBody(), responder);
+    item.enqueuedAt = std::chrono::steady_clock::now();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(std::move(item)));
+    EXPECT_EQ(500, responder->get().status);
+    ASSERT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+
+    const auto valueOf = [&metrics](const char* name)
+    {
+        return static_cast<uint64_t>(metrics->get(name)->value());
+    };
+    EXPECT_EQ(1U, valueOf("sync.requests.total.500"));
+    EXPECT_EQ(0U, valueOf("sync.requests.total.200"));
+    EXPECT_EQ(0U, valueOf("sync.requests.total.other"));
+    EXPECT_EQ(1U, valueOf("vd.scans.ok"));
+    const auto laneTime = std::dynamic_pointer_cast<wazuh::metrics::IHistogram>(metrics->get("vd.lane.time"));
+    ASSERT_NE(nullptr, laneTime);
+    EXPECT_EQ(1U, laneTime->snapshot().count);
+}
+
+/// Any other connector failure still ends the session before the scan, whatever its cause.
+TEST(VdScanLaneTest, AConnectorFailureOtherThanRejectedDocumentsScansNothing)
+{
+    LaneUnderTest fixture;
+    {
+        std::lock_guard<std::mutex> lock(fixture.events->m_mutex);
+        fixture.events->m_syncThrowOn = "flush";
+        fixture.events->m_syncThrowCause = invsync::indexer::ConnectorError::Cause::RetryExhausted;
+    }
+    fixture.events->m_syncAvailable.store(true);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
+
+    const auto response = responder->get();
+    EXPECT_EQ(500, response.status);
+    const auto names = opNames(*fixture.events);
+    EXPECT_EQ(names.end(), std::find(names.begin(), names.end(), "scan"));
+}
+
+// The feed is read twice: before staging, to choose what happens to unchanged documents, and after the
+// flush, to choose the answer. A feed that changes state while the inventory is being flushed must be
+// answered by its state AFTER the flush, whatever the staging chose.
+
+namespace
+{
+    std::string versionedVdBody()
+    {
+        SessionSpec spec;
+        spec.option = invsync::test::fb::Option_VDFirst;
+        spec.agentId = "001";
+        ValueSpec value;
+        value.id = "doc-1";
+        value.version = 5;
+        return invsync::test::buildSyncDataSession(spec, {value});
+    }
+
+    std::string retryAfterOf(const HttpResponse& response)
+    {
+        for (const auto& [name, value] : response.headers)
+        {
+            if (name == "Retry-After")
+            {
+                return value;
+            }
+        }
+        return {};
+    }
+} // namespace
+
+TEST(VdScanLaneTest, AFeedTurningUnreadyWhileTheInventoryIsFlushedAnswers503)
+{
+    VdScanLaneConfig config;
+    config.retryAfterSeconds = 77;
+    LaneUnderTest fixture {config};
+    fixture.events->closeFlushGate();
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(versionedVdBody(), responder)));
+    ASSERT_TRUE(waitFor([&] { return fixture.events->m_flushEntered.load() == 1; }));
+
+    fixture.events->m_vdFeedReady.store(false);
+    fixture.events->openFlushGate();
+
+    const auto response = responder->get();
+    EXPECT_EQ(503, response.status);
+    EXPECT_EQ("77", retryAfterOf(response));
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events)) << "no scan once the feed is gone";
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Write},
+              fixture.events->unchangedModes())
+        << "staged while the feed was still ready";
+}
+
+TEST(VdScanLaneTest, AFeedTurningReadyWhileTheInventoryIsFlushedScansAndAnswers200)
+{
+    LaneUnderTest fixture;
+    fixture.events->m_vdFeedReady.store(false);
+    fixture.events->closeFlushGate();
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(versionedVdBody(), responder)));
+    ASSERT_TRUE(waitFor([&] { return fixture.events->m_flushEntered.load() == 1; }));
+
+    fixture.events->m_vdFeedReady.store(true);
+    fixture.events->openFlushGate();
+
+    const auto response = responder->get();
+    EXPECT_EQ(200, response.status);
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex", "scan"}), opNames(*fixture.events));
+    EXPECT_EQ(std::vector<invsync::indexer::UnchangedDocument> {invsync::indexer::UnchangedDocument::Skip},
+              fixture.events->unchangedModes())
+        << "staged while the feed was not ready";
 }
 
 TEST(VdScanLaneTest, StopAnswers503ToQueuedSessions)
@@ -553,6 +814,35 @@ TEST(VdScanLaneTest, StopAnswers503ToQueuedSessions)
                   makeItem(vdDeltaBody("doc-3", invsync::test::fb::Option_VDFirst, "003"), late, "003")));
 }
 
+/// A stop that arrives while the inventory is being flushed is seen after the flush: the session gets
+/// the shutdown 503 and is not scanned, since a scan cannot be cancelled and stop() waits for it.
+TEST(VdScanLaneTest, StopDuringTheInventoryFlushAnswers503WithoutScanning)
+{
+    LaneUnderTest fixture;
+    fixture.events->closeFlushGate();
+
+    auto inFlight = std::make_shared<FutureResponder>();
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), inFlight)));
+    ASSERT_TRUE(waitFor([&] { return fixture.events->m_flushEntered.load() == 1; }));
+
+    std::thread stopper {[&fixture] { fixture.lane->stop(); }};
+    // The lane refuses new work once the stop flag is set: only then is the flush released.
+    ASSERT_TRUE(waitFor(
+        [&]
+        {
+            return fixture.lane->tryEnqueue(makeItem(vdDeltaBody("doc-2", invsync::test::fb::Option_VDFirst, "002"),
+                                                     std::make_shared<FutureResponder>(),
+                                                     "002")) == VdScanLane::Admission::Stopping;
+        }));
+    fixture.events->openFlushGate();
+    stopper.join();
+
+    const auto response = inFlight->get();
+    EXPECT_EQ(503, response.status);
+    EXPECT_NE(std::string::npos, response.body.find("Service unavailable"));
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events)) << "the inventory is stored, no scan";
+}
+
 /**
  * The offset gate (mirrors /scan/vd's REST version check, see vdScanLane.cpp's comment right
  * above the check): a VDFirst/VDSync session built against a feed offset this node doesn't
@@ -571,12 +861,11 @@ TEST(VdScanLaneTest, VdSessionWithMatchingFeedOffsetProceedsToScan)
                   vdDeltaBody("doc-1", invsync::test::fb::Option_VDFirst, "001", /*feedOffset=*/100), responder)));
 
     EXPECT_EQ(200, responder->get().status);
-    const auto ops = fixture.events->syncOps();
-    ASSERT_FALSE(ops.empty());
-    EXPECT_EQ("scan", std::get<0>(ops[0])) << "a matching offset must let the session reach the scanner";
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex", "scan"}), opNames(*fixture.events))
+        << "a matching offset must let the session reach the scanner";
 }
 
-TEST(VdScanLaneTest, VdSessionWithMismatchedFeedOffsetIsRejectedWith409BeforeScanning)
+TEST(VdScanLaneTest, VdSessionWithMismatchedFeedOffsetIsIndexedAndRejectedWith409BeforeScanning)
 {
     LaneUnderTest fixture;
     fixture.events->m_vdCurrentOffset.store(100);
@@ -592,9 +881,9 @@ TEST(VdScanLaneTest, VdSessionWithMismatchedFeedOffsetIsRejectedWith409BeforeSca
     EXPECT_EQ("version_mismatch", body.at("error").get<std::string>());
     EXPECT_EQ(100u, body.at("current_version").get<std::uint64_t>());
 
-    EXPECT_TRUE(fixture.events->syncOps().empty())
-        << "a stale-offset VD session must never reach the scanner or the indexer";
-    EXPECT_EQ(0, fixture.events->m_syncFlushes.load());
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events))
+        << "a stale-offset VD session is indexed but never reaches the scanner";
+    EXPECT_EQ(1, fixture.events->m_syncFlushes.load());
 
     EXPECT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }))
         << "a rejected session must still release the agent, or it is fenced forever";
@@ -603,9 +892,8 @@ TEST(VdScanLaneTest, VdSessionWithMismatchedFeedOffsetIsRejectedWith409BeforeSca
 // A node that runs no scanner at all (vulnerability detection disabled, or failed to start) has
 // no version to disagree about, so the gate must not fire even for a session built against an
 // offset the agent kept from before. The session reaches the scanner, which legitimately skips
-// it, and the agent's inventory is indexed unscanned instead of being rejected forever (#38599).
-// A feed that is merely still loading never gets here: D17 answers those 503 + Retry-After
-// before the gate.
+// it, and is answered 200 instead of being rejected forever. A feed that is merely still loading
+// never gets here: the feed check before the gate answers those 503 + Retry-After.
 TEST(VdScanLaneTest, VdSessionWithAnyFeedOffsetIsAcceptedWhenTheNodeRunsNoScanner)
 {
     LaneUnderTest fixture;
@@ -618,16 +906,15 @@ TEST(VdScanLaneTest, VdSessionWithAnyFeedOffsetIsAcceptedWhenTheNodeRunsNoScanne
                   vdDeltaBody("doc-1", invsync::test::fb::Option_VDFirst, "001", /*feedOffset=*/849527), responder)));
 
     EXPECT_EQ(200, responder->get().status);
-    const auto ops = fixture.events->syncOps();
-    ASSERT_FALSE(ops.empty());
-    EXPECT_EQ("scan", std::get<0>(ops[0])) << "with no scanner here the session must reach the scanner, not a 409";
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex", "scan"}), opNames(*fixture.events))
+        << "with no scanner here the session must reach the scanner, not a 409";
 }
 
 // The exemption above is about the scanner being absent, NOT about the offset reading 0: a
 // running scanner reports 0 too while the content manager's offset store is not answering yet
-// (a window on every restart with a feed already on disk). Indexing an agent's packages
-// unscanned there would break the rule that packages and vulnerabilities go together whenever
-// vulnerability detection is enabled, so the mismatch must still be rejected.
+// (a window on every restart with a feed already on disk). Answering 200 there would tell the
+// agent its packages were scanned on a node whose vulnerability detection is enabled, so the
+// mismatch must still be rejected after the inventory is indexed.
 TEST(VdScanLaneTest, VdSessionIsStillRejectedWhenARunningScannerReportsOffsetZero)
 {
     LaneUnderTest fixture;
@@ -640,7 +927,8 @@ TEST(VdScanLaneTest, VdSessionIsStillRejectedWhenARunningScannerReportsOffsetZer
                   vdDeltaBody("doc-1", invsync::test::fb::Option_VDFirst, "001", /*feedOffset=*/849527), responder)));
 
     EXPECT_EQ(409, responder->get().status);
-    EXPECT_TRUE(fixture.events->syncOps().empty()) << "a rejected session must never reach the scanner";
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events))
+        << "a rejected session must never reach the scanner";
 }
 
 TEST(VdScanLaneTest, NonVdSessionIgnoresFeedOffsetMismatch)
@@ -657,10 +945,79 @@ TEST(VdScanLaneTest, NonVdSessionIgnoresFeedOffsetMismatch)
                   vdDeltaBody("doc-1", invsync::test::fb::Option_Sync, "001", /*feedOffset=*/999999), responder)));
 
     EXPECT_EQ(200, responder->get().status);
-    const auto ops = fixture.events->syncOps();
-    ASSERT_EQ(2U, ops.size());
-    EXPECT_EQ("scan", std::get<0>(ops[0]));
-    EXPECT_EQ("bulkIndex", std::get<0>(ops[1]));
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex", "scan"}), opNames(*fixture.events));
+}
+
+/// The feed is not ready from the start: the inventory is indexed and flushed, the scan never runs,
+/// and the answer is the 503 the agent recognizes, byte for byte, with the Retry-After.
+TEST(VdScanLaneTest, AFeedNotReadySessionIsIndexedAndAnswers503WithoutScanning)
+{
+    VdScanLaneConfig config;
+    config.retryAfterSeconds = 30;
+    LaneUnderTest fixture {config};
+    fixture.events->m_vdFeedReady.store(false);
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted, fixture.lane->tryEnqueue(makeItem(vdDeltaBody(), responder)));
+
+    const auto response = responder->get();
+    EXPECT_EQ(503, response.status);
+    EXPECT_EQ(R"({"error":"vulnerability feed not ready","code":503})", response.body);
+    bool hasRetryAfter {false};
+    for (const auto& [name, value] : response.headers)
+    {
+        if (name == "Retry-After")
+        {
+            hasRetryAfter = true;
+            EXPECT_EQ("30", value);
+        }
+    }
+    EXPECT_TRUE(hasRetryAfter);
+    EXPECT_EQ(std::vector<std::string>({"bulkIndex"}), opNames(*fixture.events));
+    EXPECT_EQ(1, fixture.events->m_syncFlushes.load());
+    EXPECT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
+}
+
+/// A session whose every document is skipped stages nothing, which the staging answers as a 200
+/// no-op. That answer must not leave before the feed and the scan are checked: it would tell the
+/// agent its first-scan session is done while nothing was scanned.
+TEST(VdScanLaneTest, ASessionThatStagesNothingStillWaitsForTheFeed)
+{
+    LaneUnderTest fixture;
+    fixture.events->m_vdFeedReady.store(false);
+    SessionSpec spec;
+    spec.option = invsync::test::fb::Option_VDFirst;
+    ValueSpec outside;
+    outside.index = "not-a-state-index";
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted,
+              fixture.lane->tryEnqueue(makeItem(invsync::test::buildSyncDataSession(spec, {outside}), responder)));
+
+    const auto response = responder->get();
+    EXPECT_EQ(503, response.status);
+    EXPECT_NE(std::string::npos, response.body.find("vulnerability feed not ready"));
+    EXPECT_TRUE(opNames(*fixture.events).empty()) << "nothing to index and nothing scanned";
+}
+
+/// An operation outside the enum is a protocol error: the staging refuses the whole session with
+/// 400 before writing anything, and there is nothing to scan for.
+TEST(VdScanLaneTest, AnInvalidOperationAnswers400WithoutScanning)
+{
+    LaneUnderTest fixture;
+    SessionSpec spec;
+    spec.option = invsync::test::fb::Option_VDFirst;
+    ValueSpec forged;
+    forged.rawOperation = 7;
+    auto responder = std::make_shared<FutureResponder>();
+
+    ASSERT_EQ(VdScanLane::Admission::Accepted,
+              fixture.lane->tryEnqueue(makeItem(invsync::test::buildSyncDataSession(spec, {forged}), responder)));
+
+    EXPECT_EQ(400, responder->get().status);
+    EXPECT_TRUE(opNames(*fixture.events).empty());
+    EXPECT_EQ(0, fixture.events->m_syncFlushes.load());
+    EXPECT_TRUE(waitFor([&] { return fixture.registry->isFree("001"); }));
 }
 
 // --- On-demand scan requests (Kind::VdScanRequest) --------------------------------------------
@@ -804,8 +1161,8 @@ TEST(VdScanLaneTest, ASessionOfABusyAgentIsStillQueuedRatherThanRefused)
     EXPECT_EQ(200, session->get().status) << "the parked session runs once the agent is released";
 }
 
-/// The feed gate covers an on-demand scan too: it is the same feed, and scanning against one that
-/// is still loading is what D17 exists to prevent.
+/// The feed gate covers an on-demand scan too: it is the same feed, and an on-demand scan against one
+/// that is still loading would find nothing to compare the packages with.
 TEST(VdScanLaneTest, AnOnDemandScanWaitsForTheFeedLikeASession)
 {
     LaneUnderTest fixture;
