@@ -335,11 +335,11 @@ jobs:
           VERSION=${{ env.PUBLIC_RELEASE_VERSION }}
 
           if [ "${{ inputs.system }}" = "deb" ]; then
-            FILE_NAME_PUBLIC="wazuh-manager_${VERSION}-1_${ARCH}.deb"
-            BASE_URL="https://packages.wazuh.com/5.x/apt/pool/main/w/wazuh-manager"
+            FILE_NAME_PUBLIC="wazuh-manager_${VERSION}_${ARCH}.deb"
+            BASE_URL="https://packages.wazuh.com/production/5.x/apt/pool/main/w/wazuh-manager"
           elif [ "${{ inputs.system }}" = "rpm" ]; then
-            FILE_NAME_PUBLIC="wazuh-manager-${VERSION}-1.${ARCH}.rpm"
-            BASE_URL="https://packages.wazuh.com/5.x/yum"
+            FILE_NAME_PUBLIC="wazuh-manager-${VERSION}.${ARCH}.rpm"
+            BASE_URL="https://packages.wazuh.com/production/5.x/yum"
           else
             echo "Unsupported system type: ${{ inputs.system }}"
             exit 1
