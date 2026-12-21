@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42727](https://github.com/wazuh/wazuh/pull/42727))
 - Fixed `wazuh-remoted` message workers waiting to send `#ping` replies. ([#42682](https://github.com/wazuh/wazuh/pull/42682))
 - Fixed `wazuh-analysisd` parsing the alert agent IP from event locations that do not follow the `(name) ip->location` format. ([#42680](https://github.com/wazuh/wazuh/pull/42680))
+- Fixed `wazuh-authd` accepting enrollment requests without a password when `use_password` is enabled and the first line of `authd.pass` is 2 characters or fewer, such as a blank line. `wazuh-authd` now fails to start with that file. ([#42872](https://github.com/wazuh/wazuh/pull/42872))
 
 ### Agent
 
@@ -21,6 +22,7 @@ All notable changes to this project will be documented in this file.
 - Fixed Windows Syscollector sometimes reporting package names and versions with random characters at the end, or made only of random characters, when their registry values have an odd or empty length or are not text, and Microsoft Store app install times built from random data when their registry value is shorter than 8 bytes. ([#42366](https://github.com/wazuh/wazuh/pull/42366))
 - Fixed the Linux packages inventory dropping every package read after a malformed `/var/lib/dpkg/status` entry or snap. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
+- Fixed the agent logging that it uses the enrollment password file when the file does not provide a password. It now logs a warning instead. ([#42872](https://github.com/wazuh/wazuh/pull/42872))
 
 ### Manager
 
