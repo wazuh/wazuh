@@ -126,6 +126,11 @@ void __wrap_decode_win_attributes(char *str, unsigned int attrs) {
 #endif
 
 extern int __real_process_pending_sync_updates(char* table_name, OSList *pending_items);
+extern bool fim_snapshots_restored;
+
+void __wrap_fim_file_diff_baseline(const char *filename, __attribute__((unused)) const directory_t *configuration) {
+    check_expected(filename);
+}
 
 /* Snapshot of mutex_unlock_call_count taken inside the wrap below, used by the
  * regression test for issue #37824 (fim_scan_mutex must stay held through
@@ -1356,11 +1361,11 @@ static void test_fim_file_add_queues_sync_flag_update_end_to_end(void **state) {
     cJSON_Delete(result);
 }
 
-static void test_fim_file_modify_transaction(void **state) {
+static void fim_file_transaction(void **state, int extra_options, FIMDBErrorCode sync_result) {
     fim_data_t *fim_data = *state;
     event_data_t evt_data = { .mode = FIM_SCHEDULED, .w_evt = NULL, .report_event = true, .statbuf = DEFAULT_STATBUF };
     directory_t configuration = { .options = CHECK_SIZE | CHECK_PERM | CHECK_OWNER | CHECK_GROUP | CHECK_MD5SUM |
-                                             CHECK_SHA1SUM | CHECK_SHA256SUM };
+                                             CHECK_SHA1SUM | CHECK_SHA256SUM | extra_options };
     TXN_HANDLE mock_handle = (TXN_HANDLE)1;
 
     callback_ctx mock_context = {0};
@@ -1408,9 +1413,27 @@ static void test_fim_file_modify_transaction(void **state) {
                                         "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", OS_BINARY,
                                         0x400, 0);
 
-    will_return(__wrap_fim_db_transaction_sync_row, FIMDB_OK);
+    will_return(__wrap_fim_db_transaction_sync_row, sync_result);
+
+    if (sync_result == FIMDB_OK && (extra_options & CHECK_SEECHANGES)) {
+        expect_string(__wrap_fim_file_diff_baseline, filename, file_path);
+    }
 
     fim_file(file_path, &configuration, &evt_data, mock_handle, &mock_context);
+}
+
+static void test_fim_file_modify_transaction(void **state) {
+    fim_file_transaction(state, 0, FIMDB_OK);
+}
+
+static void test_fim_file_transaction_stores_baseline(void **state) {
+    fim_snapshots_restored = false;
+    fim_file_transaction(state, CHECK_SEECHANGES, FIMDB_OK);
+}
+
+static void test_fim_file_transaction_sync_error_skips_baseline(void **state) {
+    fim_snapshots_restored = false;
+    fim_file_transaction(state, CHECK_SEECHANGES, FIMDB_ERR);
 }
 
 static void test_fim_file_modify(void **state) {
@@ -5741,6 +5764,8 @@ int main(void) {
                                         teardown_fim_file_add_queues_sync_flag_update_end_to_end),
         cmocka_unit_test_setup_teardown(test_fim_file_modify, setup_fim_entry, teardown_fim_entry),
         cmocka_unit_test_setup_teardown(test_fim_file_modify_transaction, setup_fim_entry, teardown_fim_entry),
+        cmocka_unit_test_setup_teardown(test_fim_file_transaction_stores_baseline, setup_fim_entry, teardown_fim_entry),
+        cmocka_unit_test_setup_teardown(test_fim_file_transaction_sync_error_skips_baseline, setup_fim_entry, teardown_fim_entry),
 
         cmocka_unit_test(test_fim_file_no_attributes),
         cmocka_unit_test_setup_teardown(test_fim_file_error_on_insert, setup_fim_entry, teardown_fim_entry),

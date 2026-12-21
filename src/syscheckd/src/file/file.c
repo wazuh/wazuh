@@ -1402,10 +1402,10 @@ void fim_file(const char *path,
         txn_context->entry = &new_entry;
         txn_context->config = configuration;
 
-        fim_db_transaction_sync_row(txn_handle, &new_entry);
+        FIMDBErrorCode sync_result = fim_db_transaction_sync_row(txn_handle, &new_entry);
 
         // The startup wipe of queue/diff removed the snapshots, and unchanged files get no callback.
-        if (!fim_snapshots_restored && (configuration->options & CHECK_SEECHANGES)) {
+        if (sync_result == FIMDB_OK && !fim_snapshots_restored && (configuration->options & CHECK_SEECHANGES)) {
             fim_file_diff_baseline(path, configuration);
         }
 

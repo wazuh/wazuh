@@ -516,7 +516,7 @@ set(CREATE_DB_BASE_FLAGS "-Wl,--wrap,send_syscheck_msg -Wl,--wrap,persist_sysche
                           -Wl,--wrap,get_group,--wrap,mdebug2 -Wl,--wrap,wfopen \
                           -Wl,--wrap,send_log_msg -Wl,--wrap,IsDir \
                           -Wl,--wrap,DirSize -Wl,--wrap,seechanges_get_diff_path -Wl,--wrap,stat \
-                          -Wl,--wrap,fim_file_diff -Wl,--wrap,fim_diff_process_delete_file \
+                          -Wl,--wrap,fim_file_diff -Wl,--wrap,fim_diff_process_delete_file -Wl,--wrap,fim_file_diff_baseline \
                           -Wl,--wrap,fim_db_get_count_entries \
                           -Wl,--wrap,fim_db_file_is_scanned -Wl,--wrap,fim_db_data_exists \
                           -Wl,--wrap,fim_db_append_paths_from_inode -Wl,--wrap,pthread_rwlock_wrlock \
