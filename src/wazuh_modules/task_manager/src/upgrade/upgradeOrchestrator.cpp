@@ -20,7 +20,9 @@
 #include <cstdlib>
 #include <json.hpp>
 
+#include <algorithm>
 #include <map>
+#include <string_view>
 #include <utility>
 
 namespace
@@ -87,6 +89,27 @@ namespace task_manager::upgrade
         // directory and would not find anything deeper.
         if (relative.empty() || relative.find('/') != std::string::npos)
         {
+            return UpgradeError::WpkFileDoesNotExist;
+        }
+
+        // Both delivery paths refuse any other name as a permanent failure, once the task is already
+        // with the agent. Their 255-character limit needs no check here: it is NAME_MAX, which the
+        // name of a file realpath() found cannot exceed.
+        constexpr std::string_view EXTENSION {".wpk"};
+        if (relative.front() == '.' || relative.size() <= EXTENSION.size() ||
+            relative.compare(relative.size() - EXTENSION.size(), EXTENSION.size(), EXTENSION) != 0 ||
+            relative.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
+                std::string::npos)
+        {
+            // The error code says only that the file does not exist; this says why. Bytes outside
+            // printable ASCII are masked so the name cannot break the log line.
+            std::string printable {relative};
+            std::replace_if(
+                printable.begin(), printable.end(), [](unsigned char c) { return c < 0x20 || c > 0x7e; }, '?');
+            LOGFN_WARN(upgradeLogFn(),
+                       "Custom WPK '%s' refused: the name must be ASCII letters, digits, '.', '_' or '-', end in "
+                       "'.wpk' and not start with a dot.",
+                       printable.c_str());
             return UpgradeError::WpkFileDoesNotExist;
         }
 
