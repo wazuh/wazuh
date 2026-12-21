@@ -69,8 +69,9 @@ class BrewWrapper final : public IPackageWrapper
                             m_architecture = jsonData["arch"].get<std::string>();
                         }
 
-                        // The receipt holds epoch seconds; the inventory expects an ISO 8601 date
-                        if (jsonData.contains("time") && jsonData["time"].is_number_integer() && jsonData["time"].get<int64_t>() > 0)
+                        // The receipt holds epoch seconds; the inventory expects an ISO 8601 date, so no later than year 9999
+                        if (jsonData.contains("time") && jsonData["time"].is_number_integer() && jsonData["time"].get<int64_t>() > 0
+                                && jsonData["time"].get<int64_t>() <= 253402300799)
                         {
                             const auto installed {Utils::rawTimestampToISO8601(std::string_view {std::to_string(jsonData["time"].get<int64_t>())})};
 

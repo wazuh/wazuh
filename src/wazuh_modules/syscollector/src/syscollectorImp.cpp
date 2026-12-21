@@ -1608,8 +1608,10 @@ nlohmann::json Syscollector::ecsBrowserExtensionsData(const nlohmann::json& orig
 
             if (!timestampStr.empty() && timestampStr != " " && timestampStr != "0")
             {
-                // Anything else must already be an ISO 8601 date: the index rejects the whole document otherwise
-                const auto converted {Utils::isNumber(timestampStr) ? Utils::rawTimestampToISO8601(std::string_view {timestampStr})
+                // Anything else must already be an ISO 8601 date: the index rejects the whole document otherwise.
+                // Epoch seconds fit in 10 digits; a longer value (e.g. milliseconds) would give a year past 9999.
+                const auto isDigits {Utils::isNumber(timestampStr)};
+                const auto converted {isDigits ? (timestampStr.size() <= 10 ? Utils::rawTimestampToISO8601(std::string_view {timestampStr}) : std::string {})
                                       : Utils::normalizeTimestampISO8601(timestampStr)};
 
                 if (!converted.empty())

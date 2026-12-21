@@ -168,7 +168,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
             "architecture": "amd64",
             "category": "x11",
             "description": null,
-            "installed": null,
+            "installed": "2026-07-28T14:05:31.000Z",
             "multiarch": null,
             "name": "xserver-xorg",
             "path": null,
