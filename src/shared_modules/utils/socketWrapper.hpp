@@ -454,7 +454,9 @@ private:
                 sockaddr_un tmpAddr {};
                 tmpAddr.sun_family = AF_UNIX;
                 std::snprintf(tmpAddr.sun_path, sizeof(tmpAddr.sun_path), "/proc/self/fd/%d/s", dirFd);
-                success = T::bind(m_sock, reinterpret_cast<const sockaddr*>(&tmpAddr), sizeof(tmpAddr)) == 0 &&
+                // mkdtemp() applies the umask, which is per process: another thread may have narrowed it meanwhile.
+                success = ::fchmod(dirFd, S_IRWXU) == 0 &&
+                          T::bind(m_sock, reinterpret_cast<const sockaddr*>(&tmpAddr), sizeof(tmpAddr)) == 0 &&
                           ::fchmodat(dirFd, "s", 0660, 0) == 0 && ::renameat(dirFd, "s", AT_FDCWD, path.c_str()) == 0;
             }
         }
