@@ -808,6 +808,8 @@ struct LoadedUnit
     std::string mainPid {"0"};
     std::string execPath {};
     std::vector<std::string> execArgv {};
+    // Unloaded by systemd between ListUnits and its property reads.
+    bool unloadedAfterListing {false};
 };
 
 // One ListUnitFiles row.
@@ -942,6 +944,11 @@ void SetUpUnitFilesMock(std::shared_ptr<MockDBusWrapper>& mockDbusWrapper,
         {
             if (SystemdUnitsProvider::unitObjectPath(unit.name) == objectPath)
             {
+                if (unit.unloadedAfterListing)
+                {
+                    return false;
+                }
+
                 const std::map<std::string, std::string> properties
                 {
                     {"FragmentPath", unit.fragmentPath},
@@ -1961,6 +1968,32 @@ TEST(SystemdUnitsProviderTest, LoadedStoppedAndUnloadedUnitGiveSameRow)
     loadedRows[0].erase("load_state");
     unloadedRows[0].erase("load_state");
     EXPECT_EQ(loadedRows[0], unloadedRows[0]);
+}
+
+// A unit unloaded between ListUnits and its property reads is reported from its unit file, so its
+// key does not lose the unit file for one scan.
+TEST(SystemdUnitsProviderTest, UnitUnloadedAfterListingGivesItsUnloadedRow)
+{
+    TempDir dir;
+    const auto unitPath = dir.path() / "app.service";
+    std::ofstream(unitPath) << "[Unit]\nDescription=App daemon\n[Service]\nExecStart=/usr/bin/app --serve\n";
+
+    LoadedUnit loaded {"app.service"};
+    loaded.activeState = "inactive";
+    loaded.subState = "dead";
+    loaded.unloadedAfterListing = true;
+
+    auto loadedMock = std::make_shared<MockDBusWrapper>();
+    SetUpUnitFilesMock(loadedMock, {loaded}, {{unitPath.string(), "disabled"}});
+    const auto rows = SystemdUnitsProvider(loadedMock, TestSettings({dir.path().string()})).collect();
+
+    auto unloadedMock = std::make_shared<MockDBusWrapper>();
+    SetUpUnitFilesMock(unloadedMock, {}, {{unitPath.string(), "disabled"}});
+    const auto unloadedRows = SystemdUnitsProvider(unloadedMock, TestSettings({dir.path().string()})).collect();
+
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0]["fragment_path"], unitPath.string());
+    EXPECT_EQ(rows, unloadedRows);
 }
 
 TEST(SystemdUnitsProviderTest, ParseExecStartStripsPrefixes)

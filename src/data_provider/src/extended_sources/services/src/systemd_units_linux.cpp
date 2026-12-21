@@ -1580,12 +1580,24 @@ SystemdUnitsProvider::CollectionStatus SystemdUnitsProvider::getSystemdUnits(std
         loadedIds.insert(unit.id);
 
         // Extra properties
+        bool unloaded {false};
+
         for (const auto& query : m_propertyQueryList)
         {
             std::string value;
 
-            if (m_dbusWrapper->getProperty(
+            if (!m_dbusWrapper->getProperty(
                         conn, "org.freedesktop.systemd1", unit.objectPath, query.interface, query.propertyName, value))
+            {
+                // Its object is gone: systemd unloaded the unit after listing it.
+                unloaded = query.columnName == "fragment_path";
+
+                if (unloaded)
+                {
+                    break;
+                }
+            }
+            else
             {
                 if (query.columnName == "fragment_path")
                 {
@@ -1608,6 +1620,14 @@ SystemdUnitsProvider::CollectionStatus SystemdUnitsProvider::getSystemdUnits(std
                     unit.mainPid = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
                 }
             }
+        }
+
+        // Reported from its unit file, as an unloaded unit, so that its row and key do not change.
+        if (unloaded)
+        {
+            loadedIds.erase(unit.id);
+            m_dbusWrapper->message_iter_next(&arrayIter);
+            continue;
         }
 
         m_dbusWrapper->getExecCommand(conn, "org.freedesktop.systemd1", unit.objectPath,
