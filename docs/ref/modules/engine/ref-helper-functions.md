@@ -21613,8 +21613,9 @@ Behavior:
   non-contiguous ones included).
 - The networks are tested in order and the check is true as soon as the target is inside one of them.
 - Only IPv4 targets are supported: an IPv6 address gives false.
-- The address parser is lenient: leading whitespace and leading zeros (read as decimal) are accepted,
-  trailing characters are not.
+- The target, each network address and a dotted-decimal mask must be strict dotted quads: four decimal
+  octets from 0 to 255, with no leading zeros, no sign and no whitespace. Anything else is not an IPv4
+  address.
 
 Build errors:
 - No argument is given, or more than 150.
@@ -21624,7 +21625,7 @@ Build errors:
   wildcard and the like); date, binary, numeric and object fields are rejected.
 
 Notes:
-- `is_ipv4` uses a strict parser, so this helper can accept strings that `is_ipv4` rejects.
+- The target is validated with the same parser as `is_ipv4`.
 - `is_public_ip` is the fixed-range check that also handles IPv6.
 
 
@@ -21764,6 +21765,90 @@ check:
 *The check was performed with errors*
 
 ### Example 7
+
+An octet above 255 does not wrap into the network.
+
+#### Asset
+
+```yaml
+check:
+  - target_field: in_cidr('10.0.0.0/8')
+```
+
+#### Input Event
+
+```json
+{
+  "target_field": "4294967306.0.0.1"
+}
+```
+
+*The check was performed with errors*
+
+### Example 8
+
+A signed octet is not an IPv4 address.
+
+#### Asset
+
+```yaml
+check:
+  - target_field: in_cidr('10.0.0.0/8')
+```
+
+#### Input Event
+
+```json
+{
+  "target_field": "+10.1.2.3"
+}
+```
+
+*The check was performed with errors*
+
+### Example 9
+
+Leading zeros are not accepted.
+
+#### Asset
+
+```yaml
+check:
+  - target_field: in_cidr('10.0.0.0/8')
+```
+
+#### Input Event
+
+```json
+{
+  "target_field": "010.1.2.3"
+}
+```
+
+*The check was performed with errors*
+
+### Example 10
+
+Leading whitespace is not accepted.
+
+#### Asset
+
+```yaml
+check:
+  - target_field: in_cidr('10.0.0.0/8')
+```
+
+#### Input Event
+
+```json
+{
+  "target_field": " 10.1.2.3"
+}
+```
+
+*The check was performed with errors*
+
+### Example 11
 
 The target field is a number, not a string.
 
@@ -22030,8 +22115,7 @@ Build errors:
 - Any argument is given.
 
 Notes:
-- `in_cidr` uses a more lenient parser (leading zeros and whitespace are accepted), so it can accept
-  strings that this helper rejects.
+- `in_cidr` accepts the same strict form for its target.
 - `is_public_ip` excludes the private and loopback ranges.
 
 
