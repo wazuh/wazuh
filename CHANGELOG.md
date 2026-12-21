@@ -71,6 +71,7 @@
 | [#42559](https://github.com/wazuh/wazuh/issues/42559) | Fixed a second upgrade request for an agent sent within the same second as another one being answered as created while only the first task was stored. Each request that names a different WPK file, installer or target version now gets its own task. |
 | [#42463](https://github.com/wazuh/wazuh/issues/42463) | Fixed `GET /agents/no_group` returning agents that have a group when `q` closes a parenthesis it never opened (`q=id=001),(id!=000`): the `)` closed the group the endpoint wraps `q` in, and the rest of `q` was ORed with the `group=null` condition. Such a `q` is now refused with `400` (`1407`), as `GET /groups/{group_id}/agents` does. |
 | [#42464](https://github.com/wazuh/wazuh/issues/42464) | Fixed the master's synchronization of disconnected agents with the indexer reading only the first 500 non-active agents: with more agents, the group changes of the rest never reached `wazuh.agent.groups` in their indexed documents, nor did the cluster name, and the cycle still reported success. Every non-active agent is now read. |
+| [#42467](https://github.com/wazuh/wazuh/issues/42467) | Fixed the cluster integrity sync failing to send a file whose name is not valid UTF-8, such as a file placed by hand in a group directory under `etc/shared/` on the master: the file never reached the workers and the master retried it every cycle, reporting it only at debug level. The file is now synced with the same name. |
 
 ### Agent
 
