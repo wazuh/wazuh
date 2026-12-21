@@ -92,6 +92,7 @@
     FRIEND_TEST(SyscollectorBaselineTest, CleanupClearsTheBaselineOfTheTablesItEmpties);                               \
     FRIEND_TEST(SyscollectorBaselineTest, EmptyDisabledCollectorLosesItsBaseline);                                     \
     FRIEND_TEST(SyscollectorBaselineTest, EmptyDisabledCollectorReportsWhenFirstScanEventsAreRequested);               \
+    FRIEND_TEST(SyscollectorBaselineTest, UncountableDisabledTableKeepsItsBaseline);                                   \
     FRIEND_TEST(SyscollectorBaselineTest, TaskSkippedByAStopLeavesItsTableWithoutBaseline);                            \
     FRIEND_TEST(SyscollectorBaselineTest, TaskThatThrowsLeavesItsTableWithoutBaseline);                                \
     FRIEND_TEST(SyscollectorBaselineTest, ConcurrentMetadataWritesKeepEveryKey);                                       \
