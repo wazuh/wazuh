@@ -260,8 +260,8 @@ printf "WAZUH_INDEXER_MANAGER_PASSWORD='%s'\n" '<the wazuh-manager password on t
 The first command creates `local.env` (`root:root`, `0600`) only when it does not exist yet, and `tee -a`
 appends, so values already staged there are kept. That also means it cannot correct a value: run it
 again and the file names the variable twice, which refuses every start with
-`INVALID /etc/wazuh-manager/local.env:2: not a NAME=value line`. To change a password already
-staged, edit its line in place.
+`INVALID /etc/wazuh-manager/local.env:2: WAZUH_INDEXER_MANAGER_PASSWORD is already set in line 1`. To change a
+password already staged, edit its line in place.
 
 **The indexer has to be a 5.0 one.** A 4.x indexer has no `wazuh-manager` user and none of the indices the 5.0
 manager reads its content and settings from. Pointed at one, with that user created by hand, the manager starts

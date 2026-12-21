@@ -933,10 +933,11 @@ private:
                                                                                m_config.vd_scan_read_timeout_sec,
                                                                                m_config.vd_scan_write_timeout_sec);
 
-        m_authGateway->addAuthenticatedRoute(*m_httpServer,
-                                             remoted::http::Method::Post,
-                                             "/scan/vd",
-                                             remoted::endpoints::scanvd::makeHandler(*m_scanVdHandler));
+        m_authGateway->addAuthenticatedRoute(
+            *m_httpServer,
+            remoted::http::Method::Post,
+            "/scan/vd",
+            remoted::endpoints::scanvd::makeHandler(*m_scanVdHandler, m_scanVdMetrics));
 
         // The budget also carries VdClient's fixed offset round trip and the fixed connect deadline of both
         // calls, so it exceeds the two options.

@@ -24,7 +24,7 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
 
 | # | Requirement | Where |
 |---|---|---|
-| RF-1 | Strict XML: exactly one `<wazuh_config>` root; entities decoded; raw `&`, `--` inside comments, legacy `<! !>` comments and a second root are rejected with the offending line | `src/xmlToJson.cpp` |
+| RF-1 | Strict XML: exactly one `<wazuh_config>` root; entities decoded; raw `&`, `--` inside comments, legacy `<! !>` comments, a second root, text outside the root, a character reference outside the XML character set and a raw control character (but tab, LF and CR) are rejected with the offending line | `src/xmlToJson.cpp` |
 | RF-2 | Canonical JSON with the schema's types: `yes`/`no` → boolean, digits → integer where allowed, repeated or comma-separated values → arrays, the attribute forms of the dialect (`<backup database="…">`, `<disconnected_time enabled="…">`) → nested objects, enums matched in any case and normalized to the schema's spelling | `src/xmlToJson.cpp` |
 | RF-3 | Validation against the embedded draft-04 schema; each error is reported with its JSON pointer and keyword — the first by the loader, every one, in the order of the file, by `validateAll()` (`wazuh-manager-conf validate`) | `src/schemaValidate.cpp`, `src/manager_config.cpp` |
 | RF-4 | Defaults declared in the schema are filled into the effective document (a missing section = its defaults) | `src/defaults.cpp` |
@@ -47,7 +47,16 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   Text is otherwise kept verbatim — whitespace included — so the schema names what is wrong.
 - **Strictness pass over the raw text** before conversion: pugixml tolerates an unescaped `&` that is not a valid
   reference and `--` inside comments; both are rejected with their line, like every malformed-XML error
-  (`invalid XML: … (line N)`, computed from pugixml's byte offset).
+  (`invalid XML: … (line N)`, computed from pugixml's byte offset). The same pass refuses what pugixml silently
+  drops or mangles: text outside the root element (white space, comments, the declaration, a DOCTYPE and a UTF-8
+  byte order mark stay legal there), a character reference outside the XML 1.0 character set — a `&#0;` used to
+  end the value it was in — and a raw control character other than tab, LF and CR. A NUL byte gets its own text
+  naming UTF-8, since it is what a UTF-16 file shows first; other raw bytes (invalid UTF-8 included) are not judged.
+- **The TLS pair paths cannot be empty** (`remote.https.certificate`/`key`, `auth.ssl_manager_cert`/`key`:
+  `minLength: 1`, like `remote.https.ca_certificate`). An empty element replaced the default path with `""`; the
+  pairing rule reads "empty" as "not set", so an empty half whose partner was left out, or both halves empty, passed the validation and
+  the start was refused later by the credential check. `remote.https.ca`, `auth.ssl_agent_ca` and
+  `indexer.ssl.certificate`/`key` stay emptiable: there empty means "off".
 - **Validate the raw document, then fill defaults, then check semantics.** The effective document may therefore contain
   values the schema would reject on input for an optional section a consumer treats as non-fatal when absent (e.g.
   `remote.legacy` disabled and unconfigured): the schema's own root `required` (`cluster`, `indexer`)
@@ -239,7 +248,7 @@ parses the file itself, it runs `bin/wazuh-manager-conf dump`/`validate` (`frame
 | Situation | Message |
 |---|---|
 | file missing, unreadable or larger than 1 MiB | plain message, empty JSON pointer (`configuration file not found: <path>` only when the path does not exist; `configuration file cannot be read: <path>: <system error>` for any other access error, a directory included; `… larger than 1048576 bytes: …`). The CLI checks the file itself first and reports a missing one as `(1239): Configuration file not found: '<path>'.` and any other access error as `(1244): Invalid configuration at '/': configuration file cannot be read: <path>: <reason>.`; the C daemons render the loader's message under `(1244)` |
-| malformed XML, raw `&`, `--` in a comment, second root, wrong root | `invalid XML: … (line N)` / specific message with the line, empty JSON pointer |
+| malformed XML, raw `&`, `--` in a comment, second root, wrong root, text outside the root, a character outside the XML set | `invalid XML: … (line N)` / specific message with the line, empty JSON pointer |
 | schema / semantics | JSON pointer + violated keyword (`/remote/https/port: does not satisfy 'maximum' … [schema …]`; the schema root shows as `[schema /]`). `bin/wazuh-manager-conf` renders it as `(1244): Invalid configuration at '<pointer>': <reason>.` (`'/'` for an empty pointer) — `validate` one such line per problem, `get`/`dump` the first only; the C daemons put the file path in the subject and `Error::what()` (`<pointer>: <reason>`) in the reason |
 
 ## License

@@ -612,6 +612,10 @@ int wdb_parse(char * input, char * output, int peer) {
     }
 }
 
+/* Longest agent name stored: the bound every path that names an agent applies (OS_IsValidName(), authd's
+ * local socket, the API's agent_name). */
+#define WDB_MAX_AGENT_NAME_LEN 128
+
 int wdb_parse_global_insert_agent(wdb_t * wdb, char * input, char * output) {
     cJSON *agent_data = NULL;
     const char *error = NULL;
@@ -658,6 +662,36 @@ int wdb_parse_global_insert_agent(wdb_t * wdb, char * input, char * output) {
             char* reenroll_secret = cJSON_IsString(j_reenroll_secret) ? j_reenroll_secret->valuestring : NULL;
             char* group = cJSON_IsString(j_group) ? j_group->valuestring : NULL;
             int date_add = j_date_add->valueint;
+
+            // A fractional id is refused, not truncated to the row of another agent.
+            if (j_id->valuedouble != (double)id) {
+                mdebug1("Global DB Invalid agent id when inserting agent: not an integer.");
+                snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, 'id' must be an integer");
+                cJSON_Delete(agent_data);
+                return OS_INVALID;
+            }
+
+            // Agent ids start at 1: 0 is the manager, which has no row, and every reader skips it.
+            if (id < 1) {
+                mdebug1("Global DB Invalid agent id when inserting agent.");
+                snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, 'id' must be greater than 0");
+                cJSON_Delete(agent_data);
+                return OS_INVALID;
+            }
+
+            if (name[0] == '\0') {
+                mdebug1("Global DB Invalid agent name when inserting agent: empty.");
+                snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, 'name' must not be empty");
+                cJSON_Delete(agent_data);
+                return OS_INVALID;
+            }
+
+            if (strlen(name) > WDB_MAX_AGENT_NAME_LEN) {
+                mdebug1("Global DB Invalid agent name when inserting agent: longer than %d bytes.", WDB_MAX_AGENT_NAME_LEN);
+                snprintf(output, OS_MAXSTR + 1, "err Invalid JSON data, 'name' must not exceed %d bytes", WDB_MAX_AGENT_NAME_LEN);
+                cJSON_Delete(agent_data);
+                return OS_INVALID;
+            }
 
             if (OS_SUCCESS != wdb_global_insert_agent(wdb, id, name, ip, register_ip, internal_key, reenroll_secret, group, date_add)) {
                 mdebug1("Global DB Cannot execute SQL query; err database %s/%s.db: %s", WDB2_DIR, WDB_GLOB_NAME, sqlite3_errmsg(wdb->db));

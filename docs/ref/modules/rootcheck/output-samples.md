@@ -61,10 +61,12 @@ UUID in `wazuh.event.id`. There is no rootcheck-specific object: the detection i
     "original": "Ending rootcheck scan.",
     "dataset": "wazuh.rootcheck",
     "kind": "event",
-    "type": ["info", "end"],
+    "type": ["end"],
     "category": ["host"],
+    "action": "scan-completed",
     "outcome": "success"
   },
+  "message": "Ending rootcheck scan.",
   "data_stream": {
     "dataset": "wazuh.rootcheck",
     "type": "logs"
@@ -72,7 +74,8 @@ UUID in `wazuh.event.id`. There is no rootcheck-specific object: the detection i
 }
 ```
 
-`Starting rootcheck scan.` produces the same shape, with an `event.type` that marks the start.
+`Starting rootcheck scan.` produces the same shape, with `event.type` `["start"]` and `event.action`
+`scan-started`.
 
 ## Detection example: file in /dev
 
@@ -87,7 +90,7 @@ The detection fields the engine adds to the common structure above (`wazuh.*` om
     "original": "File '/dev/e2etest' present on /dev. Possible hidden file.",
     "dataset": "wazuh.rootcheck",
     "kind": "event",
-    "type": ["info", "indicator"],
+    "type": ["info"],
     "category": ["malware", "file"],
     "action": "malware-detected"
   },
@@ -151,7 +154,8 @@ The summaries a check writes when it finds nothing are not sent to the manager.
 | `event.original` | Full detection message | `File '/dev/e2etest' present on /dev. …` |
 | `event.dataset` | Dataset | `wazuh.rootcheck` |
 | `event.kind` | Event kind | `event` |
-| `event.type` | `["info", "indicator"]` for a detection; the scan markers carry `info` and the scan phase (`end` for the end marker) | `["info", "indicator"]` |
+| `event.type` | `["info"]` for a detection; `["start"]` and `["end"]` for the scan markers | `["info"]` |
+| `event.action` | `scan-started` and `scan-completed` for the scan markers; set per detection otherwise | `malware-detected` |
 | `event.category` | Categories | `["malware", "file"]` |
 | `threat.indicator.type` | Kind of indicator | `file` |
 | `file.path`, `file.owner`, `process.pid`, `destination.port`, `observer.ingress.interface.name` | Detection-specific, see the table above | `/dev/e2etest` |
@@ -160,7 +164,7 @@ The summaries a check writes when it finds nothing are not sent to the manager.
 
 ### On Wazuh Manager
 
-These commands read the engine's file output, which exists only when a policy has a `file` output stage; the channel is `<space>-<channel name>` (see [File output](../engine/ref-output.md#file)). Set `EVENTS` to today's file:
+These commands read the engine's file output, which exists only when a policy has a `file` output stage; the channel is `<space>-<channel name>` (see [File output](../engine/ref-output.md#file)). The default content ships that output disabled: `/etc/wazuh-manager/outputs/default/file-output-integrations.yml` has `enabled: false`, and no channel directory exists under `logs/` until it is set to `enabled: true` and the manager is restarted. Set `EVENTS` to today's file:
 
 ```bash
 EVENTS=/var/wazuh-manager/logs/<channel>/$(date +%Y/%b)/wazuh-<channel>-$(date +%d).json
@@ -225,9 +229,9 @@ wazuh.protocol.location: rootcheck
 `event.original` is stored but not indexed, so a query on it never matches (or errors): filter on the fields the
 decoder extracts instead (see [Messages and the fields extracted from them](#messages-and-the-fields-extracted-from-them)).
 
-**Exclude scan messages** (detections carry `indicator` in `event.type`, the scan markers do not):
+**Exclude scan messages** (the scan markers carry `start` or `end` in `event.type`, detections carry `info`):
 ```
-wazuh.protocol.location: rootcheck AND event.type: indicator
+wazuh.protocol.location: rootcheck AND NOT event.type: (start OR end)
 ```
 
 **Specific detection types:**

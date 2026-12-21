@@ -39,12 +39,12 @@ info:
 
     <SecurityDefinitions />
 
-  version: '5.0.1'
+  version: '5.0.4'
   x-revision: 'alpha0'
   title: 'Wazuh API REST'
   license:
     name: 'GPL 2.0'
-    url: 'https://github.com/wazuh/wazuh/blob/v5.0.1-alpha0/LICENSE'
+    url: 'https://github.com/wazuh/wazuh/blob/v5.0.4-alpha0/LICENSE'
 
 servers:
   - url: '{protocol}://{host}:{port}'
@@ -1363,7 +1363,7 @@ components:
       type: object
       properties:
         group_id:
-          description: "Group name. It can contain any of the characters between a-z, A-Z, 0-9, '_', '-' and '.'. Names '.' and '..' are restricted."
+          description: "Group name. It can contain any of the characters between a-z, A-Z, 0-9, '_', '-' and '.'. Names '.', '..', 'all' and 'null' are restricted."
           type: string
           format: group_names
           maxLength: 128
@@ -1960,9 +1960,10 @@ components:
       description: |
         Statistics of the `wazuh-manager-remoted` daemon, covering both of its agent channels.
 
-        The keys directly under `metrics` count the **legacy** TCP/UDP channel, which is
-        disabled unless `remote.legacy.enabled` is set — on a default installation they all
-        report `0`. Everything the HTTPS agent server does is reported under
+        The keys directly under `metrics` count the **legacy** TCP/UDP channel, which listens
+        only while `remote.legacy.enabled` is set. The installer writes it enabled, so on a
+        default installation they report `0` until a 4.x agent or any other client connects to
+        that port. Everything the HTTPS agent server does is reported under
         `metrics.http_server` instead.
       properties:
         uptime:
@@ -2525,6 +2526,10 @@ components:
                       type: integer
                       format: int64
                       description: "Scan requests naming an agent that could not be resolved"
+                    invalid_request:
+                      type: integer
+                      format: int64
+                      description: "Scan requests refused because their body was not valid"
                     vd_error:
                       type: integer
                       format: int64
@@ -4017,7 +4022,9 @@ components:
       directly in the <code>var/upgrade/</code> directory of the installation (by default,
       <code>/var/wazuh-manager/var/upgrade/</code>), not in a subdirectory of it; a bare file name is looked up
       there, and a symbolic link that resolves outside that directory is refused. Any other path fails with
-      error 1824"
+      error 1824. The file name may contain only ASCII letters, digits, <code>.</code>, <code>_</code> and
+      <code>-</code>, must not start with a dot and has at most 255 characters: any other name is refused with
+      a 400 error, or with error 1824 when it is the name a symbolic link resolves to"
       required: True
       schema:
         type: string
@@ -4103,7 +4110,7 @@ paths:
                 api_version: "v4.5.0"
                 revision: 'alpha0'
                 license_name: "GPL 2.0"
-                license_url: "https://github.com/wazuh/wazuh/blob/v5.0.1-alpha0/LICENSE"
+                license_url: "https://github.com/wazuh/wazuh/blob/v5.0.4-alpha0/LICENSE"
                 hostname: "wazuh"
                 timestamp: "2019-04-02T08:08:11Z"
         '401':
@@ -7308,6 +7315,7 @@ paths:
                             version_mismatch: 0
                             queue_full: 0
                             invalid_agent: 0
+                            invalid_request: 0
                             vd_error: 0
                             indexer_unavailable: 0
                     - status: OK
@@ -7586,7 +7594,7 @@ paths:
       recovered remotely. Each node hands the action to the manager's control module; when its control
       socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node does it
       itself and logs a WARNING. On a systemd installation it writes a request that systemd hands to the
-      service-control helper; a request it cannot make (the manager not started with systemctl, or the file
+      service-control helper; a request it cannot make (the action's path unit is not active, or the file
       cannot be written) is error 1903, and a refusal by the
       configuration and credentials check the helper runs first is only logged, with the manager kept running.
       Otherwise the node runs the helper: a refusal, the check included, is a failed item with error
@@ -7642,7 +7650,7 @@ paths:
       recovered remotely. Each node hands the action to the manager's control module; when its control
       socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node does it
       itself and logs a WARNING. On a systemd installation it writes a request that systemd hands to the
-      service-control helper; a request it cannot make (the manager not started with systemctl, or the file
+      service-control helper; a request it cannot make (the action's path unit is not active, or the file
       cannot be written) is error 1903, and a refusal by the
       configuration and credentials check the helper runs first is only logged, with the manager kept running.
       Otherwise the node runs the helper: a refusal, the check included, is a failed item with error

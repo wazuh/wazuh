@@ -148,7 +148,12 @@ namespace invsync::endpoints::stats
             // Non-throwing parse: a malformed document is ordinary input here, not an error condition,
             // and letting nlohmann throw would cost an exception per bad request.
             auto payload = nlohmann::json::parse(request->body, nullptr, /*allow_exceptions=*/false);
-            if (payload.is_discarded() || !payload.is_object())
+            if (payload.is_discarded())
+            {
+                responder->send(badRequest("Malformed JSON body"));
+                return;
+            }
+            if (!payload.is_object())
             {
                 responder->send(badRequest("Body must be a JSON object"));
                 return;

@@ -1243,6 +1243,16 @@ async def test_agent_add_group_to_agent_ko(agent_groups_mock):
             await Agent.add_group_to_agent('test_group', '002')
 
 
+@pytest.mark.parametrize('group_id', ['test_group', 'group_0'])
+@patch('wazuh.core.agent.Agent.set_agent_group_relationship')
+async def test_agent_add_group_to_agent_replace_at_limit(set_agent_group_mock, group_id):
+    """Test that add_group_to_agent() with replace=True is not limited by the agent's current number of groups."""
+    agent_groups = [f'group_{i}' for i in range(common.MAX_GROUPS_PER_MULTIGROUP)]
+    with patch('wazuh.core.agent.Agent.get_agent_groups', return_value=agent_groups):
+        await Agent.add_group_to_agent(group_id, '002', replace=True, replace_list=agent_groups)
+    set_agent_group_mock.assert_called_once_with('002', group_id, override=True)
+
+
 @pytest.mark.parametrize("group_exists", [
     True,
     False,

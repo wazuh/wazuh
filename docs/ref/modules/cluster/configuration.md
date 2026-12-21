@@ -61,7 +61,8 @@ Specifies the name of the current node of the cluster.
 Specifies the role of the node.
 
 - **Default value:** `master`
-- **Allowed values:** `master`, `worker`
+- **Allowed values:** `master`, `worker`. The value is read case-insensitively (`Master` is
+  `master`).
 - **Note:** A cluster has exactly one master. The Server API (`wazuh-manager-apid`) is started only
   on the master.
 
@@ -109,7 +110,8 @@ Specifies the port to use for cluster communications.
   port-1515 listener starts — see
   [`auth.legacy_enrollment`](../authd/configuration.md#legacy_enrollment) — and
   `remote.legacy.port` when the legacy listener is enabled); a collision fails validation at `'/cluster/port'` with `port <n> is
-  already used by <pointer>`.
+  already used by <pointer>`. The Server API port (`55000` by default, set in `api.yaml`) is not part of
+  that check: the value is accepted, and the two daemons then contend for the port on the master.
 - **Note:** The master listens on it; a worker connects to the master's address
   ([`nodes`](#nodes)) on **its own** `port`, so every node of a cluster must set the same value.
 
@@ -133,7 +135,9 @@ The address of the master node, in a `<node>` element. Workers connect to it, on
 - **Default value:** `127.0.0.1`
 - **Allowed values:** One or more non-empty strings (IP address or DNS name). `localhost`,
   `0.0.0.0` and `127.0.1.1` are refused by `wazuh-manager-clusterd` at start (error `3004`,
-  `Invalid elements in node fields`).
+  `Invalid elements in node fields`). No check tests the form of the value: any other non-empty
+  string, one containing a space included, passes validation, and a worker fails only when it
+  connects.
 - **Note:** Only one master is allowed. If more elements are found, the first one is used and a
   warning is logged.
 

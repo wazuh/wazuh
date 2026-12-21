@@ -14,6 +14,8 @@
 #include "evpHelper.hpp"
 #include "loggerHelper.h"
 #include "rocksDBWrapper.hpp"
+#include <stdexcept>
+#include <string>
 
 // Database constants, based on the keystore path.
 constexpr auto DATABASE_PATH {"queue/keystore"};
@@ -45,6 +47,18 @@ static void upgrade(Utils::RocksDBWrapper& keystoreDB, const std::string& column
     }
 }
 
+// The version row shares the family with the secrets but is not one: it is stored in clear, so a read
+// of it would fail to decrypt and a write to it would be overwritten by the next stamp.
+static void refuseReservedKey(const std::string& key)
+{
+    if (key == KS_VERSION_FIELD)
+    {
+        throw std::invalid_argument("The key '" + key +
+                                    "' is reserved by the keystore (it holds the format version) and cannot be "
+                                    "read or written.");
+    }
+}
+
 // One handle per operation, never a long-lived one: a handle holds RocksDB's LOCK file for as long
 // as it lives, and the keystore is shared by modulesd, the engine and the CLI (see the README).
 static Utils::RocksDBWrapper openKeystore(const std::chrono::milliseconds lockWait)
@@ -64,6 +78,8 @@ void Keystore::put(const std::string& columnFamily,
                    const std::string& value,
                    const std::chrono::milliseconds lockWait)
 {
+    refuseReservedKey(key);
+
     std::vector<char> encryptedValue;
 
     EVPHelper().encryptAES256(value, encryptedValue);
@@ -94,6 +110,8 @@ void Keystore::get(const std::string& columnFamily,
                    std::string& value,
                    const std::chrono::milliseconds lockWait)
 {
+    refuseReservedKey(key);
+
     std::string encryptedValue;
 
     auto keystoreDB = openKeystore(lockWait);

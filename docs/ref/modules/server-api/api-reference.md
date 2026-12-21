@@ -69,8 +69,8 @@ curl -k -X GET "https://localhost:55000/?pretty=true" \
 {
   "data": {
     "title": "Wazuh API REST",
-    "api_version": "5.0.0",
-    "revision": "rc3",
+    "api_version": "5.0.4",
+    "revision": "alpha0",
     "license_name": "GPL 2.0",
     "license_url": "https://github.com/wazuh/wazuh/blob/v5.0.0-rc3/LICENSE",
     "hostname": "wazuh-manager",
@@ -282,7 +282,10 @@ curl -k -X GET "https://localhost:55000/cluster/nodes?type=worker&pretty=true" \
 
 #### Restart cluster
 
-**`PUT /cluster/restart`** — Restart every cluster node, or those named in `nodes_list`. It answers `202`.
+**`PUT /cluster/restart`** — Restart every cluster node, or those named in `nodes_list`. It answers `202`. The
+`202` says the request was sent, not that the node restarted: on a systemd installation the node checks its
+configuration and credentials after answering, and a refusal leaves it running with the reason in its log
+([Error Handling](#error-handling)).
 
 ```bash
 curl -k -X PUT "https://localhost:55000/cluster/restart?pretty=true" \
@@ -364,7 +367,7 @@ curl -k -X GET "https://localhost:55000/mitre/mitigations?q=deprecated%3Dfalse%3
 | POST | `/agents/insert/quick` | Quick insertion |
 | POST | `/agents/enrollment-tokens` | Mint an enrollment token (the `token` is returned once) |
 | GET | `/agents/enrollment-tokens` | List enrollment tokens (never their credential) |
-| DELETE | `/agents/enrollment-tokens/{token_id}` | Revoke an enrollment token (`404` `1767` for an unknown id; an already revoked one answers `200` again) |
+| DELETE | `/agents/enrollment-tokens/{token_id}` | Revoke an enrollment token (`404` `1767` for an unknown id; an already revoked one answers `200` again). The record stays listed as revoked until a purge: no call removes one token alone |
 | DELETE | `/agents/enrollment-tokens` | Purge enrollment tokens: `status=dead` (default) removes the ones that can no longer enrol anybody, `status=all` empties the store |
 | PUT | `/agents/{agent_id}/restart` | Restart agent (v5.0.0+) |
 | PUT | `/agents/{agent_id}/reload` | Reload agent config (v5.0.0+) |
@@ -621,9 +624,9 @@ specification's `PermissionDeniedResponse`:
 | 404       | Not Found         | Invalid endpoint, or the named resource does not exist: a group (`1710`), a file in a group (`1006`), a cluster node (`1730`), an enrollment token (`1767`). A request without a valid token to an invalid endpoint gets `401` |
 | 405       | Method Not Allowed | Invalid HTTP method. A request without a valid token gets `401` |
 | 413       | Payload Too Large | Request body too large. The body carries `"error": 413` (the HTTP status, not an error code) |
-| 415       | Unsupported Media Type | A body sent with no `Content-Type` at all carries error `6002`, on every operation that takes a body, the `run_as` login included; `PUT /cluster/{node_id}/configuration` accepts `application/octet-stream`, but a body with no `Content-Type` is still refused there, not read as one. A `Content-Type` the operation's specification does not list is refused earlier, by the request validator: the body has only `title` and `detail` (`Unsupported Media Type`), with no Wazuh error code |
+| 415       | Unsupported Media Type | A body sent with no `Content-Type` at all carries error `6002`, on every operation that takes a body, the `run_as` login included; `PUT /cluster/{node_id}/configuration` accepts `application/octet-stream`, but a body with no `Content-Type` is still refused there, not read as one. The request validator runs first and reads a body with no `Content-Type` as the operation's first listed type, so a body that also fails the operation's schema answers `400`: `6002` is the answer to an otherwise valid body. A `Content-Type` the operation's specification does not list is refused earlier, by the request validator: the body has only `title` and `detail` (`Unsupported Media Type`), with no Wazuh error code |
 | 417       | Expectation Failed | An `Expect` header other than `100-continue`, on a declared route |
-| 429       | Too Many Requests | Rate limit exceeded (`6001` authenticated, `6005` unauthenticated), or too many logins already being checked, in the login queue or for one user from one client (`6006`) |
+| 429       | Too Many Requests | Rate limit exceeded (`6001` authenticated, `6005` unauthenticated; both carry a `Retry-After` header with the seconds until the limit's minute ends), or too many logins already being checked, in the login queue or for one user from one client (`6006`, no `Retry-After`) |
 | 500       | Internal Error    | Check `logs/api.log`; also a request that exceeded `intervals.request_timeout` without `wait_for_complete=true` (`3021`), or a core daemon that is down (`1017`, below) |
 
 An invalid endpoint or method counts against the same rate limit as a declared route: `max_request_per_minute`
@@ -682,7 +685,7 @@ remotely. They work without `wazuh-manager-modulesd` too: when its control socke
 exist or refuses the connection, the node does what modulesd would and logs a `WARNING` naming the socket
 error. On a systemd installation it has systemd run `bin/wazuh-manager-service-control` as root through a
 request file ([Restart and reload under systemd](../control/README.md#restart-and-reload-under-systemd)) and
-answers without waiting for it; a request it cannot make (the manager not started with `systemctl`, or the file
+answers without waiting for it; a request it cannot make (the action's path unit is not active, or the file
 cannot be created) is `1903`. A refusal by the configuration and credentials
 check the helper runs first is then not an API error: the manager keeps running and the reason is in
 `wazuh-manager.log` and in the journal of `wazuh-manager-service-control@restart.service` (or `@reload`).
@@ -716,7 +719,8 @@ compare the new one with, so the upload is accepted only from a caller holding `
 the node (`1132` otherwise), with both `upload_configuration` protections allowed (`1127`, `1129` otherwise),
 and a masked cluster key is refused by the schema (`1130`): send the key itself. The protections are read from
 the `api.yaml` of the node that owns the file, as for any upload. A file that does not exist is `1101`, and one
-the service account cannot read is refused with `1019`: both are fixed from a shell. So is a master whose file
+the service account cannot read is refused with `1005` (*Error reading file*, with the reason and the account
+that read it): both are fixed from a shell. So is a master whose file
 is invalid while its `wazuh-manager-clusterd` is down, since the upload needs that daemon and a restart is
 refused by the configuration check.
 
@@ -725,7 +729,10 @@ separate, startup-only catalog (`api/api/api_exception.py`) whose codes overlap 
 invalid `api.yaml`, `2003` TLS certificate errors, `2004` configuration file not loadable, `2010`
 address already in use, `2011` logger setup error, `2012` `rbac.db` absent or failing its integrity check. They stop
 `wazuh-manager-apid` from starting and are printed as *Error when trying to start the Wazuh API* (or
-logged in `api.log` once the logger is set up); they are never returned to a client.
+logged in `api.log` once the logger is set up); they are never returned to a client. An absent `rbac.db` gives
+`2012` only when `wazuh-manager-apid` is run by hand: a start of the manager on a master seeds a new database
+first, with the default users, roles and policies and none of the previous ones
+([The published passwords](../../getting-started/credentials.md#the-published-passwords)).
 
 ---
 
@@ -742,3 +749,12 @@ The API layer (`api/validator.py`) validates all inputs with pre-compiled regex 
 | `q` filter | Query syntax (`field operator value;connector`) |
 | XML | Parsed with `defusedxml` |
 | Special chars | Separate patterns for names vs. paths |
+
+Three things this validation does not do:
+
+- **User names are case-sensitive.** `WAZUH` and `wazuh` are two users, and each logs in only with its
+  own spelling.
+- **A repeated key in a JSON body is not an error.** The last value is the one used.
+- **A JSON body is read as UTF-8.** A `charset` written after a space in the `Content-Type`
+  (`application/json; charset=utf-16`) is ignored; a body that is not valid UTF-8 answers `400` with
+  error `1911`.

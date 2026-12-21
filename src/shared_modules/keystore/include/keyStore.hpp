@@ -47,6 +47,8 @@ public:
      * @param key The key to be inserted or updated.
      * @param value The corresponding value.
      * @param lockWait How long to wait for the database lock before giving up.
+     * @throws std::invalid_argument when the key is `version`, which the keystore reserves for its
+     *         format version.
      */
     static void put(const std::string& columnFamily,
                     const std::string& key,
@@ -60,6 +62,8 @@ public:
      * @param key The key to be inserted or updated.
      * @param value The corresponding value to be returned.
      * @param lockWait How long to wait for the database lock before giving up.
+     * @throws std::invalid_argument when the key is `version`, which the keystore reserves for its
+     *         format version.
      */
     static void get(const std::string& columnFamily,
                     const std::string& key,

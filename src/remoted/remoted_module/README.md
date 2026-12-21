@@ -26,6 +26,7 @@ remoted_module/
 │   │   ├── credentialRejection.hpp     # isCredentialRejection(): which AuthErrors the throttled
 │   │   │                               #   credential-rejection WARN counts (see Diagnostics)
 │   │   ├── iAgentKeystore.hpp          # key-lookup interface
+│   │   ├── agentInstances.hpp          # agent-instance header: per-agent table, detection rule, line budget
 │   │   ├── keystore.hpp/.cpp           # client.keys reader + hot-reload watcher
 │   │   ├── addressRule.hpp/.cpp        # the client.keys ip column as an address rule
 │   │   ├── passwordKeySource.hpp/.cpp  # /etc/wazuh-manager/authd.pass -> HKDF key of the shared-key wazuh-enroll+jwt, see Agent enrollment below
@@ -270,7 +271,10 @@ src/http_server/
   (`<remote><https><global_prefix>`, schema default `/wazuh-manager/`; `/` means no prefix — the
   transport also treats `""` so, but the config reader rejects an empty value). With a prefix in effect the
   unprefixed paths answer `404`, and the health route `"/"` is registered as the bare prefix so
-  `GET /<prefix>` and `GET /<prefix>/` both answer. `request.target` is **never rewritten** — the
+  `GET /<prefix>` and `GET /<prefix>/` both answer. That route alone also answers `HEAD` (a
+  balancer's default health-check method): the transport runs the same handler and sends its status
+  line and headers, `Content-Length` included, without the body (`RestinioHeadResponder`); any other
+  method on a known path stays a `404`. `request.target` is **never rewritten** — the
   router matches the raw (prefixed) target, so agents send the full prefixed path and proxies must
   forward it untouched (the bearer token does not bind it: a mismatch is a `404`). Matching is
   exact: routes are registered case-sensitive (`path2regex::options_t::sensitive(true)`), and a
@@ -1380,7 +1384,8 @@ since it's the same client instance — this is the rest of its contract. `getOf
 `ScanVdMetrics` (`scanvd/scanVdMetrics.hpp`) caches the `remoted.scanvd.*` counter family —
 admission decisions only, since that is all this handler does: `requests.total`,
 `version_mismatch`, `queue_full` (VD answered `scan_queue_full`: the Task Manager's admission bound
-for `vd_scan` tasks is reached), `invalid_agent`, `accepted` (VD recorded it), `indexer_unavailable` (VD reports no healthy indexer host — its own cause, kept off the
+for `vd_scan` tasks is reached), `invalid_agent`, `invalid_request` (a body the endpoint refuses on
+its own checks, which never reaches the handler: the endpoint counts it, with `requests.total`), `accepted` (VD recorded it), `indexer_unavailable` (VD reports no healthy indexer host — its own cause, kept off the
 relay window below), `vd_error` (any other relayed 503: unreachable, not ready, stopping).
 Resolved from the facade's shared `wazuh_metrics` registry via `makeScanVdMetrics()` and
 incremented inline at each outcome — same shape (and same null-object contract) as
@@ -2496,10 +2501,21 @@ sets, HS256, time rules, identity — is verified by the shared `JwtRequestToken
 `shared_modules/utils/jwt/` (header-only over jwt-cpp's base64url, rapidjson SAX for a strict
 pre-parse and OpenSSL's `EVP_Q_mac`; the same library the agent signs with and the fake managers
 of the agent's tests verify with). `AuthMiddleware::authenticate(protocolVersion, authorization,
-peerAddress, now)` is a single call: `protocol-version` first, `Bearer` scheme (matched
+peerAddress, now, agentInstance)` is a single call: `protocol-version` first, `Bearer` scheme (matched
 case-insensitively, RFC 7235 §2.1), `peekKid()` to
 resolve the CANDIDATE key from the keystore (and the registered-address verdict in the same pass),
-then the verifier, then `AuthError`. Nothing from the token is trusted before its signature except
+then the verifier, then `AuthError`. The `agent-instance` request header (8 random bytes drawn
+by the agent process at start, sent by 5.0.1 and later agents; `AuthGateway` hands it over, and the
+argument is required so that no caller records a request as one without the header by omission) is
+then recorded with `IAgentKeystore::recordInstance()`: `Keystore` keeps the last eight values per agent
+next to its key (`auth/agentInstances.hpp`, state kept across a `client.keys` reload unless the key
+changes) and answers true on the fifth return of an earlier value inside 300 s, the pattern of two
+running agents that sign with one key, at most once every 300 s per agent id. The middleware then logs
+a WARNING and still serves the request; `takeReportSlot()` bounds those lines to 50 agent ids per
+300 s over all agents and counts the rest. A request without a usable header (a 5.0.0 agent, a tool)
+is recorded as one fixed "no instance" value, so an agent id used with and without the header is
+reported as well. Cases that are missed or reported without a duplicate:
+`docs/ref/modules/remoted/https-events-api.md`, "One key on more than one endpoint". Nothing from the token is trusted before its signature except
 the bounded `kid` used for the lookup, and the algorithm is fixed to HS256 — never read from the
 token. The JSON pre-parse (`StrictJsonObject`) is ASCII-only and length-bounded (rapidjson
 `MemoryStream`, not a NUL-terminated `StringStream`): the profile text never needs anything else, and
@@ -2510,7 +2526,7 @@ Metrics: every client-visible rejection is counted with its pre-collapse cause a
 and the keystore's health as the `remoted.auth.keystore.*` pulls — see the
 [Metrics catalog](#metrics-catalog). `authTypes.hpp` holds the shared contract
 (`AuthenticatedRequest`/`Payload`/`AuthError`/`toAuthError`/`publicErrorFor`/`AuthConfig`) and
-`iAgentKeystore.hpp` the key-lookup interface; `authMiddleware`, `keystore`, `addressRule` are the
+`iAgentKeystore.hpp` the key-lookup interface; `authMiddleware`, `keystore`, `addressRule`, `agentInstances` are the
 implementation. It knows nothing about RESTinio or sockets -- the `AuthGateway` (in `endpoints/`)
 is the only adapter between it and our transport. The token does **not** cover the body: the
 middleware authenticates from the headers alone, the gateway applies the wire-body cap and the
@@ -2783,7 +2799,7 @@ linked into the settings' own documentation — is the official docs page:
 | `remoted.control.*` (6 counters + `rejected` + `no_row` + `wdb.latency` histogram) | control-plane health, wazuh-db sizing | `controlHandler`/`controlEndpoint`/`wazuhDBClient`/`taskClient` (see the /control section) |
 | `remoted.control.registry.push.{invalidated, skipped, rejected}` | do the membership publications (clusterd on a worker, the API on a master or standalone node) reach this node, and do they find the agents they name (a high `skipped` share is normal on a worker most agents never contact) | `admin/agentGroupsRoute.cpp` |
 | `remoted.control.registry.agents` (pull) | how many agents this node currently tracks — diagnostic only: the registry TTL (6 h) and eviction cadence (5 min) are compile-time constants, not settings | `AgentRegistry::size()` |
-| `remoted.scanvd.*` (7 counters) | VD scan admission split | `scanVdHandler` (see the /scan/vd section) |
+| `remoted.scanvd.*` (8 counters) | VD scan admission split | `scanVdHandler` (see the /scan/vd section) |
 | `remoted.auth.reject.{unknown_agent, invalid_signature, bad_token, identity_mismatch, clock_skew, unusable_key, address_not_allowed, enrollment_key_unavailable, payload_mismatch, body_too_large, bad_encoding, malformed, token_unknown, token_expired, token_revoked, agent_busy}` | WHY authentication failed, finer than the class the wire names (see [401 classes](#401-classes)); the three `token_*` cells are `/enroll`'s enrollment-token states; `agent_busy` is the per-agent request cap's `503`, an authenticated agent over its share | `errorResponseFor()` — the single funnel, shared with `/enroll`; installed process-wide via `installAuthRejectMetrics()`. `metrics_test.cpp` DISCOVERS the live `AuthError` values through `toString()` instead of listing them, so a value appended upstream without its own cell fails the test — a hand-written list missed `address_not_allowed` and then `enrollment_key_unavailable` |
 | `remoted.auth.keystore.{agents, entries_skipped, reloads.total, reload_failures.total}` (pulls) | did the client.keys hot-reload pick up re-enrolls; is the file unreadable/unstable; how many lines the load could not use | atomics maintained by `Keystore::reload()`. `agents`/`entries_skipped` are LEVELS of the adopted load (a failed load leaves both untouched); neither counts comments, blanks or removed entries |
 | `remoted.http.<stateless\|stateful\|stats\|config\|enroll\|cacerts>.responses.{2xx,400,403,409,413,429,500,503,other}` | WHAT each endpoint answered agents (some cells structurally zero per endpoint — kept so the vocabulary is uniform; `/cacerts`'s 404 lands in `other`) | the single place each response is sent: the forwarder's delivery task, the limiter-shed 503 in `forward()`, or the handler's own pre-forward 400. `/enroll` and `/cacerts` are not forwarded, so they count through a `MeteredResponder` wrapper instead (`common/requestOutcomeMetrics.hpp`; the description carries the route's method, `GET` for `/cacerts`) — one wrap covers `/enroll`'s five inline answers AND the one authd's callback delivers on another thread |

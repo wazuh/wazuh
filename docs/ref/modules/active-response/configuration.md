@@ -144,7 +144,10 @@ dashboard:
 2. an **Alerting monitor** says when: a trigger whose action targets that channel writes one response
    document per matching event into `wazuh-active-responses`. The monitor must watch
    `wazuh-events-v5-*` or `wazuh-findings-v5-*`: the manager discards a response whose event lives
-   in any other index.
+   in any other index. It must also be a **per document monitor**: the channel needs the id and the
+   index of each matching document, and the action of a per query monitor fails with
+   `Invalid active response payload. Expected format: docId|indexName`, which leaves the alert in
+   the `ERROR` state and writes no response document.
 
 The manager's part is the poller in `wazuh-manager-clusterd`, described in
 [Manager-side ingestion](architecture.md#manager-side-ingestion). Its settings are internal, in

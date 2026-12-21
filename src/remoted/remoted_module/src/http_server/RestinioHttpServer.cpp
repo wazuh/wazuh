@@ -1186,6 +1186,49 @@ namespace
         std::atomic_flag m_answered = ATOMIC_FLAG_INIT;
     };
 
+    /**
+     * @brief Responder for a HEAD request: the status line and headers of the answer, never its body.
+     *
+     * A response to HEAD carries no content, and its Content-Length states what the same request
+     * would have been answered with as a GET. RESTinio's default builder derives that header from
+     * the body it writes, so this one uses the builder that leaves the length to the caller.
+     */
+    class RestinioHeadResponder final : public remoted::http::IHttpResponder
+    {
+    public:
+        explicit RestinioHeadResponder(const restinio::request_handle_t& request)
+            : m_builder {request->create_response<restinio::user_controlled_output_t>(restinio::status_ok())}
+        {
+        }
+
+        void send(remoted::http::HttpResponse response) override
+        {
+            if (m_answered.test_and_set())
+            {
+                return; // Response already delivered; ignore extra calls.
+            }
+
+            m_builder.header().status_line(restinio::http_status_line_t {
+                restinio::http_status_code_t {static_cast<std::uint16_t>(response.status)},
+                reasonPhrase(response.status)});
+
+            m_builder.append_header(restinio::http_field::server, "wazuh-manager-remoted");
+            m_builder.append_header_date_field();
+
+            for (const auto& [name, value] : response.headers)
+            {
+                m_builder.append_header(name, value);
+            }
+
+            m_builder.set_content_length(response.body.size());
+            m_builder.done();
+        }
+
+    private:
+        restinio::response_builder_t<restinio::user_controlled_output_t> m_builder;
+        std::atomic_flag m_answered = ATOMIC_FLAG_INIT;
+    };
+
     struct Route
     {
         remoted::http::Method method;
@@ -1693,8 +1736,21 @@ namespace remoted::http
                 // prefix never contain '%' (normalizeGlobalPrefix() rejects it), so no encoded
                 // spelling can be the exact target of a route. The only tolerance kept is
                 // path2regex's single trailing '/', which the health probe relies on (S9).
+                //
+                // The health probe also answers HEAD, which is what many load balancers send by
+                // default: the same handler runs and the answer goes out without its body. No
+                // other route does -- any other method on a known path stays a 404.
+                const bool answersHead = method == remoted::http::Method::Get && route.path == "/" &&
+                                         responseMode == remoted::http::ResponseMode::Buffered;
+                restinio::router::dynamic_any_of_methods_matcher_t methods;
+                methods.add(toRestinioMethod(method));
+                if (answersHead)
+                {
+                    methods.add(restinio::http_method_head());
+                }
+
                 requestRouter->add_handler(
-                    toRestinioMethod(method),
+                    std::move(methods),
                     routePath,
                     restinio::path2regex::options_t {}.sensitive(true),
                     [pool,
@@ -1812,6 +1868,11 @@ namespace remoted::http
                                         [](const char* reason)
                                         { LOGFN_DEBUG1(logFn(), "Serving a response uncompressed: %s.", reason); });
                                 }
+                            }
+                            else if (request->header().method() == restinio::http_method_head())
+                            {
+                                // Only the health probe is routed for HEAD (see answersHead).
+                                responder = std::make_shared<RestinioHeadResponder>(request);
                             }
                             else
                             {
@@ -2218,7 +2279,9 @@ namespace remoted::http
             .incoming_http_msg_limits(restinio::incoming_http_msg_limits_t {}
                                           .max_url_size(config.maxUrlSize)
                                           .max_field_name_size(config.maxHeaderNameSize)
-                                          .max_field_value_size(config.maxHeaderValueSize)
+                                          // RESTinio refuses a value that reaches its limit, while a URL or
+                                          // a header name may equal theirs: one more makes this one inclusive.
+                                          .max_field_value_size(config.maxHeaderValueSize + 1)
                                           .max_field_count(config.maxHeaderCount)
                                           .max_body_size(config.maxBodySize));
 

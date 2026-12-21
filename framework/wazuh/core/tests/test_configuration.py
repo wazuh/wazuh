@@ -513,13 +513,21 @@ def test_upload_group_configuration(mock_open, mock_wazuh_uid, mock_wazuh_gid):
                 with patch('wazuh.core.configuration.re.findall', return_value=[]):
                     with pytest.raises(WazuhError, match=".* 1115 .*"):
                         configuration.upload_group_configuration('default', "<agent_config>new_config</agent_config>")
-                with patch('wazuh.core.configuration.re.findall', return_value=[('1230', 'Invalid element')]):
+                with patch('wazuh.core.configuration.re.findall', return_value=[('ERROR', '1230', 'Invalid element')]):
                     with patch('os.path.exists', return_value=True):
                         with patch('wazuh.core.configuration.remove') as mock_remove:
                             with pytest.raises(WazuhError, match=".* 1114 .*"):
                                 configuration.upload_group_configuration('default',
                                                                          "<agent_config>new_config</agent_config>")
                                 mock_remove.assert_called_once()
+
+
+VERIFIER_LOG = '2026/10/27 10:00:00 verify-agent-conf: '
+OBSOLETE_WARNING = (VERIFIER_LOG + "WARNING: (1223): 'agentless' is no longer supported and will be ignored. "
+                    "The wazuh-agentlessd daemon was removed in 5.0.0.\n")
+REALTIME_WARNING = (VERIFIER_LOG + "WARNING: (6924): Invalid option 'maybe' for attribute 'realtime'. "
+                    "The paths '/etc/x' will not be monitored.\n")
+CONFIG_ERROR = VERIFIER_LOG + "ERROR: (1202): Configuration error at '{tmp}'.\n"
 
 
 @pytest.mark.parametrize('output, expected', [
@@ -535,6 +543,33 @@ def test_upload_group_configuration(mock_open, mock_wazuh_uid, mock_wazuh_gid):
      "'{tmp}'.\n"
      "2026/10/27 10:00:00 verify-agent-conf: ERROR: (1207): Syscheck remote configuration in '{tmp}' is corrupted.\n",
      "Invalid attribute 'bogus' in the configuration: 'default/agent.conf'."),
+    # The issue's output: the failing reader stops right after the warning that names the option and value, which
+    # is given with the line naming the reader; the earlier warning did not reject the file.
+    (REALTIME_WARNING + VERIFIER_LOG + "WARNING: (1235): Invalid value for element 'frequency': abc.\n" +
+     CONFIG_ERROR + VERIFIER_LOG + "ERROR: (1207): Syscheck remote configuration in '{tmp}' is corrupted.\n",
+     "Invalid value for element 'frequency': abc. Syscheck remote configuration in 'default/agent.conf' is corrupted."),
+    # A specific error is the reason: the warnings of the readers that ran before it are left out.
+    (REALTIME_WARNING + OBSOLETE_WARNING * 2 + VERIFIER_LOG + "ERROR: (1235): Invalid value for element 'log_format': "
+     "bogus.\n" + CONFIG_ERROR +
+     VERIFIER_LOG + "ERROR: (1207): Localfile remote configuration in '{tmp}' is corrupted.\n",
+     "Invalid value for element 'log_format': bogus."),
+    # A module reader logs under its own tag and gives its reason in an ERROR line without a code.
+    (REALTIME_WARNING + "2026/10/27 10:00:00 verify-agent-conf:sca: ERROR: Invalid content for tag 'enabled'\n" +
+     CONFIG_ERROR + VERIFIER_LOG + "ERROR: (1207): WModule remote configuration in '{tmp}' is corrupted.\n",
+     "Invalid content for tag 'enabled'"),
+    # Warnings printed by readers that passed are not the reason; the value is reported whole, whatever printable
+    # characters it holds.
+    (OBSOLETE_WARNING * 2 + VERIFIER_LOG + "WARNING: Invalid value for 'type': 'bo,gus (*)'.\n" + CONFIG_ERROR +
+     VERIFIER_LOG + "ERROR: (1207): Rootcheck remote configuration in '{tmp}' is corrupted.\n",
+     "Invalid value for 'type': 'bo,gus (*)'. Rootcheck remote configuration in 'default/agent.conf' is corrupted."),
+    # A reader that fails without a message after a warning printed by every reader: only the reader is named.
+    (REALTIME_WARNING + OBSOLETE_WARNING * 2 + CONFIG_ERROR +
+     VERIFIER_LOG + "ERROR: (1207): WModule remote configuration in '{tmp}' is corrupted.\n",
+     "WModule remote configuration in 'default/agent.conf' is corrupted."),
+    # Only the generic lines: the one naming the reader is kept, or else the first one.
+    (CONFIG_ERROR + VERIFIER_LOG + "ERROR: (1207): Syscheck remote configuration in '{tmp}' is corrupted.\n",
+     "Syscheck remote configuration in 'default/agent.conf' is corrupted."),
+    (CONFIG_ERROR, "Configuration error at 'default/agent.conf'."),
 ])
 def test_upload_group_configuration_reports_the_reason(output, expected):
     """A refused group configuration names its real cause and the group's file, never the temporary file."""
@@ -549,6 +584,29 @@ def test_upload_group_configuration_reports_the_reason(output, expected):
 
     assert exc.value.message == f'Wazuh syntax error: {expected}'
     assert 'api_tmp_file' not in exc.value.message
+
+
+@pytest.mark.parametrize('output, truncated, code, expected', [
+    # A verifier that ends without an ERROR line did not reject the file: its whole output is returned.
+    (REALTIME_WARNING + VERIFIER_LOG + "CRITICAL: (1103): Could not open file 'x'.\n",
+     False, 1115, "CRITICAL: (1103): Could not open file 'x'."),
+    # A truncated output says so.
+    (VERIFIER_LOG + "ERROR: (1230): Invalid element in the configuration: 'unknown'.\n",
+     True, 1114, "Invalid element in the configuration: 'unknown'. [output truncated]"),
+    (VERIFIER_LOG + "CRITICAL: (1103): Could not open file 'x'.\n", True, 1115, "[output truncated]"),
+])
+def test_upload_group_configuration_without_a_reason(output, truncated, code, expected):
+    """A verifier output without a rejection reason is returned whole, and a truncated one is marked."""
+    tmp_file = os.path.join(parent_directory, tmp_path, 'api_tmp_file_x.xml')
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', tmp_file]), \
+            patch('wazuh.core.configuration.open', mock_open()), \
+            patch('wazuh.core.configuration._run_verify_agent_conf', return_value=(1, output.encode(), truncated)), \
+            pytest.raises(WazuhError) as exc:
+        configuration.upload_group_configuration('default', '<unknown><a>x</a></unknown>')
+
+    assert exc.value.code == code
+    assert expected in exc.value.message
 
 
 def test_run_bounded_returns_exit_code_and_output():

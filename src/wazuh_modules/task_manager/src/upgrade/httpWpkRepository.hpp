@@ -13,6 +13,7 @@
 
 #include "iWpkRepository.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -125,7 +126,32 @@ namespace task_manager::upgrade
          */
         bool hasCaBundle() const;
 
+        /// How often, at most, a failed request is reported at WARNING. A batch asks per agent and
+        /// retries each download, so one unreachable repository would otherwise fill the log.
+        static constexpr std::chrono::seconds FAILURE_LOG_INTERVAL {60};
+
+        /**
+         * @brief The line that says why a request to the repository failed.
+         *
+         * @param url What was asked for.
+         * @param reason The transport's own cause; may be empty.
+         * @param httpStatus The repository's answer, or anything below 100 when there was none.
+         */
+        static std::string describeFailure(const std::string& url, const std::string& reason, long httpStatus);
+
+        /// Whether @p nextLog allows a report now; true at most once per FAILURE_LOG_INTERVAL.
+        static bool mayReportFailure(std::atomic<std::int64_t>& nextLog);
+
     private:
+        /// One throttle per kind of request, as steady_clock seconds: a failed download is a
+        /// different problem from a failed versions file and must not be hidden behind it.
+        using FailureThrottle = std::atomic<std::int64_t>;
+
+        void
+        reportFailure(FailureThrottle& throttle, const std::string& url, const std::string& reason, long httpStatus);
+
+        FailureThrottle m_nextVersionsFailureLog {0};
+        FailureThrottle m_nextDownloadFailureLog {0};
         Options m_options;
         std::string m_caBundle;
     };

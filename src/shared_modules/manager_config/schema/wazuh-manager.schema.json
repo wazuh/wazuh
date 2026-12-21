@@ -257,6 +257,7 @@
                   "$ref": "#/definitions/path"
                 }
               ],
+              "minLength": 1,
               "maxLength": 511,
               "default": "/etc/wazuh-manager/certs/remoted.pem",
               "description": "Server certificate (PEM), at most 511 characters. Absolute path directly inside /etc/wazuh-manager/certs: the credential check of wazuh-manager-control start refuses any other location, a relative path included."
@@ -267,6 +268,7 @@
                   "$ref": "#/definitions/path"
                 }
               ],
+              "minLength": 1,
               "maxLength": 511,
               "default": "/etc/wazuh-manager/certs/remoted-key.pem",
               "description": "Server private key (PEM), at most 511 characters. Must be set together with 'certificate'. Absolute path directly inside /etc/wazuh-manager/certs: the credential check of wazuh-manager-control start refuses any other location, a relative path included."
@@ -477,6 +479,7 @@
               "$ref": "#/definitions/path"
             }
           ],
+          "minLength": 1,
           "default": "/etc/wazuh-manager/certs/remoted.pem",
           "description": "Manager certificate (PEM) of the legacy enrollment listener (1515); wazuh-manager-authd loads it only when that listener starts. The file must exist even when auth.disabled is true: the validation with file checks that runs before every start checks it whatever authd does. It must also be an absolute path directly inside /etc/wazuh-manager/certs, auth.disabled or not: the credential check of wazuh-manager-control start and check refuses any other location, a relative path included. Only the content of the file goes unjudged while auth.disabled is true."
         },
@@ -486,6 +489,7 @@
               "$ref": "#/definitions/path"
             }
           ],
+          "minLength": 1,
           "default": "/etc/wazuh-manager/certs/remoted-key.pem",
           "description": "Manager private key (PEM) of the legacy enrollment listener (1515); wazuh-manager-authd loads it only when that listener starts. The file must exist even when auth.disabled is true: the validation with file checks that runs before every start checks it whatever authd does. It must also be an absolute path directly inside /etc/wazuh-manager/certs, auth.disabled or not: the credential check of wazuh-manager-control start and check refuses any other location, a relative path included. Only the content of the file goes unjudged while auth.disabled is true."
         },
@@ -649,26 +653,30 @@
         "task_ttl": {
           "type": "integer",
           "minimum": 0,
+          "maximum": 2147483647,
           "default": 3600,
-          "description": "Seconds a pending agent task may wait, from its creation, before it is expired. Manager tasks never expire. It also bounds how long a remote_upgrade task authorizes the download of its WPK: a task the node delivered for task_ttl from its delivery, until the cleanup pass deletes it 24 h after delivery, and a task it did not deliver for twice task_ttl plus cleanup_interval from its creation. 0 = the module default (3600). At most 2147483647: wazuh-manager-conf validate accepts a larger value, but wazuh-manager-modulesd -t refuses it, so wazuh-manager-control check and the start do; a running modulesd logs an error and keeps the default."
+          "description": "Seconds a pending agent task may wait, from its creation, before it is expired. Manager tasks never expire. It also bounds how long a remote_upgrade task authorizes the download of its WPK: a task the node delivered for task_ttl from its delivery, until the cleanup pass deletes it 24 h after delivery, and a task it did not deliver for twice task_ttl plus cleanup_interval from its creation. 0 = the module default (3600). At most 2147483647."
         },
         "cleanup_interval": {
           "type": "integer",
           "minimum": 0,
+          "maximum": 2147483647,
           "default": 300,
-          "description": "Seconds between cleanup passes. 0 = the module default (300). At most 2147483647: wazuh-manager-conf validate accepts a larger value, but wazuh-manager-modulesd -t refuses it, so wazuh-manager-control check and the start do; a running modulesd logs an error and keeps the default."
+          "description": "Seconds between cleanup passes. 0 = the module default (300). At most 2147483647."
         },
         "max_payload_bytes": {
           "type": "integer",
           "minimum": 0,
+          "maximum": 2147483647,
           "default": 1048576,
-          "description": "Maximum task payload. 0 = the module default (1048576). At most 2147483647: wazuh-manager-conf validate accepts a larger value, but wazuh-manager-modulesd -t refuses it, so wazuh-manager-control check and the start do; a running modulesd logs an error and keeps the default."
+          "description": "Maximum task payload. 0 = the module default (1048576). At most 2147483647."
         },
         "max_tasks_per_poll": {
           "type": "integer",
           "minimum": 0,
+          "maximum": 2147483647,
           "default": 100,
-          "description": "Tasks handed out per poll. 0 = the module default (100). At most 2147483647: wazuh-manager-conf validate accepts a larger value, but wazuh-manager-modulesd -t refuses it, so wazuh-manager-control check and the start do; a running modulesd logs an error and keeps the default."
+          "description": "Tasks handed out per poll. 0 = the module default (100). At most 2147483647."
         },
         "upgrade_enabled": {
           "type": "boolean",

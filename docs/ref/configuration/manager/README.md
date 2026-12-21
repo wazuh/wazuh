@@ -35,8 +35,13 @@ installation are listed in [Installation variables](../../getting-started/instal
 `wazuh-manager-conf dump` prints what is in effect.
 
 The file is parsed as **well-formed XML**: a single `<wazuh_config>` root without attributes, no
-unescaped `&` or `<`, `<!-- -->` comments only (with no `--` inside), at most 1 MiB and 16 levels of
-nesting. An XML declaration (`<?xml …?>`), a processing instruction or a `<!DOCTYPE …>` is accepted and
+unescaped `&` or `<`, `<!-- -->` comments only (with no `--` inside), no text before or after the root
+(white space, comments and a UTF-8 byte order mark are fine), at most 1 MiB and 16 levels of
+nesting. The file must be UTF-8 text: a control character other than tab, line feed and carriage return
+is refused, and so is a UTF-16 file (`a NUL byte is not allowed`). A character reference must name a
+character of the XML character set: `&#0;`, every other control character but tab (`&#9;`), line feed
+(`&#10;`) and carriage return (`&#13;`), a surrogate, `&#xFFFE;`, `&#xFFFF;` and anything above
+`&#x10FFFF;` are refused. An XML declaration (`<?xml …?>`), a processing instruction or a `<!DOCTYPE …>` is accepted and
 ignored without a message; nothing declared in a DOCTYPE is applied, and a reference to an entity it declares
 is refused as a raw `&`. The predefined XML entities (`&amp;`, `&lt;`…) and character references are decoded
 into the values. Values are typed by the schema:

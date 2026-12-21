@@ -310,7 +310,11 @@ namespace manager_certs
             const CURLcode performed = port.perform(handle);
             if (performed != CURLE_OK)
             {
-                result.failure = MasterFetchFailure::transfer;
+                // Told apart from the rest: the master answered, and what failed is this node's
+                // trust in its certificate, which no address or port changes.
+                result.failure = performed == CURLE_PEER_FAILED_VERIFICATION && !bodySink.overflow
+                                     ? MasterFetchFailure::verification
+                                     : MasterFetchFailure::transfer;
                 result.message = bodySink.overflow ? "the master's answer is larger than the " +
                                                          std::to_string(request.maxBodyBytes) + " byte cap"
                                                    : std::string {curl_easy_strerror(performed)} + " (CURLcode " +

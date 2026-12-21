@@ -323,13 +323,18 @@ cm::store::dataType::Policy CrudService::importNamespace(const cm::store::Namesp
                         case cm::store::ResourceType::OUTPUT:
                         case cm::store::ResourceType::DECODER:
                         {
-                            auto assetJson = [&item, type]() -> json::Json
+                            // A forced import skips the validations, the key check among them: it is how
+                            // the indexer loads a space of its content, read as the synchronization reads it
+                            auto assetJson = [&item, type, strictKeys = !force]() -> json::Json
                             {
                                 switch (type)
                                 {
-                                    case cm::store::ResourceType::DECODER: return cm::store::detail::adaptDecoder(item);
-                                    case cm::store::ResourceType::FILTER: return cm::store::detail::adaptFilter(item);
-                                    case cm::store::ResourceType::OUTPUT: return cm::store::detail::adaptOutput(item);
+                                    case cm::store::ResourceType::DECODER:
+                                        return cm::store::detail::adaptDecoder(item, strictKeys);
+                                    case cm::store::ResourceType::FILTER:
+                                        return cm::store::detail::adaptFilter(item, strictKeys);
+                                    case cm::store::ResourceType::OUTPUT:
+                                        return cm::store::detail::adaptOutput(item, strictKeys);
                                 }
                                 __builtin_unreachable();
                             }();
@@ -433,7 +438,8 @@ void CrudService::importNamespace(const cm::store::NamespaceId& nsId,
 
     for (const auto& jdec : decoders)
     {
-        auto assetJson = store::detail::adaptDecoder(jdec);
+        // A synchronized space (soft validation) keeps the tolerant reading: an unknown key is dropped
+        auto assetJson = store::detail::adaptDecoder(jdec, /*strictKeys:*/ !softValidation);
         auto name = assetNameFromJson(assetJson);
         const auto resourceStr = cm::store::resourceTypeToString(cm::store::ResourceType::DECODER);
 
@@ -452,7 +458,7 @@ void CrudService::importNamespace(const cm::store::NamespaceId& nsId,
 
     for (const auto& jfilt : filters)
     {
-        auto assetJson = store::detail::adaptFilter(jfilt);
+        auto assetJson = store::detail::adaptFilter(jfilt, /*strictKeys:*/ !softValidation);
         auto name = assetNameFromJson(assetJson);
         const auto resourceStr = cm::store::resourceTypeToString(cm::store::ResourceType::FILTER);
 

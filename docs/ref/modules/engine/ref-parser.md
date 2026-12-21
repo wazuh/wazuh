@@ -2002,6 +2002,8 @@ strings, numbers, and booleans.
 - Input nested deeper than 256 levels (json::Json::MAX_DEPTH) is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; the nesting depth exceeds the limit (256) message names the cap in test traces.
   The root container is level 1: 256 nested containers (objects and arrays) parse, the 257th fails. The limit is
   fixed (not configurable) and is not an input-size limit; the event size is capped by remoted.
+- A name repeated inside one object (`{"a": 1, "a": 2}`) is not an error and no occurrence is dropped or merged: the
+  field keeps every occurrence, in input order, and the event reaches the outputs with them.
 - No end token is required.
 
 ### Signature

@@ -649,6 +649,8 @@ def get_agents_in_group(group_list: list, offset: int = 0, limit: int = common.D
 
     Raises
     ------
+    WazuhError(1722)
+        If the group ID is not valid.
     WazuhResourceNotFound(1710)
         If the group does not exist.
 
@@ -657,6 +659,9 @@ def get_agents_in_group(group_list: list, offset: int = 0, limit: int = common.D
     AffectedItemsWazuhResult
         Affected items.
     """
+    if not InputValidator().group(group_list[0]):
+        raise WazuhError(1722)
+
     system_groups = get_groups()
 
     if group_list[0] not in system_groups:

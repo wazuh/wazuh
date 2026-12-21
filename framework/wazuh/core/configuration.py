@@ -499,6 +499,8 @@ def get_manager_conf(section: str = None, field: str = None, conf_file: str = No
     Raises
     ------
     WazuhError(1101)
+        The configuration file does not exist.
+    WazuhError(1005)
         The configuration file cannot be read.
     WazuhError(1102)
         Invalid section (not defined by the schema).
@@ -827,7 +829,9 @@ SAX_LEXICAL_HANDLER = 'http://xml.org/sax/properties/lexical-handler'
 # A leading XML declaration (`<?xml version="1.0" encoding="UTF-8"?>`), optionally after a byte order mark and
 # whitespace.
 XML_DECLARATION_REGEX = re.compile(r'\A\ufeff?\s*<\?xml(?:\s[^<>]*)?\?>')
-# verify-agent-conf's "<reader> remote configuration in '<file>' is corrupted." (RCONFIG_ERROR).
+# verify-agent-conf's "Configuration error at '<file>'." (CONFIG_ERROR) and "<reader> remote configuration in '<file>'
+# is corrupted." (RCONFIG_ERROR): they follow any failure and never name its cause.
+CONFIG_ERROR_CODE = '1202'
 REMOTE_CONFIG_CORRUPTED_CODE = '1207'
 # verify-agent-conf parses a few kilobytes in milliseconds; the bound exists so a verifier that never returns cannot
 # hold an API worker. It follows the API's `intervals.request_timeout`, staying this margin below it: the caller is
@@ -1245,28 +1249,28 @@ def upload_group_configuration(group_id: str, file_content: str, sensitive_names
         except Exception as e:
             raise WazuhInternalError(1743, str(e))
         if returncode != 0:
-            # extract error message from output.
-            # Example of raw output
-            # 2019/01/08 14:51:09 verify-agent-conf: ERROR: (1230):
-            # Invalid element in the configuration: 'agent_conf'.\n2019/01/08 14:51:09 verify-agent-conf: ERROR: (1207):
-            # Syscheck remote configuration in '/var/wazuh-manager/tmp/api_tmp_file_2019-01-08-01-1546959069.xml' is corrupted.
-            # \n\n
-            # Example of desired output:
-            # Invalid element in the configuration: 'agent_conf'.
-            # Syscheck remote configuration in '/var/wazuh-manager/tmp/api_tmp_file_2019-01-08-01-1546959069.xml' is corrupted.
-            #
-            # The tool runs its readers in turn and the first one to fail adds a (1207) line naming itself, whatever
-            # the cause: an unknown section is reported by the Syscheck reader. That line says nothing the others do
-            # not, so it is kept only when it is the only one. The temporary file is reported as the group's file.
+            # The temporary file is reported as the group's file. Without an ERROR line the tool did not reject the
+            # file but failed otherwise, so its whole output is returned.
             output = raw_output.decode(errors='replace').replace(tmp_file_path, f"{group_id}/agent.conf")
-            output_regex = re.findall(pattern=r"\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} verify-agent-conf: ERROR: "
-                                              r"\((\d+)\): ([\w \/ \_ \- \. ' :]+)", string=output)
-            messages = [message for code, message in output_regex if code != REMOTE_CONFIG_CORRUPTED_CODE] or \
-                       [message for _, message in output_regex]
-            if messages:
-                raise WazuhError(1114, ' '.join(messages))
-            else:
-                raise WazuhError(1115, output + (' [output truncated]' if truncated else ''))
+            truncated_mark = ' [output truncated]' if truncated else ''
+            lines = re.findall(pattern=r"\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} verify-agent-conf(?::[^:\s]+)?: "
+                                       r"(ERROR|WARNING): (?:\((\d+)\): )?([^\n]+)", string=output)
+            first_error = next((i for i, (level, _, _) in enumerate(lines) if level == 'ERROR'), None)
+            if first_error is None:
+                raise WazuhError(1115, output + truncated_mark)
+            # The tool runs its readers in turn; the one that fails adds the (1202) and (1207) lines whatever the cause.
+            # Any other ERROR line is the reason. Otherwise the failing reader stopped right after a WARNING naming the
+            # option and value, given with the (1207) line, unless it was printed more than once (by every reader, as
+            # for an obsolete element). A reader that fails without a message is then attributed to that warning.
+            messages = [message for level, code, message in lines
+                        if level == 'ERROR' and code not in (CONFIG_ERROR_CODE, REMOTE_CONFIG_CORRUPTED_CODE)]
+            if not messages:
+                warning = lines[first_error - 1][2] if first_error else None
+                if warning and [message for _, _, message in lines].count(warning) == 1:
+                    messages.append(warning)
+                messages += [message for _, code, message in lines if code == REMOTE_CONFIG_CORRUPTED_CODE] or \
+                            [lines[first_error][2]]
+            raise WazuhError(1114, ' '.join(messages) + truncated_mark)
 
         # move temporary file to group folder
         try:

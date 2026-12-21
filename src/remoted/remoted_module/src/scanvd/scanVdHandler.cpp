@@ -63,7 +63,7 @@ namespace remoted::scanvd
             using remoted::endpoints::scanvd::ScanVdOutcome;
             using remoted::endpoints::scanvd::ScanVdResponse;
 
-            LOGFN_DEBUG1(logFn(), "VD scan request for agent %u with offset %llu", agentId, requestedOffset);
+            LOGFN_DEBUG1(logFn(), "VD scan request for agent %03u with offset %llu", agentId, requestedOffset);
             incRequests(m_metrics);
 
             if (agentId == 0)
@@ -78,7 +78,7 @@ namespace remoted::scanvd
             if (requestedOffset != currentOffset)
             {
                 LOGFN_DEBUG1(logFn(),
-                             "VD scan offset mismatch for agent %u: requested=%llu, current=%llu",
+                             "VD scan offset mismatch for agent %03u: requested=%llu, current=%llu",
                              agentId,
                              requestedOffset,
                              currentOffset);
@@ -97,7 +97,7 @@ namespace remoted::scanvd
 
             if (vdAnswer.status == 200)
             {
-                LOGFN_DEBUG1(logFn(), "VD queued the scan for agent %u at offset %llu", agentId, currentOffset);
+                LOGFN_DEBUG1(logFn(), "VD queued the scan for agent %03u at offset %llu", agentId, currentOffset);
                 incAccepted(m_metrics);
                 callback(ScanVdResponse {ScanVdOutcome::Accepted, currentOffset, {}});
                 return;
@@ -123,7 +123,7 @@ namespace remoted::scanvd
                 // straggler (a request already in flight when VD went down); warning on it would
                 // tell an operator who disabled VD on purpose that something is wrong.
                 incVdError(m_metrics);
-                LOGFN_DEBUG1(logFn(), "VD scan request for agent %u refused: VD not initialized", agentId);
+                LOGFN_DEBUG1(logFn(), "VD scan request for agent %03u refused: VD not initialized", agentId);
             }
             else
             {

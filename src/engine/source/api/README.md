@@ -31,7 +31,7 @@ On a manager the socket is `/var/wazuh-manager/queue/sockets/engine-api-http.soc
 `analysisd.server_api_socket`, env `WAZUH_SERVER_API_SOCKET`).
 
 **Control-plane wire format**: Messages are serialized as **JSON** (not binary protobuf). Protobuf is used as a **schema and validation layer** on both sides:
-- **C++ side**: `eMessage::eMessageFromJson` / `eMessageToJson` converts between protobuf objects and JSON strings. Use `eMessageToJson` for response serialization; request handlers that need a `json::Json` payload should parse `req.body` and extract the relevant subtree directly.
+- **C++ side**: `eMessage::eMessageFromJson` / `eMessageToJson` converts between protobuf objects and JSON strings. Use `eMessageToJson` for response serialization; request handlers that need a `json::Json` payload should parse `req.body` and extract the relevant subtree directly. A `google.protobuf.Struct` holds every number as a double, so a response that must return free-form JSON with exact integers adds it to the serialised body, as the tester run handlers do (`runResponse` in `tester/src/handlers.cpp`).
 - **Python side**: `google.protobuf.json_format.MessageToDict` / `ParseDict` converts between protobuf objects and Python dicts, which are then JSON-serialized via `json.dumps`.
 
 ---

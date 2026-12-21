@@ -222,7 +222,7 @@ wazuh_modules.inventory_sync_server_max_inflight_bytes=268435456
 
 - **Default value:** `268435456` (256 MiB)
 - **Allowed values:** `0` (unlimited) or 1 to 2147483647
-- **Note:** Total in-flight request payload bytes; over it `503`. Reserved from the declared `Content-Length` at headers-complete, BEFORE the body is read, so it bounds the read-phase peak too. Raised automatically to at least one maximum-size request, so a too-small value cannot reject everything. Live occupancy is visible as `server.budget.*` in [`GET /metrics`](metrics.md#transport--server), and the cumulative shed count as `server.rejected.budget`.
+- **Note:** Total in-flight request payload bytes; over it `503`. Reserved from the declared `Content-Length` at headers-complete, BEFORE the body is read, so it bounds the read-phase peak too. Raised automatically to at least one maximum-size request, so a too-small value cannot reject everything. A reservation is held until the body has been read or `body_timeout` expires, so one local request that declares a length close to the budget and sends no body makes the other requests shed with `503` until that timeout (30 s by default); only a member of the socket's group can connect (mode `0660`). Live occupancy is visible as `server.budget.*` in [`GET /metrics`](metrics.md#transport--server), and the cumulative shed count as `server.rejected.budget`.
 
 #### wazuh_modules.inventory_sync_server_reserved_control_connections
 
@@ -730,9 +730,16 @@ Enable `wazuh_modules.debug=1` and restart: the module logs, at debug level, the
 option above except `session_query_batch_size` (`0` meaning "the module default"). `getconfig wmodules` on the
 modulesd socket (`/var/wazuh-manager/queue/sockets/wmodules.sock`) reports the same values, except `reserved_control_connections`,
 `control_max_body_bytes`, `control_max_sessions`, `max_sessions_per_agent` and
-`session_query_batch_size`. Both report the value as read, not as resolved: `max_inflight_bytes`
-reads `0` when the option is absent (the 256 MiB default) and `-1` when it is explicitly `0`
-(unlimited).
+`session_query_batch_size`. Both report the value as read, not as resolved. An option whose `0`
+means "the module default" reads `0` when it is absent, while the module runs with the default
+documented above: this is every transport option (`io_threads`, `concurrent_accepts`,
+`buffer_size`, `max_body_size`, `max_url_size`, `max_header_name_size`, `max_header_value_size`,
+the five timeouts, `max_parallel_connections`) and `sync_workers`, `sync_queue_bytes`, `vd_workers`
+and `vd_scan_queue_slots`. `max_inflight_bytes` reads `0` when the option is absent (the 256 MiB
+default) and `-1` when it is explicitly `0` (unlimited). The resolved values are not logged, except
+the number of sync workers, in the `inventory sync server listening on …` line at start; the
+`server.budget.*` levels of [`GET /metrics`](metrics.md#transport--server) show the byte budget in
+effect.
 
 ## Related options in other daemons
 

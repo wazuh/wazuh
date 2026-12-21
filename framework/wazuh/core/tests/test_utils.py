@@ -397,7 +397,17 @@ def test_sort_array_error(array, sort_by, order, expected_exception):
     ([4005, 4006, 4019, 36], None, False, None, [4019, 4006, 4005, 36]),
     (mock_array, mock_sort_by, True, mock_sort_by, mock_array_order_by_mac),
     (mock_array_class, ['name'], False, ['name'], mock_array_class),
-    (mock_array_missing_key, ['description'], False, ['description'], mock_array_missing_key)
+    (mock_array_missing_key, ['description'], False, ['description'],
+     [mock_array_missing_key[2], mock_array_missing_key[0], mock_array_missing_key[1]]),
+    ([{'d': 'bbb'}, {'d': 'AAA'}, {'d': 'ccc'}], ['d'], True, None, [{'d': 'AAA'}, {'d': 'bbb'}, {'d': 'ccc'}]),
+    ([{'d': 'bbb'}, {'d': None}, {'d': 'aaa'}], ['d'], True, None, [{'d': 'aaa'}, {'d': 'bbb'}, {'d': None}]),
+    ([{'d': 'bbb'}, {'d': None}, {'d': 'aaa'}], ['d'], False, None, [{'d': None}, {'d': 'bbb'}, {'d': 'aaa'}]),
+    ([{'d': 'bbb'}, {}, {'d': 'aaa'}], ['d'], True, ['d'], [{'d': 'aaa'}, {'d': 'bbb'}, {}]),
+    ([{'d': 'bbb'}, {}, {'d': 'aaa'}], ['d'], False, ['d'], [{}, {'d': 'bbb'}, {'d': 'aaa'}]),
+    ([{'a': 'y', 'b': '1'}, {'a': 'x', 'b': None}, {'a': 'x', 'b': '2'}], ['a', 'b'], True, None,
+     [{'a': 'x', 'b': '2'}, {'a': 'y', 'b': '1'}, {'a': 'x', 'b': None}]),
+    ([{'a': 'y', 'b': '1'}, {'a': 'x', 'b': None}, {'a': 'x', 'b': '2'}], ['a', 'b'], False, None,
+     [{'a': 'x', 'b': None}, {'a': 'y', 'b': '1'}, {'a': 'x', 'b': '2'}])
 ])
 def test_sort_array(array, sort_by, order, allowed_sort_field, output):
     """Test sort_array function.
@@ -409,6 +419,10 @@ def test_sort_array(array, sort_by, order, allowed_sort_field, output):
         * Sorted list with dict, sorted by one nester parameter
         * Sorted list with dict, sorted by different parameter
         * Sorted list with class
+        * Sorted list with dict where the sort field is None on some items
+        * Sorted list with dict, every item with a value
+        * Sorted list with dict where the sort field is None or missing on some items, ascending and descending
+        * Sorted list with dict by two fields, one of them None on some items
     """
     assert utils.sort_array(array, sort_by, order, allowed_sort_field) == output
 

@@ -160,6 +160,9 @@ namespace task_manager::upgrade
      * Symlinks are resolved before the containment check, so a link inside var/upgrade/ pointing out
      * of it does not slip through.
      *
+     * The resolved name must also be one the delivery paths serve: letters, digits, '.', '_' and
+     * '-', ending in ".wpk" and not starting with a dot.
+     *
      * @param fileName Receives the bare file name on success.
      * @return Success, or WpkFileDoesNotExist -- which is what the caller already got, just now
      *         reported at admission instead of discovered by the agent.

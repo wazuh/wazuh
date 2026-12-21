@@ -48,7 +48,9 @@ The agent reports every module it can collect statistics from in one push, keyed
 
 The module moves `modules` under `wazuh.agent.statistics`, adds the envelope below, and indexes one
 document into `wazuh-agent-stats` whose **document id is the agent id**, so every push replaces the
-agent's previous report:
+agent's previous report. The agent's statistics report is disabled by default
+([`stats_report`](../client/configuration.md#stats_report)), so the index holds no document for an
+agent until that option is enabled on it:
 
 ```json,fragment
 {
@@ -86,6 +88,14 @@ Two details worth knowing:
 `400` when the body is not a JSON object, when `modules` is missing, is not an object, is empty, or
 holds a module whose body is not an object. The empty case is a rejection on purpose: indexing a
 report with no statistics would replace the agent's last good one.
+
+The faults `/stats` and `/config` share are answered with the same body on both, always in the
+`{"error":"<reason>","code":400}` order: `Missing agent id header`, `Agent id header must be a canonical
+agent id`, `Body nests deeper than the allowed limit`, `Malformed JSON body` (the body is not JSON at
+all), the [field bounds](#field-bounds-stats-and-config) reasons and `Report holds bytes that are not
+valid UTF-8`. The reasons about the shape of the body are each route's own: a body that is JSON but not an
+object is `Body must be a JSON object` on `/stats` and `Body must be a JSON object with a "modules"
+member` on `/config`, as are the reasons about `modules`.
 
 Both `/stats` and `/config` also answer `400` to a body that nests objects and arrays more than **256**
 levels deep, counting the root as level 1. This check runs on the raw bytes before parsing, so such a
@@ -331,7 +341,8 @@ The body is a FlatBuffers `Message{FullSession}` (see [Schemas](flatbuffers.md))
 | `MetadataDelta` / `GroupDelta` | *(none)* | Reconciles agent metadata (or group membership) across the agent's already-indexed documents with one update-by-query, guarded by `global_version` so a stale update can never overwrite a newer one. |
 | `MetadataCheck` / `GroupCheck` | *(none)* | Same update, conditioned to touch only documents that differ — a cheap "repair if needed". |
 
-Sessions whose `Start.option` is `VDFirst` or `VDSync` additionally run the vulnerability scanner
+`Start.option` is `Sync`, `VDFirst` or `VDSync`; a value outside that enum is a `400`
+(`Invalid option`) whatever the mode and payload, like a `mode` outside its own. Sessions whose `Start.option` is `VDFirst` or `VDSync` additionally run the vulnerability scanner
 synchronously after their inventory is indexed, and the scan decides the answer (see
 [Architecture](architecture.md)); only `SyncData` sessions scan — a VD-flagged
 `Cleans`/`ChecksumModule` follows the normal path.
@@ -447,10 +458,12 @@ curl --unix-socket /var/wazuh-manager/queue/sockets/inventory-sync-http.sock htt
 
 A `/config` report, simulating what remoted forwards for an authenticated agent. The report replaces
 that agent's `wazuh-agent-config` document, so use an id no real agent has (`900` here, as the test
-tools do) and remove its documents afterwards with `send_delete_agent.py --agent-id 900`:
+tools do) and remove its documents afterwards with `send_delete_agent.py --agent-id 900`. Send only
+fields real agents report, as below: the deletion removes the document, but a field no agent
+reports stays in the index mapping, which all agents share, and counts against its field limit:
 
 ```bash
 curl --unix-socket /var/wazuh-manager/queue/sockets/inventory-sync-http.sock http://localhost/config \
   -X POST -H "Content-Type: application/json" -H "x-wazuh-agent-id: 900" \
-  -d '{"modules":{"fim":{"frequency":43200},"logcollector":{"localfile":[{"file":"/var/log/syslog","logformat":"syslog"}]}}}'
+  -d '{"modules":{"fim":{"syscheck":{"disabled":"no","frequency":43200}},"logcollector":{"localfile":[{"file":"/var/log/syslog","logformat":"syslog"}]}}}'
 ```

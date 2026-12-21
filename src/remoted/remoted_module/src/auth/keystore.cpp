@@ -511,7 +511,7 @@ namespace remoted::auth
                 if (!addressRule)
                 {
                     LOGFN_WARN(logFn(),
-                               "client.keys line %d: the address '%s' registered for agent %u is not a valid address "
+                               "client.keys line %d: the address '%s' registered for agent %03u is not a valid address "
                                "or range; that agent's requests will be rejected until it is fixed.",
                                lineNumber,
                                ip.c_str(),
@@ -528,7 +528,7 @@ namespace remoted::auth
                     // instead of UnknownAgent. But do NOT count it as loaded -- it cannot
                     // authenticate anything, and counting it made a broken entry look healthy.
                     LOGFN_WARN(logFn(),
-                               "client.keys line %d: the key for agent %u does not decode to a valid 32-byte key (64 "
+                               "client.keys line %d: the key for agent %03u does not decode to a valid 32-byte key (64 "
                                "lowercase hex chars); that "
                                "agent's requests will be rejected. Re-enroll it.",
                                lineNumber,
@@ -554,7 +554,18 @@ namespace remoted::auth
             {
                 {
                     std::lock_guard<std::mutex> lock(m_mutex);
-                    m_keys = std::move(loaded);
+                    // A new key is a new enrollment: what was seen with the old one says nothing
+                    // about it.
+                    for (auto& [id, entry] : loaded)
+                    {
+                        const auto previous = m_keys.find(id);
+                        if (previous != m_keys.end() && previous->second.key == entry.key)
+                        {
+                            entry.instances = previous->second.instances;
+                        }
+                    }
+                    // The previous table stays in `loaded` and is destroyed after the lock is released.
+                    m_keys.swap(loaded);
                 }
                 m_hasBaseline = true;
                 m_lastHash = *preHash;
@@ -607,6 +618,13 @@ namespace remoted::auth
             return std::nullopt;
         }
         return it->second.name;
+    }
+
+    bool Keystore::recordInstance(AgentId agentId, std::uint64_t instance, std::int64_t nowSec)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_keys.find(agentId);
+        return it != m_keys.end() && remoted::auth::recordInstance(it->second.instances, instance, nowSec);
     }
 
 } // namespace remoted::auth

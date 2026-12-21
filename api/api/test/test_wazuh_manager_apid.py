@@ -15,6 +15,7 @@ exhausted retry budget actually produces.
 import ast
 import errno
 import importlib.util
+import logging
 import os
 import socket
 import threading
@@ -492,6 +493,7 @@ def _prepare_start(apid):
         def __init__(self, code, details=None):
             super().__init__(f'API error {code}')
             self.code = code
+            self.details = details
 
     from api.middlewares import SecureH11Protocol, secure_headers
 
@@ -506,6 +508,7 @@ def _prepare_start(apid):
     apid.AsyncApp = MagicMock()
     apid.SwaggerUIOptions = MagicMock()
     apid.lifespan_handler = MagicMock()
+    apid.signals = MagicMock()
     apid.APIUriParser = MagicMock()
     apid.WazuhParameterValidator = MagicMock()
     apid.setup_middlewares = MagicMock()
@@ -529,7 +532,10 @@ def _prepare_start(apid):
 
 
 def test_start_reports_an_exhausted_bind_as_api_error_2010(apid):
-    """An exhausted retry budget reaches the operator as `APIError(2010)`, logged as an error."""
+    """An exhausted retry budget reaches the operator as `APIError(2010)`, left to `run()` to log.
+
+    The details name the holder `ss -ltn` misses: a connection given the port as its local port.
+    """
     api_error = _prepare_start(apid)
     in_use = _in_use()
     with patch.object(apid, '_bind_listening_sockets', side_effect=in_use):
@@ -537,12 +543,13 @@ def test_start_reports_an_exhausted_bind_as_api_error_2010(apid):
             apid.start({'host': ['0.0.0.0'], 'port': 55000, 'server_header': False})
 
     assert exc_info.value.code == 2010
-    apid.logger.error.assert_called_once()
+    assert 'port 55000' in exc_info.value.details and "'ss -tan'" in exc_info.value.details
+    apid.logger.error.assert_not_called()
     apid.uvicorn.Server.assert_not_called()
 
 
 def test_start_reraises_a_non_eaddrinuse_bind_error_unchanged(apid):
-    """Any other bind failure is logged and re-raised as itself, not relabelled as a busy port."""
+    """Any other bind failure is re-raised as itself, not relabelled as a busy port."""
     _prepare_start(apid)
     denied = OSError(errno.EACCES, 'Permission denied')
     with patch.object(apid, '_bind_listening_sockets', side_effect=denied):
@@ -550,6 +557,7 @@ def test_start_reraises_a_non_eaddrinuse_bind_error_unchanged(apid):
             apid.start({'host': ['0.0.0.0'], 'port': 443, 'server_header': False})
 
     assert exc_info.value is denied
+    apid.logger.error.assert_not_called()
     apid.uvicorn.Server.assert_not_called()
 
 
@@ -577,6 +585,20 @@ def test_start_hands_the_bound_sockets_to_uvicorn(apid):
     assert calls.index('Config().load') < calls.index('Server')
     apid.uvicorn.Server.assert_called_once_with(apid.uvicorn.Config.return_value)
     apid.uvicorn.Server.return_value.run.assert_called_once_with(sockets=bound)
+
+
+def test_start_reports_the_addresses_it_bound(apid):
+    """The startup line lists the addresses of the bound sockets, not the configured ones: one of
+    those may have been skipped, and two may be the same address."""
+    _prepare_start(apid)
+    bound = [MagicMock(), MagicMock(), MagicMock()]
+    for sock, address in zip(bound, ('0.0.0.0', '::1', '::1')):  # nosec B104
+        sock.getsockname.return_value = (address, 55000)
+    params = {'host': ['0.0.0.0', '192.0.2.1', 'localhost'], 'port': 55000}  # nosec B104
+    with patch.object(apid, '_bind_listening_sockets', return_value=bound):
+        apid.start(params)
+
+    assert apid.signals.listening_hosts == ['0.0.0.0', '::1']  # nosec B104
 
 
 def test_start_serves_the_security_headers_from_the_first_connection(apid):
@@ -669,12 +691,8 @@ def test_start_aborts_when_shutdown_was_requested_before_the_server_started(apid
     apid.uvicorn.Server.assert_not_called()
 
 
-def test_start_logs_an_oserror_raised_by_uvicorn_startup(apid):
-    """An `OSError` raised inside `Server.run()`, while uvicorn starts serving on the sockets, is logged.
-
-    `__main__` only print()s the exception, and the process is daemonized with stdout on
-    /dev/null by then, so without logging here apid would exit 1 leaving no trace of why.
-    """
+def test_start_raises_an_oserror_raised_by_uvicorn_startup(apid):
+    """An `OSError` raised inside `Server.run()` reaches `run()`, which logs it, unlogged here."""
     _prepare_start(apid)
     startup_error = OSError(errno.EBADF, 'Bad file descriptor')
     apid.uvicorn.Server.return_value.run.side_effect = startup_error
@@ -683,11 +701,11 @@ def test_start_logs_an_oserror_raised_by_uvicorn_startup(apid):
             apid.start({'host': ['0.0.0.0'], 'port': 55000, 'server_header': False})
 
     assert exc_info.value is startup_error
-    apid.logger.error.assert_called_once_with(startup_error)
+    apid.logger.error.assert_not_called()
 
 
-def test_start_logs_an_oserror_raised_by_config_load(apid):
-    """An `OSError` from `Config.load()` (an `ssl.SSLError` loading the TLS files) is logged too."""
+def test_start_raises_an_oserror_raised_by_config_load(apid):
+    """An `OSError` from `Config.load()` (an `ssl.SSLError` loading the TLS files) reaches `run()` too."""
     _prepare_start(apid)
     load_error = OSError('[SSL] PEM lib')
     apid.uvicorn.Config.return_value.load.side_effect = load_error
@@ -696,8 +714,117 @@ def test_start_logs_an_oserror_raised_by_config_load(apid):
             apid.start({'host': ['0.0.0.0'], 'port': 55000, 'server_header': False})
 
     assert exc_info.value is load_error
-    apid.logger.error.assert_called_once_with(load_error)
+    apid.logger.error.assert_not_called()
     apid.uvicorn.Server.assert_not_called()
+
+
+def _prepare_run(apid, start_error=None):
+    """Stub `start()` and the PID file helpers `run()` calls."""
+    api_error = _prepare_start(apid)
+    apid.start = MagicMock(side_effect=start_error)
+    return api_error
+
+
+def test_run_logs_an_api_error_and_exits_1(apid, capsys):
+    """An `APIError` from `start()` reaches api.log: once daemonized, the print goes to /dev/null."""
+    api_error = _prepare_run(apid)
+    error = api_error(2012, details='rbac.db does not exist')
+    apid.start.side_effect = error
+
+    with pytest.raises(SystemExit) as exc_info:
+        apid.run({'port': 55000}, 1234)
+
+    assert exc_info.value.code == 1
+    apid.logger.error.assert_called_once_with(f'Error when trying to start the Wazuh API. {error}')
+    assert f'Error when trying to start the Wazuh API. {error}' in capsys.readouterr().out
+    apid.pyDaemonModule.delete_child_pids.assert_called_once_with(apid.pyDaemonModule.API_MAIN_PROCESS, 1234,
+                                                                  apid.logger)
+    apid.pyDaemonModule.delete_pid.assert_called_once_with(apid.pyDaemonModule.API_MAIN_PROCESS, 1234)
+
+
+@pytest.mark.parametrize('error', [PermissionError(errno.EACCES, 'Permission denied'), RuntimeError('boom')])
+def test_run_logs_an_unexpected_error_with_its_traceback_and_exits_1(apid, error):
+    """Any other exception is logged with its traceback, which the overridden `error()` only adds at debug2."""
+    _prepare_run(apid, start_error=error)
+
+    with pytest.raises(SystemExit) as exc_info:
+        apid.run({'port': 55000}, 1234)
+
+    assert exc_info.value.code == 1
+    apid.logger.error.assert_called_once_with(f'Internal error when trying to start the Wazuh API. {error}',
+                                              exc_info=True)
+    apid.pyDaemonModule.delete_pid.assert_called_once_with(apid.pyDaemonModule.API_MAIN_PROCESS, 1234)
+
+
+@pytest.mark.parametrize('start_error', [None, SystemExit(0)], ids=['returns', 'exits'])
+def test_run_removes_the_pid_files_after_a_clean_stop(apid, start_error):
+    """A `start()` that returns, or ends the process itself on a stop, logs nothing and leaves no PID file."""
+    _prepare_run(apid, start_error=start_error)
+
+    if start_error is None:
+        apid.run({'port': 55000}, 1234)
+    else:
+        with pytest.raises(SystemExit) as exc_info:
+            apid.run({'port': 55000}, 1234)
+        assert exc_info.value.code == 0
+    apid.logger.error.assert_not_called()
+    apid.pyDaemonModule.delete_pid.assert_called_once_with(apid.pyDaemonModule.API_MAIN_PROCESS, 1234)
+
+
+@pytest.fixture()
+def reserved_ports(apid, tmp_path):
+    """A stand-in for /proc/sys/net/ipv4/ip_local_reserved_ports; `logging` is imported by `__main__`."""
+    apid.logging = logging
+    return tmp_path / 'ip_local_reserved_ports'
+
+
+@pytest.mark.parametrize('reserved', ['55000\n', '8080,50000-56000\n', '54000-55000,60000\n', '55000-55001\n'],
+                         ids=['single', 'inside', 'range end', 'range start'])
+def test_reserve_port_leaves_a_port_already_reserved(apid, reserved_ports, reserved):
+    """A port inside any reserved range, or listed alone, is not written again and logs nothing."""
+    reserved_ports.write_text(reserved)
+
+    assert apid.reserve_port(55000, str(reserved_ports)) is None
+    assert reserved_ports.read_text() == reserved
+
+
+@pytest.mark.parametrize('reserved, written', [('\n', '55000'), ('8080,9000-9100\n', '8080,9000-9100,55000'),
+                                               ('54000-54999,55001\n', '54000-54999,55001,55000')],
+                         ids=['empty', 'values', 'adjacent'])
+def test_reserve_port_appends_the_port_to_the_reserved_list(apid, reserved_ports, reserved, written):
+    """The port is added after the ports already reserved, which writing the file alone would drop."""
+    reserved_ports.write_text(reserved)
+
+    assert apid.reserve_port(55000, str(reserved_ports)) == (
+        logging.INFO, 'Added port 55000 to net.ipv4.ip_local_reserved_ports')
+    assert reserved_ports.read_text() == written
+
+
+def test_reserve_port_returns_a_warning_when_the_file_cannot_be_written(apid, reserved_ports):
+    """A read-only /proc/sys, as in most containers, is a warning: the API still starts."""
+    reserved_ports.write_text('8080\n')
+    real_open = open
+
+    def read_only(file, mode='r', *args, **kwargs):
+        if 'w' in mode:
+            raise OSError(errno.EROFS, 'Read-only file system')
+        return real_open(file, mode, *args, **kwargs)
+
+    with patch('builtins.open', side_effect=read_only):
+        level, message = apid.reserve_port(55000, str(reserved_ports))
+
+    assert level == logging.WARNING
+    assert message.startswith('Could not add port 55000 to net.ipv4.ip_local_reserved_ports: '
+                              '[Errno 30] Read-only file system')
+    assert reserved_ports.read_text() == '8080\n'
+
+
+def test_reserve_port_returns_a_warning_when_the_file_cannot_be_read(apid, reserved_ports):
+    """A kernel without the parameter is a warning too, not an exception."""
+    level, message = apid.reserve_port(55000, str(reserved_ports))
+
+    assert level == logging.WARNING
+    assert 'No such file or directory' in message
 
 
 def test_drop_privileges_clears_supplementary_groups_before_switching_ids(apid):
@@ -1223,7 +1350,7 @@ def test_main_drops_privileges_before_opening_logs_and_any_ssl_work():
     A log file opened as root keeps root's descriptor after setuid(), and a chown or chmod by path in
     the service-writable logs/ directory follows a planted symbolic link. pyDaemon() exits the first
     parent with 0 and sends stdout/stderr to /dev/null, so a TLS or bind address check after it would
-    fail silently with exit 0.
+    fail silently with exit 0. The port reservation comes before the switch: only root can write it.
     """
     with open(APID_PATH) as source:
         tree = ast.parse(source.read())
@@ -1238,12 +1365,12 @@ def test_main_drops_privileges_before_opening_logs_and_any_ssl_work():
     for node in calls:
         lines.setdefault(_call_name(node), []).append(node.lineno)
 
-    for name in ('prepare_log_file', 'drop_privileges', 'dictConfig', 'configure_ssl', '_check_bind_addresses',
-                 'pyDaemon'):
+    for name in ('prepare_log_file', 'reserve_port', 'drop_privileges', 'dictConfig', 'configure_ssl',
+                 '_check_bind_addresses', 'pyDaemon'):
         assert len(lines.get(name, [])) == 1, f'{name} must be called exactly once in __main__'
 
-    order = ['set_logging', 'prepare_log_file', 'drop_privileges', 'dictConfig', 'configure_ssl',
-             '_check_bind_addresses', 'pyDaemon', 'create_pid']
+    order = ['set_logging', 'prepare_log_file', 'reserve_port', 'drop_privileges', 'dictConfig', 'configure_ssl',
+             '_check_bind_addresses', 'pyDaemon', 'create_pid', 'run']
     first = [lines[name][0] for name in order]
     assert first == sorted(first), dict(zip(order, first))
 
@@ -1285,3 +1412,34 @@ def test_test_config_reads_an_existing_file(apid, tmp_path, named):
 
     assert exc.value.code == 0
     apid.read_yaml_config.assert_called_once_with(config_file=config_file)
+
+
+@pytest.mark.parametrize('testing, prefix', [
+    (True, 'Configuration not valid. ERROR: '),
+    (False, 'Error when trying to start the Wazuh API. '),
+], ids=['-t', 'start'])
+def test_load_read_yaml_config_reports_a_refused_installed_file_on_one_line(apid, tmp_path, capsys, testing,
+                                                                           prefix):
+    """An installed api.yaml the schema refuses is read while `api.configuration` loads: the launcher
+    prints the reason on one line and exits 1, instead of leaving the exception unhandled."""
+    import sys
+
+    config = tmp_path / 'api.yaml'
+    config.write_text('not_an_option: 1\n')
+
+    with patch.dict(sys.modules), patch('api.constants.CONFIG_FILE_PATH', str(config)):
+        sys.modules.pop('api.configuration', None)
+        with pytest.raises(SystemExit) as exc:
+            apid.load_read_yaml_config(testing)
+
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert out.startswith(prefix + '2000 - ') and out.count('\n') == 1
+    assert str(config) in out and 'Traceback' not in out
+
+
+def test_load_read_yaml_config_returns_the_reader_of_a_valid_configuration(apid):
+    """With nothing to refuse, the launcher gets `api.configuration.read_yaml_config` itself."""
+    from api.configuration import read_yaml_config
+
+    assert apid.load_read_yaml_config(True) is read_yaml_config

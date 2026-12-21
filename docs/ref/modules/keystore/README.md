@@ -68,7 +68,8 @@ table, `Unknown option: <argument>`, refused before the keystore is opened; the 
 above) and an error reading the
 value (`Error opening file.`, `Error reading file.`, `Error reading from stdin.`) also print the usage
 to standard output. The one silent exit 1 is `-g` on a key that is not set or is empty: that is an
-answer, not an error, so nothing is printed. There is no delete
+answer, not an error, so nothing is printed. The key name `version` is reserved (see
+[Format version](#format-version)). There is no delete
 operation; the resolver's `--clear` mode empties the whole `queue/keystore/` directory instead.
 
 The C++ components read the credentials once per process (`wazuh-manager-modulesd`,
@@ -89,7 +90,10 @@ written. Run the command again.` and exits 1.
 
 Operations take milliseconds, so running the CLI while the manager starts or runs is safe. A heavy
 burst of reads through `keystore.sock` (hundreds at once) can still outlast a wait: nothing is
-changed when that happens, so retry the command, or the request, on exit 1.
+changed when that happens, so retry the command, or the request, on exit 1. Such a burst can also
+be refused before any request is read: the socket's pending-connection queue is the system's
+(`SOMAXCONN`, capped by `net.core.somaxconn`), and a connection beyond it fails at `connect` with
+`EAGAIN`. The store is not touched; connect again.
 
 A held lock is never treated as damage. The database is repaired (RocksDB `RepairDB`, which may not
 recover every value) only when opening it reports corruption; any other open error is reported
@@ -135,7 +139,10 @@ credentials the framework's Indexer client needs.
 ## Format version
 
 The current keystore format is v2. Every `put()` stamps a `version` key in the target column family
-so future format changes can key off it. A `get()` from a column family that does not exist returns
+so future format changes can key off it. That row is not a secret and is stored in clear, so
+`version` is a reserved key name: `get()` and `put()` refuse it, the CLI printing `The key 'version' is
+reserved by the keystore (it holds the format version) and cannot be read or written.` and exiting 1,
+and `keystore_server` answering `{"status": "error", …}` with the same message. A `get()` from a column family that does not exist returns
 an empty value without creating the family. There is no migration of older data: a 5.x manager is
 always a fresh installation, so no pre-5.0 keystore reaches this code (see the `upgrade()` comment in
 `src/shared_modules/keystore/src/keyStore.cpp`).

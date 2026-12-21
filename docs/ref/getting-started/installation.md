@@ -48,7 +48,7 @@ The manager uses two directories, with no link between them:
 | Directory | Holds | Owner:group, mode |
 |---|---|---|
 | `/etc/wazuh-manager` | `wazuh-manager.conf`, `wazuh-manager-internal-options.conf`, `client.keys`, the agent groups under `shared/`, the enrollment password and token store; `ca/` and `export/`, root's only, hold the manager's CA and what it publishes for the dashboard ([Credentials](credentials.md#files-and-modes)) | `root:wazuh-manager`, `0770` |
-| `/etc/wazuh-manager/certs` | every TLS certificate and key the daemons read (see [Credentials and certificates](#credentials-and-certificates)) | `root:wazuh-manager`, `0750`; every file `root:wazuh-manager`, `0640` |
+| `/etc/wazuh-manager/certs` | every TLS certificate and key the daemons read (see [Credentials and certificates](#credentials-and-certificates)) | `root:wazuh-manager`, `0750`; every certificate and key `root:wazuh-manager`, `0640` |
 | `/var/wazuh-manager` | binaries, the Server API, databases, queues, logs and detection content | `root:wazuh-manager`, `0750` |
 
 The configuration directory is fixed: a source installation with a custom installation directory
@@ -217,8 +217,8 @@ If the install already minted a CA before you staged yours, remove `ca/root-ca.k
 as above: the bundle is never rewritten, and pairs issued by the minted CA no longer chain. The next start
 publishes the new CA in `/etc/wazuh-manager/export/ca.pem`.
 
-Every file in `/etc/wazuh-manager/certs` is `root:wazuh-manager` `0640`, in a `root:wazuh-manager` `0750`
-directory: the daemons read their pairs after dropping privileges, through the group, but cannot replace or loosen
+Every certificate and key in `/etc/wazuh-manager/certs` is `root:wazuh-manager` `0640`, in a `root:wazuh-manager` `0750`
+directory (`root-ca.pem.lock`, the empty `root:root` `0600` lock file `wazuh-manager-certs` leaves beside the bundle, is not one of them): the daemons read their pairs after dropping privileges, through the group, but cannot replace or loosen
 them. To serve another certificate on the API, use other file names in `/etc/wazuh-manager/certs` and point
 `https.key` and `https.cert` at them, with the same owner and mode.
 

@@ -159,6 +159,8 @@ normalize:
       - event.category: array_append(authentication)
 ```
 
+The two do not capture the user the same way: `(\S+)` takes a single word, while `<user.name>` takes everything up to the next literal, ` from`. For `Failed password for invalid user bob from …` the 4.x decoder does not match, and this YAML matches and sets `user.name` to `invalid user bob`. To get `bob`, add the optional literal `(?invalid user )` before `<user.name>`, as the reference example in section 5 does.
+
 ## 7. Load and test the migrated decoder
 
 A migrated decoder is not a file you copy to the manager. Create it in the draft space of a custom integration through the Indexer's Content Manager API (`POST /_plugins/_content_manager/decoders`, where the Engine validates it), promote it to the test space, and check its output with logtest (`POST /_plugins/_content_manager/logtest`, `normalization.output` in the response) before promoting it to the custom space, which is the one the Engine uses for live events. The same procedure, for rules, is in [Migrating rules from 4.x to 5.x](rules-4x-to-5x.md#step-11-deploy-and-test).

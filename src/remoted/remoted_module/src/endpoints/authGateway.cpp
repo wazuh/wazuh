@@ -10,6 +10,7 @@
 
 #include "authGateway.hpp"
 
+#include "auth/agentInstances.hpp"
 #include "auth/credentialRejection.hpp"
 #include "common/logThrottle.hpp"
 #include "http_server/headerUtils.hpp"
@@ -164,6 +165,8 @@ namespace remoted::endpoints
 
                     const std::string protocolVersion = headerValue(request->headers, "protocol-version");
                     const std::string authorization = headerValue(request->headers, "authorization");
+                    const std::string agentInstance =
+                        headerValue(request->headers, remoted::auth::kAgentInstanceHeader);
                     // Parsed once here, acted on only AFTER authentication succeeds (see below): an
                     // unauthenticated peer never reaches a decoder.
                     const auto contentEncoding = remoted::decoding::parseContentEncoding(
@@ -176,7 +179,8 @@ namespace remoted::endpoints
                     auto verified = middleware->authenticate(protocolVersion,
                                                              authorization,
                                                              request->remoteIp,
-                                                             static_cast<std::int64_t>(std::time(nullptr)));
+                                                             static_cast<std::int64_t>(std::time(nullptr)),
+                                                             agentInstance);
                     if (const auto* authErr = std::get_if<remoted::auth::AuthError>(&verified))
                     {
                         logCredentialRejection(*authErr, request->remoteIp);

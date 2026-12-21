@@ -181,8 +181,12 @@ async def problem_error_handler(request: ConnexionRequest, exc: exceptions.Probl
     if not problem['detail']:
         del problem['detail']
 
-    return json_response(data=problem, pretty=request.query_params.get('pretty', 'false') == 'true',
-                         status_code=exc.__dict__['status'], content_type=ERROR_CONTENT_TYPE)
+    response = json_response(data=problem, pretty=request.query_params.get('pretty', 'false') == 'true',
+                             status_code=exc.__dict__['status'], content_type=ERROR_CONTENT_TYPE)
+    # A request refused by a rate limit carries the time its client has to wait (see `api.middlewares.rate_limited`)
+    if headers := getattr(exc, 'headers', None):
+        response.headers.update(headers)
+    return response
 
 
 async def content_size_handler(request: ConnexionRequest, exc: ContentSizeExceeded) -> ConnexionResponse:

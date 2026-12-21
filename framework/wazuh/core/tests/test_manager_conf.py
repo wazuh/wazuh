@@ -51,6 +51,37 @@ def test_load_manager_conf_missing_file_is_1101():
             manager_conf.load_manager_conf()
 
 
+@pytest.mark.parametrize('reason', ['Permission denied', 'not a regular file'])
+def test_load_manager_conf_unreadable_file_is_1005(reason):
+    """A file the CLI could not open is not reported as one that does not match the schema."""
+    stderr = (f"(1244): Invalid configuration at '/': configuration file cannot be read: "
+              f"/root/copy.conf: {reason}.\n")
+    with patch('wazuh.core.manager_conf.subprocess.run', return_value=_completed(1, stderr=stderr)), \
+            patch('wazuh.core.manager_conf._current_user', return_value='wazuh-manager'):
+        with pytest.raises(WazuhError, match='.* 1005 .*') as exc:
+            manager_conf.load_manager_conf('/root/copy.conf')
+    assert exc.value.message == (f'Error reading file: configuration file cannot be read: /root/copy.conf: {reason} '
+                                 f"(read as user 'wazuh-manager')")
+
+
+def test_current_user_falls_back_to_the_numeric_id():
+    with patch('wazuh.core.manager_conf.os.geteuid', return_value=54321), \
+            patch('wazuh.core.manager_conf.pwd.getpwuid', side_effect=KeyError(54321)):
+        assert manager_conf._current_user() == '54321'
+    with patch('wazuh.core.manager_conf.pwd.getpwuid') as getpwuid:
+        getpwuid.return_value.pw_name = 'wazuh-manager'
+        assert manager_conf._current_user() == 'wazuh-manager'
+
+
+def test_load_manager_conf_schema_error_quoting_the_unreadable_text_is_1130():
+    """Only a detail that starts with the marker is a read failure: an option's value may contain the text."""
+    stderr = ("(1244): Invalid configuration at '/cluster/name': 'configuration file cannot be read' does not "
+              "satisfy 'pattern'.\n")
+    with patch('wazuh.core.manager_conf.subprocess.run', return_value=_completed(1, stderr=stderr)):
+        with pytest.raises(WazuhError, match='.* 1130 .*'):
+            manager_conf.load_manager_conf()
+
+
 def test_load_manager_conf_syntax_error_is_1131():
     # The real CLI renders a structural error with the bare root '/' as the subject (no pointer,
     # no file path) -- reportInvalid() defaults the empty pointer to "/".

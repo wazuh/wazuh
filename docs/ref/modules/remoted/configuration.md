@@ -396,7 +396,8 @@ Path to the TLS private key (PEM) matching `certificate`.
   service user.
 - **Note:** `certificate` and `key` must be set together or not at all: setting only one is
   rejected (`certificate and key must be set together`), so a custom certificate cannot silently
-  pair with the default key.
+  pair with the default key. An empty element (`<key></key>`) is refused as well, alone or beside
+  an empty partner (`does not satisfy 'minLength'`): leave the element out to keep the default.
 
 ### https.ca
 
@@ -1899,6 +1900,11 @@ go unnoticed.
   — provided the cluster sync has already delivered the file. Successful and failed loads of the
   store are [`remoted.enroll.token_store.reloads.total` /
   `reload_failures.total`](metrics.md#agent-enrollment--remotedenroll).
+- **Note:** Replacing `authd.pass` by unlinking or renaming it (how `install`, editors and
+  configuration management write a file) can leave remoted unable to watch the new file. It then
+  logs `WARNING: Could not re-arm the authd.pass watch after it was invalidated (errno=2); falling
+  back to the 10 s poll only.` (the number is this interval). The new password is still picked up,
+  by the poll, within the interval.
 
 #### remoted.authd_connect_timeout
 

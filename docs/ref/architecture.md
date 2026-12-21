@@ -226,7 +226,7 @@ when the configuration cannot be read at all, `status` lists those two only whil
 | `restart` | Runs the first three pre-start checks **while the manager is still running** (a refusal leaves it up), stops every daemon, resolves credentials, and starts them again; a daemon that fails to start leaves the manager stopped, as `start` does. |
 | `reload` | `restart` for every daemon except `wazuh-manager-remoted`, which keeps running, so agent connections stay up (also when a daemon fails to start: the reload stops the daemons it started, and remoted is left running alone). Its checks still include `wazuh-manager-remoted -t`: remoted reads the configuration at its next restart, so a `remote` change it would refuse is refused now, while the manager is up. |
 | `check` | Runs the first three pre-start checks and nothing else: no daemon is stopped or started, no lock is taken, and the `var/run/<daemon>.failed` verdicts of the last start are left alone. Exits `0` when a start would pass them (`Configuration and credentials checks passed.`, or `{"error":0,"data":[]}` with `-j`) and `1` otherwise, with the same message, `-j` error code (`20`, `21` or `22`) and log lines the start would print. Run it as `root`, like `start`: `wazuh-manager-control` is `root:root 0750`, so any other user gets `Permission denied` (shell exit `126`) and no check runs. Step 4 is not part of it — it opens the keystore, which must not happen while the manager is up — so what only step 4 refuses (an indexer password in neither the keystore nor any source, the resolver's lock held for over 60 seconds) passes the check and still refuses the start that follows. |
-| `status` | Prints `<daemon> is running...` or `<daemon> not running...` per daemon (`refused its configuration...` or `failed to start...` when the last `start` left that verdict in `var/run/<daemon>.failed`), and exits `1` when any daemon is down. A daemon that does not run as `wazuh-manager` counts as not running, with the same `left running` line as `stop`. |
+| `status` | Prints `<daemon> is running...` or `<daemon> not running...` per daemon (`refused its configuration...` or `failed to start...` when the last `start` left that verdict in `var/run/<daemon>.failed`), and exits `1` when any daemon is down. A daemon that does not run as `wazuh-manager` counts as not running, with the same `left running` line as `stop`. The check is on the process (its pid file and that the pid is alive), not on what the daemon does: one that is alive but stuck (stopped with `SIGSTOP`, or hung) is reported `is running...` with exit status `0`. The Server API reads the same pid files, and a request that needs the stuck daemon can end in `500` *Timeout executing API request* (error `3021`) instead. |
 | `enable debug` / `disable debug` | Make every later start pass `-d` to the daemons (or stop doing so), recorded as the one `DEBUG_CLI` line of `bin/.process_list`. `debug` is the only accepted option: a missing or other option prints the usage (one `{"error":1,…}` document with `-j`) and exits `1` before the start lock is taken; success prints nothing, or `{"error":0,"data":[]}` with `-j`. `wazuh-manager-analysisd` gets it too, at its `-t` and at its launch: one `-d` is the engine's debug level and takes priority over the internal option `analysisd.debug` ([Engine configuration](modules/engine/configuration.md)). |
 | `info` | Prints `WAZUH_VERSION`, `WAZUH_REVISION` and `WAZUH_TYPE` (`manager`); `-v`, `-r` and `-t` print one of them alone. With `-j`, `{"error":0,"data":[…]}` holds the three, or the one asked for; an unknown flag is `{"error":1,…}`. |
 
@@ -239,6 +239,10 @@ refuses the command:
    then each daemon's own `-t`: its configuration and internal options (`wazuh.thread_stack_size` included),
    the TLS files it loads, and for `wazuh-manager-authd` the enrollment password and
    `/etc/wazuh-manager/client.keys`, opened as the service user the way the start opens it.
+   A daemon run by hand as another user leaves what it rewrites owned by that user:
+   `wazuh-manager-authd -u root -g root` leaves `client.keys` root-owned, and the next start is refused
+   here (`Unable to open /etc/wazuh-manager/client.keys (key file) … It must be owned by
+   wazuh-manager:wazuh-manager with mode 0660.`) until the owner is restored.
 4. `bin/wazuh-manager-resolve-credentials --prestart`, which completes what it can and refuses what it
    cannot. On `restart` and `reload` it runs after the stop; it is skipped while
    `wazuh-manager-modulesd` is running.
@@ -264,10 +268,10 @@ the configuration is readable again.
 
 An unknown action prints the usage and exits `1`; with `-j` it prints only `{"error":1,"message":"Invalid action: <action>."}` (or `Missing action.`).
 Anything after `start`, `stop`, `restart`, `reload`, `check` or `status` is ignored, not refused:
-`wazuh-manager-control check extra` is `check`. The daemons inherit the command's standard output,
-so redirect `start` to a file rather than piping it: a pipe never sees end-of-file and the command
-appears to hang. On a systemd host the `wazuh-manager` unit drives the same script (`ExecStart`, `ExecStop`, `ExecReload`); its
-`TimeoutStartSec=180` bounds `start` and also `reload` (systemd times `ExecReload` with the start timeout), which
+`wazuh-manager-control check extra` is `check`. Each daemon redirects its standard input, output and
+error to `/dev/null` when it detaches, so none of them keeps the command's output open: `start` can be
+piped or redirected and returns once the last daemon is up. On a systemd host the `wazuh-manager` unit drives the same script (`ExecStart`, `ExecStop`, `ExecReload`); its
+`TimeoutStartSec=210` bounds `start` and also `reload` (systemd times `ExecReload` with the start timeout), which
 covers the engine wait in both. A `systemctl stop` or `restart` runs `wazuh-manager-control stop` twice, as
 `ExecStop` and then as `ExecStopPost` (the second finds nothing left to stop), and `TimeoutSec=45` bounds each
 of them, so a stop that hangs can take up to 90 seconds.
@@ -313,7 +317,7 @@ accounting, and systemd does not know they exist.
 
 The shell `wazuh-manager-control restart` and `systemctl restart wazuh-manager` are therefore **not
 equivalent**. The script checks first and stops nothing when a check fails, but it relaunches the daemons outside
-the unit. `systemctl restart` keeps them inside the unit, but its `ExecStop` stops every daemon before its
+the unit. `systemctl restart` runs them inside the unit, but its `ExecStop` stops every daemon before its
 `ExecStart` runs any check, so a configuration the start refuses leaves the manager **down**. On a systemd host,
 check first and then restart through the unit:
 
@@ -328,6 +332,22 @@ before it calls `systemctl`, and a failed check leaves the manager running
 `NoNewPrivileges=yes`, so no manager daemon can gain privileges by executing a file. Use the script directly to relaunch a single
 daemon that died, or on hosts without systemd.
 
+**A start inside the unit takes over daemons started by hand.** When `wazuh-manager-control start` runs in
+`wazuh-manager.service` (its own `/proc/<pid>/cgroup` has a line ending in `/wazuh-manager.service`), it first
+stops every running daemon whose process is outside the unit's control group, and the start then brings those
+daemons up inside. Only a process `stop` would signal counts, so a pid file a dead daemon left behind, whose pid
+another program got since, takes nothing over. When `wazuh-manager-modulesd` is one of the daemons stopped, the
+credentials are resolved again after the stop, as a restart does. The take-over runs after the configuration and
+credentials checks pass and under the start lock, so a start those checks refuse stops nothing. As on a restart,
+a refusal by the credential resolution after the stop, or a daemon that fails to start, leaves the daemons taken
+over stopped. The stop is part of the unit's start, so it comes out of `TimeoutStartSec`: the daemons taken over are signalled together and share one wait of 30 seconds (`MAX_KILL_TRIES`), after which the ones still running are killed. A process whose cgroup cannot be read counts as inside. A reload never takes over `wazuh-manager-remoted`, which it does not restart. So, on an
+`inactive` unit, `systemctl start` or `systemctl restart wazuh-manager` and the Server API's restart or reload
+move a manager started by hand into the unit; on an `active` unit, `systemctl restart` and the API restart move a
+daemon relaunched by hand into it, and a reload does too unless that daemon is `wazuh-manager-remoted`. Right after a hand start
+the unit is `inactive`, so `systemctl stop wazuh-manager` does nothing until one of those has run. The first API
+reload of a manager started by hand starts the unit: every daemon restarts once, `wazuh-manager-remoted` included,
+so agents reconnect; later reloads keep `wazuh-manager-remoted`.
+
 #### Daemons are not supervised
 
 Nothing restarts a daemon that dies. The unit is `Type=forking` with `RemainAfterExit=yes` and no
@@ -335,7 +355,8 @@ Nothing restarts a daemon that dies. The unit is `Type=forking` with `RemainAfte
 running...` (or `failed to start...`) and exits `1`, and `GET /cluster/{node_id}/status` reports it. Recover with
 `wazuh-manager-control check && systemctl restart wazuh-manager` (a plain `systemctl restart` stops the manager
 before any check, so a refused start leaves it down; see above), or relaunch only the dead daemon with `wazuh-manager-control start` (it
-runs outside the unit then; see above). While one of
+runs outside the unit until the next `systemctl restart` or API restart; see above). `systemctl start` of the
+`active` unit does nothing, so it does not relaunch a dead daemon. While one of
 the core daemons the Server API depends on is down, the API keeps answering login, its status queries and the
 restart endpoints, so the manager can still be inspected and restarted remotely; every other call answers
 error `1017` (*Some Wazuh daemons are not ready yet*) until the daemon is back. The core daemons are
@@ -358,7 +379,7 @@ answers `500` with error `3009` ([Server API](modules/server-api/api-reference.m
 
     Task delivery is fire-and-forget from the manager's perspective either way: the manager never learns what came of an upgrade. See [Agent upgrades](modules/task_manager/agent-upgrades.md) for the version gates and the WPK rules.
 6. **API Query** — Client sends an HTTPS request to the **Server API**. The API connects directly to **Engine** (`queue/sockets/engine-api-http.sock`), **Wazuh DB** (`queue/sockets/wdb.sock` and `queue/sockets/wdb-http.sock`), **Remoted** (`queue/sockets/remote.sock` and `queue/sockets/remote-admin-http.sock`), **Auth** (`queue/sockets/auth.sock`), **Vulnerability Scanner** (`queue/sockets/vd-http.sock`), or **Task Manager** (`queue/sockets/task-http.sock`) depending on the endpoint. Agent restart and reload are the Task Manager cases: the API creates one `agent_restart` or `agent_reload` task per agent, in bulk requests of up to 500, and answers as soon as they are recorded — the agent picks the task up on its next `POST /control`. The **DAPI** layer transparently routes requests across cluster nodes.
-7. **Manager Restart/Reload** — Client sends a restart or reload request via **API** → **wm_control** module (`queue/sockets/control.sock`), which on a systemd installation has systemd run `bin/wazuh-manager-service-control restart|reload` as root through a request file ([Control](modules/control/README.md#restart-and-reload-under-systemd)), and otherwise runs the setuid helper itself (the API does the same when `control.sock` is gone). When systemd is PID 1 the helper runs `bin/wazuh-manager-control check` and then, only if it passes, `systemctl restart|reload wazuh-manager.service`; otherwise it runs `bin/wazuh-manager-control restart|reload`, which checks before it stops anything. Any other command is answered `Err` and logged as `Unknown command: '<command>'`, escaped (`\n`, `\r`, `\t`, `\\`, `\xHH` for other control or non-ASCII bytes) and cut to 128 bytes with `...[truncated]`. See [Control](modules/control/README.md#manager-restart-and-reload).
+7. **Manager Restart/Reload** — Client sends a restart or reload request via **API** → **wm_control** module (`queue/sockets/control.sock`), which on a systemd installation has systemd run `bin/wazuh-manager-service-control restart|reload` as root through a request file ([Control](modules/control/README.md#restart-and-reload-under-systemd)), and otherwise runs the setuid helper itself (the API does the same when `control.sock` is gone). The path units that watch the request file are enabled at install and watch whether `wazuh-manager.service` is active or not. When systemd is PID 1 the helper runs `bin/wazuh-manager-control check` and then, only if it passes, `systemctl restart|reload wazuh-manager.service` (run for a request while that unit is inactive, it ignores the request when no manager daemon runs, and with daemons started by hand runs `systemctl restart` for a restart and `systemctl start` for a reload); otherwise it runs `bin/wazuh-manager-control restart|reload`, which checks before it stops anything. Any other command is answered `Err` and logged as `Unknown command: '<command>'`, escaped (`\n`, `\r`, `\t`, `\\`, `\xHH` for other control or non-ASCII bytes) and cut to 128 bytes with `...[truncated]`. See [Control](modules/control/README.md#manager-restart-and-reload).
 8. **Cluster Sync** — **Clusterd** synchronizes agent registration and shared configuration between master and worker nodes using Fernet-encrypted connections. It reads/writes agent state via **Wazuh DB** (`queue/sockets/wdb-http.sock`) and connects to the **Wazuh Indexer** (via Python opensearchpy) for active response dispatch, agent sync, and metrics — reading the Indexer credentials from the **Keystore Server** (`queue/sockets/keystore.sock`) first, since they are never held in the cluster configuration. Its Indexer-dependent jobs are supervised: availability is re-checked every 300s and the jobs are cancelled and restarted with exponential backoff (capped at 3600s) whenever the Indexer becomes unreachable; an unusable Indexer configuration is reported once and re-checked every 300s instead, and any wait ends early when `wazuh-manager.conf` changes. The API forwards cluster queries to Clusterd (`queue/sockets/cluster-internal.sock`).
 9. **Agent Monitoring** — **Remoted** refreshes each agent's keep-alive in **Wazuh DB** (`queue/sockets/wdb.sock`). Marking silent agents disconnected, deleting long-disconnected ones and rotating the manager's logs are recurring **Task Manager** jobs inside **Modulesd**. These are the only Task Manager work that still reaches **Wazuh DB**, and it does so through modulesd's host callbacks rather than for its own storage — the agent queries live there, the task rows do not — see [Recurring manager tasks](modules/task_manager/schedules.md).
 10. **Agent Deletion** — Client sends a delete request via **API** → **Auth** (`queue/sockets/auth.sock`). Auth removes the agent from **Wazuh DB** (`queue/sockets/wdb.sock`), journals the deletion, and records an `agent_delete_indexer` manager task with **Task Manager** (`queue/sockets/task-http.sock`) — a durable intent, keyed by a deterministic id so a retry of the same journal line collapses onto the same row rather than deleting twice. Task Manager then executes it against **Inventory Sync Server**'s delete endpoint (`queue/sockets/inventory-sync-http.sock`) to remove every document of that agent from the **Indexer** — its state documents (`wazuh-states-*`) plus its reported configuration and statistics (`wazuh-agent-config`, `wazuh-agent-stats`). This task type never gives up: attempts and deferrals are unbounded and a 4xx requeues, because an agent whose documents outlive it is a data-retention problem rather than a transient one.

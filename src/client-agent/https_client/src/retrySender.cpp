@@ -357,6 +357,11 @@ RetrySender::Result RetrySender::attemptOnce(const HttpRequestSpec& base)
         return {OutcomeClass::Permanent, {}}; // Unusable credentials: retrying cannot help.
     }
 
+    if (!headers->instance.empty())
+    {
+        attempt.headers.push_back(headers->instance);
+    }
+
     attempt.headers.push_back(headers->protocolVersion);
     attempt.headers.push_back(headers->authorization);
 

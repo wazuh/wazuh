@@ -130,7 +130,7 @@ namespace remoted::control
         void logSuperseded(AgentId id, const char* what)
         {
             LOGFN_DEBUG1(logFn(),
-                         "Agent %u /control %s: its membership changed while it was being read from "
+                         "Agent %03u /control %s: its membership changed while it was being read from "
                          "wazuh-manager-db; the read is discarded and the agent is told to retry.",
                          id,
                          what);
@@ -141,7 +141,7 @@ namespace remoted::control
             if (const auto throttle = noRowThrottle().record())
             {
                 LOGFN_WARN(logFn(),
-                           "Cannot serve /control %s for agent %u: the local wazuh-manager-db has no row for it "
+                           "Cannot serve /control %s for agent %03u: the local wazuh-manager-db has no row for it "
                            "(%llu such answer(s) %s). Agents are being told to retry until their row "
                            "reaches this node's database.",
                            what,
@@ -211,7 +211,7 @@ namespace remoted::control
                 if (const auto throttle = versionRejectionThrottle().record())
                 {
                     LOGFN_WARN(logFn(),
-                               "Agent %u rejected for invalid version '%s' (manager=%s, allow_higher=%d): %llu "
+                               "Agent %03u rejected for invalid version '%s' (manager=%s, allow_higher=%d): %llu "
                                "rejection(s) %s.",
                                id,
                                data.version.c_str(),
@@ -254,7 +254,7 @@ namespace remoted::control
                 entry && groupsFresh(*entry, startedAt, m_config.groupsRefreshIntervalSec))
             {
                 LOGFN_DEBUG1(logFn(),
-                             "Agent %u startup: version=%s, groups=%s (cached).",
+                             "Agent %03u startup: version=%s, groups=%s (cached).",
                              id,
                              data.version.c_str(),
                              toGroupsCsv(entry->groups).c_str());
@@ -307,7 +307,7 @@ namespace remoted::control
                     const auto groups = membershipGroups(std::move(result.groups));
 
                     LOGFN_DEBUG1(logFn(),
-                                 "Agent %u startup: version=%s, groups=%s.",
+                                 "Agent %03u startup: version=%s, groups=%s.",
                                  id,
                                  version.c_str(),
                                  toGroupsCsv(groups).c_str());
@@ -336,7 +336,7 @@ namespace remoted::control
                 if (const auto throttle = invalidNotifyVersionThrottle().record())
                 {
                     LOGFN_WARN(logFn(),
-                               "Agent %u notify rejected for an invalid version: %llu rejection(s) %s.",
+                               "Agent %03u notify rejected for an invalid version: %llu rejection(s) %s.",
                                id,
                                throttle.total,
                                throttle.period().c_str());
@@ -357,7 +357,7 @@ namespace remoted::control
                 if (const auto throttle = invalidHostInfoThrottle().record())
                 {
                     LOGFN_WARN(logFn(),
-                               "Agent %u notify rejected for invalid host info: %llu rejection(s) %s.",
+                               "Agent %03u notify rejected for invalid host info: %llu rejection(s) %s.",
                                id,
                                throttle.total,
                                throttle.period().c_str());
@@ -456,7 +456,7 @@ namespace remoted::control
         {
             incShutdown(m_metrics);
 
-            LOGFN_DEBUG1(logFn(), "Agent %u: shutdown received, updating registry and wdb.", id);
+            LOGFN_DEBUG1(logFn(), "Agent %03u: shutdown received, updating registry and wdb.", id);
 
             const uint64_t now = getWallSec();
             m_registry->update(id,
@@ -681,14 +681,14 @@ namespace remoted::control
             {
                 if (doFullUpdate)
                 {
-                    LOGFN_DEBUG2(logFn(), "Agent %u: writing full agent data to wdb.", id);
+                    LOGFN_DEBUG2(logFn(), "Agent %03u: writing full agent data to wdb.", id);
                     const std::string syncStatus = m_config.isWorkerNode ? "syncreq" : "synced";
                     m_wdbClient->updateAgentData(
                         id, canonicalVersion(data.version), "active", syncStatus, &(*data.host), [](SocketError) {});
                 }
                 else
                 {
-                    LOGFN_DEBUG2(logFn(), "Agent %u: writing keepalive to wdb.", id);
+                    LOGFN_DEBUG2(logFn(), "Agent %03u: writing keepalive to wdb.", id);
                     const std::string syncStatus = m_config.isWorkerNode ? "syncreq_keepalive" : "synced";
                     m_wdbClient->updateKeepalive(id, "active", syncStatus, [](SocketError) {});
                 }
@@ -700,7 +700,7 @@ namespace remoted::control
                                                                            std::vector<Task> tasks) mutable
                 {
                     // DEBUG1: taskClient.cpp already reports every reachable cause (timeout,
-                    // connect/IO, bad status, malformed body, queue full) at WARN or ERROR on its
+                    // connect/IO, bad status, malformed body, queue full) at WARN on its
                     // own, with more specific detail than this generic line could add -- warning
                     // here too would just double the log line for the same event. Stopping is
                     // excluded because a clean shutdown drain isn't a failure at all: it stays at
@@ -710,7 +710,7 @@ namespace remoted::control
                         if (const auto throttle = taskFetchErrorThrottle().record())
                         {
                             LOGFN_DEBUG1(logFn(),
-                                         "Agent %u: pending-task fetch failed, answering with no tasks: %llu "
+                                         "Agent %03u: pending-task fetch failed, answering with no tasks: %llu "
                                          "failure(s) %s.",
                                          id,
                                          throttle.total,
