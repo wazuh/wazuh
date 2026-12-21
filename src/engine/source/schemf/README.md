@@ -218,9 +218,9 @@ Per-type validators in `valueValidators.hpp`:
 | `getDoubleValidator` | `json.isDouble()` |
 | `getUnsignedLongValidator` | `json.isUint64()` |
 | `getStringValidator` | `json.isString()` |
-| `getDateValidator` | String in the exact form `YYYY-MM-DDTHH:MM:SS[.fraction]Z` (two-digit fields, 1-9 fraction digits, zone `Z` or `Zulu` and nothing after it) that is a real calendar date and time (month 1-12, valid day of month, hour < 24, minute < 60, second < 60) |
-| `getDateNanosValidator` | `getDateValidator` plus the range a `date_nanos` mapping can store (nanoseconds since the epoch in an int64): `1970-01-01T00:00:00Z` to `2262-04-11T23:47:16.854775807Z` |
-| `getIpValidator` | String that `inet_pton` accepts as IPv4 or IPv6 (whole string; no embedded NUL, no zone id) |
+| `getDateValidator` | String in the exact form `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS[.fraction]<zone>` (two-digit fields, 1-9 fraction digits, zone `Z`, `Zulu` or a numeric offset `+HH:MM`/`-HH:MM` with hours up to 14 and minutes below 60, and nothing after it; a date without time takes no zone) that is a real calendar date and time (month 1-12, valid day of month, hour < 24, minute < 60, second < 60) |
+| `getDateNanosValidator` | `getDateValidator` plus the range a `date_nanos` mapping can store (nanoseconds since the epoch in an int64, the zone's offset applied): `1970-01-01T00:00:00Z` to `2262-04-11T23:47:16.854775807Z` |
+| `getIpValidator` | String that `inet_pton` accepts as IPv4 or IPv6 (whole string; no embedded NUL), or an IPv6 address with no dots followed by `%` and a non-empty zone (the zone is not otherwise checked, as in the index mapping; no zone on IPv4 or on an IPv4-embedded address). The `ip` parser used in decoders still rejects a zone id |
 | `getBinaryValidator` | String that is entirely Base64 (padding allowed, nothing after it) |
 | `getObjectValidator` | `json.isObject()` |
 | `getGeoValidator` | `GEO_POINT`: `{"lat":…,"lon":…}`, GeoJSON `Point`, `"lat,lon"`, WKT `POINT(lon lat)`, geohash (1–12 chars), `[lon, lat]`, or an array of these; latitude ±90, longitude ±180. Not wrapped in `asArray()` (`skipArrayWrap`) |

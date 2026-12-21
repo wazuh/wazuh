@@ -444,8 +444,8 @@ Defined in `schemf/src/valueValidators.hpp`, each validator checks the concrete 
 | `getDoubleValidator()` | `value.isDouble()` |
 | `getStringValidator()` | `value.isString()` (every string type without a stricter validator) |
 | `getDateValidator()` | Is string in the exact form `YYYY-MM-DDTHH:MM:SS[.fraction]Z` (two-digit fields, 1-9 fraction digits, zone `Z` or `Zulu` and nothing after it) that is a real calendar date and time (month 1-12, valid day of month, hour < 24, minute < 60, second < 60) |
-| `getDateNanosValidator()` | `getDateValidator()` plus the range a `date_nanos` mapping can store (nanoseconds since the epoch in an int64): `1970-01-01T00:00:00Z` to `2262-04-11T23:47:16.854775807Z` |
-| `getIpValidator()` | Is string that `inet_pton` accepts as IPv4 or IPv6 (whole string; no embedded NUL, no zone id) |
+| `getDateNanosValidator()` | `getDateValidator()` plus the range a `date_nanos` mapping can store (nanoseconds since the epoch in an int64, the zone's offset applied): `1970-01-01T00:00:00Z` to `2262-04-11T23:47:16.854775807Z` |
+| `getIpValidator()` | Is string that `inet_pton` accepts as IPv4 or IPv6 (whole string; no embedded NUL), or an IPv6 address with no dots followed by `%` and a non-empty zone (zone not otherwise checked; none on IPv4 or an IPv4-embedded address). The `ip` parser still rejects a zone id |
 | `getBinaryValidator()` | Is string that is entirely Base64 (padding allowed, nothing after it) |
 | `getObjectValidator()` | `value.isObject()` |
 | `getGeoValidator()` | `{"lat":n,"lon":n}` or GeoJSON Point object; `"lat,lon"`, WKT `POINT(lon lat)` or geohash string; `[lon, lat]` or an array of geo points |
