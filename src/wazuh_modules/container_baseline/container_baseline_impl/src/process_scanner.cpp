@@ -5,6 +5,11 @@
 #include <time.h>
 #include <unistd.h>
 
+// The CentOS 6 agent builder's glibc headers lack it; the value is the kernel's.
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME 7
+#endif
+
 #include <atomic>
 #include <fstream>
 #include <optional>
