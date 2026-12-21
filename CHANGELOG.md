@@ -44,6 +44,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42474](https://github.com/wazuh/wazuh/issues/42474) | Fixed Linux process inventory names taken from argv[0], which named scripts, coreutils tools and retitled processes after their interpreter, `coreutils` or part of their title. |
 
 ## Prior versions
 
