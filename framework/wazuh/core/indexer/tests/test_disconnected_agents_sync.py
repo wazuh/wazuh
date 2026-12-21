@@ -186,6 +186,35 @@ async def test_get_disconnected_agents_filter_by_time_filters_by_time(
 
 
 @pytest.mark.asyncio
+@patch("wazuh.core.indexer.disconnected_agents.WazuhDBQueryAgents")
+@patch("wazuh.core.indexer.disconnected_agents.core_utils.get_utc_now")
+async def test_get_disconnected_agents_filter_by_time_reads_all_agents(
+    mock_now, mock_query, task
+):
+    """
+    Check that the query is not capped at the default page size of 500 agents.
+    """
+    now = datetime.now(timezone.utc)
+    mock_now.return_value = now
+
+    agents = [
+        make_agent(agent_id=f"{i:03d}", last_keepalive=now - timedelta(seconds=700))
+        for i in range(1, 511)
+    ]
+
+    db = MagicMock()
+    db.run.return_value = {"items": agents}
+    mock_query.return_value.__enter__.return_value = db
+
+    result = await task._get_disconnected_agents_filter_by_time()
+
+    assert mock_query.call_args.kwargs["limit"] is None
+    assert mock_query.call_args.kwargs["query"] == "status!=active"
+    assert len(result) == 510
+    assert result[-1]["id"] == "510"
+
+
+@pytest.mark.asyncio
 @patch(
     "wazuh.core.indexer.disconnected_agents.WazuhDBQueryAgents",
     side_effect=Exception("DB error"),
