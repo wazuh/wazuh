@@ -45,16 +45,15 @@ namespace
         return c == L' ' || c == L'\t';
     }
 
-    bool isAbsolutePath(const std::wstring& path)
+    bool isDrivePath(const std::wstring& path)
     {
-        const bool drive = path.size() > 2 && std::iswalpha(path[0]) && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');
-        return drive || (path.size() > 1 && path[0] == L'\\' && path[1] == L'\\');
+        return path.size() > 2 && std::iswalpha(path[0]) && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');
     }
 
     // The end of the first blank-delimited prefix of an unquoted command line that names a file,
     // ".exe" appended when its last component has no extension, as CreateProcess resolves it.
-    // Only absolute prefixes are probed: a relative one would be resolved against the agent's own
-    // directory. npos if none exists.
+    // Only paths on a drive letter are probed: a relative one would be resolved against the agent's
+    // own directory, and a UNC one would reach the network on every scan. npos if none exists.
     size_t findExistingModule(const std::wstring& commandLine,
                               size_t start,
                               const std::function<bool(const std::wstring&)>& isFile)
@@ -71,7 +70,7 @@ namespace
 
             const auto candidate = commandLine.substr(start, end - start);
 
-            if (!isAbsolutePath(candidate))
+            if (!isDrivePath(candidate))
             {
                 return std::wstring::npos;
             }
@@ -346,7 +345,7 @@ bool ServicesProvider::getService(SC_HANDLE scmHandle, const ENUM_SERVICE_STATUS
     splitImagePath(m_servicesHelper->expandEnvStringW(imagePath).value_or(imagePath), executable, argv,
                    [this](const std::wstring & path)
     {
-        return m_servicesHelper->isFile(path);
+        return m_servicesHelper->isLocalFile(path);
     });
 
     item["executable"] = Utils::EncodingWindowsHelper::wstringToStringUTF8(executable);

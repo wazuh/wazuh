@@ -92,8 +92,14 @@ std::optional<std::wstring> ServicesHelper::readServiceDllFromParameters(const s
     return buffer;
 }
 
-bool ServicesHelper::isFile(const std::wstring& path)
+bool ServicesHelper::isLocalFile(const std::wstring& path)
 {
+    // A mapped network drive would reach the network on every scan.
+    if (path.size() > 2 && path[1] == L':' && GetDriveTypeW(path.substr(0, 3).c_str()) == DRIVE_REMOTE)
+    {
+        return false;
+    }
+
     const DWORD attributes = GetFileAttributesW(path.c_str());
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }

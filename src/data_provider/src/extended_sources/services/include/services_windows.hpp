@@ -46,9 +46,9 @@ class ServicesProvider
         /// @brief Splits a service command line into its executable and its arguments.
         /// @param commandLine The command line, environment variables expanded.
         /// @param executable Receives the executable. Unquoted, it ends, as CreateProcess resolves
-        /// it, at the first blank-delimited absolute prefix that names a file (".exe" appended when
-        /// it has no extension). If none does, at the first ".exe" or ".sys" followed by a blank;
-        /// otherwise at the first blank.
+        /// it, at the first blank-delimited prefix on a drive letter that names a file (".exe"
+        /// appended when it has no extension). If none does, at the first ".exe" or ".sys" followed
+        /// by a blank; otherwise at the first blank.
         /// @param argv Receives the command line, argv[0] included, the arguments split as the C
         /// runtime splits them.
         /// @param isFile Tells whether a path names a file. Empty: no prefix is probed.

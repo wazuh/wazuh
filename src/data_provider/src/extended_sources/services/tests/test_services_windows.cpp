@@ -31,7 +31,7 @@ class MockServicesHelper : public IServicesHelper
     public:
         MOCK_METHOD(std::optional<std::wstring>, readServiceDllFromParameters, (const std::wstring& serviceName), (override));
         MOCK_METHOD(std::optional<std::wstring>, expandEnvStringW, (const std::wstring& str), (override));
-        MOCK_METHOD(bool, isFile, (const std::wstring& path), (override));
+        MOCK_METHOD(bool, isLocalFile, (const std::wstring& path), (override));
 };
 
 class MockWinSvcWrapper : public IWinSvcWrapper
@@ -214,7 +214,7 @@ TEST_F(ServicesProviderTest, Collect_Success)
     EXPECT_CALL(*mockServicesHelper, expandEnvStringW(Eq(L"C:\\Path\\A.exe")))
     .WillOnce(Return(std::nullopt));
     // The command line is resolved against the disk, as CreateProcess does.
-    EXPECT_CALL(*mockServicesHelper, isFile(Eq(L"C:\\Path\\A.exe")))
+    EXPECT_CALL(*mockServicesHelper, isLocalFile(Eq(L"C:\\Path\\A.exe")))
     .WillOnce(Return(true));
     EXPECT_CALL(*mockServicesHelper, readServiceDllFromParameters(Eq(L"ServiceA")))
     .WillOnce(Return(std::make_optional(L"C:\\Path\\ModuleA.dll")));
@@ -244,7 +244,7 @@ TEST_F(ServicesProviderTest, Collect_Success)
     .WillOnce(DoAll(SetArgPointee<4>(0), Return(FALSE))); // No description for B
     EXPECT_CALL(*mockServicesHelper, expandEnvStringW(Eq(L"C:\\Path\\B.exe")))
     .WillOnce(Return(std::nullopt));
-    EXPECT_CALL(*mockServicesHelper, isFile(Eq(L"C:\\Path\\B.exe")))
+    EXPECT_CALL(*mockServicesHelper, isLocalFile(Eq(L"C:\\Path\\B.exe")))
     .WillOnce(Return(true));
     EXPECT_CALL(*mockServicesHelper, readServiceDllFromParameters(Eq(L"ServiceB")))
     .WillOnce(Return(std::nullopt)); // No module path for B
@@ -435,7 +435,7 @@ TEST(ServicesProviderImagePathTest, SplitsAnUnquotedCommandLineWhereTheModuleExi
     const std::set<std::wstring> files
     {
         LR"(C:\Windows\system32\cmd.exe)", LR"(C:\tools\daemon.exe)", LR"(C:\Program Files\App\app.exe)",
-        LR"(C:\Program Files\Other\run.exe)", LR"(\\srv\share\svc.exe)"
+        LR"(C:\Program Files\Other\run.exe)", LR"(\\srv\share\daemon.exe)"
     };
     std::vector<std::wstring> probed;
     const auto isFile = [&files, &probed](const std::wstring & path)
@@ -460,14 +460,18 @@ TEST(ServicesProviderImagePathTest, SplitsAnUnquotedCommandLineWhereTheModuleExi
             LR"(C:\Program Files\Other\run.exe -a)", LR"(C:\Program Files\Other\run.exe)",
             {LR"(C:\Program Files\Other\run.exe)", L"-a"}
         },
-        {LR"(\\srv\share\svc.exe -x)", LR"(\\srv\share\svc.exe)", {LR"(\\srv\share\svc.exe)", L"-x"}},
         // Nothing on disk: the extension heuristic.
         {
             LR"(C:\gone\daemon --child helper.exe)", LR"(C:\gone\daemon --child helper.exe)",
             {LR"(C:\gone\daemon --child helper.exe)"}
         },
         // A relative module is not probed: it would be resolved against the agent's directory.
-        {LR"(svc.exe -k x)", L"svc.exe", {L"svc.exe", L"-k", L"x"}}
+        {LR"(svc.exe -k x)", L"svc.exe", {L"svc.exe", L"-k", L"x"}},
+        // Nor a UNC one, which would reach the network on every scan: the extension heuristic.
+        {
+            LR"(\\srv\share\daemon --child helper.exe)", LR"(\\srv\share\daemon --child helper.exe)",
+            {LR"(\\srv\share\daemon --child helper.exe)"}
+        }
     };
 
     for (const auto& [commandLine, expectedExecutable, expectedArgv] : cases)
@@ -498,6 +502,12 @@ TEST(ServicesProviderImagePathTest, SplitsAnUnquotedCommandLineWhereTheModuleExi
     std::vector<std::wstring> argv;
     ServicesProvider::splitImagePath(LR"("C:\Program Files\App\app.exe" -run)", executable, argv, isFile);
     EXPECT_EQ(executable, LR"(C:\Program Files\App\app.exe)");
+    EXPECT_TRUE(probed.empty());
+
+    // A UNC path never reaches the disk probe, even for a file that exists.
+    probed.clear();
+    ServicesProvider::splitImagePath(LR"(\\srv\share\daemon.exe -x)", executable, argv, isFile);
+    EXPECT_EQ(executable, LR"(\\srv\share\daemon.exe)");
     EXPECT_TRUE(probed.empty());
 
     // The prefixes, in the order CreateProcess tries them.
