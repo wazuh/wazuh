@@ -325,7 +325,9 @@ Two credentials `/enroll` can carry take their own route through `local_dispatch
 - **A re-enrollment** (`reenroll = {kid, bearer}`, `local_reenroll()`): the row's `reenroll_secret` is
   fetched from wazuh-db *before* `mutex_keys` (invariant 2), `w_reenroll_verify()` judges the bearer
   (`9026`/`9027`/`9028`), and under the lock `OS_DeleteKey(purge = 1)` + `OS_AddNewAgent()` with the
-  same id rotate the entry; `add_rotate()` queues it and the writer runs `wdb_set_agent_credentials()`
+  same id rotate the entry. A read that fails — `wdb_get_agent_info()` returning `NULL` because wazuh-db
+  answered an error or could not be reached — is `9001`, never `9026`: the agent discards its secret only
+  on `9026`, so that code is kept for a query that succeeded and found no row or no valid secret; `add_rotate()` queues it and the writer runs `wdb_set_agent_credentials()`
   — an UPDATE, not an insert. `add_remove()` never runs, so no purge is recorded (D12).
 
 The secret is drawn in `local_add()` before the key (`OS_NewReenrollSecret`), so a CSPRNG failure

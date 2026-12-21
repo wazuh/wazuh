@@ -749,6 +749,12 @@ static int response_error(cJSON *response) {
     return error->valueint;
 }
 
+static const char *response_message(cJSON *response) {
+    cJSON *message = cJSON_GetObjectItem(response, "message");
+    assert_true(cJSON_IsString(message));
+    return message->valuestring;
+}
+
 static const char *data_string(cJSON *response, const char *key) {
     cJSON *item = cJSON_GetObjectItem(cJSON_GetObjectItem(response, "data"), key);
     assert_true(cJSON_IsString(item));
@@ -2069,11 +2075,82 @@ static void test_reenroll_unknown_agent_9026(void **state) {
     (void)state;
     EXPECT_LOG_DEBUG1();
     EXPECT_LOG_DEBUG2();
-    // No row at all: nothing to verify against, and the bearer is never looked at.
+    // No row at all: wazuh-db answers the query with an empty array. Nothing to verify against, and the
+    // bearer is never looked at.
     expect_value(__wrap_wdb_get_agent_info, id, 999);
-    will_return(__wrap_wdb_get_agent_info, NULL);
+    will_return(__wrap_wdb_get_agent_info, cJSON_CreateArray());
     cJSON *response = reenroll("999", "ghost-agent");
     assert_int_equal(response_error(response), 9026);
+    cJSON_Delete(response);
+}
+
+static void test_reenroll_wdb_error_9001(void **state) {
+    (void)state;
+    EXPECT_LOG_INFO();
+    EXPECT_LOG_DEBUG2();
+    char id[16];
+    char old_key[128];
+    char expected_log[OS_SIZE_256];
+    add_agent("wdb-error-agent", id, sizeof(id), old_key, sizeof(old_key));
+
+    // The query fails (wazuh-db answered an error or could not be reached): a failure of this manager, not a
+    // verdict on the agent. 9026 would make the agent discard a valid secret; 9001 lets it retry with it, and
+    // the bearer is never looked at.
+    snprintf(expected_log, sizeof(expected_log),
+             "Re-enrollment of agent '%s' failed: its record could not be read from wazuh-db. Nothing was "
+             "rotated; the agent keeps its credentials and may retry.", id);
+    expect_string(__wrap__merror, formatted_msg, expected_log);
+    expect_value(__wrap_wdb_get_agent_info, id, atoi(id));
+    will_return(__wrap_wdb_get_agent_info, NULL);
+
+    cJSON *failed = reenroll(id, "wdb-error-agent");
+    assert_int_equal(response_error(failed), 9001);
+    assert_string_equal(response_message(failed), "Internal error");
+    cJSON_Delete(failed);
+
+    // Nothing rotated: the keystore entry still holds the key the agent already has, and no rotation was
+    // queued behind the agent's enrollment.
+    int index = OS_IsAllowedID(&keys, id);
+    assert_true(index >= 0);
+    assert_string_equal(keys.keyentries[index]->raw_key, old_key);
+    struct keynode *node = find_node(queue_insert, id);
+    assert_non_null(node);
+    assert_string_equal(node->raw_key, old_key);
+    assert_null(find_node(node->next, id));
+
+    // And the reservation was released: once wazuh-db answers again, the same secret
+    // re-enrolls at once instead of meeting 9030.
+    expect_value(__wrap_wdb_get_agent_info, id, atoi(id));
+    will_return(__wrap_wdb_get_agent_info, agent_row(atoi(id), REENROLL_SECRET));
+    expect_verify(id, REENROLL_SECRET, W_REENROLL_OK);
+    expect_any(__wrap_OS_IsValidIP, ip_address);
+    expect_any(__wrap_OS_IsValidIP, final_ip);
+    will_return(__wrap_OS_IsValidIP, -1);
+
+    cJSON *accepted = reenroll(id, "wdb-error-agent");
+    assert_int_equal(response_error(accepted), 0);
+    cJSON_Delete(accepted);
+}
+
+static void test_reenroll_wdb_error_during_shutdown_logs_debug(void **state) {
+    (void)state;
+    EXPECT_LOG_DEBUG2();
+    char expected_log[OS_SIZE_256];
+
+    // The same failure while the daemon stops is wazuh-db closing under the request, as wdbc_fail() treats the
+    // read itself: debug, not error. The answer does not change.
+    snprintf(expected_log, sizeof(expected_log),
+             "Re-enrollment of agent '%s' failed: its record could not be read from wazuh-db. Nothing was "
+             "rotated; the agent keeps its credentials and may retry.", "043");
+    expect_string(__wrap__mdebug1, formatted_msg, expected_log);
+    expect_value(__wrap_wdb_get_agent_info, id, 43);
+    will_return(__wrap_wdb_get_agent_info, NULL);
+
+    w_shutdown_requested_set(true);
+    cJSON *response = reenroll("043", "stopping-agent");
+    w_shutdown_requested_set(false);
+    assert_int_equal(response_error(response), 9001);
+    assert_string_equal(response_message(response), "Internal error");
     cJSON_Delete(response);
 }
 
@@ -2086,6 +2163,35 @@ static void test_reenroll_without_secret_9026(void **state) {
     expect_value(__wrap_wdb_get_agent_info, id, 42);
     will_return(__wrap_wdb_get_agent_info, agent_row(42, NULL));
     cJSON *response = reenroll("042", "legacy-agent");
+    assert_int_equal(response_error(response), 9026);
+    cJSON_Delete(response);
+}
+
+static void test_reenroll_with_invalid_stored_secret_9026(void **state) {
+    (void)state;
+    EXPECT_LOG_DEBUG1();
+    EXPECT_LOG_DEBUG2();
+    // A row whose reenroll_secret is not a usable secret answers like a row without one, and the bearer is
+    // never verified against it (no w_reenroll_verify() expectation is set).
+    const char *const invalid[] = {
+        "",
+        "abc123",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        expect_value(__wrap_wdb_get_agent_info, id, 44);
+        will_return(__wrap_wdb_get_agent_info, agent_row(44, invalid[i]));
+        cJSON *response = reenroll("044", "bad-secret-agent");
+        assert_int_equal(response_error(response), 9026);
+        cJSON_Delete(response);
+    }
+
+    // Not a string at all.
+    cJSON *rows = agent_row(44, NULL);
+    cJSON_AddNumberToObject(rows->child, "reenroll_secret", 12345);
+    expect_value(__wrap_wdb_get_agent_info, id, 44);
+    will_return(__wrap_wdb_get_agent_info, rows);
+    cJSON *response = reenroll("044", "bad-secret-agent");
     assert_int_equal(response_error(response), 9026);
     cJSON_Delete(response);
 }
@@ -3439,7 +3545,10 @@ int main(void) {
         cmocka_unit_test(test_local_add_refuses_a_negated_ip),
         cmocka_unit_test(test_add_on_worker_refuses_a_negated_ip),
         cmocka_unit_test(test_reenroll_unknown_agent_9026),
+        cmocka_unit_test(test_reenroll_wdb_error_9001),
+        cmocka_unit_test(test_reenroll_wdb_error_during_shutdown_logs_debug),
         cmocka_unit_test(test_reenroll_without_secret_9026),
+        cmocka_unit_test(test_reenroll_with_invalid_stored_secret_9026),
         cmocka_unit_test(test_reenroll_invalid_bearer_9027),
         cmocka_unit_test(test_reenroll_stale_9028),
         cmocka_unit_test(test_reenroll_rotates_key_and_secret_keeping_the_id),
