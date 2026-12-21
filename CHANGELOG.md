@@ -30,6 +30,7 @@
 | [#40020](https://github.com/wazuh/wazuh/issues/40020) | Fixed the engine raising an unhandled error on an event whose key-value data has a key with a `~` not followed by `0` or `1` (`a~2=1`): the `kv` parser and the `parse_kv` helper built an invalid JSON Pointer from it. Such a key now fails the parse like any other invalid input, and a `dsv` or `csv` output name with that escape is refused when the asset is built. |
 | [#40437](https://github.com/wazuh/wazuh/issues/40437) | Fixed the default runtime group of the manager's C code: outside an agent build it is now `wazuh-manager` instead of the agent's `wazuh`, a group that does not exist on a manager, so a log file recreated by a daemon running as root is never left unwritable for the daemons. |
 | [#38916](https://github.com/wazuh/wazuh/issues/38916) | The initial vulnerability-feed download resumes from the last durable cursor after a failed request or a manager restart instead of starting again from the first document, and logs the reason of every failed attempt. |
+| [#39945](https://github.com/wazuh/wazuh/issues/39945) | Fixed `libremoted_module.so` exporting the symbols of its bundled asio library: they are now local to the module, so another library loaded into `wazuh-manager-remoted` cannot bind to the module's asio state. |
 
 ### Agent
 
