@@ -64,7 +64,7 @@ rows have no Syscollector equivalent.
 | **Ports** | `listening_ports` | &lt; 4.14 | All platforms. |
 | **Users** | `users`, `logged_in_users`, `user_groups` | 4.14 | All platforms (one document per user consolidates all sources). Linux also adds `shadow` (password policy) and `sudoers`. macOS also adds `sudoers`; password metadata and `is_hidden`/`created`/auth-failure fields come from Directory Services via `users`. Windows does not have `shadow` or `sudoers`; adds `user_type` (account type) and `uuid` (SID). |
 | **Groups** | `groups`, `user_groups` | 4.14 | All platforms. `user_groups` is resolved to a `group.users` member list (not a separate document). Linux: no `description` or `uuid` (not available in `/etc/group`). Windows: adds `description` and `uuid` (Windows SID). macOS: adds `description`, `uuid`, and `is_hidden` from Directory Services. |
-| **Services** | `systemd_units` (Linux), `services` (Windows), `launchd` (macOS) | 4.14 | Platform-specific source. On Linux the systemd D-Bus API is used; additional fields `enabled`, `following`, `object_path`, and `target.*` have no OSquery equivalent. On macOS the launchd plist reader adds `restart`, `frequency`, `starts_on_*`, and log file paths. |
+| **Services** | `systemd_units` (Linux), `services` (Windows), `launchd` (macOS) | 4.14 | Platform-specific source. On Linux the systemd D-Bus API is used; additional fields `enabled`, `following`, and `object_path` have no OSquery equivalent. On macOS the launchd plist reader adds `restart`, `frequency`, `starts_on_*`, and log file paths. |
 | **Browser Extensions** | `chrome_extensions`, `firefox_addons` | 4.14 | Chrome/Chromium and Firefox on all platforms. Windows also collects `ie_extensions` (IE/Edge legacy). macOS also collects `safari_extensions`. Safari is not available on Linux or Windows. Syscollector also reads the other Chromium-based browsers; see [the per-platform list](../../ref/modules/syscollector/configuration.md#browser_extensions). |
 | **Disks & Devices** | `disk_info`, `memory_devices`, `pci_devices`, `usb_devices` | Not covered | |
 | **Kernel Modules** | `kernel_modules`, `drivers`, `kernel_extensions` | Not covered | |
@@ -851,7 +851,8 @@ SELECT id, description, sub_state, load_state, active_state, unit_file_state,
 > on Linux, fill `service.target.*` with the systemd job of the unit, and report the Windows
 > `ServiceDll` as `service.address`, as in the 5.x example below. From 5.1.0 the systemd job is not
 > reported, and `service.frequency`, `service.starts.on_mount` and `service.inetd_compatibility` are
-> `null` outside macOS.
+> `null` outside macOS. On macOS, `process.working_directory` and `process.root_directory` are reported
+> from 5.1.0, and `service.frequency` is `null` for a job without `StartInterval`.
 
 
 **Example alert 4.x:**

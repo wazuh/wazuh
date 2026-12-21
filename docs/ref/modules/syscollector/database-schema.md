@@ -394,9 +394,11 @@ CREATE TABLE dbsync_services (
 - Composite primary key: `(service_id, file_path)`
 - Comprehensive service configuration and runtime information
 - `process_pid` is volatile: it is left out of `checksum`, so a restarted service updates its row without reporting a change
-- Integer columns a platform does not have hold `-1` (`0` for `service_frequency` and `service_target_ephemeral_id`), reported as `null`
+- Integer columns a platform does not have hold `-1` (`0` for `service_frequency` and `service_target_ephemeral_id`, and a value below the signed 32-bit range for `service_exit_code` and `service_win32_exit_code`, whose Windows DWORD is stored as a signed 32-bit integer), reported as `null`
 
-`file_path` holds, on Linux, the file the unit was generated from or the unit file, and on Windows the service's `ServiceDll`. Earlier agents stored a different value there, so an upgraded agent stores every service under a new key on its first scan. That first scan of the services table is not reported, even with `notify_first_scan` set to `yes` (`UPGRADE_SQL_STATEMENTS` marks its scan baseline as rewritten, `-1`); the state documents are still replaced. A services table without a baseline when the agent is upgraded (disabled, or never scanned to the end) keeps it unset, so its next scan is a first scan as usual.
+`file_path` holds, on Linux, the file the unit was generated from or the unit file, and on Windows the service's `ServiceDll`. Because it is part of the key, a service whose unit file or `ServiceDll` changes, for example after `systemctl edit --full`, is reported as deleted and then created under its new key, not as modified.
+
+Earlier agents stored a different value there for Linux units without a source file and for Windows services with a `ServiceDll`, so an upgraded agent stores those services under a new key on its first scan; macOS jobs, Linux units generated from a source file, and Windows services without a `ServiceDll` keep their key. That first scan of the services table is not reported, even with `notify_first_scan` set to `yes` (`UPGRADE_SQL_STATEMENTS` marks its scan baseline as rewritten, `-1`); the state documents are still replaced. A services table without a baseline when the agent is upgraded (disabled, or never scanned to the end) keeps it unset, so its next scan is a first scan as usual. A service installed, changed or removed between the last scan before the upgrade and that first scan updates the inventory, but raises no event.
 
 ---
 
