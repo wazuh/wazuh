@@ -61,6 +61,29 @@ stages:
       <<: *permission_denied
 
 ---
+test_name: GET /manager/version/check
+
+stages:
+
+  - name: Request available updates (Denied)
+    request: &version_check_request
+      verify: False
+      url: "{protocol:s}://{host:s}:{master_port:d}/manager/version/check"
+      method: GET
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response:
+      <<: *permission_denied
+
+  - name: Request available updates forcing the query (Denied)
+    request:
+      <<: *version_check_request
+      params:
+        force_query: "true"
+    response:
+      <<: *permission_denied
+
+---
 test_name: GET /manager/logs
 
 stages:
