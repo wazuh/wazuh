@@ -6501,6 +6501,212 @@ TEST_F(SyscollectorImpTest, colonJoinedMembersAreResentSplitAfterUpgrade)
     EXPECT_EQ(userEvents[0]["data"]["user"]["previous"]["groups"], R"(["root:adm:sudo"])"_json);
 }
 
+// Lowercase hex SHA-1 of a row's dump, the checksum formula of 5.0.x agents (size included).
+static std::string legacyRowChecksum(const nlohmann::json& row)
+{
+    const auto content {row.dump()};
+    Utils::HashData hash(Utils::HashType::Sha1);
+    hash.update(content.c_str(), content.size());
+
+    std::string hex;
+    char byteHex[3];
+
+    for (const auto byte : hash.hash())
+    {
+        std::snprintf(byteHex, sizeof(byteHex), "%02x", static_cast<unsigned int>(byte));
+        hex += byteHex;
+    }
+
+    return hex;
+}
+
+// A row stored by an older agent whose checksum was computed another way, but whose columns are
+// unchanged, must refresh its state document without a stateless event. A real change made while
+// the agent was down must still be reported.
+TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChangeEvent)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    const auto unchangedPackage = nlohmann::json::parse(
+                                      R"({"architecture":"amd64","category":"x11","name":"xserver-xorg","priority":"optional","size":4558446240,"source":"xorg","version_":"1:7.7+19ubuntu14","type":"deb","path":" "})");
+    const auto changedPackageBefore = nlohmann::json::parse(
+                                          R"({"architecture":"amd64","category":"web","name":"curl","priority":"optional","size":520192,"source":"curl","version_":"8.5.0-2ubuntu10","type":"deb","path":" "})");
+    auto changedPackageAfter = changedPackageBefore;
+    changedPackageAfter["priority"] = "important";
+    // Its size, a volatile column, also moved since the older agent's last scan.
+    const auto resizedPackageBefore = nlohmann::json::parse(
+                                          R"({"architecture":"amd64","category":"libs","name":"libc6","priority":"required","size":13592576,"source":"glibc","version_":"2.39-0ubuntu8","type":"deb","path":" "})");
+    auto resizedPackageAfter = resizedPackageBefore;
+    resizedPackageAfter["size"] = 13600768;
+
+    // Only read from the scan thread, and only switched while no instance is running.
+    bool upgraded{false};
+
+    EXPECT_CALL(*spInfoWrapper, packages(_)).WillRepeatedly(testing::Invoke(
+                                                                [&](std::function<void(nlohmann::json&)> callback)
+    {
+        auto first = unchangedPackage;
+        callback(first);
+        auto second = upgraded ? changedPackageAfter : changedPackageBefore;
+        callback(second);
+        auto third = upgraded ? resizedPackageAfter : resizedPackageBefore;
+        callback(third);
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(testing::Invoke(
+                                                             []()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_GROUPS_JSON);
+        // The fixture's nulls never match the stored row; providers send " " for missing values.
+        data[0]["group_description"] = " ";
+        data[0]["group_uuid"] = " ";
+        return data;
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, users()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, services()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).Times(0);
+
+    std::mutex eventsMutex;
+    std::map<std::string, std::vector<nlohmann::json>> stateful;
+    std::map<std::string, std::vector<nlohmann::json>> stateless;
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&eventsMutex, &stateful](const std::string&, Operation_t, const std::string & index, const std::string & data, uint64_t)
+        {
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateful[index].push_back(nlohmann::json::parse(data));
+        }
+    };
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&eventsMutex, &stateless](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateless[parsed.at("collector").get<std::string>()].push_back(parsed);
+        }
+    };
+
+    // One agent run on the on-disk database: a single scan (the interval is never reached), then
+    // stop once both scans have ended.
+    const auto runAgent
+    {
+        [&]()
+        {
+            std::mutex endedMutex;
+            std::condition_variable endedCv;
+            std::set<std::string> ended;
+            std::function<void(const modules_log_level_t, const std::string&)> logCallback
+            {
+                [&endedMutex, &endedCv, &ended](const modules_log_level_t, const std::string & log)
+                {
+                    if (log == "Ending packages scan" || log == "Ending groups scan")
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock{endedMutex};
+                            ended.insert(log);
+                        }
+                        endedCv.notify_all();
+                    }
+                }
+            };
+
+            std::thread t
+            {
+                [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &logCallback]()
+                {
+                    Syscollector::instance().init(spInfoWrapper,
+                                                  callbackDataDelta,
+                                                  callbackDataPersist,
+                                                  logCallback,
+                                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                                  "",
+                                                  "",
+                                                  3600, true, false, false, false, true, false, false, false, false, true, false, false, false, false);
+
+                    Syscollector::instance().start();
+                }
+            };
+
+            bool bothEnded {false};
+            {
+                std::unique_lock<std::mutex> lock{endedMutex};
+                bothEnded = endedCv.wait_for(lock, std::chrono::seconds(30), [&ended]()
+                {
+                    return ended.size() == 2;
+                });
+            }
+
+            Syscollector::instance().destroy();
+
+            if (t.joinable())
+            {
+                t.join();
+            }
+
+            // The first destroy() can skip closing the database while a scan holds its mutex.
+            Syscollector::instance().destroy();
+
+            EXPECT_TRUE(bothEnded);
+        }
+    };
+
+    runAgent();
+
+    // What a 5.0.x agent left on disk: the same columns under a checksum computed another way.
+    const auto unchangedLegacyChecksum {legacyRowChecksum(unchangedPackage)};
+    {
+        sqlite3* db {nullptr};
+        ASSERT_EQ(SQLITE_OK, sqlite3_open_v2(SYSCOLLECTOR_TEST_DB_PATH, &db, SQLITE_OPEN_READWRITE, nullptr));
+        execSql(db, "UPDATE dbsync_packages SET checksum = '" + unchangedLegacyChecksum + "' WHERE name = 'xserver-xorg';");
+        execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(changedPackageBefore) + "' WHERE name = 'curl';");
+        execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(resizedPackageBefore) + "' WHERE name = 'libc6';");
+        execSql(db, "UPDATE dbsync_groups SET checksum = 'checksum-computed-by-an-older-agent';");
+        sqlite3_close(db);
+    }
+
+    upgraded = true;
+    runAgent();
+
+    // Every row is refreshed in the state document, so it carries the checksum the agent now computes.
+    const auto& packageDocs = stateful["wazuh-states-inventory-packages"];
+    ASSERT_EQ(packageDocs.size(), 6u);
+    const auto unchangedDoc {std::find_if(packageDocs.begin() + 3, packageDocs.end(), [](const nlohmann::json & doc)
+    {
+        return doc["package"]["name"] == "xserver-xorg";
+    })};
+    ASSERT_NE(unchangedDoc, packageDocs.end());
+    EXPECT_NE((*unchangedDoc)["checksum"]["hash"]["sha1"], unchangedLegacyChecksum);
+    ASSERT_EQ(stateful["wazuh-states-inventory-groups"].size(), 2u);
+
+    // notifyOnFirstScan is disabled, so the first run reports nothing. After the restart only the
+    // real change is reported; the rows whose checksum alone differs are not.
+    EXPECT_TRUE(stateless["dbsync_groups"].empty());
+    const auto& packageEvents = stateless["dbsync_packages"];
+    ASSERT_EQ(packageEvents.size(), 1u);
+    EXPECT_EQ(packageEvents[0]["data"]["event"]["type"], "modified");
+    EXPECT_EQ(packageEvents[0]["data"]["package"]["name"], "curl");
+    EXPECT_EQ(packageEvents[0]["data"]["event"]["changed_fields"], R"(["package.priority"])"_json);
+    EXPECT_EQ(packageEvents[0]["data"]["package"]["previous"]["priority"], "optional");
+
+    // The stored checksums are now the current ones, so a further scan finds nothing to refresh or report.
+    runAgent();
+    EXPECT_EQ(stateful["wazuh-states-inventory-packages"].size(), 6u);
+    EXPECT_EQ(stateful["wazuh-states-inventory-groups"].size(), 2u);
+    EXPECT_EQ(stateless["dbsync_packages"].size(), 1u);
+    EXPECT_TRUE(stateless["dbsync_groups"].empty());
+}
+
 // Windows reports interface_mtu as 4294967295 (UINT32_MAX) when the MTU is not available;
 // this correction must discard that placeholder and report interface.mtu as null.
 TEST_F(SyscollectorImpTest, schemaValidationDiscardsInvalidMtuValueOnWindows)
