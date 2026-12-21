@@ -49,6 +49,7 @@
 | [#41268](https://github.com/wazuh/wazuh/pull/41268) | Fixed the Server API leaving the security headers out of the responses the HTTP server writes on its own, such as the `400` to a request whose headers cannot be parsed: every final response now carries them. |
 | [#41178](https://github.com/wazuh/wazuh/issues/41178) | Fixed the engine keeping memory it no longer needed after an IoC synchronization: all IoC stores now share one block cache (new internal option `analysisd.ioc_kvdb_block_cache_bytes`, 64 MiB by default, `0` disables it) that a load does not fill, and the engine turns on jemalloc's background purge threads so freed memory goes back to the system. |
 | [#41452](https://github.com/wazuh/wazuh/issues/41452) | Fixed vulnerability alerts never being sent for the findings of a scan whose bulk the indexer stored only in part (rejected items, a failed chunk of a split bulk, or a later flush failing): the alerts of the documents the indexer confirmed are now sent. |
+| [#41990](https://github.com/wazuh/wazuh/issues/41990) | Fixed a lock-order inversion in the wazuh-db client the vulnerability scanner uses (`SocketDBWrapper`): a query held its response lock while sending, and the socket's reader thread holds the socket lock while it delivers a response, so the two took the same locks in opposite order and ThreadSanitizer reported a potential deadlock. A query now sends without holding the response lock. Queries are still sent one at a time and their results do not change. |
 
 ### Agent
 
