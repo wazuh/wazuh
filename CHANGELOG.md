@@ -28,6 +28,7 @@
 | [#40190](https://github.com/wazuh/wazuh/issues/40190) | Fixed the engine dropping `date` and `ip` values that the index mapping stores: a date with a numeric UTC offset (`2024-01-01T00:00:00+02:00`) or without a time (`2024-01-01`), and an IPv6 address with a zone id (`fe80::1%eth0`), left the field unset. Both are now accepted; the `ip` parser used in decoders still rejects a zone id. |
 | [#40436](https://github.com/wazuh/wazuh/issues/40436) | Fixed `wazuh-manager-control enable debug` not reaching the engine: `wazuh-manager-analysisd` was started without the debug option the other daemons receive, so it kept its log level after the restart. |
 | [#40020](https://github.com/wazuh/wazuh/issues/40020) | Fixed the engine raising an unhandled error on an event whose key-value data has a key with a `~` not followed by `0` or `1` (`a~2=1`): the `kv` parser and the `parse_kv` helper built an invalid JSON Pointer from it. Such a key now fails the parse like any other invalid input, and a `dsv` or `csv` output name with that escape is refused when the asset is built. |
+| [#40437](https://github.com/wazuh/wazuh/issues/40437) | Fixed the default runtime group of the manager's C code: outside an agent build it is now `wazuh-manager` instead of the agent's `wazuh`, a group that does not exist on a manager, so a log file recreated by a daemon running as root is never left unwritable for the daemons. |
 
 ### Agent
 
