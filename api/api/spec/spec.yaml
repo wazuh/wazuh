@@ -554,15 +554,18 @@ components:
         remediation:
           type: string
         dapi_errors:
-          type: object
-          additionalProperties:
-            type: object
-            properties:
-              error:
-                type: string
-              logfile:
-                type: string
-                format: path
+          $ref: '#/components/schemas/DapiErrors'
+
+    DapiErrors:
+      type: object
+      additionalProperties:
+        type: object
+        properties:
+          error:
+            type: string
+          logfile:
+            type: string
+            format: path
 
     RequestError:
       type: object
