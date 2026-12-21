@@ -45,6 +45,7 @@ namespace invsync::metrics
     constexpr auto INDEXER_CONFLICT_EXHAUSTED {"sync.indexer.conflict.exhausted"};
     constexpr auto BULK_FLUSH_FAILURES_PREFIX {"sync.bulk.flush.failures."}; ///< + documents/exhausted/other
     constexpr auto BULK_SESSIONS_FAILED {"sync.bulk.sessions.failed"};
+    constexpr auto BULK_SESSIONS_RETRIED {"sync.bulk.sessions.retried"};
 
     // -- session application ----------------------------------------------------------------
     constexpr auto DOCS_INDEXED {"sync.docs.indexed"};

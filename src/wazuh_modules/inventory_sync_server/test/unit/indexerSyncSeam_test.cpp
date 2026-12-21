@@ -155,11 +155,20 @@ namespace
             return std::unique_lock<std::mutex> {m_mutex};
         }
 
-        void bulkIndex(std::string_view, std::string_view, std::string_view) {}
+        void bulkIndex(std::string_view, std::string_view, std::string_view)
+        {
+            run();
+        }
 
-        void bulkIndex(std::string_view, std::string_view, std::string_view, std::string_view) {}
+        void bulkIndex(std::string_view, std::string_view, std::string_view, std::string_view)
+        {
+            run();
+        }
 
-        void bulkDelete(std::string_view, std::string_view) {}
+        void bulkDelete(std::string_view, std::string_view)
+        {
+            run();
+        }
 
         void deleteByQuery(const std::string&, const std::string&, const std::string&) {}
 
@@ -328,6 +337,19 @@ TEST(IndexerConnectorSyncAdapterTest, WriteFailuresKeepTheirCategoryCause)
         const auto updateCause = causeOfFailure([&] { seam.executeUpdateByQuery({"idx"}, QUERY); });
         ASSERT_TRUE(updateCause.has_value());
         EXPECT_EQ(row.expected, *updateCause) << "executeUpdateByQuery";
+
+        // Staging flushes when the connector's buffer is full, so it fails like a flush does.
+        const auto indexCause = causeOfFailure([&] { seam.bulkIndex("id", "idx", "{}"); });
+        ASSERT_TRUE(indexCause.has_value());
+        EXPECT_EQ(row.expected, *indexCause) << "bulkIndex";
+
+        const auto versionedCause = causeOfFailure([&] { seam.bulkIndex("id", "idx", "{}", "1"); });
+        ASSERT_TRUE(versionedCause.has_value());
+        EXPECT_EQ(row.expected, *versionedCause) << "bulkIndex with a version";
+
+        const auto deleteCause = causeOfFailure([&] { seam.bulkDelete("id", "idx"); });
+        ASSERT_TRUE(deleteCause.has_value());
+        EXPECT_EQ(row.expected, *deleteCause) << "bulkDelete";
     }
 }
 
