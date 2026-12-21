@@ -94,8 +94,8 @@ TEST(ServiceRecordTest, SystemdUnitLeavesOutJobAndOtherPlatformsFields)
     EXPECT_EQ(item["service_frequency"], 0);
     EXPECT_EQ(item["service_starts_on_mount"], ServiceRecord::NOT_APPLICABLE);
     EXPECT_EQ(item["service_inetd_compatibility"], ServiceRecord::NOT_APPLICABLE);
-    EXPECT_EQ(item["service_exit_code"], ServiceRecord::NOT_APPLICABLE);
-    EXPECT_EQ(item["service_win32_exit_code"], ServiceRecord::NOT_APPLICABLE);
+    EXPECT_EQ(item["service_exit_code"], ServiceRecord::NOT_APPLICABLE_EXIT_CODE);
+    EXPECT_EQ(item["service_win32_exit_code"], ServiceRecord::NOT_APPLICABLE_EXIT_CODE);
 }
 
 TEST(ServiceRecordTest, SystemdUnitPrefersTheFileItWasGeneratedFrom)
@@ -148,6 +148,21 @@ TEST(ServiceRecordTest, WindowsServiceFillsEveryColumn)
     EXPECT_EQ(item["service_inetd_compatibility"], ServiceRecord::NOT_APPLICABLE);
 }
 
+// A DWORD of 0x80000000 or more is kept as the 32-bit signed integer the index stores, not as a
+// value only a 64-bit field could hold, nor as the marker of a platform without exit codes.
+TEST(ServiceRecordTest, WindowsExitCodesKeepTheirHighBit)
+{
+    auto service = windowsService();
+    service["service_exit_code"] = 0x80070005u;
+    service["win32_exit_code"] = 0xFFFFFFFFu;
+
+    const auto item = ServiceRecord::fromWindowsService(service);
+
+    EXPECT_EQ(item["service_exit_code"], -2147024891);
+    EXPECT_EQ(item["service_win32_exit_code"], -1);
+    EXPECT_NE(item["service_win32_exit_code"], ServiceRecord::NOT_APPLICABLE_EXIT_CODE);
+}
+
 TEST(ServiceRecordTest, WindowsServiceWithoutServiceDllOrArguments)
 {
     auto svc = windowsService();
@@ -181,8 +196,8 @@ TEST(ServiceRecordTest, LaunchdJobFillsEveryColumn)
     EXPECT_EQ(item["service_starts_on_mount"], 1);
     EXPECT_EQ(item["service_inetd_compatibility"], 0);
     EXPECT_EQ(item["service_enabled"], "1");
-    EXPECT_EQ(item["service_exit_code"], ServiceRecord::NOT_APPLICABLE);
-    EXPECT_EQ(item["service_win32_exit_code"], ServiceRecord::NOT_APPLICABLE);
+    EXPECT_EQ(item["service_exit_code"], ServiceRecord::NOT_APPLICABLE_EXIT_CODE);
+    EXPECT_EQ(item["service_win32_exit_code"], ServiceRecord::NOT_APPLICABLE_EXIT_CODE);
 }
 
 TEST(ServiceRecordTest, LaunchdJobWithUnreadableValues)

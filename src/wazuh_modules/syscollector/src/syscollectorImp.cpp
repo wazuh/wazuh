@@ -17,6 +17,7 @@
 #include "defer.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <iostream>
 #include <stack>
 #include <set>
@@ -1584,7 +1585,9 @@ nlohmann::json Syscollector::ecsServicesData(const nlohmann::json& originalData,
     setJsonField(ret, originalData, "/service/address", "service_address", createFields);
     setJsonField(ret, originalData, "/service/description", "service_description", createFields);
     setJsonField(ret, originalData, "/service/enabled", "service_enabled", createFields);
-    setJsonNumberField(ret, originalData, "/service/exit_code", "service_exit_code", createFields, 0);
+    // Windows exit codes are DWORDs stored as 32-bit signed integers; a lower value marks a platform without them.
+    setJsonNumberField(ret, originalData, "/service/exit_code", "service_exit_code", createFields,
+                       std::numeric_limits<int32_t>::min());
     setJsonField(ret, originalData, "/service/following", "service_following", createFields);
     // A job without a start interval is not started periodically.
     setJsonNumberField(ret, originalData, "/service/frequency", "service_frequency", createFields, 1);
@@ -1608,7 +1611,8 @@ nlohmann::json Syscollector::ecsServicesData(const nlohmann::json& originalData,
                        NumberAs::String);
     setJsonField(ret, originalData, "/service/target/type", "service_target_type", createFields);
     setJsonField(ret, originalData, "/service/type", "service_type", createFields);
-    setJsonNumberField(ret, originalData, "/service/win32_exit_code", "service_win32_exit_code", createFields, 0);
+    setJsonNumberField(ret, originalData, "/service/win32_exit_code", "service_win32_exit_code", createFields,
+                       std::numeric_limits<int32_t>::min());
 
     return ret;
 }

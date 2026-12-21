@@ -12,6 +12,8 @@
 #define _SERVICE_RECORD_H
 
 #include <optional>
+#include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 #include "json.hpp"
@@ -23,6 +25,15 @@ namespace ServiceRecord
     // Integer value of a field the platform does not have. The table cannot hold NULL without
     // reporting false changes, so the document turns it into null.
     constexpr int NOT_APPLICABLE {-1};
+
+    // Exit codes are Windows DWORDs kept as the 32-bit signed integers the index stores, so every
+    // 32-bit value is a real code and the marker of a platform without them is outside that range.
+    constexpr int64_t NOT_APPLICABLE_EXIT_CODE {static_cast<int64_t>(std::numeric_limits<int32_t>::min()) - 1};
+
+    inline int32_t toExitCode(const nlohmann::json& item, const std::string& key)
+    {
+        return static_cast<int32_t>(item.value(key, static_cast<uint32_t>(0)));
+    }
 
     inline nlohmann::json firstNonEmpty(const nlohmann::json& item, const std::vector<std::string>& keys)
     {
@@ -55,12 +66,13 @@ namespace ServiceRecord
             }
         }
 
+        // No arguments is an unknown value, like the row's other strings; ProcessArgs::encode() gives "".
         if (args.empty())
         {
             return UNKNOWN_VALUE;
         }
 
-        // Same encoding as ProcessArgs::encode(), whose header clashes with the macOS ProcessArgs struct.
+        // A list is encoded as ProcessArgs::encode() does; its header clashes with the macOS ProcessArgs struct.
         return nlohmann::json(args).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     }
 
@@ -95,8 +107,8 @@ namespace ServiceRecord
         item["service_address"]                       = UNKNOWN_VALUE;
         item["log_file_path"]                         = UNKNOWN_VALUE;
         item["error_log_file_path"]                   = UNKNOWN_VALUE;
-        item["service_exit_code"]                     = NOT_APPLICABLE;
-        item["service_win32_exit_code"]               = NOT_APPLICABLE;
+        item["service_exit_code"]                     = NOT_APPLICABLE_EXIT_CODE;
+        item["service_win32_exit_code"]               = NOT_APPLICABLE_EXIT_CODE;
         item["service_following"]                     = svc.value("following",       UNKNOWN_VALUE);
         item["service_object_path"]                   = svc.value("object_path",     UNKNOWN_VALUE);
         // The job systemd is running on the unit changes with every job; it is not inventory.
@@ -138,8 +150,8 @@ namespace ServiceRecord
         item["service_address"]                       = UNKNOWN_VALUE;
         item["log_file_path"]                         = UNKNOWN_VALUE;
         item["error_log_file_path"]                   = UNKNOWN_VALUE;
-        item["service_exit_code"]                     = svc.value("service_exit_code", 0);
-        item["service_win32_exit_code"]               = svc.value("win32_exit_code",   0);
+        item["service_exit_code"]                     = toExitCode(svc, "service_exit_code");
+        item["service_win32_exit_code"]               = toExitCode(svc, "win32_exit_code");
         item["service_following"]                     = UNKNOWN_VALUE;
         item["service_object_path"]                   = UNKNOWN_VALUE;
         item["service_target_ephemeral_id"]           = 0;
@@ -233,8 +245,8 @@ namespace ServiceRecord
         item["service_address"]                       = UNKNOWN_VALUE;
         item["log_file_path"]                         = svc.value("stdout_path",       UNKNOWN_VALUE);
         item["error_log_file_path"]                   = svc.value("stderr_path",       UNKNOWN_VALUE);
-        item["service_exit_code"]                     = NOT_APPLICABLE;
-        item["service_win32_exit_code"]               = NOT_APPLICABLE;
+        item["service_exit_code"]                     = NOT_APPLICABLE_EXIT_CODE;
+        item["service_win32_exit_code"]               = NOT_APPLICABLE_EXIT_CODE;
         item["service_following"]                     = UNKNOWN_VALUE;
         item["service_object_path"]                   = UNKNOWN_VALUE;
         item["service_target_ephemeral_id"]           = 0;
