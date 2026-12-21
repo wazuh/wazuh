@@ -2300,9 +2300,16 @@ TEST_F(IndexerConnectorSyncTest, BulkIndexWithVersionHandling)
     // Verify version is included in the bulk data for doc1 using update with script
     EXPECT_THAT(capturedBulkData, ::testing::HasSubstr(R"("update")"));
     EXPECT_THAT(capturedBulkData, ::testing::HasSubstr(R"("doc_version":12345)"));
-    EXPECT_THAT(capturedBulkData, ::testing::HasSubstr(R"(state.document_version)"));
+    EXPECT_THAT(capturedBulkData, ::testing::HasSubstr(R"("scripted_upsert":true)"));
+    // Without an UnchangedDocument argument the script is the plain version guard: every admitted document is written,
+    // identical or not, and nothing compares the stored document with the sent one.
+    EXPECT_THAT(capturedBulkData,
+                ::testing::HasSubstr(
+                    R"("source":"if (ctx._source?.state?.document_version == null || )"
+                    R"(ctx._source.state.document_version <= params.doc_version) { ctx._source = params.doc } )"
+                    R"x(else { ctx.op = 'none' }","lang":"painless")x"));
+    EXPECT_THAT(capturedBulkData, ::testing::Not(::testing::HasSubstr("equals(")));
     // The update API only accepts 'none' as a no-op; 'noop' is skipped too but logs a WARN per document.
-    EXPECT_THAT(capturedBulkData, ::testing::HasSubstr(R"(ctx.op = 'none')"));
     EXPECT_THAT(capturedBulkData, ::testing::Not(::testing::HasSubstr("'noop'")));
 
     // Verify doc2 does not have version information
@@ -2311,6 +2318,79 @@ TEST_F(IndexerConnectorSyncTest, BulkIndexWithVersionHandling)
     std::size_t doc2_end = capturedBulkData.find('\n', doc2_pos);
     std::string doc2_metadata = capturedBulkData.substr(doc2_pos, doc2_end - doc2_pos);
     EXPECT_THAT(doc2_metadata, ::testing::Not(::testing::HasSubstr("version")));
+}
+
+// UnchangedDocument::Skip: the script also leaves an admitted document identical to the stored one untouched.
+// UnchangedDocument::Write is the plain version guard.
+TEST_F(IndexerConnectorSyncTest, BulkIndexChoosesWhatHappensToUnchangedDocuments)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    std::promise<void> processingCompletedPromise;
+    std::future<void> processingCompletedFuture = processingCompletedPromise.get_future();
+    std::string capturedBulkData;
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .Times(1)
+        .WillOnce(Invoke(
+            [&capturedBulkData, &processingCompletedPromise](
+                RequestParamsVariant requestParams, auto postParams, const ConfigurationParameters& configParams)
+            {
+                std::visit([&capturedBulkData](auto&& request) { capturedBulkData = request.data; }, requestParams);
+
+                if (std::holds_alternative<TPostRequestParameters<const std::string&>>(postParams))
+                {
+                    std::get<TPostRequestParameters<const std::string&>>(postParams)
+                        .onSuccess(R"({"took":1,"errors":false,"items":[]})");
+                }
+                else
+                {
+                    std::get<TPostRequestParameters<std::string&&>>(postParams)
+                        .onSuccess(R"({"took":1,"errors":false,"items":[]})");
+                }
+                processingCompletedPromise.set_value();
+            }));
+
+    IndexerConnectorSyncImplSmallBulk connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    connector.bulkIndex("skip", "index1", R"({"field":"value1"})", "7", UnchangedDocument::Skip);
+    connector.bulkIndex("write", "index1", R"({"field":"value2"})", "7", UnchangedDocument::Write);
+
+    connector.flush();
+
+    auto status = processingCompletedFuture.wait_for(std::chrono::seconds(5));
+    ASSERT_EQ(status, std::future_status::ready) << "Timeout waiting for the bulk request";
+
+    // One action + one script line per document, in staging order.
+    std::vector<std::string> lines;
+    std::istringstream stream(capturedBulkData);
+    for (std::string line; std::getline(stream, line);)
+    {
+        lines.push_back(line);
+    }
+    ASSERT_EQ(lines.size(), 4U);
+    const auto& skipScript = lines[1];
+    const auto& writeScript = lines[3];
+
+    // A missing document is created before anything is compared: with scripted_upsert the script runs on the upsert
+    // body, which equals params.doc, so comparing first would turn every creation into a no-op.
+    EXPECT_THAT(skipScript, ::testing::HasSubstr(R"(if (ctx.op == 'create') { ctx._source = params.doc })"));
+    // An existing document identical to the sent one is left untouched instead of being rewritten. A document whose
+    // own state.document_version differs is replaced without the whole-document comparison: the || short-circuits.
+    EXPECT_THAT(skipScript,
+                ::testing::HasSubstr(
+                    R"(if (ctx._source.state?.document_version != params.doc.state?.document_version || )"
+                    R"(!ctx._source.equals(params.doc)) { ctx._source = params.doc } else { ctx.op = 'none' })"));
+    // The version guard still holds in front of the comparison.
+    EXPECT_THAT(skipScript, ::testing::HasSubstr(R"(ctx._source.state.document_version <= params.doc_version)"));
+
+    // Write is the plain version guard, the same script as the overload without the argument.
+    EXPECT_THAT(writeScript,
+                ::testing::HasSubstr(
+                    R"("source":"if (ctx._source?.state?.document_version == null || )"
+                    R"(ctx._source.state.document_version <= params.doc_version) { ctx._source = params.doc } )"
+                    R"x(else { ctx.op = 'none' }","lang":"painless")x"));
 }
 
 // Test escaping special characters in document IDs for bulkIndex
@@ -8518,6 +8598,33 @@ TEST_F(IndexerConnectorSyncTest, ReplayingAnAppliedSessionIsANoOpNotADuplicate)
 
     ASSERT_EQ(bodies.size(), 2U);
     EXPECT_EQ(bodies[0], bodies[1]) << "deterministic ids and versions: the replay is byte-identical";
+}
+
+TEST_F(IndexerConnectorSyncTest, ANoopUpdateItemIsASuccessWhenTheBulkReportsErrors)
+{
+    ScopedLogCapture logs;
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    // `errors` is set by the already-absent delete, so every item is validated one by one: the update the script
+    // skipped because nothing changed answers 200 `noop` and must count as applied.
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillOnce(Invoke(
+            [this](auto, auto postParams, auto)
+            {
+                respondBulkSuccess(postParams,
+                                   R"({"took":1,"errors":true,"items":[)"
+                                   R"({"update":{"_id":"cluster_agent1_doc1","status":200,"result":"noop"}},)"
+                                   R"({"delete":{"_id":"cluster_agent1_doc2","status":404,"result":"not_found"}}]})");
+            }));
+
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    connector.bulkIndex("cluster_agent1_doc1", "index1", R"({"f":"a"})", "7");
+    connector.bulkDelete("cluster_agent1_doc2", "index1");
+
+    EXPECT_NO_THROW(connector.flush());
+    EXPECT_FALSE(logs.containsAtLevel(Log::LOGLEVEL_WARNING, "Version conflict"));
 }
 
 TEST_F(IndexerConnectorSyncTest, TimerFlushWithEveryNodeDownLogsAWarning)

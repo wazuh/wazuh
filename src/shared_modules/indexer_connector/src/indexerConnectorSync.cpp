@@ -101,6 +101,15 @@ public:
         m_impl.bulkIndex(id, index, data, version);
     }
 
+    void bulkIndex(std::string_view id,
+                   std::string_view index,
+                   std::string_view data,
+                   std::string_view version,
+                   UnchangedDocument unchanged)
+    {
+        m_impl.bulkIndex(id, index, data, version, unchanged);
+    }
+
     void flush()
     {
         m_impl.flush();
@@ -220,6 +229,15 @@ void IndexerConnectorSync::bulkIndex(std::string_view id,
                                      std::string_view version)
 {
     m_impl->bulkIndex(id, index, data, version);
+}
+
+void IndexerConnectorSync::bulkIndex(std::string_view id,
+                                     std::string_view index,
+                                     std::string_view data,
+                                     std::string_view version,
+                                     UnchangedDocument unchanged)
+{
+    m_impl->bulkIndex(id, index, data, version, unchanged);
 }
 
 void IndexerConnectorSync::flush()

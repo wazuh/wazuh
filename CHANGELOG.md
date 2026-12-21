@@ -44,6 +44,7 @@
 | [#41972](https://github.com/wazuh/wazuh/pull/41972) | Fixed the asynchronous indexer connector discarding a batch answered `500`, `502`, `503` or `504`: `502`, `503` and `504` are resent with backoff until delivered and `500` up to 10 times. Events still queued when the connector stops are now logged and counted in `indexer.events.dropped`. |
 | [#42018](https://github.com/wazuh/wazuh/pull/42018) | Fixed a group commit refused by the indexer failing every inventory sync session in it: each session is now retried on its own and answered with its own result (new counter `sync.bulk.sessions.retried`). The synchronous indexer connector also drops its staged operations on every failed flush. |
 | [#42059](https://github.com/wazuh/wazuh/pull/42059) | Fixed the active response poller skipping a response that became searchable after its bookmark and holding the cluster daemon's event loop while it created tasks: each read now starts `active_response_lookback` seconds (120 by default) behind the bookmark, tasks are created in a dedicated thread, and a Task Manager `5xx` or missing answer holds the page instead of discarding the response. |
+| [#41831](https://github.com/wazuh/wazuh/issues/41831) | Fixed the packages, operating system and hotfixes inventory staying out of the indexer while vulnerability detection could not scan an agent (CVE feed still loading, scan failure). The manager now indexes a vulnerability-detection session before scanning it, and the scan still decides the answer: while the feed is not ready the session is stored and answered `503` with `Retry-After`, and the agent sends it again until it is scanned. While the feed is not ready, a re-send identical to what the indexer stores is skipped instead of stored as a new document version. Every other inventory write stores its documents as before. |
 
 ### Agent
 
@@ -56,6 +57,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#41831](https://github.com/wazuh/wazuh/issues/41831) | Changed the message the agent logs when the manager answers that its vulnerability feed is not ready: it no longer says that the packages and OS inventory will be synchronized later, and only states that the synchronization will complete on a later cycle, so the message stays accurate whichever manager version answers. |
 
 #### Removed
 

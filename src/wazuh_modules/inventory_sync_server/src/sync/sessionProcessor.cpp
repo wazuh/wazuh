@@ -223,7 +223,8 @@ namespace invsync::sync
 
     ProcessOutcome SessionProcessor::stageBulk(const ValidatedSession& session,
                                                indexer::IIndexerConnectorSync& connector,
-                                               const Staging staging) const
+                                               const Staging staging,
+                                               indexer::UnchangedDocument unchanged) const
     {
         const bool again = staging == Staging::Again;
         const auto* payload = session.session->payload_as_SyncData();
@@ -455,7 +456,7 @@ namespace invsync::sync
                 // state.document_version); 0/absent uses plain indexing (legacy facade:1263-1272).
                 if (const auto version = value->version(); version > 0)
                 {
-                    connector.bulkIndex(elementId, rawIndex, dataString, std::to_string(version));
+                    connector.bulkIndex(elementId, rawIndex, dataString, std::to_string(version), unchanged);
                 }
                 else
                 {
