@@ -8,6 +8,7 @@
       - "another-expose"
     ALLOW_HEADERS:
       - "Content-type"
+      - "X-Test-Allow"
     ALLOW_CREDENTIALS: yes
   metadata:
     origin: "https://allowed.com"
@@ -22,6 +23,7 @@
       - "another-expose"
     ALLOW_HEADERS:
       - "Content-type"
+      - "X-Test-Allow"
     ALLOW_CREDENTIALS: yes
   metadata:
     origin: "https://not-allowed.com"
