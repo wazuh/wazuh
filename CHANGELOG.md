@@ -78,6 +78,7 @@
 | [#42522](https://github.com/wazuh/wazuh/issues/42522) | Fixed SCA stopping for good when none of its policy files loads at a scan. |
 | [#43167](https://github.com/wazuh/wazuh/issues/43167) | Fixed the enrollment from the Windows agent GUI and `wazuh-agent-auth.exe` failing with a token that embeds the CA when `<agent_name>` is not set. The agent now enrolls with the computer's host name. |
 | [#42937](https://github.com/wazuh/wazuh/issues/42937) | Fixed macOS unified log collection stopping until the agent restarted when the `log` process reported an error and stopped twice in a row. It is now started again every 10 minutes. |
+| [#41384](https://github.com/wazuh/wazuh/pull/41384) | Fixed the agent reading a linked or non-root-owned internal options file. |
 | [#42945](https://github.com/wazuh/wazuh/issues/42945) | Fixed Logcollector on Windows replacing the non-ASCII characters of the events read with the `eventlog` format with `?` or `�`. The events are now sent in UTF-8, as they were logged. |
 | [#42885](https://github.com/wazuh/wazuh/issues/42885) | Fixed `ignore_binaries` on Windows keeping a file that is neither ASCII nor UTF-8 when its lines end with LF, and logging the `(1116)` error for it at every file check. Also fixed it excluding, on every OS, a short UTF-8 file that ends with a multi-byte character. |
 | [#41839](https://github.com/wazuh/wazuh/issues/41839) | Fixed Syscollector reporting items as new after re-enabling a collector that was empty. |

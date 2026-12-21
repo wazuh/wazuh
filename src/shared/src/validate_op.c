@@ -89,7 +89,7 @@ NULL,
  * If return is not null, value must be freed.
  * A key written with no value exits when empty_is_fatal is set and returns "" otherwise.
  */
-#if !defined(WIN32) && !defined(CLIENT)
+#ifndef WIN32
 /* Whether a refused internal options file, or one that could not be opened, was already reported: it
  * is read once per option, and one line per process is enough. */
 static bool defines_refusal_reported = false;
@@ -107,8 +107,8 @@ static bool defines_owner_allowed(uid_t owner)
 #endif
 }
 
-/* Opens the manager's internal options file, the way the engine does: only a lone regular file (no link
- * to it, no other name for it) that belongs to root and that neither its group nor others can write. The
+/* Opens the internal options file, the way the engine does: only a lone regular file (no link to it, no
+ * other name for it) that belongs to root and that neither its group nor others can write. The
  * file sits in a directory the service group writes to, and most options are read before the daemon
  * gives up root, so anything else is not the file the administrator wrote.
  *
@@ -216,7 +216,7 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
     size_t len;
     unsigned int chunk_line;
 
-#if !defined(WIN32) && !defined(CLIENT)
+#ifndef WIN32
     fp = open_defines_file(defines_file);
     if (!fp) {
         // 0: the file was refused and reported; it reads as absent. Any other failure repeats for
