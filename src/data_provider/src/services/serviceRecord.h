@@ -16,7 +16,6 @@
 #include <vector>
 #include "json.hpp"
 #include "sharedDefs.h"
-#include "processes/processArgs.h"
 
 // Builds the services inventory row of each platform from what its provider collected.
 namespace ServiceRecord
@@ -56,8 +55,13 @@ namespace ServiceRecord
             }
         }
 
-        const auto encoded {ProcessArgs::encode(args)};
-        return encoded.empty() ? UNKNOWN_VALUE : encoded;
+        if (args.empty())
+        {
+            return UNKNOWN_VALUE;
+        }
+
+        // Same encoding as ProcessArgs::encode(), whose header clashes with the macOS ProcessArgs struct.
+        return nlohmann::json(args).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
     }
 
     // A systemd unit, from SystemdUnitsProvider.
