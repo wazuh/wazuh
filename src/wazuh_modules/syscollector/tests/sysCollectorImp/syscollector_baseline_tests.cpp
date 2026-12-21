@@ -422,6 +422,39 @@ TEST_F(SyscollectorBaselineTest, UpgradeKeepsAServicesTableWithoutBaselineAsAFir
     EXPECT_GT(baseline(SERVICES_TABLE), 0);
 }
 
+// A services task that fails on the scan after the upgrade keeps the rewrite marker, so the next
+// scan, which rewrites the rows, is still not reported.
+TEST_F(SyscollectorBaselineTest, FailedScanAfterTheUpgradeKeepsTheServicesRewriteQuiet)
+{
+#ifdef WIN32
+    GTEST_SKIP() << "Skipping FailedScanAfterTheUpgradeKeepsTheServicesRewriteQuiet test on Windows due to exception handling issues in Wine environment";
+#endif
+    initModule({.users = true, .services = true}, makeOldShapeServiceSysInfo(), true);
+    Syscollector::instance().scan();
+    ASSERT_GT(baseline(SERVICES_TABLE), 0);
+    Syscollector::instance().destroy();
+
+    execSql("PRAGMA user_version = " + std::to_string(UPGRADE_SQL_STATEMENTS.size()) + ";");
+
+    const auto failing {std::make_shared<NiceMock<MockSysInfo>>()};
+    ON_CALL(*failing, users()).WillByDefault(Return(usersData(false)));
+    ON_CALL(*failing, services()).WillByDefault([]() -> nlohmann::json
+    {
+        throw std::runtime_error {"services collector failed"};
+    });
+    initModule({.users = true, .services = true}, failing, true);
+    Syscollector::instance().scan();
+    EXPECT_EQ(baseline(SERVICES_TABLE), SCAN_BASELINE_REWRITTEN);
+    Syscollector::instance().destroy();
+    clearCaptures();
+
+    scanOnce({.users = true, .services = true}, true, true);
+
+    EXPECT_TRUE(reportsOf(SERVICES_TABLE).empty());
+    EXPECT_EQ(persistedTo(SYSCOLLECTOR_SYNC_INDEX_SERVICES), 2);
+    EXPECT_GT(baseline(SERVICES_TABLE), 0);
+}
+
 // Without the upgrade, the same rewrite reports the service as deleted and installed.
 TEST_F(SyscollectorBaselineTest, ServiceKeyChangeIsReportedOnceUpgraded)
 {

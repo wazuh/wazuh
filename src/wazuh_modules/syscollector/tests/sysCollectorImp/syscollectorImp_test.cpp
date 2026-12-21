@@ -6453,6 +6453,101 @@ TEST_F(SyscollectorImpTest, servicePidChangeRefreshesStateWithoutStatelessNoise)
     EXPECT_EQ(statelessCount, 1);
 }
 
+// The pid is left out of the checksum, not out of the event: a real change made with a restart is
+// reported once, with the new pid among its changed fields.
+TEST_F(SyscollectorImpTest, servicePidChangeWithARealChangeIsReportedOnce)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    int servicesCallCount{0};
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(testing::Invoke(
+                                                               [&servicesCallCount]()
+    {
+        auto data = nlohmann::json::parse(EXPECT_CALL_SERVICES_JSON);
+
+        if (servicesCallCount++ > 0)
+        {
+            data[0]["process_pid"] = 5678;
+            data[0]["process_args"] = R"(["/var/ossec/bin/wazuh-control","restart"])";
+        }
+
+        return data;
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, users()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).Times(0);
+
+    std::mutex eventsMutex;
+    std::vector<nlohmann::json> events;
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [](const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)
+        {
+        }
+    };
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&eventsMutex, &events](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+
+            if (parsed.at("collector") == "dbsync_services")
+            {
+                std::lock_guard<std::mutex> lock{eventsMutex};
+                events.push_back(parsed.at("data"));
+            }
+        }
+    };
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          1, true, false, false, false, false, false, false, false, false, false, false, true, false, true);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    ASSERT_GT(servicesCallCount, 2);
+
+    // The first scan's insert, then one modification however many scans follow it.
+    ASSERT_EQ(events.size(), 2u);
+    EXPECT_EQ(events[0]["event"]["type"], "created");
+    EXPECT_EQ(events[1]["event"]["type"], "modified");
+
+    const auto changed = events[1]["event"]["changed_fields"];
+    EXPECT_NE(std::find(changed.begin(), changed.end(), "process.args"), changed.end());
+    EXPECT_NE(std::find(changed.begin(), changed.end(), "process.pid"), changed.end());
+    EXPECT_EQ(events[1]["process"]["pid"], 5678);
+}
+
 // Fields a platform does not have reach the document as null. Values that only look like the
 // placeholders, such as a 0 exit code, are kept.
 TEST_F(SyscollectorImpTest, serviceNotApplicableValuesAreReportedAsNull)
