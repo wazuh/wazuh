@@ -221,7 +221,7 @@ void ServicesProvider::splitImagePath(const std::wstring& commandLine,
         ++start;
     }
 
-    size_t rest {commandLine.size()};
+    size_t rest {0};
 
     if (start < commandLine.size() && commandLine[start] == L'"')
     {
