@@ -486,7 +486,7 @@ The `processEvent()` function handles the database response:
 1. **Receives database comparison result** from DBSync
 2. **Determines change type** (create, modify, delete) based on database state
 3. **Generates both event types**:
-   - Stateless event for immediate alerts (unless `notify_first_scan` or the volatile-counter rule suppresses it)
+   - Stateless event for immediate alerts (unless `notify_first_scan` suppresses it, or only volatile counters or the row checksum changed)
    - Stateful event for synchronization (validated against the index schema and the document limit first)
 4. **Persists stateful event** to the sync protocol that carries its index
 
