@@ -20,8 +20,8 @@
 ; general
 !define MUI_ICON install.ico
 !define MUI_UNICON uninstall.ico
-!define VERSION "4.10.6"
-!define REVISION "41062"
+!define VERSION "4.10.7"
+!define REVISION "41070"
 !define NAME "Wazuh"
 !define SERVICE "WazuhSvc"
 

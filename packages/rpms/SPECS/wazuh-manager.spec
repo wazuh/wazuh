@@ -903,6 +903,8 @@ rm -fr %{buildroot}
 %attr(750, root, wazuh) %{_localstatedir}/wodles/gcloud/*
 
 %changelog
+* Mon Dec 21 2026 support <info@wazuh.com> - 4.10.7
+- More info: https://documentation.wazuh.com/current/release-notes/release-4-10-7.html
 * Wed Dec 16 2026 support <info@wazuh.com> - 4.10.6
 - More info: https://documentation.wazuh.com/current/release-notes/release-4-10-6.html
 * Wed Sep 02 2026 support <info@wazuh.com> - 4.10.5
