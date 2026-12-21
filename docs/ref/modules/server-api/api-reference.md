@@ -685,7 +685,7 @@ remotely. They work without `wazuh-manager-modulesd` too: when its control socke
 exist or refuses the connection, the node does what modulesd would and logs a `WARNING` naming the socket
 error. On a systemd installation it has systemd run `bin/wazuh-manager-service-control` as root through a
 request file ([Restart and reload under systemd](../control/README.md#restart-and-reload-under-systemd)) and
-answers without waiting for it; a request it cannot make (the manager not started with `systemctl`, or the file
+answers without waiting for it; a request it cannot make (the action's path unit is not active, or the file
 cannot be created) is `1903`. A refusal by the configuration and credentials
 check the helper runs first is then not an API error: the manager keeps running and the reason is in
 `wazuh-manager.log` and in the journal of `wazuh-manager-service-control@restart.service` (or `@reload`).

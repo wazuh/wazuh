@@ -7592,7 +7592,7 @@ paths:
       recovered remotely. Each node hands the action to the manager's control module; when its control
       socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node does it
       itself and logs a WARNING. On a systemd installation it writes a request that systemd hands to the
-      service-control helper; a request it cannot make (the manager not started with systemctl, or the file
+      service-control helper; a request it cannot make (the action's path unit is not active, or the file
       cannot be written) is error 1903, and a refusal by the
       configuration and credentials check the helper runs first is only logged, with the manager kept running.
       Otherwise the node runs the helper: a refusal, the check included, is a failed item with error
@@ -7648,7 +7648,7 @@ paths:
       recovered remotely. Each node hands the action to the manager's control module; when its control
       socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node does it
       itself and logs a WARNING. On a systemd installation it writes a request that systemd hands to the
-      service-control helper; a request it cannot make (the manager not started with systemctl, or the file
+      service-control helper; a request it cannot make (the action's path unit is not active, or the file
       cannot be written) is error 1903, and a refusal by the
       configuration and credentials check the helper runs first is only logged, with the manager kept running.
       Otherwise the node runs the helper: a refusal, the check included, is a failed item with error
