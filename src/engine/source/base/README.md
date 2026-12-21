@@ -29,7 +29,7 @@ base/
 │   └── utils/                  # stringUtils, ipUtils, timeUtils, generator, communityId, singletonLocator, ...
 ├── src/                        # Implementations (managerLogSink.cpp, process.cpp, logging.cpp, ...)
 │   └── jsonNameCompare.hpp     # Internal header: member-name comparison shared by the path writer, the merge and the bulk erase (not installed)
-├── test/include/               # base::test INTERFACE include directory (test helpers)
+├── test/include/               # base::test INTERFACE include directory (test helpers, incl. logCapture.hpp)
 ├── test/src/unit/              # GoogleTest unit tests
 └── benchmark/                  # base_benchmark (eventParser, json, jsonSet), built with ENGINE_BUILD_BENCHMARK
 ```
@@ -240,4 +240,14 @@ To run the unprivileged pass:
 
 ```bash
 cd /tmp && setpriv --reuid 65534 --regid 65534 --clear-groups env TMPDIR=/tmp <binary>
+```
+
+### Asserting on log output
+
+[test/include/base/logCapture.hpp](test/include/base/logCapture.hpp) gives any test linking `base::test` a `base::test::LogCapture`: it adds a sink to the logger `logging::testInit()` starts, holds the level it is built with while it lives, and hands back the records (level plus message, no header) with `records()` or `records(level)`. It takes the sink off again and restores the level on destruction, so production logging is untouched and a test that builds no capture logs as before. Only standalone mode reaches that logger, so a test that forces manager mode has to read the manager sink instead; the constructor throws there rather than hand back a capture that would stay silently empty.
+
+```cpp
+base::test::LogCapture capture {logging::Level::Debug};
+somethingThatLogs();
+ASSERT_EQ(capture.records(logging::Level::Warn).size(), 1);
 ```
