@@ -33,6 +33,7 @@
 | [#38916](https://github.com/wazuh/wazuh/issues/38916) | The initial vulnerability-feed download resumes from the last durable cursor after a failed request or a manager restart instead of starting again from the first document, and logs the reason of every failed attempt. |
 | [#39945](https://github.com/wazuh/wazuh/issues/39945) | Fixed `libremoted_module.so` exporting the symbols of its bundled asio library: they are now local to the module, so another library loaded into `wazuh-manager-remoted` cannot bind to the module's asio state. |
 | [#39942](https://github.com/wazuh/wazuh/issues/39942) | Fixed the vulnerability scanner treating a failed read of an agent's existing findings as "no findings": the scan now fails and is retried instead of finishing without the deletions it owed, which left findings for removed packages in the index. A missing index still counts as no findings while nothing has been read yet. A failed `host.os` update no longer aborts the reconciliation, and the indexer connector's update-by-query error now carries the HTTP status and response body. |
+| [#41502](https://github.com/wazuh/wazuh/pull/41502) | Fixed entries of `logs/wazuh-manager.log` taking more than one line: the C daemons and the engine now write control characters in a message escaped (`\n`, `\r`, `\t`, `\xNN`), so every entry keeps its timestamp, tag and level, and `GET /cluster/{node_id}/logs` splits the file on line feeds only. A message that held line breaks on purpose is now written on one line. The JSON log is unchanged. |
 
 ### Agent
 
