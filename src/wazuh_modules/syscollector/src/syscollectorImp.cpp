@@ -287,27 +287,24 @@ static void eraseVolatileFields(nlohmann::json& item, const std::string& table)
     }
 }
 
-// True when the only columns that moved are the table's volatile counters. dbsync reports "version"
-// as changed on every update and carries "sync" and the primary keys along unchanged, so none of
-// those count as a change here.
-static bool onlyVolatileFieldsChanged(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table)
+// True when no column a user sees moved: only volatile counters or the checksum (a checksum alone
+// differs when its formula changed across an upgrade). "version", "sync" and the keys never count.
+static bool onlyUntrackedFieldsChanged(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table)
 {
-    const auto itTable {VOLATILE_FIELDS_BY_TABLE.find(table)};
-
-    if (MODIFIED != result || VOLATILE_FIELDS_BY_TABLE.end() == itTable
-            || !data.contains("old") || !data.contains("new"))
+    if (MODIFIED != result || !data.contains("old") || !data.contains("new"))
     {
         return false;
     }
 
+    static const std::vector<std::string> NO_VOLATILE_FIELDS;
+    const auto itTable {VOLATILE_FIELDS_BY_TABLE.find(table)};
+    const auto& volatileFields {VOLATILE_FIELDS_BY_TABLE.end() == itTable ? NO_VOLATILE_FIELDS : itTable->second};
     const auto& oldData {data.at("old")};
     const auto& newData {data.at("new")};
-    const auto& volatileFields {itTable->second};
-    bool anyVolatileChange {false};
 
     for (const auto& [key, oldValue] : oldData.items())
     {
-        if ("version" == key || "sync" == key || !newData.contains(key) || newData.at(key) == oldValue)
+        if ("version" == key || "sync" == key || "checksum" == key || !newData.contains(key) || newData.at(key) == oldValue)
         {
             continue;
         }
@@ -316,11 +313,9 @@ static bool onlyVolatileFieldsChanged(ReturnTypeCallback result, const nlohmann:
         {
             return false;
         }
-
-        anyVolatileChange = true;
     }
 
-    return anyVolatileChange;
+    return true;
 }
 
 // Without a socket inode (Windows, macOS), sessions sharing a local address are told apart by the
@@ -456,10 +451,8 @@ void Syscollector::processEvent(ReturnTypeCallback result, const nlohmann::json&
         newData.erase("state");
     }
 
-    // The state document above is refreshed on every scan so the inventory stays current, but a
-    // scan where only the volatile counters moved is not reported as a change: that noise is what
-    // makes these fields unusable on the stateless path.
-    if (m_notify && tableHasNotifiableBaseline(table) && !onlyVolatileFieldsChanged(result, data, table))
+    // The state document above is still refreshed, so it carries the new counters and checksum.
+    if (m_notify && tableHasNotifiableBaseline(table) && !onlyUntrackedFieldsChanged(result, data, table))
     {
         nlohmann::json stateless;
 
