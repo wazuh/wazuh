@@ -695,11 +695,12 @@ void fim_db_remove_link_entry(void * data, void * ctx) {
  * Its entries are not synced, so a scan reports those it stored as deleted, as for a directory it cannot open.
  *
  * @param dir Directory to skip.
- * @param link 1 if the directory is a link, 2 if it or a directory above it is gone, -1 if it could not be checked
- *             (errno set).
+ * @param link 1 if the directory is a link, 2 if it or a directory above it is gone, -1 if it could not be checked.
+ * @param error errno of the failed check, logged when link is -1. It is passed in rather than read from errno
+ *              because the caller closes the listing first, and the mingw-w64 closedir() clears errno.
  * @return 0 for a link, OS_INVALID otherwise.
  */
-static int fim_directory_skip(const char *dir, int link) {
+static int fim_directory_skip(const char *dir, int link, int error) {
     if (link == 1) {
         mdebug2(FIM_LINK_SKIPPED, dir);
         return 0;
@@ -708,7 +709,7 @@ static int fim_directory_skip(const char *dir, int link) {
     if (link == 2) {
         mdebug1(FIM_DIR_CHANGED, dir);
     } else {
-        mwarn(FIM_WARN_DIR_NOT_CHECKED, dir, errno, strerror(errno));
+        mwarn(FIM_WARN_DIR_NOT_CHECKED, dir, error, strerror(error));
     }
 
     return OS_INVALID;
@@ -985,8 +986,10 @@ int fim_directory(const char *dir,
         }
 
         if (link != 0) {
+            const int error = errno;
+
             closedir(dp);
-            return fim_directory_skip(dir, link);
+            return fim_directory_skip(dir, link, error);
         }
 
         anchored = true;
