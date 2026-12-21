@@ -118,8 +118,8 @@ static const struct {
     // local_token_create(): the operator needs the reason, the code alone is not actionable.
     { 9025, "Enrollment token refused" },
     // Re-enrollment (#38993): the agent's own bearer, verified here on the master against the secret in its
-    // global.db row. 9026 folds "no such agent" and "no secret on record" because the agent's remedy is the
-    // same for both: its stored secret is unusable and only a fresh enrollment recovers it. This is not an
+    // global.db row. 9026 folds "no such agent" and "no valid secret on record" (never a failed read: 9001)
+    // as the agent's remedy is one: its stored secret is unusable and only a fresh enrollment recovers it. Not an
     // anti-probing measure -- 9026 vs 9027 still tells an existing id from a missing one, by design, since
     // the agent must learn which it is without proving anything (remoted README, "401 classes"). remoted
     // answers all three with its uniform 401.
@@ -1313,9 +1313,21 @@ static cJSON* local_reenroll(const char *kid, const char *bearer, const char *na
      * row without one (a worker's mirror of client.keys, an agent enrolled over 1515, a global.db rebuilt
      * from client.keys -- see wm_database), and there is nothing to verify against: 9026. */
     agent_info = wdb_get_agent_info(atoi(kid), NULL);
-    if (agent_info) {
-        j_secret = cJSON_GetObjectItem(agent_info->child, "reenroll_secret");
+
+    /* NULL is the query failing (wazuh-db answered an error, could not be reached, or sent something
+     * unparsable), not a missing row: a missing row comes back as an empty array and is judged below.
+     * 9026 is a verdict on the agent's identity, and the agent discards its secret on it, so a failure of
+     * this manager must not be answered with it: 9001 (500) leaves the credential untouched and the agent
+     * retries. wdbc_fail() like the read itself: debug during a shutdown, when wazuh-db closing under
+     * the request is expected, error otherwise. */
+    if (agent_info == NULL) {
+        w_reenroll_abandon(kid);
+        wdbc_fail("Re-enrollment of agent '%s' failed: its record could not be read from wazuh-db. Nothing was "
+                  "rotated; the agent keeps its credentials and may retry.", kid);
+        return local_create_error_response(ERRORS[EINTERNAL].code, ERRORS[EINTERNAL].message);
     }
+
+    j_secret = cJSON_GetObjectItem(agent_info->child, "reenroll_secret");
     if (j_secret == NULL || !cJSON_IsString(j_secret) || !OS_IsValidReenrollSecret(j_secret->valuestring)) {
         cJSON_Delete(agent_info);
         w_reenroll_abandon(kid);
