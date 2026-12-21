@@ -518,6 +518,7 @@ def test_get_cluster_items():
                 "active_response_polling": 30,
                 "active_response_page_size": 1000,
                 "active_response_event_grace": 120,
+                "active_response_lookback": 120,
             },
             "master": {
                 "timeout_extra_valid": 40,
