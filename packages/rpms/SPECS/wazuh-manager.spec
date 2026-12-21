@@ -922,10 +922,10 @@ rm -fr %{buildroot}
 %defattr(-,root,wazuh-manager)
 %license LICENSE src/engine/LICENSE-engine src/engine/COPYING-engine THIRD-PARTY-NOTICES
 %config(missingok) %{_initrddir}/wazuh-manager
-/usr/lib/systemd/system/wazuh-manager.service
-/usr/lib/systemd/system/wazuh-manager-service-control@.service
-/usr/lib/systemd/system/wazuh-manager-service-control-restart.path
-/usr/lib/systemd/system/wazuh-manager-service-control-reload.path
+%attr(0644, root, root) /usr/lib/systemd/system/wazuh-manager.service
+%attr(0644, root, root) /usr/lib/systemd/system/wazuh-manager-service-control@.service
+%attr(0644, root, root) /usr/lib/systemd/system/wazuh-manager-service-control-restart.path
+%attr(0644, root, root) /usr/lib/systemd/system/wazuh-manager-service-control-reload.path
 %dir %attr(750, root, wazuh-manager) %{_localstatedir}
 %attr(440, root, wazuh-manager) %{_localstatedir}/VERSION.json
 %dir %attr(750, root, wazuh-manager) %{_localstatedir}/api

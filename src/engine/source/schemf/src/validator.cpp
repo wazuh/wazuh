@@ -5,6 +5,10 @@
 #include <algorithm>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
 
 namespace schemf
 {
@@ -20,6 +24,121 @@ bool isTemporaryField(const DotPath& name)
 
     const auto& root = name.parts().front();
     return !root.empty() && root.front() == '_';
+}
+
+/**
+ * @brief Schema subtree an object value is checked against.
+ *
+ * A node with children is a closed object: its value must be an object (or an array of them) whose members are all
+ * children of the node. A node without children is checked with the validator of its type.
+ */
+struct SubtreeNode
+{
+    Type type {Type::ERROR};
+    ValueValidator validator;                              ///< Used when the node has no children.
+    std::unordered_map<std::string, SubtreeNode> children; ///< Declared properties of a closed object.
+};
+
+/** @brief Member of a value that does not fit the subtree. */
+struct SubtreeFailure
+{
+    std::string path;        ///< Path of the member below the validated field.
+    std::string reason;      ///< Why the member is not valid.
+    Type type {Type::ERROR}; ///< Schema type of the member, ERROR when it is not in the schema.
+    bool isMember {false};   ///< False when the value itself is not valid, true for one of its members.
+};
+
+/** @brief Arrays directly inside arrays that an object value may carry; bounds the walk of a value. */
+constexpr std::size_t MAX_ARRAY_NESTING = 16;
+
+/**
+ * @brief Find the node a member name refers to. A name with dots is a path below the node, the way the indexer
+ * reads it.
+ */
+const SubtreeNode* findChild(const SubtreeNode& node, const std::string& key)
+{
+    if (auto it = node.children.find(key); it != node.children.end())
+    {
+        return &it->second;
+    }
+
+    const auto dot = key.find('.');
+    if (dot == std::string::npos)
+    {
+        return nullptr;
+    }
+
+    auto it = node.children.find(key.substr(0, dot));
+    return it == node.children.end() ? nullptr : findChild(it->second, key.substr(dot + 1));
+}
+
+std::optional<SubtreeFailure> checkSubtree(const SubtreeNode& node, const json::Json& value, std::size_t arrayDepth = 0)
+{
+    if (value.isNull())
+    {
+        return std::nullopt;
+    }
+
+    if (node.children.empty())
+    {
+        if (node.validator)
+        {
+            if (auto error = node.validator(value); base::isError(error))
+            {
+                return SubtreeFailure {"", error.value().message, node.type};
+            }
+        }
+        return std::nullopt;
+    }
+
+    if (value.isArray())
+    {
+        if (arrayDepth == MAX_ARRAY_NESTING)
+        {
+            return SubtreeFailure {
+                "", fmt::format("Arrays nested deeper than {} levels", MAX_ARRAY_NESTING), node.type};
+        }
+
+        const auto items = value.getArray();
+        for (const auto& item : items.value())
+        {
+            if (auto failure = checkSubtree(node, item, arrayDepth + 1))
+            {
+                return failure;
+            }
+        }
+        return std::nullopt;
+    }
+
+    auto members = value.getObject();
+    if (!members)
+    {
+        return SubtreeFailure {"", "Value is not an object", node.type};
+    }
+
+    for (const auto& [key, member] : members.value())
+    {
+        const auto* child = findChild(node, key);
+        if (child == nullptr)
+        {
+            return SubtreeFailure {key, "", Type::ERROR, true};
+        }
+
+        if (auto failure = checkSubtree(*child, member))
+        {
+            failure->path = failure->isMember ? fmt::format("{}.{}", key, failure->path) : key;
+            failure->isMember = true;
+            return failure;
+        }
+    }
+
+    return std::nullopt;
+}
+
+/** @brief True for the objects whose members are all declared in the schema. */
+bool isClosedObject(const Field& field)
+{
+    return (field.type() == Type::OBJECT || field.type() == Type::NESTED) && !field.properties().empty();
 }
 } // namespace
 
@@ -240,6 +359,54 @@ void Schema::Validator::registerCompatibles()
                           ValidationInfo {{json::Json::Type::Unknown}, validators::getIncompatibleValidator(), {}});
 }
 
+ValueValidator Schema::Validator::runtimeValidator(const DotPath& name) const
+{
+    const auto field = m_schema.get(name);
+    const auto& entry = m_compatibles.at(field.type());
+
+    if (!isClosedObject(field))
+    {
+        return entry.skipArrayWrap ? entry.validator : asArray(entry.validator);
+    }
+
+    // Build the subtree once, the returned validator only reads it
+    std::function<SubtreeNode(const Field&)> toNode = [&](const Field& f) -> SubtreeNode
+    {
+        const auto& info = m_compatibles.at(f.type());
+        SubtreeNode node {f.type(), info.skipArrayWrap ? info.validator : asArray(info.validator), {}};
+        if (isClosedObject(f))
+        {
+            for (const auto& [childName, child] : f.properties())
+            {
+                node.children.emplace(childName, toNode(child));
+            }
+        }
+        return node;
+    };
+
+    return [root = std::make_shared<const SubtreeNode>(toNode(field)),
+            rootName = name.str()](const json::Json& value) -> base::OptError
+    {
+        if (auto failure = checkSubtree(*root, value))
+        {
+            if (!failure->isMember)
+            {
+                return base::Error {failure->reason};
+            }
+            if (failure->type == Type::ERROR)
+            {
+                return base::Error {fmt::format("Field '{}.{}' is not defined in WCS schema", rootName, failure->path)};
+            }
+            return base::Error {fmt::format("Field '{}.{}' of type '{}' is not valid: {}",
+                                            rootName,
+                                            failure->path,
+                                            typeToStr(failure->type),
+                                            failure->reason)};
+        }
+        return base::noError();
+    };
+}
+
 base::RespOrError<ValidationResult> Schema::Validator::validate(const DotPath& name, const JTypeToken& token) const
 {
     const auto& entry = m_compatibles.at(m_schema.getType(name));
@@ -257,16 +424,20 @@ base::RespOrError<ValidationResult> Schema::Validator::validate(const DotPath& n
                                         fmt::join(accepted, ", "))};
     }
 
-    auto runtimeValidator = entry.skipArrayWrap ? entry.validator : asArray(entry.validator);
-    return ValidationResult(runtimeValidator);
+    return ValidationResult(runtimeValidator(name));
 }
 
 base::RespOrError<ValidationResult> Schema::Validator::validate(const DotPath& name, const STypeToken& token) const
 {
     auto sType = m_schema.getType(name);
-    // If same schema type return success with no runtime validator
+    // If same schema type return success with no runtime validator, unless the field is an object with declared
+    // properties: the type says nothing about the members the value will carry
     if (sType == token.type())
     {
+        if (isClosedObject(m_schema.get(name)))
+        {
+            return ValidationResult(runtimeValidator(name));
+        }
         return ValidationResult();
     }
 
@@ -302,7 +473,7 @@ base::RespOrError<ValidationResult> Schema::Validator::validate(const DotPath& n
     const auto& entry = m_compatibles.at(m_schema.getType(name));
 
     // When validating json values, if the schema type has a validator, validate the value
-    auto validator = entry.skipArrayWrap ? entry.validator : asArray(entry.validator);
+    auto validator = runtimeValidator(name);
     if (entry.validator)
     {
         auto res = validator(token.value());
@@ -357,12 +528,9 @@ base::RespOrError<ValidationResult> Schema::Validator::validate(const DotPath& n
     }
 
     // If no token, runtime validation only
-    auto sType = m_schema.getType(name);
-    const auto& entry = m_compatibles.at(sType);
-    auto runtimeValidator = entry.skipArrayWrap ? entry.validator : asArray(entry.validator);
     if (!token)
     {
-        return ValidationResult(runtimeValidator);
+        return ValidationResult(runtimeValidator(name));
     }
 
     // Call the appropriate validation function based on the token type
@@ -380,7 +548,7 @@ base::RespOrError<ValidationResult> Schema::Validator::validate(const DotPath& n
     }
 
     // Base token does not perform build-time validation; return runtime validator
-    return ValidationResult(runtimeValidator);
+    return ValidationResult(runtimeValidator(name));
 }
 
 } // namespace schemf

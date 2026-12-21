@@ -215,6 +215,7 @@ throws at build time. Builders declared in `hlp.hpp` live in namespace `hlp::par
 | `getDateParser` | Date/time | — | `[format]` or `[sample]`, optionally followed by a locale (default: the C/POSIX locale) |
 | `getIPParser` | IPv4 / IPv6 | — | none |
 | `getUriParser` | URI (ECS url) | Required | none |
+| `getUriNumericPortParser` | URI (ECS url), the port written as a number instead of a string (used by `parse_uri` for a target whose `port` is a numeric schema field) | Required | none |
 | `getUAParser` | User-Agent | Required | none |
 | `getFQDNParser` | Domain name | — | none |
 | `getFilePathParser` | File path | Required | none |

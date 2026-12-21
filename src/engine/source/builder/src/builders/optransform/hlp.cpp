@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include "builders/optransform/hlp.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <optional>
 #include <type_traits>
 
@@ -86,12 +88,17 @@ auto parserGetter(HLPParserType parserType)
 namespace builder::builders::optransform
 {
 
-namespace detail
+namespace
 {
-TransformOp specificHLPBuilder(const Reference& targetField,
-                               const std::vector<OpArg>& opArgs,
-                               const std::shared_ptr<const IBuildCtx>& buildCtx,
-                               const std::function<hlp::parser::Parser(const hlp::Params& params)>& parserBuilder)
+using ParserBuilder = std::function<hlp::parser::Parser(const hlp::Params& params)>;
+/// Builds the parser when what it writes depends on the schema of the target
+using SchemaParserBuilder = std::function<hlp::parser::Parser(const hlp::Params& params, const schemf::IValidator&)>;
+
+TransformOp hlpBuilder(const Reference& targetField,
+                       const std::vector<OpArg>& opArgs,
+                       const std::shared_ptr<const IBuildCtx>& buildCtx,
+                       const ParserBuilder& parserBuilder,
+                       const SchemaParserBuilder& schemaParserBuilder)
 {
     // Check if the number of parameters is correct
     utils::assertSize(opArgs, 1, utils::MAX_OP_ARGS);
@@ -130,7 +137,16 @@ TransformOp specificHLPBuilder(const Reference& targetField,
                         .stop = {""},
                         .options = hlpOptionsList};
 
-    parser = parserBuilder(params);
+    const schemf::IValidator* schema = nullptr;
+    if (schemaParserBuilder)
+    {
+        schema = &buildCtx->validator();
+        parser = schemaParserBuilder(params, *schema);
+    }
+    else
+    {
+        parser = parserBuilder(params);
+    }
 
     // Parser must consume all input, add EOF parser
     parser = hlp::parser::combinator::all({parser, hlp::parsers::getEofParser({.name = "EOF"})});
@@ -138,9 +154,10 @@ TransformOp specificHLPBuilder(const Reference& targetField,
     // Get the source
     const auto& source = *std::static_pointer_cast<Reference>(opArgs[0]);
 
-    if (buildCtx->validator().hasField(source.dotPath()))
+    const auto& validator = schema != nullptr ? *schema : buildCtx->validator();
+    if (validator.hasField(source.dotPath()))
     {
-        auto jType = buildCtx->validator().getJsonType(source.dotPath());
+        auto jType = validator.getJsonType(source.dotPath());
         if (jType != json::Json::Type::String)
         {
             throw std::runtime_error(
@@ -156,10 +173,17 @@ TransformOp specificHLPBuilder(const Reference& targetField,
     const auto failureTrace1 = fmt::format("{} -> Reference '{}' doesn't exist", traceName, source.dotPath());
     const auto failureTrace2 = fmt::format("{} -> Reference '{}' is not a string", traceName, source.dotPath());
     const auto failureTrace3 = fmt::format("{} -> There is still text to analyze after parsing", traceName);
+    const auto failureTrace4 = fmt::format("{} -> schema validation failed: ", traceName);
+
+    // An object parsed into an object target must fit the schema subtree of the target
+    const auto runValidator = utils::objectTargetValidator(targetField, validator);
 
     // Return Op
-    return [=, source = source.jsonPath(), isTestMode = buildCtx->isTestMode(), parser = std::move(parser)](
-               base::Event event) -> TransformResult
+    return [=,
+            source = source.jsonPath(),
+            target = targetField.jsonPath(),
+            isTestMode = buildCtx->isTestMode(),
+            parser = std::move(parser)](base::Event event) -> TransformResult
     {
         // Check if source is a reference
         // HLP mappers retain views into the source while mutating the event. MemoryPoolAllocator
@@ -168,6 +192,25 @@ TransformOp specificHLPBuilder(const Reference& targetField,
         if (auto ret = event->getString(sourceValue, source); ret != json::RetGet::Success)
         {
             RETURN_FAILURE(isTestMode, event, ret == json::RetGet::NotFound ? failureTrace1 : failureTrace2);
+        }
+
+        // What goes into an object target of the schema is parsed apart and validated first, so a value that does
+        // not fit never reaches the event
+        if (runValidator != nullptr)
+        {
+            json::Json staged;
+            if (auto error = hlp::parser::run(parser, sourceValue, staged, isTestMode); error)
+            {
+                RETURN_FAILURE(isTestMode, event, failureTrace + error.value().message);
+            }
+
+            if (const auto parsed = staged.getJson(target); parsed.has_value())
+            {
+                if (auto invalid = runValidator(parsed.value()); base::isError(invalid))
+                {
+                    RETURN_FAILURE(isTestMode, event, failureTrace4 + invalid.value().message);
+                }
+            }
         }
 
         // Parse source
@@ -179,6 +222,17 @@ TransformOp specificHLPBuilder(const Reference& targetField,
 
         RETURN_SUCCESS(isTestMode, event, successTrace);
     };
+}
+} // namespace
+
+namespace detail
+{
+TransformOp specificHLPBuilder(const Reference& targetField,
+                               const std::vector<OpArg>& opArgs,
+                               const std::shared_ptr<const IBuildCtx>& buildCtx,
+                               const std::function<hlp::parser::Parser(const hlp::Params& params)>& parserBuilder)
+{
+    return hlpBuilder(targetField, opArgs, buildCtx, parserBuilder, nullptr);
 }
 
 } // namespace detail
@@ -255,7 +309,34 @@ TransformOp uriParseBuilder(const Reference& targetField,
                             const std::vector<OpArg>& opArgs,
                             const std::shared_ptr<const IBuildCtx>& buildCtx)
 {
-    return detail::specificHLPBuilder(targetField, opArgs, buildCtx, parserGetter(HLPParserType::URI));
+    // The port is a number where the schema declares it as one ("url.port"); elsewhere it stays the string the
+    // assets that parse into a temporary field expect
+    const auto uriParser = [&targetField](const hlp::Params& params, const schemf::IValidator& schema)
+    {
+        // The schema field of the target: an item written by its index ("url.0") is the field itself. The path is
+        // kept as it was written, a name may carry an escaped dot
+        const DotPath target {targetField.dotPath()};
+        const auto& parts = target.parts();
+        if (!parts.empty())
+        {
+            auto field = targetField.dotPath();
+            const auto& last = parts.back();
+            if (parts.size() > 1
+                && std::all_of(last.begin(), last.end(), [](unsigned char c) { return std::isdigit(c); }))
+            {
+                field.erase(field.size() - last.size() - 1);
+            }
+
+            const DotPath port {field + ".port"};
+            if (schema.hasField(port) && schema.getJsonType(port) == json::Json::Type::Number)
+            {
+                return hlp::parsers::getUriNumericPortParser(params);
+            }
+        }
+        return hlp::parsers::getUriParser(params);
+    };
+
+    return hlpBuilder(targetField, opArgs, buildCtx, nullptr, uriParser);
 }
 
 // +parse_fqdn/[$ref|value]
