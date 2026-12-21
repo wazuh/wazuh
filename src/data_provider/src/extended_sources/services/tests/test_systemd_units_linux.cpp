@@ -799,6 +799,7 @@ struct LoadedUnit
 {
     std::string name;
     std::string description {"desc"};
+    std::string loadState {"loaded"};
     std::string activeState {"active"};
     std::string subState {"running"};
     std::string fragmentPath {"loaded-value"};
@@ -808,8 +809,6 @@ struct LoadedUnit
     std::string mainPid {"0"};
     std::string execPath {};
     std::vector<std::string> execArgv {};
-    // Unloaded by systemd between ListUnits and its property reads.
-    bool unloadedAfterListing {false};
 };
 
 // One ListUnitFiles row.
@@ -864,7 +863,7 @@ void SetUpUnitFilesMock(std::shared_ptr<MockDBusWrapper>& mockDbusWrapper,
 
     for (const auto& unit : loadedUnits)
     {
-        values->insert(values->end(), {unit.name, unit.description, "loaded", unit.activeState, unit.subState, "",
+        values->insert(values->end(), {unit.name, unit.description, unit.loadState, unit.activeState, unit.subState, "",
                                        SystemdUnitsProvider::unitObjectPath(unit.name), std::nullopt, "", "/"
                                       });
     }
@@ -944,11 +943,6 @@ void SetUpUnitFilesMock(std::shared_ptr<MockDBusWrapper>& mockDbusWrapper,
         {
             if (SystemdUnitsProvider::unitObjectPath(unit.name) == objectPath)
             {
-                if (unit.unloadedAfterListing)
-                {
-                    return false;
-                }
-
                 const std::map<std::string, std::string> properties
                 {
                     {"FragmentPath", unit.fragmentPath},
@@ -958,7 +952,8 @@ void SetUpUnitFilesMock(std::shared_ptr<MockDBusWrapper>& mockDbusWrapper,
                     {"MainPID", unit.mainPid}
                 };
                 value = properties.at(propertyName);
-                return true;
+                // As DBusWrapper::getProperty, which reports an empty value as not read.
+                return !value.empty();
             }
         }
 
@@ -1970,30 +1965,30 @@ TEST(SystemdUnitsProviderTest, LoadedStoppedAndUnloadedUnitGiveSameRow)
     EXPECT_EQ(loadedRows[0], unloadedRows[0]);
 }
 
-// A unit unloaded between ListUnits and its property reads is reported from its unit file, so its
-// key does not lose the unit file for one scan.
-TEST(SystemdUnitsProviderTest, UnitUnloadedAfterListingGivesItsUnloadedRow)
+// A service still running after its unit file was removed is loaded, not-found, with an empty
+// FragmentPath. It stays in the inventory, read from D-Bus, though no unit file lists it.
+TEST(SystemdUnitsProviderTest, RunningUnitWithoutUnitFileIsStillReported)
 {
     TempDir dir;
-    const auto unitPath = dir.path() / "app.service";
-    std::ofstream(unitPath) << "[Unit]\nDescription=App daemon\n[Service]\nExecStart=/usr/bin/app --serve\n";
+    LoadedUnit loaded {"gone.service"};
+    loaded.loadState = "not-found";
+    loaded.fragmentPath = "";
+    loaded.sourcePath = "";
+    loaded.mainPid = "4242";
+    loaded.execPath = "/usr/bin/gone";
+    loaded.execArgv = {"/usr/bin/gone", "--run"};
 
-    LoadedUnit loaded {"app.service"};
-    loaded.activeState = "inactive";
-    loaded.subState = "dead";
-    loaded.unloadedAfterListing = true;
-
-    auto loadedMock = std::make_shared<MockDBusWrapper>();
-    SetUpUnitFilesMock(loadedMock, {loaded}, {{unitPath.string(), "disabled"}});
-    const auto rows = SystemdUnitsProvider(loadedMock, TestSettings({dir.path().string()})).collect();
-
-    auto unloadedMock = std::make_shared<MockDBusWrapper>();
-    SetUpUnitFilesMock(unloadedMock, {}, {{unitPath.string(), "disabled"}});
-    const auto unloadedRows = SystemdUnitsProvider(unloadedMock, TestSettings({dir.path().string()})).collect();
+    auto mock = std::make_shared<MockDBusWrapper>();
+    SetUpUnitFilesMock(mock, {loaded}, {});
+    const auto rows = SystemdUnitsProvider(mock, TestSettings({dir.path().string()})).collect();
 
     ASSERT_EQ(rows.size(), 1u);
-    EXPECT_EQ(rows[0]["fragment_path"], unitPath.string());
-    EXPECT_EQ(rows, unloadedRows);
+    EXPECT_EQ(rows[0]["id"], "gone");
+    EXPECT_EQ(rows[0]["load_state"], "not-found");
+    EXPECT_EQ(rows[0]["active_state"], "active");
+    EXPECT_EQ(rows[0]["fragment_path"], "");
+    EXPECT_EQ(rows[0]["main_pid"], 4242);
+    EXPECT_EQ(rows[0]["exec_path"], "/usr/bin/gone");
 }
 
 TEST(SystemdUnitsProviderTest, ParseExecStartStripsPrefixes)
