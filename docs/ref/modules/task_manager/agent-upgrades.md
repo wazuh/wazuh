@@ -95,9 +95,9 @@ A WPK is a signed, compressed archive holding the agent binaries and an installe
 (`upgrade.sh` on Linux/macOS, `upgrade.bat` on Windows) for one platform and version. Each is
 published alongside a SHA-1 checksum used to validate it end to end.
 
-The repository URL defaults to `packages.wazuh.com/<major>.x/wpk/`, derived from the target version
-(`packages.wazuh.com/wpk/` below v4.0.0), and is overridden with
-[`<wpk_repository>`](configuration.md#xml-options). A request's `wpk_repo` must name that same
+The repository URL defaults to `packages.wazuh.com/production/<major>.x/wpk/`, derived from the
+target version (`packages.wazuh.com/4.x/wpk/` for 4.x, `packages.wazuh.com/wpk/` below v4.0.0),
+and is overridden with [`<wpk_repository>`](configuration.md#xml-options). A request's `wpk_repo` must name that same
 repository: any other value is refused per agent (error 19). The scheme follows the same rule: a
 repository with no scheme is fetched over `https://`, and a request's `use_http` is accepted only when the
 node's `<wpk_repository>` names its scheme (`http://` or `https://`), where it changes nothing; otherwise every agent of the
