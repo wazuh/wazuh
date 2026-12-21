@@ -2104,6 +2104,10 @@ class WazuhDBQuery(object):
         self.select = original_select
         self.reset()
 
+        # Nothing is allowed. An empty filter would be dropped rather than match nothing, so do not run the query.
+        if not final_ids:
+            return {'items': [], 'totalItems': 0} if self.data else {'totalItems': 0}
+
         # final_ids holds the allowed resources whatever the original filter was, so the second pass must use IN.
         original_negate = self.rbac_negate
         original_count = self.count
