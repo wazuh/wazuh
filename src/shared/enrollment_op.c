@@ -636,7 +636,12 @@ static void w_enrollment_load_pass(w_enrollment_cert *cert_cfg) {
             }
 
             fclose(fp);
-            minfo("Using password specified on file: %s", cert_cfg->authpass_file);
+
+            if (cert_cfg->authpass) {
+                minfo("Using password specified on file: %s", cert_cfg->authpass_file);
+            } else {
+                mwarn("Invalid password provided in file: %s. Ignoring it.", cert_cfg->authpass_file);
+            }
         }
 
         if (!cert_cfg->authpass) {

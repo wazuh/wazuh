@@ -475,8 +475,7 @@ int main(int argc, char **argv)
         merror_exit(USER_ERROR, "", group, strerror(errno), errno);
     }
 
-    /* Read the password file before daemonizing so an empty one fails the start */
-    buf[0] = '\0';
+    /* Read the password file before daemonizing so an unusable one fails the start */
     if (config.flags.remote_enrollment && config.flags.use_password) {
         fp = wfopen(AUTHD_PASS, "r");
 
@@ -503,6 +502,11 @@ int main(int argc, char **argv)
             }
 
             fclose(fp);
+
+            if (!authpass) {
+                merror("Invalid password provided in file: %s", AUTHD_PASS);
+                exit(1);
+            }
         }
     }
 
@@ -598,7 +602,7 @@ int main(int argc, char **argv)
 
         /* Check if password is enabled */
         if (config.flags.use_password) {
-            if (buf[0] != '\0') {
+            if (authpass) {
                 minfo("Accepting connections on port %hu. Using password specified on file: %s", config.port, AUTHD_PASS);
             } else {
                 /* Getting temporary pass. */
