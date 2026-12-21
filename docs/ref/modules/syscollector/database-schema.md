@@ -396,7 +396,7 @@ CREATE TABLE dbsync_services (
 - `process_pid` is volatile: it is left out of `checksum`, so a restarted service updates its row without reporting a change
 - Integer columns a platform does not have hold `-1` (`0` for `service_frequency` and `service_target_ephemeral_id`), reported as `null`
 
-`file_path` holds, on Linux, the file the unit was generated from or the unit file, and on Windows the service's `ServiceDll`. Earlier agents stored a different value there, so an upgraded agent stores every service under a new key on its first scan. That first scan of the services table is not reported, even with `notify_first_scan` set to `yes` (`UPGRADE_SQL_STATEMENTS` marks its scan baseline as rewritten, `-1`); the state documents are still replaced.
+`file_path` holds, on Linux, the file the unit was generated from or the unit file, and on Windows the service's `ServiceDll`. Earlier agents stored a different value there, so an upgraded agent stores every service under a new key on its first scan. That first scan of the services table is not reported, even with `notify_first_scan` set to `yes` (`UPGRADE_SQL_STATEMENTS` marks its scan baseline as rewritten, `-1`); the state documents are still replaced. A services table without a baseline when the agent is upgraded (disabled, or never scanned to the end) keeps it unset, so its next scan is a first scan as usual.
 
 ---
 

@@ -401,6 +401,27 @@ TEST_F(SyscollectorBaselineTest, UpgradeRewritesTheServicesWithoutReportingWithN
     EXPECT_GT(baseline(SERVICES_TABLE), 0);
 }
 
+// The upgrade marks only a real baseline: a services table the cleanup emptied before the upgrade
+// still reports its first scan when notify_first_scan asks for it.
+TEST_F(SyscollectorBaselineTest, UpgradeKeepsAServicesTableWithoutBaselineAsAFirstScan)
+{
+    scanOnce({.users = true, .services = true}, false, true);
+    Syscollector::instance().destroy();
+
+    scanOnce({.users = true, .services = false}, false, true);
+    Syscollector::instance().deleteDisableCollectorsData();
+    ASSERT_EQ(baseline(SERVICES_TABLE), 0);
+    Syscollector::instance().destroy();
+
+    execSql("PRAGMA user_version = " + std::to_string(UPGRADE_SQL_STATEMENTS.size()) + ";");
+    clearCaptures();
+
+    scanOnce({.users = true, .services = true}, false, true);
+
+    EXPECT_EQ(reportsOf(SERVICES_TABLE)["created"], 1);
+    EXPECT_GT(baseline(SERVICES_TABLE), 0);
+}
+
 // Without the upgrade, the same rewrite reports the service as deleted and installed.
 TEST_F(SyscollectorBaselineTest, ServiceKeyChangeIsReportedOnceUpgraded)
 {

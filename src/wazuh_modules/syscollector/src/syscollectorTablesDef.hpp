@@ -78,9 +78,10 @@ static const std::vector<std::string> UPGRADE_SQL_STATEMENTS
     "ALTER TABLE dbsync_ports_new RENAME TO dbsync_ports;",
     // The services row changed shape (file_path, executable, pid, null markers), so every service
     // changes once. Marking the scan baseline as rewritten updates the state on the next services
-    // scan without reporting each service as modified, deleted or installed.
+    // scan without reporting each service as modified, deleted or installed. A table without a
+    // baseline keeps it unset: its next scan is still a first scan.
     "UPDATE table_metadata SET last_sync_time = " + std::to_string(SCAN_BASELINE_REWRITTEN) +
-    " WHERE table_name = 'scan_baseline:dbsync_services';",
+    " WHERE table_name = 'scan_baseline:dbsync_services' AND last_sync_time > 0;",
 };
 
 constexpr auto HW_SQL_STATEMENT
