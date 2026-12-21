@@ -23,6 +23,23 @@ std::optional<json::Json> DbInstance::getForLoad(std::string_view key) const
     return read(options, key);
 }
 
+bool DbInstance::isEmpty() const
+{
+    rocksdb::ReadOptions options;
+    options.fill_cache = false;
+    std::unique_ptr<rocksdb::Iterator> it(m_db->NewIterator(options));
+    it->SeekToFirst();
+    if (it->Valid())
+    {
+        return false;
+    }
+    if (!it->status().ok())
+    {
+        throw std::runtime_error(fmt::format("RocksDB error: {}", it->status().ToString()));
+    }
+    return true;
+}
+
 std::optional<json::Json> DbInstance::read(const rocksdb::ReadOptions& options, std::string_view key) const
 {
     std::string value;

@@ -4345,6 +4345,61 @@ TEST_F(IndexerConnectorAsyncTest, SearchWithPitServerErrorThrows)
                  IndexerConnectorException);
 }
 
+// A body without hits is not a transport failure: it carries DocumentRejected, so a caller that retries transport
+// failures does not ask again for an answer that will not change.
+TEST_F(IndexerConnectorAsyncTest, InvalidSearchBodyIsDocumentRejected)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillOnce(Invoke([](auto /*requestParams*/, const auto& postParams, const ConfigurationParameters&)
+                         { answerBody(postParams, R"({"took":1,"timed_out":false})"); }));
+
+    IndexerConnectorAsyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector), "no-hits");
+    PointInTime pit("no_hits_pit", 100, "5m");
+    nlohmann::json query = {{"match_all", nlohmann::json::object()}};
+    nlohmann::json sort = nlohmann::json::array({{{"_shard_doc", "asc"}}});
+
+    try
+    {
+        connector.search(pit, static_cast<std::size_t>(10), query, sort, std::nullopt, std::nullopt);
+        FAIL() << "Expected an IndexerConnectorException";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_EQ(e.category(), IndexerConnectorException::Category::DocumentRejected);
+        EXPECT_EQ(e.statusCode(), 0);
+        EXPECT_STREQ(e.what(), "Search request returned an invalid response: Response does not contain 'hits' field");
+    }
+}
+
+TEST_F(IndexerConnectorAsyncTest, SearchWithoutAnyCallbackIsDocumentRejected)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    // The transport returns without calling onSuccess or onError
+    EXPECT_CALL(mockHttpRequest, post(_, _, _)).WillOnce(Return());
+
+    IndexerConnectorAsyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector), "no-answer");
+    PointInTime pit("no_answer_pit", 100, "5m");
+    nlohmann::json query = {{"match_all", nlohmann::json::object()}};
+    nlohmann::json sort = nlohmann::json::array({{{"_shard_doc", "asc"}}});
+
+    try
+    {
+        connector.search(pit, static_cast<std::size_t>(10), query, sort, std::nullopt, std::nullopt);
+        FAIL() << "Expected an IndexerConnectorException";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_EQ(e.category(), IndexerConnectorException::Category::DocumentRejected);
+        EXPECT_EQ(e.statusCode(), 0);
+        EXPECT_STREQ(e.what(), "Search request failed");
+    }
+}
+
 // =============================================================================
 // Search Tests — Async (index-based, no PIT)
 // =============================================================================
