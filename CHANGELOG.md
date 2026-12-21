@@ -12,7 +12,7 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42727](https://github.com/wazuh/wazuh/pull/42727))
 - Fixed `wazuh-remoted` message workers waiting to send `#ping` replies. ([#42682](https://github.com/wazuh/wazuh/pull/42682))
 - Fixed `wazuh-analysisd` parsing the alert agent IP from event locations that do not follow the `(name) ip->location` format. ([#42680](https://github.com/wazuh/wazuh/pull/42680))
-- Fixed `wazuh-authd` accepting enrollment requests without a password when `use_password` is enabled and the first line of `authd.pass`, counting its newline, is 2 characters or fewer, such as a blank line. The manager now fails to start with that file. ([#42872](https://github.com/wazuh/wazuh/pull/42872))
+- Fixed `wazuh-authd` accepting enrollment requests without a password when `use_password` is enabled and the first line of `authd.pass`, counting its newline, is 2 characters or fewer, such as a blank line. The manager now fails to start with that file, and a restart or a configuration check reports the error without stopping it. ([#42872](https://github.com/wazuh/wazuh/pull/42872))
 
 ### Agent
 
