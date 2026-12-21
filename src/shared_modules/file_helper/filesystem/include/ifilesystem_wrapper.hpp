@@ -125,5 +125,11 @@ class IFileSystemWrapper
         virtual std::optional<std::uintmax_t> directory_size(const std::filesystem::path& path,
                                                              std::uintmax_t maxEntries,
                                                              std::chrono::milliseconds deadline) const = 0;
+
+        /// @brief Returns the last modification time of a file or directory.
+        /// @param path The file or directory to inspect.
+        /// @return Seconds since the Unix epoch, or no value when the path cannot be inspected, is a symbolic
+        /// link (or a junction on Windows), or carries a time at or before the epoch.
+        virtual std::optional<int64_t> last_write_time(const std::filesystem::path& path) const = 0;
 };
 // LCOV_EXCL_STOP

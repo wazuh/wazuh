@@ -284,6 +284,51 @@ TEST_F(NPMTest, getPackages_EmptyFolderSizeIsAbsent)
     EXPECT_FALSE(capturedJson.contains("size"));
 }
 
+TEST_F(NPMTest, getPackages_InstallTimeIsThePackageFolderTime)
+{
+    const std::filesystem::path packageFolder {"/fake/node_modules/package1"};
+
+    EXPECT_CALL(*mockFileSystem, exists(testing::_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(testing::_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(testing::_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(testing::_))
+    .WillRepeatedly(Return(std::vector<std::filesystem::path> {packageFolder}));
+    EXPECT_CALL(*npm, readJson(packageFolder / "package.json"))
+    .WillOnce(Return(nlohmann::json {{"name", "TestPackage1"}, {"version", "1.0.0"}}));
+    EXPECT_CALL(*mockFileSystem, last_write_time(packageFolder)).WillOnce(Return(std::optional<int64_t> {1700000000}));
+
+    nlohmann::json capturedJson;
+    npm->getPackages({"/fake"}, [&](nlohmann::json & json)
+    {
+        capturedJson = json;
+    });
+
+    EXPECT_EQ(capturedJson.at("installed"), "2023-11-14T22:13:20.000Z");
+}
+
+TEST_F(NPMTest, getPackages_UnknownFolderTimeLeavesInstallTimeUnknown)
+{
+    const std::filesystem::path packageFolder {"/fake/node_modules/package1"};
+
+    EXPECT_CALL(*mockFileSystem, exists(testing::_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_directory(testing::_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, is_regular_file(testing::_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*mockFileSystem, list_directory(testing::_))
+    .WillRepeatedly(Return(std::vector<std::filesystem::path> {packageFolder}));
+    EXPECT_CALL(*npm, readJson(packageFolder / "package.json"))
+    .WillOnce(Return(nlohmann::json {{"name", "TestPackage1"}, {"version", "1.0.0"}}));
+    EXPECT_CALL(*mockFileSystem, last_write_time(packageFolder)).WillOnce(Return(std::nullopt));
+
+    nlohmann::json capturedJson;
+    npm->getPackages({"/fake"}, [&](nlohmann::json & json)
+    {
+        capturedJson = json;
+    });
+
+    EXPECT_EQ(capturedJson.at("name"), "TestPackage1");
+    EXPECT_EQ(capturedJson.at("installed"), UNKNOWN_VALUE);
+}
+
 TEST_F(NPMTest, getPackages_LinkedPackageFolderSizeIsAbsent)
 {
     // npm link: the package folder is a link to a whole checkout, which must not be walked
@@ -298,6 +343,8 @@ TEST_F(NPMTest, getPackages_LinkedPackageFolderSizeIsAbsent)
     .WillOnce(Return(nlohmann::json {{"name", "linked"}, {"version", "1.0.0"}}));
     EXPECT_CALL(*mockFileSystem, is_symlink(packageFolder)).WillOnce(Return(true));
     EXPECT_CALL(*mockFileSystem, directory_size(testing::_, testing::_, testing::_)).Times(0);
+    // The link's own time is not when the checkout it points at was installed
+    EXPECT_CALL(*mockFileSystem, last_write_time(testing::_)).Times(0);
 
     nlohmann::json capturedJson;
     npm->getPackages({"/fake"}, [&](nlohmann::json & json)
@@ -305,9 +352,10 @@ TEST_F(NPMTest, getPackages_LinkedPackageFolderSizeIsAbsent)
         capturedJson = json;
     });
 
-    // Still inventoried, only its size is unknown
+    // Still inventoried, only its size and install time are unknown
     EXPECT_EQ(capturedJson.at("name"), "linked");
     EXPECT_FALSE(capturedJson.contains("size"));
+    EXPECT_EQ(capturedJson.at("installed"), UNKNOWN_VALUE);
 }
 
 TEST_F(NPMTest, getPackages_UninspectableFolderIsReportedUnsized)

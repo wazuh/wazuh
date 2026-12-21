@@ -21,6 +21,7 @@
 #include "json.hpp"
 #include "sharedDefs.h"
 #include "stringHelper.h"
+#include "timeHelper.h"
 #include "utilsWrapperLinux.hpp"
 #include <algorithm>
 #include <iostream>
@@ -353,6 +354,22 @@ class PYPI final
                 if (size.has_value())
                 {
                     packageInfo["size"] = *size;
+                }
+
+                // Python keeps no install time. The metadata directory is created when the package is
+                // installed (by pip or by the system package manager); the files inside may carry their
+                // build time. A lone egg-info file has no such directory, so it stays unknown.
+                const auto modified {infoDir.empty() ? std::nullopt : m_fileSystemWrapper->last_write_time(infoDir)};
+
+                if (modified.has_value())
+                {
+                    const auto seconds {std::to_string(*modified)};
+                    const auto installed {Utils::rawTimestampToISO8601(std::string_view {seconds})};
+
+                    if (!installed.empty())
+                    {
+                        packageInfo["installed"] = installed;
+                    }
                 }
 
                 callback(packageInfo);

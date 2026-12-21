@@ -18,6 +18,7 @@
 #include "json.hpp"
 #include "packageMetadataFile.hpp"
 #include "sharedDefs.h"
+#include "timeHelper.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -104,6 +105,20 @@ class NPM final
                             if (size.has_value() && *size > 0)
                             {
                                 packageInfo["size"] = static_cast<int64_t>(*size);
+                            }
+
+                            // npm keeps no install time; the package folder is created when it is installed
+                            const auto modified {m_fileSystemWrapper->last_write_time(folderPath)};
+
+                            if (modified.has_value())
+                            {
+                                const auto seconds {std::to_string(*modified)};
+                                const auto installed {Utils::rawTimestampToISO8601(std::string_view {seconds})};
+
+                                if (!installed.empty())
+                                {
+                                    packageInfo["installed"] = installed;
+                                }
                             }
                         }
 
