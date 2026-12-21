@@ -1712,6 +1712,8 @@ CSV files or similar structured data streams.
   `{"a":{"b":...}}`).
 - Requires an end token to determine the boundary of parsing. If positioned at the end of a parser expression, the end of the string acts as the end token.
   The input is cut at the first occurrence of the end token before it is split, even inside a quoted value.
+- Output names are JSON Pointer tokens: `~0` and `~1` are the only valid escapes after `~`; a name with any other
+    escape is rejected when the asset is built.
 - The delimiter, quote and escape arguments must be single characters, and at least two output names are required;
   otherwise the asset fails to build.
 - Common Errors:
@@ -1825,6 +1827,8 @@ structured data streams.
 - Requires an end token to determine the boundary of parsing. If positioned at the end of a parser expression, the end of
     the string acts as the end token. As in `dsv`, the input is cut at the first occurrence of the end token, even
     inside a quoted value.
+- Output names are JSON Pointer tokens: `~0` and `~1` are the only valid escapes after `~`; a name with any other
+    escape is rejected when the asset is built.
 
 
 ### Signature
@@ -2239,6 +2243,9 @@ nested delimiters or escape sequences.
   For every key, with or without a value, each `.` in the key creates one nested level in the output (`a.b=` maps to
   `{"a":{"b":null}}`), so the destination path has one level per `.` plus one and the limit counts those levels: a key
   with 255 dots is mapped, a key with 256 dots fails. The limit is fixed (not configurable) and is not an input-size limit; the event size is capped by remoted.
+- Keys are written as JSON Pointer tokens: `~0` and `~1` are the pointer escapes (`a~1b=v` maps to the member `a/b`).
+  A `~` followed by any other character, or at the end of the key, is not a valid pointer: the parser fails as on
+  invalid input and the field is not set.
 - It does not require an end token, and ignores one: the last value runs up to the next delimiter or to the end of the
   input, so with `,` as delimiter `a=1,b=2 end` gives `b` the value `2 end`.
 

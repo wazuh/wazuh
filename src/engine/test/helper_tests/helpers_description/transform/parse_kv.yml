@@ -15,6 +15,8 @@ metadata:
     - Keys lose their outer quotes; a key with dots creates nested objects (`a.b=1` gives
       `{"a": {"b": "1"}}`); a key nested deeper than 256 levels fails; when a key is repeated the last
       value wins.
+    - Keys are written as JSON Pointer tokens: `~0` and `~1` are the pointer escapes (the key `a~1b` maps to
+      the member `a/b`); a `~` followed by any other character, or at the end of the key, fails the parse.
     - The resulting object replaces the target field.
 
     Build errors:
@@ -31,6 +33,7 @@ metadata:
     - The input field does not exist or is not a string.
     - The input is not entirely made of key-value pairs, or holds no pair.
     - The quoting is not balanced, or a key is nested deeper than 256 levels.
+    - A key has a `~` not followed by `0` or `1`.
 
 helper_type: transform
 
@@ -172,3 +175,24 @@ test:
     target_field: any_value
     should_pass: false
     description: Rejected at build time because the separator and the delimiter are equal
+  - arguments:
+      input: "a~0b=1 c~1d=2"
+      separator: "="
+      delimiter: " "
+      quote: "'"
+      escape: "\\"
+    target_field: any_value
+    should_pass: true
+    expected:
+      a~b: "1"
+      c/d: "2"
+    description: The JSON Pointer escapes ~0 and ~1 in a key map to ~ and /
+  - arguments:
+      input: "a~2=1 b=2"
+      separator: "="
+      delimiter: " "
+      quote: "'"
+      escape: "\\"
+    target_field: any_value
+    should_pass: false
+    description: Fails when a key has an invalid JSON Pointer escape

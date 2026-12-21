@@ -26207,11 +26207,13 @@ Behavior:
 - The number of values must be exactly the number of output names; otherwise nothing is stored.
 - Every value is stored as a string, without type inference; an empty value becomes null.
 - Each output name is a path relative to the target: a name with `.` or `/` creates nested objects.
+  Output names are JSON Pointer tokens: `~0` and `~1` are the only valid escapes after `~`.
 - The resulting object replaces the target field.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
 - Fewer than 2 or more than 149 output names, or an output name that is not a literal string.
+- An output name with a `~` not followed by `0` or `1`.
 - The target field is a schema field that is not an object.
 
 Notes:
@@ -26846,12 +26848,14 @@ Behavior:
 - The number of values must be exactly the number of output names; otherwise nothing is stored.
 - Every value is stored as a string, without type inference; an empty value becomes null.
 - Each output name is a path relative to the target: a name with `.` or `/` creates nested objects.
+  Output names are JSON Pointer tokens: `~0` and `~1` are the only valid escapes after `~`.
 - The resulting object replaces the target field.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
 - `delimiter`, `quote` or `escape` is not a single-character literal string.
 - Fewer than 2 or more than 146 output names, or an output name that is not a literal string.
+- An output name with a `~` not followed by `0` or `1`.
 - The target field is a schema field that is not an object.
 
 Notes:
@@ -28627,6 +28631,8 @@ Behavior:
 - Keys lose their outer quotes; a key with dots creates nested objects (`a.b=1` gives
   `{"a": {"b": "1"}}`); a key nested deeper than 256 levels fails; when a key is repeated the last
   value wins.
+- Keys are written as JSON Pointer tokens: `~0` and `~1` are the pointer escapes (the key `a~1b` maps to
+  the member `a/b`); a `~` followed by any other character, or at the end of the key, fails the parse.
 - The resulting object replaces the target field.
 
 Build errors:
@@ -28645,6 +28651,7 @@ Notes:
 - The input field does not exist or is not a string.
 - The input is not entirely made of key-value pairs, or holds no pair.
 - The quoting is not balanced, or a key is nested deeper than 256 levels.
+- A key has a `~` not followed by `0` or `1`.
 
 ## Examples
 
@@ -28954,6 +28961,73 @@ normalize:
 ```json
 {
   "input": "a=b=c",
+  "target_field": "any_value"
+}
+```
+
+*The operation was performed with errors*
+
+### Example 10
+
+The JSON Pointer escapes ~0 and ~1 in a key map to ~ and /
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '=', ' ', "'", '\\')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a~0b=1 c~1d=2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a~0b=1 c~1d=2",
+  "target_field": {
+    "a~b": "1",
+    "c/d": "2"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 11
+
+Fails when a key has an invalid JSON Pointer escape
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '=', ' ', "'", '\\')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a~2=1 b=2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a~2=1 b=2",
   "target_field": "any_value"
 }
 ```
