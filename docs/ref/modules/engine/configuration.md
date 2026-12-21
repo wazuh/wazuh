@@ -93,10 +93,10 @@ wazuh-manager-analysisd [-f] [-t] [-d [-d]] [-h] [-V]
 | `-h` | Print the usage to stdout and exit `0`. An unknown option prints the error and the usage to stderr and exits `1`. |
 | `-V` | Print the version (`Wazuh v<version> - Wazuh Inc.`) to stderr, as the other manager daemons do, and exit `0`. |
 
-`wazuh-manager-control start` runs `wazuh-manager-analysisd -t` (with `-d` while debug is enabled with
-`wazuh-manager-control enable debug`) as one of its start checks, then launches the daemon **without any option**.
-The debug level of the running engine is therefore set only by `analysisd.debug`, not by
-`wazuh-manager-control enable debug`.
+`wazuh-manager-control start` runs `wazuh-manager-analysisd -t` as one of its start checks, then launches the
+daemon; while debug is enabled with `wazuh-manager-control enable debug`, both get `-d`. The running engine then
+logs at debug level whatever `analysisd.debug` says, `2` included: the one `-d` takes priority, so trace
+needs the switch disabled and `analysisd.debug=2`. Without the switch, `analysisd.debug` alone sets the level.
 
 After launching it, `start` waits up to 10 seconds for the PID file
 `/var/wazuh-manager/var/run/wazuh-manager-analysisd-<pid>.pid`, then sends `GET /status` to
