@@ -6,6 +6,8 @@
 #include <wiconnector/windexerconnector.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <base/logCapture.hpp>
 #include <base/logging.hpp>
 #include <base/utils/generator.hpp>
 #include <cctype>
@@ -13,6 +15,7 @@
 #include <filesystem>
 #include <keyStore.hpp>
 #include <mutex>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <vector>
@@ -383,6 +386,128 @@ using ::testing::Return;
 using ::testing::SaveArg;
 using ::testing::Throw;
 
+namespace
+{
+
+using namespace std::chrono_literals;
+
+/// Clock that only moves when the code under test sleeps or a test advances it.
+struct FakeTiming
+{
+    std::chrono::steady_clock::time_point now {};
+    std::vector<std::chrono::milliseconds> sleeps; ///< Every slice slept, in order
+    std::vector<double> jitters;                   ///< Jitter of each retry; 0 once used up
+    std::size_t nextJitter {0};
+    std::function<void(std::chrono::milliseconds)> onSleep; ///< Called after each slice
+
+    wiconnector::RetryTiming timing()
+    {
+        return {[this]() { return now; },
+                [this](std::chrono::milliseconds slice)
+                {
+                    sleeps.push_back(slice);
+                    now += slice;
+                    if (onSleep)
+                    {
+                        onSleep(slice);
+                    }
+                },
+                [this]() { return nextJitter < jitters.size() ? jitters[nextJitter++] : 0.0; }};
+    }
+
+    std::chrono::milliseconds slept() const
+    {
+        std::chrono::milliseconds total {0};
+        for (const auto& slice : sleeps)
+        {
+            total += slice;
+        }
+        return total;
+    }
+};
+
+/// One page search as the backend received it.
+struct PageCall
+{
+    std::string pitId;
+    std::size_t size;
+    std::optional<nlohmann::json> searchAfter;
+    std::chrono::milliseconds sleptBefore; ///< Time slept by the retry since the previous search
+};
+
+/**
+ * @brief An IOC index of @p total documents served by search_after, as many per page as the request asks for.
+ *
+ * Before answering call @p n (0-based), `beforeAnswer(n)` may throw (the failure of that call) or advance the clock.
+ */
+struct PagedIocBackend
+{
+    std::size_t total {0};
+    std::function<void(std::size_t)> beforeAnswer;
+    std::function<void()> onConsumerCheck; ///< Called when the consumer check is searched (not a page)
+    FakeTiming* timing {nullptr};
+    std::vector<PageCall> calls;
+
+    static nlohmann::json hitOf(std::size_t i)
+    {
+        const auto name = fmt::format("ioc-{:05}", i);
+        return {{"_id", name},
+                {"_source", {{"document", {{"name", name}, {"type", "ip"}}}}},
+                {"sort", nlohmann::json::array({i, name})}};
+    }
+
+    nlohmann::json answer(const PointInTime& pit, std::size_t size, const std::optional<nlohmann::json>& searchAfter)
+    {
+        const auto slept = timing != nullptr ? timing->slept() : 0ms;
+        std::chrono::milliseconds before = slept;
+        for (const auto& call : calls)
+        {
+            before -= call.sleptBefore;
+        }
+        calls.push_back({pit.getPitId(), size, searchAfter, before});
+
+        if (beforeAnswer)
+        {
+            beforeAnswer(calls.size() - 1);
+        }
+
+        const std::size_t start = searchAfter.has_value() ? searchAfter->at(0).get<std::size_t>() + 1 : 0;
+        nlohmann::json hits = nlohmann::json::array();
+        for (std::size_t i = start; i < total && hits.size() < size; ++i)
+        {
+            hits.push_back(hitOf(i));
+        }
+        return {{"hits", hits}};
+    }
+
+    void install(NiceMock<wiconnector::mocks::MockIndexerConnectorAsync>& mock)
+    {
+        ON_CALL(mock, search(An<const PointInTime&>(), _, _, _, _, _))
+            .WillByDefault(Invoke(
+                [this](const PointInTime& pit,
+                       std::size_t size,
+                       const nlohmann::json& query,
+                       const nlohmann::json&,
+                       const std::optional<nlohmann::json>& searchAfter,
+                       const std::optional<nlohmann::json>&) -> nlohmann::json
+                {
+                    if (query.contains("ids") && query["ids"]["values"][0] == "consumer")
+                    {
+                        if (onConsumerCheck)
+                        {
+                            onConsumerCheck();
+                        }
+                        return {{"total", {{"value", 1}}},
+                                {"hits",
+                                 {{{"_source", {{"status", "ready"}}}, {"sort", nlohmann::json::array({0, "c"})}}}}};
+                    }
+                    return answer(pit, size, searchAfter);
+                }));
+    }
+};
+
+} // namespace
+
 class WIndexerConnectorMockTest : public ::testing::Test
 {
 protected:
@@ -401,8 +526,44 @@ protected:
 
     static PointInTime makePit(const std::string& id = "pit-id-1") { return PointInTime(id, 1234567890ULL, "5m"); }
 
+    /// Serve page searches from an IOC index of @p total documents, on the fake clock.
+    void servePages(std::size_t total)
+    {
+        ON_CALL(*mock, createPointInTime(_, _, _)).WillByDefault(Return(makePit()));
+        backend.total = total;
+        backend.timing = &clock;
+        backend.install(*mock);
+    }
+
+    /// Build the connector with the fake clock.
+    std::unique_ptr<wiconnector::WIndexerConnector> makeRetryingConnector()
+    {
+        return std::make_unique<wiconnector::WIndexerConnector>(std::move(mockOwned), 1000, clock.timing());
+    }
+
+    /// Streams the IOCs, returning the names received.
+    static std::vector<std::string> stream(wiconnector::WIndexerConnector& connector, std::size_t batchSize)
+    {
+        std::vector<std::string> names;
+        connector.streamIocsByType(
+            "ip", batchSize, [&names](const std::string& name, const std::string&) { names.push_back(name); });
+        return names;
+    }
+
+    static std::vector<std::string> allNames(std::size_t total)
+    {
+        std::vector<std::string> names;
+        for (std::size_t i = 0; i < total; ++i)
+        {
+            names.push_back(fmt::format("ioc-{:05}", i));
+        }
+        return names;
+    }
+
     std::unique_ptr<NiceMock<wiconnector::mocks::MockIndexerConnectorAsync>> mockOwned;
     NiceMock<wiconnector::mocks::MockIndexerConnectorAsync>* mock {nullptr};
+    FakeTiming clock;
+    PagedIocBackend backend;
 };
 
 /**************************
@@ -2035,4 +2196,741 @@ TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeStopsAtThePageCeiling)
         EXPECT_THAT(e.what(), HasSubstr("the indexer keeps answering after 100000 pages"));
     }
     EXPECT_EQ(requests, PAGE_CEILING);
+}
+
+/**************************
+ * Sort criteria of the paged searches
+ **************************/
+namespace
+{
+const nlohmann::json BATCH_SORT =
+    R"([{"_shard_doc": "asc"}, {"document.id": {"order": "asc", "unmapped_type": "keyword"}}])"_json;
+const nlohmann::json ID_SORT = R"([{"_shard_doc": "asc"}, {"_id": "asc"}])"_json;
+const nlohmann::json CONSUMER_SORT = R"([{"_shard_doc": "asc"}])"_json;
+
+/// One search as the connector sent it.
+struct CapturedSearch
+{
+    nlohmann::json query;
+    nlohmann::json sort;
+    std::optional<nlohmann::json> searchAfter;
+};
+} // namespace
+
+TEST_F(WIndexerConnectorMockTest, StreamIocsByTypeSortsByShardDocThenDocumentId)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    auto iocPage = [](const std::string& name, int shardDoc)
+    {
+        return nlohmann::json {{"hits",
+                                {{{"_id", name},
+                                  {"_source", {{"document", {{"name", name}, {"type", "ip"}}}}},
+                                  {"sort", nlohmann::json::array({shardDoc, name})}}}}};
+    };
+    const std::vector<nlohmann::json> pages = {
+        iocPage("ioc1", 1), iocPage("ioc2", 2), nlohmann::json {{"hits", nlohmann::json::array()}}};
+
+    std::vector<CapturedSearch> captured;
+    std::size_t nextPage = 0;
+    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&](const PointInTime&,
+                std::size_t,
+                const nlohmann::json& query,
+                const nlohmann::json& sort,
+                const std::optional<nlohmann::json>& searchAfter,
+                const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                captured.push_back({query, sort, searchAfter});
+                if (query.contains("ids"))
+                {
+                    return consumerResponse("ready");
+                }
+                return pages.at(nextPage++);
+            }));
+
+    auto connector = makeConnector();
+    auto count = connector->streamIocsByType(
+        "ip", 1, [](const std::string&, const std::string&) {}, std::optional<std::string_view>("my-consumer"));
+    ASSERT_TRUE(count.has_value());
+    EXPECT_EQ(*count, 2U);
+
+    std::size_t pageSearches = 0;
+    std::size_t consumerSearches = 0;
+    for (const auto& search : captured)
+    {
+        if (search.query.contains("ids"))
+        {
+            ++consumerSearches;
+            EXPECT_EQ(search.sort, CONSUMER_SORT);
+        }
+        else
+        {
+            ++pageSearches;
+            EXPECT_EQ(search.query, R"({"term": {"document.type": "ip"}})"_json);
+            EXPECT_EQ(search.sort, BATCH_SORT);
+        }
+    }
+    EXPECT_EQ(consumerSearches, 1U);
+    EXPECT_EQ(pageSearches, 3U);
+
+    // Each page resumes from the sort value of the last hit of the previous one.
+    std::vector<std::optional<nlohmann::json>> cursors;
+    for (const auto& search : captured)
+    {
+        if (!search.query.contains("ids"))
+        {
+            cursors.push_back(search.searchAfter);
+        }
+    }
+    ASSERT_EQ(cursors.size(), 3U);
+    EXPECT_FALSE(cursors[0].has_value());
+    EXPECT_EQ(cursors[1], nlohmann::json::array({1, "ioc1"}));
+    EXPECT_EQ(cursors[2], nlohmann::json::array({2, "ioc2"}));
+}
+
+TEST_F(WIndexerConnectorMockTest, GetIocTypeHashesSortsByShardDocThenDocumentId)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json hashPage = {{"hits",
+                                {{{"_id", "__ioc_type_hashes__"},
+                                  {"_source", {{"type_hashes", {{"ip", {{"hash", {{"sha256", "h-ip"}}}}}}}}},
+                                  {"sort", nlohmann::json::array({1, "a"})}}}}};
+    nlohmann::json emptyPage = {{"hits", nlohmann::json::array()}};
+
+    std::vector<CapturedSearch> captured;
+    std::size_t nextPage = 0;
+    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&](const PointInTime&,
+                std::size_t,
+                const nlohmann::json& query,
+                const nlohmann::json& sort,
+                const std::optional<nlohmann::json>& searchAfter,
+                const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                captured.push_back({query, sort, searchAfter});
+                if (query.at("ids").at("values").at(0) == "my-consumer")
+                {
+                    return consumerResponse("ready");
+                }
+                return nextPage++ == 0 ? hashPage : emptyPage;
+            }));
+
+    auto connector = makeConnector();
+    auto result = connector->getIocTypeHashes(std::optional<std::string_view>("my-consumer"));
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ((*result)["ip"], "h-ip");
+
+    std::size_t pageSearches = 0;
+    std::size_t consumerSearches = 0;
+    for (const auto& search : captured)
+    {
+        if (search.query.at("ids").at("values").at(0) == "my-consumer")
+        {
+            ++consumerSearches;
+            EXPECT_EQ(search.sort, CONSUMER_SORT);
+        }
+        else
+        {
+            ++pageSearches;
+            EXPECT_EQ(search.query.at("ids").at("values").at(0), "__ioc_type_hashes__");
+            EXPECT_EQ(search.sort, BATCH_SORT);
+        }
+    }
+    EXPECT_EQ(consumerSearches, 1U);
+    EXPECT_EQ(pageSearches, 2U);
+}
+
+TEST_F(WIndexerConnectorMockTest, GetIocTypeHashesPagesPastAManifestWithoutDocumentId)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    // The manifest is the only IOC document without document.id: its sort value comes back null.
+    nlohmann::json manifestPage = {{"hits",
+                                    {{{"_id", "__ioc_type_hashes__"},
+                                      {"_source", {{"type_hashes", {{"ip", {{"hash", {{"sha256", "h-ip"}}}}}}}}},
+                                      {"sort", nlohmann::json::array({7, nullptr})}}}}};
+    nlohmann::json emptyPage = {{"hits", nlohmann::json::array()}};
+
+    std::vector<std::optional<nlohmann::json>> pageCursors;
+    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&](const PointInTime&,
+                std::size_t,
+                const nlohmann::json& query,
+                const nlohmann::json&,
+                const std::optional<nlohmann::json>& searchAfter,
+                const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                if (query.at("ids").at("values").at(0) == "my-consumer")
+                {
+                    return consumerResponse("ready");
+                }
+                pageCursors.push_back(searchAfter);
+                return pageCursors.size() == 1 ? manifestPage : emptyPage;
+            }));
+
+    auto connector = makeConnector();
+    std::optional<std::unordered_map<std::string, std::string>> result;
+    ASSERT_NO_THROW(result = connector->getIocTypeHashes(std::optional<std::string_view>("my-consumer")));
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ((*result)["ip"], "h-ip");
+
+    ASSERT_EQ(pageCursors.size(), 2U);
+    EXPECT_FALSE(pageCursors[0].has_value());
+    ASSERT_TRUE(pageCursors[1].has_value());
+    EXPECT_EQ(*pageCursors[1], nlohmann::json::array({7, nullptr}));
+}
+
+TEST_F(WIndexerConnectorMockTest, PolicySearchesKeepTheIdTiebreaker)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json hits = {
+        {"total", {{"value", 1}}},
+        {"hits",
+         {makePolicyHit(
+             "wazuh-threatintel-policies", "policy1", nlohmann::json::array({5, "e"}), std::string("HASHX"))}}};
+
+    std::vector<nlohmann::json> sorts;
+    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&](const PointInTime&,
+                std::size_t,
+                const nlohmann::json&,
+                const nlohmann::json& sort,
+                const std::optional<nlohmann::json>&,
+                const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                sorts.push_back(sort);
+                return hits;
+            }));
+
+    auto connector = makeConnector(/*maxHits=*/10);
+    auto resources = connector->getPolicy("default");
+    ASSERT_TRUE(resources.has_value());
+
+    ASSERT_FALSE(sorts.empty());
+    for (const auto& sort : sorts)
+    {
+        EXPECT_EQ(sort, ID_SORT);
+    }
+}
+
+TEST_F(WIndexerConnectorMockTest, PolicyHashSearchKeepsTheIdTiebreaker)
+{
+    auto pit = makePit();
+    EXPECT_CALL(*mock, createPointInTime(_, _, _)).WillOnce(Return(pit));
+    EXPECT_CALL(*mock, deletePointInTime(_)).Times(1);
+
+    nlohmann::json policyResp = {{"total", {{"value", 1}}}, {"hits", {policyHit("hash-abc", true)}}};
+
+    std::vector<nlohmann::json> sorts;
+    EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillRepeatedly(Invoke(
+            [&](const PointInTime&,
+                std::size_t,
+                const nlohmann::json&,
+                const nlohmann::json& sort,
+                const std::optional<nlohmann::json>&,
+                const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                sorts.push_back(sort);
+                return sorts.size() == 1 ? consumerResponse("ready") : policyResp;
+            }));
+
+    auto connector = makeConnector();
+    auto result = connector->getPolicyHashAndEnabled("default", std::optional<std::string_view>("my-consumer"));
+    ASSERT_TRUE(result.has_value());
+
+    ASSERT_EQ(sorts.size(), 2U);
+    EXPECT_EQ(sorts[0], CONSUMER_SORT);
+    EXPECT_EQ(sorts[1], ID_SORT);
+}
+
+/****************************************************************************************
+ * Per-page retry of the IOC download
+ ****************************************************************************************/
+
+namespace
+{
+
+IndexerConnectorException
+failure(long status, IndexerConnectorException::Category category = IndexerConnectorException::Category::Other)
+{
+    return IndexerConnectorException(fmt::format("Search request failed with status {}", status), category, status);
+}
+
+std::size_t countRecords(const base::test::LogCapture& capture, logging::Level level, std::string_view text)
+{
+    std::size_t count = 0;
+    for (const auto& record : capture.records(level))
+    {
+        if (record.message.find(text) != std::string::npos)
+        {
+            ++count;
+        }
+    }
+    return count;
+}
+
+} // namespace
+
+class IocThrottleTest
+    : public WIndexerConnectorMockTest
+    , public ::testing::WithParamInterface<long>
+{
+};
+
+// A throttled page is asked again on the same point in time and cursor, for half the hits each time, and nothing
+// already downloaded is lost.
+TEST_P(IocThrottleTest, ThrottledPageIsRetriedOnTheSameCursor)
+{
+    const long status = GetParam();
+    servePages(2600);
+    backend.beforeAnswer = [status](std::size_t call)
+    {
+        if (call == 1 || call == 2)
+        {
+            throw failure(status);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    base::test::LogCapture capture;
+    const auto names = stream(*connector, 1000);
+
+    EXPECT_EQ(names, allNames(2600));
+    ASSERT_GE(backend.calls.size(), 4U);
+    EXPECT_EQ(backend.calls[1].size, 1000U);
+    EXPECT_EQ(backend.calls[2].size, 500U);
+    EXPECT_EQ(backend.calls[3].size, 250U);
+    ASSERT_GE(backend.calls.size(), 5U);
+    EXPECT_EQ(backend.calls[4].size, 500U); // grows back one step at a time
+    for (std::size_t call = 1; call <= 3; ++call)
+    {
+        EXPECT_EQ(backend.calls[call].searchAfter, backend.calls[1].searchAfter) << call;
+        EXPECT_EQ(backend.calls[call].pitId, backend.calls[0].pitId) << call;
+    }
+    ASSERT_TRUE(backend.calls[1].searchAfter.has_value());
+    EXPECT_EQ(countRecords(capture, logging::Level::Warn, "retrying"), 2U);
+    EXPECT_EQ(countRecords(capture, logging::Level::Warn, fmt::format("(status {}); retrying 1 of 5", status)), 1U);
+}
+
+INSTANTIATE_TEST_SUITE_P(ByStatus,
+                         IocThrottleTest,
+                         ::testing::Values(429L, 502L, 503L, 504L),
+                         [](const ::testing::TestParamInfo<long>& info) { return fmt::format("S{}", info.param); });
+
+class IocTransportTest
+    : public WIndexerConnectorMockTest
+    , public ::testing::WithParamInterface<long>
+{
+};
+
+// A search that got no HTTP answer (curl's -1, or 0) is transport and is retried like a 429.
+TEST_P(IocTransportTest, TransportFailureIsRetried)
+{
+    const long status = GetParam();
+    servePages(30);
+    backend.beforeAnswer = [status](std::size_t call)
+    {
+        if (call == 1)
+        {
+            throw failure(status);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    base::test::LogCapture capture;
+    EXPECT_EQ(stream(*connector, 10), allNames(30));
+    ASSERT_GE(backend.calls.size(), 3U);
+    EXPECT_EQ(backend.calls[2].size, 5U);
+    EXPECT_EQ(backend.calls[2].searchAfter, backend.calls[1].searchAfter);
+    // No HTTP status: the warning carries the failure itself
+    EXPECT_EQ(
+        countRecords(capture,
+                     logging::Level::Warn,
+                     fmt::format("(status {}: Search request failed with status {}); retrying 1 of 5", status, status)),
+        1U);
+}
+
+INSTANTIATE_TEST_SUITE_P(ByStatus,
+                         IocTransportTest,
+                         ::testing::Values(-1L, 0L),
+                         [](const ::testing::TestParamInfo<long>& info)
+                         { return std::string(info.param < 0 ? "Minus1" : "Zero"); });
+
+// A page cut down by a retry that comes back full is not the end of the download, and the size grows back.
+TEST_F(WIndexerConnectorMockTest, ShrunkPageThatComesBackFullIsNotTheLast)
+{
+    servePages(2000);
+    backend.beforeAnswer = [](std::size_t call)
+    {
+        if (call == 1)
+        {
+            throw failure(429);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_EQ(stream(*connector, 1000), allNames(2000));
+    ASSERT_EQ(backend.calls.size(), 4U);
+    EXPECT_EQ(backend.calls[2].size, 500U);
+    EXPECT_EQ(backend.calls[3].size, 1000U);
+}
+
+// The hash manifest is one document read under its own retry in IocSync: its pages are not retried here.
+TEST_F(WIndexerConnectorMockTest, HashReadIsNotRetriedPerPage)
+{
+    servePages(1);
+    backend.beforeAnswer = [](std::size_t)
+    {
+        throw failure(429);
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_THROW(connector->getIocTypeHashes(), IndexerConnectorException);
+    EXPECT_EQ(backend.calls.size(), 1U);
+    EXPECT_TRUE(clock.sleeps.empty());
+}
+
+// An answer that will not change by asking again goes to the caller at once.
+TEST_F(WIndexerConnectorMockTest, ClientErrorIsNotRetried)
+{
+    servePages(30);
+    backend.beforeAnswer = [](std::size_t call)
+    {
+        if (call == 1)
+        {
+            throw failure(400);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_THROW(stream(*connector, 10), IndexerConnectorException);
+    EXPECT_EQ(backend.calls.size(), 2U);
+    EXPECT_TRUE(clock.sleeps.empty());
+}
+
+TEST_F(WIndexerConnectorMockTest, ServerErrorIsNotRetried)
+{
+    servePages(30);
+    backend.beforeAnswer = [](std::size_t call)
+    {
+        if (call == 1)
+        {
+            throw failure(500);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_THROW(stream(*connector, 10), IndexerConnectorException);
+    EXPECT_EQ(backend.calls.size(), 2U);
+    EXPECT_TRUE(clock.sleeps.empty());
+}
+
+TEST_F(WIndexerConnectorMockTest, InvalidBodyIsNotRetried)
+{
+    servePages(30);
+    backend.beforeAnswer = [](std::size_t call)
+    {
+        if (call == 1)
+        {
+            throw IndexerConnectorException("Search request returned an invalid response: no hits",
+                                            IndexerConnectorException::Category::DocumentRejected,
+                                            0);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_THROW(stream(*connector, 10), IndexerConnectorException);
+    EXPECT_EQ(backend.calls.size(), 2U);
+    EXPECT_TRUE(clock.sleeps.empty());
+}
+
+// Five retries, each after a wait that doubles from 2 s with the jitter applied before the 30 s cap; then the
+// last failure goes to the caller.
+TEST_F(WIndexerConnectorMockTest, PermanentThrottlingGivesUpAfterFiveRetries)
+{
+    const std::vector<std::pair<double, std::vector<std::chrono::milliseconds>>> cases {{0.5, {3s, 6s, 12s, 24s, 30s}},
+                                                                                        {-0.5, {1s, 2s, 4s, 8s, 16s}}};
+
+    for (const auto& [jitter, expected] : cases)
+    {
+        SCOPED_TRACE(jitter);
+        mockOwned = std::make_unique<NiceMock<wiconnector::mocks::MockIndexerConnectorAsync>>();
+        mock = mockOwned.get();
+        clock = FakeTiming {};
+        clock.jitters.assign(10, jitter);
+        backend = PagedIocBackend {};
+        servePages(10);
+        // Every attempt is throttled; the last one answers 503
+        backend.beforeAnswer = [](std::size_t call)
+        {
+            throw failure(call == 5 ? 503 : 429);
+        };
+        EXPECT_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _)).Times(6);
+
+        auto connector = makeRetryingConnector();
+        try
+        {
+            stream(*connector, 10);
+            FAIL() << "Expected an IndexerConnectorException";
+        }
+        catch (const IndexerConnectorException& e)
+        {
+            EXPECT_EQ(e.statusCode(), 503);
+        }
+
+        ASSERT_EQ(backend.calls.size(), 6U);
+        for (std::size_t retry = 1; retry <= 5; ++retry)
+        {
+            EXPECT_EQ(backend.calls[retry].sleptBefore, expected[retry - 1]) << "retry " << retry;
+        }
+        EXPECT_EQ(clock.slept(), std::accumulate(expected.begin(), expected.end(), 0ms));
+        connector.reset(); // destroys the mock, which verifies its Times(6)
+    }
+}
+
+// A stop requested while a retry waits ends the download without the rest of the wait.
+TEST_F(WIndexerConnectorMockTest, StopDuringTheWaitEndsTheDownload)
+{
+    servePages(30);
+    backend.beforeAnswer = [](std::size_t call)
+    {
+        if (call == 0)
+        {
+            throw failure(429);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    clock.onSleep = [connector = connector.get()](std::chrono::milliseconds)
+    {
+        connector->requestShutdown();
+    };
+
+    EXPECT_THROW(stream(*connector, 10), IndexerConnectorException);
+    EXPECT_LE(clock.slept(), 100ms);
+    EXPECT_EQ(backend.calls.size(), 1U);
+}
+
+// Same, with the real clock and sleep: the shutdown does not wait for the backoff.
+TEST_F(WIndexerConnectorMockTest, StopDuringTheRealWaitReturnsQuickly)
+{
+    ON_CALL(*mock, createPointInTime(_, _, _)).WillByDefault(Return(makePit()));
+    std::atomic<int> calls {0};
+    ON_CALL(*mock, search(An<const PointInTime&>(), _, _, _, _, _))
+        .WillByDefault(Invoke(
+            [&calls](const PointInTime&,
+                     std::size_t,
+                     const nlohmann::json&,
+                     const nlohmann::json&,
+                     const std::optional<nlohmann::json>&,
+                     const std::optional<nlohmann::json>&) -> nlohmann::json
+            {
+                if (calls++ == 0)
+                {
+                    throw failure(429);
+                }
+                return {{"hits", nlohmann::json::array()}};
+            }));
+
+    auto connector =
+        std::make_unique<wiconnector::WIndexerConnector>(std::move(mockOwned), 1000, wiconnector::RetryTiming {});
+    std::thread stopper(
+        [connector = connector.get()]()
+        {
+            std::this_thread::sleep_for(50ms);
+            connector->requestShutdown();
+        });
+
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_THROW(connector->streamIocsByType("ip", 10, [](const std::string&, const std::string&) {}),
+                 IndexerConnectorException);
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    stopper.join();
+
+    EXPECT_LT(elapsed, 1s);
+    EXPECT_EQ(calls.load(), 1);
+}
+
+// The keep-alive of the point in time is renewed when the indexer receives a request: the window of a retry is
+// counted from when the last good page was sent, not from when its answer arrived.
+TEST_F(WIndexerConnectorMockTest, RetryWindowIsCountedFromTheLastGoodRequest)
+{
+    servePages(30);
+    backend.beforeAnswer = [this](std::size_t call)
+    {
+        if (call == 0)
+        {
+            clock.now += 60s; // the answer arrives 60 s after the request was sent
+        }
+        else if (call == 1)
+        {
+            // 239 s after the good page was sent, 179 s after its answer: a 2 s wait ends past 240 s from the send
+            clock.now = std::chrono::steady_clock::time_point {} + 239s;
+            throw failure(429);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_THROW(stream(*connector, 10), IndexerConnectorException);
+    EXPECT_EQ(backend.calls.size(), 2U);
+    EXPECT_TRUE(clock.sleeps.empty());
+}
+
+// Every good page moves the window: a download longer than the window still retries a late page.
+TEST_F(WIndexerConnectorMockTest, RetryWindowMovesWithEveryGoodPage)
+{
+    servePages(50);
+    backend.beforeAnswer = [this](std::size_t call)
+    {
+        if (call < 3)
+        {
+            clock.now += 100s; // three good pages: 300 s since the point in time was created
+        }
+        else if (call == 3)
+        {
+            throw failure(429);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_EQ(stream(*connector, 10), allNames(50));
+    ASSERT_GE(backend.calls.size(), 5U);
+    EXPECT_EQ(backend.calls[4].searchAfter, backend.calls[3].searchAfter);
+    EXPECT_EQ(backend.calls[4].sleptBefore, 2s);
+}
+
+// A page cut down to one hit is not cut down to none: an empty page would end the download as if complete.
+TEST_F(WIndexerConnectorMockTest, ShrunkPageNeverAsksForZeroHits)
+{
+    servePages(7);
+    backend.beforeAnswer = [](std::size_t call)
+    {
+        if (call == 1 || call == 2)
+        {
+            throw failure(429);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_EQ(stream(*connector, 2), allNames(7));
+    ASSERT_GE(backend.calls.size(), 4U);
+    EXPECT_EQ(backend.calls[1].size, 2U);
+    EXPECT_EQ(backend.calls[2].size, 1U);
+    EXPECT_EQ(backend.calls[3].size, 1U);
+}
+
+namespace
+{
+/// The point in time is created in 100 s: sent at 0, answered at 100.
+void createPitIn100s(NiceMock<wiconnector::mocks::MockIndexerConnectorAsync>& mock, FakeTiming& clock)
+{
+    ON_CALL(mock, createPointInTime(_, _, _))
+        .WillByDefault(Invoke(
+            [&clock](const std::vector<std::string>&, std::string_view, bool)
+            {
+                clock.now += 100s;
+                return PointInTime("pit-id-1", 1234567890ULL, "5m");
+            }));
+}
+
+/// Streams with consumer validation, returning the names received.
+std::vector<std::string> streamValidated(wiconnector::WIndexerConnector& connector)
+{
+    std::vector<std::string> names;
+    connector.streamIocsByType(
+        "ip",
+        10,
+        [&names](const std::string& name, const std::string&) { names.push_back(name); },
+        std::optional<std::string_view>("consumer"));
+    return names;
+}
+
+const auto T0 = std::chrono::steady_clock::time_point {};
+} // namespace
+
+// The consumer check sent at 100 s (answered at 160 s) went through: a 429 on the first page at 338 s waits 2 s and
+// ends at 340 s, within 240 s of that send, so it is retried; counted from the PIT creation (0 s) it would not be.
+TEST_F(WIndexerConnectorMockTest, RetryWindowStartsAtTheSendOfTheConsumerCheck)
+{
+    servePages(30);
+    createPitIn100s(*mock, clock);
+    backend.onConsumerCheck = [this]()
+    {
+        clock.now += 60s;
+    };
+    backend.beforeAnswer = [this](std::size_t call)
+    {
+        if (call == 0)
+        {
+            clock.now = T0 + 338s;
+            throw failure(429);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_EQ(streamValidated(*connector), allNames(30));
+    ASSERT_GE(backend.calls.size(), 2U);
+    EXPECT_EQ(backend.calls[1].sleptBefore, 2s);
+}
+
+// Same, with the 429 at 360 s: a wait ending at 362 s is past 240 s from the send of the consumer check (100 s),
+// though not from its answer (160 s), so it is not retried.
+TEST_F(WIndexerConnectorMockTest, RetryWindowDoesNotStartAtTheAnswerOfTheConsumerCheck)
+{
+    servePages(30);
+    createPitIn100s(*mock, clock);
+    backend.onConsumerCheck = [this]()
+    {
+        clock.now += 60s;
+    };
+    backend.beforeAnswer = [this](std::size_t call)
+    {
+        if (call == 0)
+        {
+            clock.now = T0 + 360s;
+            throw failure(429);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_THROW(streamValidated(*connector), IndexerConnectorException);
+    EXPECT_EQ(backend.calls.size(), 1U);
+    EXPECT_TRUE(clock.sleeps.empty());
+}
+
+// Without a consumer check the window starts when the PIT creation is sent (0 s), not when it is answered (100 s):
+// a 429 at 290 s, whose wait would end at 292 s, is not retried.
+TEST_F(WIndexerConnectorMockTest, RetryWindowStartsAtTheSendOfThePitCreation)
+{
+    servePages(30);
+    createPitIn100s(*mock, clock);
+    backend.beforeAnswer = [this](std::size_t call)
+    {
+        if (call == 0)
+        {
+            clock.now = T0 + 290s;
+            throw failure(429);
+        }
+    };
+
+    auto connector = makeRetryingConnector();
+    EXPECT_THROW(stream(*connector, 10), IndexerConnectorException);
+    EXPECT_EQ(backend.calls.size(), 1U);
+    EXPECT_TRUE(clock.sleeps.empty());
 }
