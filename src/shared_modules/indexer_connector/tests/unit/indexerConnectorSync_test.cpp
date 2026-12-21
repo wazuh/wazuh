@@ -22,6 +22,7 @@
 #include <sstream>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <variant>
 #include <vector>
 
@@ -2418,14 +2419,13 @@ TEST_F(IndexerConnectorSyncTest, ExecuteUpdateByQueryError)
     // Setup error expectation
     EXPECT_CALL(mockHttpRequest, post(_, _, _))
         .WillOnce(Invoke(
-            [](auto requestParams, const auto& postParams, auto /*configParams*/)
+            [](auto /*requestParams*/, const auto& postParams, auto /*configParams*/)
             {
+                // The transport calls onError(error, statusCode, responseBody).
                 if (std::holds_alternative<TPostRequestParameters<const std::string&>>(postParams))
                 {
-                    std::string url;
-                    std::visit([&url](const auto& params) { url = params.url.url(); }, requestParams);
                     std::get<TPostRequestParameters<const std::string&>>(postParams)
-                        .onError(url, 500, "Internal server error");
+                        .onError("Server error", 500, "Internal server error");
                 }
             }));
 
@@ -2437,8 +2437,18 @@ TEST_F(IndexerConnectorSyncTest, ExecuteUpdateByQueryError)
     updateQuery["script"]["source"] = "ctx._source.field = params.value";
     updateQuery["script"]["params"]["value"] = "new-value";
 
-    // Call should throw exception on fatal error
-    EXPECT_THROW(connector.executeUpdateByQuery(indices, updateQuery), IndexerConnectorException);
+    // Call should throw exception on fatal error, carrying the status and the body
+    try
+    {
+        connector.executeUpdateByQuery(indices, updateQuery);
+        FAIL() << "executeUpdateByQuery should have thrown";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_THAT(e.what(), HasSubstr("Update by query failed (status 500): Server error"));
+        EXPECT_THAT(e.what(), HasSubstr(" - Internal server error"));
+        EXPECT_EQ(e.statusCode(), 500);
+    }
 
     EXPECT_FALSE(notifyCalled) << "Notify callback should not have been called on error";
 }
@@ -2457,14 +2467,13 @@ TEST_F(IndexerConnectorSyncTest, ExecuteUpdateByQueryWithRetry)
     // Call fails with version conflict
     EXPECT_CALL(mockHttpRequest, post(_, _, _))
         .WillOnce(Invoke(
-            [](auto requestParams, const auto& postParams, auto /*configParams*/)
+            [](auto /*requestParams*/, const auto& postParams, auto /*configParams*/)
             {
+                // The transport calls onError(error, statusCode, responseBody).
                 if (std::holds_alternative<TPostRequestParameters<const std::string&>>(postParams))
                 {
-                    std::string url;
-                    std::visit([&url](const auto& params) { url = params.url.url(); }, requestParams);
                     std::get<TPostRequestParameters<const std::string&>>(postParams)
-                        .onError(url, 409, "Version conflict");
+                        .onError("Client error", 409, "Version conflict");
                 }
             }));
 
@@ -2756,22 +2765,437 @@ TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryError)
     // Setup error expectation
     EXPECT_CALL(mockHttpRequest, post(_, _, _))
         .WillOnce(Invoke(
-            [](auto requestParams, const auto& postParams, auto /*configParams*/)
+            [](auto /*requestParams*/, const auto& postParams, auto /*configParams*/)
             {
+                // The transport calls onError(error, statusCode, responseBody).
                 if (std::holds_alternative<TPostRequestParameters<const std::string&>>(postParams))
                 {
-                    std::string url;
-                    std::visit([&url](const auto& params) { url = params.url.url(); }, requestParams);
                     std::get<TPostRequestParameters<const std::string&>>(postParams)
-                        .onError(url, 500, "Internal server error");
+                        .onError("Server error", 500, "Internal server error");
                 }
             }));
 
     nlohmann::json searchQuery;
     searchQuery["query"]["term"]["wazuh.agent.id"] = "001";
 
-    // Call should throw exception on error
+    // Call should throw exception on error, carrying the status and the body
+    try
+    {
+        connector.executeSearchQuery("wazuh-states-vulnerabilities", searchQuery);
+        FAIL() << "executeSearchQuery should have thrown";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_STREQ(e.what(), "Search query failed (status 500): Server error - Internal server error");
+        EXPECT_EQ(e.statusCode(), 500);
+    }
+}
+
+namespace
+{
+    /// What OpenSearch answers when the queried index does not exist.
+    constexpr auto INDEX_NOT_FOUND_BODY =
+        R"({"error":{"root_cause":[{"type":"index_not_found_exception","reason":"no such index [wazuh-states-vulnerabilities]","index":"wazuh-states-vulnerabilities"}],"type":"index_not_found_exception","reason":"no such index [wazuh-states-vulnerabilities]","index":"wazuh-states-vulnerabilities"},"status":404})";
+
+    /// Fails a POST the way the transport does: onError(error, statusCode, responseBody).
+    template<typename PostParams>
+    void answerPostError(PostParams& postParams, const std::string& error, long statusCode, const std::string& body)
+    {
+        if (std::holds_alternative<TPostRequestParameters<const std::string&>>(postParams))
+        {
+            std::get<TPostRequestParameters<const std::string&>>(postParams).onError(error, statusCode, body);
+        }
+        else
+        {
+            std::get<TPostRequestParameters<std::string&&>>(postParams).onError(error, statusCode, body);
+        }
+    }
+
+    /// Answers a POST with a successful, empty search result.
+    template<typename PostParams>
+    void answerPostEmptyHits(PostParams& postParams)
+    {
+        nlohmann::json response;
+        response["hits"]["total"]["value"] = 0;
+        response["hits"]["hits"] = nlohmann::json::array();
+        if (std::holds_alternative<TPostRequestParameters<const std::string&>>(postParams))
+        {
+            std::get<TPostRequestParameters<const std::string&>>(postParams).onSuccess(response.dump());
+        }
+        else
+        {
+            std::get<TPostRequestParameters<std::string&&>>(postParams).onSuccess(response.dump());
+        }
+    }
+
+    /// Runs a search answered with (error, statusCode, body) and returns the exception it threw.
+    IndexerConnectorException failedSearch(IndexerConnectorSyncImplTest& connector,
+                                           MockHTTPRequest& mockHttpRequest,
+                                           const std::string& error,
+                                           long statusCode,
+                                           const std::string& body)
+    {
+        EXPECT_CALL(mockHttpRequest, post(_, _, _))
+            .WillOnce(Invoke([error, statusCode, body](auto, auto postParams, auto)
+                             { answerPostError(postParams, error, statusCode, body); }));
+
+        nlohmann::json searchQuery;
+        searchQuery["query"]["term"]["wazuh.agent.id"] = "001";
+        try
+        {
+            connector.executeSearchQuery("wazuh-states-vulnerabilities", searchQuery);
+        }
+        catch (const IndexerConnectorException& e)
+        {
+            return e;
+        }
+        ADD_FAILURE() << "executeSearchQuery should have thrown";
+        return IndexerConnectorException("no exception");
+    }
+} // namespace
+
+// CA-E4-1: a missing index is the caller's decision, so the search logs it at debug2, not as a warning.
+TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryIndexNotFoundLogsAtDebugAndThrows)
+{
+    ScopedLogCapture logs;
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    const auto e = failedSearch(connector, mockHttpRequest, "Client error", 404, INDEX_NOT_FOUND_BODY);
+
+    EXPECT_EQ(std::string(e.what()),
+              std::string("Search query failed (status 404): Client error - ") +
+                  std::string(INDEX_NOT_FOUND_BODY).substr(0, 256));
+    EXPECT_THAT(e.what(), HasSubstr("index_not_found_exception"));
+    EXPECT_EQ(e.statusCode(), 404);
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_DEBUG_VERBOSE, "Search query failed: Client error, status code: 404"),
+              1U);
+    EXPECT_FALSE(logs.containsAtLevel(Log::LOGLEVEL_WARNING, "Search query failed"));
+}
+
+// CA-E4-2: any other failure still warns -- a 500, and a 404 that is not a missing index. 502/503/504 are
+// NOT here: they are retried now (see ExecuteSearchQueryRetriesARetryableServerError).
+TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryOtherFailuresWarnAndThrow)
+{
+    const std::vector<std::tuple<std::string, long, std::string>> failures {
+        {"Server error", 500, R"({"error":"internal error"})"},
+        {"Client error", 403, R"({"error":{"type":"security_exception"},"status":403})"},
+        {"Client error", 404, "Not Found"},
+    };
+
+    for (const auto& [error, statusCode, body] : failures)
+    {
+        SCOPED_TRACE(statusCode);
+        ScopedLogCapture logs;
+        auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+        EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+        IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+        const auto e = failedSearch(connector, mockHttpRequest, error, statusCode, body);
+
+        EXPECT_EQ(std::string(e.what()),
+                  "Search query failed (status " + std::to_string(statusCode) + "): " + error + " - " + body);
+        EXPECT_EQ(e.statusCode(), statusCode);
+        EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING,
+                                    "Search query failed: " + error + ", status code: " + std::to_string(statusCode)),
+                  1U);
+        EXPECT_FALSE(logs.containsAtLevel(Log::LOGLEVEL_DEBUG_VERBOSE, "Search query failed"));
+    }
+}
+
+// A read is idempotent, so a transport failure (no HTTP status) is retried instead of losing the caller's
+// whole operation -- for the VD, a scan including the new findings it had already computed.
+TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryRetriesATransportFailure)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    int calls = 0;
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .Times(2)
+        .WillOnce(Invoke(
+            [&calls](auto, auto postParams, auto)
+            {
+                ++calls;
+                answerPostError(postParams, "Connection refused", -1, "");
+            }))
+        .WillOnce(Invoke(
+            [&calls](auto, auto postParams, auto)
+            {
+                ++calls;
+                answerPostEmptyHits(postParams);
+            }));
+
+    IndexerConnectorSyncImplSmallBulk connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    nlohmann::json searchQuery;
+    searchQuery["query"]["term"]["wazuh.agent.id"] = "001";
+    const auto result = connector.executeSearchQuery("wazuh-states-vulnerabilities", searchQuery);
+
+    EXPECT_EQ(calls, 2) << "a transport failure must be retried, not thrown on the first attempt";
+    EXPECT_EQ(result["hits"]["total"]["value"], 0);
+}
+
+// 502/503/504 are what a cluster answers while it reshuffles; the retry goes to the next host.
+TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryRetriesARetryableServerError)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    int calls = 0;
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .Times(2)
+        .WillOnce(Invoke(
+            [&calls](auto, auto postParams, auto)
+            {
+                ++calls;
+                answerPostError(postParams, "Server error", 503, R"({"error":"cluster unavailable"})");
+            }))
+        .WillOnce(Invoke(
+            [&calls](auto, auto postParams, auto)
+            {
+                ++calls;
+                answerPostEmptyHits(postParams);
+            }));
+
+    IndexerConnectorSyncImplSmallBulk connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    nlohmann::json searchQuery;
+    searchQuery["query"]["term"]["wazuh.agent.id"] = "001";
+    const auto result = connector.executeSearchQuery("wazuh-states-vulnerabilities", searchQuery);
+
+    EXPECT_EQ(calls, 2) << "a 503 must be retried like the bulk path does";
+    EXPECT_EQ(result["hits"]["total"]["value"], 0);
+}
+
+// 500 stays non-retryable: it may be deterministic, and retrying it would only burn the budget.
+TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryDoesNotRetryA500)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    int calls = 0;
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .Times(1)
+        .WillOnce(Invoke(
+            [&calls](auto, auto postParams, auto)
+            {
+                ++calls;
+                answerPostError(postParams, "Server error", 500, "Internal server error");
+            }));
+
+    IndexerConnectorSyncImplSmallBulk connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    nlohmann::json searchQuery;
+    searchQuery["query"]["term"]["wazuh.agent.id"] = "001";
     EXPECT_THROW(connector.executeSearchQuery("wazuh-states-vulnerabilities", searchQuery), IndexerConnectorException);
+
+    EXPECT_EQ(calls, 1) << "a 500 must fail on the first attempt";
+}
+
+// A 2xx whose body is not JSON (e.g. a proxy's HTML page) is deterministic: it fails on the first
+// attempt with the parse error, instead of being retried as a transport failure. The mock reproduces
+// HTTPRequest::post()'s real contract -- onSuccess runs inside its try, and any exception it throws is
+// forwarded to onError with status -1 -- which a mock that only calls onSuccess would bypass.
+TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryInvalidResponseIsNotRetried)
+{
+    ScopedLogCapture logs;
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    constexpr auto HTML_BODY = "<html><body>proxy page</body></html>";
+    int calls = 0;
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillRepeatedly(Invoke(
+            [&calls](auto, auto postParams, auto)
+            {
+                ++calls;
+                auto& params = std::get<TPostRequestParameters<const std::string&>>(postParams);
+                try
+                {
+                    params.onSuccess(HTML_BODY);
+                }
+                catch (const std::exception& ex)
+                {
+                    params.onError(ex.what(), -1, "");
+                }
+            }));
+
+    IndexerConnectorSyncImplSmallBulk connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    nlohmann::json searchQuery;
+    searchQuery["query"]["term"]["wazuh.agent.id"] = "001";
+    try
+    {
+        connector.executeSearchQuery("wazuh-states-vulnerabilities", searchQuery);
+        FAIL() << "executeSearchQuery should have thrown";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_THAT(e.what(), HasSubstr("Search query returned an invalid response: "));
+        EXPECT_THAT(e.what(), HasSubstr("parse_error"));
+        EXPECT_THAT(e.what(), HasSubstr(HTML_BODY));
+        EXPECT_EQ(e.category(), IndexerConnectorException::Category::Other);
+    }
+
+    EXPECT_EQ(calls, 1) << "an unparseable 2xx body must fail on the first attempt, not be retried";
+    EXPECT_TRUE(logs.containsAtLevel(Log::LOGLEVEL_WARNING, "Search query returned an invalid response"));
+    EXPECT_FALSE(logs.containsAtLevel(Log::LOGLEVEL_DEBUG_VERBOSE, "Transport-level failure"));
+}
+
+// The update path gains the same 502/503/504 retry the transport failure already had.
+TEST_F(IndexerConnectorSyncTest, ExecuteUpdateByQueryRetriesARetryableServerError)
+{
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+    int calls = 0;
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .Times(2)
+        .WillOnce(Invoke(
+            [&calls](auto, auto postParams, auto)
+            {
+                ++calls;
+                answerPostError(postParams, "Server error", 502, R"({"error":"bad gateway"})");
+            }))
+        .WillOnce(Invoke(
+            [&calls](auto, auto postParams, auto)
+            {
+                ++calls;
+                const std::string body = R"({"took":1,"updated":1,"total":1,"noops":0,"failures":[]})";
+                if (std::holds_alternative<TPostRequestParameters<const std::string&>>(postParams))
+                {
+                    std::get<TPostRequestParameters<const std::string&>>(postParams).onSuccess(body);
+                }
+                else
+                {
+                    std::get<TPostRequestParameters<std::string&&>>(postParams).onSuccess(std::string(body));
+                }
+            }));
+
+    IndexerConnectorSyncImplSmallBulk connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    nlohmann::json updateQuery;
+    updateQuery["query"]["term"]["wazuh.agent.id"] = "001";
+    updateQuery["script"]["source"] = "ctx._source.host.os = params.os";
+    EXPECT_NO_THROW(connector.executeUpdateByQuery({"wazuh-states-vulnerabilities"}, updateQuery));
+
+    EXPECT_EQ(calls, 2) << "a 502 must be retried, like the transport failure above it";
+}
+
+// CA-E4-3: an update_by_query on a missing index carries the status and the body, logs at debug2 and
+// KEEPS the pending notify callbacks: it is a no-op for the caller, not a failed write.
+TEST_F(IndexerConnectorSyncTest, ExecuteUpdateByQueryIndexNotFoundLogsAtDebugAndThrows)
+{
+    ScopedLogCapture logs;
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillOnce(Invoke([](auto, auto postParams, auto)
+                         { answerPostError(postParams, "Client error", 404, INDEX_NOT_FOUND_BODY); }));
+
+    bool notifyCalled = false;
+    connector.registerNotify([&notifyCalled]() { notifyCalled = true; });
+
+    nlohmann::json updateQuery;
+    updateQuery["query"]["term"]["wazuh.agent.id"] = "001";
+    updateQuery["script"]["source"] = "ctx._source.host.os = params.os";
+
+    try
+    {
+        connector.executeUpdateByQuery({"wazuh-states-vulnerabilities"}, updateQuery);
+        FAIL() << "executeUpdateByQuery should have thrown";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        // The whole message pins the 256-byte truncation of the body, as the search test does.
+        EXPECT_EQ(std::string(e.what()),
+                  std::string("Update by query failed (status 404): Client error - ") +
+                      std::string(INDEX_NOT_FOUND_BODY).substr(0, 256));
+        EXPECT_THAT(e.what(), HasSubstr(R"({"error":{"root_cause":[{"type":"index_not_found_exception")"));
+        EXPECT_EQ(e.statusCode(), 404);
+    }
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_DEBUG_VERBOSE, "Update by query failed: Client error, status code: 404"),
+              1U);
+    EXPECT_FALSE(logs.containsAtLevel(Log::LOGLEVEL_WARNING, "Update by query failed"));
+
+    // Nothing was written, so the session that registered them is not broken: the callbacks (e.g.
+    // unlockAgent) must still fire, exactly as on the filtered-indices no-op. Dropping them would
+    // hang the session on an update the caller treats as a no-op (the VD's host.os refresh on a
+    // fresh install).
+    connector.invokePendingCallbacks();
+    EXPECT_TRUE(notifyCalled) << "a missing index is a no-op: the pending callbacks must be preserved";
+}
+
+// CA-E4-3: any other update_by_query failure warns, with the status in what().
+TEST_F(IndexerConnectorSyncTest, ExecuteUpdateByQueryServerErrorWarnsAndThrows)
+{
+    ScopedLogCapture logs;
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillOnce(Invoke([](auto, auto postParams, auto)
+                         { answerPostError(postParams, "Server error", 500, "Internal server error"); }));
+
+    bool notifyCalled = false;
+    connector.registerNotify([&notifyCalled]() { notifyCalled = true; });
+
+    nlohmann::json updateQuery;
+    updateQuery["query"]["term"]["wazuh.agent.id"] = "001";
+    updateQuery["script"]["source"] = "ctx._source.host.os = params.os";
+
+    try
+    {
+        connector.executeUpdateByQuery({"wazuh-states-vulnerabilities"}, updateQuery);
+        FAIL() << "executeUpdateByQuery should have thrown";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_STREQ(e.what(), "Update by query failed (status 500): Server error - Internal server error");
+        EXPECT_EQ(e.statusCode(), 500);
+    }
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Update by query failed: Server error, status code: 500"), 1U);
+    EXPECT_FALSE(logs.containsAtLevel(Log::LOGLEVEL_DEBUG_VERBOSE, "Update by query failed"));
+
+    // A real failure still drops them: only the missing-index no-op keeps the callbacks.
+    connector.invokePendingCallbacks();
+    EXPECT_FALSE(notifyCalled) << "a failed update must not notify the session as if it had been applied";
+}
+
+// CA-E4-3: a 404 that is NOT a missing index (no index_not_found_exception in the body) still warns: the
+// debug level is keyed on the body, not on the status alone.
+TEST_F(IndexerConnectorSyncTest, ExecuteUpdateByQueryPlainNotFoundWarnsAndThrows)
+{
+    ScopedLogCapture logs;
+    auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+    EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+    IndexerConnectorSyncImplTest connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
+
+    EXPECT_CALL(mockHttpRequest, post(_, _, _))
+        .WillOnce(
+            Invoke([](auto, auto postParams, auto) { answerPostError(postParams, "Client error", 404, "Not Found"); }));
+
+    nlohmann::json updateQuery;
+    updateQuery["query"]["term"]["wazuh.agent.id"] = "001";
+    updateQuery["script"]["source"] = "ctx._source.host.os = params.os";
+
+    try
+    {
+        connector.executeUpdateByQuery({"wazuh-states-vulnerabilities"}, updateQuery);
+        FAIL() << "executeUpdateByQuery should have thrown";
+    }
+    catch (const IndexerConnectorException& e)
+    {
+        EXPECT_STREQ(e.what(), "Update by query failed (status 404): Client error - Not Found");
+        EXPECT_EQ(e.statusCode(), 404);
+    }
+    EXPECT_EQ(logs.countAtLevel(Log::LOGLEVEL_WARNING, "Update by query failed: Client error, status code: 404"), 1U);
+    EXPECT_FALSE(logs.containsAtLevel(Log::LOGLEVEL_DEBUG_VERBOSE, "Update by query failed"));
 }
 
 TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryError429TooManyRequestsWithRetry)
@@ -5185,8 +5609,13 @@ TEST_F(IndexerConnectorSyncTest, SearchWithPitFlagRefusalKeepsStatus)
     EXPECT_EQ(e.category(), IndexerConnectorException::Category::Other);
 }
 
+// A 503 refusal is retried like any other 503 and, once the budget is spent, keeps its status; a 500
+// refusal is not retried.
 TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryRefusalKeepsStatus)
 {
+    config["max_retry_attempts"] = 2;
+    config["max_retry_duration_seconds"] = 0;
+
     for (const long status : {503L, 500L})
     {
         auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
@@ -5210,8 +5639,140 @@ TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryRefusalKeepsStatus)
         const auto e = captureException([&connector, &query]() { connector.executeSearchQuery("test-index", query); });
 
         EXPECT_EQ(e.statusCode(), status);
-        EXPECT_EQ(e.category(), IndexerConnectorException::Category::Other);
-        EXPECT_EQ(postCalls, 1) << "status " << status;
+        if (status == 503)
+        {
+            EXPECT_EQ(e.category(), IndexerConnectorException::Category::RetryExhausted);
+            EXPECT_EQ(postCalls, 2) << "status " << status;
+        }
+        else
+        {
+            EXPECT_EQ(e.category(), IndexerConnectorException::Category::Other);
+            EXPECT_EQ(postCalls, 1) << "status " << status;
+        }
+    }
+}
+
+// The exhaustion exception carries the status of the last attempt when it was a 502/503/504.
+TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryExhaustionKeepsTheLastServerStatus)
+{
+    config["max_retry_attempts"] = 2;
+    config["max_retry_duration_seconds"] = 0;
+
+    const std::vector<std::pair<std::vector<long>, long>> cases {
+        {{502L, 502L}, 502L}, {{504L, 504L}, 504L}, {{502L, 504L}, 504L}, {{504L, 502L}, 502L}};
+
+    for (const auto& [statuses, expectedStatus] : cases)
+    {
+        auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+        EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+        NiceMock<MockHTTPRequest> localHttpRequest;
+        int postCalls = 0;
+        EXPECT_CALL(localHttpRequest, post(_, _, _))
+            .WillRepeatedly(Invoke(
+                [&postCalls, &statuses = statuses](auto, auto postParams, const ConfigurationParameters&)
+                {
+                    const auto index = std::min(static_cast<std::size_t>(postCalls), statuses.size() - 1);
+                    ++postCalls;
+                    answerError(postParams, "Server error", statuses[index], R"({"error":"cluster unavailable"})");
+                }));
+
+        IndexerConnectorSyncImplTest connector(config, nullptr, &localHttpRequest, std::move(mockSelector));
+
+        nlohmann::json query;
+        query["query"] = MATCH_ALL;
+
+        const auto e = captureException([&connector, &query]() { connector.executeSearchQuery("test-index", query); });
+
+        EXPECT_EQ(e.category(), IndexerConnectorException::Category::RetryExhausted)
+            << "last status " << expectedStatus;
+        EXPECT_EQ(e.statusCode(), expectedStatus);
+        EXPECT_EQ(std::string(e.what()), "Search query retry budget exhausted");
+        EXPECT_EQ(postCalls, 2) << "last status " << expectedStatus;
+    }
+}
+
+// A last attempt answered 429, or with no HTTP response at all, leaves the exhaustion without a status,
+// even after a 503.
+TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryExhaustionAfterA429HasNoStatus)
+{
+    config["max_retry_attempts"] = 2;
+    config["max_retry_duration_seconds"] = 0;
+
+    for (const long lastStatus : {429L, -1L})
+    {
+        auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+        EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+        NiceMock<MockHTTPRequest> localHttpRequest;
+        int postCalls = 0;
+        EXPECT_CALL(localHttpRequest, post(_, _, _))
+            .WillRepeatedly(Invoke(
+                [&postCalls, lastStatus](auto, auto postParams, const ConfigurationParameters&)
+                {
+                    if (++postCalls == 1)
+                    {
+                        answerError(postParams, "Server error", 503, R"({"error":"cluster unavailable"})");
+                    }
+                    else if (lastStatus == 429L)
+                    {
+                        answerError(postParams, "Too many requests", lastStatus);
+                    }
+                    else
+                    {
+                        answerError(postParams, "Couldn't connect to server", lastStatus);
+                    }
+                }));
+
+        IndexerConnectorSyncImplTest connector(config, nullptr, &localHttpRequest, std::move(mockSelector));
+
+        nlohmann::json query;
+        query["query"] = MATCH_ALL;
+
+        const auto e = captureException([&connector, &query]() { connector.executeSearchQuery("test-index", query); });
+
+        EXPECT_EQ(e.category(), IndexerConnectorException::Category::RetryExhausted) << "last status " << lastStatus;
+        EXPECT_EQ(e.statusCode(), 0) << "last status " << lastStatus;
+        EXPECT_EQ(postCalls, 2) << "last status " << lastStatus;
+    }
+}
+
+TEST_F(IndexerConnectorSyncTest, UpdateByQueryExhaustionKeepsTheLastServerStatus)
+{
+    config["max_retry_attempts"] = 2;
+    config["max_retry_duration_seconds"] = 0;
+
+    for (const auto& [lastStatus, expectedStatus] : {std::pair<long, long> {502L, 502L},
+                                                     std::pair<long, long> {504L, 504L},
+                                                     std::pair<long, long> {429L, 0L},
+                                                     std::pair<long, long> {-1L, 0L}})
+    {
+        auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+        EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+        NiceMock<MockHTTPRequest> localHttpRequest;
+        int postCalls = 0;
+        EXPECT_CALL(localHttpRequest, post(_, _, _))
+            .WillRepeatedly(Invoke(
+                [&postCalls, lastStatus = lastStatus](auto, auto postParams, auto)
+                {
+                    const long status = (++postCalls == 1) ? 503L : lastStatus;
+                    answerError(postParams, "Server error", status, R"({"error":"cluster unavailable"})");
+                }));
+
+        IndexerConnectorSyncImplTest connector(config, nullptr, &localHttpRequest, std::move(mockSelector));
+
+        nlohmann::json updateQuery;
+        updateQuery["query"]["term"]["field"] = "value";
+        updateQuery["script"]["source"] = "ctx._source.field = params.value";
+
+        const auto e = captureException([&connector, &updateQuery]()
+                                        { connector.executeUpdateByQuery({"test-index"}, updateQuery); });
+
+        EXPECT_EQ(e.category(), IndexerConnectorException::Category::RetryExhausted) << "last status " << lastStatus;
+        EXPECT_EQ(e.statusCode(), expectedStatus) << "last status " << lastStatus;
+        EXPECT_EQ(std::string(e.what()), "Update by query retry budget exhausted") << "last status " << lastStatus;
+        EXPECT_EQ(postCalls, 2) << "last status " << lastStatus;
     }
 }
 
@@ -5243,6 +5804,9 @@ TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryMissingIndexKeepsStatusAndMes
 
 TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryWithPaginationRefusalOnSecondPagePropagates)
 {
+    config["max_retry_attempts"] = 2;
+    config["max_retry_duration_seconds"] = 0;
+
     auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
     EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
 
@@ -5279,8 +5843,9 @@ TEST_F(IndexerConnectorSyncTest, ExecuteSearchQueryWithPaginationRefusalOnSecond
         });
 
     EXPECT_EQ(callbackCount, 1);
+    EXPECT_EQ(e.category(), IndexerConnectorException::Category::RetryExhausted);
     EXPECT_EQ(e.statusCode(), 503);
-    EXPECT_EQ(postCalls, 2) << "The refused page must not be retried";
+    EXPECT_EQ(postCalls, 3) << "One request for the first page and two for the refused page, within the budget";
 }
 
 // =============================================================================
@@ -6712,6 +7277,91 @@ TEST_F(IndexerConnectorSyncTest, Recursive413SplitsDeliverEveryDocumentExactlyOn
 
 /// The terminal "single operation too large" throw is only legitimate on a view that really
 /// holds one operation; the broken arithmetic reached it with a view spanning several.
+// The three write paths that retry a 502/503/504 record it the way executeSearchQuery() does: the
+// exhaustion carries the status of the last failed attempt, and 0 when that attempt was a 429 or a
+// transport failure. deleteByQuery and the point-in-time search retry only 429, so they stay at 0.
+TEST_F(IndexerConnectorSyncTest, BulkExhaustionKeepsTheLastServerStatus)
+{
+    config["max_retry_attempts"] = 2;
+    config["max_retry_duration_seconds"] = 0;
+
+    // A 503 first so the status has something to keep; the last attempt decides what survives.
+    for (const auto& [lastStatus, expectedStatus] : {std::pair<long, long> {503L, 503L},
+                                                     std::pair<long, long> {504L, 504L},
+                                                     std::pair<long, long> {429L, 0L},
+                                                     std::pair<long, long> {-1L, 0L}})
+    {
+        auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+        EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+        NiceMock<MockHTTPRequest> localHttpRequest;
+        int postCalls = 0;
+        EXPECT_CALL(localHttpRequest, post(_, _, _))
+            .WillRepeatedly(Invoke(
+                [&postCalls, lastStatus = lastStatus](auto, auto postParams, auto)
+                {
+                    const long status = (++postCalls == 1) ? 503L : lastStatus;
+                    respondBulkError(postParams, "Service Unavailable", status);
+                }));
+
+        IndexerConnectorSyncImplNoFlushInterval connector(config, nullptr, &localHttpRequest, std::move(mockSelector));
+        {
+            auto lock = connector.scopeLock();
+            connector.bulkIndex("id1", "test_index", R"({"v":"x"})");
+        }
+
+        const auto e = captureException([&connector]() { connector.flush(); });
+
+        EXPECT_EQ(e.category(), IndexerConnectorException::Category::RetryExhausted) << "last status " << lastStatus;
+        EXPECT_EQ(e.statusCode(), expectedStatus) << "last status " << lastStatus;
+        EXPECT_EQ(std::string(e.what()), "Bulk retry budget exhausted") << "last status " << lastStatus;
+        EXPECT_EQ(postCalls, 2) << "last status " << lastStatus;
+    }
+}
+
+TEST_F(IndexerConnectorSyncTest, BulkChunkExhaustionKeepsTheLastServerStatus)
+{
+    config["max_retry_attempts"] = 2;
+    config["max_retry_duration_seconds"] = 0;
+
+    for (const auto& [lastStatus, expectedStatus] :
+         {std::pair<long, long> {503L, 503L}, std::pair<long, long> {429L, 0L}})
+    {
+        auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
+        EXPECT_CALL(*mockSelector, getNext()).WillRepeatedly(Return("mockserver:9200"));
+
+        // A multi-operation frame 413s so the bulk splits; every single-operation chunk is then
+        // answered with a 5xx until its own budget runs out.
+        NiceMock<MockHTTPRequest> localHttpRequest;
+        int chunkCalls = 0;
+        EXPECT_CALL(localHttpRequest, post(_, _, _))
+            .WillRepeatedly(Invoke(
+                [&chunkCalls, lastStatus = lastStatus](auto requestParams, auto postParams, auto)
+                {
+                    if (bulkActionCount(extractBulkBody(requestParams)) > 1)
+                    {
+                        respondBulkError(postParams, "Payload Too Large", 413);
+                        return;
+                    }
+                    const long status = (++chunkCalls == 1) ? 503L : lastStatus;
+                    respondBulkError(postParams, "Service Unavailable", status);
+                }));
+
+        IndexerConnectorSyncImplNoFlushInterval connector(config, nullptr, &localHttpRequest, std::move(mockSelector));
+        {
+            auto lock = connector.scopeLock();
+            connector.bulkIndex("id1", "test_index", R"({"v":"x"})");
+            connector.bulkIndex("id2", "test_index", R"({"v":"y"})");
+        }
+
+        const auto e = captureException([&connector]() { connector.flush(); });
+
+        EXPECT_EQ(e.category(), IndexerConnectorException::Category::RetryExhausted) << "last status " << lastStatus;
+        EXPECT_EQ(e.statusCode(), expectedStatus) << "last status " << lastStatus;
+        EXPECT_EQ(std::string(e.what()), "Bulk chunk retry budget exhausted") << "last status " << lastStatus;
+    }
+}
+
 TEST_F(IndexerConnectorSyncTest, Exhausted413SplitThrowsOnASingleOperationChunkOnly)
 {
     auto mockSelector = std::make_unique<NiceMock<MockServerSelector>>();
@@ -7302,8 +7952,11 @@ TEST_F(IndexerConnectorSyncTest, SearchQueryBudgetBounds429Retries)
 
     IndexerConnectorSyncImplNoFlushInterval connector(config, nullptr, &mockHttpRequest, std::move(mockSelector));
 
-    EXPECT_THROW(connector.executeSearchQuery("test-index", nlohmann::json::object()), IndexerConnectorException);
+    const auto e =
+        captureException([&connector]() { connector.executeSearchQuery("test-index", nlohmann::json::object()); });
     EXPECT_EQ(postCount.load(), 2);
+    EXPECT_EQ(e.category(), IndexerConnectorException::Category::RetryExhausted);
+    EXPECT_EQ(e.statusCode(), 0);
 }
 
 /// The deadline half of the budget: with attempts unbounded, a short deadline still fails the
