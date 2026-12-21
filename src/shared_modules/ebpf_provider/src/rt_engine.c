@@ -865,7 +865,8 @@ static void skip_maps(struct rt_engine_handle* h, const char* const* names, size
  * left out here. */
 static void configure_maps(struct rt_engine_handle* h, unsigned int type_mask)
 {
-    static const char* const file_maps[] = {"heaps_map", "dpath_map", "write_mnt_map", "name_filter_map"};
+    static const char* const file_maps[] = {"heaps_map",      "dpath_map",       "write_mnt_map", "name_filter_map",
+                                            "monitored_dirs", "dir_prefix_heap", "inflight_map",  "event_heap"};
     static const char* const socket_maps[] = {"socket_call_map"};
     const int files = (type_mask & RT_FILE_ALL_BITS) != 0;
 

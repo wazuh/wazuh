@@ -96,9 +96,11 @@ struct fake_map { const char* name; int autocreate; unsigned int max_entries; };
 static struct fake_map g_maps[] = {
     {"rb", 1, 0}, {"heaps_map", 1, 0}, {"dpath_map", 1, 0}, {"write_mnt_map", 1, 0}, {"name_filter_map", 1, 0},
     {"socket_call_map", 1, 0}, {"filter_cfg", 1, 0}, {"cgroup_allow_map", 1, 0}, {"drops_map", 1, 0},
-    {"cgroup_drops_map", 1, 0},
+    {"cgroup_drops_map", 1, 0}, {"monitored_dirs", 1, 0}, {"dir_prefix_heap", 1, 0}, {"inflight_map", 1, 0},
+    {"event_heap", 1, 0},
 };
-static const char* const g_file_maps[] = {"heaps_map", "dpath_map", "write_mnt_map", "name_filter_map"};
+static const char* const g_file_maps[] = {"heaps_map",      "dpath_map",       "write_mnt_map", "name_filter_map",
+                                          "monitored_dirs", "dir_prefix_heap", "inflight_map",  "event_heap"};
 static int g_no_map_api;
 
 static struct fake_map* map_named(const char* name)
