@@ -17,29 +17,14 @@
 #include "shared.h"
 
 /* Logging initialization exits on malformed agent XML. Capture the child's diagnostic. */
-int main(void) {
-    char home[] = "/tmp/test_agent_logging_XXXXXX";
+static int check_error(const char *expected) {
     char output[4096] = {0};
     FILE *errors = tmpfile();
     int status;
     int result = EXIT_FAILURE;
 
-    if (!errors || !mkdtemp(home)) {
+    if (!errors) {
         return EXIT_FAILURE;
-    }
-
-    if (chdir(home) != 0 || mkdir("etc", 0700) != 0) {
-        rmdir(home);
-        return EXIT_FAILURE;
-    }
-
-    FILE *config = fopen("etc/ossec.conf", "w");
-    if (!config) {
-        goto cleanup;
-    }
-    fputs("<ossec_config>\n<unclosed><x>1</x>\n</ossec_config>\n", config);
-    if (fclose(config) != 0) {
-        goto cleanup;
     }
 
     pid_t child = fork();
@@ -55,15 +40,46 @@ int main(void) {
         rewind(errors);
         size_t length = fread(output, 1, sizeof(output) - 1, errors);
         output[length] = '\0';
-        if (strstr(output, "XMLERR: Element 'unclosed' not closed. (line 3).")) {
+        if (strstr(output, expected)) {
             result = EXIT_SUCCESS;
         } else {
             fputs(output, stderr);
         }
     }
 
-cleanup:
     fclose(errors);
+    return result;
+}
+
+int main(void) {
+    char home[] = "/tmp/test_agent_logging_XXXXXX";
+    int result = EXIT_FAILURE;
+
+    if (!mkdtemp(home)) {
+        return EXIT_FAILURE;
+    }
+    if (chdir(home) != 0 || mkdir("etc", 0700) != 0) {
+        rmdir(home);
+        return EXIT_FAILURE;
+    }
+
+    /* No input was read, so line zero is correct for a missing file. */
+    int missing = check_error("XMLERR: File 'etc/ossec.conf' not found. (line 0).");
+
+    FILE *config = fopen("etc/ossec.conf", "w");
+    if (!config) {
+        goto cleanup;
+    }
+    fputs("<ossec_config>\n<unclosed><x>1</x>\n</ossec_config>\n", config);
+    if (fclose(config) != 0) {
+        goto cleanup;
+    }
+
+    if (check_error("XMLERR: Element 'unclosed' not closed. (line 3).") == EXIT_SUCCESS && missing == EXIT_SUCCESS) {
+        result = EXIT_SUCCESS;
+    }
+
+cleanup:
     unlink("etc/ossec.conf");
     rmdir("etc");
     if (chdir("/") != 0) {
