@@ -163,6 +163,12 @@ and `AGENT_METADATA_CACHE_MAX_BYTES` (default 134217728). Each zero limit indepe
 unlimited. The cache validates upper bounds; startup also validates TTL and cleanup intervals.
 See the [engine settings](../../../../docs/ref/modules/engine/configuration.md#agent-metadata-cache).
 
+`IOC_KVDB_BLOCK_CACHE_BYTES` (`analysisd.ioc_kvdb_block_cache_bytes`) is the capacity of the block cache
+shared by all IoC stores. Its default is `67108864`, taken from `ioc::kvdb::kDefaultBlockCacheBytes`
+(`iockvdb::ikvdb`, linked PRIVATE for that one constant), so the manager and the option share one number.
+The range is `0` to 4 GiB; `0` disables the cache. See the
+[engine settings](../../../../docs/ref/modules/engine/configuration.md#synchronization).
+
 ## Implementation Details
 
 ### Validation
@@ -226,7 +232,7 @@ A range is checked even when the module that reads the key is disabled.
 **Dependencies:**
 
 ```
-conf ──► base (PUBLIC), urlrequest (PRIVATE)
+conf ──► base (PUBLIC), urlrequest (PRIVATE), iockvdb::ikvdb (PRIVATE)
 ```
 
 ## Testing
@@ -236,7 +242,7 @@ conf ──► base (PUBLIC), urlrequest (PRIVATE)
 - **conf_test.cpp**: Tests `Conf` lifecycle (build, addUnit, load, get) with priority resolution.  Parameterized tests cover all type combinations × all three sources × valid/invalid values.
 - **unitconf_test.cpp**: Tests `UConf<T>` environment variable parsing for all supported types, including `size_t` boundaries, negative-to-unsigned rejection, overflow, whitespace and invalid formats.
 
-Configuration tests also pin cache defaults, ENV/file/default precedence, independent zero limits
+Configuration tests also pin the IoC block cache key (default, file and env override, the 4 GiB bound, and that its default equals the manager's), cache defaults, ENV/file/default precedence, independent zero limits
 and fallback after invalid unsigned environment values. `Conf` tests use `MockFileLoader` to
 isolate from the filesystem. New environment regressions restore the caller's original values.
 
