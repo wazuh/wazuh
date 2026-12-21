@@ -8,6 +8,7 @@
  */
 
 #include "dirent_wrappers.h"
+#include <errno.h>
 #include <stddef.h>
 #include <stdarg.h>
 #include <setjmp.h>
@@ -15,6 +16,10 @@
 
 
 int __wrap_closedir(__attribute__((unused)) DIR *dirp) {
+#ifdef WIN32
+    // The mingw-w64 closedir() clears errno before closing the handle.
+    errno = 0;
+#endif
     return 1;
 }
 
