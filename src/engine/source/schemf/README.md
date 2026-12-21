@@ -253,6 +253,12 @@ object, and an `STypeToken` of the same schema type (two object fields have the 
 properties, so that case cannot be settled at build time). A `ValueToken` (a literal object in the asset) is
 checked with it at build time.
 
+An item of such a field addressed by its index (`dns.answers.0`) is validated like the field: `Schema::get()`
+returns the field, properties included, for a path that ends in an index, and the errors name the indexed path
+(`Field 'dns.answers.0.bogus' is not defined in WCS schema`). Only the item as a whole is addressed this way: a
+path with the index in the middle (`dns.answers.0.ttl`) is not a schema path, and an asset that writes it is
+refused when it is built.
+
 `OBJECT` fields without properties and `FLAT_OBJECT` fields keep accepting any member.
 
 ## Schema Loading

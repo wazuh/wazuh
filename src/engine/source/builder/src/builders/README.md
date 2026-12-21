@@ -463,7 +463,9 @@ a `schema validation failed` trace (`rename`: `Source field '<ref>' is not valid
 leaving the event as it was: `merge` checks the object or the array it is about to merge, and `parse_*` runs its
 parser on a document of its own, validates what it would write and only then parses into the event (the text is
 parsed twice for such a target). What is validated is what the parser writes: a parser that writes its target
-member by member (`parse_file`, `parse_uri`) leaves the members it does not write as they were. For a target without properties the check is only that the value is an
+member by member (`parse_file`, `parse_uri`) leaves the members it does not write as they were. `parse_uri` writes
+`port` as a number when the target declares a numeric `port` (`url`), so that a URL with a port fits the field, and
+as a string into any other target. For a target without properties the check is only that the value is an
 object or an array of objects. A transform helper added later that writes a whole value into its target must do
 the same.
 

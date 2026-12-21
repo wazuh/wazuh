@@ -2350,7 +2350,8 @@ If all operations fail the stage is not marked as failed and continues to the ne
   reference or returned by a helper (runtime; the field is left unmapped), to `rename`, `merge` and the `parse_*`
   helpers when their target is such a field (runtime; the operation fails and the event is left as it was), and to
   a fixed value (the asset build fails). A member name with dots is read as a path (`{"question.name": ...}` under
-  `dns` is `dns.question.name`). Schema fields of type `flat_object`, and `object` fields without declared
+  `dns` is `dns.question.name`), and an item written by its index (`dns.answers.0`) is checked like the field.
+  Schema fields of type `flat_object`, and `object` fields without declared
   sub-fields (`labels`), accept any member.
 
 Example:
