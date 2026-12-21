@@ -129,6 +129,7 @@ def gather_failed_test_data(std_out, alert, rule, decoder, section, line_name):
                    "expected_decoder": decoder,
                    "section": section,
                    "line_name": line_name,
+                   "actual_decoder": "",
                    "actual_rule": "",
                    "actual_level": "",
                    "description": ""}
@@ -137,13 +138,15 @@ def gather_failed_test_data(std_out, alert, rule, decoder, section, line_name):
         failed_test["actual_decoder"] = ""
     else:
         decoder_search = re.search(r"Completed decoding.\n\tname:\s*\'(?P<decoder>[\w-]*)", std_out)
-        failed_test["actual_decoder"] = decoder_search.group("decoder")
+        if decoder_search:
+            failed_test["actual_decoder"] = decoder_search.group("decoder")
 
         if re.search(r"Phase 3: Completed filtering \(rules\)", std_out):
             rule_search = re.search(r"Completed filtering \(rules\)\.\n\tid:\s+\'(?P<rule_id>\d+)\W+level:\s*'(?P<level>\d+)\W+description:\s+'(?P<description>.*?)'", std_out)
-            failed_test["actual_rule"] = rule_search.group("rule_id")
-            failed_test["actual_level"] = rule_search.group("level")
-            failed_test["description"] = rule_search.group("description")
+            if rule_search:
+                failed_test["actual_rule"] = rule_search.group("rule_id")
+                failed_test["actual_level"] = rule_search.group("level")
+                failed_test["description"] = rule_search.group("description")
 
     return failed_test
 
@@ -189,6 +192,7 @@ class OssecTester(object):
             print("        Section   = %s" % (section))
             print("        line name = %s" % (name))
             print(" ")
+            print(std_out)
             self._failed_tests.append(gather_failed_test_data(std_out, alert, rule, decoder, section, name))
         elif self._debug:
             print("Exit code= %s" % (p.returncode))
