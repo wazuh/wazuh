@@ -43,6 +43,18 @@ protected:
             m_schema.addField(member, schemf::Field::Parameters {.type = ST::KEYWORD});
         }
 
+        m_schema.addField("url.port", schemf::Field::Parameters {.type = ST::LONG});
+        // A second field with a numeric port, and one whose port is declared as a string
+        for (const std::string root : {"threat.indicator.url", "textport"})
+        {
+            for (const auto* member : {"original", "domain", "path", "scheme"})
+            {
+                m_schema.addField(root + "." + member, schemf::Field::Parameters {.type = ST::KEYWORD});
+            }
+        }
+        m_schema.addField("threat.indicator.url.port", schemf::Field::Parameters {.type = ST::LONG});
+        m_schema.addField("textport.port", schemf::Field::Parameters {.type = ST::KEYWORD});
+
         EXPECT_CALL(*mocks->ctx, validator()).WillRepeatedly(testing::ReturnRef(m_schema));
         EXPECT_CALL(*mocks->ctx, context()).Times(testing::AnyNumber());
         EXPECT_CALL(*mocks->ctx, allowedFieldsPtr()).Times(testing::AnyNumber());
@@ -103,6 +115,30 @@ TEST_F(ObjectTargetTest, RenameIntoNestedField)
     expectRefused(op, R"({"_t":[{"ttl":1},{"bogus":2}]})", "Field 'dns.answers.bogus' is not defined in WCS schema");
     expectRefused(
         op, R"({"_t":{"ttl":"abc"}})", "Field 'dns.answers.ttl' of type 'long' is not valid: Value is not a long");
+}
+
+TEST_F(ObjectTargetTest, ItemOfNestedFieldAsTarget)
+{
+    auto rename = build(opBuilderHelperRenameField, "dns.answers.0", {makeRef("_t")});
+    expectMapped(rename, R"({"_t":{"ttl":1}})", R"({"dns":{"answers":[{"ttl":1}]}})");
+    expectRefused(rename, R"({"_t":{"bogus":1}})", "Field 'dns.answers.0.bogus' is not defined in WCS schema");
+    expectRefused(rename,
+                  R"({"_t":{"ttl":"abc"}})",
+                  "Field 'dns.answers.0.ttl' of type 'long' is not valid: Value is not a long");
+
+    auto merge = build(opBuilderHelperMerge, "dns.answers.0", {makeRef("_t")});
+    expectMapped(merge, R"({"_t":{"ttl":2},"dns":{"answers":[{"ttl":1}]}})", R"({"dns":{"answers":[{"ttl":2}]}})");
+    expectRefused(merge,
+                  R"({"_t":{"bogus":1},"dns":{"answers":[{"ttl":1}]}})",
+                  "schema validation failed: Field 'dns.answers.0.bogus' is not defined in WCS schema");
+
+    auto parse = build(optransform::jsonParseBuilder, "dns.answers.0", {makeRef("_j")});
+    expectRefused(parse,
+                  R"({"_j":"{\"bogus\":1}"})",
+                  "schema validation failed: Field 'dns.answers.0.bogus' is not defined in WCS schema");
+    expectRefused(parse,
+                  R"({"_j":"{\"ttl\":\"abc\"}"})",
+                  "schema validation failed: Field 'dns.answers.0.ttl' of type 'long' is not valid");
 }
 
 TEST_F(ObjectTargetTest, RenameIntoObjectFieldWithoutDeclaredMembers)
@@ -275,6 +311,63 @@ TEST_F(ObjectTargetTest, UriParseIntoObjectField)
     expectRefused(op, R"({"_u":"https://example.com/index?q=1"})", trace);
     expectRefused(op, R"({"_u":"https://example.com/index?q=1","url":{"domain":"kept"}})", trace);
     expectRefused(op, R"({"_u":"https://example.com/index?q=1","url":["kept"]})", trace);
+}
+
+TEST_F(ObjectTargetTest, UriPortIsANumberWhereTheSchemaDeclaresItAsOne)
+{
+    // "url.port" is a long: a URL with an explicit port fits the field
+    auto op = build(optransform::uriParseBuilder, "url", {makeRef("_u")});
+    auto mapped = op(std::make_shared<json::Json>(R"({"_u":"https://example.com:8080/login"})"));
+    ASSERT_TRUE(mapped.success()) << mapped.trace();
+    EXPECT_TRUE(mapped.payload()->isInt("/url/port") || mapped.payload()->isInt64("/url/port"));
+    EXPECT_EQ(mapped.payload()->getIntAsInt64("/url/port"), 8080);
+    EXPECT_EQ(stringAt(mapped, "/url/domain"), "example.com");
+    EXPECT_EQ(stringAt(mapped, "/url/scheme"), "https");
+    EXPECT_EQ(stringAt(mapped, "/url/path"), "/login");
+    EXPECT_EQ(stringAt(mapped, "/url/original"), "https://example.com:8080/login");
+
+    // Any field that declares a numeric port, and an item of it written by its index
+    const char* numeric[][2] = {{"threat.indicator.url", "/threat/indicator/url/port"},
+                                {"url.0", "/url/0/port"},
+                                {"threat.indicator.url.3", "/threat/indicator/url/3/port"}};
+    for (const auto& [target, path] : numeric)
+    {
+        auto other = build(optransform::uriParseBuilder, target, {makeRef("_u")});
+        auto number = other(std::make_shared<json::Json>(R"({"_u":"https://example.com:8080/login"})"));
+        ASSERT_TRUE(number.success()) << target << ": " << number.trace();
+        EXPECT_EQ(number.payload()->getIntAsInt64(path), 8080) << target;
+    }
+
+    // The item keeps the members it had, and a URL that does not fit it is refused as for the field
+    auto item = build(optransform::uriParseBuilder, "url.0", {makeRef("_u")});
+    expectMapped(
+        item,
+        R"({"_u":"https://example.com:8080/login","url":[{"fragment":"kept"}]})",
+        R"({"_u":"https://example.com:8080/login","url":[{"fragment":"kept","original":"https://example.com:8080/login","domain":"example.com","path":"/login","scheme":"https","port":8080}]})");
+    expectRefused(item,
+                  R"({"_u":"https://example.com:8080/login?q=1"})",
+                  "schema validation failed: Field 'url.0.query' is not defined in WCS schema");
+
+    // A target that declares no numeric "port" keeps the string: outside the schema, without declared members, and
+    // with a port declared as text
+    const char* text[][2] = {
+        {"_tmp.url", "/_tmp/url/port"}, {"labels", "/labels/port"}, {"textport", "/textport/port"}};
+    for (const auto& [target, path] : text)
+    {
+        auto other = build(optransform::uriParseBuilder, target, {makeRef("_u")});
+        auto kept = other(std::make_shared<json::Json>(R"({"_u":"https://example.com:8080/login"})"));
+        ASSERT_TRUE(kept.success()) << target << ": " << kept.trace();
+        EXPECT_EQ(stringAt(kept, path), "8080") << target;
+    }
+
+    // The root has no schema field to look the port up in
+    EXPECT_NO_THROW(build(optransform::uriParseBuilder, ".", {makeRef("_u")}));
+
+    // A name with an escaped dot is looked up as it was written
+    auto escaped = build(optransform::uriParseBuilder, R"(_tmp.a\.)", {makeRef("_u")});
+    auto dotted = escaped(std::make_shared<json::Json>(R"({"_u":"https://example.com:8080/login"})"));
+    ASSERT_TRUE(dotted.success()) << dotted.trace();
+    EXPECT_EQ(stringAt(dotted, "/_tmp/a./port"), "8080");
 }
 
 TEST_F(ObjectTargetTest, RefusedOutsideTestModeToo)

@@ -762,6 +762,33 @@ TEST_F(ObjectSubtree, LiteralObjectIsCheckedWhenTheAssetIsBuilt)
     EXPECT_FALSE(base::isError(m_schema->validate(DotPath("dns.answers"), json::Json {R"([{"ttl":60}])"})));
 }
 
+TEST_F(ObjectSubtree, ItemOfAnArrayOfObjectsIsCheckedLikeTheField)
+{
+    auto validator = runtimeValidator("dns.answers.0");
+    ASSERT_NE(validator, nullptr);
+
+    EXPECT_EQ(errorOf(validator, R"({})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"ttl":60,"data":"a"})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"bogus":1})"), "Field 'dns.answers.0.bogus' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({"ttl":60,"bogus":1})"),
+              "Field 'dns.answers.0.bogus' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({"ttl":"abc"})"),
+              "Field 'dns.answers.0.ttl' of type 'long' is not valid: Value is not a long");
+    EXPECT_EQ(errorOf(validator, R"("text")"), "Value is not an object");
+
+    // Any index, and a literal object too
+    EXPECT_EQ(errorOf(runtimeValidator("dns.answers.12"), R"({"bogus":1})"),
+              "Field 'dns.answers.12.bogus' is not defined in WCS schema");
+    auto literal = m_schema->validate(DotPath("dns.answers.0"), json::Json {R"({"bogus":1})"});
+    ASSERT_TRUE(base::isError(literal));
+    EXPECT_NE(base::getError(literal).message.find("Field 'dns.answers.0.bogus' is not defined in WCS schema"),
+              std::string::npos);
+    EXPECT_FALSE(base::isError(m_schema->validate(DotPath("dns.answers.0"), json::Json {R"({"ttl":60})"})));
+
+    // An item of an object field without declared members takes any member, as the field does
+    EXPECT_EQ(errorOf(runtimeValidator("labels.0"), R"({"anything":1})"), VALID);
+}
+
 TEST_F(ObjectSubtree, EmptyAndNullValues)
 {
     auto validator = runtimeValidator("dns");

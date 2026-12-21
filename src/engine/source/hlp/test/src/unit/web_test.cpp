@@ -10,11 +10,15 @@ static const std::string TARGET = "/TargetField";
  *  Uri parser test
  ************************************/
 
-INSTANTIATE_TEST_SUITE_P(UriBuild,
-                         HlpBuildTest,
-                         ::testing::Values(BuildT(FAILURE, getUriParser, {NAME, TARGET, {""}, {"unexpected"}}),
-                                           BuildT(SUCCESS, getUriParser, {NAME, TARGET, {""}, {}}),
-                                           BuildT(FAILURE, getUriParser, {NAME, TARGET, {}, {}})));
+INSTANTIATE_TEST_SUITE_P(
+    UriBuild,
+    HlpBuildTest,
+    ::testing::Values(BuildT(FAILURE, getUriParser, {NAME, TARGET, {""}, {"unexpected"}}),
+                      BuildT(SUCCESS, getUriParser, {NAME, TARGET, {""}, {}}),
+                      BuildT(FAILURE, getUriParser, {NAME, TARGET, {}, {}}),
+                      BuildT(FAILURE, getUriNumericPortParser, {NAME, TARGET, {""}, {"unexpected"}}),
+                      BuildT(SUCCESS, getUriNumericPortParser, {NAME, TARGET, {""}, {}}),
+                      BuildT(FAILURE, getUriNumericPortParser, {NAME, TARGET, {}, {}})));
 
 INSTANTIATE_TEST_SUITE_P(
     UriParse,
@@ -60,7 +64,36 @@ INSTANTIATE_TEST_SUITE_P(
                 TARGET.substr(1))),
             23,
             getUriParser,
-            {NAME, TARGET, {""}, {}})));
+            {NAME, TARGET, {""}, {}}),
+        // The same parts, the port as a number
+        ParseT(
+            SUCCESS,
+            "https://demo.wazuh.com:8080/user.php?name=pepe&pass=123#login",
+            j(fmt::format(
+                R"({{"{}": {{"original":"https://demo.wazuh.com:8080/user.php?name=pepe&pass=123#login","domain":"demo.wazuh.com","path":"/user.php","scheme":"https","query":"name=pepe&pass=123","port":8080,"fragment":"login"}}}})",
+                TARGET.substr(1))),
+            61,
+            getUriNumericPortParser,
+            {NAME, TARGET, {""}, {}}),
+        ParseT(
+            SUCCESS,
+            "telnet://192.0.2.16:65535/",
+            j(fmt::format(
+                R"({{"{}":{{"original":"telnet://192.0.2.16:65535/","domain":"192.0.2.16","path":"/","scheme":"telnet","port":65535}}}})",
+                TARGET.substr(1))),
+            26,
+            getUriNumericPortParser,
+            {NAME, TARGET, {""}, {}}),
+        ParseT(
+            SUCCESS,
+            "https://example.com/index",
+            j(fmt::format(
+                R"({{"{}":{{"original":"https://example.com/index","domain":"example.com","path":"/index","scheme":"https"}}}})",
+                TARGET.substr(1))),
+            25,
+            getUriNumericPortParser,
+            {NAME, TARGET, {""}, {}}),
+        ParseT(FAILURE, "https://example.com:65536/", {}, 26, getUriNumericPortParser, {NAME, TARGET, {""}, {}})));
 // TestCase {
 //     "mailto:John.Doe@example.com",
 //     true,
