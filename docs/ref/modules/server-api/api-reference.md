@@ -689,6 +689,8 @@ answers without waiting for it; a request it cannot make (the action's path unit
 cannot be created) is `1903`. A refusal by the configuration and credentials
 check the helper runs first is then not an API error: the manager keeps running and the reason is in
 `wazuh-manager.log` and in the journal of `wazuh-manager-service-control@restart.service` (or `@reload`).
+A start that fails after that check passed (a daemon that does not come up) is not an API error either, and
+it can leave the manager stopped: `wazuh-manager.log` and the journal of `wazuh-manager.service` tell why.
 Otherwise (no systemd) the node runs the helper itself and waits up to 5 seconds for it to accept, then up to 4
 more for that check. A refusal in either is a failed item `1904` (*The manager service-control helper
 refused the restart request*, or *the reload request*, with its exit code and reason, such as `the manager

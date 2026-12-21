@@ -174,6 +174,7 @@ def test_answers_and_refusal_text():
     assert 'err Cannot write service control request' in answers
 
     # A request nobody watches is refused by both, and both tell the operator what to do about it.
-    remedy = 'start the manager with systemctl'
-    assert remedy in wm_control
-    assert remedy in utils.strings('_run_service_control')
+    # The wording is the control module's: the framework must give the same one, whatever it says.
+    remedies = set(re.findall(r'\((start [a-z ]+ with systemctl)\)', wm_control))
+    assert len(remedies) == 1, remedies
+    assert remedies.pop() in utils.strings('_run_service_control')

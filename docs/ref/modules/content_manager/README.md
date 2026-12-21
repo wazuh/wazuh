@@ -6,10 +6,14 @@ local CVE database from it. It runs inside `wazuh-manager-modulesd`: the `conten
 (`src/wazuh_modules/src/wm_content_manager.c`), which has no configuration section and is always
 loaded on a manager, loads the library at start, and the Vulnerability Scanner, which links the same
 library, registers its feed topic, `vulnerability_feed_manager`, with it. With
-`<vulnerability-detection>` disabled no topic is registered, so nothing is downloaded. A library the
-module cannot load, or that lacks its entry point, ends `wazuh-manager-modulesd` at module start with a
-`CRITICAL` line (`Unable to load libcontent_manager.so; the installation is broken. Not running
-without content updates.`), and `wazuh-manager-control status` reports the daemon as not running.
+`<vulnerability-detection>` disabled no topic is registered, so nothing is downloaded. The library is
+also a link-time dependency of `wazuh-manager-modulesd` and of the other daemons that link the
+vulnerability scanner: when the file is missing or cannot be loaded, those daemons do not load either,
+and the start is refused at the configuration test with the loader's message (`error while loading
+shared libraries: libcontent_manager.so`). A library that loads but lacks its entry point ends
+`wazuh-manager-modulesd` at module start with a `CRITICAL` line (`libcontent_manager.so does not export
+content_manager_start; the installation is broken. Not running without content updates.`), and
+`wazuh-manager-control status` reports the daemon as not running.
 
 Source: `src/shared_modules/content_manager/`. Implementation details (the pipeline stages, the
 callback contract, the internal configuration object) are in the developer README,

@@ -99,8 +99,10 @@ def check(root: str, base_csv: str, systemd_csv: str) -> list:
             errors.append(f'{DEB_RULES}: does not install {name}')
         if f'{TEMPLATES}/{name}' not in sources[RPM_SPEC]:
             errors.append(f'{RPM_SPEC}: %install does not install {name}')
-        if f'\n{UNIT_DIRECTORY}{name}\n' not in sources[RPM_SPEC]:
-            errors.append(f'{RPM_SPEC}: %files does not list {UNIT_DIRECTORY}{name}')
+        if f'\n%attr(0{row["mode"]}, {row["owner_name"]}, {row["group_name"]}) {UNIT_DIRECTORY}{name}\n' not in sources[RPM_SPEC]:
+            errors.append(f'{RPM_SPEC}: %files does not list {UNIT_DIRECTORY}{name} as '
+                          f'{row["owner_name"]}:{row["group_name"]} {row["mode"]} (%defattr would give it the '
+                          f'manager group)')
 
     return errors
 
