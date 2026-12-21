@@ -10,6 +10,7 @@
 #include <tuple>
 #include <vector>
 #include <gtest/gtest.h>
+#include <set>
 #include <gmock/gmock.h>
 #include "services_windows.hpp"
 #include "services_utils_wrapper.hpp"
@@ -30,6 +31,7 @@ class MockServicesHelper : public IServicesHelper
     public:
         MOCK_METHOD(std::optional<std::wstring>, readServiceDllFromParameters, (const std::wstring& serviceName), (override));
         MOCK_METHOD(std::optional<std::wstring>, expandEnvStringW, (const std::wstring& str), (override));
+        MOCK_METHOD(bool, isFile, (const std::wstring& path), (override));
 };
 
 class MockWinSvcWrapper : public IWinSvcWrapper
@@ -211,6 +213,9 @@ TEST_F(ServicesProviderTest, Collect_Success)
     }), Return(TRUE)));
     EXPECT_CALL(*mockServicesHelper, expandEnvStringW(Eq(L"C:\\Path\\A.exe")))
     .WillOnce(Return(std::nullopt));
+    // The command line is resolved against the disk, as CreateProcess does.
+    EXPECT_CALL(*mockServicesHelper, isFile(Eq(L"C:\\Path\\A.exe")))
+    .WillOnce(Return(true));
     EXPECT_CALL(*mockServicesHelper, readServiceDllFromParameters(Eq(L"ServiceA")))
     .WillOnce(Return(std::make_optional(L"C:\\Path\\ModuleA.dll")));
     EXPECT_CALL(*mockServicesHelper, expandEnvStringW(Eq(L"C:\\Path\\ModuleA.dll")))
@@ -239,6 +244,8 @@ TEST_F(ServicesProviderTest, Collect_Success)
     .WillOnce(DoAll(SetArgPointee<4>(0), Return(FALSE))); // No description for B
     EXPECT_CALL(*mockServicesHelper, expandEnvStringW(Eq(L"C:\\Path\\B.exe")))
     .WillOnce(Return(std::nullopt));
+    EXPECT_CALL(*mockServicesHelper, isFile(Eq(L"C:\\Path\\B.exe")))
+    .WillOnce(Return(true));
     EXPECT_CALL(*mockServicesHelper, readServiceDllFromParameters(Eq(L"ServiceB")))
     .WillOnce(Return(std::nullopt)); // No module path for B
     EXPECT_CALL(*mockWinSvcWrapper, CloseServiceHandleWrapper(fakeSvcHandleB))
@@ -419,6 +426,84 @@ TEST(ServicesProviderImagePathTest, SplitsTheExecutableFromItsArguments)
         EXPECT_EQ(executable, expectedExecutable) << Utils::EncodingWindowsHelper::wstringToStringUTF8(commandLine);
         EXPECT_EQ(argv, expectedArgv) << Utils::EncodingWindowsHelper::wstringToStringUTF8(commandLine);
     }
+}
+
+// An unquoted command line is split where CreateProcess finds the module: the first blank-delimited
+// prefix that names a file, ".exe" appended when it has no extension.
+TEST(ServicesProviderImagePathTest, SplitsAnUnquotedCommandLineWhereTheModuleExists)
+{
+    const std::set<std::wstring> files
+    {
+        LR"(C:\Windows\system32\cmd.exe)", LR"(C:\tools\daemon.exe)", LR"(C:\Program Files\App\app.exe)",
+        LR"(C:\Program Files\Other\run.exe)", LR"(\\srv\share\svc.exe)"
+    };
+    std::vector<std::wstring> probed;
+    const auto isFile = [&files, &probed](const std::wstring & path)
+    {
+        probed.push_back(path);
+        return files.count(path) > 0;
+    };
+
+    const std::vector<std::tuple<std::wstring, std::wstring, std::vector<std::wstring>>> cases
+    {
+        // An extensionless module followed by an argument ending in ".exe".
+        {
+            LR"(C:\Windows\system32\cmd /c start x.exe)", LR"(C:\Windows\system32\cmd)",
+            {LR"(C:\Windows\system32\cmd)", L"/c", L"start", L"x.exe"}
+        },
+        {
+            LR"(C:\tools\daemon --child helper.exe)", LR"(C:\tools\daemon)",
+            {LR"(C:\tools\daemon)", L"--child", L"helper.exe"}
+        },
+        // With spaces in the path, the shorter prefixes are probed first.
+        {
+            LR"(C:\Program Files\Other\run.exe -a)", LR"(C:\Program Files\Other\run.exe)",
+            {LR"(C:\Program Files\Other\run.exe)", L"-a"}
+        },
+        {LR"(\\srv\share\svc.exe -x)", LR"(\\srv\share\svc.exe)", {LR"(\\srv\share\svc.exe)", L"-x"}},
+        // Nothing on disk: the extension heuristic.
+        {
+            LR"(C:\gone\daemon --child helper.exe)", LR"(C:\gone\daemon --child helper.exe)",
+            {LR"(C:\gone\daemon --child helper.exe)"}
+        },
+        // A relative module is not probed: it would be resolved against the agent's directory.
+        {LR"(svc.exe -k x)", L"svc.exe", {L"svc.exe", L"-k", L"x"}}
+    };
+
+    for (const auto& [commandLine, expectedExecutable, expectedArgv] : cases)
+    {
+        std::wstring executable;
+        std::vector<std::wstring> argv;
+        ServicesProvider::splitImagePath(commandLine, executable, argv, isFile);
+        EXPECT_EQ(executable, expectedExecutable) << Utils::EncodingWindowsHelper::wstringToStringUTF8(commandLine);
+        EXPECT_EQ(argv, expectedArgv) << Utils::EncodingWindowsHelper::wstringToStringUTF8(commandLine);
+    }
+
+    // A file at a shorter prefix is the one Windows runs: the unquoted service path case.
+    {
+        std::wstring executable;
+        std::vector<std::wstring> argv;
+        ServicesProvider::splitImagePath(LR"(C:\Program Files\App\app.exe -run)", executable, argv,
+                                         [](const std::wstring & path)
+        {
+            return path == LR"(C:\Program.exe)" || path == LR"(C:\Program Files\App\app.exe)";
+        });
+        EXPECT_EQ(executable, LR"(C:\Program)");
+        EXPECT_EQ(argv, (std::vector<std::wstring> {LR"(C:\Program)", LR"(Files\App\app.exe)", L"-run"}));
+    }
+
+    // The quoted form is never probed.
+    probed.clear();
+    std::wstring executable;
+    std::vector<std::wstring> argv;
+    ServicesProvider::splitImagePath(LR"("C:\Program Files\App\app.exe" -run)", executable, argv, isFile);
+    EXPECT_EQ(executable, LR"(C:\Program Files\App\app.exe)");
+    EXPECT_TRUE(probed.empty());
+
+    // The prefixes, in the order CreateProcess tries them.
+    ServicesProvider::splitImagePath(LR"(C:\gone\a b.sys c)", executable, argv, isFile);
+    EXPECT_EQ(probed, (std::vector<std::wstring> {LR"(C:\gone\a.exe)", LR"(C:\gone\a b.sys)", LR"(C:\gone\a b.sys c.exe)"}));
+    EXPECT_EQ(executable, LR"(C:\gone\a b.sys)");
 }
 
 TEST(ServicesProviderImagePathTest, NormalizesKernelDriverPaths)

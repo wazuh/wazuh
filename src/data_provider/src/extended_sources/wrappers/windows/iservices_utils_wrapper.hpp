@@ -29,4 +29,9 @@ class IServicesHelper
         /// @param serviceName The name of the service to read the ServiceDll from.
         /// @return The ServiceDll path as a std::wstring if found, or std::nullopt if not found or an error occurs.
         virtual std::optional<std::wstring> readServiceDllFromParameters(const std::wstring& serviceName) = 0;
+
+        /// @brief Tells whether a path names an existing file, not a directory.
+        /// @param path The path to check.
+        /// @return True if the path names a file.
+        virtual bool isFile(const std::wstring& path) = 0;
 };

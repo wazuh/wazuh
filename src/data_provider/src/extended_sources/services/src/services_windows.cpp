@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cwctype>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -42,6 +43,52 @@ namespace
     bool isBlank(wchar_t c)
     {
         return c == L' ' || c == L'\t';
+    }
+
+    bool isAbsolutePath(const std::wstring& path)
+    {
+        const bool drive = path.size() > 2 && std::iswalpha(path[0]) && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/');
+        return drive || (path.size() > 1 && path[0] == L'\\' && path[1] == L'\\');
+    }
+
+    // The end of the first blank-delimited prefix of an unquoted command line that names a file,
+    // ".exe" appended when its last component has no extension, as CreateProcess resolves it.
+    // Only absolute prefixes are probed: a relative one would be resolved against the agent's own
+    // directory. npos if none exists.
+    size_t findExistingModule(const std::wstring& commandLine,
+                              size_t start,
+                              const std::function<bool(const std::wstring&)>& isFile)
+    {
+        for (size_t end = start; end <= commandLine.size(); ++end)
+        {
+            const bool wordEnd = end > start && !isBlank(commandLine[end - 1]) &&
+                                 (end == commandLine.size() || isBlank(commandLine[end]));
+
+            if (!wordEnd)
+            {
+                continue;
+            }
+
+            const auto candidate = commandLine.substr(start, end - start);
+
+            if (!isAbsolutePath(candidate))
+            {
+                return std::wstring::npos;
+            }
+
+            // An extension is a last-component dot with no blank after it.
+            const auto separator = candidate.find_last_of(L"\\/");
+            const auto dot = candidate.find_last_of(L'.');
+            const bool hasExtension = dot != std::wstring::npos && (separator == std::wstring::npos || dot > separator) &&
+                                      candidate.find_first_of(L" \t", dot) == std::wstring::npos;
+
+            if (isFile(hasExtension ? candidate : candidate + L".exe"))
+            {
+                return end;
+            }
+        }
+
+        return std::wstring::npos;
     }
 
     bool startsWithNoCase(const std::wstring& text, const std::wstring& prefix)
@@ -165,7 +212,8 @@ std::wstring ServicesProvider::normalizeImagePath(const std::wstring& imagePath)
 
 void ServicesProvider::splitImagePath(const std::wstring& commandLine,
                                       std::wstring& executable,
-                                      std::vector<std::wstring>& argv)
+                                      std::vector<std::wstring>& argv,
+                                      const std::function<bool(const std::wstring&)>& isFile)
 {
     size_t start {0};
 
@@ -184,26 +232,32 @@ void ServicesProvider::splitImagePath(const std::wstring& commandLine,
     }
     else
     {
-        size_t end {std::wstring::npos};
-        std::wstring lowered {commandLine};
+        // As CreateProcess does: the first blank-delimited prefix that names a file.
+        size_t end {isFile ? findExistingModule(commandLine, start, isFile) : std::wstring::npos};
 
-        for (auto& c : lowered)
+        // Without a file on disk, the first ".exe" or ".sys" followed by a blank.
+        if (end == std::wstring::npos)
         {
-            c = static_cast<wchar_t>(std::towlower(c));
-        }
+            std::wstring lowered {commandLine};
 
-        static constexpr const wchar_t* EXTENSIONS[] {L".exe", L".sys"};
-
-        for (const auto* extension : EXTENSIONS)
-        {
-            for (auto pos = lowered.find(extension, start); pos != std::wstring::npos; pos = lowered.find(extension, pos + 1))
+            for (auto& c : lowered)
             {
-                const auto after = pos + 4;
+                c = static_cast<wchar_t>(std::towlower(c));
+            }
 
-                if (after == lowered.size() || isBlank(lowered[after]))
+            static constexpr const wchar_t* EXTENSIONS[] {L".exe", L".sys"};
+
+            for (const auto* extension : EXTENSIONS)
+            {
+                for (auto pos = lowered.find(extension, start); pos != std::wstring::npos; pos = lowered.find(extension, pos + 1))
                 {
-                    end = std::min(end, after);
-                    break;
+                    const auto after = pos + 4;
+
+                    if (after == lowered.size() || isBlank(lowered[after]))
+                    {
+                        end = std::min(end, after);
+                        break;
+                    }
                 }
             }
         }
@@ -289,7 +343,11 @@ bool ServicesProvider::getService(SC_HANDLE scmHandle, const ENUM_SERVICE_STATUS
     const std::wstring imagePath {normalizeImagePath(config->lpBinaryPathName ? config->lpBinaryPathName : L"")};
     std::wstring executable;
     std::vector<std::wstring> argv;
-    splitImagePath(m_servicesHelper->expandEnvStringW(imagePath).value_or(imagePath), executable, argv);
+    splitImagePath(m_servicesHelper->expandEnvStringW(imagePath).value_or(imagePath), executable, argv,
+                   [this](const std::wstring & path)
+    {
+        return m_servicesHelper->isFile(path);
+    });
 
     item["executable"] = Utils::EncodingWindowsHelper::wstringToStringUTF8(executable);
     item["args"] = nlohmann::json::array();

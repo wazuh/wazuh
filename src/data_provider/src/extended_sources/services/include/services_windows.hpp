@@ -13,6 +13,7 @@
 #include "iwinsvc_wrapper.hpp"
 #include "iwindows_api_wrapper.hpp"
 #include "json.hpp"
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -44,13 +45,17 @@ class ServicesProvider
 
         /// @brief Splits a service command line into its executable and its arguments.
         /// @param commandLine The command line, environment variables expanded.
-        /// @param executable Receives the executable. Unquoted, it ends at the first ".exe" or ".sys"
-        /// followed by a blank, as for a path with spaces left unquoted; otherwise at the first blank.
+        /// @param executable Receives the executable. Unquoted, it ends, as CreateProcess resolves
+        /// it, at the first blank-delimited absolute prefix that names a file (".exe" appended when
+        /// it has no extension). If none does, at the first ".exe" or ".sys" followed by a blank;
+        /// otherwise at the first blank.
         /// @param argv Receives the command line, argv[0] included, the arguments split as the C
         /// runtime splits them.
+        /// @param isFile Tells whether a path names a file. Empty: no prefix is probed.
         static void splitImagePath(const std::wstring& commandLine,
                                    std::wstring& executable,
-                                   std::vector<std::wstring>& argv);
+                                   std::vector<std::wstring>& argv,
+                                   const std::function<bool(const std::wstring&)>& isFile = {});
 
     private:
         std::shared_ptr<IServicesHelper> m_servicesHelper;
