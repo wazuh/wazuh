@@ -471,6 +471,7 @@ static int teardown_test(void **state) {
             os_free(agt->server[0].endpoint);
             os_free(agt->server);
         }
+        os_free(agt->enrollment.groups);
         os_free(agt);
     }
 
@@ -920,6 +921,76 @@ static void test_refused_enrollment_reports_the_manager_reason(void **state) {
     /* A real refusal keeps its wording and is not presented as something that clears by itself. */
     assert_non_null(strstr(err_buf, "wazuh-agent-auth: the manager refused the enrollment.\n"));
     assert_null(strstr(err_buf, "Try again"));
+}
+
+/* authd's 9014 says only "Invalid Group(s) Name(s)". The command names the groups this agent
+ * asked for, after the manager's own line, which the Windows enrollment dialog reads by itself. */
+static void test_unknown_group_refusal_names_the_configured_groups(void **state) {
+    (void) state;
+    agent_auth_opts_t opts;
+    char out_buf[1024] = {0};
+    char err_buf[2048] = {0};
+    char token[] = TOKEN_PIN_ONLY;
+    FILE *in = fmemopen(token, strlen(token), "r");
+    FILE *out = fmemopen(out_buf, sizeof(out_buf), "w");
+    FILE *err = fmemopen(err_buf, sizeof(err_buf), "w");
+
+    write_file(KEYS_FILE, EXISTING_KEY_LINE);
+    write_file(AGENT_ANCHOR_CA, "OLD-CA");
+    w_agent_auth_opts_init(&opts);
+    opts.force_enroll = true;
+    os_strdup("web,db", agt->enrollment.groups);
+
+    allow_any_logging(LOG_INFO | LOG_ERROR);
+    will_return(__wrap_hc_spki_pinned_certificate, 1);
+    will_return(__wrap_hc_enroll, 400);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9014,\"message\":\"Invalid Group(s) Name(s)\"}}");
+    will_return(__wrap_hc_enroll, 1);
+
+    assert_int_equal(w_agent_auth_run(&opts, in, out, err), AGENT_AUTH_ERR_ENROLL);
+
+    fclose(in);
+    fclose(out);
+    fclose(err);
+
+    assert_non_null(strstr(err_buf,
+                           "  " AGENT_AUTH_MANAGER_SAID "Invalid Group(s) Name(s)\n"
+                           "  A group in <enrollment><groups> ('web,db') does not exist on the\n"
+                           "  manager, or its name is not valid there. Create the group on the\n"
+                           "  manager, or fix <groups> in this agent's configuration.\n"));
+}
+
+/* The same hint is never added to any other refusal. */
+static void test_other_refusals_do_not_mention_groups(void **state) {
+    (void) state;
+    agent_auth_opts_t opts;
+    char out_buf[1024] = {0};
+    char err_buf[2048] = {0};
+    char token[] = TOKEN_PIN_ONLY;
+    FILE *in = fmemopen(token, strlen(token), "r");
+    FILE *out = fmemopen(out_buf, sizeof(out_buf), "w");
+    FILE *err = fmemopen(err_buf, sizeof(err_buf), "w");
+
+    write_file(KEYS_FILE, EXISTING_KEY_LINE);
+    write_file(AGENT_ANCHOR_CA, "OLD-CA");
+    w_agent_auth_opts_init(&opts);
+    opts.force_enroll = true;
+    os_strdup("web,db", agt->enrollment.groups);
+
+    allow_any_logging(LOG_INFO | LOG_ERROR);
+    will_return(__wrap_hc_spki_pinned_certificate, 1);
+    will_return(__wrap_hc_enroll, 409);
+    will_return(__wrap_hc_enroll, "{\"error\":{\"code\":9008,\"message\":\"Duplicate name\"}}");
+    will_return(__wrap_hc_enroll, 1);
+
+    assert_int_equal(w_agent_auth_run(&opts, in, out, err), AGENT_AUTH_ERR_ENROLL);
+
+    fclose(in);
+    fclose(out);
+    fclose(err);
+
+    assert_non_null(strstr(err_buf, "  " AGENT_AUTH_MANAGER_SAID "Duplicate name\n"));
+    assert_null(strstr(err_buf, "<groups>"));
 }
 
 /* A load balancer's error page in front of the manager: exit 4 as before, but the operator is told
@@ -1938,6 +2009,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_operator_token_file_is_never_removed, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_refused_enrollment_leaves_the_old_state, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_refused_enrollment_reports_the_manager_reason, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_unknown_group_refusal_names_the_configured_groups, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_other_refusals_do_not_mention_groups, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_refused_token_is_named_with_what_to_do, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_unreadable_5xx_says_it_did_not_go_through, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_token_unknown_says_the_token_is_not_known_yet, setup_test, teardown_test),

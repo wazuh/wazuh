@@ -171,12 +171,12 @@ def test_an_agent_that_has_recorded_no_publication_adopts_the_first_one_advertis
     publish(manager, FIRST)
 
     wait_for_adoption(manager, FIRST)
-    # The agent reports its local publication as UNKNOWN_PUBLICATION, not 0: the two say
-    # different things -- "this store records nothing" against "publication zero" -- and only the
-    # first is a reason to re-anchor on whatever is offered.
-    expect_log(f'Manager advertises CA bundle publication {FIRST}; '
-               f'the agent holds {UNKNOWN_PUBLICATION}.')
-    expect_log(f'Adopted CA bundle publication {FIRST}.')
+    # The agent reports its local publication as "none", not 0: the two say different things --
+    # "this store records nothing" against "publication zero" -- and only the first is a reason to
+    # re-anchor on whatever is offered.
+    expect_log(f"The manager has a newer CA bundle than this agent; downloading it (manager's "
+               f"version {FIRST}, this agent's none).")
+    expect_log(f"Installed the manager's new CA bundle (version {FIRST}).")
 
     assert len(cacerts_fetches(manager)) == 1, \
         f'One publication took {len(cacerts_fetches(manager))} fetches'

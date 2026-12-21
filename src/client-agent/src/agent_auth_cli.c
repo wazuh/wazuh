@@ -978,6 +978,18 @@ STATIC int w_agent_auth_enroll(const agent_auth_opts_t *opts, FILE *in, FILE *ou
                 fprintf(err, "  " AGENT_AUTH_MANAGER_SAID "%s\n", report.manager_message);
             }
 
+            /* authd's 9014 names no group and does not say whether it is missing or misnamed; the
+             * groups asked for are this agent's own <enrollment><groups>, so they are named here.
+             * Printed after the manager's line, which the Windows enrollment dialog reads on its
+             * own. */
+            if (report.authd_code == 9014 && agt != NULL && agt->enrollment.groups != NULL &&
+                agt->enrollment.groups[0] != '\0') {
+                fprintf(err, "  A group in <enrollment><groups> ('%s') does not exist on the\n",
+                        agt->enrollment.groups);
+                fprintf(err, "  manager, or its name is not valid there. Create the group on the\n");
+                fprintf(err, "  manager, or fix <groups> in this agent's configuration.\n");
+            }
+
             /* token_unknown cannot tell a token still on its way to this node from one that is not
              * there at all -- purged, from an earlier install, or another manager's -- so the hint
              * names both. stale_token is about the clock, not the token. */
