@@ -493,6 +493,11 @@ list(APPEND shared_tests_flags "${DEBUG_OP_WRAPPERS}")
 list(APPEND shared_tests_names "test_module_report")
 list(APPEND shared_tests_flags "${DEBUG_OP_WRAPPERS}")
 
+if(${TARGET} STREQUAL "agent")
+list(APPEND shared_tests_names "test_agent_logging_config")
+list(APPEND shared_tests_flags " ")
+endif()
+
 # Manager only: cluster_utils.c and the manager branch of os_logging_config() read the effective
 # etc/wazuh-manager.conf through the mconf hook (the tests register their own provider).
 if(${TARGET} STREQUAL "manager")
