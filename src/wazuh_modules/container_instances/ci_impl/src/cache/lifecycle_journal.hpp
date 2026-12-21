@@ -79,6 +79,9 @@ namespace wazuh::container_instances
         /// rather than fall into the unknown-class rule, which re-scans
         /// everything; see CB_CHANGED_KEYS.
         LIFECYCLE_KEYS = 1u << 5,
+
+        /// CPU or memory limits, changed by the runtime on the host.
+        LIFECYCLE_RESOURCES = 1u << 6,
     };
 
     struct LifecycleEvent
@@ -269,6 +272,10 @@ namespace wazuh::container_instances
         if (before.extraHostKeys != after.extraHostKeys)
         {
             mask |= LIFECYCLE_KEYS;
+        }
+        if (before.limits != after.limits)
+        {
+            mask |= LIFECYCLE_RESOURCES;
         }
 
         return mask;

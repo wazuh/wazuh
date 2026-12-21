@@ -46,6 +46,7 @@ namespace wazuh::container_instances
             record.ownerRefs = ownerChain;
             record.network = pod.podIPs;
             record.ociMounts = container.mounts;
+            record.limits = container.limits;
             return record;
         }
 

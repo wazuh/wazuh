@@ -184,6 +184,9 @@ namespace wazuh::container_instances::k8s
                 container.startedAt = containerStatus.value("state", nlohmann::json::object())
                                       .value("running", nlohmann::json::object())
                                       .value("startedAt", "");
+                container.limits = containerStatus.value("resources", nlohmann::json::object())
+                                       .value("limits", nlohmann::json::object())
+                                       .dump();
 
                 const auto specIt = specsByName.find(container.name);
                 if (specIt != specsByName.end())

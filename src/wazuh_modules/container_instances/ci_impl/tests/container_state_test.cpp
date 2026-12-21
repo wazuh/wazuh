@@ -275,3 +275,43 @@ TEST(ContainerStateTest, KubernetesTakesTheStartTimeFromTheRunningStateOnly)
         nlohmann::json::parse(R"({"state":{"terminated":{"startedAt":"2026-10-05T09:00:00Z","exitCode":0}}})"));
     EXPECT_EQ(ContainerState::stopped, terminated);
 }
+
+TEST(ContainerStateTest, DockerLimitsKeepValuesAboveTwoGiB)
+{
+    const auto inspectWith = [](const std::string& hostConfig)
+    {
+        return docker::parseInspect(nlohmann::json::parse(R"({"Id": "abc123", "HostConfig": )" + hostConfig + "}"))
+            .record.limits;
+    };
+
+    const auto twoGiB = inspectWith(R"({"Memory": 2147483648, "NanoCpus": 1500000000})");
+    const auto fourGiB = inspectWith(R"({"Memory": 4294967296, "NanoCpus": 1500000000})");
+    const auto unlimited = inspectWith(R"({"Memory": 0, "NanoCpus": 1500000000})");
+
+    EXPECT_NE(twoGiB, fourGiB);
+    EXPECT_NE(fourGiB, unlimited) << "read as int, 4 GiB wraps to 0 and looks unlimited";
+    EXPECT_NE(inspectWith(R"({"CpuQuota": 50000, "CpuPeriod": 0})"),
+              inspectWith(R"({"CpuQuota": 150000, "CpuPeriod": 0})"));
+    EXPECT_EQ(twoGiB, inspectWith(R"({"Memory": 2147483648, "NanoCpus": 1500000000, "MemorySwap": 4294967296})"))
+        << "swap is not an input of memory.max or cpu.max";
+}
+
+TEST(ContainerStateTest, KubernetesLimitsComeFromTheStatusNotTheSpec)
+{
+    // The spec changes as soon as a resize is requested, before the node
+    // applies it; the status reports what the container's cgroup now has.
+    const auto limitsWith = [](const std::string& specCpu, const std::string& statusCpu)
+    {
+        const auto pod = k8s::parsePod(nlohmann::json::parse(R"({
+            "metadata": {"uid": "u1", "name": "p", "namespace": "default"},
+            "spec": {"containers": [{"name": "app", "resources": {"limits": {"cpu": ")" +
+                                                             specCpu + R"("}}}]},
+            "status": {"containerStatuses": [{"name": "app", "containerID": "containerd://abc",
+                "resources": {"limits": {"cpu": ")" + statusCpu + R"(", "memory": "1Gi"}}}]}
+        })"));
+        return pod.containers.at(0).limits;
+    };
+
+    EXPECT_EQ(limitsWith("1", "1"), limitsWith("2", "1")) << "a requested resize is not yet a change";
+    EXPECT_NE(limitsWith("2", "1"), limitsWith("2", "2"));
+}

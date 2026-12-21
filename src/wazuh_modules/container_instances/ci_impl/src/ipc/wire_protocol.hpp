@@ -362,6 +362,8 @@ namespace wazuh::container_instances::wire
             names.push_back("metadata");
         if ((mask & LIFECYCLE_KEYS) != 0)
             names.push_back("keys");
+        if ((mask & LIFECYCLE_RESOURCES) != 0)
+            names.push_back("resources");
 
         return names;
     }

@@ -60,6 +60,7 @@
 | [#41698](https://github.com/wazuh/wazuh/issues/41698) | Refreshed container inventory within seconds when a user, a group or the operating system record changes inside a container. |
 | [#41699](https://github.com/wazuh/wazuh/issues/41699) | Refreshed container inventory within seconds when a service starts or stops listening inside a container. |
 | [#41700](https://github.com/wazuh/wazuh/issues/41700) | Refreshed container inventory within seconds when a long-running process starts or exits inside a container. |
+| [#41701](https://github.com/wazuh/wazuh/issues/41701) | Refreshed container inventory within seconds when a container's CPU or memory limit changes. |
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Inventoried only the containers that changed between full scans instead of every container each time. |
 | [#37203](https://github.com/wazuh/wazuh/issues/37203) | Reported when a host's legacy cgroup layout leaves container security unable to identify containers, which previously failed silently. |
 | [#37203](https://github.com/wazuh/wazuh/issues/37203) | Added container inventory on hosts using the legacy cgroup layout, such as RHEL 8. |

@@ -310,6 +310,7 @@ extern "C" int cbaseline_lifecycle_since(const char*         connector_socket_pa
             else if (name == "network") event.changed |= CB_CHANGED_NETWORK;
             else if (name == "metadata") event.changed |= CB_CHANGED_METADATA;
             else if (name == "keys") event.changed |= CB_CHANGED_KEYS;
+            else if (name == "resources") event.changed |= CB_CHANGED_RESOURCES;
             else
             {
                 // A class this build has no bit for. Setting every known bit is
@@ -317,7 +318,7 @@ extern "C" int cbaseline_lifecycle_since(const char*         connector_socket_pa
                 // which is what an unknown change deserves. Dropping it would
                 // silently skip work that was owed.
                 event.changed |= CB_CHANGED_IDENTITY | CB_CHANGED_IMAGE | CB_CHANGED_MOUNTS | CB_CHANGED_NETWORK |
-                                 CB_CHANGED_METADATA;
+                                 CB_CHANGED_METADATA | CB_CHANGED_RESOURCES;
             }
         }
 

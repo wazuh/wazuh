@@ -29,7 +29,7 @@ namespace wazuh::container_instances
                // record was never replaced, so the store kept the old key set
                // and the journal was never given anything to publish. The whole
                // LIFECYCLE_KEYS class is unreachable without this.
-               a.extraHostKeys == b.extraHostKeys;
+               a.extraHostKeys == b.extraHostKeys && a.limits == b.limits;
     }
 
     /// Pure full-snapshot diff on the container-id string. The store applies the

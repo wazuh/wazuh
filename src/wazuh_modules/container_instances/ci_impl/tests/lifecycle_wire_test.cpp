@@ -231,6 +231,23 @@ TEST(LifecycleWireTest, ChangedClassesTravelAsNamesNotABitmask)
     EXPECT_EQ("network", names[1].get<std::string>());
 }
 
+TEST(LifecycleWireTest, ALimitsChangeTravelsAsResources)
+{
+    LifecycleEvent changed;
+    changed.kind = LifecycleKind::changed;
+    changed.containerId = "c";
+    changed.changed = LIFECYCLE_RESOURCES;
+
+    LifecycleDelta delta;
+    delta.events.push_back(changed);
+
+    auto reply = MakeListReply({});
+    reply.delta = delta;
+
+    const auto parsed = nlohmann::json::parse(wire::serializeResponse(reply));
+    EXPECT_EQ(nlohmann::json::array({"resources"}), parsed["events"][0]["changed"]);
+}
+
 TEST(LifecycleWireTest, ResyncSaysSoExplicitlyAndSendsTheSetInContainers)
 {
     // An empty event list is also what "nothing changed" looks like, so the
