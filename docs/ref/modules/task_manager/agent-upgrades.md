@@ -67,9 +67,11 @@ every agent's task polling at the same time. If that pool's queue is full the re
 per-agent error 4 (*Task manager communication error*), which the Server API answers by halving the
 chunk and retrying.
 
-Task IDs are derived deterministically from `agent_id`, `task_type` and the request timestamp
-forwarded by the API, so the same request reaching several cluster nodes produces the same
-`task_id` on each, and a repeated request on one node is one row rather than two.
+Task IDs are derived deterministically from `agent_id`, `task_type`, the request timestamp
+forwarded by the API and the WPK file, installer and target version the request resolves to, so
+the same request reaching several cluster nodes produces the same `task_id` on each, and a repeated
+request on one node is one row rather than two. Two different upgrade requests for one agent within
+the same second get one task each.
 
 ---
 
