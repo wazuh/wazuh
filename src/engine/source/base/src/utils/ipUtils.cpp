@@ -164,25 +164,16 @@ inline constexpr std::array<std::string_view, 256> IANA_NUMBER_TO_PROTOCOL_NAME_
 
 uint32_t IPv4ToUInt(const std::string& ipStr)
 {
-    int a, b, c, d {};
-    char z {}; // Character after IP
-    uint32_t ipUInt = 0;
+    std::array<uint8_t, 4> bytes {};
 
-    if (sscanf(ipStr.c_str(), "%d.%d.%d.%d%c", &a, &b, &c, &d, &z) != 4)
-    {
-        throw std::invalid_argument("Invalid IPv4 address format");
-    }
-    else if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255)
+    // inet_pton reads a C string, so anything after an embedded NUL would be ignored
+    if (ipStr.find('\0') != std::string::npos || !checkStrIsIPv4(ipStr, &bytes))
     {
         throw std::invalid_argument("Invalid IPv4 address format");
     }
 
-    ipUInt = a << 24;
-    ipUInt |= b << 16;
-    ipUInt |= c << 8;
-    ipUInt |= d;
-
-    return ipUInt;
+    return (static_cast<uint32_t>(bytes[0]) << 24) | (static_cast<uint32_t>(bytes[1]) << 16)
+           | (static_cast<uint32_t>(bytes[2]) << 8) | static_cast<uint32_t>(bytes[3]);
 }
 
 // TODO: Missing unit tests fot this

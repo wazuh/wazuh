@@ -15,7 +15,8 @@ namespace utils::ip
 /**
  * @brief Convert a ipv4 string to a uint32_t
  *
- * @param ip String to be converted (format x.x.x.x)
+ * @param ip String to be converted: a strict dotted quad, four decimal octets from 0 to 255 with no leading zeros,
+ * sign or whitespace
  * @return uint32_t ipv4
  * @throws std::invalid_argument if the ip is not valid
  */
