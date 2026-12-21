@@ -897,13 +897,16 @@ if(NOT IS_AGENT AND NOT IS_WINDOWS)
                  -DWITH_BZ2=1
                  -DBZIP2_INCLUDE_DIR=${EXTERNAL_DIR}/bzip2
                  -DBZIP2_LIBRARIES=${EXTERNAL_DIR}/bzip2/libbz2.a
+                 -DWITH_ZSTD=1
+                 -Dzstd_INCLUDE_DIRS=${EXTERNAL_DIR}/zstd/lib
+                 -Dzstd_LIBRARIES=${ZSTD_BINARY_DIR}/lib/libzstd.a
                  -DCMAKE_POSITION_INDEPENDENT_CODE=1
                  -DWITH_ALL_TESTS=0
                  -DWITH_RUNTIME_DEBUG=0
                  -DWITH_TRACE_TOOLS=0
                  -DPORTABLE=1
       INSTALL_COMMAND ""
-      DEPENDS bzip2_external
+      DEPENDS bzip2_external zstd_external
       BUILD_BYPRODUCTS ${EXTERNAL_DIR}/rocksdb/build/librocksdb.so)
   endif()
 
