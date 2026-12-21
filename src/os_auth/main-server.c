@@ -444,39 +444,8 @@ int main(int argc, char **argv)
         }
     }
 
-    /* Exit here if test config is set */
-    if (test_config) {
-        exit(0);
-    }
-
-    /* Exit here if disabled */
-    if (config.flags.disabled) {
-        minfo("Daemon is disabled. Closing.");
-        exit(0);
-    }
-
-    mdebug1(WAZUH_HOMEDIR, home_path);
-
-    switch(w_is_worker()) {
-    case -1:
-        merror("Invalid option at cluster configuration");
-        exit(0);
-    case 1:
-        config.worker_node = TRUE;
-        break;
-    case 0:
-        config.worker_node = FALSE;
-        break;
-    }
-
-    /* Check if the user/group given are valid */
-    gid = Privsep_GetGroup(group);
-    if (gid == (gid_t) - 1) {
-        merror_exit(USER_ERROR, "", group, strerror(errno), errno);
-    }
-
-    /* Read the password file before daemonizing so an unusable one fails the start */
-    if (config.flags.remote_enrollment && config.flags.use_password) {
+    /* Read the password file before daemonizing, and in test mode, so an unusable one fails the start */
+    if (!config.flags.disabled && config.flags.remote_enrollment && config.flags.use_password) {
         fp = wfopen(AUTHD_PASS, "r");
 
         /* Checking if there is a custom password file */
@@ -508,6 +477,37 @@ int main(int argc, char **argv)
                 exit(1);
             }
         }
+    }
+
+    /* Exit here if test config is set */
+    if (test_config) {
+        exit(0);
+    }
+
+    /* Exit here if disabled */
+    if (config.flags.disabled) {
+        minfo("Daemon is disabled. Closing.");
+        exit(0);
+    }
+
+    mdebug1(WAZUH_HOMEDIR, home_path);
+
+    switch(w_is_worker()) {
+    case -1:
+        merror("Invalid option at cluster configuration");
+        exit(0);
+    case 1:
+        config.worker_node = TRUE;
+        break;
+    case 0:
+        config.worker_node = FALSE;
+        break;
+    }
+
+    /* Check if the user/group given are valid */
+    gid = Privsep_GetGroup(group);
+    if (gid == (gid_t) - 1) {
+        merror_exit(USER_ERROR, "", group, strerror(errno), errno);
     }
 
     if (!run_foreground) {
