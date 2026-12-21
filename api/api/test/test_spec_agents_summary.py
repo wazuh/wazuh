@@ -24,7 +24,11 @@ def test_agent_summary_status_models_are_distinct(schemas):
     assert '$ref' in status
     counts = status['$ref'].split('/')[-1]
     assert counts != 'AgentsSummaryStatus'
-    assert set(schemas[counts]['properties']) == {'active', 'disconnected', 'never_connected', 'pending'}
+    counters = schemas[counts]['properties']
+    assert set(counters) == {'active', 'disconnected', 'never_connected', 'pending'}
+    for counter in counters.values():
+        assert counter['type'] == 'integer'
+        assert counter['format'] == 'int32'
     assert 'connection' in schemas['AgentsSummaryStatus']['properties']
 
 
@@ -68,3 +72,10 @@ def test_generated_agent_summary_responses(tmp_path, monkeypatch):
             response = httpx2.Response(code, json=body)
             parsed = endpoint._parse_response(client=client, response=response)
             assert parsed.to_dict() == body
+            if code == 403:
+                assert parsed.dapi_errors['node1'].error == 'Example'
+                assert parsed.dapi_errors['node1'].logfile == 'example.log'
+            elif endpoint is summary:
+                assert parsed.data.status.active == counts['active']
+            else:
+                assert parsed.data.connection.total == 3
