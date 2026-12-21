@@ -215,15 +215,6 @@ inline const std::vector<std::string>& osReleaseFileNames()
 /// Containers to re-scan, each with the tables to re-read (CB_CLASS_* bits).
 using ContainerTables = std::map<std::string, unsigned>;
 
-/// Adds `from` to `into`: a container named in both is re-read for both.
-inline void mergeContainerTables(ContainerTables& into, const ContainerTables& from)
-{
-    for (const auto& [containerId, classes] : from)
-    {
-        into[containerId] |= classes;
-    }
-}
-
 /// Which processes hold each container's package lock, and when the container
 /// is due a refresh: when one of them exits, its transaction complete. A holder
 /// that never exits holds back no other transaction. A change to a watched file
@@ -306,10 +297,11 @@ class LockHolders
                 return {};
             }
 
-            // A burst of starts reads the processes instead of growing the list.
+            // A burst of starts reads the processes instead of growing the list,
+            // once the ones left off it can have settled.
             if (entry.settling.size() >= MAX_SETTLING)
             {
-                return {false, true, markProcesses(entry, currentTime)};
+                return {false, true, markProcesses(entry, currentTime + m_processSettle)};
             }
 
             const auto dueAt = currentTime + m_processSettle - age;
@@ -337,10 +329,11 @@ class LockHolders
             return {true, false, markProcesses(m_entries[containerId], currentTime)};
         }
 
-        /// The container's processes are due, as for a process change.
+        /// Process records were lost. The container's processes are due once
+        /// the processes they would have listed can have settled.
         std::optional<Clock::time_point> processesChanged(const std::string& containerId, Clock::time_point currentTime)
         {
-            return markProcesses(m_entries[containerId], currentTime);
+            return markProcesses(m_entries[containerId], currentTime + m_processSettle);
         }
 
         /// The young processes whose settle time made the processes due since
@@ -403,12 +396,13 @@ class LockHolders
             for (auto it = m_entries.begin(); it != m_entries.end();)
             {
                 auto& entry = it->second;
+                const bool admitted = isAdmitted(it->first);
 
                 for (auto settling = entry.settling.begin(); settling != entry.settling.end();)
                 {
                     if (settling->second.dueAt <= currentTime)
                     {
-                        if (markProcesses(entry, currentTime))
+                        if (markProcesses(entry, currentTime) && admitted)
                         {
                             m_settled.push_back({it->first, settling->first, settling->second.comm});
                         }
@@ -422,11 +416,7 @@ class LockHolders
                 }
 
                 const bool processChange = entry.processesAt.has_value();
-
-                if (processChange && *entry.processesAt <= currentTime)
-                {
-                    entry.pending |= PROCESSES;
-                }
+                const bool processesDue = processChange && *entry.processesAt <= currentTime;
 
                 for (auto holder = entry.holders.begin(); holder != entry.holders.end();)
                 {
@@ -448,15 +438,23 @@ class LockHolders
                     entry.waiting = 0;
                 }
 
-                const unsigned classes = entry.pending | (entry.due ? m_holderClasses : 0u);
+                unsigned classes = entry.pending | (entry.due ? m_holderClasses : 0u);
                 entry.pending = 0;
                 entry.due = false;
+
+                // Read for a process change alone, the processes younger than
+                // the settle time are left out: each one still running is on
+                // the settle list, and is read if it lives that long.
+                if (processesDue && (classes & PROCESSES) == 0)
+                {
+                    classes |= PROCESSES | SETTLED_ONLY;
+                }
 
                 // Any refresh that reads the processes serves a process change;
                 // only one that serves a change starts the gap.
                 if ((classes & PROCESSES) != 0)
                 {
-                    if (processChange)
+                    if (processChange && admitted)
                     {
                         entry.lastProcesses = currentTime;
                     }
@@ -464,7 +462,7 @@ class LockHolders
                     entry.processesAt.reset();
                 }
 
-                if (classes != 0 && isAdmitted(it->first))
+                if (classes != 0 && admitted)
                 {
                     due[it->first] = classes;
                 }
@@ -534,9 +532,10 @@ class LockHolders
         /// The young processes one container keeps on its settle list.
         static constexpr std::size_t MAX_SETTLING {256};
 
-        /// CB_CLASS_PROCESSES: this header is built on every platform, and
-        /// container_baseline.h only on Linux.
+        /// CB_CLASS_PROCESSES and CB_SCAN_SETTLED_ONLY: this header is built
+        /// on every platform, and container_baseline.h only on Linux.
         static constexpr unsigned PROCESSES {1u << 0};
+        static constexpr unsigned SETTLED_ONLY {1u << 31};
 
     private:
         struct Settling
@@ -565,16 +564,16 @@ class LockHolders
             std::optional<Clock::time_point>        lastProcesses;
         };
 
-        /// Sets when the processes are due, unless they already are. Returns
-        /// that time when it is new.
-        std::optional<Clock::time_point> markProcesses(Entry& entry, Clock::time_point currentTime) const
+        /// Sets the processes due the file wait after `changedAt`, unless they
+        /// already are. Returns that time when it is new.
+        std::optional<Clock::time_point> markProcesses(Entry& entry, Clock::time_point changedAt) const
         {
             if (entry.processesAt)
             {
                 return std::nullopt;
             }
 
-            auto at = currentTime + m_fileWait;
+            auto at = changedAt + m_fileWait;
 
             if (entry.lastProcesses && *entry.lastProcesses + m_processGap > at)
             {
@@ -592,5 +591,27 @@ class LockHolders
         Clock::duration              m_processSettle {std::chrono::seconds {5}};
         Clock::duration              m_processGap {std::chrono::seconds {30}};
 };
+
+/// Adds `from` to `into`: a container named in both is re-read for both. Its
+/// processes read leaves out young ones only if every merged read of them does.
+inline void mergeContainerTables(ContainerTables& into, const ContainerTables& from)
+{
+    const auto settledOnly = [](unsigned classes)
+    {
+        return (classes & LockHolders::PROCESSES) == 0 || (classes & LockHolders::SETTLED_ONLY) != 0;
+    };
+
+    for (const auto& [containerId, classes] : from)
+    {
+        auto& merged = into[containerId];
+        const bool keepSettledOnly = settledOnly(merged) && settledOnly(classes);
+        merged = (merged | classes) & ~LockHolders::SETTLED_ONLY;
+
+        if (keepSettledOnly && (merged & LockHolders::PROCESSES) != 0)
+        {
+            merged |= LockHolders::SETTLED_ONLY;
+        }
+    }
+}
 
 #endif // _CONTAINER_FRESHNESS_HPP

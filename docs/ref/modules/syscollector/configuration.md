@@ -286,17 +286,21 @@ seconds inside a container re-reads that container's processes about 2 seconds
 later, and so does its exit, or the program it later runs in its place (an
 entrypoint script that starts its server with `exec`). A process that ends
 sooner, such as a health check, a probe or a quick `docker exec`, causes no
-refresh: it is gone before a scan could read it. For these changes a
-container's processes are re-read at most every 30 seconds, so a server that
-replaces its workers every few seconds, or a build that starts hundreds of
-processes, has them re-read every 30 seconds while it does. A process that has
-exited but is not yet reaped by its parent is read as a zombie until the next
-refresh. A short-lived process that a refresh of every table reads, such as
-the one at a container's start, stays in the inventory until the container's
-processes are next read. A process that renames itself or rewrites its command
-line without running a new program (a PostgreSQL backend showing its current
-query), and one that a process outside the container moves into it without
-running a new program, are read at the `interval`.
+refresh, and a refresh made for these changes leaves out the processes that have
+run for less than 5 seconds, so such a process is not reported. For these
+changes a container's processes are re-read at most every 30 seconds, so a
+server that replaces its workers every few seconds, or a build that starts
+hundreds of processes, has them re-read every 30 seconds while it does. A
+process that has exited but is not yet reaped by its parent is read as a zombie
+until the next refresh. A short-lived process that a refresh of every table
+reads, such as the one at a container's start, stays in the inventory until the
+container's processes are next read. When process records are lost, or more than
+256 processes younger than 5 seconds are running, the container's processes are
+read once those can have run for 5 seconds; a process that starts after that and
+is not tracked is read when they are next read. A process that renames itself or
+rewrites its command line without running a new program (a PostgreSQL backend
+showing its current query), and one that a process outside the container moves
+into it without running a new program, are read at the `interval`.
 
 Changes made before a container is watched, as it starts or while the agent
 starts, are read by its first scan: the start-up scan, or the first `interval`

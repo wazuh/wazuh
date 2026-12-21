@@ -4,6 +4,7 @@
 
 #include <sys/types.h>
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -41,7 +42,13 @@ struct ProcessBaselineRow : ContainerScoped
 ///
 /// @param container_id CRI container id, stamped onto every row.
 /// @param pids Live PIDs of this container (from PidIndex::pidsFor()).
+/// @param settled_only Leave out the processes younger than SetSettledProcessAge().
 std::vector<ProcessBaselineRow> ScanContainerProcesses(const std::string&        container_id,
-                                                        const std::vector<pid_t>& pids);
+                                                        const std::vector<pid_t>& pids,
+                                                        bool                      settled_only = false);
+
+/// @brief The age a process needs for a settled-only scan to report it.
+/// Applies from the next scan.
+void SetSettledProcessAge(std::chrono::seconds age);
 
 } // namespace wazuh::container_baseline

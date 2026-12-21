@@ -10183,7 +10183,7 @@ TEST_F(SyscollectorImpTest, AProcessIsRequestedOnceItHasRunForTheSettleTime)
     module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
                 false, false, false, false, false, false, false, true, false, false, false, false, false, false,
                 true, 0);
-    module.m_lockHolders.setProcessTimes(std::chrono::milliseconds{100}, std::chrono::milliseconds{400});
+    module.m_lockHolders.setProcessTimes(std::chrono::milliseconds{100}, std::chrono::milliseconds{1000});
     static_cast<void>(module.takeRefreshPending());
 
     constexpr std::uint64_t YOUNG_NS {50000000ULL};
@@ -10205,7 +10205,7 @@ TEST_F(SyscollectorImpTest, AProcessIsRequestedOnceItHasRunForTheSettleTime)
     EXPECT_TRUE(module.takeRefreshPending().empty()) << "settled; the wait has not ended";
     std::this_thread::sleep_for(std::chrono::milliseconds{100});
     module.freshnessTick();
-    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", CB_CLASS_PROCESSES}}));
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", CB_CLASS_PROCESSES | CB_SCAN_SETTLED_ONLY}}));
     module.freshnessTick();
     EXPECT_TRUE(module.takeRefreshPending().empty()) << "once";
 
@@ -10213,20 +10213,20 @@ TEST_F(SyscollectorImpTest, AProcessIsRequestedOnceItHasRunForTheSettleTime)
     module.noteContainerProcessEvent("def", RT_PROCESS_EXIT, 30, SETTLED_NS, "nginx");
     std::this_thread::sleep_for(std::chrono::milliseconds{100});
     module.freshnessTick();
-    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"def", CB_CLASS_PROCESSES}}));
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"def", CB_CLASS_PROCESSES | CB_SCAN_SETTLED_ONLY}}));
     module.noteContainerProcessEvent("def", RT_PROCESS_EXIT, 31, SETTLED_NS, "nginx");
     std::this_thread::sleep_for(std::chrono::milliseconds{100});
     module.freshnessTick();
     EXPECT_TRUE(module.takeRefreshPending().empty()) << "held until the gap ends";
-    std::this_thread::sleep_for(std::chrono::milliseconds{400});
+    std::this_thread::sleep_for(std::chrono::milliseconds{1000});
     module.freshnessTick();
-    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"def", CB_CLASS_PROCESSES}}));
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"def", CB_CLASS_PROCESSES | CB_SCAN_SETTLED_ONLY}}));
 
     // Lost process records.
     module.noteContainerTablesChanged("abc", CB_CLASS_PROCESSES);
-    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    std::this_thread::sleep_for(std::chrono::milliseconds{250});
     module.freshnessTick();
-    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", CB_CLASS_PROCESSES}}));
+    EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"abc", CB_CLASS_PROCESSES | CB_SCAN_SETTLED_ONLY}}));
 
     // A container that may not report.
     module.setFreshnessAdmission({"abc"});

@@ -794,6 +794,23 @@ TEST_F(ContainerFreshnessPollerTest, AListenerHandleThatCannotOpenLeavesFileEven
     EXPECT_EQ(g_engine.closes, 1);
 }
 
+TEST_F(ContainerFreshnessPollerTest, AProcessHandleThatCannotOpenLeavesFileAndListenerEvents)
+{
+    lists.push_back(FullList({Container("a", 11)}));
+    listenerEventsOn = true;
+    processEventsOn = true;
+    g_engine.openFailsForTypes = RT_PROCESS_BIT;
+    g_engine.events.push_back({{11, "/var/lib/dpkg/lock", 0}});
+    g_engine.socketEvents.push_back({{11, 8080, 1}});
+    g_engine.maxPolls = 1;
+    run();
+
+    EXPECT_EQ(g_engine.opens, 3);
+    EXPECT_EQ(fileEvents, (std::vector<std::pair<std::string, std::string>> {{"a", "/var/lib/dpkg/lock"}}));
+    EXPECT_EQ(listenerChanges, (std::vector<std::string> {"a"}));
+    EXPECT_EQ(g_engine.closes, 2);
+}
+
 TEST_F(ContainerFreshnessPollerTest, AHandleThatKeepsFailingIsClosedAndTheOtherGoesOn)
 {
     lists.push_back(FullList({Container("a", 11)}));

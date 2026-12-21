@@ -1165,6 +1165,7 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     m_portsAll = portsAll;
 #if defined(__linux__)
     cbaseline_set_ports_all(portsAll ? 1 : 0);
+    cbaseline_set_settled_process_age(static_cast<unsigned int>(FRESHNESS_PROCESS_SETTLE.count()));
 #endif
     m_processes = processes;
     m_hotfixes = hotfixes;
@@ -4112,7 +4113,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
 
             for (auto& target : targets)
             {
-                const bool readsAll = target.second == 0 || (target.second & ~CB_CLASS_ALL) != 0;
+                const unsigned tables = target.second & ~CB_SCAN_SETTLED_ONLY;
+                const bool readsAll = tables == 0 || (tables & ~CB_CLASS_ALL) != 0;
 
                 if (readsAll || m_knownContainerIds.count(target.first) == 0)
                 {
@@ -4576,6 +4578,7 @@ void Syscollector::noteContainerChanged(const std::string& containerId)
 void Syscollector::noteContainerTablesChanged(const std::string& containerId, unsigned classes)
 {
     static_assert(LockHolders::PROCESSES == CB_CLASS_PROCESSES, "LockHolders reads the processes' class");
+    static_assert(LockHolders::SETTLED_ONLY == CB_SCAN_SETTLED_ONLY, "LockHolders narrows the processes' read");
 
     const auto now = LockHolders::Clock::now();
     std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
@@ -4604,9 +4607,7 @@ void Syscollector::noteContainerProcessEvent(const std::string& containerId, uns
                                              std::uint64_t ageNs, const std::string& comm)
 {
     const auto now = LockHolders::Clock::now();
-    // A fork's age is the parent's.
-    const auto age = kind == RT_PROCESS_FORK ? LockHolders::Clock::duration::zero()
-                     : std::chrono::duration_cast<LockHolders::Clock::duration>(std::chrono::nanoseconds {ageNs});
+    const auto age = std::chrono::duration_cast<LockHolders::Clock::duration>(std::chrono::nanoseconds {ageNs});
     std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
 
     if (!m_freshnessEnabled || (m_freshnessAdmission && m_freshnessAdmission->count(containerId) == 0))
