@@ -364,11 +364,11 @@ TEST_F(SyncIocHandlerTest, HashMatchesButADatabaseIsMissing_SchedulesSync)
     EXPECT_CALL(*m_scheduler, scheduleTask(_, _)).Times(1);
 
     auto request = createValidRequest(m_dirs.writeValidFile(m_dirs.root()).string(), hash);
-    httplib::Response response;
+    httpsrv::Response response;
 
     handler()(request, response);
 
-    EXPECT_EQ(response.status, httplib::StatusCode::OK_200);
+    EXPECT_EQ(response.status, 200);
     EXPECT_THAT(response.body, Not(HasSubstr("IOC data is already up to date")));
 }
 
