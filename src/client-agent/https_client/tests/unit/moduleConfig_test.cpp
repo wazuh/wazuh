@@ -10,6 +10,7 @@
 
 #include "mockFsProbe.hpp"
 #include "moduleConfig.hpp"
+#include "moduleLogCapture.hpp"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -339,6 +340,40 @@ TEST(ModuleConfigTest, ClientCertFilesMustBeReadable)
     std::strncpy(config.client_key, "/etc/agent.key", sizeof(config.client_key) - 1);
     EXPECT_CALL(fsProbe, isReadableFile("/etc/agent.pem")).WillOnce(Return(false));
     EXPECT_FALSE(ModuleConfig::fromC(config).validate(fsProbe, TEST_LOG));
+}
+
+// The rejection names which of the two files is missing, and where it was looked for.
+TEST(ModuleConfigTest, UnreadableClientCertOrKeyIsNamedWithItsPath)
+{
+    captureTheModuleLog();
+
+    {
+        MockFsProbe fsProbe;
+        auto config = minimalConfig();
+        std::strncpy(config.client_cert, "/etc/agent.pem", sizeof(config.client_cert) - 1);
+        std::strncpy(config.client_key, "/etc/agent.key", sizeof(config.client_key) - 1);
+        EXPECT_CALL(fsProbe, isReadableFile("/etc/agent.pem")).WillOnce(Return(false));
+        EXPECT_FALSE(ModuleConfig::fromC(config).validate(fsProbe, TEST_LOG));
+    }
+
+    {
+        MockFsProbe fsProbe;
+        auto config = minimalConfig();
+        std::strncpy(config.client_cert, "/etc/agent.pem", sizeof(config.client_cert) - 1);
+        std::strncpy(config.client_key, "/etc/agent.key", sizeof(config.client_key) - 1);
+        EXPECT_CALL(fsProbe, isReadableFile("/etc/agent.pem")).WillOnce(Return(true));
+        EXPECT_CALL(fsProbe, isReadableFile("/etc/agent.key")).WillOnce(Return(false));
+        EXPECT_FALSE(ModuleConfig::fromC(config).validate(fsProbe, TEST_LOG));
+    }
+
+    const auto cert = loggedAt(ERROR_LEVEL, "client certificate");
+    const auto key = loggedAt(ERROR_LEVEL, "client key");
+    stopCapturingTheModuleLog();
+
+    ASSERT_EQ(cert.size(), 1U);
+    EXPECT_EQ(cert[0], "Config rejected: the client certificate '/etc/agent.pem' is missing or not readable.");
+    ASSERT_EQ(key.size(), 1U);
+    EXPECT_EQ(key[0], "Config rejected: the client key '/etc/agent.key' is missing or not readable.");
 }
 
 TEST(ModuleConfigTest, ClientCertValidWhenBothReadable)

@@ -405,8 +405,10 @@ procedure carries, keeps retrying that enrollment once a minute and does not go 
 its own when the registry reappears:
 
 ```console
-wazuh-agentd: INFO: Enrollment rejected by the manager: invalid_request: Invalid client authentication. Retrying.
+wazuh-agentd: ERROR: Enrollment rejected by the manager: it requires an enrollment password or token, and this agent has neither (Invalid client authentication). Put the manager's enrollment password in 'etc/authd.pass', or enroll with an enrollment token.
 ```
+
+The line is repeated once an hour while the refusal lasts; the retries in between log at debug level.
 
 Restart it, and it connects with the key it holds.
 
@@ -871,9 +873,9 @@ it holds on disk still changes, and it is worth knowing before you upgrade a fle
    package manager's own output:
 
    ```console
-   wazuh-agent: removed the fleet-wide enrollment password at /var/ossec/etc/authd.pass. 5.0 enrols
-   with an enrollment token (WAZUH_ENROLLMENT_TOKEN); an agent enrolled before the upgrade holds no
-   re-enrollment secret and must be re-pointed with a token if the manager stops recognising its key.
+   wazuh-agent: removed the shared enrollment password at /var/ossec/etc/authd.pass. Wazuh 5.0 agents
+   enroll with an enrollment token (WAZUH_ENROLLMENT_TOKEN). An agent enrolled before this upgrade has
+   no re-enrollment secret: if the manager stops recognizing its key, enroll it again with a token.
    ```
 
 4. The agent restarts, reads the manager address out of its legacy `<client>` block, and connects

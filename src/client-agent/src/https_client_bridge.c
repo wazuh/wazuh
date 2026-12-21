@@ -242,7 +242,6 @@ void *bridge_reenroll_thread(void *arg)
         return NULL;
     }
 
-    minfo("https_client: re-enrollment succeeded; reloading the signing identity.");
     /* #38465: /enroll can hand back a different numeric id along with the new
      * key (the manager is expected to preserve it for an already-known
      * identity, but the module must not assume that -- signing with a stale
@@ -259,7 +258,9 @@ void *bridge_reenroll_thread(void *arg)
         bridge_copy_agent_identity(reloaded_id, sizeof(reloaded_id), reloaded_key, sizeof(reloaded_key));
     const bool identity_ok = identity_copied && hc_set_agent_identity(handle, reloaded_id, reloaded_key);
 
-    if (!identity_ok) {
+    if (identity_ok) {
+        minfo("https_client: re-enrollment succeeded; the agent now uses its new key.");
+    } else {
         merror("https_client: re-enrolled, but the new identity failed validation; traffic stays paused.");
     }
 
@@ -1777,20 +1778,92 @@ static bool bridge_create_and_start(const hc_config_t *config, const hc_callback
     return true;
 }
 
-static void bridge_on_producer_pause(bool paused, const char *reason, void *user_data)
+/* The pause line for each cause: only HC_PAUSE_UNREACHABLE means the manager
+ * did not answer, so the answered refusals must not be logged as "unreachable". */
+static const char *bridge_pause_message(hc_pause_cause_t cause)
+{
+    switch (cause) {
+    case HC_PAUSE_CREDENTIAL_REJECTED:
+        return SERVER_CRED_REJECTED;
+    case HC_PAUSE_VERSION_REJECTED:
+        return SERVER_VERSION_REJECTED;
+    case HC_PAUSE_FORBIDDEN:
+        return SERVER_FORBIDDEN;
+    case HC_PAUSE_UNREACHABLE:
+    case HC_PAUSE_NONE:
+    default:
+        return SERVER_UNAV;
+    }
+}
+
+/* The cause of the pause being lifted, for the release line: the manager answered all along in
+ * every pause but an unreachable one, so "reachable again" would be wrong there. Written and read
+ * only on the module's dispatcher thread, which runs these callbacks one at a time. */
+static hc_pause_cause_t g_bridge_pause_cause = HC_PAUSE_NONE;
+
+/* An hour between two WARNINGs for the same cause within one pause. */
+#define BRIDGE_PAUSE_REMINDER_SECONDS 3600
+
+/* When each cause of the current pause was last logged as a WARNING. One slot per cause, so two
+ * that alternate (managers in different states behind a load balancer) are each logged once an hour
+ * rather than every time the other one comes back. Same thread as g_bridge_pause_cause; cleared with
+ * it, so a new pause is always reported at once. */
+static struct {
+    bool logged;
+    time_t at;
+} g_bridge_pause_note[HC_PAUSE_FORBIDDEN + 1];
+
+static void bridge_pause_reset(void)
+{
+    g_bridge_pause_cause = HC_PAUSE_NONE;
+    memset(g_bridge_pause_note, 0, sizeof(g_bridge_pause_note));
+}
+
+/* Whether this cause is due a WARNING now, taking its slot if so. */
+static bool bridge_pause_is_due(hc_pause_cause_t cause)
+{
+    if ((int)cause <= HC_PAUSE_NONE || (int)cause > HC_PAUSE_FORBIDDEN) {
+        return true;
+    }
+
+    const time_t now = time(NULL);
+
+    /* A clock that went back counts as an hour gone by rather than holding the reminder off. */
+    if (g_bridge_pause_note[cause].logged && now >= g_bridge_pause_note[cause].at &&
+        now - g_bridge_pause_note[cause].at < BRIDGE_PAUSE_REMINDER_SECONDS) {
+        return false;
+    }
+
+    g_bridge_pause_note[cause].logged = true;
+    g_bridge_pause_note[cause].at = now;
+    return true;
+}
+
+static void bridge_on_producer_pause(bool paused, hc_pause_cause_t cause, const char *reason, void *user_data)
 {
     (void)user_data;
 
     if (paused) {
-        if (reason && *reason) {
-            mwarn(SERVER_UNAV " Reason: %s", reason);
+        const char *message = bridge_pause_message(cause);
+
+        g_bridge_pause_cause = cause;
+
+        const bool has_reason = reason && *reason;
+
+        if (bridge_pause_is_due(cause)) {
+            mwarn("%s%s%s", message, has_reason ? " Reason: " : "", has_reason ? reason : "");
         } else {
-            mwarn(SERVER_UNAV);
+            mdebug1("%s%s%s", message, has_reason ? " Reason: " : "", has_reason ? reason : "");
         }
         os_setwait();
         w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_NACTIVE);
     } else {
-        minfo(SERVER_UP);
+        const bool answered = g_bridge_pause_cause == HC_PAUSE_CREDENTIAL_REJECTED ||
+                              g_bridge_pause_cause == HC_PAUSE_VERSION_REJECTED ||
+                              g_bridge_pause_cause == HC_PAUSE_FORBIDDEN;
+
+        bridge_pause_reset();
+        minfo("%s", answered ? SERVER_ACCEPTED : SERVER_UP);
         os_delwait();
         w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_ACTIVE);
     }
@@ -2470,6 +2543,9 @@ void w_https_client_stop(void)
         hc_destroy(g_https_client); /* Implies stop + join. */
         g_https_client = NULL;
     }
+
+    /* After the join: no callback is left to race. A client started again starts unpaused. */
+    bridge_pause_reset();
 }
 
 void w_https_client_notify_config_reload_completed(void)
