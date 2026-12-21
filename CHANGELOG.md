@@ -3,6 +3,11 @@ All notable changes to this project will be documented in this file.
 
 ## [v4.10.7]
 
+### Agent
+
+#### Fixed
+
+- Fixed the Windows rootcheck scan reporting garbled paths for NTFS alternate data streams with names longer than 123 characters. ([#42889](https://github.com/wazuh/wazuh/pull/42889))
 
 ## [v4.10.6]
 
