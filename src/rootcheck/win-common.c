@@ -13,6 +13,11 @@
 
 #ifdef WIN32
 
+#ifdef WAZUH_UNIT_TESTING
+#include "unit_tests/wrappers/windows/handleapi_wrappers.h"
+#include "unit_tests/wrappers/windows/winbase_wrappers.h"
+#endif
+
 /* Global variables */
 HKEY rk_sub_tree;
 
@@ -21,6 +26,12 @@ HKEY rk_sub_tree;
 #define MAX_KEY         2048
 #define MAX_VALUE_NAME 16383
 
+/* Size, in characters, of the stream name buffer: enough for the longest
+ * NTFS stream name (":" + 255 characters + ":$DATA"), as in
+ * WIN32_FIND_STREAM_DATA.cStreamName.
+ */
+#define ADS_NAME_SIZE (MAX_PATH + 36)
+
 
 /* Check if file has NTFS ADS */
 int os_check_ads(const char *full_path)
@@ -28,7 +39,7 @@ int os_check_ads(const char *full_path)
     HANDLE file_h;
     WIN32_STREAM_ID sid;
     void *context = NULL;
-    char stream_name[MAX_PATH + 1];
+    WCHAR stream_name[ADS_NAME_SIZE];
     char final_name[MAX_PATH + 1];
     DWORD dwRead, shs, dw1, dw2;
 
@@ -60,12 +71,20 @@ int os_check_ads(const char *full_path)
             break;
         }
 
-        stream_name[0] = '\0';
-        stream_name[MAX_PATH] = '\0';
+        /* The stream name must fit in the buffer. Otherwise, it cannot be
+         * read, and the next stream header cannot be reached either. */
+        if (sid.dwStreamNameSize > sizeof(stream_name)) {
+            mdebug1("Cannot check the alternate data streams of '%s': "
+                    "stream name too long (%lu bytes).",
+                    full_path, (unsigned long)sid.dwStreamNameSize);
+            break;
+        }
+
         if (BackupRead(file_h, (LPBYTE)stream_name,
                        sid.dwStreamNameSize,
                        &dwRead, FALSE, FALSE, &context)) {
             if (dwRead != 0) {
+                const char *name_bytes = (const char *)stream_name;
                 DWORD i = 0;
                 int max_path_size = 0;
                 char *tmp_pt;
@@ -76,8 +95,8 @@ int os_check_ads(const char *full_path)
 
                 /* Copy from wide char to char */
                 while ((i < dwRead) && (max_path_size < MAX_PATH)) {
-                    if (stream_name[i] != 0) {
-                        final_name[max_path_size] = stream_name[i];
+                    if (name_bytes[i] != 0) {
+                        final_name[max_path_size] = name_bytes[i];
                         max_path_size++;
                         final_name[max_path_size] = '\0';
                     }
@@ -103,8 +122,8 @@ int os_check_ads(const char *full_path)
             break;
         }
     }
-    BackupRead(file_h, (LPBYTE)stream_name,
-                       sid.dwStreamNameSize,
+    /* Release the backup context: nothing is read */
+    BackupRead(file_h, (LPBYTE)stream_name, 0,
                        &dwRead, TRUE, FALSE, &context);
     CloseHandle(file_h);
     return (0);
