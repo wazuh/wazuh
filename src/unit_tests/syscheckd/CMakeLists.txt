@@ -419,6 +419,20 @@ if(NOT ${TARGET} STREQUAL "winagent")
   endif()
 endif()
 
+# win-common.c tests
+if(${TARGET} STREQUAL "winagent")
+  set(WIN_COMMON_FLAGS "-Wl,--wrap,notify_rk \
+                        -Wl,--wrap=Start_win32_Syscheck -Wl,--wrap=syscom_dispatch \
+                        -Wl,--wrap=is_fim_shutdown -Wl,--wrap=fim_db_teardown \
+                        -Wl,--wrap=_imp__dbsync_initialize -Wl,--wrap=_imp__rsync_initialize \
+                        ${DEBUG_OP_WRAPPERS}")
+
+  add_executable(test_win_common test_win_common.c)
+  target_include_directories(test_win_common PRIVATE ${SRC_FOLDER}/rootcheck)
+  target_link_libraries(test_win_common ROOTCHECK_O SYSCHECK_O ${TEST_DEPS} fimdb "${WIN_COMMON_FLAGS}")
+  add_test(NAME test_win_common COMMAND test_win_common)
+endif()
+
 # create_db.c tests
 add_executable(test_create_db test_create_db.c)
 

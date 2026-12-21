@@ -13,6 +13,12 @@
 
 #ifdef WIN32
 
+#ifdef WAZUH_UNIT_TESTING
+#include "unit_tests/wrappers/windows/fileapi_wrappers.h"
+#include "unit_tests/wrappers/windows/handleapi_wrappers.h"
+#include "unit_tests/wrappers/windows/winbase_wrappers.h"
+#endif
+
 /* Global variables */
 HKEY rk_sub_tree;
 
