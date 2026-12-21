@@ -749,14 +749,18 @@ the memory cost described in [Indexer connector settings](#indexer-connector-set
    with the manager.
 6. `[IOC::Sync] Database '<db>' for IOC type '<type>' exists but holds no IOCs; forcing a full resync` means the
    local IOC database holds no IOCs although a hash is stored for it: the same cycle downloads it again.
-   That forced download clears the stored hash first, so if it fails, `GET /status` reports the type with no hash
-   and `available` false until a synchronization of it succeeds.
+   That forced download clears the stored hash once the download has started, so if it fails from then on,
+   `GET /status` reports the type with no hash and `available` false until a synchronization of it succeeds. A
+   failure before that (the indexer content is not ready, or its hash cannot be read) keeps the stored hash, and
+   the type stays `available` with its empty database.
    It is also logged once after each restart for an IOC type that is empty in the indexer, which is then
    downloaded once more, and on the first cycle after a manual synchronization from a file for every IOC type the
    file did not include: that synchronization replaces all six databases, so those types are downloaded from the
    indexer again.
    An IOC database registered at start-up whose directory is missing no longer stops the engine; the next
-   synchronization, scheduled or manual, fills it.
+   synchronization, scheduled or manual, fills it. A manual synchronization of the file that is already loaded
+   (same hash) is repeated only for that case: a database that exists but holds no IOCs does not repeat it,
+   because a file with no IOCs of a type leaves that database empty.
 
 ## See also
 

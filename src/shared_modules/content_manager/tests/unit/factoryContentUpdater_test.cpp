@@ -173,7 +173,7 @@ namespace
 
 TEST(FactoryContentUpdaterTest, HashDetectionSortsOnShardDocThenTiebreakField)
 {
-    // The sort is implied by the strategy (D2): `_shard_doc` identifies a document inside its index and the
+    // The sort is implied by the strategy: `_shard_doc` identifies a document inside its index and the
     // tiebreak field tells apart the documents of different indices of the PIT, with no `_id` fielddata.
     const auto searches = runCycle(hashSpec());
 
