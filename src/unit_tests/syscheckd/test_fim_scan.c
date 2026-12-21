@@ -3413,6 +3413,48 @@ static void test_fim_checker_event_through_link(void **state) {
     assert_int_equal(evt_data.type, FIM_DELETE);
 }
 
+static void test_fim_checker_event_through_link_long_utf8_name(void **state) {
+    event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
+    char root[OS_SIZE_256];
+    char name[130 * 2 + 1];
+    char path[OS_SIZE_1024];
+    char pattern[OS_SIZE_1024];
+    char debug_msg[OS_SIZE_2048];
+    char *p = name;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+    expect_function_call_any(__wrap_pthread_rwlock_rdlock);
+    expect_function_call_any(__wrap_pthread_mutex_lock);
+    expect_function_call_any(__wrap_pthread_mutex_unlock);
+
+    if (!ExpandEnvironmentStrings("%WINDIR%\\System32\\drivers\\etc", root, sizeof(root))) {
+        fail();
+    }
+
+    // 130 x "ş": within MAX_PATH characters, beyond 260 bytes once joined to the directory.
+    for (int i = 0; i < 130; i++) {
+        *p++ = '\xc5';
+        *p++ = '\x9f';
+    }
+    *p = '\0';
+
+    str_lowercase(root);
+    snprintf(path, sizeof(path), "%s\\%s", root, name);
+    snprintf(debug_msg, sizeof(debug_msg),
+             "(6383): Skipping '%s': junctions and symbolic links are not followed.", path);
+
+    expect_w_win_path_has_link(path, strlen(root), 1);
+    expect_string(__wrap__mdebug2, formatted_msg, debug_msg);
+    expect_string(__wrap_fim_db_get_path, file_path, path);
+    will_return(__wrap_fim_db_get_path, FIMDB_ERR);
+    // The whole path is searched, not a prefix cut at 260 bytes.
+    snprintf(pattern, sizeof(pattern), "%s\\%%", path);
+    expect_fim_db_file_pattern_search(pattern, FIMDB_OK);
+
+    fim_checker(path, &evt_data, NULL, NULL, NULL);
+}
+
 static void test_fim_checker_event_through_link_report_changes(void **state) {
     event_data_t evt_data = { .mode = FIM_REALTIME, .w_evt = NULL, .report_event = true };
     char root[OS_SIZE_256];
@@ -5804,6 +5846,7 @@ int main(void) {
         cmocka_unit_test(test_fim_checker_unsupported_path),
 #else
         cmocka_unit_test(test_fim_checker_event_through_link),
+        cmocka_unit_test(test_fim_checker_event_through_link_long_utf8_name),
         cmocka_unit_test(test_fim_checker_event_through_link_report_changes),
         cmocka_unit_test(test_fim_checker_event_through_link_mode_inactive),
         cmocka_unit_test(test_fim_checker_event_link_check_failed),

@@ -1247,6 +1247,7 @@ static int read_attr(syscheck_config *syscheck, const char *dirs, char **g_attrs
 
             clean_path = format_path(env_variable[i]);
             if (clean_path == NULL) {
+                mwarn(FIM_WARN_FORMAT_PATH, env_variable[i]);
                 continue;
             }
 
