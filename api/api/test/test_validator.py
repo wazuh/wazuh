@@ -3,6 +3,8 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+from unittest.mock import patch
+
 import jsonschema as js
 import pytest
 
@@ -19,6 +21,7 @@ from api.validator import (
     _timeframe_type,
     allowed_fields,
     format_agent_id,
+    format_wpk_path,
     is_safe_path,
     _wazuh_version,
     _symbols_alphanumeric_param,
@@ -142,6 +145,28 @@ def test_validation_check_exp_ok(exp, regex_name):
 def test_validation_check_exp_ko(exp, regex_name):
     """Verify that check_exp() returns False with incorrect params"""
     assert not check_exp(exp, regex_name)
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("qa_agent-1.0.wpk", True),
+        ("/var/wazuh-manager/var/upgrade/qa_agent-1.0.wpk", True),
+        ("a" * 251 + ".wpk", True),
+        ("qa noinst.wpk", False),
+        ("qa-noinst\u00e9.wpk", False),
+        ("/var/wazuh-manager/var/upgrade/qa noinst.wpk", False),
+        (".hidden.wpk", False),
+        ("/var/wazuh-manager/var/upgrade/.hidden.wpk", False),
+        ("a" * 252 + ".wpk", False),
+        ("agent.WPK", False),
+    ],
+)
+def test_format_wpk_path_file_name(value, expected):
+    """format_wpk_path() accepts only a file name the delivery paths serve: [A-Za-z0-9._-], no leading dot, ending in
+    '.wpk', at most 255 characters."""
+    with patch("api.validator.is_safe_path", return_value=True):
+        assert format_wpk_path(value) is expected
 
 
 def test_allowed_fields():

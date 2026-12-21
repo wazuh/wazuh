@@ -536,6 +536,35 @@ TEST(UpgradeCustomPath, ASiblingDirectoryWithASharedPrefixDoesNotCount)
               UpgradeError::WpkFileDoesNotExist);
 }
 
+TEST(UpgradeCustomPath, RejectsANameTheDeliveryPathsRefuse)
+{
+    // remoted's POST /download and legacy_task_delivery serve only [A-Za-z0-9._-] names ending in
+    // ".wpk" and not starting with a dot; a task naming anything else could never be fetched.
+    const TempDir dir;
+    std::string fileName;
+    for (const std::string name : {"qa noinst.wpk", "qa-noinst\xc3\xa9.wpk", ".hidden.wpk", "agent.WPK", "agent"})
+    {
+        dir.writeFile(name, CONTENT);
+        EXPECT_EQ(resolveCustomWpkPath(dir.path() + name, dir.path(), fileName), UpgradeError::WpkFileDoesNotExist)
+            << name;
+    }
+
+    dir.writeFile("qa_agent-1.0.wpk", CONTENT);
+    EXPECT_EQ(resolveCustomWpkPath(dir.path() + "qa_agent-1.0.wpk", dir.path(), fileName), UpgradeError::Success);
+    EXPECT_EQ(fileName, "qa_agent-1.0.wpk");
+}
+
+TEST(UpgradeCustomPath, ChecksTheNameTheSymlinkResolvesTo)
+{
+    // The task carries the resolved name, so that is the one the delivery paths will judge.
+    const TempDir dir;
+    dir.writeFile("qa noinst.wpk", CONTENT);
+    ASSERT_EQ(::symlink((dir.path() + "qa noinst.wpk").c_str(), (dir.path() + "link.wpk").c_str()), 0);
+
+    std::string fileName;
+    EXPECT_EQ(resolveCustomWpkPath(dir.path() + "link.wpk", dir.path(), fileName), UpgradeError::WpkFileDoesNotExist);
+}
+
 TEST_F(OrchestratorTest, ACustomBatchVerifiesTheFileOnceAndDownloadsNothing)
 {
     m_dir.writeFile("wazuh_agent_v5.0.0_linux_x86_64.wpk", CONTENT);

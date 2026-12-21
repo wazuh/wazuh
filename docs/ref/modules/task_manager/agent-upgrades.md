@@ -123,6 +123,12 @@ does not exist*. The file is hashed locally; nothing is downloaded. The task pay
 only the file's **basename**, and both delivery paths join that name to `var/upgrade/`, so a path
 anywhere else would name a file the agent could never fetch.
 
+**The file name must be one the delivery paths serve**: ASCII letters, digits, `.`, `_` and `-`, ending
+in `.wpk`, not starting with a dot, at most 255 characters. The Server API refuses any other
+`file_path` name with a `400` error, and the module refuses any other resolved name, a symlink's target
+included, with *The WPK file does not exist* and a `WARNING` in the manager log that names the
+file and the rule.
+
 **In a cluster the file must exist on every manager node**, inside each node's `var/upgrade/`. The
 node that receives the API request creates the task, but the agent may connect to a different node to
 download the WPK.
