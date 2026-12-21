@@ -292,7 +292,7 @@ processVDDataContext() ──────► getDataContextTables() ────
 Generated immediately when changes are detected and written to the agent's local message queue (`queue/sockets/queue`, event type `d`) by the wodle's report callback, rate-limited by `max_eps`:
 
 ```cpp
-if (m_notify && tableHasNotifiableBaseline(table) && !onlyVolatileFieldsChanged(result, data, table)) {
+if (m_notify && tableHasNotifiableBaseline(table) && !onlyUntrackedFieldsChanged(result, data, table)) {
     // build the stateless event
     m_reportDiffFunction(stateless.dump());
 }
@@ -301,7 +301,8 @@ if (m_notify && tableHasNotifiableBaseline(table) && !onlyVolatileFieldsChanged(
 **Characteristics:**
 - Sent immediately when changes detected
 - Not sent, when `notify_first_scan` is `no`, for the first scan of an agent or for the first completed scan of a table whose collector was disabled until then (`scan_baseline:<table>` in `table_metadata`)
-- Not sent when only volatile counters changed (memory free/used, process `utime`/`stime`, interface traffic counters)
+- Not sent when only volatile counters changed (memory free/used, process `utime`/`stime`, interface traffic counters, package `size`)
+- Not sent when only the row checksum changed, as after an upgrade that computes it differently; the stateful document is still refreshed
 - Not sent when the modified row gives the same event fields as the stored one, as when an older agent stored a value in another format
 - Not subject to document limits
 - Contain essential inventory change information
