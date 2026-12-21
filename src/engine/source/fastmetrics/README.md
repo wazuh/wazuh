@@ -170,11 +170,17 @@ Constants and per-space formatters in `interface/fastmetrics/metric_names.hpp`, 
 | `router.eps.1m` | PULL | `router/src/orchestrator.cpp` (`SlidingWindowRate`, 60 s) |
 | `router.eps.5m` | PULL | `router/src/orchestrator.cpp` (`SlidingWindowRate`, 300 s) |
 | `router.eps.30m` | PULL | `router/src/orchestrator.cpp` (`SlidingWindowRate`, 1800 s) |
-| `agent.cache.entries` | PULL | `agentcache` (`registerCacheMetrics()`, called from `main.cpp`) |
-| `agent.cache.hits` | COUNTER | `agentcache` (`AgentMetadataCache`) |
-| `agent.cache.insertions` | COUNTER | `agentcache` (`AgentMetadataCache`) |
-| `agent.cache.updates` | COUNTER | `agentcache` (`AgentMetadataCache`) |
-| `agent.cache.evictions` | COUNTER | `agentcache` (`AgentMetadataCache`) |
+| `agent.cache.entries` | PULL | `agentcache` (`registerCacheMetrics()`, called from `main.cpp`; retained entries) |
+| `agent.cache.bytes` | PULL | `agentcache` (`registerCacheMetrics()`; accounted retained bytes, not RSS) |
+| `agent.cache.max_entries` | PULL | `agentcache` (`registerCacheMetrics()`; configured entry limit, 0 unlimited) |
+| `agent.cache.max_bytes` | PULL | `agentcache` (`registerCacheMetrics()`; configured byte limit, 0 unlimited) |
+| `agent.cache.hits` | COUNTER | `agentcache` (`AgentMetadataCache`; identical validated pair reused) |
+| `agent.cache.insertions` | COUNTER | `agentcache` (`AgentMetadataCache`; new entry retained) |
+| `agent.cache.updates` | COUNTER | `agentcache` (`AgentMetadataCache`; changed header retained) |
+| `agent.cache.evictions` | COUNTER | `agentcache` (`AgentMetadataCache`; TTL removals only) |
+| `agent.cache.bypass.max_entries` | COUNTER | `agentcache` (`AgentMetadataCache`; entry-capacity admission failures) |
+| `agent.cache.bypass.max_bytes` | COUNTER | `agentcache` (`AgentMetadataCache`; byte-capacity admission failures) |
+| `agent.cache.rejected.identity` | COUNTER | `api/event` (one per identity-rejected batch) |
 | `server.bytes.received` | COUNTER | `api/event` |
 | `server.events.received` | COUNTER | `api/event` |
 | `space.{name}.events.unclassified` | COUNTER | `builder/src/policy/policy.cpp` (per-space; production builds only, a test-mode policy uses unregistered counters) |

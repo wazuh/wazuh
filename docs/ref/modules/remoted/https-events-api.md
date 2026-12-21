@@ -380,9 +380,10 @@ Everything below the `401` rows keeps a numeric `code` equal to the HTTP status.
 | Body exceeds the auth body limit (5 MiB) -- or, for `Content-Encoding: zstd`, the frame declares a window over 8 MiB, or the decoder's buffers or the decompressed output don't fit in the in-flight capacity free at that moment | `413` | `Request payload is too large`              |
 | `Content-Encoding` present but not (case-insensitively) `zstd`, an empty value included                                                                                                 | `415` | `Unsupported Content-Encoding`              |
 | `Content-Encoding: zstd`, but the body isn't a valid/complete zstd frame                                                                                                                | `400` | `Malformed compressed body`                 |
-| H line repeats `wazuh`, `wazuh.agent` or `wazuh.agent.id` (names compared after JSON unescaping)                                                                                        | `400` | `Invalid event batch`                       |
-| H line has a dotted member name that reaches `wazuh.*`: a root member whose first segment is `wazuh` (`"wazuh.agent.id"`), or a dotted name anywhere inside `wazuh` (`"agent.id"`)      | `400` | `Invalid event batch`                       |
-| Payload's `wazuh.agent.id` (H line) missing/malformed/non-numeric, `wazuh` or `wazuh.agent` not an object, or not byte-for-byte equal to the authenticated `agent-id` (zero padding included)  | `400` | `Invalid event batch`                       |
+| Engine rejects an H line that repeats `wazuh`, `wazuh.agent` or `wazuh.agent.id` (names compared after JSON unescaping)                                                                                        | `400` | `Invalid event batch`                       |
+| Engine rejects an H line with a dotted member name that reaches `wazuh.*`: a root member whose first segment is `wazuh` (`"wazuh.agent.id"`), or a dotted name anywhere inside `wazuh` (`"agent.id"`)        | `400` | `Invalid event batch`                       |
+| Engine rejects payload's `wazuh.agent.id` (H line) missing/malformed/non-numeric, `wazuh` or `wazuh.agent` not an object, or not byte-for-byte equal to the authenticated `agent-id` (zero padding included)  | `400` | `Invalid event batch`                       |
+| Missing literal `H ` prefix or H-line slice exceeds 8 KiB | `400` | `Invalid event batch` |
 | Downstream rejected the batch (bad H/E)                                                                                                                                                 | `400` | `Invalid event batch`                       |
 | Out of capacity (byte budget, deferred-work slots, or this agent's own share), or downstream unreachable/errored                                                                        | `503` | `Service unavailable`                       |
 | Endpoint handler raised an unexpected error                                                                                                                                             | `500` | `Internal server error`                     |
@@ -392,16 +393,19 @@ A path that matches no route, or a known path with a method it is not registered
 answers `405`), is answered `404` with `{"error":"not_found"}` (no `code`) and the connection is
 closed. The `429` bodies of the rate-limited routes are documented with each route.
 
-The payload-identity check runs **before** the batch is forwarded: a mismatch never reaches the
-engine at all, and (by design) shares the same `400 Invalid event batch` message as a batch the
-engine itself rejects, so a client cannot distinguish the two causes.
+Before forwarding, remoted checks only the literal `H ` prefix and the 8 KiB limit on the
+following bytes before the first LF (or end of body). It does not parse JSON. A missing prefix or
+oversized slice returns `400 Invalid event batch` locally. Otherwise remoted forwards the decoded
+body unchanged, with `X-Wazuh-Agent-Id` set from the verified JWT identity.
 
-A header that repeats a step of the identity path is refused outright rather than resolved. JSON
-permits repetition, but the manager forwards the batch downstream byte for byte and the engine
-re-reads those same bytes under different rules — it keeps the *last* of a repeated name where this
-check takes the *first*. Whichever member was validated would therefore not be the one ingested, so
-the ambiguous header is rejected instead. The comparison is done on the unescaped names, so
-`"wazuh"` and `"\u0077azuh"` count as the same member.
+The engine validates the H-line JSON and identity before enqueueing. Each step of
+`/wazuh/agent/id` must appear exactly once, and the string id must equal the trusted carrier
+byte for byte. Names are compared after JSON unescaping, so `"wazuh"` and `"\u0077azuh"` count
+as the same member. On a cache hit, the same id and exact header bytes have already passed this
+validation. An engine 400 is relayed as the same neutral `400 Invalid event batch` response.
+Identity rejections increment the engine's `agent.cache.rejected.identity`; remoted's
+`remoted.auth.reject.payload_mismatch` counts only local prefix/size failures. Both local and relayed
+400 responses increment `remoted.http.stateless.responses.400`.
 
 The rule covers `wazuh`, `wazuh.agent` and `wazuh.agent.id` only. A repetition elsewhere in the
 header cannot move the identity, because the engine escapes member names when it builds the JSON
@@ -493,10 +497,11 @@ manager-local Unix socket (`GET /`, `GET /metrics`, `GET /status`, `GET /tls` on
   the configured CA — refusing to hand out a CA that would make every verifying agent fail. See
   [CA certificate endpoint](#ca-certificate-endpoint-get-cacerts) below.
 - **`POST /stateless`** — authenticated event ingestion. Once the signature is verified, the module
-  cross-checks the H line's `wazuh.agent.id` against the authenticated `agent-id` (**`400`** on a
-  missing/malformed header, an H-line JSON over 8 KiB, or a mismatch; the agent drops `groups` from
-  an H line that would exceed 8 KiB, and keeps only the id if it still does); only then does it forward the H/E batch to the engine's
-  event ingress over a Unix-domain socket (`POST /events/enriched`) and reply from the downstream
+  checks the literal `H ` prefix and 8 KiB H-line slice limit (**`400`** on failure; the agent drops
+  `groups` from an H line that would exceed 8 KiB, and keeps only the id if it still does). It
+  forwards the unchanged H/E batch to the engine over a Unix-domain socket (`POST /events/enriched`),
+  setting `X-Wazuh-Agent-Id` to the authenticated id. The engine validates JSON and identity, with
+  cache hits reusing validation of the same id and header bytes. remoted replies from the downstream
   result: **`202 Accepted`** (engine enqueued the batch — it has checked only the H line and the
   framing, not the events, so an `E` line that is not `<queue>:<location>:<message>` is still
   accepted and then dropped as malformed; see [Event Line (E)](event-protocol.md#event-line-e)),
@@ -1412,9 +1417,8 @@ Accepted identifiers:
 > must equal the selector `/control` handed that agent as `config_token` — the same string
 > `config_hash` was computed over — and anything else is answered `403`. The manager resolves that
 > selector from the agent registry `/control` already maintains, so the check costs no wazuh-db
-> round trip; an agent whose membership the manager has never read from wazuh-db (no `startup`
-> and no group-refreshing `notify` has succeeded for it since remoted started, or its entry was
-> evicted — a `shutdown` alone creates an entry with no membership) is **denied, not served**.
+> round trip; an agent whose membership the manager has never established (it never completed
+> `/control/startup`, or its entry was evicted) is **denied, not served**.
 >
 > The comparison is exact, including the order of a multigroup CSV: `a,b` and `b,a` name different
 > merged files, and only one of them is the file `config_hash` refers to.
@@ -1447,7 +1451,7 @@ require a `realpath()` containment check instead.
 | Body empty, over 4 KiB, not a JSON object, wrong member count, or a non-string member | `400` | `Invalid request format` |
 | `resource_type` is neither `config` nor `wpk` | `400` | `Invalid resource type` |
 | `resource_id` fails the grammar for its type | `400` | `Invalid resource identifier` |
-| `resource_type: config` and `resource_id` is not the requesting agent's own selector, or the manager has never read the agent's group membership from wazuh-db (no successful `startup` or group-refreshing `notify`, or an evicted entry) | `403` | `Forbidden` |
+| `resource_type: config` and `resource_id` is not the requesting agent's own selector, or the manager has no established membership for it | `403` | `Forbidden` |
 | Resource absent, not a regular file, or `O_NOFOLLOW` rejected a symlink | `404` | `Resource not found` |
 | Unexpected `errno` while opening or stat-ing | `500` | `Internal server error` |
 
