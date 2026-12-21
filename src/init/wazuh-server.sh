@@ -21,7 +21,7 @@ MCONF="${DIR}/bin/wazuh-manager-conf -H ${DIR} -f ${CONF_DIR}/${WAZUH_CONF}"
 LOG_FORMATS=""
 
 # Installation info
-VERSION="v5.0.1"
+VERSION="v5.0.4"
 REVISION="alpha0"
 TYPE="manager"
 

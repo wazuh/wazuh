@@ -11,7 +11,7 @@ PWD=`pwd`
 DIR=`dirname $PWD`;
 
 # Installation info
-VERSION="v5.0.1"
+VERSION="v5.0.4"
 REVISION="alpha0"
 TYPE="agent"
 
