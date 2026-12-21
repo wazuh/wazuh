@@ -102,8 +102,20 @@ inline Parser dsvParserFunction(std::string name,
             auto fValue = field.value();
 
             auto v = remaining.substr(fValue.start(), fValue.len());
-            if (!updateDoc(
-                    doc, headers[i], v, fValue.isEscaped(), std::string_view {&escapeChar, 1}, fValue.isQuoted()))
+            const std::string_view escapeView {&escapeChar, 1};
+            bool isEscaped = fValue.isEscaped();
+            std::string unescaped;
+            if (isEscaped && quoteChar != escapeChar)
+            {
+                // Only the escape characters that escape the quote or another escape character are removed. With
+                // a quote that is also the escape character, updateDoc removes the doubled quotes.
+                unescaped = v;
+                unescapeTokens(unescaped, escapeChar, {escapeView, std::string_view {&quoteChar, 1}});
+                v = unescaped;
+                isEscaped = false;
+            }
+
+            if (!updateDoc(doc, headers[i], v, isEscaped, escapeView, fValue.isQuoted()))
             {
                 return abs::makeFailure<ResultT>(txt.substr(start), depthTrace);
             }
