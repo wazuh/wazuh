@@ -946,12 +946,19 @@ pid_file_pid()
     echo "${_pf_pid}"
 }
 
-# may_signal <pid>: true when the live process <pid> is one this script may signal: it runs as
+# may_signal <pid> <daemon>: true when the live process <pid> is one this script may signal: it runs as
 # wazuh-manager, as every daemon does by the time it writes its pid file. A pid file planted by the
 # service account, whoever owns the file, can thus only name a process that account could signal itself,
-# never one of root's or of another user's.
+# never one of root's or of another user's. The process must also be <daemon>, its binary or (apid,
+# clusterd) its python script, spelled with underscores, on its command line: a pid a dead daemon left
+# behind may belong to another process by now.
 may_signal()
 {
+    case "$(tr '\000' ' ' 2>/dev/null < "/proc/$1/cmdline")" in
+        *"$2"*|*"$(echo "$2" | tr - _)"*) ;;
+        *) return 1 ;;
+    esac
+
     _ms_euid=$(proc_euid "$1") || return 1
 
     [ "${_ms_euid}" = "$(id -u wazuh-manager 2>/dev/null)" ]
@@ -973,11 +980,12 @@ daemon_pids()
             continue
         fi
 
-        if may_signal "${_dp_pid}"; then
+        if may_signal "${_dp_pid}" "$1"; then
             if kill -0 "${_dp_pid}" > /dev/null 2>&1; then
                 echo "${_dp_pid}"
             fi
-        elif [ $USE_JSON = false ] && [ -z "${_pstatus_quiet}" ] && [ -d "/proc/${_dp_pid}" ]; then
+        elif [ $USE_JSON = false ] && [ -z "${_pstatus_quiet}" ] && [ -d "/proc/${_dp_pid}" ] &&
+                [ "$(proc_euid "${_dp_pid}")" != "$(id -u wazuh-manager 2>/dev/null)" ]; then
             echo "$1: Process ${_dp_pid} does not run as wazuh-manager, left running." >&2
         fi
     done
@@ -1072,7 +1080,7 @@ stop_service()
                 fi
                 # Checked again: during the wait a pid may have become a process that is not the daemon's
                 for _ss_pid in $pid; do
-                    may_signal "${_ss_pid}" && kill -9 "${_ss_pid}"
+                    may_signal "${_ss_pid}" "${i}" && kill -9 "${_ss_pid}"
                 done
             fi
         else
