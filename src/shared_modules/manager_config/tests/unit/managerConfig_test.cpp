@@ -463,6 +463,58 @@ TEST(Schema, DurationsAndSizesStopWhereTheReadersWould)
     }
 }
 
+TEST(Schema, AnIntegerIsAnOptionalSignAndDigitsWithoutALeadingZero)
+{
+    // What becomes a JSON integer: anything else is kept as text, which the schema of an integer-only
+    // option then refuses.
+    const auto port = [](const std::string& text)
+    {
+        return wrap("<remote><https><port>" + text + "</port></https></remote>");
+    };
+
+    for (const char* text : {"1517", "+1517"})
+    {
+        const auto doc = parseOk(port(text));
+        EXPECT_EQ(rapidjson::Pointer("/https/port").Get(json(doc.sectionJson("remote")))->GetInt(), 1517) << text;
+    }
+
+    // Integers the option's range refuses: typed, then out of range.
+    for (const char* text : {"0", "-0", "+0", "-1517", "65536"})
+    {
+        EXPECT_EQ(parseKo(port(text)).pointer, "/remote/https/port") << text;
+    }
+
+    // Not integers: a leading zero, whitespace, a lone or repeated sign, anything that is not a digit.
+    for (const char* text : {"01517",
+                             "00",
+                             " 1517",
+                             "1517 ",
+                             "+",
+                             "-",
+                             "--1517",
+                             "+-1517",
+                             "1517-",
+                             "15 17",
+                             "1_517",
+                             "0x5ED",
+                             "1517.0",
+                             "1e3"})
+    {
+        EXPECT_EQ(parseKo(port(text)).pointer, "/remote/https/port") << "'" << text << "'";
+    }
+}
+
+TEST(Schema, AVeryLongRunOfDigitsIsRefusedLikeAnyOtherText)
+{
+    // One scalar may be nearly as long as the whole document: it is scanned in one pass, and a number
+    // that does not fit 64 bits stays text.
+    const std::string digits(512 * 1024, '9');
+    EXPECT_EQ(parseKo(wrap("<remote><https><port>" + digits + "</port></https></remote>")).pointer,
+              "/remote/https/port");
+    EXPECT_EQ(parseKo(wrap("<remote><https><port>-" + digits + "</port></https></remote>")).pointer,
+              "/remote/https/port");
+}
+
 TEST(Schema, HttpsMaxBodySizeIsCappedAtOneGibibyte)
 {
     // The read phase buffers up to one body per connection, so the cap bounds that peak; 1G in every spelling.
