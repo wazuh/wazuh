@@ -69,8 +69,8 @@ curl -k -X GET "https://localhost:55000/?pretty=true" \
 {
   "data": {
     "title": "Wazuh API REST",
-    "api_version": "5.0.0",
-    "revision": "rc3",
+    "api_version": "5.0.1",
+    "revision": "alpha0",
     "license_name": "GPL 2.0",
     "license_url": "https://github.com/wazuh/wazuh/blob/v5.0.0-rc3/LICENSE",
     "hostname": "wazuh-manager",
