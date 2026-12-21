@@ -38,7 +38,8 @@ def test_get_script_arguments(mock_ArgumentParser):
         call('-a', '--agents', nargs='+', help='Agent IDs to upgrade.'),
         call('-r', '--repository', type=str,
              help='Specify a repository URL. [Default: task-manager.wpk_repository if set, otherwise '
-                  'packages.wazuh.com/<major>.x/wpk/ for the target version]'),
+                  'packages.wazuh.com/production/<major>.x/wpk/ for the target version, '
+                  'packages.wazuh.com/4.x/wpk/ for a 4.x target]'),
         call('-v', '--version', type=str, help="Version to upgrade. [Default: the manager's version]"),
         call('-F', '--force', action='store_true', help='Forces the agents to upgrade, ignoring version validations.'),
         call('-s', '--silent', action='store_true', help='Do not show output.'),
