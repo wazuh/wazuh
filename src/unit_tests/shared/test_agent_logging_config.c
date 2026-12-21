@@ -16,8 +16,8 @@
 
 #include "shared.h"
 
-/* Logging initialization exits on malformed agent XML. Capture the child's diagnostic. */
-static int check_error(const char *expected) {
+/* Only the child changes directory and exits on a configuration error. */
+static int check_error(const char *home, const char *expected) {
     char output[4096] = {0};
     FILE *errors = tmpfile();
     int status;
@@ -29,7 +29,7 @@ static int check_error(const char *expected) {
 
     pid_t child = fork();
     if (child == 0) {
-        if (dup2(fileno(errors), STDERR_FILENO) < 0) {
+        if (chdir(home) != 0 || dup2(fileno(errors), STDERR_FILENO) < 0) {
             _exit(2);
         }
         w_logging_init();
@@ -53,38 +53,43 @@ static int check_error(const char *expected) {
 
 int main(void) {
     char home[] = "/tmp/test_agent_logging_XXXXXX";
+    char etc[sizeof(home) + sizeof("/etc")];
+    char path[sizeof(home) + sizeof("/etc/ossec.conf")];
     int result = EXIT_FAILURE;
 
     if (!mkdtemp(home)) {
         return EXIT_FAILURE;
     }
-    if (chdir(home) != 0 || mkdir("etc", 0700) != 0) {
-        rmdir(home);
-        return EXIT_FAILURE;
+    snprintf(etc, sizeof(etc), "%s/etc", home);
+    snprintf(path, sizeof(path), "%s/etc/ossec.conf", home);
+    if (mkdir(etc, 0700) != 0) {
+        goto remove_home;
     }
 
     /* No input was read, so line zero is correct for a missing file. */
-    int missing = check_error("XMLERR: File 'etc/ossec.conf' not found. (line 0).");
+    int missing = check_error(home, "XMLERR: File 'etc/ossec.conf' not found. (line 0).");
 
-    FILE *config = fopen("etc/ossec.conf", "w");
+    FILE *config = fopen(path, "w");
     if (!config) {
-        goto cleanup;
+        goto remove_etc;
     }
-    fputs("<ossec_config>\n<unclosed><x>1</x>\n</ossec_config>\n", config);
-    if (fclose(config) != 0) {
-        goto cleanup;
-    }
-
-    if (check_error("XMLERR: Element 'unclosed' not closed. (line 3).") == EXIT_SUCCESS && missing == EXIT_SUCCESS) {
+    int written = fputs("<ossec_config>\n<unclosed><x>1</x>\n</ossec_config>\n", config);
+    if (fclose(config) == 0 && written >= 0 &&
+        check_error(home, "XMLERR: Element 'unclosed' not closed. (line 3).") == EXIT_SUCCESS &&
+        missing == EXIT_SUCCESS) {
         result = EXIT_SUCCESS;
     }
 
-cleanup:
-    unlink("etc/ossec.conf");
-    rmdir("etc");
-    if (chdir("/") != 0) {
-        return EXIT_FAILURE;
+    if (unlink(path) != 0) {
+        result = EXIT_FAILURE;
     }
-    rmdir(home);
+remove_etc:
+    if (rmdir(etc) != 0) {
+        result = EXIT_FAILURE;
+    }
+remove_home:
+    if (rmdir(home) != 0) {
+        result = EXIT_FAILURE;
+    }
     return result;
 }
