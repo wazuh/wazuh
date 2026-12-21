@@ -6070,7 +6070,9 @@ int is_ascii_utf8(const char * file, unsigned int max_lines_ascii, unsigned int 
     fpos_t begin;
     FILE *fp;
 
-    fp = w_fopen_vetted_follow(file, "r");
+    // Binary mode: on Windows a text stream computes relative seeks as if every LF were a CR LF pair, so the
+    // seeks below would miss in a file with LF line breaks.
+    fp = w_fopen_vetted_follow(file, "rb");
 
     if (!fp) {
         mdebug1(OPEN_UNABLE, file);
