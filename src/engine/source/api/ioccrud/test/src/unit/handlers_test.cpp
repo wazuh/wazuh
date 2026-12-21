@@ -335,6 +335,7 @@ TEST_F(SyncIocHandlerTest, HashMatches_Returns200_NoSync)
     statusDoc.setString(hash, "/hash");
 
     EXPECT_CALL(*m_store, readDoc(_)).WillOnce(Return(store::mocks::storeReadDocResp(statusDoc)));
+    EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(Return(true));
     EXPECT_CALL(*m_scheduler, scheduleTask(_, _)).Times(0);
 
     auto request = createValidRequest(m_dirs.writeValidFile(m_dirs.root()).string(), hash);
@@ -344,6 +345,31 @@ TEST_F(SyncIocHandlerTest, HashMatches_Returns200_NoSync)
 
     EXPECT_EQ(response.status, 200);
     EXPECT_THAT(response.body, HasSubstr("IOC data is already up to date"));
+}
+
+/*****************************************************************************
+ * Test: Hash Matches but a database has no instance - Sync Required
+ ****************************************************************************/
+TEST_F(SyncIocHandlerTest, HashMatchesButADatabaseIsMissing_SchedulesSync)
+{
+    const std::string hash = "matching_hash_123";
+
+    store::Doc statusDoc;
+    statusDoc.setString(hash, "/hash");
+
+    EXPECT_CALL(*m_store, readDoc(_)).WillOnce(Return(store::mocks::storeReadDocResp(statusDoc)));
+    // Every database is present but one, whose directory was lost
+    EXPECT_CALL(*m_kvdbManager, exists(_)).WillRepeatedly(Return(true));
+    EXPECT_CALL(*m_kvdbManager, exists(std::string_view {"ioc_urls_domain"})).WillRepeatedly(Return(false));
+    EXPECT_CALL(*m_scheduler, scheduleTask(_, _)).Times(1);
+
+    auto request = createValidRequest(m_dirs.writeValidFile(m_dirs.root()).string(), hash);
+    httpsrv::Response response;
+
+    handler()(request, response);
+
+    EXPECT_EQ(response.status, 200);
+    EXPECT_THAT(response.body, Not(HasSubstr("IOC data is already up to date")));
 }
 
 /*****************************************************************************

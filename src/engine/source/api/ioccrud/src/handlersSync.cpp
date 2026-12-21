@@ -403,8 +403,20 @@ adapter::RouteHandler syncIoc(const std::shared_ptr<::ioc::kvdb::IKVDBManager>& 
             doc.getString(storedHash, detail::DOC_HASH_KEY); // If key doesn't exist, storedHash remains
         }
 
-        // Compare hashes - if they match, no sync needed
-        if (fileHash == storedHash)
+        // The same hash says the file was loaded, not that its databases are still there: one without an instance
+        // (its directory lost or unreadable) is loaded again
+        bool databasesPresent = true;
+        for (const auto& entry : ::ioc::kvdb::details::IOC_TYPE_TABLE)
+        {
+            if (!kvdbManager->exists(entry.dbName))
+            {
+                databasesPresent = false;
+                break;
+            }
+        }
+
+        // Compare hashes - if they match and every database is present, no sync needed
+        if (fileHash == storedHash && databasesPresent)
         {
             auto lambdaName = logging::getLambdaName("syncIoc", "handler");
             LOG_DEBUG_L(lambdaName.c_str(),
