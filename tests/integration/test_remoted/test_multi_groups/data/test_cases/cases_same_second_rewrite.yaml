@@ -1,0 +1,23 @@
+- name: 'rewrite_through_a_rename_with_the_same_modification_time_and_size'
+  description: 'A group file replaced by a new file with the same modification time and size, as the API does within one clock tick, must reach merged.mg: only the inode changes.'
+  configuration_parameters: {}
+  metadata:
+    rewrite: rename
+    same_size: true
+    same_nanosecond: true
+
+- name: 'rewrite_in_place_in_the_same_second_with_the_same_size'
+  description: 'A group file rewritten in place with the same size, in the second of the version already merged, must reach merged.mg: only the nanoseconds of the modification time change.'
+  configuration_parameters: {}
+  metadata:
+    rewrite: in_place
+    same_size: true
+    same_nanosecond: false
+
+- name: 'rewrite_in_place_with_the_same_modification_time_and_another_size'
+  description: 'A group file rewritten in place with the same modification time must reach merged.mg: only the size changes.'
+  configuration_parameters: {}
+  metadata:
+    rewrite: in_place
+    same_size: false
+    same_nanosecond: true
