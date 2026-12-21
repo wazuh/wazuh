@@ -269,7 +269,9 @@ the element validator to each element individually.
 
 Filter and transform operations do **not** get runtime type wrapping: `runType()` returns any builder that is not a
 `MapBuilder` unchanged, even when the `ValidationResult` carries a validator. So `number_eq` (a check helper),
-`parse_ip` and `array_append` (transforms) are checked only at build time.
+`parse_ip` (a transform) are checked only at build time, unless the builder runs the validator itself, as
+`array_append` and the helpers that write a whole value into an object field do (see
+[Value Validators](#value-validators)).
 
 ---
 
@@ -420,7 +422,7 @@ The map is `registerCompatibles()` in `schemf/src/validator.cpp`. Key compatibil
 | `DATE` | `KEYWORD` (yes), `TEXT` (yes), `WILDCARD` (yes), `DATE_NANOS` (yes) |
 | `DATE_NANOS` | `KEYWORD` (yes), `TEXT` (yes), `WILDCARD` (yes), `DATE` (yes) |
 | `KEYWORD`, `TEXT`, `MATCH_ONLY_TEXT`, `WILDCARD`, `CONSTANT_KEYWORD`, `COMPLETION`, `SEARCH_AS_YOU_TYPE`, `SEMANTIC` | every other string type of this row, plus `DATE`, `DATE_NANOS`, `IP`, `BINARY` (all no) |
-| `BOOLEAN`, `UNSIGNED_LONG`, `TOKEN_COUNT`, object types, `GEO_POINT` | none |
+| `BOOLEAN`, `UNSIGNED_LONG`, `TOKEN_COUNT`, object types, `GEO_POINT` | none (an `OBJECT`/`NESTED` field with properties still gets a runtime validator from a token of its own type, see below) |
 
 The "needs runtime validation" flag means that even though the types are structurally compatible,
 the value must be checked at runtime (e.g. a `KEYWORD` value stored in an `IP` field must actually
@@ -447,9 +449,25 @@ Defined in `schemf/src/valueValidators.hpp`, each validator checks the concrete 
 | `getDateNanosValidator()` | `getDateValidator()` plus the range a `date_nanos` mapping can store (nanoseconds since the epoch in an int64, the zone's offset applied): `1970-01-01T00:00:00Z` to `2262-04-11T23:47:16.854775807Z` |
 | `getIpValidator()` | Is string that `inet_pton` accepts as IPv4 or IPv6 (whole string; no embedded NUL), or an IPv6 address with no dots followed by `%` and a non-empty zone (zone not otherwise checked; none on IPv4 or an IPv4-embedded address). The `ip` parser still rejects a zone id |
 | `getBinaryValidator()` | Is string that is entirely Base64 (padding allowed, nothing after it) |
-| `getObjectValidator()` | `value.isObject()` |
+| `getObjectValidator()` | `value.isObject()` (`FLAT_OBJECT`, `JOIN`, and `OBJECT`/`NESTED` fields without properties) |
+| subtree validator (`Schema::Validator::runtimeValidator()`) | For an `OBJECT`/`NESTED` field with properties: every member of the value must be a property of the field (at every level of the schema subtree, dotted names read as paths) and pass the validator of its type; the value may be an array of such objects. Errors: `Field '<path>' is not defined in WCS schema`, `Field '<path>' of type '<type>' is not valid: <reason>` |
+
 | `getGeoValidator()` | `{"lat":n,"lon":n}` or GeoJSON Point object; `"lat,lon"`, WKT `POINT(lon lat)` or geohash string; `[lon, lat]` or an array of geo points |
 | `getIncompatibleValidator()` | Always fails (type cannot be used in helpers) |
+
+A whole value reaches a schema object field through a map by reference or a map helper (validated by the
+`runType()` wrapper), through a literal (validated at build time), or through a transform helper that writes the
+target itself. The transform helpers that can write one, `rename`, `merge` and the `parse_*` family, ask for the
+runtime validator of an `OBJECT`/`NESTED` target with `utils::objectTargetValidator()` and fail the operation with
+a `schema validation failed` trace (`rename`: `Source field '<ref>' is not valid`) when the value does not fit,
+leaving the event as it was: `merge` checks the object or the array it is about to merge, and `parse_*` runs its
+parser on a document of its own, validates what it would write and only then parses into the event (the text is
+parsed twice for such a target). What is validated is what the parser writes: a parser that writes its target
+member by member (`parse_file`, `parse_uri`) leaves the members it does not write as they were. `parse_uri` writes
+`port` as a number when the target declares a numeric `port` (`url`), so that a URL with a port fits the field, and
+as a string into any other target. For a target without properties the check is only that the value is an
+object or an array of objects. A transform helper added later that writes a whole value into its target must do
+the same.
 
 ---
 

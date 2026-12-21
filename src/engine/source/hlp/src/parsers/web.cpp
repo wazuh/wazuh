@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -18,21 +20,36 @@ namespace
 using namespace hlp;
 using namespace hlp::parser;
 
-Mapper getUriMapper(std::map<std::string, std::string>&& uriAttrs, std::string_view targetField)
+constexpr std::string_view URI_PORT_PATH = "/port";
+
+Mapper getUriMapper(std::map<std::string, std::string>&& uriAttrs, std::string_view targetField, bool numericPort)
 {
-    return [uriAttrs, targetField](json::Json& event)
+    return [uriAttrs, targetField, numericPort](json::Json& event)
     {
         for (const auto& [attr, value] : uriAttrs)
         {
             const auto attrPath = std::string(targetField) + attr;
+            if (numericPort && attr == URI_PORT_PATH)
+            {
+                // libcurl only accepts a decimal port up to 65535
+                int64_t port = 0;
+                const auto* end = value.data() + value.size();
+                if (auto [ptr, ec] = std::from_chars(value.data(), end, port); ec == std::errc {} && ptr == end)
+                {
+                    event.setInt64(port, attrPath);
+                    continue;
+                }
+            }
             event.setString(value, attrPath);
         }
     };
 }
 
-SemParser getUriSemParser(const std::map<CURLUPart, std::string>& mapCurlFields, const std::string& targetField)
+SemParser
+getUriSemParser(const std::map<CURLUPart, std::string>& mapCurlFields, const std::string& targetField, bool numericPort)
 {
-    return [mapCurlFields, targetField](std::string_view parsed, bool enableTrace) -> std::variant<Mapper, base::Error>
+    return [mapCurlFields, targetField, numericPort](std::string_view parsed,
+                                                     bool enableTrace) -> std::variant<Mapper, base::Error>
     {
         const auto urlstr = std::string(parsed);
         auto urlCleanup = [](auto* url)
@@ -89,7 +106,7 @@ SemParser getUriSemParser(const std::map<CURLUPart, std::string>& mapCurlFields,
             }
             // TODO Check if urlstr.size() == doc["original"].size()
 
-            return getUriMapper(std::move(uriAttrs), targetField);
+            return getUriMapper(std::move(uriAttrs), targetField, numericPort);
         }
     };
 }
@@ -166,12 +183,7 @@ syntax::Parser getFQDNSynParser()
     };
 }
 
-} // namespace
-
-namespace hlp::parsers
-{
-
-Parser getUriParser(const Params& params)
+Parser buildUriParser(const Params& params, bool numericPort)
 {
     if (params.stop.empty())
     {
@@ -190,7 +202,7 @@ Parser getUriParser(const Params& params)
         {CURLUPART_SCHEME, "/scheme"},
         {CURLUPART_USER, "/username"},
         {CURLUPART_PASSWORD, "/password"},
-        {CURLUPART_PORT, "/port"},
+        {CURLUPART_PORT, std::string(URI_PORT_PATH)},
         {CURLUPART_QUERY, "/query"},
         {CURLUPART_FRAGMENT, "/fragment"},
         // {CURLUPART_OPTIONS, "/options"}
@@ -198,7 +210,7 @@ Parser getUriParser(const Params& params)
 
     const auto synP = syntax::parsers::toEnd(params.stop);
     const auto target = params.targetField.empty() ? "" : params.targetField;
-    const auto semP = getUriSemParser(mapCurlFields, target);
+    const auto semP = getUriSemParser(mapCurlFields, target, numericPort);
 
     return [name = params.name, synP, semP](std::string_view txt)
     {
@@ -212,6 +224,20 @@ Parser getUriParser(const Params& params)
 
         return abs::makeSuccess<ResultT>(SemToken {parsed, semP}, synR.remaining());
     };
+}
+} // namespace
+
+namespace hlp::parsers
+{
+
+Parser getUriParser(const Params& params)
+{
+    return buildUriParser(params, false);
+}
+
+Parser getUriNumericPortParser(const Params& params)
+{
+    return buildUriParser(params, true);
 }
 
 Parser getUAParser(const Params& params)

@@ -180,6 +180,14 @@ Parser getIPParser(const Params& params);
 Parser getUriParser(const Params& params);
 
 /**
+ * @brief Same as getUriParser, with the port written as a number instead of a string.
+ *
+ * @param params Same as getUriParser
+ * @return
+ */
+Parser getUriNumericPortParser(const Params& params);
+
+/**
  * Returns a parser which will consume input
  * until the str substring.
  *

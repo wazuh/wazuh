@@ -2343,6 +2343,16 @@ If all operations fail the stage is not marked as failed and continues to the ne
   - If a fixed value is provided at build time and its type is invalid, the asset build fails immediately.
   - If the value is dynamically obtained, for example from a helper or another schema field, and it eventually fails
     type validation, it will fail at runtime. The field is then left unmapped to maintain the event’s integrity.
+- An object written into a schema field that declares sub-fields (`dns`, `network`, `observer`, ...) is checked
+  member by member against those sub-fields, at every level of the schema below the field: a member that is not in
+  the schema, or whose value does not pass the validation of its type, makes the whole assignment fail, the same
+  as writing that member by its full path. This applies to an object, or an array of objects, mapped from a
+  reference or returned by a helper (runtime; the field is left unmapped), to `rename`, `merge` and the `parse_*`
+  helpers when their target is such a field (runtime; the operation fails and the event is left as it was), and to
+  a fixed value (the asset build fails). A member name with dots is read as a path (`{"question.name": ...}` under
+  `dns` is `dns.question.name`), and an item written by its index (`dns.answers.0`) is checked like the field.
+  Schema fields of type `flat_object`, and `object` fields without declared
+  sub-fields (`labels`), accept any member.
 
 Example:
 

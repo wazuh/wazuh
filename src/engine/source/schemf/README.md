@@ -186,7 +186,7 @@ The validator (`src/validator.cpp`) maintains, per schema type, the accepted JSO
 - `KEYWORD` field accepts: `TEXT`, `DATE`, `IP`, `BINARY`, etc. (all string-family types, no extra validation)
 - `DATE`, `IP`, `BINARY` fields accept `KEYWORD`, `TEXT`, `WILDCARD` with runtime validation
 - `DATE` and `DATE_NANOS` are mutually compatible — a value of one written into a field of the other is validated at runtime (ISO 8601 UTC, up to nine fraction digits; a `DATE_NANOS` field also requires the range it can store, `1970-01-01T00:00:00Z` to `2262-04-11T23:47:16.854775807Z`)
-- `OBJECT`, `NESTED`, `FLAT_OBJECT` have no compatible schema types; they accept JSON objects
+- `OBJECT`, `NESTED`, `FLAT_OBJECT` have no compatible schema types; they accept JSON objects (see [Object Subtree Validation](#object-subtree-validation) for what is checked inside them)
 - Some types cannot be written at all (`getIncompatibleValidator`): `KNN_VECTOR`, `SPARSE_VECTOR`, `RANK_FEATURE`, `RANK_FEATURES`, `PERCOLATOR`, `STAR_TREE`, `DERIVED` and the six range types
 
 When a compatible type requires additional validation (e.g., `LONG` → `INTEGER` may overflow), a runtime `ValueValidator` is returned.
@@ -222,9 +222,44 @@ Per-type validators in `valueValidators.hpp`:
 | `getDateNanosValidator` | `getDateValidator` plus the range a `date_nanos` mapping can store (nanoseconds since the epoch in an int64, the zone's offset applied): `1970-01-01T00:00:00Z` to `2262-04-11T23:47:16.854775807Z` |
 | `getIpValidator` | String that `inet_pton` accepts as IPv4 or IPv6 (whole string; no embedded NUL), or an IPv6 address with no dots followed by `%` and a non-empty zone (the zone is not otherwise checked, as in the index mapping; no zone on IPv4 or on an IPv4-embedded address). The `ip` parser used in decoders still rejects a zone id |
 | `getBinaryValidator` | String that is entirely Base64 (padding allowed, nothing after it) |
-| `getObjectValidator` | `json.isObject()` |
+| `getObjectValidator` | `json.isObject()`. Used for `FLAT_OBJECT`, `JOIN` and for `OBJECT`/`NESTED` fields without properties; an `OBJECT`/`NESTED` field with properties gets the subtree validator below |
 | `getGeoValidator` | `GEO_POINT`: `{"lat":…,"lon":…}`, GeoJSON `Point`, `"lat,lon"`, WKT `POINT(lon lat)`, geohash (1–12 chars), `[lon, lat]`, or an array of these; latitude ±90, longitude ±180. Not wrapped in `asArray()` (`skipArrayWrap`) |
 | `getIncompatibleValidator` | Always fails (for types that cannot be written to) |
+
+### Object Subtree Validation
+
+A value assigned to an `OBJECT` or `NESTED` field that has properties is an object whose members are schema fields
+themselves, so `Schema::Validator::runtimeValidator()` (`src/validator.cpp`) returns, instead of
+`getObjectValidator`, a validator built from the schema subtree of the field. It walks the value and fails on the
+first member that does not fit:
+
+| Member of the value | Result |
+|---------------------|--------|
+| Name is not a property of the field | `Field '<path>' is not defined in WCS schema` |
+| Property without properties of its own (a leaf, a `FLAT_OBJECT`, an open `OBJECT`) | The validator of its type, wrapped in `asArray()` like any field: `Field '<path>' of type '<type>' is not valid: <reason>` |
+| Property with properties (`OBJECT`/`NESTED`) | Must be an object, or an array of objects; each one is walked the same way. Arrays directly inside arrays are followed for 16 levels; a deeper one fails with `Arrays nested deeper than 16 levels` |
+| `null` | Accepted |
+
+A member name that contains dots is resolved as a path below the field (`{"question.name": "x"}` under `dns` is
+`dns.question.name`), which is how the indexer reads it; a name with an empty part (`""`, `"question."`,
+`".name"`) is not a property. Names are compared whole. The value itself may be an array of objects, under the
+same 16-level limit; an empty object, an empty array and `null` are accepted.
+
+The subtree is copied into the validator when it is created (build time of the asset). At runtime each member of
+the value costs a hash lookup (one more per dot in its name) plus the leaf validator, and each object or array
+level is copied once to be walked (`Json::getObject()` / `Json::getArray()`), which is the larger part of the cost. The validator is returned by every path that yields a
+runtime validator for such a field: `runtimeValidation()`, `elementValidationToken()`, a `JTypeToken` of type
+object, and an `STypeToken` of the same schema type (two object fields have the same type but not the same
+properties, so that case cannot be settled at build time). A `ValueToken` (a literal object in the asset) is
+checked with it at build time.
+
+An item of such a field addressed by its index (`dns.answers.0`) is validated like the field: `Schema::get()`
+returns the field, properties included, for a path that ends in an index, and the errors name the indexed path
+(`Field 'dns.answers.0.bogus' is not defined in WCS schema`). Only the item as a whole is addressed this way: a
+path with the index in the middle (`dns.answers.0.ttl`) is not a schema path, and an asset that writes it is
+refused when it is built.
+
+`OBJECT` fields without properties and `FLAT_OBJECT` fields keep accepting any member.
 
 ## Schema Loading
 
