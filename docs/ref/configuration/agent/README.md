@@ -55,6 +55,11 @@ These internal options apply to the modules of `wazuh-modulesd`, or to every dae
 `/var/ossec/etc/local_internal_options.conf`, which is read first. A value outside the range stops the
 daemon at start with `(2302): Invalid definition for <name>: '<value>'.`
 
+On UNIX-like agents, both files are only read when they are a regular file with a single link, owned by
+root and not writable by group or others; the shipped `640 root:wazuh` files meet this. A symbolic link
+or any other file is ignored and the defaults apply, reported once per process:
+`Ignoring 'etc/local_internal_options.conf': it must be a lone regular file owned by root, not writable by group or others.`
+
 | Option | Default | Range | Effect |
 |---|---|---|---|
 | `wazuh_modules.debug` | `0` | `0`-`2` | Debug level of `wazuh-modulesd` (the `-d` flag overrides it) |

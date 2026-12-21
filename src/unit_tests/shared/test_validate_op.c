@@ -1763,7 +1763,7 @@ void getDefine_Int_nonfatal_invalid_value_is_reported(void **state)
     assert_int_equal(value, 99);
 }
 
-#ifdef TEST_SERVER
+#ifndef TEST_WINAGENT
 /* wazuh.thread_stack_size, through the real reader: pthreads_op.c's call resolves to the
  * getDefine_Int_default() compiled above, which reads ./local_internal_options.conf. */
 static void write_local_defines(const char *content)
@@ -1775,7 +1775,7 @@ static void write_local_defines(const char *content)
     assert_int_equal(chmod("./local_internal_options.conf", 0640), 0); // whatever the umask
 }
 
-/* A manager reads its internal options file only when it is a lone regular file that belongs to root or
+/* A daemon reads its internal options file only when it is a lone regular file that belongs to root or
  * to the user reading it and that its group and others cannot write. Anything else is ignored, so the
  * defaults apply, and reported once per process. */
 extern bool defines_refusal_reported;
@@ -1912,6 +1912,9 @@ void read_file_ignored_file_leaves_a_required_option_unset(void **state)
     expect_assert_failure(getDefine_Int("agent", "good_value", 0, 10));
 }
 
+#endif
+
+#ifdef TEST_SERVER
 static int setup_thread_stack_size_absent(void **state)
 {
     (void)state;
@@ -2088,8 +2091,8 @@ int main(void) {
                                         teardown_local_defines),
         cmocka_unit_test_setup_teardown(getDefine_Int_nonfatal_invalid_value_is_reported, setup_local_defines,
                                         teardown_local_defines),
-#ifdef TEST_SERVER
-        // Test which internal options file a manager reads
+#ifndef TEST_WINAGENT
+        // Test which internal options file a daemon reads
         cmocka_unit_test_setup_teardown(read_file_lone_regular_file_is_read, setup_refused_defines,
                                         teardown_refused_defines),
         cmocka_unit_test_setup_teardown(read_file_symbolic_link_is_ignored, setup_refused_defines,
@@ -2106,6 +2109,8 @@ int main(void) {
                                         teardown_refused_defines),
         cmocka_unit_test_setup_teardown(read_file_ignored_file_leaves_a_required_option_unset,
                                         setup_refused_defines, teardown_refused_defines),
+#endif
+#ifdef TEST_SERVER
         // Test w_thread_stack_size and w_validate_shared_internal_options
         cmocka_unit_test_setup_teardown(w_thread_stack_size_absent_is_default, setup_thread_stack_size_absent,
                                         teardown_local_defines),

@@ -111,6 +111,7 @@
 | [#42028](https://github.com/wazuh/wazuh/issues/42028) | Fixed the macOS launchd job staying up with every agent daemon stopped after a start, reload or restart that left a daemon down. It now exits, `/Library/Ossec/Wazuh-launcher.log` names the daemon, and `wazuh-control start` brings the job back. |
 | [#41879](https://github.com/wazuh/wazuh/issues/41879) | Fixed the Windows agent uninstall leaving crash dump settings behind. |
 | [#41681](https://github.com/wazuh/wazuh/issues/41681) | Fixed FIM logging `Failed to update sync flag ... received callback type: 5` as a warning when the agent stops while a realtime or who-data event is updating its sync flag. The update skipped because the FIM database is stopping is now logged at debug level. |
+| [#41384](https://github.com/wazuh/wazuh/pull/41384) | Fixed the agent reading a linked or non-root-owned internal options file. |
 | [#42049](https://github.com/wazuh/wazuh/issues/42049) | Fixed rootcheck logging `CRITICAL: (1211): Unable to access queue` when the agent is stopped while a scan result is being sent. The notification is now skipped with a debug message. |
 | [#38514](https://github.com/wazuh/wazuh/issues/38514) | Fixed the Windows agent leaving a temporary file behind after a failed `/stateful` body compression, and a failed `fclose()` passing a truncated compressed body as complete. |
 | [#42314](https://github.com/wazuh/wazuh/issues/42314) | Fixed the agent's ready-to-review CI checks skipping the syscheck test tool results and most module tests under valgrind without failing. |
