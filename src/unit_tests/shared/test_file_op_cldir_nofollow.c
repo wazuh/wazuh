@@ -18,7 +18,7 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 
-#include "../../headers/shared.h"
+#include "shared.h"
 
 // w_cldir_nofollow() is checked against the real file system: a private temp dir holds the tree to clear
 // ("dir") and a sibling tree that must never be touched ("other").
@@ -54,6 +54,21 @@ static int count_entries(const char * path) {
     return n;
 }
 
+// Inode of the directory whose reads fail with EIO (0: none).
+static ino_t read_error_ino;
+
+struct dirent * __real_readdir(DIR * d);
+struct dirent * __wrap_readdir(DIR * d) {
+    struct stat st;
+
+    if (read_error_ino && fstat(dirfd(d), &st) == 0 && st.st_ino == read_error_ino) {
+        errno = EIO;
+        return NULL;
+    }
+
+    return __real_readdir(d);
+}
+
 static int setup(void ** state) {
     (void) state;
     char path[192];
@@ -79,6 +94,7 @@ static int teardown(void ** state) {
     char cmd[96];
 
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", base);
+    read_error_ino = 0;
     assert_int_equal(system(cmd), 0);
     errno = 0;
     return 0;
@@ -224,6 +240,48 @@ void test_w_cldir_nofollow_deep_tree(void ** state) {
     assert_other_intact();
 }
 
+#ifndef W_VETTED_TEST_NO_O_NOFOLLOW
+void test_w_cldir_nofollow_read_error(void ** state) {
+    (void) state;
+    char path[192];
+    struct stat st;
+
+    make_path(path, sizeof(path), dir, "f1");
+    write_file(path);
+    assert_int_equal(stat(dir, &st), 0);
+    read_error_ino = st.st_ino;
+
+    errno = 0;
+    assert_int_equal(w_cldir_nofollow(dir), -1);
+    assert_int_equal(errno, EIO);
+
+    read_error_ino = 0;
+    assert_int_equal(count_entries(dir), 1);
+    assert_other_intact();
+}
+
+void test_w_cldir_nofollow_read_error_subdir(void ** state) {
+    (void) state;
+    char path[192];
+    struct stat st;
+
+    make_path(path, sizeof(path), dir, "sub");
+    assert_int_equal(mkdir(path, 0750), 0);
+    assert_int_equal(stat(path, &st), 0);
+    make_path(path, sizeof(path), dir, "sub/f1");
+    write_file(path);
+    read_error_ino = st.st_ino;
+
+    errno = 0;
+    assert_int_equal(w_cldir_nofollow(dir), -1);
+    assert_int_equal(errno, EIO);
+
+    read_error_ino = 0;
+    assert_int_equal(count_entries(dir), 1);
+    assert_other_intact();
+}
+#endif
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_w_cldir_nofollow_clears_tree, setup, teardown),
@@ -234,6 +292,10 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_cldir_nofollow_missing, setup, teardown),
         cmocka_unit_test_setup_teardown(test_w_cldir_nofollow_not_a_directory, setup, teardown),
         cmocka_unit_test_setup_teardown(test_w_cldir_nofollow_deep_tree, setup, teardown),
+#ifndef W_VETTED_TEST_NO_O_NOFOLLOW
+        cmocka_unit_test_setup_teardown(test_w_cldir_nofollow_read_error, setup, teardown),
+        cmocka_unit_test_setup_teardown(test_w_cldir_nofollow_read_error_subdir, setup, teardown),
+#endif
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

@@ -412,9 +412,9 @@ list(APPEND shared_tests_flags "${DEBUG_OP_WRAPPERS}")
 list(APPEND shared_tests_names "test_file_op_unmerge")
 list(APPEND shared_tests_flags "-Wl,--wrap,fopen,--wrap,fwrite,--wrap,fclose,--wrap,fread ${DEBUG_OP_WRAPPERS}")
 
-# Runs against the real file system, so readdir()/closedir() are not wrapped as in test_file_op.
+# Runs against the real file system; its readdir() wrapper only injects read errors.
 list(APPEND shared_tests_names "test_file_op_cldir_nofollow")
-list(APPEND shared_tests_flags "${DEBUG_OP_WRAPPERS}")
+list(APPEND shared_tests_flags "-Wl,--wrap,readdir ${DEBUG_OP_WRAPPERS}")
 
 endif()
 
@@ -585,14 +585,14 @@ if(NOT ${TARGET} STREQUAL "winagent")
     target_link_libraries(test_file_op_no_o_nofollow ${file_op_flags})
     add_test(NAME test_file_op_no_o_nofollow COMMAND test_file_op_no_o_nofollow)
 
-    add_executable(test_file_op_cldir_nofollow_no_at test_file_op_cldir_nofollow.c ${SRC_FOLDER}/shared/file_op.c)
+    add_executable(test_file_op_cldir_nofollow_no_at test_file_op_cldir_nofollow.c ${SRC_FOLDER}/shared/src/file_op.c)
     target_compile_definitions(test_file_op_cldir_nofollow_no_at PRIVATE W_VETTED_TEST_NO_O_NOFOLLOW)
-    if(${TARGET} STREQUAL "server")
-        target_link_libraries(test_file_op_cldir_nofollow_no_at ${WAZUHLIB} ${WAZUHEXT} ANALYSISD_O ${TEST_DEPS})
+    if(${TARGET} STREQUAL "manager")
+        target_link_libraries(test_file_op_cldir_nofollow_no_at ${WAZUHLIB} ${WAZUHEXT} ${TEST_DEPS})
     else()
         target_link_libraries(test_file_op_cldir_nofollow_no_at ${TEST_DEPS})
     endif()
     # The local file_op.c would otherwise pull bzip2_op.o, whose libbz2 this link does not carry.
-    target_link_libraries(test_file_op_cldir_nofollow_no_at "-Wl,--wrap,bzip2_uncompress ${DEBUG_OP_WRAPPERS}")
+    target_link_libraries(test_file_op_cldir_nofollow_no_at "-Wl,--wrap,bzip2_uncompress -Wl,--wrap,readdir ${DEBUG_OP_WRAPPERS}")
     add_test(NAME test_file_op_cldir_nofollow_no_at COMMAND test_file_op_cldir_nofollow_no_at)
 endif()

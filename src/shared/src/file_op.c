@@ -2382,17 +2382,27 @@ static int w_cldir_fd(int dirfd, unsigned int depth) {
     DIR * dir;
     struct dirent * entry;
     int ret = 0;
+    int saved;
 
     if (dir = fdopendir(dirfd), !dir) {
-        int saved = errno;
+        saved = errno;
         close(dirfd);
         errno = saved;
         return -1;
     }
 
-    while (ret == 0 && (entry = readdir(dir))) {
-        const char * name = entry->d_name;
+    while (ret == 0) {
+        const char * name;
         int childfd;
+
+        // readdir() returns NULL both at the end and on error; only errno tells them apart.
+        errno = 0;
+        if (entry = readdir(dir), !entry) {
+            ret = errno ? -1 : 0;
+            break;
+        }
+
+        name = entry->d_name;
 
         if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) {
             continue;
@@ -2431,8 +2441,12 @@ static int w_cldir_fd(int dirfd, unsigned int depth) {
         }
     }
 
+    saved = errno;
+
     if (closedir(dir) < 0 && ret == 0) {
         ret = -1;
+    } else {
+        errno = saved;
     }
 
     return ret;
