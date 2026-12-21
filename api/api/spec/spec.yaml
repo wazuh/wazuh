@@ -1214,24 +1214,27 @@ components:
       - disconnected
       description: "Agent status. It is calculated based on the last keepalive and the Wazuh version"
 
+    AgentStatusCounts:
+      type: object
+      properties:
+        active:
+          type: integer
+          format: int32
+        disconnected:
+          type: integer
+          format: int32
+        never_connected:
+          type: integer
+          format: int32
+        pending:
+          type: integer
+          format: int32
+
     AgentsSummary:
       type: object
       properties:
         status:
-          type: object
-          properties:
-            active:
-              type: integer
-              format: int32
-            disconnected:
-              type: integer
-              format: int32
-            never_connected:
-              type: integer
-              format: int32
-            pending:
-              type: integer
-              format: int32
+          $ref: '#/components/schemas/AgentStatusCounts'
         os:
           type: object
         groups:
