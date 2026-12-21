@@ -740,7 +740,7 @@ std::optional<std::vector<std::tuple<std::string, Json>>> Json::getObject(std::s
             result.reserve(value->MemberCount());
             for (auto& [key, value] : value->GetObject())
             {
-                result.emplace_back(std::make_tuple(key.GetString(), Json(value)));
+                result.emplace_back(std::string(key.GetString(), key.GetStringLength()), Json(value));
             }
             retval = std::move(result);
         }

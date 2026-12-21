@@ -2682,6 +2682,11 @@ TransformOp opBuilderHelperMerge(const Reference& targetField,
     const auto failureTrace5 = fmt::format(
         "{} -> Cannot map subfields of {} because is not allowed for {}", name, targetField.dotPath(), assetType);
     const auto failureTrace6 = fmt::format("{} -> Merge error: ", name);
+    const auto failureTrace7 = fmt::format("{} -> schema validation failed: ", name);
+
+    // The objects merged into an object target, or appended to an array of them, must fit the schema subtree of the
+    // target
+    const auto runValidator = utils::objectTargetValidator(targetField, buildCtx->validator());
 
     // Return Op
     return [=,
@@ -2729,6 +2734,14 @@ TransformOp opBuilderHelperMerge(const Reference& targetField,
         // The source is copied first: it may sit inside the target, which the merge grows. A conflict leaves the
         // event untouched; on success the source field is deleted
         const auto source = event->getJson(fieldReference).value();
+        if (runValidator != nullptr)
+        {
+            if (auto error = runValidator(source); base::isError(error))
+            {
+                RETURN_FAILURE(isTestMode, event, failureTrace7 + error.value().message);
+            }
+        }
+
         try
         {
             utils::mergeIntoField(event, targetField, source, recursive);
@@ -2911,6 +2924,12 @@ TransformOp opBuilderHelperRenameField(const Reference& targetField,
 
         auto validationRes = base::getResponse<schemf::ValidationResult>(res);
         runValidator = validationRes.getValidator();
+    }
+
+    // A whole object moved into an object target must fit the schema subtree of the target
+    if (auto objectValidator = utils::objectTargetValidator(targetField, buildCtx->validator()))
+    {
+        runValidator = objectValidator;
     }
 
     // Tracing messages
