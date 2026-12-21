@@ -12,6 +12,8 @@
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 #include "filesystemHelper.h"
+#include "windows_owner_helper.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 
@@ -21,7 +23,16 @@ class MockBrowserExtensionsWrapper : public IBrowserExtensionsWrapper
         MOCK_METHOD(std::string, getApplicationsPath, (), (override));
         MOCK_METHOD(std::string, getHomePath, (), (override));
         MOCK_METHOD(std::string, getUserId, (std::string), (override));
+        MOCK_METHOD(std::string, getProfileOwnerSid, (const std::string&), (override));
+        MOCK_METHOD(bool, isAdministrator, (const std::string&), (override));
 };
+
+// Expects the profiles under `homePath` to belong to `sid`, a standard account
+static void expectProfileOwner(MockBrowserExtensionsWrapper& wrapper, const std::string& sid)
+{
+    EXPECT_CALL(wrapper, getProfileOwnerSid(::testing::_)).WillRepeatedly(::testing::Return(sid));
+    EXPECT_CALL(wrapper, isAdministrator(::testing::_)).WillRepeatedly(::testing::Return(false));
+}
 
 TEST(ChromeExtensionsTests, NumberOfExtensions)
 {
@@ -30,6 +41,7 @@ TEST(ChromeExtensionsTests, NumberOfExtensions)
 
     EXPECT_CALL(*mockExtensionsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
     EXPECT_CALL(*mockExtensionsWrapper, getUserId(::testing::StrEq("mock-user"))).WillOnce(::testing::Return("123"));
+    expectProfileOwner(*mockExtensionsWrapper, fixtureOwnerSid(mockHomePath));
 
     chrome::ChromeExtensionsProvider chromeExtensionsProvider(mockExtensionsWrapper);
     nlohmann::json extensionsJson = chromeExtensionsProvider.collect();
@@ -43,6 +55,7 @@ TEST(ChromeExtensionsTests, CollectReturnsExpectedJson)
 
     EXPECT_CALL(*mockExtensionsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
     EXPECT_CALL(*mockExtensionsWrapper, getUserId(::testing::StrEq("mock-user"))).WillOnce(::testing::Return("123"));
+    expectProfileOwner(*mockExtensionsWrapper, fixtureOwnerSid(mockHomePath));
 
     chrome::ChromeExtensionsProvider chromeExtensionsProvider(mockExtensionsWrapper);
     nlohmann::json extensionsJson = chromeExtensionsProvider.collect();
@@ -99,6 +112,7 @@ TEST(ChromeExtensionsTests, AbsoluteExtensionPathMustBeOnLocalFixedDrive)
         auto mockExtensionsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
         EXPECT_CALL(*mockExtensionsWrapper, getHomePath()).WillRepeatedly(::testing::Return(home.string()));
         EXPECT_CALL(*mockExtensionsWrapper, getUserId(::testing::_)).WillRepeatedly(::testing::Return(""));
+        expectProfileOwner(*mockExtensionsWrapper, fixtureOwnerSid(home.string()));
 
         chrome::ChromeExtensionsProvider chromeExtensionsProvider(mockExtensionsWrapper);
         return chromeExtensionsProvider.collect().size();
@@ -108,5 +122,147 @@ TEST(ChromeExtensionsTests, AbsoluteExtensionPathMustBeOnLocalFixedDrive)
     EXPECT_EQ(collectWithPath(R"(\\?\)" + extensionDir.string()), static_cast<size_t>(0));
     EXPECT_EQ(collectWithPath(R"(\\10.0.0.5\share\ext)"), static_cast<size_t>(0));
 
+    std::filesystem::remove_all(home);
+}
+
+TEST(ChromeExtensionsTests, FilesOfAnotherAccountAreNotRead)
+{
+    auto mockExtensionsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
+    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "windows");
+
+    EXPECT_CALL(*mockExtensionsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
+    EXPECT_CALL(*mockExtensionsWrapper, getUserId(::testing::StrEq("mock-user"))).WillOnce(::testing::Return("123"));
+    expectProfileOwner(*mockExtensionsWrapper, OTHER_ACCOUNT_SID);
+
+    chrome::ChromeExtensionsProvider chromeExtensionsProvider(mockExtensionsWrapper);
+    EXPECT_EQ(chromeExtensionsProvider.collect().size(), static_cast<size_t>(0));
+}
+
+TEST(ChromeExtensionsTests, AdministratorsDoNotWidenTheOwnerToOtherAccounts)
+{
+    auto mockExtensionsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
+    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "windows");
+
+    EXPECT_CALL(*mockExtensionsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
+    EXPECT_CALL(*mockExtensionsWrapper, getUserId(::testing::StrEq("mock-user"))).WillOnce(::testing::Return("123"));
+    EXPECT_CALL(*mockExtensionsWrapper, getProfileOwnerSid(::testing::_)).WillRepeatedly(::testing::Return(OTHER_ACCOUNT_SID));
+    EXPECT_CALL(*mockExtensionsWrapper, isAdministrator(::testing::StrEq(OTHER_ACCOUNT_SID))).WillRepeatedly(::testing::Return(true));
+
+    // Unless the checkout is owned by the Administrators group, nothing in it belongs to the profile account
+    const auto expected = fixtureOwnerSid(mockHomePath) == "S-1-5-32-544" ? static_cast<size_t>(5) : static_cast<size_t>(0);
+
+    chrome::ChromeExtensionsProvider chromeExtensionsProvider(mockExtensionsWrapper);
+    EXPECT_EQ(chromeExtensionsProvider.collect().size(), expected);
+}
+
+TEST(ChromeExtensionsTests, AdministratorMembershipIsNotLookedUpForOwnFiles)
+{
+    auto mockExtensionsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
+    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "windows");
+
+    EXPECT_CALL(*mockExtensionsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
+    EXPECT_CALL(*mockExtensionsWrapper, getUserId(::testing::StrEq("mock-user"))).WillOnce(::testing::Return("123"));
+    EXPECT_CALL(*mockExtensionsWrapper, getProfileOwnerSid(::testing::_)).WillRepeatedly(::testing::Return(fixtureOwnerSid(mockHomePath)));
+    EXPECT_CALL(*mockExtensionsWrapper, isAdministrator(::testing::_)).Times(0);
+
+    chrome::ChromeExtensionsProvider chromeExtensionsProvider(mockExtensionsWrapper);
+    EXPECT_EQ(chromeExtensionsProvider.collect().size(), static_cast<size_t>(5));
+}
+
+TEST(ChromeExtensionsTests, AdministratorMembershipIsLookedUpOncePerUserHome)
+{
+    auto mockExtensionsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
+    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "windows");
+
+    EXPECT_CALL(*mockExtensionsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
+    EXPECT_CALL(*mockExtensionsWrapper, getUserId(::testing::StrEq("mock-user"))).WillOnce(::testing::Return("123"));
+    EXPECT_CALL(*mockExtensionsWrapper, getProfileOwnerSid(::testing::_)).WillRepeatedly(::testing::Return(OTHER_ACCOUNT_SID));
+
+    // Only files owned by the Administrators group need it, and then the answer is kept for the user home
+    const bool administratorsOwned {fixtureOwnerSid(mockHomePath) == "S-1-5-32-544"};
+
+    if (administratorsOwned)
+    {
+        EXPECT_CALL(*mockExtensionsWrapper, isAdministrator(::testing::StrEq(OTHER_ACCOUNT_SID))).WillOnce(::testing::Return(true));
+    }
+    else
+    {
+        EXPECT_CALL(*mockExtensionsWrapper, isAdministrator(::testing::_)).Times(0);
+    }
+
+    chrome::ChromeExtensionsProvider chromeExtensionsProvider(mockExtensionsWrapper);
+    EXPECT_EQ(chromeExtensionsProvider.collect().size(), administratorsOwned ? static_cast<size_t>(5) : static_cast<size_t>(0));
+}
+
+TEST(ChromeExtensionsTests, ProfileWithoutRegisteredAccountIsNotRead)
+{
+    auto mockExtensionsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
+    std::string mockHomePath = Utils::joinPaths(Utils::getParentPath((__FILE__)), "windows");
+
+    EXPECT_CALL(*mockExtensionsWrapper, getHomePath()).WillRepeatedly(::testing::Return(mockHomePath));
+    EXPECT_CALL(*mockExtensionsWrapper, getUserId(::testing::StrEq("mock-user"))).WillOnce(::testing::Return("123"));
+    EXPECT_CALL(*mockExtensionsWrapper, getProfileOwnerSid(::testing::_)).WillRepeatedly(::testing::Return(""));
+    EXPECT_CALL(*mockExtensionsWrapper, isAdministrator(::testing::_)).Times(0);
+
+    chrome::ChromeExtensionsProvider chromeExtensionsProvider(mockExtensionsWrapper);
+    EXPECT_EQ(chromeExtensionsProvider.collect().size(), static_cast<size_t>(0));
+}
+
+TEST(ChromeExtensionsTests, LinkedExtensionDirectoriesAreSkipped)
+{
+    const auto home {std::filesystem::temp_directory_path() / "wazuh_chrome_linked_dir_test"};
+    const auto profile {home / "mock-user" / "AppData" / "Local" / "Google" / "Chrome" / "User Data" / "Default"};
+    const auto target {home / "target"};
+    std::filesystem::remove_all(home);
+    std::filesystem::create_directories(profile / "Extensions");
+    std::filesystem::create_directories(target / "1.0");
+    std::ofstream(target / "1.0" / "manifest.json") << R"({"name":"linked","version":"1.0"})";
+    std::filesystem::create_directories(profile / "Extensions" / "plain" / "1.0");
+    std::ofstream(profile / "Extensions" / "plain" / "1.0" / "manifest.json") << R"({"name":"plain","version":"1.0"})";
+    std::ofstream(profile / "Preferences") << "{}";
+    std::ofstream(profile / "Secure Preferences") << "{}";
+
+    const auto link {(profile / "Extensions" / "linked").string()};
+
+    if (!CreateSymbolicLinkA(link.c_str(), target.string().c_str(), SYMBOLIC_LINK_FLAG_DIRECTORY) ||
+            (GetFileAttributesA(link.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+    {
+        std::filesystem::remove_all(home);
+        GTEST_SKIP() << "Directory links cannot be created here";
+    }
+
+    // Without the check, the walk would find the linked extension: make sure the link is followed here
+    const auto entries {Utils::enumerateDir((profile / "Extensions").string())};
+
+    if (std::find(entries.begin(), entries.end(), "linked") == entries.end() ||
+            !Utils::existsRegular(link + "\\1.0\\manifest.json"))
+    {
+        std::filesystem::remove(link);
+        std::filesystem::remove_all(home);
+        GTEST_SKIP() << "Directory links are not followed here";
+    }
+
+    const auto collect = [&]()
+    {
+        auto mockExtensionsWrapper = std::make_shared<MockBrowserExtensionsWrapper>();
+        EXPECT_CALL(*mockExtensionsWrapper, getHomePath()).WillRepeatedly(::testing::Return(home.string()));
+        EXPECT_CALL(*mockExtensionsWrapper, getUserId(::testing::_)).WillRepeatedly(::testing::Return(""));
+        expectProfileOwner(*mockExtensionsWrapper, fixtureOwnerSid(home.string()));
+
+        chrome::ChromeExtensionsProvider chromeExtensionsProvider(mockExtensionsWrapper);
+        return chromeExtensionsProvider.collect().size();
+    };
+
+    // Found by walking the Extensions directory: only the plain one
+    EXPECT_EQ(collect(), static_cast<size_t>(1));
+
+    // Referenced from Preferences with a relative path, written with backslashes as Chrome does on Windows
+    nlohmann::json preferences;
+    preferences["extensions"]["settings"]["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]["path"] = "linked\\1.0";
+    preferences["extensions"]["settings"]["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]["path"] = "plain\\1.0";
+    std::ofstream(profile / "Preferences", std::ios::trunc) << preferences.dump();
+    EXPECT_EQ(collect(), static_cast<size_t>(1));
+
+    std::filesystem::remove(profile / "Extensions" / "linked");
     std::filesystem::remove_all(home);
 }
