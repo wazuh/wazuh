@@ -73,6 +73,7 @@
 | [#42464](https://github.com/wazuh/wazuh/issues/42464) | Fixed the master's synchronization of disconnected agents with the indexer reading only the first 500 non-active agents: with more agents, the group changes of the rest never reached `wazuh.agent.groups` in their indexed documents, nor did the cluster name, and the cycle still reported success. Every non-active agent is now read. |
 | [#42467](https://github.com/wazuh/wazuh/issues/42467) | Fixed the cluster integrity sync failing to send a file whose name is not valid UTF-8, such as a file placed by hand in a group directory under `etc/shared/` on the master: the file never reached the workers and the master retried it every cycle, reporting it only at debug level. The file is now synced with the same name. |
 | [#42479](https://github.com/wazuh/wazuh/issues/42479) | Fixed a group named `null` being read as "no group": listing, restarting or reloading its agents acted on the agents with no group, and `DELETE /agents?group=null` deleted them. `null` is now a reserved group name, like `all`, so the API and `agent_groups` refuse to create it and `?group=null` answers `400`; use `GET /agents/no_group` to list the agents with no group. A `null` group created before can only be deleted. |
+| [#42580](https://github.com/wazuh/wazuh/pull/42580) | Fixed `install.sh` failing to install the embedded Python after the manager dependencies were built from sources (`make deps EXTERNAL_SRC_ONLY=yes`), which is the way to build the manager on RHEL 9. |
 
 ### Agent
 
