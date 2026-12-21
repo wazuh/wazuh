@@ -208,14 +208,15 @@ int main (int argc, char **argv) {
             write_fail = true;
         }
 
-        // Only replace the original file when an entry was actually removed, to
-        // avoid changing its inode and mode on every expiring block.
+        // Only update the original file when an entry was actually removed. Write into it
+        // instead of renaming the temporary file over it: a rename brings the SELinux label of
+        // the Wazuh directory, which sshd cannot read, so it would refuse every connection.
         if (write_fail) {
             memset(log_msg, '\0', OS_MAXSTR);
             snprintf(log_msg, OS_MAXSTR -1, "Unable to write temporary file '%s', '%s' not updated: %s",
                      temp_hosts_deny_path, hosts_deny_path, strerror(write_errno));
             write_debug_file(argv[0], log_msg);
-        } else if (entry_removed && OS_MoveFile(temp_hosts_deny_path, hosts_deny_path) != 0) {
+        } else if (entry_removed && w_copy_file(temp_hosts_deny_path, hosts_deny_path, 'c', NULL, 0) != 0) {
             write_fail = true;
             memset(log_msg, '\0', OS_MAXSTR);
             snprintf(log_msg, OS_MAXSTR -1, "Unable to replace '%s' with '%s'",
