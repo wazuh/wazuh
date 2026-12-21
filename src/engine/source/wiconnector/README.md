@@ -95,6 +95,19 @@ For large result sets (`getPolicy`, `queryByBatches`), the connector always open
 
 Every page must be complete. The shared `IndexerConnectorAsync` asks the indexer to refuse a PIT or a search it cannot answer over every shard (`allow_partial_pit_creation=false`, `allow_partial_search_results=false`); the indexer then answers `503`/`500` instead of leaving shards out, and the connector throws `IndexerConnectorException` with that status (see [Searches and points in time](../../../../docs/ref/modules/indexer_connector/README.md#searches-and-points-in-time)). On top of that, `getPolicy` refuses a walk that ends before the `total_hits` its first page announced (`Policy download for space '<space>' ended after <n> of <total> documents`): a page that comes back empty before that total would otherwise end the walk early, and the policy would then reference assets that were never downloaded. Either way nothing is returned, and the caller (CMSync) retries the download.
 
+Both page loops end when the indexer says so (the announced total, an empty or a short page), so they also carry ceilings of their own. A host answering in the indexer's place must not decide how much memory and time a download takes:
+
+| Loop | Ceiling | Value |
+|---|---|---|
+| `getPolicy` | documents of one space, checked on the total the first page announces, before any memory is reserved for it (`MAX_POLICY_DOCUMENTS`) | 100 000 |
+| `getPolicy` | serialised bytes of the documents of one space (`MAX_POLICY_BYTES`) | 1 GiB |
+| `queryByBatches` | pages of one query (`MAX_STREAM_PAGES`; 10^8 documents at the 1000-document page cap) | 100 000 |
+| `queryByBatches` | serialised bytes of the documents of one query (`MAX_STREAM_BYTES`) | 8 GiB |
+
+A page whose `search_after` cursor equals the one that produced it is refused too (`the page cursor did not advance`): the next request would repeat this one forever. Passing a ceiling or repeating a cursor throws `IndexerConnectorException`, nothing is returned, and the caller retries the download on its next cycle. The values are constants in `windexerconnector.cpp`, far above any real content; one page is bounded separately by the shared connector (size and nesting depth, see [Limits on indexer answers](../../../../docs/ref/modules/indexer_connector/README.md#limits-on-indexer-answers)).
+
+Every member of an answer is read through a check (`hits`, `hits.hits`, each hit, `_index`, `sort`, `total.value`): a missing or mistyped member is an exception, never a lookup on a document that does not have it.
+
 ### Batched Query Abstraction with Consumer Validation
 
 The private `queryByBatches()` method provides the pagination loop used by `getIocTypeHashes()` and `streamIocsByType()`. It accepts:
@@ -313,7 +326,8 @@ Limits and failures:
    - Opens a PIT across all 5 policy aliases only.
 3. Filters by `space.name`, paginates through results using `search_after` cursors (aborting with `IndexerConnectorException` if `requestShutdown()` was called). A partial page throws from the connector.
 4. Throws `IndexerConnectorException` (`Policy download for space '<space>' ended after <n> of <total> documents`) if the walk ended before `total_hits`.
-5. Classifies each hit by index name into `IndexResourceType`; the policy document gets `/hash` from `space.hash.sha256` (missing → `IndexerConnectorException`).
+5. Classifies each hit by index name into `IndexResourceType` (a hit that is not an object or carries no `_index` string → `IndexerConnectorException`); the policy document gets `/hash` from `space.hash.sha256` (any level missing or not a string → `IndexerConnectorException`).
+   The ceilings of [Point-In-Time (PIT) Pagination](#point-in-time-pit-pagination) apply.
 6. Accumulates resources into `PolicyResources` vectors (with pre-reserved capacity).
 7. Sets `/origin_space` on a non-empty policy.
 8. PIT is automatically cleaned up via RAII guard.
