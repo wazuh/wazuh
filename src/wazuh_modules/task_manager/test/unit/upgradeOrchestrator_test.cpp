@@ -423,7 +423,7 @@ TEST_F(OrchestratorTest, AnUnreachableRepositoryFailsOnlyTheAgentsThatNeededIt)
     EXPECT_EQ(outcomes[0].error, UpgradeError::UrlNotFound);
     EXPECT_EQ(outcomes[0].message,
               "The repository is not reachable: "
-              "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/versions. Check "
+              "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/. Check "
               "that the manager can reach it, or upgrade with a WPK file (PUT /agents/upgrade_custom)");
     EXPECT_EQ(outcomes[1].error, UpgradeError::Success);
     EXPECT_TRUE(outcomes[1].message.empty());
@@ -446,7 +446,7 @@ TEST_F(OrchestratorTest, AFailedDownloadNamesTheWpkUrl)
               "and write to var/upgrade/, or upgrade with a WPK file (PUT /agents/upgrade_custom)");
 }
 
-TEST_F(OrchestratorTest, AnExpiredBatchDeadlineNamesTheWpkUrl)
+TEST_F(OrchestratorTest, AnExpiredBatchDeadlineNamesTheRepositoryDirectory)
 {
     m_hostOps.agentRows[1] = ubuntuRow();
     scriptRepo("linux/deb/amd64/", "wazuh_agent_v5.0.0_linux_amd64.deb.wpk");
@@ -460,11 +460,10 @@ TEST_F(OrchestratorTest, AnExpiredBatchDeadlineNamesTheWpkUrl)
     const auto outcomes {expired.process(requestFor({1}), permissive(), m_stop)};
 
     EXPECT_EQ(outcomes[0].error, UpgradeError::UrlNotFound);
-    EXPECT_EQ(
-        outcomes[0].message,
-        "The repository is not reachable: "
-        "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/wazuh_agent_v5.0.0_linux_amd64.deb.wpk. Check "
-        "that the manager can reach it, or upgrade with a WPK file (PUT /agents/upgrade_custom)");
+    EXPECT_EQ(outcomes[0].message,
+              "The repository is not reachable: "
+              "https://packages.wazuh.com/production/5.x/wpk/linux/deb/amd64/. Check "
+              "that the manager can reach it, or upgrade with a WPK file (PUT /agents/upgrade_custom)");
 }
 
 TEST_F(OrchestratorTest, AStopBetweenGroupsCarriesNoRepositoryMessage)

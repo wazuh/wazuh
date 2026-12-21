@@ -46,7 +46,9 @@ namespace
     /// @brief The code's own text plus the URL it failed on and the way around it: the code alone
     ///        does not say which repository, and a manager with no route to it needs the WPK file route.
     ///        WpkFileDoesNotExist also covers a download that could not be stored (disk, permissions),
-    ///        so its text does not blame the repository alone.
+    ///        so its text does not blame the repository alone. Any other code names only the repository
+    ///        directory, shared by the versions file and the WPK: cluster nodes that failed on different
+    ///        requests for the same agent then send the same text, which the API merges into one item.
     std::string repositoryFailureMessage(const UpgradeError error, const std::string& url)
     {
         if (error == UpgradeError::WpkFileDoesNotExist)
@@ -55,7 +57,7 @@ namespace
                    " could not be downloaded or stored in var/upgrade/. Check that the manager can reach the "
                    "repository and write to var/upgrade/, or upgrade with a WPK file (PUT /agents/upgrade_custom)";
         }
-        return std::string {errorMessage(error)} + ": " + url +
+        return std::string {errorMessage(error)} + ": " + url.substr(0, url.rfind('/') + 1) +
                ". Check that the manager can reach it, or upgrade with a WPK file (PUT /agents/upgrade_custom)";
     }
 
