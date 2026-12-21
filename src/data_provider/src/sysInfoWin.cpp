@@ -45,6 +45,7 @@
 #include "ports/portImpl.h"
 #include "packages/packagesWindowsParserHelper.h"
 #include "packages/packagesWindows.h"
+#include "packages/packageArchitectureWindows.h"
 #include "packages/appxWindowsWrapper.h"
 #include "packages/offlineRegistryWindows.h"
 #include "packages/packagesPYPI.hpp"
@@ -431,18 +432,7 @@ static void getPackagesFromReg(const HKEY key, const std::string& subKey, std::f
 
                 if (!name.empty())
                 {
-                    if (access & KEY_WOW64_32KEY)
-                    {
-                        architecture = "i686";
-                    }
-                    else if (access & KEY_WOW64_64KEY)
-                    {
-                        architecture = "x86_64";
-                    }
-                    else
-                    {
-                        architecture = UNKNOWN_VALUE;
-                    }
+                    architecture = PackageArchitectureWindows::entryArchitecture(packageReg, package, location, access);
 
                     // EstimatedSize is a REG_DWORD in KiB, converted to bytes to match the
                     // convention already used for Debian packages. Not every installer
