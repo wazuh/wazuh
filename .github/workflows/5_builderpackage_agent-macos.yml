@@ -116,6 +116,8 @@ on:
       # check_files: this lane runs check_files.py against macos_agent_<arch>.csv only.
       - ".github/actions/check_files/**"
       - "!.github/actions/check_files/manager_base.csv"
+      - "!.github/actions/check_files/manager_systemd.csv"
+      - "!.github/actions/check_files/check_manager_systemd.py"
       - "!.github/actions/check_files/*_linux_agent_amd64.csv"
       - "!.github/actions/check_files/windows_agent_base.csv"
       - "!.github/actions/check_files/test_check_files.py"

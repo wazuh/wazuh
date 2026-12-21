@@ -1373,12 +1373,14 @@ public:
 
         if (invalidResponse)
         {
-            throw IndexerConnectorException("Search request returned an invalid response: " + *invalidResponse);
+            throw IndexerConnectorException("Search request returned an invalid response: " + *invalidResponse,
+                                            IndexerConnectorException::Category::DocumentRejected);
         }
 
         if (!success)
         {
-            throw IndexerConnectorException("Search request failed");
+            throw IndexerConnectorException("Search request failed",
+                                            IndexerConnectorException::Category::DocumentRejected);
         }
 
         return hitsResult;

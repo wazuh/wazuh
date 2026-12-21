@@ -97,7 +97,6 @@ on:
       # --- Never a trigger: prose inside the trees above.
       - "!src/**/*.md"
       - "!src/shared_modules/*/COPYING"
-      - "!src/shared_modules/dbsync/images/**"
       - "!src/shared_modules/dbsync/dbsync_doxygen.conf"
 
 concurrency:
