@@ -2022,7 +2022,7 @@ checks:
           - "Credentials In Files"
     condition: all
     rules:
-      - 'f:/etc/systemd/coredump.conf -> r:^\s*\t*Storage\s*\t*=\s*\t*none\b'
+      - 'c:sh -c "systemd-analyze cat-config systemd/coredump.conf 2>/dev/null | grep -E ''^[[:space:]]*Storage[[:space:]]*='' | tail -1" -> r:^\s*\t*Storage\s*\t*=\s*\t*none\s*$'
 
   # 1.5.4 Ensure core dump backtraces are disabled. (Automated)
   - id: 31036
