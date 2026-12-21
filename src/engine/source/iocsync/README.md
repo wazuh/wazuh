@@ -145,9 +145,12 @@ iocsync/
 └── test/
     ├── mocks/iocsync/
     │   └── mockIocSync.hpp       # GMock of IIocSync
-    └── src/unit/
-        ├── iocsync_status_test.cpp
-        └── errorSummary_test.cpp
+    └── src/
+        ├── unit/
+        │   ├── iocsync_status_test.cpp
+        │   └── errorSummary_test.cpp
+        └── component/
+            └── iocsync_load_test.cpp # Sync callback over a real KVDBManager
 ```
 
 ## Public Interface
@@ -201,7 +204,7 @@ class IIocSync {
 
 **`syncIOCType()`**: Per-type logic — compares hashes, downloads to temp DB via `downloadAndPopulateDB()`, ensures target exists, performs `hotSwap()`, updates local hash. Returns a `TypeSyncResult`: `UPDATED` (database replaced), `UNCHANGED` (hash matches), `SKIPPED` (no remote hash for the type, or the consumer turned not ready) or `FAILED` (download, target creation or hot-swap error). `synchronize()` maps it to the type's `status`, so an error is never reported as `ready`.
 
-**`downloadAndPopulateDB()`**: Streams IOC documents from the indexer in batches of `m_iocSyncBatchSize` via `streamIocsByType()`, passing `IOC_ENRICHMENT_CONSUMER_ID` for consumer validation. Returns `bool` (false if consumer not ready). Each document's key is normalized to lowercase. Values are stored via `ioc::kvdb::details::updateValueInDB()` which appends to arrays if the key already exists. On consumer-not-ready or download failure, rolls back the temp database.
+**`downloadAndPopulateDB()`**: Streams IOC documents from the indexer in batches of `m_iocSyncBatchSize` via `streamIocsByType()`, passing `IOC_ENRICHMENT_CONSUMER_ID` for consumer validation. Returns `bool` (false if consumer not ready). Each document's key is normalized to lowercase. Values are stored via `ioc::kvdb::details::updateValueInDB()` which appends to arrays if the key already exists; it reads the previous value with `IKVDBManager::getForLoad()`, so a download does not fill the shared block cache with blocks only the load reads. On consumer-not-ready or download failure, rolls back the temp database.
 
 ### `SyncedIOCDatabase` (internal class in iocsync.cpp)
 
@@ -219,10 +222,13 @@ Tracks per-type sync state with JSON serialization:
 | `iocsync_iocsync` | STATIC | `iocsync::iocsync` | Implementation (links `iockvdb::ikvdb`, `wIndexerConnector::iwIndexerConnector`, `store::istore`) |
 | `iocsync_mocks` | INTERFACE | `iocsync::mocks` | GMock mock of `IIocSync` (`ENGINE_BUILD_TEST`) |
 | `iocsync_utest` | Executable | — | Unit tests (`ENGINE_BUILD_TEST`) |
+| `iocsync_ctest` | Executable | — | Component tests over a real `KVDBManager` (RocksDB; `ENGINE_BUILD_TEST`) |
 
 ## Testing
 
 `iocsync_status_test.cpp` (`iocsync_utest`) covers the status snapshot and failure reporting with mocked store, indexer connector and KVDB manager: initial status, failed cycles marking unsynced types `FAILED`, a failed per-type download reported `FAILED` while the old version stays available, a successful per-type sync reported `READY`, a type with no remote hash and no version reported `FAILED`, an index-check error retried then failing the cycle, a missing IOC index not retried, and restoring `last_successful_update` from the store. `errorSummary_test.cpp` (same executable) covers `summarizeError()`: a 429 circuit-breaker body reduced to status, type and a short reason; a message without a body unchanged; an unparseable body dropped; a plain-string `error` kept; a long message bounded.
+
+`iocsync_load_test.cpp` (`iocsync_ctest`) runs `synchronize()` over a real `KVDBManager` (8 MiB block cache, temporary directory) with mocked indexer connector and store: the stream delivers 60 000 unique `url_domain` documents of ~400 B (enough for the first memtable to be on disk) and then 1 000 repeated keys. Right after the sync no data block is cached; then the repeated keys are served as 2-element arrays, a sample of early unique keys is served as objects, and those `get()` reads do fill the cache.
 
 ## Consumers
 

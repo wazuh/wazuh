@@ -21,6 +21,8 @@ public:
 
     MOCK_METHOD(std::optional<json::Json>, get, (std::string_view db, std::string_view key), (const, override));
 
+    MOCK_METHOD(std::optional<json::Json>, getForLoad, (std::string_view db, std::string_view key), (const, override));
+
     MOCK_METHOD(std::vector<std::optional<json::Json>>,
                 multiGet,
                 (std::string_view db, const std::vector<std::string_view>& keys),
