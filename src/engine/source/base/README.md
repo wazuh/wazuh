@@ -48,6 +48,14 @@ A process-wide, read-only wrapper over `src/shared_modules/manager_config` (link
 
 Tests: `ManagerConfigTest.*` in [managerConfig_test.cpp](test/src/unit/managerConfig_test.cpp) (`base_utest`).
 
+## Object member inspection
+
+`Json::anyMemberName(predicate, path)` checks decoded, length-aware names of the selected object's
+immediate members without copying values or descending into them. It preserves repeated names and
+stops at the first match. Missing paths and non-objects return false. Predicate views borrow the
+immutable document; predicate exceptions propagate. Ingestion uses this to reject dotted aliases
+of its identity path while leaving generic JSON Pointer and merge semantics unchanged.
+
 ## Manager Log Sink
 
 Header: [include/base/managerLogSink.hpp](include/base/managerLogSink.hpp). Implementation: [src/managerLogSink.cpp](src/managerLogSink.cpp).

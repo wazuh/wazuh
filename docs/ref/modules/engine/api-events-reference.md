@@ -9,9 +9,15 @@ local ingestion socket, `/var/wazuh-manager/queue/sockets/engine-ingest-http.soc
 (`analysisd.server_enriched_events_socket`), with `POST /events/enriched`. The socket exists only while
 `analysisd.server_enable_event_processing` is `true` (the default).
 
-A request is answered 200 once its batch is split and queued: the header line and the batch framing are
+Every request must supply exactly one `X-Wazuh-Agent-Id` header naming the same canonical agent ID
+as the H line. Missing or invalid identity context, ambiguous identity members, dotted identity
+aliases, and malformed batch framing or H line return HTTP `400`. Identity failures are rejected before any
+event is enqueued. Unavailable internal services return HTTP `500`. See the
+[events specification](spec-events.yaml) for the complete request and error contract.
+
+A request is answered 200 once its batch is split and queued: the identity, the header line and the batch framing are
 checked synchronously (400 on failure; the engine logs the first rejected batch as the WARNING
-`[API::Event] Failed to parse request: '<reason>'`, then at most one line per minute that also reports how many
+`[API::Event] Failed to parse request {"agent_id":"<id>"}: '<reason>'`, then at most one line per minute that also reports how many
 requests it rejected since its previous report), but each event line is parsed later by a router worker, so a malformed
 event is dropped while the request still succeeds. Each dropped line is counted in the `router.events.malformed`
 metric; each router worker logs the first one as the WARNING `Dropped a malformed event: <reason>`, then at most one

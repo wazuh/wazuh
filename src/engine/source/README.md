@@ -102,6 +102,7 @@ Used by virtually every other module.
 
 - [httpsrv/](httpsrv/README.md) — UDS HTTP server (cpp-httplib). Two instances are created in `main`: the management API (`engine-api-http.sock`) and, when event processing is enabled, the event-ingestion server (`engine-ingest-http.sock`, route `POST /events/enriched`).
 - [api/](api/README.md) — Per-domain handler factories: `router`, `tester`, `cmcrud`, `geo`, `ioccrud`, `dumper`, `rawevtindexer`, `metrics`, `status`, `event`. They translate JSON↔protobuf and delegate to the corresponding domain interface.
+- [agentcache/](agentcache/README.md) — Bounded, identity-validated cache of parsed agent `H`-line metadata, keyed by the trusted `X-Wazuh-Agent-Id` the `event` handler requires.
 
 ### Entry point
 
