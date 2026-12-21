@@ -5746,11 +5746,14 @@ TEST_F(SyscollectorImpTest, browserExtensionEpochInstallTimeIsReportedAsISO8601)
     auto extensionsJson = nlohmann::json::parse(EXPECT_CALL_BROWSER_EXTENSIONS_JSON);
     extensionsJson.at(0)["package_installed"] = "1710489821";
     auto malformed = extensionsJson.at(0);
+    // Each row needs its own primary key (browser, user, profile, name, version)
+    malformed["package_name"] = "Malformed install time";
     malformed["package_id"] = "malformedinstalltime";
     malformed["package_path"] = "C:\\malformed";
     malformed["package_installed"] = "abc";
     extensionsJson.push_back(malformed);
     auto milliseconds = extensionsJson.at(0);
+    milliseconds["package_name"] = "Milliseconds install time";
     milliseconds["package_id"] = "millisecondsinstalltime";
     milliseconds["package_path"] = "C:\\milliseconds";
     milliseconds["package_installed"] = "1710489821000";
