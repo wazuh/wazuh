@@ -270,7 +270,7 @@ def test_send_message_ko(mock_connect, mock_send, mock_close, mock_logging, erro
 @patch('azure_utils.datetime')
 def test_offset_to_datetime(mock_time, offset, expected_date):
     """Test offset_to_datetime returns the expected values for the offset provided."""
-    mock_time.utcnow.return_value = parse('2022-12-31T12:00:00.000000Z')
+    mock_time.now.return_value = parse('2022-12-31T12:00:00.000000Z')
     result = offset_to_datetime(offset)
     assert result == parse(expected_date)
 

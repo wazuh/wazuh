@@ -225,7 +225,7 @@ class WazuhIntegration:
         self.discard_field = discard_field
         self.discard_regex = re.compile(discard_regex) if discard_regex is not None else None
         # to fetch logs using this date if no only_logs_after value was provided on the first execution
-        self.default_date = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0, tzinfo=timezone.utc)
+        self.default_date = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
 
     @staticmethod
     def default_config(profile: str) -> dict:

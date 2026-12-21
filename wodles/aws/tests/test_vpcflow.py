@@ -6,7 +6,7 @@ import pytest
 import os
 import sys
 import botocore
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch, MagicMock, mock_open
 
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), '.'))
@@ -59,9 +59,9 @@ def test_aws_vpc_flow_bucket_load_information_from_file():
         'end': '1622505730', 'action': 'ACCEPT', 'log_status': 'OK'
     }]
     expected_result[0].update({'source': 'vpc'})
-    expected_result[0]["start"] = datetime.utcfromtimestamp(int(expected_result[0]["start"])).strftime(
+    expected_result[0]["start"] = datetime.fromtimestamp(int(expected_result[0]["start"]), tz=timezone.utc).strftime(
         '%Y-%m-%dT%H:%M:%SZ')
-    expected_result[0]["end"] = datetime.utcfromtimestamp(int(expected_result[0]["end"])).strftime('%Y-%m-%dT%H:%M:%SZ')
+    expected_result[0]["end"] = datetime.fromtimestamp(int(expected_result[0]["end"]), tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
     with patch('aws_bucket.AWSBucket.decompress_file', mock_open(read_data=data)):
         assert instance.load_information_from_file(utils.TEST_LOG_KEY) == list(expected_result)

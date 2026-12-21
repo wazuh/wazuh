@@ -6,7 +6,7 @@
 # it and/or modify it under the terms of GPLv2
 
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from os.path import abspath, dirname
 from unittest.mock import MagicMock, patch
 
@@ -95,7 +95,7 @@ def test_create_new_row(add_row):
     """Test create_new_row invokes the ORM functionality with a valid row object."""
     mock_table = MagicMock(__tablename__='')
     item = create_new_row(table=mock_table, md5_hash='hash', query='query', offset=None)
-    datetime_str = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0).strftime(DATETIME_MASK)
+    datetime_str = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).strftime(DATETIME_MASK)
     mock_table.assert_called_with(
         md5='hash',
         query='query',
