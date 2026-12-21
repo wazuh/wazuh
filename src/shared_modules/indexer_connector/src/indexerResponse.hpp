@@ -26,6 +26,7 @@
 #include "IURLRequest.hpp"
 #include "external/nlohmann/json.hpp"
 #include "jsonNestingLimit.hpp"
+#include "printableForLog.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <string>
@@ -44,61 +45,6 @@ namespace IndexerResponseLimits
     /// Largest `_search` answer kept: one page of documents.
     constexpr std::size_t MAX_SEARCH_RESPONSE_BYTES {std::size_t {128} << 20};
 } // namespace IndexerResponseLimits
-
-/// Longest part of an event or of an indexer-supplied error string quoted in one log line.
-constexpr std::size_t LOGGED_TEXT_MAX {512};
-
-/**
- * @brief Render event or indexer text safe to quote in a single log line.
- *
- * Trailing newlines (the NDJSON entry terminator) are dropped, every other control byte is escaped
- * (`\n`, `\r`, `\t`, else `\xNN`) so the text cannot break the line or start a forged one, and only
- * the first @p maxBytes bytes are kept (cut on a UTF-8 boundary), followed by the original size.
- */
-inline std::string printableForLog(std::string_view text, std::size_t maxBytes = LOGGED_TEXT_MAX)
-{
-    static constexpr char HEX[] = "0123456789abcdef";
-
-    while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
-    {
-        text.remove_suffix(1);
-    }
-
-    auto kept = std::min(text.size(), maxBytes);
-    while (kept > 0 && kept < text.size() && (static_cast<unsigned char>(text[kept]) & 0xC0) == 0x80)
-    {
-        --kept;
-    }
-
-    std::string out;
-    out.reserve(kept + 32);
-    for (std::size_t i = 0; i < kept; ++i)
-    {
-        const auto byte = static_cast<unsigned char>(text[i]);
-        switch (byte)
-        {
-            case '\n': out += "\\n"; break;
-            case '\r': out += "\\r"; break;
-            case '\t': out += "\\t"; break;
-            default:
-                if (byte < 0x20 || byte == 0x7f)
-                {
-                    out += "\\x";
-                    out += HEX[byte >> 4];
-                    out += HEX[byte & 0x0f];
-                }
-                else
-                {
-                    out += static_cast<char>(byte);
-                }
-        }
-    }
-    if (kept < text.size())
-    {
-        out += "... (" + std::to_string(text.size()) + " bytes)";
-    }
-    return out;
-}
 
 /**
  * @brief Whether a transport error reports an answer larger than the limit set on the request.

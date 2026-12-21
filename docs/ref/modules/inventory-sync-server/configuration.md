@@ -366,6 +366,30 @@ wazuh_modules.inventory_sync_server_max_sessions_per_agent=2
   module keeps applying the first copy. The default of 2 is the session being applied plus one such
   re-send. Further copies are refused rather than queued behind work that is already in progress,
   so one agent cannot fill `sync_queue_bytes` or the scan lane for the rest of the fleet.
+
+---
+
+#### wazuh_modules.inventory_sync_server_session_metadata_budget_mb
+
+MiB of agent metadata one `POST /stateful` session may have written into its documents.
+
+```ini
+wazuh_modules.inventory_sync_server_session_metadata_budget_mb=1024
+```
+
+- **Default value:** `1024`
+- **Allowed values:** 1 to 1048576
+- **Note:** The agent's name, version, host fields and groups are copied into every document a
+  session upserts, so the session is charged the bytes of that metadata multiplied by its upserts
+  (deletes are not charged). Over the budget it is answered `413` before anything is queued, and
+  the refusal is logged at warning level with the agent id. The agent sends the same session again
+  on its next cycle, so its inventory stops updating until the cause is removed: an agent in very
+  many groups with long names that also reports a very large inventory. With ordinary metadata
+  (about 300 bytes) the default allows more than three million documents per session. Raise it for
+  such an agent rather than lowering the group limits; lower it to bound what one session can make
+  the indexer store. The charge is the metadata's text: the field names and the JSON encoding
+  around it are not counted, so read the value as the order of magnitude of what is sent, not as
+  an exact byte limit.
 - **Note:** A rising count usually means a slow indexer or vulnerability scanner, not a broken
   agent: the agents re-send faster than their sessions are applied. Raising the value only queues
   more duplicates.

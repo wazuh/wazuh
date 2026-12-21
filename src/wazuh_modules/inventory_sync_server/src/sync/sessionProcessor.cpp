@@ -12,6 +12,7 @@
 
 #include "common/jsonMemberNames.hpp"
 #include "common/jsonNestingDepth.hpp"
+#include "common/utf8.hpp"
 #include "sync/stateIndexAllowlist.hpp"
 #include "sync/syncQueryBuilder.hpp"
 
@@ -106,9 +107,20 @@ namespace
     class OncePerSession final
     {
     public:
+        /// @param silent Nothing is reported at all: the session was already staged once, and its
+        ///               documents were reported then.
+        explicit OncePerSession(const bool silent) noexcept
+            : m_silent {silent}
+        {
+        }
+
         /// @return true the first time @p kind is seen in this session.
         bool first(const unsigned kind) noexcept
         {
+            if (m_silent)
+            {
+                return false;
+            }
             const auto bit = 1U << kind;
             if ((m_seen & bit) != 0)
             {
@@ -126,6 +138,7 @@ namespace
         }
 
     private:
+        const bool m_silent;
         unsigned m_seen {0};
         std::size_t m_repeats {0};
     };
@@ -209,8 +222,10 @@ namespace invsync::sync
     }
 
     ProcessOutcome SessionProcessor::stageBulk(const ValidatedSession& session,
-                                               indexer::IIndexerConnectorSync& connector) const
+                                               indexer::IIndexerConnectorSync& connector,
+                                               const Staging staging) const
     {
+        const bool again = staging == Staging::Again;
         const auto* payload = session.session->payload_as_SyncData();
 
         /*
@@ -220,7 +235,7 @@ namespace invsync::sync
          * "stage" from interleaving. (Per-DOCUMENT problems, by contrast, are skip-with-WARN below
          * and never fail the request.)
          */
-        OncePerSession skipLog;
+        OncePerSession skipLog {again};
         for (const auto* value : *payload->values())
         {
             const auto operation = value->operation();
@@ -294,6 +309,22 @@ namespace invsync::sync
                     LOGFN_WARN(logFn(),
                                "Skipping bulk entry for agent %s: DataValue is missing the required 'id' field.",
                                session.agentId.c_str());
+                }
+                ++skipped;
+                continue;
+            }
+
+            // D36: the id goes into the bulk action line escaped but not validated, and the indexer
+            // refuses a request whose JSON is not UTF-8 -- the same shared failure D27 describes.
+            // Only the agent's part is asked: the cluster name and the agent id are the manager's.
+            if (!common::isValidUtf8(viewOf(value->id())))
+            {
+                if (skipLog.first(9))
+                {
+                    LOGFN_WARN(logFn(),
+                               "Skipping bulk entry for agent %s: its id '%s' is not valid UTF-8.",
+                               session.agentId.c_str(),
+                               forLog(viewOf(value->id())).c_str());
                 }
                 ++skipped;
                 continue;
@@ -451,11 +482,16 @@ namespace invsync::sync
                        session.agentId.c_str());
         }
 
-        if (m_docsIndexed)
+        if (m_docsIndexed && !again)
         {
             m_docsIndexed->add(staged);
             m_docsSkipped->add(skipped);
             m_bytesIngested->add(stagedBytes);
+        }
+
+        if (staged == 0 && again)
+        {
+            return noop();
         }
 
         if (staged == 0)
@@ -490,7 +526,7 @@ namespace invsync::sync
         // Dedup with a set, like the legacy Context::dataCleanIndices: an agent may repeat an
         // index and each one must be deleted exactly once.
         std::set<std::string> indices;
-        OncePerSession ignoredLog;
+        OncePerSession ignoredLog {/*silent=*/false};
         for (const auto* item : *session.session->payload_as_Cleans()->items())
         {
             const auto index = viewOf(item->index());

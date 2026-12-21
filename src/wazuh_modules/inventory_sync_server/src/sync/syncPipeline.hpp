@@ -180,6 +180,14 @@ namespace invsync::sync
                                      indexer::ConnectorError::Cause cause = indexer::ConnectorError::Cause::Other);
         void
         flushAndRespond(std::vector<Item>& batch, std::size_t& batchBytes, indexer::IIndexerConnectorSync& connector);
+        /// D35: whether a failed group commit can be blamed on one of its sessions -- the indexer is
+        /// reachable and what failed was the content of the request, not its delivery.
+        bool isAttributable(std::size_t sessions,
+                            indexer::ConnectorError::Cause cause,
+                            indexer::IIndexerConnectorSync& connector) const;
+        /// D35: stages and flushes each session of a failed group commit on its own, in order, and
+        /// answers it with its own result. Leaves the connector's buffer empty.
+        void retryOneByOne(std::vector<Item>& items, indexer::IIndexerConnectorSync& connector);
         /// Moves the connector's own request and conflict counts into the metrics. Every path that
         /// drives the connector must call it: an immediate session issues its I/O outside any batch.
         void drainConnectorStats(indexer::IIndexerConnectorSync& connector);
@@ -207,6 +215,7 @@ namespace invsync::sync
         std::shared_ptr<wazuh::metrics::ICounter> m_flushFailuresExhausted;
         std::shared_ptr<wazuh::metrics::ICounter> m_flushFailuresOther;
         std::shared_ptr<wazuh::metrics::ICounter> m_bulkSessionsFailed;
+        std::shared_ptr<wazuh::metrics::ICounter> m_bulkSessionsRetried;
         std::shared_ptr<wazuh::metrics::IHistogram> m_durationBulk;
         std::shared_ptr<wazuh::metrics::IHistogram> m_durationImmediate;
         /// One pair per shard. GAUGES the workers update, not pull metrics: a pull would capture
