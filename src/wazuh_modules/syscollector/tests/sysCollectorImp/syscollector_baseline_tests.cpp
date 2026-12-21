@@ -445,6 +445,27 @@ TEST_F(SyscollectorBaselineTest, EmptyDisabledCollectorReportsWhenFirstScanEvent
     EXPECT_EQ(reportsOf(BROWSER_EXTENSIONS_TABLE)["created"], 1);
 }
 
+// A table that cannot be counted may still hold rows: its baseline is kept.
+TEST_F(SyscollectorBaselineTest, UncountableDisabledTableKeepsItsBaseline)
+{
+#ifdef WIN32
+    GTEST_SKIP() << "Skipping UncountableDisabledTableKeepsItsBaseline test on Windows due to exception handling issues in Wine environment";
+#endif
+    scanOnce({.users = true, .browserExtensions = true}, false);
+    const auto extensionsBaseline {baseline(BROWSER_EXTENSIONS_TABLE)};
+    ASSERT_GT(extensionsBaseline, 0);
+    Syscollector::instance().destroy();
+
+    // A view over a dropped table: any read of it fails.
+    execSql("DROP TABLE dbsync_browser_extensions; CREATE TABLE gone (x); "
+            "CREATE VIEW dbsync_browser_extensions AS SELECT x FROM gone; DROP TABLE gone;");
+
+    initModule({.users = true, .browserExtensions = false}, makeSysInfo(false));
+
+    EXPECT_FALSE(Syscollector::instance().countRows(BROWSER_EXTENSIONS_TABLE).has_value());
+    EXPECT_EQ(baseline(BROWSER_EXTENSIONS_TABLE), extensionsBaseline);
+}
+
 // A stop skips the tasks still to run. Their tables were not scanned, so they get no baseline.
 TEST_F(SyscollectorBaselineTest, TaskSkippedByAStopLeavesItsTableWithoutBaseline)
 {

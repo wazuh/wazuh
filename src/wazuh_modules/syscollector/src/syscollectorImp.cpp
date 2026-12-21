@@ -646,8 +646,9 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     {
         int64_t baseline = 0;
 
+        // A table that cannot be counted may still hold rows: nullopt never equals 0.
         if (!isCollectorEnabledForTable(tableName) && getMetadataValue(scanBaselineKey(tableName), baseline) &&
-                baseline != 0 && !hasDataInTable(tableName))
+                baseline != 0 && countRows(tableName) == 0)
         {
             updateMetadataValue(scanBaselineKey(tableName), 0);
         }
@@ -4949,16 +4950,16 @@ void Syscollector::recordScanBaseline(const std::vector<std::string>& tables)
     }
 }
 
-bool Syscollector::hasDataInTable(const std::string& tableName)
+std::optional<int> Syscollector::countRows(const std::string& tableName)
 {
     if (!m_spDBSync)
     {
-        return false;
+        return std::nullopt;
     }
 
     try
     {
-        int count = 0;
+        std::optional<int> count;
         auto selectQuery = SelectQuery::builder()
                            .table(tableName)
                            .columnList({"COUNT(*) AS count"})
@@ -4976,9 +4977,8 @@ bool Syscollector::hasDataInTable(const std::string& tableName)
         };
 
         m_spDBSync->selectRows(selectQuery.query(), callback);
-        return count > 0;
+        return count;
     }
-    // LCOV_EXCL_START
     catch (const std::exception& ex)
     {
         if (m_logFunction)
@@ -4986,10 +4986,13 @@ bool Syscollector::hasDataInTable(const std::string& tableName)
             m_logFunction(LOG_ERROR, "Error checking data in table " + tableName + ": " + std::string(ex.what()));
         }
 
-        return false;
+        return std::nullopt;
     }
+}
 
-    // LCOV_EXCL_STOP
+bool Syscollector::hasDataInTable(const std::string& tableName)
+{
+    return countRows(tableName).value_or(0) > 0;
 }
 
 void Syscollector::checkDisabledCollectorsIndicesWithData()
