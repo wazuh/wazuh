@@ -33,7 +33,8 @@ public:
         // assignLogFunction() is a no-op when a function is already installed, so drop the current one first.
         Log::deassignLogFunction();
         Log::assignLogFunction(
-            [this](const int level, const char*, const char*, const int, const char*, const char* format, va_list args)
+            [this](
+                const int level, const char* tag, const char*, const int, const char*, const char* format, va_list args)
             {
                 char buffer[2048];
                 va_list copy;
@@ -41,7 +42,7 @@ public:
                 vsnprintf(buffer, sizeof(buffer), format, copy);
                 va_end(copy);
                 std::scoped_lock lock(m_mutex);
-                m_lines.push_back({level, buffer});
+                m_lines.push_back({level, buffer, tag ? tag : ""});
             });
     }
 
@@ -71,6 +72,17 @@ public:
                            { return line.level == level && line.text.find(needle) != std::string::npos; });
     }
 
+    /// Number of lines at @p level containing @p needle that were logged under exactly @p tag.
+    size_t countAtLevelWithTag(int level, std::string_view tag, std::string_view needle) const
+    {
+        std::scoped_lock lock(m_mutex);
+        return static_cast<size_t>(std::count_if(
+            m_lines.begin(),
+            m_lines.end(),
+            [level, tag, needle](const Line& line)
+            { return line.level == level && line.tag == tag && line.text.find(needle) != std::string::npos; }));
+    }
+
     size_t countAtLevel(int level, std::string_view needle) const
     {
         std::scoped_lock lock(m_mutex);
@@ -86,6 +98,7 @@ private:
     {
         int level;
         std::string text;
+        std::string tag;
     };
 
     std::function<void(const int, const char*, const char*, const int, const char*, const char*, va_list)> m_previous;

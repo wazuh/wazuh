@@ -42,6 +42,14 @@ constexpr std::size_t SAFE_STREAM_PAGE_SIZE {1000};               ///< Hard cap 
 constexpr std::string_view REMOTE_CONF_INDEX {".wazuh-settings"}; ///< remote conf index name
 constexpr std::string_view CTI_CONSUMERS_INDEX {".wazuh-cti-consumers"}; ///< CTI consumers index name
 constexpr long HTTP_NOT_FOUND {404};                                     ///< Status of a search on a missing index
+
+// Ceilings on what one download may bring from the indexer. The page loops below end when the indexer says
+// so (an empty or short page, the total its first page announced), so without them a host answering in the
+// indexer's place decides how much memory and time a download takes. All are far above any real content.
+constexpr std::size_t MAX_POLICY_DOCUMENTS {100'000};           ///< Documents of one space (getPolicy)
+constexpr std::size_t MAX_POLICY_BYTES {std::size_t {1} << 30}; ///< Serialised bytes of one space (getPolicy)
+constexpr std::size_t MAX_STREAM_PAGES {100'000};               ///< Pages of one batched query
+constexpr std::size_t MAX_STREAM_BYTES {std::size_t {8} << 30}; ///< Serialised bytes of one batched query
 const std::array<std::string_view, 12> IOC_SOURCE_FILTER_INCLUDES = {"document.name",
                                                                      "document.type",
                                                                      "document.id",
@@ -105,41 +113,108 @@ nlohmann::json getSortCriteria()
     return sort;
 }
 
-nlohmann::json getSearchAfter(const nlohmann::json& hits)
+/**
+ * @brief The array of hits of a search answer.
+ *
+ * Every member of an answer is looked up through a check: the answer comes from the network, and looking up
+ * a missing key on a const nlohmann::json is undefined behaviour in a build without assertions.
+ *
+ * @param hits The `hits` object of a search answer.
+ * @return The `hits.hits` array, or nullptr when the answer has none (an object without the member, or with
+ * a member that is not an array).
+ * @throws std::runtime_error When @p hits is not an object.
+ */
+const nlohmann::json* findHitArray(const nlohmann::json& hits)
 {
-    if (!hits.contains("hits") || !hits["hits"].is_array() || hits["hits"].empty())
+    if (!hits.is_object())
     {
-        throw std::runtime_error("Hits object is invalid or empty");
+        throw std::runtime_error("Search answer is invalid: 'hits' is not an object");
     }
 
-    return hits["hits"].back().at("sort");
+    const auto hitArray = hits.find("hits");
+    if (hitArray == hits.end() || !hitArray->is_array())
+    {
+        return nullptr;
+    }
+
+    return &*hitArray;
+}
+
+nlohmann::json getSearchAfter(const nlohmann::json& hits)
+{
+    const auto* hitArray = findHitArray(hits);
+    if (hitArray == nullptr || hitArray->empty())
+    {
+        throw std::runtime_error("Search answer is invalid: no hits to continue from");
+    }
+
+    const auto& last = hitArray->back();
+    if (!last.is_object())
+    {
+        throw std::runtime_error("Search answer is invalid: the last hit is not an object");
+    }
+
+    const auto sort = last.find("sort");
+    if (sort == last.end() || !sort->is_array() || sort->empty())
+    {
+        throw std::runtime_error("Search answer is invalid: the last hit carries no 'sort' values");
+    }
+
+    return *sort;
+}
+
+/**
+ * @brief Cursor of the next page, which must differ from the one that produced this page.
+ *
+ * A point in time search sorted by `_shard_doc` never repeats a cursor. An answer that does would make the
+ * next request identical to this one, and the loop endless.
+ */
+nlohmann::json getNextSearchAfter(const nlohmann::json& hits, const std::optional<nlohmann::json>& current)
+{
+    auto next = getSearchAfter(hits);
+    if (current.has_value() && next == *current)
+    {
+        throw IndexerConnectorException("Search answer is invalid: the page cursor did not advance");
+    }
+
+    return next;
 }
 
 size_t getTotalHits(const nlohmann::json& hits)
 {
-    if (!hits.contains("total") || !hits["total"].is_object())
+    if (!hits.is_object())
     {
-        throw std::runtime_error("Hits object is invalid or does not contain total hits");
+        throw std::runtime_error("Search answer is invalid: 'hits' is not an object");
     }
 
-    const auto& total = hits["total"];
-    if (total.is_object() && total.contains("value"))
+    const auto total = hits.find("total");
+    if (total == hits.end() || !total->is_object())
     {
-        return total["value"].get<size_t>();
+        throw std::runtime_error("Search answer is invalid: it does not carry the total of hits");
     }
-    else if (total.is_number())
+
+    const auto value = total->find("value");
+    // A parsed answer holds it as unsigned; a document built in code may hold the same value as signed.
+    const bool nonNegative =
+        value != total->end()
+        && (value->is_number_unsigned() || (value->is_number_integer() && value->get<int64_t>() >= 0));
+    if (!nonNegative)
     {
-        return total.get<size_t>();
+        throw std::runtime_error("Search answer is invalid: the total of hits is not a non-negative integer");
     }
-    else
-    {
-        throw std::runtime_error("Total hits format is unrecognized");
-    }
+
+    return value->get<size_t>();
 }
 
-json::Json extractDocumentFromHit(const nlohmann::json& hit)
+/**
+ * @brief The `_source.document` of a hit, as an engine document.
+ *
+ * @param hit One hit of a search answer.
+ * @param serializedBytes When not null, receives the size of the document as serialised for the conversion.
+ */
+json::Json extractDocumentFromHit(const nlohmann::json& hit, std::size_t* serializedBytes = nullptr)
 {
-    if (!hit.contains("_source") || !hit["_source"].is_object())
+    if (!hit.is_object() || !hit.contains("_source") || !hit["_source"].is_object())
     {
         throw std::runtime_error("Hit does not contain _source field");
     }
@@ -150,14 +225,21 @@ json::Json extractDocumentFromHit(const nlohmann::json& hit)
         throw std::runtime_error("Source does not contain document field");
     }
 
+    const auto serialized = source["document"].dump();
+    if (serializedBytes != nullptr)
+    {
+        *serializedBytes = serialized.size();
+    }
+
     try
     {
-        return json::Json {source["document"].dump().c_str()};
+        return json::Json {serialized.c_str()};
     }
     catch (const std::exception& e)
     {
-        throw std::runtime_error(fmt::format(
-            "Failed to parse document JSON: '{}'. Original error: {}", source["document"].dump(), e.what()));
+        // The document is content: its size says enough, and quoting it would put it in the log.
+        throw std::runtime_error(
+            fmt::format("Failed to parse document JSON ({} bytes). Original error: {}", serialized.size(), e.what()));
     }
 }
 
@@ -555,6 +637,7 @@ std::optional<PolicyResources> WIndexerConnector::getPolicy(std::string_view spa
 
     size_t total_hits = 0;
     size_t retrievedSoFar = 0;
+    std::size_t retrievedBytes = 0;
     bool moreHits = true;
 
     // Organize resources into PolicyResources structure
@@ -572,23 +655,43 @@ std::optional<PolicyResources> WIndexerConnector::getPolicy(std::string_view spa
         if (!searchAfter.has_value())
         {
             total_hits = getTotalHits(hits);
+            // Checked before the reserve below: the total is the indexer's word.
+            if (total_hits > MAX_POLICY_DOCUMENTS)
+            {
+                throw IndexerConnectorException(
+                    fmt::format("Policy download for space '{}' refused: the indexer announces {} documents, "
+                                "more than the {} a space may hold",
+                                space,
+                                total_hits,
+                                MAX_POLICY_DOCUMENTS));
+            }
             resourceList.reserve(total_hits);
             LOG_TRACE("[indexer-connector] Total hits to retrieve: {}", total_hits);
         }
 
-        const auto& hitArray = hits["hits"];
+        const auto* hitArray = findHitArray(hits);
 
         // Just in case total_hits was greater than zero but no hits were returned
-        if (!hitArray.is_array() || hitArray.empty())
+        if (hitArray == nullptr || hitArray->empty())
         {
             LOG_TRACE("[indexer-connector] No more hits retrieved, ending pagination");
             break;
         }
 
-        retrievedSoFar += hitArray.size();
-        for (const auto& hit : hitArray)
+        retrievedSoFar += hitArray->size();
+        for (const auto& hit : *hitArray)
         {
-            auto indexName = hit["_index"].get<std::string>();
+            if (!hit.is_object())
+            {
+                throw IndexerConnectorException("Search answer is invalid: a hit is not an object");
+            }
+
+            const auto indexMember = hit.find("_index");
+            if (indexMember == hit.end() || !indexMember->is_string())
+            {
+                throw IndexerConnectorException("Search answer is invalid: a hit carries no '_index' name");
+            }
+            const auto& indexName = indexMember->get_ref<const std::string&>();
 
             // Skip documents from the CTI consumers index (they were included only for PIT consistency)
             if (indexName == CTI_CONSUMERS_INDEX)
@@ -596,23 +699,28 @@ std::optional<PolicyResources> WIndexerConnector::getPolicy(std::string_view spa
                 continue;
             }
 
-            auto sourceData = extractDocumentFromHit(hit);
+            std::size_t documentBytes = 0;
+            auto sourceData = extractDocumentFromHit(hit, &documentBytes);
+            retrievedBytes += documentBytes;
+            if (retrievedBytes > MAX_POLICY_BYTES)
+            {
+                throw IndexerConnectorException(fmt::format(
+                    "Policy download for space '{}' refused: its documents exceed {} bytes", space, MAX_POLICY_BYTES));
+            }
             IndexResourceType resourceType = fromIndexName(indexName);
 
             if (resourceType == IndexResourceType::POLICY)
             {
                 policyMap.policy = std::move(sourceData);
 
-                try
-                {
-                    const auto& source = hit["_source"];
-                    const auto hash = source["space"]["hash"]["sha256"].get<std::string>();
-                    policyMap.policy.setString(hash, "/hash");
-                }
-                catch (const std::exception&)
+                // extractDocumentFromHit() has checked that '_source' is an object.
+                static const auto HASH_POINTER = "/space/hash/sha256"_json_pointer;
+                const auto& source = *hit.find("_source");
+                if (!source.contains(HASH_POINTER) || !source.at(HASH_POINTER).is_string())
                 {
                     throw IndexerConnectorException("space.hash.sha256 field not found for policy");
                 }
+                policyMap.policy.setString(source.at(HASH_POINTER).get_ref<const std::string&>(), "/hash");
             }
             else
             {
@@ -621,7 +729,10 @@ std::optional<PolicyResources> WIndexerConnector::getPolicy(std::string_view spa
         }
 
         moreHits = retrievedSoFar < total_hits;
-        searchAfter = getSearchAfter(hits);
+        if (moreHits)
+        {
+            searchAfter = getNextSearchAfter(hits, searchAfter);
+        }
         LOG_TRACE("[indexer-connector] Retrieved {} / {} hits so far", retrievedSoFar, total_hits);
 
     } while (moreHits);
@@ -1074,21 +1185,30 @@ WIndexerConnector::queryByBatches(std::string_view indexName,
     nlohmann::json sort = getSortCriteria();
     std::optional<nlohmann::json> searchAfter = std::nullopt;
     std::size_t processedDocs = 0;
+    std::size_t pages = 0;
+    std::size_t streamedBytes = 0;
 
     while (true)
     {
+        if (pages == MAX_STREAM_PAGES)
+        {
+            throw IndexerConnectorException(fmt::format(
+                "Batched query on '{}' refused: the indexer keeps answering after {} pages", indexName, pages));
+        }
+        ++pages;
+
         nlohmann::json hits =
             m_indexerConnectorAsync->search(pit, effectiveBatchSize, query, sort, searchAfter, source);
 
-        const auto& hitArray = hits["hits"];
-        if (!hitArray.is_array() || hitArray.empty())
+        const auto* hitArray = findHitArray(hits);
+        if (hitArray == nullptr || hitArray->empty())
         {
             break;
         }
 
-        for (const auto& hit : hitArray)
+        for (const auto& hit : *hitArray)
         {
-            if (!hit.contains("_source") || !hit["_source"].is_object())
+            if (!hit.is_object() || !hit.contains("_source") || !hit["_source"].is_object())
             {
                 LOG_WARNING("[indexer-connector] Hit without _source, skipping");
                 continue;
@@ -1100,9 +1220,17 @@ WIndexerConnector::queryByBatches(std::string_view indexName,
                 fullDoc["_id"] = hit["_id"];
             }
 
+            const auto serialized = fullDoc.dump();
+            streamedBytes += serialized.size();
+            if (streamedBytes > MAX_STREAM_BYTES)
+            {
+                throw IndexerConnectorException(fmt::format(
+                    "Batched query on '{}' refused: its documents exceed {} bytes", indexName, MAX_STREAM_BYTES));
+            }
+
             try
             {
-                onDocument(json::Json {fullDoc.dump().c_str()});
+                onDocument(json::Json {serialized.c_str()});
                 ++processedDocs;
             }
             catch (const std::exception& e)
@@ -1111,7 +1239,7 @@ WIndexerConnector::queryByBatches(std::string_view indexName,
             }
         }
 
-        if (hitArray.size() < effectiveBatchSize)
+        if (hitArray->size() < effectiveBatchSize)
         {
             break;
         }
@@ -1124,7 +1252,7 @@ WIndexerConnector::queryByBatches(std::string_view indexName,
                 fmt::format("Shutdown requested during batched query after {} processed docs", processedDocs));
         }
 
-        searchAfter = getSearchAfter(hits);
+        searchAfter = getNextSearchAfter(hits, searchAfter);
         LOG_TRACE("[indexer-connector] Processed docs {}", processedDocs);
     }
 
