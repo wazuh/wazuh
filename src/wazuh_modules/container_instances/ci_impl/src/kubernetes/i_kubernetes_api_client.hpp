@@ -55,8 +55,13 @@ namespace wazuh::container_instances
         [[nodiscard]] virtual PodList listPods() = 0;
 
         /// Watch from `resourceVersion`; blocks until cancelled, 410, or disconnect.
-        [[nodiscard]] virtual WatchOutcome
-        watchPods(const std::string& resourceVersion, const PodEventSink& sink, const StopController& stop) = 0;
+        ///
+        /// `onIdle` is invoked periodically on the calling thread while the watch
+        /// is open, whether or not an event arrived. May be empty.
+        [[nodiscard]] virtual WatchOutcome watchPods(const std::string& resourceVersion,
+                                                     const PodEventSink& sink,
+                                                     const StopController& stop,
+                                                     const std::function<void()>& onIdle = {}) = 0;
 
         /// apps/v1 + batch/v1 workloads for the ownership chain.
         /// @throws KubernetesApiError

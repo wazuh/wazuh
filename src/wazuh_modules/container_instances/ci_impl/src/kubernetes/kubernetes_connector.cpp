@@ -162,18 +162,21 @@ namespace wazuh::container_instances
             case PodEventType::modified: m_podsByUid[event.pod.uid] = event.pod; break;
             case PodEventType::deleted: m_podsByUid.erase(event.pod.uid); break;
             case PodEventType::bookmark:
-            case PodEventType::error:
-                if (m_reconcilePending && std::chrono::steady_clock::now() - m_lastReconcile >= RECONCILE_DEBOUNCE)
-                {
-                    reconcile();
-                }
-                return;
+            case PodEventType::error: flushPendingReconcile(); return;
         }
 
         // Coalesce: at most one full reconcile per debounce window; the pending
-        // flag makes the next event pick up anything skipped.
+        // flag makes the next event or idle tick pick up anything skipped.
         m_reconcilePending = true;
         if (std::chrono::steady_clock::now() - m_lastReconcile >= RECONCILE_DEBOUNCE)
+        {
+            reconcile();
+        }
+    }
+
+    void KubernetesConnector::flushPendingReconcile()
+    {
+        if (m_reconcilePending && std::chrono::steady_clock::now() - m_lastReconcile >= RECONCILE_DEBOUNCE)
         {
             reconcile();
         }
@@ -209,8 +212,13 @@ namespace wazuh::container_instances
                 int attempts = 0;
                 while (!stop.isStopRequested())
                 {
+                    // The idle tick is the debounce's trailing edge: without it, the
+                    // last update of a burst waits for the next bookmark.
                     const auto outcome = m_client.watchPods(
-                        m_resourceVersion, [this](const PodWatchEvent& event) { handleWatchEvent(event); }, stop);
+                        m_resourceVersion,
+                        [this](const PodWatchEvent& event) { handleWatchEvent(event); },
+                        stop,
+                        [this] { flushPendingReconcile(); });
 
                     if (outcome.kind == WatchOutcome::Kind::cancelled)
                     {
