@@ -11,13 +11,14 @@ from datetime import datetime, timedelta
 import pytest
 
 from wazuh.core.indexer.indexer import (
+    Indexer,
     get_indexer_client,
     resolve_wazuh_path,
     _get_cached_indexer_config,
     _create_ssl_context,
     _IndexerCircuitBreaker,
 )
-from wazuh.core.exception import IndexerUnavailableError
+from wazuh.core.exception import IndexerUnavailableError, WazuhIndexerError
 
 # The frozen effective document test_configuration.py's test_get_manager_conf() checks
 # against: schema defaults applied to a <indexer> with no <ssl> block at all. Reading
@@ -106,11 +107,9 @@ async def test_get_indexer_client_resolves_relative_certificate_paths():
 
     # Verify indexer was created with SSL context instead of cert paths
     create_indexer.assert_awaited_once_with(
-        hosts=["localhost"],
-        ports=[9200],
+        hosts=[{"host": "localhost", "port": 9200, "use_ssl": True}],
         user="wazuh-manager",
         password="wazuh-manager",
-        use_ssl=True,
         ssl_context=mock_ssl_context,
     )
     client.close.assert_awaited_once()
@@ -178,11 +177,9 @@ async def test_get_indexer_client_http_hosts_connect_without_tls(ssl_section):
 
     create_ssl_context.assert_not_called()
     create_indexer.assert_awaited_once_with(
-        hosts=["wazuh.indexer"],
-        ports=[9200],
+        hosts=[{"host": "wazuh.indexer", "port": 9200, "use_ssl": False}],
         user="wazuh-manager",
         password="wazuh-manager",
-        use_ssl=False,
         ssl_context=None,
     )
 
@@ -195,16 +192,133 @@ async def test_get_indexer_client_https_hosts_use_tls():
 
     create_ssl_context.assert_called_once_with(None, None, [])
     kwargs = create_indexer.await_args.kwargs
-    assert kwargs["use_ssl"] is True
     assert kwargs["ssl_context"] is create_ssl_context.return_value
-    assert (kwargs["hosts"], kwargs["ports"]) == (["node1", "node2"], [9200, 9201])
+    assert kwargs["hosts"] == [
+        {"host": "node1", "port": 9200, "use_ssl": True},
+        {"host": "node2", "port": 9201, "use_ssl": True},
+    ]
 
 
 @pytest.mark.asyncio
-async def test_get_indexer_client_refuses_mixed_schemes():
-    """The client has one TLS setting for every node: a mixed list is refused, naming the cause."""
-    with pytest.raises(IndexerUnavailableError, match="mixes http:// and https://"):
-        await _run_get_indexer_client({}, hosts=("https://node1:9200", "http://node2:9200"))
+async def test_get_indexer_client_mixed_schemes_use_tls_per_host():
+    """Each host uses TLS by its own scheme, as for the C++ indexer connector: one https:// host is
+    enough to build the TLS context, and the http:// host stays plain HTTP."""
+    create_ssl_context, create_indexer = await _run_get_indexer_client(
+        {}, hosts=("https://node1:9200", "http://node2:9200"), with_create_indexer=True
+    )
+
+    create_ssl_context.assert_called_once_with(None, None, [])
+    kwargs = create_indexer.await_args.kwargs
+    assert kwargs["ssl_context"] is create_ssl_context.return_value
+    assert kwargs["hosts"] == [
+        {"host": "node1", "port": 9200, "use_ssl": True},
+        {"host": "node2", "port": 9200, "use_ssl": False},
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host, node", [
+    ("https://proxy:9200/indexer", {"host": "proxy", "port": 9200, "use_ssl": True, "url_prefix": "/indexer"}),
+    ("https://proxy:9200/indexer/", {"host": "proxy", "port": 9200, "use_ssl": True, "url_prefix": "/indexer/"}),
+    ("http://proxy:9200", {"host": "proxy", "port": 9200, "use_ssl": False}),
+    ("http://proxy:9200/", {"host": "proxy", "port": 9200, "use_ssl": False}),
+], ids=["path", "path-trailing-slash", "no-path", "root-path"])
+async def test_get_indexer_client_keeps_the_host_path(host, node):
+    """The path of a host URL is the base of every request to it, as for the C++ indexer connector."""
+    _, create_indexer = await _run_get_indexer_client({}, hosts=(host,), with_create_indexer=True)
+
+    assert create_indexer.await_args.kwargs["hosts"] == [node]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host, node", [
+    ("https://indexer.example.com", {"host": "indexer.example.com", "port": 443, "use_ssl": True}),
+    ("http://indexer.example.com", {"host": "indexer.example.com", "port": 80, "use_ssl": False}),
+    ("https://gateway.example.com/indexer",
+     {"host": "gateway.example.com", "port": 443, "use_ssl": True, "url_prefix": "/indexer"}),
+    ("http://indexer.example.com:9200", {"host": "indexer.example.com", "port": 9200, "use_ssl": False}),
+    ("http://indexer.example.com:0", {"host": "indexer.example.com", "port": 0, "use_ssl": False}),
+], ids=["https", "http", "https-path", "explicit-port", "port-zero"])
+async def test_get_indexer_client_host_without_port_uses_the_scheme_port(host, node):
+    """A host without a port uses its scheme's port, as for the C++ indexer connector, not 9200."""
+    _, create_indexer = await _run_get_indexer_client({}, hosts=(host,), with_create_indexer=True)
+
+    assert create_indexer.await_args.kwargs["hosts"] == [node]
+
+
+def test_indexer_passes_each_node_to_the_client():
+    """Each node keeps its own TLS switch and path prefix; the TLS context is shared by all of them."""
+    nodes = [
+        {"host": "node1", "port": 9200, "use_ssl": True, "url_prefix": "/indexer"},
+        {"host": "node2", "port": 9200, "use_ssl": False},
+    ]
+    ssl_context = MagicMock(spec=ssl.SSLContext)
+
+    with patch("wazuh.core.indexer.indexer.AsyncOpenSearch") as async_opensearch:
+        Indexer(hosts=nodes, user="wazuh-manager", password="wazuh-manager", ssl_context=ssl_context)
+
+    async_opensearch.assert_called_once_with(
+        hosts=nodes,
+        http_compress=True,
+        use_ssl=True,
+        timeout=30,
+        http_auth=("wazuh-manager", "wazuh-manager"),
+        ssl_context=ssl_context,
+    )
+
+
+def test_indexer_http_nodes_need_no_ssl_context():
+    with patch("wazuh.core.indexer.indexer.AsyncOpenSearch") as async_opensearch:
+        Indexer(hosts=[{"host": "node1", "port": 9200, "use_ssl": False}],
+                user="wazuh-manager", password="wazuh-manager")
+
+    assert "ssl_context" not in async_opensearch.call_args.kwargs
+
+
+def test_indexer_requires_ssl_context_for_a_tls_node():
+    nodes = [{"host": "node1", "port": 9200, "use_ssl": True}, {"host": "node2", "port": 9200, "use_ssl": False}]
+
+    with patch("wazuh.core.indexer.indexer.AsyncOpenSearch"), pytest.raises(WazuhIndexerError) as error:
+        Indexer(hosts=nodes, user="wazuh-manager", password="wazuh-manager")
+
+    assert "SSL context required" in error.value.remediation
+
+
+def test_indexer_node_without_use_ssl_uses_tls():
+    """A node that does not set "use_ssl" uses TLS, so it needs the TLS context."""
+    with patch("wazuh.core.indexer.indexer.AsyncOpenSearch"), pytest.raises(WazuhIndexerError) as error:
+        Indexer(hosts=[{"host": "node1", "port": 9200}], user="wazuh-manager", password="wazuh-manager")
+
+    assert "SSL context required" in error.value.remediation
+
+
+@pytest.mark.parametrize("node, scheme", [
+    ({"host": "node1", "port": 9200}, "https"),
+    ({"host": "node1", "port": 9200, "use_ssl": True}, "https"),
+    ({"host": "node1", "port": 9200, "use_ssl": False}, "http"),
+], ids=["absent", "true", "false"])
+def test_indexer_node_connection_scheme(node, scheme):
+    """The connection opensearch-py builds for each node follows its "use_ssl", TLS when absent."""
+    indexer = Indexer(hosts=[node], user="wazuh-manager", password="wazuh-manager",
+                      ssl_context=ssl.create_default_context())
+
+    connection = indexer._client.transport.connection_class(
+        **{**indexer._client.transport.kwargs, **node}
+    )
+    assert connection.host == f"{scheme}://node1:9200"
+
+
+@pytest.mark.parametrize("url_prefix", ["/indexer", "/indexer/"], ids=["path", "path-trailing-slash"])
+def test_indexer_node_connection_url_prefix(url_prefix):
+    """opensearch-py requests every path under the node's "url_prefix", without its trailing slash."""
+    node = {"host": "node1", "port": 9200, "use_ssl": True, "url_prefix": url_prefix}
+    indexer = Indexer(hosts=[node], user="wazuh-manager", password="wazuh-manager",
+                      ssl_context=ssl.create_default_context())
+
+    connection = indexer._client.transport.connection_class(
+        **{**indexer._client.transport.kwargs, **node}
+    )
+    assert connection.url_prefix == "/indexer"
 
 
 @pytest.mark.asyncio
@@ -527,9 +641,9 @@ async def test_circuit_breaker_closes_when_the_configuration_changes():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("indexer_extra, hosts", [
     ({"ssl": {"certificate": "etc/certs/indexer-connector.pem"}}, ("https://localhost:9200",)),
-    ({}, ("https://node1:9200", "http://node2:9200")),
+    ({}, ("ftp://node1:9200",)),
     ({}, ()),
-], ids=["certificate-without-key", "mixed-schemes", "no-hosts"])
+], ids=["certificate-without-key", "unknown-scheme", "no-hosts"])
 async def test_get_indexer_client_reports_unusable_configuration_as_configuration_error(indexer_extra, hosts):
     """Failures that retrying cannot fix are IndexerConfigurationError, so clusterd reports them once instead
     of backing off as for an outage. It stays an IndexerUnavailableError for every existing handler."""
