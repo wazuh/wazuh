@@ -1440,7 +1440,7 @@ target_field: operation
 
 Where the operation can be:
 - **Literal Value**: A direct check or map operation depending on the stage it is defined. This can be any of the YAML native values (string, number, boolean, etc.). An integer above 2^63-1 written as a YAML value is read as a floating-point number; event fields and helper arguments keep 64-bit integers exact.
-- **Reference**: Denoted by $field_name, it performs a direct check or map operation using the referenced value.
+- **Reference**: Denoted by `$field_name`, it performs a direct check or map operation using the referenced value. The value must be the reference and nothing else (see [Reference syntax](#reference-syntax)).
 - **Helper Function**: Denoted by helper_name(args), it performs a check or map operation depending on the called helper.
 
 When building an asset, the process can fail if there is any operation that contains a:
@@ -1564,6 +1564,46 @@ Some map helpers do not compute a value from their arguments alone: they read th
 
 ***It is important to understand that every operation can succeed or fail, and this is the foundation for defining the operation graph.***
 
+#### Reference syntax
+
+A reference names a field of the event: `$` followed by the field path. It can be used as a whole `map` or `check` value, as a helper argument and in a `check` expression, and it is read the same way in the three places.
+
+- A field name is made of letters, digits and the characters `_`, `@`, `#`, `-`, `/`, `:` and `?`.
+- A dot separates the levels of the path: `$source.ip` is the field `ip` inside `source`. A numeric level selects an array element: `$obj.nodes.0.name` is the `name` of the first element when `nodes` is an array.
+- A backslash makes the next character part of the field name. Only the characters of the table can be escaped; any other escape, and a backslash at the end, make the asset fail to build. The escapes only produce the character itself: there are no sequences such as `\n` or `\uXXXX`.
+
+| Character in the field name | Written as | Example | Field it reads |
+|---|---|---|---|
+| `.` | `\.` | `$obj.key\.part` | `key.part` inside `obj` |
+| `(` and `)` | `\(` and `\)` | `$obj.Group\(s\)` | `Group(s)` inside `obj` |
+| `,` | `\,` | `$obj.key\,part` | `key,part` inside `obj` |
+| `[` and `]` | `\[` and `\]` | `$obj.nodes\[0\].name` | `name` inside `nodes[0]`, a field whose name is literally `nodes[0]` |
+| `\` | `\\` | `$obj.key\\part` | `key\part` inside `obj` |
+
+Any other character ends the reference. Inside a helper call the reference ends at the `,` or `)` that follows it, and in a `check` expression at the operator; this is why a parenthesis, a comma or a bracket that belongs to the field name must be escaped. Brackets do not select array elements: use the numeric level (`.0`).
+
+When a `map` or `check` list value is a reference, the whole value must be that reference. Only whitespace may follow it; anything else makes the asset fail to build, and the error gives the field, the value and the position of the first unexpected character:
+
+| Value | Result |
+|---|---|
+| `$obj.name` | Accepted. |
+| `$obj.name` followed by spaces | Accepted; the spaces are not part of the field name. |
+| `$source.bytes + $destination.bytes` | Refused: a reference does not compute. Use a helper, for example `int_calculate(sum, $source.bytes, $destination.bytes)`. |
+| `$obj.status == 'FAIL' OR ...` | Refused: a condition is written as a `check` expression, not as a list value. |
+| `$obj.Group(s)` | Refused: write `$obj.Group\(s\)`. |
+| `$obj.nodes[0].name` | Refused: write `$obj.nodes.0.name` for the array element, or `$obj.nodes\[0\].name` for the field named `nodes[0]`. |
+
+```
+Failed to parse helper reference 'network.bytes: $source.bytes + $destination.bytes'
+Main error: End of string expected at 14
+```
+
+A value that does not start with `$` is not a reference, and a value that starts with `\$` is the literal text after the backslash.
+
+The escapes above are written as the engine reads them. A YAML plain or single-quoted scalar keeps the backslash as it is (`group.name: $obj.Group\(s\)`); in a YAML double-quoted string and in JSON the backslash itself must be doubled (`"$obj.Group\\(s\\)"`).
+
+The target of an operation (the field on the left) is not a reference and does not use these escapes: there, a dot separates levels, `\.` is a dot inside a field name and `\\` is a backslash; parentheses, brackets, commas and the other characters need no escape (`_tmp.Group(s): $obj.Group\(s\)`). A backslash before any other character is not supported in a target.
+
 #### Parsing rules
 When using a helper function in a map or check operation:
 ```yaml
@@ -1574,7 +1614,7 @@ The arguments for `helper_name` can be references to other fields, or JSON value
 
 When the helper function is built, arguments are parsed in the following order:
 - **Quoted argument**: `'value'` starts and ends with a single quote. `\` and `'` can be escaped.
-- **Reference**: `$reference` starts with `$`, followed by alphanumerics plus `#`, `_`, `@`, and `-`, separated by dots.
+- **Reference**: `$reference` starts with `$` and follows the [Reference syntax](#reference-syntax); it ends at the `,` or `)` after it.
 - **JSON value**: An attempt is made to parse the argument as JSON (any valid JSON type).
 - **Raw string**: If none of the above apply, the argument is handled as a string value. It cannot start with `'` or
   `$`, it ends at the first unescaped `,`, `)` or space, and `\` escapes `$`, `,`, `)`, `\` and a space.
@@ -1623,8 +1663,9 @@ When using any operator other than `==`, only string or number values are allowe
 `==` compares the field with the value whatever its type (the value may also be a reference). Every other operator desugars to the typed comparison helper selected by the type of the value: `string_<op>` for a string and `number_<op>` for a number, where `<op>` is `ne` (`!=`), `lt` (`<`), `lte` (`<=`), `gt` (`>`) or `gte` (`>=`) — `check: $event.severity > 3` is `number_gt($event.severity, 3)`. The same helpers, together with `string_eq` and `number_eq`, are the form to use when the right side is a reference (`number_gt($a, $b)`).
 
 When using the default map or check operations for string values, values are parsed according to standard YAML
-(or JSON) types. If a value is a string and begins with the reference symbol `$`, it is treated as a potential
-reference. If the reference is invalid the operation building fails.
+(or JSON) types. If a value is a string and begins with the reference symbol `$`, it is a reference and the whole
+value must be that reference: an invalid reference, or any text after it other than whitespace, makes the operation
+fail to build (see [Reference syntax](#reference-syntax)).
 ```yaml
 check:
   - target.field: <yaml_type>|<$ref>
@@ -2185,7 +2226,7 @@ The event is filtered through all listed conditions, and only events that satisf
 
 Depending on the value, the condition to test is:
 - **JSON value**: Tests that the field contains a specific value.
-- **Field reference**: Checks that the event contains the field denoted by the reference, and both fields have the same value. A reference is formatted as `$field.name`.
+- **Field reference**: Checks that the event contains the field denoted by the reference, and both fields have the same value. A reference is formatted as `$field.name` (see [Reference syntax](#reference-syntax)).
 - **Helper function**: Executes a conditional operation on the field, specified by `helper_name(args…)`.
 
 Example checklist:
