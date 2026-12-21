@@ -20,6 +20,7 @@ All notable changes to this project will be documented in this file.
 - Fixed OS_Regex matching time not being bounded. A pattern now gives up after 10 million matching steps and does not match. A warning is logged the first time. ([#42773](https://github.com/wazuh/wazuh/pull/42773))
 - Fixed `wazuh-remoted` message handler threads using an analysis queue descriptor that another thread had closed after a failed send. ([#42922](https://github.com/wazuh/wazuh/pull/42922))
 - Aligned the reserved API user rules of `PUT /security/users/{user_id}` and `PUT /security/users/{user_id}/run_as` with 5.0. ([#42941](https://github.com/wazuh/wazuh/pull/42941))
+- Fixed the RBAC filtering of agent queries when the list of allowed or denied agents is very long. ([#42902](https://github.com/wazuh/wazuh/pull/42902))
 
 ### Agent
 
