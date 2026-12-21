@@ -29,6 +29,8 @@ on:
       - "src/init/tests/test_write_logs.sh"
       # wazuh-client.sh (wazuh-control), run against stub daemons.
       - "src/init/wazuh-client.sh"
+      - "src/init/templates/wazuh-agent.service"
+      - ".github/scripts/test_agent_service.sh"
       # test_wazuh_control.sh checks that its start-lock code matches the manager's.
       - "src/init/wazuh-server.sh"
       - "src/init/tests/test_wazuh_control.sh"
@@ -85,6 +87,10 @@ jobs:
       - name: Default log files under bash (inst-functions.sh WriteLogs, add_localfiles.sh)
         if: ${{ !cancelled() }}
         run: bash src/init/tests/test_write_logs.sh
+
+      - name: Verify the Linux agent systemd unit without /usr/bin/env
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/test_agent_service.sh
 
       - name: Daemons left running when one does not start (wazuh-client.sh)
         if: ${{ !cancelled() }}
