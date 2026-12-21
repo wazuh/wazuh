@@ -13,6 +13,11 @@ parser).
 | `wazuh-manager-internal-options.conf` | `/etc/wazuh-manager` | 640 `root:wazuh-manager` | Internal tuning parameters (`key=value`); ships with comments only, the defaults are compiled in, and an existing file is kept |
 | `api.yaml` | `/var/wazuh-manager/api/configuration/` | 660 `root:wazuh-manager` | REST API configuration (see [Server API configuration](../../modules/server-api/configuration.md)). Also installed (660) on a worker, which runs no API but still checks it at every start (`wazuh-manager-apid -t`, error 20), and whose `wazuh-manager-clusterd` reads it when it starts and applies it to the requests the master forwards — for example the `upload_configuration` limits of a `PUT /cluster/{node_id}/configuration` aimed at that node |
 
+A configuration uploaded through the Server API (`PUT /cluster/{node_id}/configuration`) replaces
+`wazuh-manager.conf` in one step, so no reader sees part of it. The API runs as `wazuh-manager` and cannot give
+the new file to `root`: after an upload it is `wazuh-manager:wazuh-manager`, mode unchanged. Every reader goes by
+the group, so nothing else changes.
+
 `wazuh-manager.conf` is **generated, not shipped**: the installer and the packages write it once
 (`src/init/gen_wazuh.sh conf manager <dist> <version>` prints the same document) from the templates in
 `etc/templates/config/generic/` and the `<remote>` block `WriteRemote()` writes, validate it with
@@ -30,8 +35,13 @@ installation are listed in [Installation variables](../../getting-started/instal
 `wazuh-manager-conf dump` prints what is in effect.
 
 The file is parsed as **well-formed XML**: a single `<wazuh_config>` root without attributes, no
-unescaped `&` or `<`, `<!-- -->` comments only (with no `--` inside), at most 1 MiB and 16 levels of
-nesting. An XML declaration (`<?xml …?>`), a processing instruction or a `<!DOCTYPE …>` is accepted and
+unescaped `&` or `<`, `<!-- -->` comments only (with no `--` inside), no text before or after the root
+(white space, comments and a UTF-8 byte order mark are fine), at most 1 MiB and 16 levels of
+nesting. The file must be UTF-8 text: a control character other than tab, line feed and carriage return
+is refused, and so is a UTF-16 file (`a NUL byte is not allowed`). A character reference must name a
+character of the XML character set: `&#0;`, every other control character but tab (`&#9;`), line feed
+(`&#10;`) and carriage return (`&#13;`), a surrogate, `&#xFFFE;`, `&#xFFFF;` and anything above
+`&#x10FFFF;` are refused. An XML declaration (`<?xml …?>`), a processing instruction or a `<!DOCTYPE …>` is accepted and
 ignored without a message; nothing declared in a DOCTYPE is applied, and a reference to an entity it declares
 is refused as a raw `&`. The predefined XML entities (`&amp;`, `&lt;`…) and character references are decoded
 into the values. Values are typed by the schema:
@@ -55,7 +65,9 @@ element is rejected as a duplicate.
     `auth.ssl_manager_cert`/`ssl_manager_key` only; the `indexer.ssl` pair is not paired here — no `.`/`..` segment in
     `remote.https.global_prefix`, distinct listener ports — `remote.legacy.port` counts only when the legacy
     listener is enabled and `auth.port` only while authd's port-1515 listener starts; the Server API port,
-    55000 by default, lives in `api.yaml` and is **not** compared with them) and, unless `--skip-file-checks`, the existence of the
+    55000 by default, lives in `api.yaml` and is **not** compared with them — a `remote.legacy.local_ip` of
+    the address family `remote.legacy.ipv6` selects while the legacy listener is enabled, `0.0.0.0` with
+    `ipv6` meaning every interface) and, unless `--skip-file-checks`, the existence of the
     certificate files the configuration names (`remote.https.certificate`, `key`, `ca`,
     `ca_certificate`, `auth.ssl_agent_ca`, `ssl_manager_cert`, `ssl_manager_key`) and, also unless
     `--skip-file-checks`, that every `indexer.ssl` file (each listed CA, `certificate`, `key`) is named directly in

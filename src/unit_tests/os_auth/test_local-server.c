@@ -364,12 +364,15 @@ static void test_local_add_rejects_a_malformed_explicit_key(void **state) {
     cJSON_Delete(response);
 }
 
-/* A caller-supplied id outside [1, 99999999] -- an explicit agent id has at most eight digits -- or
- * equal to 0, is refused up front with 9020, before any keystore lookup */
+/* A caller-supplied id above AGENT_INSERT_ID_MAX, or equal to 0, is refused up front with 9020,
+ * before any keystore lookup: the seven-digit cap keeps the automatic ids that follow an insertion
+ * within the eight digits agents accept */
 static void test_local_add_rejects_an_out_of_range_or_reserved_id(void **state) {
     (void) state;
     cJSON *response;
-    const char *invalid_ids[] = {"100000000", "2147483647", "2147483648", "4294967296", "0", "000", "abc"};
+    const char *invalid_ids[] = {"10000000", "99999999", "2147483647", "2147483648", "4294967296", "0", "000", "abc"};
+    unsigned int keysize = keys.keysize;
+    int id_counter = keys.id_counter;
     size_t i;
 
     expect_any_always(__wrap__mdebug2, formatted_msg);
@@ -381,6 +384,8 @@ static void test_local_add_rejects_an_out_of_range_or_reserved_id(void **state) 
         assert_string_equal(cJSON_GetObjectItem(response, "message")->valuestring, "Invalid agent ID");
         cJSON_Delete(response);
     }
+    assert_int_equal(keys.keysize, keysize);
+    assert_int_equal(keys.id_counter, id_counter);
 }
 
 static void test_storable_agent_name_accepts_ordinary_names(void **state) {
@@ -742,6 +747,12 @@ static int response_error(cJSON *response) {
     cJSON *error = cJSON_GetObjectItem(response, "error");
     assert_true(cJSON_IsNumber(error));
     return error->valueint;
+}
+
+static const char *response_message(cJSON *response) {
+    cJSON *message = cJSON_GetObjectItem(response, "message");
+    assert_true(cJSON_IsString(message));
+    return message->valuestring;
 }
 
 static const char *data_string(cJSON *response, const char *key) {
@@ -1153,6 +1164,58 @@ static void test_token_create_bounds_the_free_text_it_persists(void **state) {
 
     os_free(description);
     os_free(request);
+    assert_int_equal(etoken_store_count(), before);
+}
+
+static void test_token_create_counts_the_description_in_characters(void **state) {
+    (void)state;
+    EXPECT_LOG_INFO();
+    EXPECT_LOG_WARN();
+    // The API's maxLength counts characters: 256 four-byte characters (1024 bytes) mint, 257 do not.
+    const char *emoji = "\xF0\x9F\x98\x80";
+    char description[(ETOKEN_DESCRIPTION_MAX + 1) * 4 + 1] = "";
+    char arguments[sizeof(description) + 64];
+
+    for (int i = 0; i < ETOKEN_DESCRIPTION_MAX; i++) {
+        strcat(description, emoji);
+    }
+    snprintf(arguments, sizeof(arguments), "{\"address\":\"wazuh-1\",\"description\":\"%s\"}", description);
+    cJSON *response = mint(arguments);
+    const char *id = data_string(response, "id");
+
+    cJSON *list = dispatch("{\"function\":\"token_list\"}");
+    cJSON *token = NULL;
+    const char *stored = NULL;
+    cJSON_ArrayForEach(token, cJSON_GetObjectItem(list, "data")) {
+        if (strcmp(cJSON_GetObjectItem(token, "id")->valuestring, id) == 0) {
+            stored = cJSON_GetStringValue(cJSON_GetObjectItem(token, "description"));
+        }
+    }
+    assert_string_equal(stored, description);
+    cJSON_Delete(list);
+    cJSON_Delete(response);
+
+    int before = etoken_store_count();
+    strcat(description, emoji);
+    char request[sizeof(arguments) + 64];
+    snprintf(request, sizeof(request),
+             "{\"function\":\"token_create\",\"arguments\":{\"address\":\"wazuh-1\",\"description\":\"%s\"}}",
+             description);
+    response = dispatch(request);
+    assert_int_equal(response_error(response), 9025);
+    assert_non_null(strstr(response_message(response), "description is longer than the 256 characters accepted"));
+    cJSON_Delete(response);
+
+    // Stray continuation bytes start no character, but they still cannot outgrow 4 bytes a character.
+    memset(description, 0x80, ETOKEN_DESCRIPTION_MAX * 4 + 1);
+    description[ETOKEN_DESCRIPTION_MAX * 4 + 1] = '\0';
+    snprintf(request, sizeof(request),
+             "{\"function\":\"token_create\",\"arguments\":{\"address\":\"wazuh-1\",\"description\":\"%s\"}}",
+             description);
+    response = dispatch(request);
+    assert_int_equal(response_error(response), 9025);
+    assert_non_null(strstr(response_message(response), "description is longer than"));
+    cJSON_Delete(response);
     assert_int_equal(etoken_store_count(), before);
 }
 
@@ -1578,6 +1641,97 @@ static void test_local_add_stores_a_caller_supplied_id_in_its_canonical_spelling
     cJSON_Delete(response);
 }
 
+/* The highest insertable id is stored as given. It raises the group's shared id counter, so the case
+ * puts the counter back. */
+static void test_local_add_accepts_the_highest_insertable_id(void **state) {
+    (void)state;
+    int id_counter = keys.id_counter;
+    EXPECT_LOG_INFO();
+    EXPECT_LOG_DEBUG2();
+    expect_any(__wrap_OS_IsValidIP, ip_address);
+    expect_any(__wrap_OS_IsValidIP, final_ip);
+    will_return(__wrap_OS_IsValidIP, -1);
+    expect_string(__wrap_manager_task_agent_status, agent_id, "9999999");
+    will_return(__wrap_manager_task_agent_status, MANAGER_TASK_STATUS_NONE);
+
+    cJSON *response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"cap-agent\",\"ip\":\"any\",\"id\":\"9999999\"}}");
+    assert_int_equal(response_error(response), 0);
+    assert_string_equal(data_string(response, "id"), "9999999");
+    cJSON_Delete(response);
+    assert_true(OS_IsAllowedID(&keys, "9999999") >= 0);
+
+    keys.id_counter = id_counter;
+}
+
+/* An exhausted id counter is not the operator's max_agents: it answers 9033, not 9013. */
+static void test_local_add_reports_an_exhausted_id_counter_as_9033(void **state) {
+    (void)state;
+    unsigned int keysize = keys.keysize;
+    int id_counter = keys.id_counter;
+    keys.id_counter = AGENT_ID_MAX;
+    EXPECT_LOG_DEBUG2();
+    expect_string(__wrap__merror, formatted_msg,
+                  "Unable to add agent: full-agent. No automatic agent ID is left (the last one is 99999999).");
+
+    cJSON *response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"full-agent\",\"ip\":\"any\"}}");
+    assert_int_equal(response_error(response), 9033);
+    assert_string_equal(cJSON_GetObjectItem(response, "message")->valuestring, "No agent ID left");
+    cJSON_Delete(response);
+    assert_int_equal(keys.keysize, keysize);
+    assert_int_equal(keys.id_counter, AGENT_ID_MAX);
+
+    keys.id_counter = id_counter;
+}
+
+/* An agent whose client.keys line was left out for its address is still registered: its id and its name
+ * stay taken, and it is deleted like any other, the removal queued with what its line says. */
+static void test_a_skipped_agent_keeps_its_id_and_name_and_can_be_deleted(void **state) {
+    (void)state;
+    EXPECT_LOG_INFO();
+    EXPECT_LOG_DEBUG1();
+    EXPECT_LOG_DEBUG2();
+    EXPECT_LOG_WARN();
+
+    free_keynode_queue(&queue_remove);
+    remove_tail = &queue_remove;
+
+    // An id no earlier test of the group was given: the agent is only in the skipped line
+    assert_int_equal(OS_IsAllowedID(&keys, "88888"), -1);
+
+    os_realloc(keys.removed_keys, (keys.removed_keys_size + 1) * sizeof(char *), keys.removed_keys);
+    os_strdup("88888 skipped-agent 300.1.1.1 2b7e151628aed2a6abf7158809cf4f3c2b7e151628aed2a6abf7158809cf4f3c",
+              keys.removed_keys[keys.removed_keys_size]);
+    keys.removed_keys_size++;
+
+    expect_string(__wrap_manager_task_agent_status, agent_id, "88888");
+    will_return(__wrap_manager_task_agent_status, MANAGER_TASK_STATUS_NONE);
+    cJSON *response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"other-agent\",\"ip\":\"any\",\"id\":\"88888\"}}");
+    assert_int_equal(response_error(response), 9012);
+    cJSON_Delete(response);
+
+    response = dispatch("{\"function\":\"add\",\"arguments\":{\"name\":\"skipped-agent\",\"ip\":\"any\"}}");
+    assert_int_equal(response_error(response), 9008);
+    cJSON_Delete(response);
+    assert_int_equal(OS_IsSkippedKey(&keys, "88888", "skipped-agent"), 1);
+    assert_null(queue_remove);
+
+    response = dispatch("{\"function\":\"remove\",\"arguments\":{\"id\":\"88888\",\"purge\":true}}");
+    assert_int_equal(response_error(response), 0);
+    cJSON_Delete(response);
+    assert_int_equal(OS_IsSkippedKey(&keys, "88888", NULL), 0);
+    assert_non_null(queue_remove);
+    assert_string_equal(queue_remove->id, "88888");
+    assert_string_equal(queue_remove->name, "skipped-agent");
+    assert_string_equal(queue_remove->ip, "300.1.1.1");
+
+    response = dispatch("{\"function\":\"remove\",\"arguments\":{\"id\":\"88888\",\"purge\":true}}");
+    assert_int_equal(response_error(response), 9011);
+    cJSON_Delete(response);
+
+    free_keynode_queue(&queue_remove);
+    remove_tail = &queue_remove;
+}
+
 static void test_local_add_returns_and_queues_a_reenroll_secret(void **state) {
     (void)state;
     EXPECT_LOG_INFO();
@@ -1973,11 +2127,82 @@ static void test_reenroll_unknown_agent_9026(void **state) {
     (void)state;
     EXPECT_LOG_DEBUG1();
     EXPECT_LOG_DEBUG2();
-    // No row at all: nothing to verify against, and the bearer is never looked at.
+    // No row at all: wazuh-db answers the query with an empty array. Nothing to verify against, and the
+    // bearer is never looked at.
     expect_value(__wrap_wdb_get_agent_info, id, 999);
-    will_return(__wrap_wdb_get_agent_info, NULL);
+    will_return(__wrap_wdb_get_agent_info, cJSON_CreateArray());
     cJSON *response = reenroll("999", "ghost-agent");
     assert_int_equal(response_error(response), 9026);
+    cJSON_Delete(response);
+}
+
+static void test_reenroll_wdb_error_9001(void **state) {
+    (void)state;
+    EXPECT_LOG_INFO();
+    EXPECT_LOG_DEBUG2();
+    char id[16];
+    char old_key[128];
+    char expected_log[OS_SIZE_256];
+    add_agent("wdb-error-agent", id, sizeof(id), old_key, sizeof(old_key));
+
+    // The query fails (wazuh-db answered an error or could not be reached): a failure of this manager, not a
+    // verdict on the agent. 9026 would make the agent discard a valid secret; 9001 lets it retry with it, and
+    // the bearer is never looked at.
+    snprintf(expected_log, sizeof(expected_log),
+             "Re-enrollment of agent '%s' failed: its record could not be read from wazuh-db. Nothing was "
+             "rotated; the agent keeps its credentials and may retry.", id);
+    expect_string(__wrap__merror, formatted_msg, expected_log);
+    expect_value(__wrap_wdb_get_agent_info, id, atoi(id));
+    will_return(__wrap_wdb_get_agent_info, NULL);
+
+    cJSON *failed = reenroll(id, "wdb-error-agent");
+    assert_int_equal(response_error(failed), 9001);
+    assert_string_equal(response_message(failed), "Internal error");
+    cJSON_Delete(failed);
+
+    // Nothing rotated: the keystore entry still holds the key the agent already has, and no rotation was
+    // queued behind the agent's enrollment.
+    int index = OS_IsAllowedID(&keys, id);
+    assert_true(index >= 0);
+    assert_string_equal(keys.keyentries[index]->raw_key, old_key);
+    struct keynode *node = find_node(queue_insert, id);
+    assert_non_null(node);
+    assert_string_equal(node->raw_key, old_key);
+    assert_null(find_node(node->next, id));
+
+    // And the reservation was released: once wazuh-db answers again, the same secret
+    // re-enrolls at once instead of meeting 9030.
+    expect_value(__wrap_wdb_get_agent_info, id, atoi(id));
+    will_return(__wrap_wdb_get_agent_info, agent_row(atoi(id), REENROLL_SECRET));
+    expect_verify(id, REENROLL_SECRET, W_REENROLL_OK);
+    expect_any(__wrap_OS_IsValidIP, ip_address);
+    expect_any(__wrap_OS_IsValidIP, final_ip);
+    will_return(__wrap_OS_IsValidIP, -1);
+
+    cJSON *accepted = reenroll(id, "wdb-error-agent");
+    assert_int_equal(response_error(accepted), 0);
+    cJSON_Delete(accepted);
+}
+
+static void test_reenroll_wdb_error_during_shutdown_logs_debug(void **state) {
+    (void)state;
+    EXPECT_LOG_DEBUG2();
+    char expected_log[OS_SIZE_256];
+
+    // The same failure while the daemon stops is wazuh-db closing under the request, as wdbc_fail() treats the
+    // read itself: debug, not error. The answer does not change.
+    snprintf(expected_log, sizeof(expected_log),
+             "Re-enrollment of agent '%s' failed: its record could not be read from wazuh-db. Nothing was "
+             "rotated; the agent keeps its credentials and may retry.", "043");
+    expect_string(__wrap__mdebug1, formatted_msg, expected_log);
+    expect_value(__wrap_wdb_get_agent_info, id, 43);
+    will_return(__wrap_wdb_get_agent_info, NULL);
+
+    w_shutdown_requested_set(true);
+    cJSON *response = reenroll("043", "stopping-agent");
+    w_shutdown_requested_set(false);
+    assert_int_equal(response_error(response), 9001);
+    assert_string_equal(response_message(response), "Internal error");
     cJSON_Delete(response);
 }
 
@@ -1990,6 +2215,35 @@ static void test_reenroll_without_secret_9026(void **state) {
     expect_value(__wrap_wdb_get_agent_info, id, 42);
     will_return(__wrap_wdb_get_agent_info, agent_row(42, NULL));
     cJSON *response = reenroll("042", "legacy-agent");
+    assert_int_equal(response_error(response), 9026);
+    cJSON_Delete(response);
+}
+
+static void test_reenroll_with_invalid_stored_secret_9026(void **state) {
+    (void)state;
+    EXPECT_LOG_DEBUG1();
+    EXPECT_LOG_DEBUG2();
+    // A row whose reenroll_secret is not a usable secret answers like a row without one, and the bearer is
+    // never verified against it (no w_reenroll_verify() expectation is set).
+    const char *const invalid[] = {
+        "",
+        "abc123",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        expect_value(__wrap_wdb_get_agent_info, id, 44);
+        will_return(__wrap_wdb_get_agent_info, agent_row(44, invalid[i]));
+        cJSON *response = reenroll("044", "bad-secret-agent");
+        assert_int_equal(response_error(response), 9026);
+        cJSON_Delete(response);
+    }
+
+    // Not a string at all.
+    cJSON *rows = agent_row(44, NULL);
+    cJSON_AddNumberToObject(rows->child, "reenroll_secret", 12345);
+    expect_value(__wrap_wdb_get_agent_info, id, 44);
+    will_return(__wrap_wdb_get_agent_info, rows);
+    cJSON *response = reenroll("044", "bad-secret-agent");
     assert_int_equal(response_error(response), 9026);
     cJSON_Delete(response);
 }
@@ -3318,6 +3572,7 @@ int main(void) {
         cmocka_unit_test(test_token_create_refuses_a_description_that_could_forge_a_log_line),
         cmocka_unit_test(test_token_create_refuses_an_address_that_could_forge_a_log_line),
         cmocka_unit_test(test_token_create_bounds_the_free_text_it_persists),
+        cmocka_unit_test(test_token_create_counts_the_description_in_characters),
         cmocka_unit_test(test_token_verbs_on_worker_9015),
         cmocka_unit_test(test_token_list_and_revoke),
         cmocka_unit_test(test_token_purge_removes_and_reports),
@@ -3343,7 +3598,10 @@ int main(void) {
         cmocka_unit_test(test_local_add_refuses_a_negated_ip),
         cmocka_unit_test(test_add_on_worker_refuses_a_negated_ip),
         cmocka_unit_test(test_reenroll_unknown_agent_9026),
+        cmocka_unit_test(test_reenroll_wdb_error_9001),
+        cmocka_unit_test(test_reenroll_wdb_error_during_shutdown_logs_debug),
         cmocka_unit_test(test_reenroll_without_secret_9026),
+        cmocka_unit_test(test_reenroll_with_invalid_stored_secret_9026),
         cmocka_unit_test(test_reenroll_invalid_bearer_9027),
         cmocka_unit_test(test_reenroll_stale_9028),
         cmocka_unit_test(test_reenroll_rotates_key_and_secret_keeping_the_id),
@@ -3380,6 +3638,9 @@ int main(void) {
         cmocka_unit_test(test_worker_adds_the_tolerance_only_when_there_is_a_deadline),
         cmocka_unit_test(test_reenroll_on_worker_forwards_kid_and_bearer),
         cmocka_unit_test(test_local_dispatch_unknown_function_is_9003),
+        cmocka_unit_test(test_local_add_accepts_the_highest_insertable_id),
+        cmocka_unit_test(test_local_add_reports_an_exhausted_id_counter_as_9033),
+        cmocka_unit_test(test_a_skipped_agent_keeps_its_id_and_name_and_can_be_deleted),
     };
     int failed = cmocka_run_group_tests(tests, NULL, NULL);
     failed += cmocka_run_group_tests(token_tests, setup_token_env, teardown_token_env);

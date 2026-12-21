@@ -135,6 +135,15 @@ httpsrv::RouteHandler pushEvent(const std::shared_ptr<::router::IRouterAPI>& orc
                 throw agentcache::IdentityError {
                     fmt::format(protocol::PARSER_ERROR_MSG, "X-Wazuh-Agent-Id must be canonical")};
             }
+            // Only a producer that keeps an agent registry sends it; whoever authors the header itself does not.
+            const auto registryCount = req.headerCount("X-Wazuh-Agent-Metadata");
+            if (registryCount > 1)
+            {
+                throw agentcache::IdentityError {
+                    fmt::format(protocol::PARSER_ERROR_MSG, "Expected at most one X-Wazuh-Agent-Metadata header")};
+            }
+            const auto registryMetadata =
+                registryCount == 1 ? req.header("X-Wazuh-Agent-Metadata") : std::optional<std::string_view> {};
             protocol::EventHook enqueueHook =
                 [orchestratorRef, eventsReceivedCounter](router::IngestEvent&& ingestEvent)
             {
@@ -142,8 +151,13 @@ httpsrv::RouteHandler pushEvent(const std::shared_ptr<::router::IRouterAPI>& orc
                 orchestratorRef->postEvent(std::move(ingestEvent));
             };
 
-            const auto stats = protocol::parseNDJson(
-                req.body, agentId, enqueueHook, agentMetadataCache, protocol::defaultReceptionStamp(), batchLimits);
+            const auto stats = protocol::parseNDJson(req.body,
+                                                     agentId,
+                                                     enqueueHook,
+                                                     agentMetadataCache,
+                                                     protocol::defaultReceptionStamp(),
+                                                     batchLimits,
+                                                     registryMetadata);
 
             // The rest of the batch was queued, so the answer stays 200: the events over the limit are counted
             // always and reported at most once per window.

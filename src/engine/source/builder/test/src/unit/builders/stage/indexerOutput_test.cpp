@@ -70,6 +70,8 @@ INSTANTIATE_TEST_SUITE_P(
                getIndexerOutputBuilder(getMockIndexerConnector()),
                FAILURE()),
         StageT(R"({"index": "wazuh-events-v5-${}${"})", getIndexerOutputBuilder(getMockIndexerConnector()), FAILURE()),
+        // Prefix without a name
+        StageT(R"({"index": "wazuh-events-v5-"})", getIndexerOutputBuilder(getMockIndexerConnector()), FAILURE()),
         // Valid string
         StageT(R"({"index": "wazuh-events-v5-applications"})",
                getIndexerOutputBuilder(getMockIndexerConnector()),
@@ -199,10 +201,10 @@ TEST_F(IndexerOutputOperationTest, long_index_name_validation_is_linear)
     auto iConnector = std::shared_ptr<wiconnector::IWIndexerConnector>(&mockConnector, [](auto*) {});
     auto builder = getIndexerOutputBuilder(iConnector);
 
-    json::Json validName;
-    validName.setString("wazuh-events-v5-" + std::string(1'000'000, 'a'), "/index");
-    EXPECT_CALL(*(mocks->ctx), isTestMode());
-    EXPECT_NO_THROW(builder(validName, this->mocks->ctx));
+    // Well formed, refused for its length
+    json::Json tooLongName;
+    tooLongName.setString("wazuh-events-v5-" + std::string(1'000'000, 'a'), "/index");
+    EXPECT_THROW(builder(tooLongName, this->mocks->ctx), std::runtime_error);
 
     json::Json validPlaceholder;
     validPlaceholder.setString("wazuh-events-v5-${" + std::string(1'000'000, 'a') + "}", "/index");
@@ -579,6 +581,64 @@ TEST_F(IndexerOutputOperationTest, too_long_index_name_fails_with_trace)
     EXPECT_EQ(result.trace(),
               "write.output(wazuh-indexer/wazuh-events-v5-${wazuh.name}) -> Index name '" + tooLongName
                   + "' exceeds 255 characters limit");
+}
+
+// What the name holds outside its placeholders is in the name of every event, so it is checked when building
+TEST_F(IndexerOutputOperationTest, too_long_fixed_index_name_fails_to_build)
+{
+    auto iConnector = std::shared_ptr<wiconnector::IWIndexerConnector>(&mockConnector, [](auto*) {});
+    auto builder = getIndexerOutputBuilder(iConnector);
+    const auto build = [&](const std::string& indexName)
+    {
+        json::Json definition;
+        definition.setString(indexName, "/index");
+        return builder(definition, this->mocks->ctx);
+    };
+
+    // 16 (prefix) + 239 = 255 characters: builds, with or without a placeholder
+    const std::string longest(239, 'a');
+    EXPECT_CALL(*(mocks->ctx), isTestMode()).Times(2);
+    EXPECT_NO_THROW(build("wazuh-events-v5-" + longest));
+    EXPECT_NO_THROW(build("wazuh-events-v5-" + longest + "${wazuh.name}"));
+
+    // 256 characters: refused, and the message carries the length instead of the name
+    try
+    {
+        build("wazuh-events-v5-" + longest + "b");
+        FAIL() << "A 256 character index name built";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_STREQ(e.what(),
+                     "Stage 'wazuh-indexer' expects an index name of at most 255 characters but got 256 characters "
+                     "outside placeholders");
+    }
+
+    // The placeholders do not count, what surrounds them does
+    EXPECT_THROW(build("wazuh-events-v5-" + longest + "${wazuh.name}b"), std::runtime_error);
+    EXPECT_THROW(build("wazuh-events-v5-${wazuh.a}" + std::string(120, 'a') + "${wazuh.b}" + std::string(120, 'b')),
+                 std::runtime_error);
+}
+
+TEST_F(IndexerOutputOperationTest, index_prefix_without_name_fails_to_build)
+{
+    auto iConnector = std::shared_ptr<wiconnector::IWIndexerConnector>(&mockConnector, [](auto*) {});
+    auto builder = getIndexerOutputBuilder(iConnector);
+
+    try
+    {
+        builder(json::Json(R"({"index": "wazuh-events-v5-"})"), this->mocks->ctx);
+        FAIL() << "The bare index prefix built";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_STREQ(e.what(),
+                     "Stage 'wazuh-indexer' expects a name after the 'wazuh-events-v5-' prefix of the index name");
+    }
+
+    // A placeholder is a name
+    EXPECT_CALL(*(mocks->ctx), isTestMode());
+    EXPECT_NO_THROW(builder(json::Json(R"({"index": "wazuh-events-v5-${wazuh.name}"})"), this->mocks->ctx));
 }
 
 // Outside test mode the failure carries no trace and nothing throws, however many events fail

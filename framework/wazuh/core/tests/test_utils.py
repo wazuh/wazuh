@@ -397,7 +397,17 @@ def test_sort_array_error(array, sort_by, order, expected_exception):
     ([4005, 4006, 4019, 36], None, False, None, [4019, 4006, 4005, 36]),
     (mock_array, mock_sort_by, True, mock_sort_by, mock_array_order_by_mac),
     (mock_array_class, ['name'], False, ['name'], mock_array_class),
-    (mock_array_missing_key, ['description'], False, ['description'], mock_array_missing_key)
+    (mock_array_missing_key, ['description'], False, ['description'],
+     [mock_array_missing_key[2], mock_array_missing_key[0], mock_array_missing_key[1]]),
+    ([{'d': 'bbb'}, {'d': 'AAA'}, {'d': 'ccc'}], ['d'], True, None, [{'d': 'AAA'}, {'d': 'bbb'}, {'d': 'ccc'}]),
+    ([{'d': 'bbb'}, {'d': None}, {'d': 'aaa'}], ['d'], True, None, [{'d': 'aaa'}, {'d': 'bbb'}, {'d': None}]),
+    ([{'d': 'bbb'}, {'d': None}, {'d': 'aaa'}], ['d'], False, None, [{'d': None}, {'d': 'bbb'}, {'d': 'aaa'}]),
+    ([{'d': 'bbb'}, {}, {'d': 'aaa'}], ['d'], True, ['d'], [{'d': 'aaa'}, {'d': 'bbb'}, {}]),
+    ([{'d': 'bbb'}, {}, {'d': 'aaa'}], ['d'], False, ['d'], [{}, {'d': 'bbb'}, {'d': 'aaa'}]),
+    ([{'a': 'y', 'b': '1'}, {'a': 'x', 'b': None}, {'a': 'x', 'b': '2'}], ['a', 'b'], True, None,
+     [{'a': 'x', 'b': '2'}, {'a': 'y', 'b': '1'}, {'a': 'x', 'b': None}]),
+    ([{'a': 'y', 'b': '1'}, {'a': 'x', 'b': None}, {'a': 'x', 'b': '2'}], ['a', 'b'], False, None,
+     [{'a': 'x', 'b': None}, {'a': 'y', 'b': '1'}, {'a': 'x', 'b': '2'}])
 ])
 def test_sort_array(array, sort_by, order, allowed_sort_field, output):
     """Test sort_array function.
@@ -409,6 +419,10 @@ def test_sort_array(array, sort_by, order, allowed_sort_field, output):
         * Sorted list with dict, sorted by one nester parameter
         * Sorted list with dict, sorted by different parameter
         * Sorted list with class
+        * Sorted list with dict where the sort field is None on some items
+        * Sorted list with dict, every item with a value
+        * Sorted list with dict where the sort field is None or missing on some items, ascending and descending
+        * Sorted list with dict by two fields, one of them None on some items
     """
     assert utils.sort_array(array, sort_by, order, allowed_sort_field) == output
 
@@ -1441,7 +1455,7 @@ def test_WazuhDBQuery_parse_filters(mock_query, mock_filter, mock_socket_conn, m
     ('status', 'field', {'value': 'active', 'operator': 'LIKE', 'field': 'status$0'}),
     ('date1', None, {'value': '1', 'operator': None}),
     ('os.name', 'field', {'value': '2019-07-16 09:21:56', 'operator': 'LIKE', 'field': 'status$0'}),
-    ('os.name', None, {'value': None, 'operator': 'LIKE', 'field': 'status$0'}),
+    ('os.name', None, {'value': None, 'operator': '=', 'field': 'status$0'}),
     ('os.name', 'field', {'value': '2019-07-16 09:21:56', 'operator': 'LIKE', 'field': 'status$0'})
 ])
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
@@ -1462,6 +1476,45 @@ def test_WazuhDBQuery_protected_process_filter(mock_date, mock_status, mock_sock
     mock_conn_db.assert_called_once_with()
     if field_name in ['date1', 'date2']:
         mock_date.assert_any_call(q_filter, field_name)
+
+
+@pytest.mark.parametrize('field_name, operator, expected', [
+    ('os.name', '=', 'os_name IS null'),
+    ('os.name', '!=', 'os_name IS NOT null'),
+    # A date field holds no value either: the date branch, which reads the value as text, is not taken
+    ('date1', '=', 'date_add IS null'),
+    ('date1', '!=', 'date_add IS NOT null'),
+])
+@patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_protected_process_filter_null(mock_socket_conn, mock_conn_db, field_name, operator, expected):
+    """`null` is "no value" for any field: `=` is IS null, `!=` is IS NOT null, and nothing is bound."""
+    query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None, search=None, select=None,
+                               fields={'os.name': 'os_name', 'date1': 'date_add'}, default_sort_field=None,
+                               query=None, backend=utils.WazuhDBBackend(query_format='global'), count=5,
+                               get_data=None, date_fields=['date1'])
+    query.query = ''
+
+    query._process_filter(field_name, 'field', {'value': None, 'operator': operator, 'field': f'{field_name}$0'})
+
+    assert query.query == expected
+    assert query.request == {}
+
+
+@pytest.mark.parametrize('operator, used', [('<', '<'), ('>', '>'), ('LIKE', '~')])
+@patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_protected_process_filter_null_refuses_other_operators(mock_socket_conn, mock_conn_db,
+                                                                             operator, used):
+    """An order or a substring of "no value" has no meaning: 1409, naming the operator as the caller wrote it."""
+    query = utils.WazuhDBQuery(offset=0, limit=1, table='agent', sort=None, search=None, select=None,
+                               fields={'os.name': 'os_name', 'date1': 'date_add'}, default_sort_field=None,
+                               query=None, backend=utils.WazuhDBBackend(query_format='global'), count=5,
+                               get_data=None, date_fields=['date1'])
+
+    for field_name in ('os.name', 'date1'):
+        with pytest.raises(exception.WazuhError, match=f'.* 1409 .*Used operator: {used}'):
+            query._process_filter(field_name, 'field', {'value': None, 'operator': operator, 'field': 'x$0'})
 
 
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')

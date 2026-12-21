@@ -104,7 +104,9 @@ TEST(FullSessionValidatorTest, AnotherAgentsIdIs403)
     const auto body = invsync::test::buildSyncDataSession(SessionSpec {}, {invsync::test::ValueSpec {}});
 
     // agent "001" claimed, authenticated as "002" -> spoofing.
-    EXPECT_EQ(403, failureOf(validateFullSession(body, "002", CLUSTER)).status);
+    const auto failure = failureOf(validateFullSession(body, "002", CLUSTER));
+    EXPECT_EQ(403, failure.status);
+    EXPECT_TRUE(failure.detail.empty());
     EXPECT_TRUE(std::holds_alternative<ValidatedSession>(validateFullSession(body, "001", CLUSTER)));
 }
 
@@ -177,7 +179,10 @@ TEST(FullSessionValidatorTest, ANonCanonicalAuthenticatedHeaderIs400)
 TEST(FullSessionValidatorTest, ClusterMismatchIs403AndMissingClusterIs400)
 {
     const auto body = invsync::test::buildSyncDataSession(SessionSpec {}, {invsync::test::ValueSpec {}});
-    EXPECT_EQ(403, failureOf(validateFullSession(body, "001", "another-cluster")).status);
+    const auto failure = failureOf(validateFullSession(body, "001", "another-cluster"));
+    EXPECT_EQ(403, failure.status);
+    EXPECT_EQ("identity mismatch", failure.reason);
+    EXPECT_EQ(CLUSTER, failure.detail);
 
     SessionSpec spec;
     spec.clusterName.clear();
@@ -245,6 +250,42 @@ TEST(FullSessionValidatorTest, TheModeXPayloadMatrixIsEnforced)
         spec.mode = fb::Mode_ModuleDelta; // data modes need a payload
         EXPECT_EQ(400, failureOf(validateFullSession(invsync::test::buildBareSession(spec), "001", CLUSTER)).status);
     }
+}
+
+TEST(FullSessionValidatorTest, AnOptionOutsideTheEnumIs400LikeAModeOutsideIt)
+{
+    namespace fb = invsync::schema::fb;
+
+    for (const auto option : {fb::Option_Sync, fb::Option_VDFirst, fb::Option_VDSync})
+    {
+        SessionSpec spec;
+        spec.option = option;
+        const auto valid = invsync::test::buildSyncDataSession(spec, {invsync::test::ValueSpec {}});
+        EXPECT_TRUE(std::holds_alternative<ValidatedSession>(validateFullSession(valid, "001", CLUSTER)))
+            << "option " << static_cast<int>(option);
+    }
+
+    for (const int raw : {static_cast<int>(fb::Option_MAX) + 1, 127, -1})
+    {
+        SessionSpec spec;
+        spec.option = static_cast<fb::Option>(raw);
+        const auto failure = failureOf(validateFullSession(
+            invsync::test::buildSyncDataSession(spec, {invsync::test::ValueSpec {}}), "001", CLUSTER));
+        EXPECT_EQ(400, failure.status) << "option " << raw;
+        EXPECT_EQ("Invalid option", failure.reason);
+
+        // The same answer whatever the payload: the option is a Start field.
+        SessionSpec metadata;
+        metadata.mode = fb::Mode_MetadataDelta;
+        metadata.option = static_cast<fb::Option>(raw);
+        EXPECT_EQ(400, failureOf(validateFullSession(invsync::test::buildBareSession(metadata), "001", CLUSTER)).status)
+            << "option " << raw;
+    }
+
+    // The neighbouring refusal, for the symmetry this test is named after.
+    SessionSpec badMode;
+    badMode.mode = static_cast<fb::Mode>(static_cast<int>(fb::Mode_MAX) + 1);
+    EXPECT_EQ(400, failureOf(validateFullSession(invsync::test::buildBareSession(badMode), "001", CLUSTER)).status);
 }
 
 TEST(FullSessionValidatorTest, SyncDataWithoutValuesIs400EvenWithContexts)

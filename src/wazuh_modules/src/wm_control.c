@@ -21,10 +21,15 @@
 #include <poll.h>
 #include <stdint.h>
 #include <sys/wait.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #define MANAGER_SERVICE_CONTROL_BIN "bin/wazuh-manager-service-control"
 #define MANAGER_SERVICE_CONTROL_STATUS_FD 3
 #define MANAGER_SERVICE_CONTROL_TIMEOUT_MS 5000
+#define MANAGER_SERVICE_CONTROL_REQUEST "var/service-control/"
+#define MANAGER_SERVICE_CONTROL_PATH_UNIT "wazuh-manager-service-control-%s.path"
 /* The control socket serves one client at a time: a client that connects and sends nothing must not
  * hold it (and every restart or reload behind it) for longer than this. */
 #define WM_CONTROL_RECV_TIMEOUT_S 3
@@ -208,6 +213,25 @@ const char *wm_control_find_config_failure(void) {
 }
 #endif
 
+#if !defined(CLIENT) && defined(__linux__)
+/* The path units are enabled on their own and watch whether wazuh-manager.service is active or not, but one may
+ * have been stopped or disabled: a request nobody watches would be answered as accepted and never run. */
+static bool wm_control_request_watched(const char *action) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "systemctl is-active " MANAGER_SERVICE_CONTROL_PATH_UNIT " 2>/dev/null", action);
+
+    FILE *fp = popen(cmd, "r");
+    if (!fp) {
+        return false;
+    }
+    char state[32];
+    const bool active = fgets(state, sizeof(state), fp) && strcmp(state, "active\n") == 0;
+    pclose(fp);
+
+    return active;
+}
+#endif
+
 size_t wm_control_execute_action(const char *action, const char *service, char **output) {
 #ifdef __APPLE__
     /* On macOS, do not run wazuh-control directly from here. Forking it from
@@ -263,6 +287,43 @@ size_t wm_control_execute_action(const char *action, const char *service, char *
 #else
 #if !defined(CLIENT) && defined(__linux__)
     (void)service;
+    /* Under NoNewPrivileges (wazuh-manager.service) the set-user-ID helper cannot gain root, and wherever the
+     * path units are installed it has no set-user-ID bit: a path unit runs it as root once the request exists.
+     * That holds for a daemon started by hand outside the unit too: the helper brings such daemons into it. */
+    struct stat helper;
+    if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) == 1 ||
+        (stat(MANAGER_SERVICE_CONTROL_BIN, &helper) == 0 && !(helper.st_mode & S_ISUID))) {
+        char request[sizeof(MANAGER_SERVICE_CONTROL_REQUEST) + 16];
+        snprintf(request, sizeof(request), MANAGER_SERVICE_CONTROL_REQUEST "%s", action);
+
+        if (!wm_control_request_watched(action)) {
+            mterror(WM_CONTROL_LOGTAG, "Cannot request '%s' from systemd: unit '" MANAGER_SERVICE_CONTROL_PATH_UNIT
+                    "' is not active (start it with systemctl)", action, action);
+            os_strdup("err Service control request unit not active", *output);
+            return strlen(*output);
+        }
+
+        /* O_NONBLOCK: a FIFO in its place fails (ENXIO) instead of blocking this thread. */
+        const int fd = open(request, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0660);
+        if (fd < 0) {
+            mterror(WM_CONTROL_LOGTAG, "Cannot create service control request '%s': %s (%d)", request, strerror(errno), errno);
+            os_strdup("err Cannot write service control request", *output);
+            return strlen(*output);
+        }
+        struct stat info;
+        const bool regular = fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
+        close(fd);
+        if (!regular) {
+            mterror(WM_CONTROL_LOGTAG, "Service control request '%s' is not a regular file", request);
+            os_strdup("err Cannot write service control request", *output);
+            return strlen(*output);
+        }
+
+        mtinfo(WM_CONTROL_LOGTAG, "Requested '%s' from systemd (request '%s')", action, request);
+        os_strdup("ok accepted", *output);
+        return strlen(*output);
+    }
+
     int status_pipe[2];
     if (pipe(status_pipe) < 0) {
         mterror(WM_CONTROL_LOGTAG, "Cannot create service control status pipe for %s: %s (%d)", action, strerror(errno), errno);
@@ -425,7 +486,9 @@ const char *wm_control_log_input(const char *input, char *dst, size_t dst_size) 
 size_t wm_control_dispatch(char *command, char **output) {
     char safe_command[WM_CONTROL_LOG_INPUT_SIZE];
     char *args = strchr(command, ' ');
-    if (args) {
+    /* A message that starts with a space has no command for the rest to be the arguments of: it is an
+     * unknown command, logged whole. */
+    if (args && args != command) {
         *args = '\0';
 #ifndef CLIENT
         mtwarn(WM_CONTROL_LOGTAG, "Unexpected arguments for command: '%s'",
@@ -552,6 +615,15 @@ static void *process_control() {
             mterror(WM_CONTROL_LOGTAG, "Received message > %i", MAX_DYN_STR);
             break;
         default:
+            /* The command is the whole message. A NUL byte inside it would end the comparison there, and
+             * "restart\0<anything>" would run as "restart". */
+            if (memchr(buffer, '\0', (size_t)length) != NULL) {
+                char safe_command[WM_CONTROL_LOG_INPUT_SIZE];
+                mterror(WM_CONTROL_LOGTAG, "Unknown command: '%s' followed by a NUL byte",
+                        wm_control_log_input(buffer, safe_command, sizeof(safe_command)));
+                OS_SendUnix(peer, "Err", 0);
+                break;
+            }
             wm_control_dispatch(buffer, &response);
             if (response) {
                 OS_SendUnix(peer, response, 0);

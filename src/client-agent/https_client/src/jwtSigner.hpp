@@ -45,6 +45,12 @@ class JwtSigner final : public ISigner
     private:
         mutable std::mutex m_agentIdMutex;
         std::string m_agentId;
+        /// The `agent-instance` header line: 8 random bytes drawn once per process and kept
+        /// only in memory, so a cloned endpoint never starts with its source's value. The
+        /// manager uses it to tell two running agents that share a key from one agent that
+        /// restarted. A header, not a claim: a 5.0.0 manager rejects a token with a member
+        /// it does not know. Empty (header not sent) if the CSPRNG failed.
+        const std::string m_instanceHeader;
         const IKeyProvider& m_keyProvider;
 };
 

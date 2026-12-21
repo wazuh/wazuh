@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cctype>
 #include <functional>
+#include <initializer_list>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -14,6 +15,7 @@
 #include <base/json.hpp>
 #include <base/name.hpp>
 #include <base/utils/generator.hpp>
+#include <base/utils/stringUtils.hpp>
 
 namespace
 {
@@ -87,8 +89,74 @@ inline void findDuplicateOrInvalidUUID(const std::vector<std::string>& uuids, co
     }
 }
 
-inline json::Json adaptDecoder(const json::Json& document)
+/**
+ * @brief Refuses the keys an asset, or one of its blocks, does not take.
+ *
+ * The adapters copy only the keys they know, so a key they do not know would be dropped without a word and
+ * the asset stored would do less than the one that was written (a filter with a normalize stage, a
+ * misspelt stage name). A value that is not an object is left to the caller's own checks.
+ *
+ * @param object Asset document or block to check
+ * @param what How the error names it (e.g. "Filter document")
+ * @param allowed Keys it takes
+ * @param allowParse Whether it also takes a `parse|<field>` key
+ * @throw std::runtime_error naming the first key that is not taken and the ones that are
+ */
+inline void refuseUnsupportedKeys(const json::Json& object,
+                                  std::string_view what,
+                                  std::initializer_list<std::string_view> allowed,
+                                  bool allowParse = false)
 {
+    const auto members = object.getObject();
+    if (!members.has_value())
+    {
+        return;
+    }
+
+    for (const auto& [key, value] : *members)
+    {
+        if (std::find(allowed.begin(), allowed.end(), std::string_view {key}) != allowed.end())
+        {
+            continue;
+        }
+        if (allowParse && key.find("parse|") == 0)
+        {
+            continue;
+        }
+
+        std::string supported;
+        for (const auto& name : allowed)
+        {
+            supported += supported.empty() ? "" : ", ";
+            supported += name;
+        }
+        if (allowParse)
+        {
+            supported += ", parse|<field>";
+        }
+        // The key is the caller's text: a long one is cut in the message
+        throw std::runtime_error(fmt::format("{} has the unsupported key '{}' (supported: {})",
+                                             what,
+                                             base::utils::string::truncateForMessage(key),
+                                             supported));
+    }
+}
+
+/**
+ * @param strictKeys Refuse the keys a decoder does not take, at the top level and in a normalize block.
+ *        Content that comes from the indexer (a synchronized space, a forced import) passes false and has
+ *        them dropped, as before.
+ */
+inline json::Json adaptDecoder(const json::Json& document, bool strictKeys = true)
+{
+    if (strictKeys)
+    {
+        refuseUnsupportedKeys(document,
+                              "Decoder document",
+                              {"name", "id", "enabled", "metadata", "parents", "definitions", "check", "normalize"},
+                              /*allowParse:*/ true);
+    }
+
     json::Json result;
     result.setObject();
 
@@ -177,6 +245,11 @@ inline json::Json adaptDecoder(const json::Json& document)
         {
             if (element.isObject())
             {
+                if (strictKeys)
+                {
+                    refuseUnsupportedKeys(element, "Decoder normalize block", {"check", "map"}, /*allowParse:*/ true);
+                }
+
                 json::Json orderedObj;
                 orderedObj.setObject();
 
@@ -260,8 +333,19 @@ inline json::Json adaptDecoder(const json::Json& document)
     return result;
 }
 
-inline json::Json adaptFilter(const json::Json& document)
+/**
+ * @param strictKeys Refuse the keys a filter does not take. Content that comes from the indexer (a
+ *        synchronized space, a forced import) passes false and has them dropped, as before.
+ */
+inline json::Json adaptFilter(const json::Json& document, bool strictKeys = true)
 {
+    if (strictKeys)
+    {
+        refuseUnsupportedKeys(document,
+                              "Filter document",
+                              {"name", "id", "enabled", "type", "metadata", "parents", "definitions", "check"});
+    }
+
     json::Json result;
     result.setObject();
 
@@ -338,8 +422,19 @@ inline json::Json adaptFilter(const json::Json& document)
     return result;
 }
 
-inline json::Json adaptOutput(const json::Json& document)
+/**
+ * @param strictKeys Refuse the keys an output stored through the content API does not take. An output file
+ *        is built from the file as written, so the builder judges its keys and it passes false, as a forced
+ *        import does.
+ */
+inline json::Json adaptOutput(const json::Json& document, bool strictKeys = true)
 {
+    if (strictKeys)
+    {
+        refuseUnsupportedKeys(
+            document, "Output document", {"name", "id", "enabled", "metadata", "parents", "definitions", "outputs"});
+    }
+
     json::Json result;
     result.setObject();
 
@@ -389,6 +484,11 @@ inline json::Json adaptOutput(const json::Json& document)
                 // Check if it has first_of array
                 if (outputElement.exists("/first_of"))
                 {
+                    // Only the first_of of such an element is stored
+                    if (strictKeys)
+                    {
+                        refuseUnsupportedKeys(outputElement, "Output first_of element", {"first_of"});
+                    }
                     const auto firstOfArrayOpt = outputElement.getArray("/first_of");
                     if (firstOfArrayOpt.has_value())
                     {
@@ -401,6 +501,10 @@ inline json::Json adaptOutput(const json::Json& document)
                         {
                             if (firstOfElement.isObject())
                             {
+                                if (strictKeys)
+                                {
+                                    refuseUnsupportedKeys(firstOfElement, "Output first_of branch", {"check", "then"});
+                                }
                                 json::Json orderedFirstOf;
                                 orderedFirstOf.setObject();
 

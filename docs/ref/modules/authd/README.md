@@ -167,12 +167,11 @@ replacement going ahead with a purge that cannot be recorded.
 **Replacement never reuses the id.** The replacing agent is a new registration and receives a new
 id; the replaced id is not handed out again. The one case where a caller can name an id is
 `POST /agents/insert`, and there authd refuses rather than replacing: an id outside
-`[1, 99999999]` (an explicit agent id has at most eight digits), or `0` (reserved for the manager),
-answers `9020 Invalid agent ID` (the server API
-refuses it earlier, when it validates the request, with a `400`) before any keystore lookup even runs; an id that belongs to an existing agent
-answers `9012 Duplicate ID`, and one whose purge is still pending answers
-`9018 Agent ID has a pending deletion` (the server API reports it as `1763`). Delete the agent, let
-its purge finish, and then the id can be reused.
+`[1, 9999999]`, or `0` (reserved for the manager), answers `9020 Invalid agent ID` on the local socket
+before any keystore lookup even runs, and the server API rejects it itself with a 400 before it
+reaches authd; an id that belongs to an existing agent answers `9012 Duplicate ID`, and one whose
+purge is still pending answers `9018 Agent ID has a pending deletion` (the server API reports it as
+`1763`). Delete the agent, let its purge finish, and then the id can be reused.
 
 **A named id is stored in its canonical spelling.** An agent id is a string, so `0042`, `42` and `042`
 would otherwise be three identities for one number — remoted resolves all of them to the same agent,
@@ -248,7 +247,7 @@ sudo /var/wazuh-manager/bin/wazuh-manager-authd --create-enrollment-token --addr
 
 The CLI prints the token alone on stdout and, on stderr, its id, endpoint, expiry, pin (when it
 pins rather than embeds the CA) and whether it carries a credential; `--show-token` decodes one offline (argument, `--token-file` or stdin), printing
-its id but not its credential. An inline token requires `--show-token=<token>`; a separate positional argument
+its id but not its credential. `--list-enrollment-tokens` prints one row per token — id, endpoint, expiry, uses, and the `REVOKED` and `CREDENTIAL` columns (`no` under `CREDENTIAL` is a `--no-credential` token) — and never the secret. A relative `--token-file` path is read from the directory the command is run in; when that directory cannot be resolved (it was removed, or the joined path is too long) the path is refused, so give an absolute one. An inline token requires `--show-token=<token>`; a separate positional argument
 is not consumed. `--purge-enrollment-tokens` removes dead tokens by default; `--all` also removes
 usable tokens and requires interactive confirmation or `--force`. The server API offers the same
 operations as `POST`/`GET /agents/enrollment-tokens`, `DELETE /agents/enrollment-tokens/{token_id}`
@@ -286,7 +285,10 @@ the CLI and the API:
 
 A refusal is `9025` with the reason (`Enrollment token refused: ttl must be between 1 and 315360000
 seconds (3650 days); 0 takes the default`). The CLI refuses an out-of-range `--ttl` locally, without
-reaching the socket; it also refuses `--ttl 0` (the `0` = default form is the socket's and the API's: omit `--ttl` on the CLI to get the 30 days), and a `--max-uses` above 1000000000.
+reaching the socket; it also refuses `--ttl 0` (the `0` = default form is the socket's and the API's: omit `--ttl` on the CLI to get the 30 days), and a `--max-uses` above 1000000000. The Server API checks the lifetime before it
+asks authd as well: a `ttl` that is not a number with an optional `d`, `h`, `m` or `s`, or one above 3650 days,
+answers `400` with error `1411` (`TimeFrame is not valid`) and not the `9025` text; `0`, with or without a unit,
+is passed on and takes the default.
 
 An entry of the store that cannot be read — a negative `expires` or any other malformed
 field — is **dropped with a warning** and the rest of the file is
@@ -386,17 +388,20 @@ address are not kept**: the entry takes the request's `name`, and its address is
 on `POST /enroll` — so a request without `ip` registers `any` again (or the connection's source address
 under [`use_source_ip`](configuration.md#use_source_ip)), even for an agent registered with an address
 or network before. Refusals: `9026`
-(no such agent, or a row without a secret — enrolled over 1515, or a `global.db` rebuilt from
+(no such agent, or a row without a valid secret — enrolled over 1515, or a `global.db` rebuilt from
 `client.keys`), `9027` (malformed, another `kid`, bad signature, or combined with `token_id`, `id` or
 `key`), `9028` (outside the window); a name or IP owned by *another* agent still answers `9008`/`9007`.
+When the agent's row cannot be read at all (wazuh-db answers an error or cannot be reached) the answer is
+`9001` (`500`), not `9026`: the agent keeps its secret and retries.
 
 **Agent ids of up to eight digits.** The `kid` is validated with `OS_IsValidID()`, which accepts at most
 eight characters, and the agent applies the same rule to the answer. Every agent id has at most eight
-digits: authd assigns ids up to `99999999` and then refuses an enrollment with `9013` ("Maximum number of
-agents reached"; the log says `No automatic agent ID is left`), and `POST /agents/insert` refuses an id above `99999999` with `9020` (the server API refuses it
-when it validates the request, with a `400`). An inserted id raises the automatic id counter to it, so the agents enrolled afterwards get
-the ids that follow; inserting `99999999` leaves no automatic id. Widening the range is a change to the
-agent, the id assigner and the deletion recovery together.
+digits: authd assigns ids up to `99999999` and then refuses an enrollment with `9033` ("No agent ID
+left"; the log says `No automatic agent ID is left`). `POST /agents/insert` accepts one digit
+less, `[1, 9999999]`, and refuses an id above it with `9020` (the server API refuses it when it validates
+the request, with a `400`). An inserted id raises the automatic id counter to it and the counter never goes
+back, so the seven-digit cap keeps a single insertion from leaving no automatic id: at least 90,000,000
+remain. Widening the range is a change to the agent, the id assigner and the deletion recovery together.
 
 ### Changing the master node
 
@@ -468,7 +473,7 @@ A request is a single-line JSON object:
     leading `!`, a non-contiguous dotted mask and anything that is not an address answer
     `9006 No such IP`.
   - `id` (optional) — request a specific agent ID instead of letting authd assign the next one; must
-    be a positive integer of at most eight digits (no greater than `99999999`, leading zeros aside)
+    be a positive integer of at most seven digits (no greater than `9999999`, leading zeros aside)
     and other than `0` (reserved for the manager), or the request fails with `9020 Invalid agent ID`.
     The automatic id counter is raised to it, so automatic ids continue after it
   - `groups` (optional) — comma-separated centralized group(s) to assign; repeated names are
@@ -501,8 +506,8 @@ A request is a single-line JSON object:
   315360000), `max_uses` (`0` = unlimited), `description`, `embed_ca`, `no_credential` (booleans).
   `ttl` out of range, an `address` over 253 characters, and a `description` or `prefix` over 256
   characters, or any of the three carrying a control character, answer `9025` with the reason; a
-  missing `address` answers `9004`, and an argument of the wrong type or a `max_uses` above
-  4294967295 answers `9002`. Answers
+  missing or empty `address`, or one that is not a string, answers `9004`, and any other argument
+  of the wrong type or a `max_uses` above 4294967295 answers `9002`. Answers
   `{"error": 0, "data": {"token": "<token>", "id": "<id>", "adr": "<endpoint>", "expires": <epoch>, "pin_hex": "<sha256>"}}`
   (`pin_hex` only when the token pins rather than embeds the CA)
 - **`token_list`** — no arguments. Answers `{"error": 0, "data": [{"id", "adr", "created", "expires",
@@ -523,7 +528,8 @@ A successful `add` responds with:
 `get` answers the `add` shape without `reenroll_secret`, a successful `remove` responds with
 `{"error": 0, "data": "Agent deleted successfully."}`, and any failure responds with
 `{"error": <code>, "message": "<description>"}` (for example `9007` "Duplicate IP", `9013` "Maximum
-number of agents reached", or `9022`–`9031` for the token, re-enrollment and identity-journal paths — see the
+number of agents reached", `9033` "No agent ID left", or `9022`–`9032` for the token, re-enrollment and
+identity-journal paths — see the
 [error code table](architecture.md#error-codes)).
 
 **Per-request force override:** the `force` object on an `add` request, when present, completely
@@ -552,7 +558,9 @@ request and the master applies its own `<force>` block.
 The socket also accepts a small set of plain-text (non-JSON) administrative commands, handled
 separately from the JSON API above: `getconfig auth` returns the daemon's current effective
 `auth` section as JSON (`ok {"auth": {...}}`, schema defaults applied; the internal options are not
-included); any other section name or unrecognized command returns an `err <message>` response.
+included); any other section name or unrecognized command returns an `err <message>` response. Any
+input that is not a JSON object takes this path, so a malformed JSON request answers
+`err Unrecognized command`, not `9002`.
 
 ## Manager certificate
 

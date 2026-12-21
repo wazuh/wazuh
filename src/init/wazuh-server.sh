@@ -17,9 +17,11 @@ CONF_DIR="/etc/wazuh-manager"
 WAZUH_CONF="${WAZUH_CONF:-wazuh-manager.conf}"
 # Reader of the manager configuration: validation and effective values (schema defaults applied).
 MCONF="${DIR}/bin/wazuh-manager-conf -H ${DIR} -f ${CONF_DIR}/${WAZUH_CONF}"
+# Set by log_formats(), never taken from the environment.
+LOG_FORMATS=""
 
 # Installation info
-VERSION="v5.0.1"
+VERSION="v5.0.4"
 REVISION="alpha0"
 TYPE="manager"
 
@@ -63,12 +65,32 @@ RECLAIM="${LOCK}.reclaim"
 RECLAIM_PID="${RECLAIM}/pid"
 
 # Seconds the lock loop waits. Below the unit's TimeoutSec (45, which bounds stop only; start and
-# reload both run under TimeoutStartSec=180 for the engine readiness wait, since systemd applies the
+# reload both run under TimeoutStartSec=210 for the engine readiness wait, since systemd applies the
 # start timeout to ExecReload, templates/wazuh-manager.service), or systemd reports a timeout instead
 # of the real reason.
 MAX_ITERATION="40"
 
 MAX_KILL_TRIES=30
+# Epoch seconds at which wait_pid() gives up, whatever its own count says. Empty: no such limit. Set by
+# take_over_outside_daemons(), so that the daemons it stops share one wait of MAX_KILL_TRIES seconds.
+STOP_DEADLINE=""
+
+# The cgroup membership of this very process.
+SELF_CGROUP="/proc/$$/cgroup"
+
+# True when a line of the cgroup file $1 (this process's by default; one line per hierarchy on cgroup v1,
+# one on v2) ends in /wazuh-manager.service. Same rule as wm_control_in_manager_service() (wm_control.c)
+# and _in_manager_service() (framework/wazuh/core/cluster/utils.py): keep the three in step.
+in_manager_unit()
+{
+    [ -r "${1:-${SELF_CGROUP}}" ] || return 1
+    while IFS= read -r _cgroup_line; do
+        case "${_cgroup_line}" in
+            */wazuh-manager.service) return 0 ;;
+        esac
+    done < "${1:-${SELF_CGROUP}}"
+    return 1
+}
 
 # Writes this run's pid into the file $1 unless it is there already: of two runs that both believe they
 # made its directory, only the one that writes the pid owns it. Readable by every user: on the manager,
@@ -257,24 +279,59 @@ service_write()
     ${DIR}/framework/python/bin/python3 -I -c "${SERVICE_WRITE}" "$1" "$2" 2>/dev/null
 }
 
-# log_lines <level> <text>: each non-empty line of <text> into logs/wazuh-manager.log in the daemons' own
-# format (date, tag, level), so a reason relayed from a tool is dated and attributed like every other line.
-# The credential resolver's own prefixes are folded into that format: "resolve-credentials: WARNING: x"
-# becomes a WARNING and other "resolve-credentials: x" progress an INFO; every other line takes <level>.
-# printf, not echo: a line may quote a configured value, and some shells' echo expands its backslashes.
-log_lines()
+# log_formats: sets LOG_FORMATS to the configured `logging.log_format` (a JSON list of "plain" and "json"),
+# read once per run. A configuration that does not load names no format: the lines then go to the plain file,
+# which is also where a daemon that cannot load it writes.
+log_formats()
 {
-    _log_level=$1
-    [ -n "$2" ] || return 0
-    printf '%s\n' "$2" | while IFS= read -r _log_line; do
+    if [ -z "${LOG_FORMATS}" ]; then
+        LOG_FORMATS=$(${MCONF} --skip-file-checks get logging.log_format 2>/dev/null)
+        case "${LOG_FORMATS}" in
+            *plain*|*json*) ;;
+            *) LOG_FORMATS="plain" ;;
+        esac
+    fi
+}
+
+# log_render <plain|json> <level> <text> <date>: prints each non-empty line of <text> as a log line of the daemons'
+# own shape -- plain: date, tag, level; json: the object the C logger writes (timestamp, tag, level in lower
+# case, description). The credential resolver's own prefixes are folded into it: "resolve-credentials:
+# WARNING: x" becomes a WARNING and other "resolve-credentials: x" progress an INFO; every other line takes
+# <level>. printf, not echo: a line may quote a configured value, and some shells' echo expands its backslashes.
+log_render()
+{
+    printf '%s\n' "$3" | while IFS= read -r _log_line; do
         case "${_log_line}" in
             "") continue ;;
             "resolve-credentials: WARNING: "*) _line_level="WARNING"; _log_line="${_log_line#resolve-credentials: WARNING: }" ;;
             "resolve-credentials: "*) _line_level="INFO"; _log_line="${_log_line#resolve-credentials: }" ;;
-            *) _line_level="${_log_level}" ;;
+            *) _line_level="$2" ;;
         esac
-        printf '%s\n' "$(date '+%Y/%m/%d %H:%M:%S') wazuh-manager-control: ${_line_level}: ${_log_line}"
-    done | service_write ${DIR}/logs/wazuh-manager.log append
+        if [ "$1" = "json" ]; then
+            printf '{"timestamp":"%s","tag":"wazuh-manager-control","level":"%s","description":"%s"}\n' \
+                "$4" "$(printf '%s' "${_line_level}" | tr 'A-Z' 'a-z')" \
+                "$(json_string "${_log_line}")"
+        else
+            printf '%s\n' "$4 wazuh-manager-control: ${_line_level}: ${_log_line}"
+        fi
+    done
+}
+
+# log_lines <level> <text>: each non-empty line of <text> into the manager log, in every configured format
+# (logs/wazuh-manager.log, logs/wazuh-manager.json), so a reason relayed from a tool is dated and attributed
+# like every other line and reaches whichever file the daemons write.
+log_lines()
+{
+    [ -n "$2" ] || return 0
+    log_formats
+    # One date for the call, so both formats carry the same one.
+    _log_date=$(date '+%Y/%m/%d %H:%M:%S')
+    case "${LOG_FORMATS}" in
+        *plain*) log_render plain "$1" "$2" "${_log_date}" | service_write ${DIR}/logs/wazuh-manager.log append ;;
+    esac
+    case "${LOG_FORMATS}" in
+        *json*) log_render json "$1" "$2" "${_log_date}" | service_write ${DIR}/logs/wazuh-manager.json append ;;
+    esac
 }
 
 # clear_verdicts: forgets the verdicts of a previous start (var/run/*.failed), which this run's replaces. A
@@ -367,13 +424,24 @@ check_toggle()
 }
 
 # toggle <enable|disable>: records the debug switch (already validated by check_toggle) in bin/.process_list,
-# which this script sources -- the last line wins.
+# which this script sources. The file keeps one DEBUG_CLI line: the earlier ones are dropped, any other line
+# stays.
 toggle()
 {
+    _tg_kept=""
+    if [ -f "${PLIST}" ]; then
+        while IFS= read -r _tg_line || [ -n "${_tg_line}" ]; do
+            case "${_tg_line}" in
+                DEBUG_CLI=*) ;;
+                *) _tg_kept="${_tg_kept}${_tg_line}
+" ;;
+            esac
+        done < "${PLIST}"
+    fi
     if [ "$1" = "enable" ]; then
-        echo "DEBUG_CLI=\"-d\"" >> ${PLIST};
+        printf '%sDEBUG_CLI="-d"\n' "${_tg_kept}" > ${PLIST};
     else
-        echo "DEBUG_CLI=\"\"" >> ${PLIST};
+        printf '%sDEBUG_CLI=""\n' "${_tg_kept}" > ${PLIST};
     fi
     if [ $USE_JSON = true ]; then
         echo -n '{"error":0,"data":[]}'
@@ -536,6 +604,8 @@ checkcredentials()
     clear_verdicts
 
     if [ ! -x ${DIR}/bin/wazuh-manager-resolve-credentials ]; then
+        # Said once per run, here: resolvecredentials() skips its step for the same reason.
+        log_lines WARNING "bin/wazuh-manager-resolve-credentials is missing or not executable: the credentials are neither checked nor resolved"
         return 0
     fi
 
@@ -688,8 +758,9 @@ testconfig()
 # overshoots are possible past the deadline: a probe already in flight adds at most its 5 s socket
 # timeout, and a launch that failed or timed out adds the kill_wazuh_engine cleanup (bounded by
 # MAX_KILL_TRIES). This is the engine's share of the unit's TimeoutStartSec, not the whole
-# of it: the lock wait (up to MAX_ITERATION seconds), testconfig and the daemons started before
-# analysisd come out of the same 180 s, so a start that is slow everywhere can still be cut by systemd.
+# of it: the lock wait (up to MAX_ITERATION seconds), testconfig, the take-over's stop (up to
+# MAX_KILL_TRIES seconds) and the daemons started before analysisd come out of the same 210 s, so a
+# start that is slow everywhere can still be cut by systemd.
 ENGINE_START_BUDGET=120
 
 # Absolute time (epoch seconds) by which the engine must be up. Set by wait_for_wazuh_engine_ready
@@ -857,6 +928,35 @@ wait_for_wazuh_engine_ready()
     return 1
 }
 
+# start_report [<failed daemon>]: the one document a -j start prints, {"error":0,"data":[...]}: an entry per
+# daemon in REPORTED (those launched by this run or found running), each "running" but the failed one, which
+# is "error" and listed once, whether or not it was reported before it died.
+start_report()
+{
+    _sr_first=true
+    _sr_failed_listed=false
+    echo -n '{"error":0,"data":['
+    for _sr_daemon in ${REPORTED}; do
+        if [ $_sr_first = false ]; then
+            echo -n ','
+        fi
+        _sr_first=false
+        if [ "${_sr_daemon}" = "$1" ]; then
+            echo -n '{"daemon":"'${_sr_daemon}'","status":"error"}'
+            _sr_failed_listed=true
+        else
+            echo -n '{"daemon":"'${_sr_daemon}'","status":"running"}'
+        fi
+    done
+    if [ -n "$1" ] && [ $_sr_failed_listed = false ]; then
+        if [ $_sr_first = false ]; then
+            echo -n ','
+        fi
+        echo -n '{"daemon":"'$1'","status":"error"}'
+    fi
+    echo -n ']}'
+}
+
 # Start function
 # start_failed <daemon>: ends a start in which <daemon> did not come up (it refused to launch, or died right
 # after). Reports it, leaves the verdict `status` reads, stops what this run started and exits 1.
@@ -864,8 +964,7 @@ start_failed()
 {
     i=$1
     if [ $USE_JSON = true ]; then
-        # Closes the document: the exit below leaves no later point to do it.
-        echo -n '{"daemon":"'${i}'","status":"error"}]}'
+        start_report ${i}
     else
         echo "${i} did not start correctly.";
     fi
@@ -880,7 +979,10 @@ start_failed()
     # what this run started, the failed daemon included (it may have left a process behind);
     # daemons that were already running (remoted across a reload) stay. With -j its report is
     # dropped: the document above is the only one. stop_service() reuses $i, so it runs last.
-    DAEMONS="${STARTED} ${i}"
+    case " ${STARTED} " in
+        *" ${i} "*) DAEMONS="${STARTED}" ;;
+        *) DAEMONS="${STARTED} ${i}" ;;
+    esac
     MAX_KILL_TRIES=10
     if [ $USE_JSON = true ]; then
         stop_service > /dev/null 2>&1
@@ -891,12 +993,58 @@ start_failed()
     exit 1;
 }
 
+# Run inside wazuh-manager.service, stops the daemons of DAEMONS that run outside it (started by hand), so
+# that the start that follows brings them up inside the unit. A pid whose cgroup can't be read counts as
+# inside. Outside the unit (a hand start, a host without systemd) it does nothing.
+# The stop runs inside the unit's ExecStart, so it spends TimeoutStartSec: every daemon is signalled at
+# once and they share one wait of MAX_KILL_TRIES seconds (STOP_DEADLINE), after which the ones still
+# running are killed. stop_service() alone would give each of them its own wait, one after another.
+take_over_outside_daemons()
+{
+    in_manager_unit || return 0
+
+    _outside=""
+    for _daemon in ${DAEMONS}; do
+        # Only pids daemon_pids() vouches for, the ones stop_service() signals: a pid file a dead daemon left
+        # behind, whose pid another program got since, takes nothing over.
+        for _pid in `_pstatus_quiet="quiet"; daemon_pids ${_daemon}`; do
+            if [ -r "/proc/${_pid}/cgroup" ] && ! in_manager_unit "/proc/${_pid}/cgroup"; then
+                _outside="${_outside:+${_outside} }${_daemon}"
+                break
+            fi
+        done
+    done
+
+    if [ -n "${_outside}" ]; then
+        if [ $USE_JSON = false ]; then
+            echo "Running outside wazuh-manager.service, restarting inside it: ${_outside}"
+        fi
+        _saved_daemons="${DAEMONS}"
+        DAEMONS="${_outside}"
+        STOP_DEADLINE=$(($(date +%s) + MAX_KILL_TRIES))
+        if [ $USE_JSON = true ]; then
+            stop_service > /dev/null 2>&1
+        else
+            stop_service
+        fi
+        STOP_DEADLINE=""
+        DAEMONS="${_saved_daemons}"
+        # As restart_service() does after its stop, when modulesd was one of them: the start's own
+        # resolvecredentials() found it running and resolved nothing. Otherwise that call already did the work.
+        case " ${_outside} " in
+            *" wazuh-manager-modulesd "*) resolvecredentials ;;
+        esac
+    fi
+}
+
 start_service()
 {
 
     if [ $USE_JSON = false ]; then
         echo "Starting Wazuh $VERSION..."
     fi
+
+    take_over_outside_daemons
 
     # Delete all files in temporary folder. rm -rf does not follow a link it removes.
     for TO_DELETE in "$DIR"/tmp/* "$DIR"/tmp/.[!.]* "$DIR"/tmp/..?*; do
@@ -920,11 +1068,10 @@ start_service()
 
     # We actually start them now. STARTED lists the daemons this run brought up, so that a failure stops
     # those and only those: a daemon that was already running stays.
-    first=true
+    # REPORTED lists the daemons a -j start answers for; its document is printed once, by start_report(), when
+    # the start is over, so a daemon that dies after its launch is reported as an error and not as running.
     STARTED=""
-    if [ $USE_JSON = true ]; then
-        echo -n '{"error":0,"data":['
-    fi
+    REPORTED=""
     for i in ${SDAEMONS}; do
         ## Only start the API daemon on the master node
         if [ "$i" = "wazuh-manager-apid" ] && [ "$node_type" != "master" ]; then
@@ -934,11 +1081,6 @@ start_service()
         ## If wazuh-manager-authd is disabled (auth.disabled: true), don't try to start it.
         if [ "$i" = "wazuh-manager-authd" ] && auth_disabled; then
             continue
-        fi
-        if [ $USE_JSON = true ] && [ $first = false ]; then
-            echo -n ','
-        else
-            first=false
         fi
 
         pstatus ${i};
@@ -962,15 +1104,13 @@ start_service()
                 start_failed ${i}
             fi
             STARTED="${STARTED} ${i}"
-            if [ $USE_JSON = true ]; then
-                echo -n '{"daemon":"'${i}'","status":"running"}'
-            else
+            REPORTED="${REPORTED} ${i}"
+            if [ $USE_JSON = false ]; then
                 echo "Started ${i}..."
             fi
         else
-            if [ $USE_JSON = true ]; then
-                echo -n '{"daemon":"'${i}'","status":"running"}'
-            else
+            REPORTED="${REPORTED} ${i}"
+            if [ $USE_JSON = false ]; then
                 echo "${i} already running..."
             fi
         fi
@@ -989,9 +1129,13 @@ start_service()
             sleep 1
             waited=`expr $waited + 1`
         done
-        pstatus ${i} quiet
-        if [ $? = 0 ]; then
-            start_failed ${i}
+        # A last look only for a daemon the loop never saw: one seen running is not looked up again here, as a
+        # lookup can miss a daemon that is running.
+        if [ $waited -ge 10 ]; then
+            pstatus ${i} quiet
+            if [ $? = 0 ]; then
+                start_failed ${i}
+            fi
         fi
     done
 
@@ -999,8 +1143,22 @@ start_service()
     # to internally create their PID files.
     sleep 2;
 
+    # A daemon can write its PID file and then exit on what it finds next (a listener port that is taken):
+    # each one this run launched must still be there. A lookup can miss a daemon that is running, so only one
+    # missed twice, a second apart, has left.
+    for i in ${STARTED}; do
+        pstatus ${i} quiet
+        if [ $? = 0 ]; then
+            sleep 1
+            pstatus ${i} quiet
+            if [ $? = 0 ]; then
+                start_failed ${i}
+            fi
+        fi
+    done
+
     if [ $USE_JSON = true ]; then
-        echo -n ']}'
+        start_report
     else
         echo "Completed."
     fi
@@ -1111,14 +1269,16 @@ pstatus()
     return 0;
 }
 
-# wait_pid <pid>...: waits until none of the processes is alive; false when one outlives MAX_KILL_TRIES.
+# wait_pid <pid>...: waits until none of the processes is alive; false when one outlives MAX_KILL_TRIES,
+# or is still alive at STOP_DEADLINE when that is set.
 wait_pid() {
     wp_counter=1
 
     for wp_pid in "$@"; do
         while kill -0 "${wp_pid}" 2> /dev/null
         do
-            if [ "$wp_counter" = "$MAX_KILL_TRIES" ]
+            if [ "$wp_counter" = "$MAX_KILL_TRIES" ] || \
+                { [ -n "${STOP_DEADLINE}" ] && [ $(date +%s) -ge ${STOP_DEADLINE} ]; }
             then
                 return 1
             else
@@ -1141,9 +1301,10 @@ stop_service()
             then
                 echo "Killing ${i}...";
             fi
-            # Only pids daemon_pids() vouches for: digits, one per line
-            pid=`daemon_pids ${i} 2> /dev/null`
-            kill $pid
+            # The pids pstatus() just found (daemon_pids() vouches for them: digits, one per line), not a
+            # second lookup: clusterd removes its pid file on SIGTERM, which it may already have got.
+            # One that exits meanwhile is no error.
+            kill ${_ps_pids} 2>/dev/null
         else
             if [ $USE_JSON != true ]
             then

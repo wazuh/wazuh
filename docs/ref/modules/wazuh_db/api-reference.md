@@ -33,7 +33,7 @@ The transport answers before any handler runs for a request no route serves: a p
 rows above lists is `404 Unknown endpoint`; a listed path with another method is `405 Method not
 allowed for this endpoint`, with an `Allow` header naming the methods it does serve. Both are logged
 as one `WARNING` per 90 s window under the `wazuh-manager-db` tag (`Answered N request(s) … with
-404: no route for …`). A declared `Content-Length` larger than the server could ever admit is refused
+404: no route for …`, or `… with 405: method … is not allowed on …`). A declared `Content-Length` larger than the server could ever admit is refused
 with `413` at the headers, before any body byte is read; `GET /v1/agents/groups` additionally caps a
 body at 64 KiB and `GET /v1/status` at 4 KiB, though neither takes one.
 
@@ -219,12 +219,15 @@ by `id`:
 | `syncreq_keepalive` | `last_keepalive` = now, `connection_status` = `active`, `disconnection_time` = 0, `status_code` = 0, `version` |
 | `syncreq_status` | `connection_status`, `disconnection_time`, `status_code`, `version` |
 
-A field absent from an entry is written as an empty string or `0`. Every applied row is left
+A field absent from an entry is written as an empty string or `0`, except `connection_status` in
+`syncreq` and `syncreq_status`: it is required there and must be `pending`, `never_connected`, `active`
+or `disconnected`. Every applied row is left
 `sync_status = 'synced'`. The caller is `clusterd` on the master.
 
 Success answers an **empty body** with `200`, not a JSON document.
 
-A body that is not valid JSON, an entry without `id`, or a field of the wrong type is answered
+A body that is not valid JSON, an entry without `id`, a `syncreq` or `syncreq_status` entry without a
+valid `connection_status`, or a field of the wrong type is answered
 `400 Malformed request body` (`text/plain`). A body that is valid JSON but not an object (`[]`, `"x"`, `5`), like an object
 without any of the three groups, is accepted as empty: nothing is written and the answer is `200`. Numbers are converted rather than checked: in a numeric field
 (`id` included) a fraction is truncated (`99999.5` reads as `99999`) and a boolean reads as `1` or `0`

@@ -184,7 +184,7 @@ The token is read from `--token-file` or standard input, never from the command 
 | `--token-file <path>` | Read the token from `<path>`, or from standard input with `-` |
 | `-n`, `--dry-run` | Report what would change. Contacts nothing, writes nothing |
 | `-d` | Debug output, repeatable |
-| `--force-enroll` | Required when the agent already has a key. It is registered again and receives a **new** id. The previous id is named; what becomes of it is the manager's replacement policy |
+| `--force-enroll` | Required when the agent already has a key. It is registered again and receives a **new** id. The previous id is named; what becomes of it is the manager's replacement policy ([`force`](../authd/configuration.md#force)). A manager that still holds this agent's record accepts the registration only when that policy allows the replacement: with the default one, an agent registered or connected within the last hour is refused, exit code `4` with `The manager said: Duplicate name` |
 
 The agent name, groups and address come from `<enrollment>` in `ossec.conf`, so the command takes none of them and a later re-enrollment by the agent itself registers the same name and address; its groups stay those on the manager.
 
@@ -214,7 +214,7 @@ wazuh-agent-auth: the manager refused the enrollment.
 **Moving an agent to another manager.** Which action applies depends on whether the new manager already knows this agent:
 
 - **The same deployment, after the manager rotated its certificate authority or changed its address** — `--certs-only`. The agent keeps its id and its history.
-- **A different deployment, which has never seen this agent** — `--force-enroll`. The agent registers from scratch and receives a new id.
+- **A different deployment, which has never seen this agent** — `--force-enroll`. The agent registers from scratch and receives a new id. Run against the deployment that already holds the agent, the same option is subject to that manager's replacement policy (see the option above).
 
 Behind a load balancer there is nothing to re-point between nodes: the agent addresses the balancer, and which node answers a given request is not something it tracks.
 
@@ -228,7 +228,7 @@ An agent that has just enrolled reloads itself once, shortly after it starts tal
 
 On Linux and macOS the reload is `wazuh-control reload` (`systemctl reload wazuh-agent` while systemd runs the agent): it restarts every daemon except `wazuh-agentd`. On Windows it stops and starts the agent service. A configuration that fails validation is not applied, and the modules stay on hold until the manager provides a valid one (see [Centralized configuration](../agent-management/centralized-configuration.md)).
 
-When the manager later reports the agent's key as unknown, the running agent enrolls again on its own (with its [re-enrollment secret](configuration.md#re-enrollment) when it holds one), waits `<delay_after_enrollment>`, and logs `https_client: re-enrollment succeeded; reloading the signing identity.` Its daemons keep running; a reload follows only if the manager then reports a different configuration hash, and only with `auto_restart` enabled.
+When the manager later reports the agent's key as unknown, the running agent enrolls again on its own (with its [re-enrollment secret](configuration.md#re-enrollment) when it holds one), waits `<delay_after_enrollment>`, and logs `https_client: re-enrollment succeeded; the agent now uses its new key.` Its daemons keep running; a reload follows only if the manager then reports a different configuration hash, and only with `auto_restart` enabled.
 
 ---
 
@@ -260,7 +260,7 @@ sudo grep -E "cacerts|pin_mismatch|verified enrollment|TLS verification|\(41[0-9
 | `(4126)` | No anchor, but a remote upgrade delivered the manager's CA and could not install it (usually the `openssl` command is missing), so it is still in `var/incoming/root-ca.pem`. The agent runs with `none` | Install the anchor with [`--certs-only`](#enrolling-or-re-pointing-an-agent); a token minted with `--no-credential` is enough. See [When the CA cannot be validated on the agent](../../../guide/migration/remote-agent-upgrade.md#when-the-ca-cannot-be-validated-on-the-agent) |
 | `(4127)` | An explicit `none` on an agent enrolling with a token. `none` applies only after enrollment, and the enrollment is still verified against the token's CA | Nothing, if the enrollment succeeds. If it then fails with `pin_mismatch` or `The verified enrollment request could not be sent: (60)`, see those rows: `none` does not bypass either. Logged once per run, then at debug level |
 | `(4128)` | Logged after `(4112)`: `<manager><endpoint>` still holds the package's placeholder and `client.keys` is empty, so the agent was installed without a token and never enrolled. It does not start | Enroll it as described in [Enrolling or re-pointing an agent](#enrolling-or-re-pointing-an-agent), then start the agent |
-| `(4129)` | `<verification_mode>` is not set and there is no readable trust anchor, so the agent connects with `none` without checking the manager's certificate. An install that has held an anchor gets `(4125)` instead; this one has no `.anchor-committed` beside it | Install the anchor with [`--certs-only`](#enrolling-or-re-pointing-an-agent), or set `<verification_mode>none</verification_mode>` if running unverified is intended |
+| `(4129)` | `<verification_mode>` is not set and there is no readable trust anchor, so the agent connects with `none` without checking the manager's certificate. An install that has held an anchor gets `(4125)` instead; this one has no `.anchor-committed` beside it | Install the anchor with [`--certs-only`](#enrolling-or-re-pointing-an-agent), or set `<verification_mode>none</verification_mode>` if running unverified is intended. Until one of the two is done, a remote (WPK) upgrade of this agent aborts unless the host's trust store verifies the manager's certificate; see [Remote upgrade aborted: no trust anchor](../../upgrade.md#remote-upgrade-aborted-no-trust-anchor) |
 | `/enroll answered HTTP <code> with no message the agent could read` (from `wazuh-agent-auth`) | Something answered `/enroll` with an error page or an empty body instead of the manager's JSON error: usually a load balancer or proxy in front of the manager. A `404` has its own message, below | Check the balancer and the manager nodes behind it. A `5xx` usually clears on its own; run the command again |
 | `/enroll answered HTTP 404: nothing serves /enroll under the path '/<path>'` (from `wazuh-agent-auth`) | The path in the enrollment address does not match the prefix the manager serves. The manager always serves `/enroll`, so its 404 means a wrong path. With a token that embeds the CA, `/cacerts` is skipped, so this is where a wrong prefix first shows | Correct the path in the token's address (or `<endpoint>`) to the manager's prefix, then run the command again; waiting does not help |
 | `TLS verification failed connecting to …: the certificate does not include that name` | The address the agent dials is not in the certificate | The line lists the names the certificate does carry |

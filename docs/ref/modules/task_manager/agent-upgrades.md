@@ -67,9 +67,11 @@ every agent's task polling at the same time. If that pool's queue is full the re
 per-agent error 4 (*Task manager communication error*), which the Server API answers by halving the
 chunk and retrying.
 
-Task IDs are derived deterministically from `agent_id`, `task_type` and the request timestamp
-forwarded by the API, so the same request reaching several cluster nodes produces the same
-`task_id` on each, and a repeated request on one node is one row rather than two.
+Task IDs are derived deterministically from `agent_id`, `task_type`, the request timestamp
+forwarded by the API and the WPK file, installer and target version the request resolves to, so
+the same request reaching several cluster nodes produces the same `task_id` on each, and a repeated
+request on one node is one row rather than two. Two different upgrade requests for one agent within
+the same second get one task each.
 
 ---
 
@@ -95,9 +97,9 @@ A WPK is a signed, compressed archive holding the agent binaries and an installe
 (`upgrade.sh` on Linux/macOS, `upgrade.bat` on Windows) for one platform and version. Each is
 published alongside a SHA-1 checksum used to validate it end to end.
 
-The repository URL defaults to `packages.wazuh.com/<major>.x/wpk/`, derived from the target version
-(`packages.wazuh.com/wpk/` below v4.0.0), and is overridden with
-[`<wpk_repository>`](configuration.md#xml-options). A request's `wpk_repo` must name that same
+The repository URL defaults to `packages.wazuh.com/production/<major>.x/wpk/`, derived from the
+target version (`packages.wazuh.com/4.x/wpk/` for 4.x, `packages.wazuh.com/wpk/` below v4.0.0),
+and is overridden with [`<wpk_repository>`](configuration.md#xml-options). A request's `wpk_repo` must name that same
 repository: any other value is refused per agent (error 19). The scheme follows the same rule: a
 repository with no scheme is fetched over `https://`, and a request's `use_http` is accepted only when the
 node's `<wpk_repository>` names its scheme (`http://` or `https://`), where it changes nothing; otherwise every agent of the
@@ -123,6 +125,12 @@ does not exist*. The file is hashed locally; nothing is downloaded. The task pay
 only the file's **basename**, and both delivery paths join that name to `var/upgrade/`, so a path
 anywhere else would name a file the agent could never fetch.
 
+**The file name must be one the delivery paths serve**: ASCII letters, digits, `.`, `_` and `-`, ending
+in `.wpk`, not starting with a dot, at most 255 characters. The Server API refuses any other
+`file_path` name with a `400` error, and the module refuses any other resolved name, a symlink's target
+included, with *The WPK file does not exist* and a `WARNING` in the manager log that names the
+file and the rule.
+
 **In a cluster the file must exist on every manager node**, inside each node's `var/upgrade/`. Every
 node creates its own copy of the task and checks the file on its own disk: a node without it creates
 no task, and a download that reaches that node is answered 404.
@@ -139,6 +147,9 @@ path. Delivery depends on the agent's version:
 - **Agents below v5.0.0** are served by `remoted`'s own task-polling thread, which pushes the WPK
   over the agent's existing session. See
   [`remoted.legacy_task_polling_interval`](../remoted/configuration.md).
+  Only agents connected over TCP are served: the task of an agent connected over UDP stays `pending`
+  until it expires (see
+  [Remote agent upgrade](../../../guide/migration/remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)).
 
 **Who may download the WPK.** `remoted` serves a `wpk` `POST /download` only to an authenticated agent
 that has an open `remote_upgrade` task whose `payload.wpk_file` is exactly the requested name. It asks

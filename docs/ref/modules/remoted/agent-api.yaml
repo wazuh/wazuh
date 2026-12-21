@@ -43,8 +43,8 @@ info:
     With `<remote><https><verification_mode>full`, any route (including `GET /` and `GET /cacerts`)
     answers `403` `{"error":"Client certificate does not match the peer address","code":403}` when
     the client certificate does not carry the connecting peer's address. A path that matches no
-    route -- or a known path with the wrong method: no route answers `405` -- answers `404`
-    `{"error":"not_found"}` and closes the connection. Every route can answer `500`
+    route -- or a known path with the wrong method: no route answers `405`, and only the health
+    probe answers `HEAD` -- answers `404` `{"error":"not_found"}` and closes the connection. Every route can answer `500`
     `{"error":"Internal server error","code":500}` when its handler fails unexpectedly (the auth
     gateway catches the exception), and every authenticated route the capacity `503`
     `{"error":"Service unavailable","code":503}` of the in-flight byte budget and the per-agent
@@ -104,6 +104,17 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   module: { type: string, example: remoted }
+    head:
+      tags: [Health]
+      operationId: healthProbeHead
+      summary: Health probe without a body (unauthenticated)
+      description: |
+        The same probe for a client that only wants the status, such as a load balancer whose
+        health check sends `HEAD`: the status line and headers of the `GET`, `Content-Length`
+        included, and no body. No authentication. It is the only route that answers `HEAD`.
+      responses:
+        "200":
+          description: The module is running. No body.
 
   /cacerts:
     get:
@@ -255,6 +266,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         Accepts a batch of events using the Wazuh H/E wire protocol.
@@ -299,6 +311,12 @@ paths:
         `400 Invalid event batch` (`PayloadAgentMismatch`). No JSON is parsed here. Otherwise the
         decoded body is forwarded unchanged over a Unix-domain socket with `X-Wazuh-Agent-Id`
         authored by remoted from the JWT's verified canonical `sub`.
+
+        The events take `wazuh.agent.name` and `wazuh.agent.groups` from the manager's own records
+        (the name in `client.keys`, the membership in the agent database), not from the H line: a
+        different value sent there is discarded, and the groups are left out of the events while
+        the node has not established the agent's membership. `wazuh.agent.version` and
+        `wazuh.agent.host.*` are kept as sent.
 
         The engine parses the H line and requires `wazuh`, `wazuh.agent` and `wazuh.agent.id` each
         to appear exactly once, with object containers and a string id equal byte for byte to the
@@ -437,6 +455,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         Carries the agent's lifecycle messages and is the channel the manager answers with pending
@@ -649,6 +668,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         Carries one whole inventory synchronization session as a FlatBuffer `Message{FullSession}`.
@@ -747,6 +767,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
         - $ref: "#/components/parameters/AcceptEncoding"
       description: |
@@ -917,6 +938,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         Receives the aggregated statistics document an agent reports for all of its modules, and
@@ -981,6 +1003,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         Same pipeline as `POST /stats`, for the agent's configuration document; indexed into
@@ -1041,6 +1064,7 @@ paths:
         - WazuhAuthentication: []
       parameters:
         - $ref: "#/components/parameters/ProtocolVersion"
+        - $ref: "#/components/parameters/AgentInstance"
         - $ref: "#/components/parameters/ContentEncoding"
       description: |
         The agent asks for a re-scan once it notices, via `vd_feed_offset` in a `/control` notify
@@ -1349,12 +1373,13 @@ paths:
               schema: { $ref: "#/components/schemas/EnrollErrorResponse" }
         "503":
           description: |
-            `authd` reached `max_agents` (9013), a worker rejected the request (9015) or its forward
-            to the master failed (9016), `authd` could not record the identity transition (9031 --
-            nothing handed out), `authd` discarded the request because this manager had already run
-            out of time to answer it (9032 -- nothing created or rotated), the request never reached
-            `authd` (code -1), or it reached `authd` but no well-formed answer came back in time
-            (code -2) -- `authd` may have processed it anyway.
+            `authd` reached `max_agents` (9013) or has no agent id left to assign (9033), a worker
+            rejected the request (9015) or its forward to the master failed (9016), `authd` could
+            not record the identity transition (9031 -- nothing handed out), `authd` discarded the
+            request because this manager had already run out of time to answer it (9032 -- nothing
+            created or rotated), the request never reached `authd` (code -1), or it reached `authd`
+            but no well-formed answer came back in time (code -2) -- `authd` may have processed it
+            anyway.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/EnrollErrorResponse" }
@@ -1554,6 +1579,22 @@ components:
         type: string
         enum: ["1"]
       example: "1"
+
+    AgentInstance:
+      name: agent-instance
+      in: header
+      required: false
+      description: |
+        Sent by agents of 5.0.1 or later: 8 random bytes drawn when the agent process starts, as the
+        11 characters of their canonical unpadded base64url encoding (the last character carries four
+        bits, so it is one of `AEIMQUYcgkosw048`), the same in every request of that process. remoted
+        uses it to report an agent key used by more than one running agent. It is not a credential: a
+        request whose value is missing, does not match the pattern or is all zero bits is served as a
+        request without the header.
+      schema:
+        type: string
+        pattern: "^[A-Za-z0-9_-]{10}[AEIMQUYcgkosw048]$"
+      example: "q83vEjRWeJA"
 
     ContentEncoding:
       name: Content-Encoding

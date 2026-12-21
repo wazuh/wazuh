@@ -408,6 +408,10 @@ if (-Not $incoming_item) {
 } elseif (Test-IsReparsePoint $incoming_ca_file) {
     Write-Output "$(Get-Date -format u) - A CA arrived at $($incoming_ca_file) as a symlink/junction; refusing to follow it, discarding it and continuing the upgrade unverified." >> .\upgrade\upgrade.log
     Remove-Item -Force -ErrorAction SilentlyContinue $incoming_ca_file
+} elseif ($incoming_item.PSIsContainer) {
+    # Left in place, as pkg_installer.sh does: removing a non-empty directory without
+    # -Recurse prompts for confirmation, and nothing answers it here.
+    Write-Output "$(Get-Date -format u) - A directory sits at $($incoming_ca_file) instead of a CA file; leaving it in place and continuing the upgrade without a delivered CA." >> .\upgrade\upgrade.log
 } else {
     Write-Output "$(Get-Date -format u) - Found a CA delivered by the manager at $($incoming_ca_file), validating it." >> .\upgrade\upgrade.log
 
@@ -434,25 +438,35 @@ if (-Not $incoming_item) {
         $hardlink_count = 0
     }
 
+    $ca_too_large_reason = "is larger than the 64 KiB a CA certificate should ever need"
+
     if ((Test-IsReparsePoint $incoming_ca_file) -or $hardlink_count -gt 1) {
         $ca_reject_reason = "is a symlink/junction or has more than one hard link"
     } else {
         try {
-            Copy-Item -Path $incoming_ca_file -Destination $ca_snapshot -Force -ErrorAction Stop
-            # -ErrorAction Stop: Get-Content's default ErrorActionPreference lets a read
-            # failure (permission denied, file locked) emit a non-terminating error and
-            # continue past this try/catch with $ca_pem still $null, which the next
-            # check below would then misreport as "empty" rather than the real cause.
-            $ca_pem = Get-Content -Path $ca_snapshot -Raw -ErrorAction Stop
+            # Cheap bound in bytes, before copying and again on the snapshot before reading
+            # it (the file may have grown in between): an implausibly large CA is rejected
+            # the same way a malformed one is, without ever being loaded.
+            if ((Get-Item -Force -ErrorAction Stop $incoming_ca_file).Length -gt 65536) {
+                $ca_reject_reason = $ca_too_large_reason
+            } else {
+                Copy-Item -Path $incoming_ca_file -Destination $ca_snapshot -Force -ErrorAction Stop
+                if ((Get-Item -Force -ErrorAction Stop $ca_snapshot).Length -gt 65536) {
+                    $ca_reject_reason = $ca_too_large_reason
+                } else {
+                    # ReadAllText, not Get-Content -Raw (PowerShell 3.0+). It throws on any read
+                    # failure (permission denied, file locked), so the catch below reports the
+                    # real cause instead of the check after it misreporting an empty file.
+                    $ca_pem = [System.IO.File]::ReadAllText($ca_snapshot)
+                }
+            }
         } catch {
             $ca_reject_reason = "could not be read ($($_.Exception.Message))"
         }
     }
 
-    # Cheap bound before ever parsing it: empty or implausibly large for a CA
-    # certificate is rejected the same way a malformed one is.
-    if (-Not $ca_reject_reason -and ([string]::IsNullOrEmpty($ca_pem) -or $ca_pem.Length -gt 65536)) {
-        $ca_reject_reason = "is empty or larger than the 64 KiB a CA certificate should ever need"
+    if (-Not $ca_reject_reason -and [string]::IsNullOrEmpty($ca_pem)) {
+        $ca_reject_reason = "is empty"
     }
 
     # A trust store is legitimately a BUNDLE since #39321: the agent adopts up to
@@ -499,6 +513,10 @@ if (-Not $incoming_item) {
             $ca_cert_window = $null
 
             try {
+                # \s below also matches Unicode spaces, which would then be installed as is.
+                if ($ca_match.Value -match '[^\x00-\x7F]') {
+                    throw "non-ASCII characters in the block"
+                }
                 $ca_base64 = ($ca_match.Groups[1].Value -replace '[\r\n\s]', '')
                 $ca_bytes = [System.Convert]::FromBase64String($ca_base64)
                 # New-Object, not the ::new() static-method syntax: ::new() requires
@@ -633,6 +651,13 @@ function probe_tcp($server, $port) {
 # handshake failure falls back to a TCP-only check, since older hosts can't negotiate the
 # manager's TLS 1.3 minimum (#38607); any non-TLS error is a real "not reachable".
 function probe_server($server, $port, $endpoint) {
+    # PowerShell 2.0 has no Invoke-WebRequest, and its .NET 2.0 runtime cannot reach a
+    # TLS 1.3 endpoint anyway, so it gets the same TCP-only check as a failed handshake.
+    if (-Not (Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue)) {
+        write-output "$(Get-Date -format u) - Invoke-WebRequest is not available (PowerShell $($PSVersionTable.PSVersion)), falling back to a TCP connectivity check (manager endpoint not verified)." >> .\upgrade\upgrade.log
+        return probe_tcp $server $port
+    }
+
     $saved_callback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
     try {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = [WazuhProbeTrust]::Always
@@ -667,6 +692,11 @@ function probe_server($server, $port, $endpoint) {
 # deliberately accepts any certificate so a plain reachability check never depends on
 # TLS trust -- but it is exactly what AGENT_VERIFY_SYSTEM needs to work post-upgrade.
 function probe_server_verified($server, $port, $endpoint) {
+    if (-Not (Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue)) {
+        write-output "$(Get-Date -format u) - Certificate trust check not possible: Invoke-WebRequest is not available (PowerShell $($PSVersionTable.PSVersion)); the system trust store is treated as not verifying the manager's certificate." >> .\upgrade\upgrade.log
+        return $false
+    }
+
     $saved_callback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
     try {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $null
@@ -763,7 +793,8 @@ function ParseManagerEndpoint($raw) {
             if ($after.StartsWith(":")) { $port_given = $after.Substring(1) } else { return $false }
         }
     } else {
-        $colons = ($authority.ToCharArray() | Where-Object { $_ -eq ':' }).Count
+        # @(): on PowerShell 2.0 a single match is a bare [char] with no .Count.
+        $colons = @($authority.ToCharArray() | Where-Object { $_ -eq ':' }).Count
         if ($colons -gt 1) {
             return $false
         } elseif ($colons -eq 1) {
@@ -1061,7 +1092,8 @@ if ($ca_validated) {
     # truncate each other's staging file. Named like the incoming snapshot above instead.
     $ca_tmp_file = Join-Path (Split-Path $default_ca_file) ".root-ca.pem.upgrade-tmp"
     try {
-        Set-Content -Path $ca_tmp_file -Value $ca_pem -NoNewline -ErrorAction Stop
+        # WriteAllText, not Set-Content -NoNewline (PowerShell 5.0+): writes $ca_pem as is.
+        [System.IO.File]::WriteAllText($ca_tmp_file, $ca_pem)
         Move-Item -Force -Path $ca_tmp_file -Destination $default_ca_file -ErrorAction Stop
     } catch {
         Write-Output "$(Get-Date -format u) - Could not install the delivered CA at $($default_ca_file) (write failure: $($_.Exception.Message)); leaving any existing anchor untouched and continuing the upgrade." >> .\upgrade\upgrade.log

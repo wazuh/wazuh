@@ -95,8 +95,12 @@ health monitor, the HTTP server) appends its name in parentheses to the tag of w
 | `wazuh-manager-analysisd(monitoring)` | the indexer connector's node health monitor, inside the engine; it appears only when the monitor has something to log, so a healthy default-level log may not contain it |
 
 Two manager programs that are not
-daemons write to the same file under their own name: `wazuh-manager-control` (a refused start, restart, reload or
-check, and the credential resolver's lines it relays) and `bin/verify-agent-conf` (`verify-agent-conf`, when it
+daemons write to the manager log under their own name. `wazuh-manager-control` (a refused start, restart, reload
+or check, the credential resolver's lines it relays, and a WARNING when the resolver is missing and the
+credential steps are skipped) writes each line in every format `log_format` lists, the JSON one with the
+`timestamp`, `tag`, `level` and `description` fields; when the configuration does not load, the format is
+unknown and its lines go to `logs/wazuh-manager.log`, where a daemon refusing that file writes too. The other
+is `bin/verify-agent-conf` (`verify-agent-conf`, when it
 checks a shared `agent.conf`; the SCA block's lines are reported as `verify-agent-conf:sca`, and some lines of
 the AWS and Google Cloud blocks as `verify-agent-conf:aws-s3`, `verify-agent-conf:gcp-pubsub` and
 `verify-agent-conf:gcp-bucket` — their value errors, such as `Invalid content for tag '<tag>' at module

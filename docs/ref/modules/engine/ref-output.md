@@ -156,6 +156,10 @@ wazuh-indexer:
   `wazuh-events-v5-${wazuh.integration.category}-custom`. A name that breaks these rules makes the asset fail to build.
   A name outside the default data streams must also be prepared on the indexer, or every event sent to it is dropped:
   see [Data streams the manager can write to](#data-streams-the-manager-can-write-to).
+- Something must follow the prefix: the bare `wazuh-events-v5-` makes the asset fail to build.
+- The characters written outside the placeholders may add up to at most 255, since they are part of the name of every
+  event; more makes the asset fail to build
+  (`Stage 'wazuh-indexer' expects an index name of at most 255 characters but got <n> characters outside placeholders`).
 - Each `${field}` placeholder is replaced, for every event, with the value of that event field. The field must exist and
   hold a string; otherwise the event is not indexed and the operation fails (trace:
   `write.output(wazuh-indexer/<index>) -> Couldn't get field ${field} from event`).
@@ -218,10 +222,30 @@ role is reserved and cannot be edited).
 ### Asset example
 
 An output that writes to a data stream of its own; `wazuh-events-v5-${wazuh.integration.category}-custom` must be
-prepared on the indexer for every category first (see [Data streams the manager can write to](#data-streams-the-manager-can-write-to)):
+prepared on the indexer for every category first (see [Data streams the manager can write to](#data-streams-the-manager-can-write-to)).
+The `name` and `enabled` keys are required in every output file: `name` has the form `output/<name>/<version>` and
+is unique in its folder, `enabled` is a boolean, the only other top-level keys are `metadata`, `id`, `parents`,
+`definitions`, `check` and `outputs`, and the keys can be written in any order. `outputs/default/` must
+exist: every space with no folder of its own reads it. `wazuh-manager-control check`, and therefore every start,
+restart and reload, reads the files of **every** folder under `outputs/` as the `wazuh-manager` user, whether a space
+is named after the folder or not, and refuses, naming it, a file that cannot be read, is empty, is not valid YAML or
+breaks one of those rules, and a folder that holds no output file:
+`Error loading the outputs: Invalid output file '<path>': Output document /enabled is not a boolean or does not exist`,
+or `… unknown key 'output'` for a misspelt key.
+Keep backups and files not in use outside `outputs/`.
+
+The checks do not build the outputs, though: a file they accept can still fail to build (an unknown helper, a wrong
+stage). The policy of every space that reads the file then fails as a whole, as it does for any other asset: the
+engine logs `[CM::Sync] Failed to sync namespace in route for space '<space>': … Error building Output <name>: …`
+in `logs/wazuh-manager.log`, the space is reported as `failed` and not `available`, the engine's `ready` flag is
+`false`, and the events of that space are discarded until the file is fixed and the manager restarted. A space
+whose outputs are all `enabled: false` is not an error; the engine logs
+`Space '<space>' has no enabled output: its events are processed and sent nowhere` as a WARNING. After adding or
+changing an output file, look for those lines:
 
 ```yaml
 name: output/custom-indexer/0
+enabled: true
 
 metadata:
   module: wazuh

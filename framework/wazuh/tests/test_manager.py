@@ -678,6 +678,23 @@ def test_ossec_log_q(mock_exists, mock_active_logging_format, q, field, operatio
             assert all(log[field] in values for log in result.render()['data']['affected_items'])
 
 
+@pytest.mark.parametrize('level, tag, q, total_items', [
+    ('error', None, 'tag=wazuh-manager-modulesd:database,tag=wazuh-manager-modulesd:aws-s3', 1),
+    (None, 'wazuh-manager-modulesd:database', 'level=debug,level=warning', 2),
+    ('info', 'wazuh-manager-modulesd:aws-s3', 'level=info,level=warning', 2),
+])
+@patch("wazuh.core.manager.get_wazuh_active_logging_format", return_value=LoggingFormat.plain)
+@patch("wazuh.core.manager.exists", return_value=True)
+def test_ossec_log_level_tag_with_q_or(mock_exists, mock_active_logging_format, level, tag, q, total_items):
+    """Check that the level and tag parameters still apply when q contains an OR."""
+    with patch('wazuh.core.manager.tail', return_value=get_logs().splitlines()):
+        result = ossec_log(level=level, tag=tag, q=q).render()['data']
+
+    assert result['total_affected_items'] == total_items
+    assert all((level is None or log['level'] == level) and (tag is None or log['tag'] == tag)
+               for log in result['affected_items'])
+
+
 @patch("wazuh.core.manager.get_wazuh_active_logging_format", return_value=LoggingFormat.plain)
 @patch("wazuh.core.manager.exists", return_value=True)
 def test_ossec_log_summary(mock_exists, mock_active_logging_format):
@@ -1035,6 +1052,43 @@ def test_update_manager_conf_ko(update_mocks, new_conf, failing, error, expected
     if failing != 'validate_manager_conf':
         update_mocks['write_manager_conf'].assert_not_called()
     update_mocks['safe_move'].assert_called_once()
+
+
+@pytest.mark.parametrize('current_error', [WazuhError(1130, '/cluster/bogus_option'), WazuhError(1131)])
+def test_update_manager_conf_repairs_an_invalid_current_file(update_mocks, current_error):
+    """When the file on disk does not load, a caller holding cluster:read_secrets can still replace it."""
+    update_mocks['load_manager_conf'].side_effect = current_error
+    update_mocks['can_read_secrets'].return_value = True
+    new_conf = "<wazuh_config>\n  <cluster>\n    <name>wazuh</name>\n  </cluster>\n</wazuh_config>\n"
+
+    with patch('wazuh.manager.check_upload_without_current') as check_mock:
+        result = update_manager_conf(new_conf=new_conf)
+
+    assert result.render()['data']['total_failed_items'] == 0
+    check_mock.assert_called_once_with(True)
+    update_mocks['check_protected_sections'].assert_not_called()
+    update_mocks['load_manager_conf_text'].assert_called_once_with(new_conf)
+    update_mocks['write_manager_conf'].assert_called_once_with(new_conf)
+
+
+def test_update_manager_conf_does_not_repair_without_read_secrets(update_mocks):
+    """With nothing to compare the new text with, a caller who may not read secrets is refused before any write."""
+    update_mocks['load_manager_conf'].side_effect = WazuhError(1130, '/cluster/bogus_option')
+
+    result = update_manager_conf(new_conf="<wazuh_config><cluster><name>wazuh</name></cluster></wazuh_config>")
+
+    assert result.render()['data']['failed_items'][0]['error']['code'] == 1132
+    update_mocks['write_manager_conf'].assert_not_called()
+
+
+def test_update_manager_conf_reports_a_current_file_that_cannot_be_read(update_mocks):
+    """Only an invalid file is repaired: one that cannot be read at all is reported as it is."""
+    update_mocks['load_manager_conf'].side_effect = WazuhError(1101)
+
+    result = update_manager_conf(new_conf="<wazuh_config><cluster><name>wazuh</name></cluster></wazuh_config>")
+
+    assert result.render()['data']['failed_items'][0]['error']['code'] == 1101
+    update_mocks['write_manager_conf'].assert_not_called()
 
 
 CLUSTER_KEY = 'c98b62a9b6169ac5f67dae55ae4a9088'

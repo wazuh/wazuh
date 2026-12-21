@@ -410,9 +410,10 @@ unattended recovery capability:
 
 - It is **narrower**: it rotates the key of that one agent id and cannot mint a
   new identity. A stolen secret is worth one endpoint, not the fleet.
-- It gets `client.keys`'s protection (mode `0640`, same owner), because it has
-  `client.keys`'s power. A process that can rewrite the key already owns the
-  agent.
+- It gets `client.keys`'s protection (mode `0640`, group `wazuh`), because it
+  has `client.keys`'s power. A process that can rewrite the key already owns the
+  agent. Its owner is the agent user that writes it (`wazuh:wazuh`), while the
+  packaged `client.keys` is `root:wazuh`.
 - It must stay writable by the unprivileged agent user: every rotation is
   performed by the running daemon, after the privilege drop.
 
@@ -683,9 +684,11 @@ agent.https_download_attempts=2
 
 # Consecutive undeliverable /control steps before event producers pause;
 # one deliverable step releases the pause (default: 2, range 1-1000)
-# Undeliverable means unreachable, a rejected key or a rejected version. Answers that
+# Undeliverable means unreachable, a rejected key, a rejected version or connections the
+# manager refuses with HTTP 403. Answers that
 # clear on their own (5xx, 429, 503, 413, 400) are excluded and reset the streak, so
-# persistent 503s never reach this threshold.
+# persistent 503s never reach this threshold. The pause warning names the cause, and is
+# logged again if the cause changes while paused.
 agent.https_producer_pause_threshold=2
 ```
 

@@ -41,6 +41,7 @@ if __name__ == "__main__":
 
 try:
     import wazuh.agent
+    from api.validator import format_wazuh_version
     from wazuh.agent import upgrade_agents
     from wazuh.core.exception import WazuhError
     from wazuh.core.cluster import utils as cluster_utils
@@ -55,6 +56,29 @@ def signal_handler(n_signal, frame):
     exit(1)
 
 
+def wazuh_version(value: str) -> str:
+    """Accept the version formats the API accepts for `upgrade_version`.
+
+    Parameters
+    ----------
+    value : str
+        Value of the -v/--version argument.
+
+    Raises
+    ------
+    argparse.ArgumentTypeError
+        The value does not match the 'wazuh_version' format.
+
+    Returns
+    -------
+    str
+        The value, unchanged.
+    """
+    if not format_wazuh_version(value):
+        raise argparse.ArgumentTypeError(f"invalid version '{value}', expected X.Y.Z, vX.Y.Z or 'wazuh vX.Y.Z'")
+    return value
+
+
 def get_script_arguments() -> argparse.Namespace:
     """Get script arguments.
 
@@ -67,8 +91,10 @@ def get_script_arguments() -> argparse.Namespace:
     parser.add_argument("-a", "--agents", nargs='+', help="Agent IDs to upgrade.")
     parser.add_argument("-r", "--repository", type=str,
                         help="Specify a repository URL. [Default: task-manager.wpk_repository if set, otherwise "
-                             "packages.wazuh.com/<major>.x/wpk/ for the target version]")
-    parser.add_argument("-v", "--version", type=str, help="Version to upgrade. [Default: the manager's version]")
+                             "packages.wazuh.com/production/<major>.x/wpk/ for the target version, "
+                             "packages.wazuh.com/4.x/wpk/ for a 4.x target]")
+    parser.add_argument("-v", "--version", type=wazuh_version,
+                        help="Version to upgrade. [Default: the manager's version]")
     parser.add_argument("-F", "--force", action="store_true",
                         help="Forces the agents to upgrade, ignoring version validations.")
     parser.add_argument("-s", "--silent", action="store_true", help="Do not show output.")
@@ -85,7 +111,7 @@ def get_script_arguments() -> argparse.Namespace:
     parser.add_argument("--http", action="store_true",
                         help="Uses http protocol instead of https. Accepted only when the manager's configured WPK "
                              "repository is already an http:// URL.")
-    parser.add_argument("--package_type", type=str, help="Use rpm or deb packages for linux platforms.")
+    parser.add_argument("--package_type", choices=['rpm', 'deb'], help="Use rpm or deb packages for linux platforms.")
 
     return parser
 

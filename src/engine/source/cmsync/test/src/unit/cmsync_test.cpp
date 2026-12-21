@@ -198,6 +198,50 @@ TEST_F(CMSyncConstructorTest, LoadsExistingStateWithoutReinitializingDefaultsOnZ
     EXPECT_NO_THROW((cm::sync::CMSync {indexer, crud, store, router, DEFAULT_ATTEMPTS, 0u}));
 }
 
+// A route restored from the store whose policy did not build exists but is not enabled: the space is enabled
+// and has no working route, which is what the status reports as not ready
+TEST_F(CMSyncConstructorTest, RestoredRouteThatIsNotEnabledIsNotAvailable)
+{
+    auto state = createStoredStateWithNs("standard", "current_ns");
+    json::Json enabledEntry {state.getArray().value().front()};
+    enabledEntry.setBool(true, "/enabled");
+    state.setArray();
+    state.appendJson(enabledEntry);
+
+    EXPECT_CALL(*store, existsDoc(STORE_NAME_CMSYNC)).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*store, readDoc(STORE_NAME_CMSYNC)).WillOnce(::testing::Return(store::mocks::storeReadDocResp(state)));
+    EXPECT_CALL(*router, existsEntry("cmsync_standard")).WillRepeatedly(::testing::Return(true));
+    auto entry = makeRouterEntry("cmsync_standard", "current_ns", 1, router::env::State::DISABLED, "");
+    EXPECT_CALL(*router, getEntry("cmsync_standard"))
+        .WillRepeatedly(::testing::Return(base::RespOrError<router::prod::Entry>(entry)));
+
+    cm::sync::CMSync sync {indexer, crud, store, router, DEFAULT_ATTEMPTS, 0U};
+
+    const auto status = sync.getSpacesStatus();
+    ASSERT_EQ(status.size(), 1U);
+    EXPECT_TRUE(status[0].enabled);
+    EXPECT_FALSE(status[0].available);
+}
+
+TEST_F(CMSyncConstructorTest, RestoredRouteThatIsEnabledIsAvailable)
+{
+    auto state = createStoredStateWithNs("standard", "current_ns");
+
+    EXPECT_CALL(*store, existsDoc(STORE_NAME_CMSYNC)).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*store, readDoc(STORE_NAME_CMSYNC)).WillOnce(::testing::Return(store::mocks::storeReadDocResp(state)));
+    EXPECT_CALL(*router, existsEntry("cmsync_standard")).WillRepeatedly(::testing::Return(true));
+    auto entry = makeRouterEntry("cmsync_standard", "current_ns", 1, router::env::State::ENABLED, "hash");
+    EXPECT_CALL(*router, getEntry("cmsync_standard"))
+        .WillRepeatedly(::testing::Return(base::RespOrError<router::prod::Entry>(entry)));
+
+    cm::sync::CMSync sync {indexer, crud, store, router, DEFAULT_ATTEMPTS, 0U};
+
+    const auto status = sync.getSpacesStatus();
+    ASSERT_EQ(status.size(), 1U);
+    EXPECT_TRUE(status[0].available);
+    EXPECT_EQ(status[0].hash, "hash");
+}
+
 TEST_F(CMSyncConstructorTest, ThrowsWhenReadDocFailsDuringLoad)
 {
     EXPECT_CALL(*store, existsDoc(STORE_NAME_CMSYNC)).WillOnce(::testing::Return(true));

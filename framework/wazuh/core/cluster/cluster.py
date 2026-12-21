@@ -107,7 +107,39 @@ def get_node():
     data["cluster"] = config_cluster["name"]
     data["type"] = config_cluster["node_type"]
 
+    global _known_node
+    _known_node = dict(data)
+
     return data
+
+
+# What get_node() answered the last time the configuration could be read.
+_known_node = None
+
+
+def get_known_node() -> dict:
+    """Get the node information, as last read when the configuration cannot be read now.
+
+    A node keeps the name and role it started with until it restarts, whatever happens to its configuration file
+    meanwhile. What must keep working while the file is invalid (telling which node a permission is checked
+    against, so that the file can be repaired) asks here.
+
+    Raises
+    ------
+    WazuhError(3006)
+        The configuration cannot be read and never was in this process.
+
+    Returns
+    -------
+    dict
+        Dict containing current node_name, node_type and cluster_name.
+    """
+    try:
+        return get_node()
+    except WazuhError:
+        if _known_node is None:
+            raise
+        return dict(_known_node)
 
 #
 # Files
@@ -341,9 +373,10 @@ def compress_files(name, list_path, cluster_control_json=None, max_zip_size=None
                                                             f'{local_path(file)}')
                         update_cluster_control(file, cluster_control_json)
                         continue
-                    # Compress the content of each file and surrounds it with separators.
-                    new_file = f'{file}{PATH_SEP}'.encode() + zlib.compress(new_file, level=compress_level) + \
-                               FILE_SEP.encode()
+                    # Compress the content of each file and surrounds it with separators. The path keeps the
+                    # bytes it has on disk, which need not be valid UTF-8.
+                    new_file = os.fsencode(file) + PATH_SEP.encode() + \
+                               zlib.compress(new_file, level=compress_level) + FILE_SEP.encode()
 
                 if (len(new_file) + zip_size) <= max_zip_size:
                     # Append the new compressed file to previous ones only if total size is under max allowed.
@@ -476,7 +509,7 @@ def decompress_files(compress_path, ko_files_name="files_metadata.json"):
 
                 for file in files:
                     filepath, content = file.split(PATH_SEP.encode(), 1)
-                    full_path = safe_join(decompress_dir, filepath.decode())
+                    full_path = safe_join(decompress_dir, os.fsdecode(filepath))
                     if not os.path.exists(os.path.dirname(full_path)):
                         try:
                             os.makedirs(os.path.dirname(full_path))

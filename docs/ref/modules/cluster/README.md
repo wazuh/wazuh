@@ -178,11 +178,11 @@ when the daemon cannot read the `<indexer>` section at its start does it log the
 `Error loading indexer configuration: <reason>` before it), and then it runs none of them until it
 is restarted.
 
-The indexer is checked every 300 s while it is reachable. The scheme of `<indexer><hosts>` decides
-TLS: `https://` hosts use `<ssl>`, `http://` hosts ignore it, and a list mixing both is refused. Two
-kinds of failure are told apart:
+The indexer is checked every 300 s while it is reachable. The scheme of each `<indexer><hosts>` URL
+decides TLS for that host: `https://` hosts use `<ssl>`, `http://` hosts ignore it, and a list can mix
+both. Two kinds of failure are told apart:
 
-- **A configuration that cannot work** — an `<indexer>` section that does not parse, mixed schemes, a
+- **A configuration that cannot work** — an `<indexer>` section that does not parse, a
   `<certificate>` without its `<key>`, a TLS file that cannot be loaded, or a missing indexer
   credential in the keystore — is logged once, as an error: `Indexer tasks cannot start, the indexer
   configuration is not usable: <reason>`. It is logged again only when the reason changes, and is
@@ -231,9 +231,11 @@ command-line options, for running it by hand:
 | `-d` | Enable debug messages; repeat (`-dd`) for more verbosity |
 | `-V` | Print the version and exit |
 | `-r` | Run as root instead of dropping privileges to `wazuh-manager`. `wazuh-manager-control` only acts on processes that run as `wazuh-manager`: `status` reports a daemon started this way as not running and `stop` leaves it running (`<daemon>: Process <pid> does not run as wazuh-manager, left running.`), so stop it by hand |
-| `-t` | Read and check the cluster configuration, then exit (`0` when valid, `1` otherwise). A valid configuration prints nothing; a refused one prints `ERROR: <reason>` on standard error (schema violations read `ERROR: Error 3006 - Error reading cluster configuration: ...`, a bad `nodes` entry `Error 3004`), and also writes it to `logs/cluster.log` only when the file checked is the live configuration (a copy named with `-c` reports refusals on standard error only; a non-fatal warning, such as more than one `<node>`, is written to the live `logs/cluster.log` even for a copy) |
+| `-t` | Read and check the cluster configuration, then exit (`0` when valid, `1` otherwise). A valid configuration prints nothing; a refused one prints `ERROR: <reason>` on standard error (schema violations read `ERROR: Error 3006 - Error reading cluster configuration: ...`, a bad `nodes` entry `Error 3004`), and also writes it to `logs/cluster.log` only when the file checked is the live configuration (a copy named with `-c` reports refusals on standard error only; a non-fatal warning, such as more than one `<node>`, is written to the live `logs/cluster.log` even for a copy). Run by root, the daemon reads the file as `wazuh-manager`: a copy that account cannot read is refused with `Error 3006 - Error reading cluster configuration: Error reading file: configuration file cannot be read: <file>: Permission denied (read as user 'wazuh-manager')` |
 | `-c <file>` | Configuration file to read the `<cluster>` section from (default `/etc/wazuh-manager/wazuh-manager.conf`) |
 | `-h` | Print the help and exit |
+
+An unknown option, or `-c` with no file name, prints the usage and the reason on standard error and exits `2`.
 
 The debug level can also be set with the `wazuh_clusterd.debug` internal option (see
 [Internal Options](configuration.md#internal-options)); when it is non-zero it takes precedence over

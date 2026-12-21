@@ -7,8 +7,6 @@ include_directories(${SRC_FOLDER}/external/googletest/googlemock/include/)
 
 link_directories(${SRC_FOLDER}/external/googletest/lib/)
 
-# runValgrind discovers module test binaries in build/bin by the
-# "<module basename>*_test" naming; keep both properties intact.
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 
 set(UNIT_SRC_DIR ${CMAKE_CURRENT_LIST_DIR}/unit)

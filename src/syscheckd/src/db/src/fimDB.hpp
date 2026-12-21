@@ -136,8 +136,9 @@ class FIMDB
          *
          * @param item json item that represent the fim_entry data
          * @param callbackData Pointer to the callback used after update rows
+         * @return false if the update was skipped because FIMDB is not initialized or is shutting down.
          */
-        void updateItem(const nlohmann::json& item, ResultCallbackData& callbackData);
+        bool updateItem(const nlohmann::json& item, ResultCallbackData& callbackData);
 
         /**
          * @brief Execute a query given and uses the callbackData in these rows

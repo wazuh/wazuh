@@ -69,8 +69,8 @@ curl -k -X GET "https://localhost:55000/?pretty=true" \
 {
   "data": {
     "title": "Wazuh API REST",
-    "api_version": "5.0.0",
-    "revision": "rc3",
+    "api_version": "5.0.4",
+    "revision": "alpha0",
     "license_name": "GPL 2.0",
     "license_url": "https://github.com/wazuh/wazuh/blob/v5.0.0-rc3/LICENSE",
     "hostname": "wazuh-manager",
@@ -282,7 +282,10 @@ curl -k -X GET "https://localhost:55000/cluster/nodes?type=worker&pretty=true" \
 
 #### Restart cluster
 
-**`PUT /cluster/restart`** — Restart every cluster node, or those named in `nodes_list`. It answers `202`.
+**`PUT /cluster/restart`** — Restart every cluster node, or those named in `nodes_list`. It answers `202`. The
+`202` says the request was sent, not that the node restarted: on a systemd installation the node checks its
+configuration and credentials after answering, and a refusal leaves it running with the reason in its log
+([Error Handling](#error-handling)).
 
 ```bash
 curl -k -X PUT "https://localhost:55000/cluster/restart?pretty=true" \
@@ -364,7 +367,7 @@ curl -k -X GET "https://localhost:55000/mitre/mitigations?q=deprecated%3Dfalse%3
 | POST | `/agents/insert/quick` | Quick insertion |
 | POST | `/agents/enrollment-tokens` | Mint an enrollment token (the `token` is returned once) |
 | GET | `/agents/enrollment-tokens` | List enrollment tokens (never their credential) |
-| DELETE | `/agents/enrollment-tokens/{token_id}` | Revoke an enrollment token (`404` `1767` for an unknown id; an already revoked one answers `200` again) |
+| DELETE | `/agents/enrollment-tokens/{token_id}` | Revoke an enrollment token (`404` `1767` for an unknown id; an already revoked one answers `200` again). The record stays listed as revoked until a purge: no call removes one token alone |
 | DELETE | `/agents/enrollment-tokens` | Purge enrollment tokens: `status=dead` (default) removes the ones that can no longer enrol anybody, `status=all` empties the store |
 | PUT | `/agents/{agent_id}/restart` | Restart agent (v5.0.0+) |
 | PUT | `/agents/{agent_id}/reload` | Reload agent config (v5.0.0+) |
@@ -416,7 +419,7 @@ curl -k -X GET "https://localhost:55000/mitre/mitigations?q=deprecated%3Dfalse%3
 | GET | `/cluster/{node_id}/status` | Node status |
 | GET | `/cluster/{node_id}/info` | Node info |
 | GET | `/cluster/{node_id}/configuration` | Node config. Sensitive values are masked unless the caller holds `cluster:read_secrets` over that node |
-| PUT | `/cluster/{node_id}/configuration` | Update node config. A body over 1 MiB, the most the manager reads from its configuration file, is refused with `1130` (`configuration file larger than 1048576 bytes`) whatever [`max_upload_size`](configuration.md#max_upload_size) allows. A cluster key sent back masked keeps the current one; changing it, or changing the indexer section, requires `cluster:read_secrets` over that node (`1132` otherwise) |
+| PUT | `/cluster/{node_id}/configuration` | Update node config. A body over 1 MiB, the most the manager reads from its configuration file, is refused with `1130` (`configuration file larger than 1048576 bytes`) whatever [`max_upload_size`](configuration.md#max_upload_size) allows. A cluster key sent back masked keeps the current one; changing it, or changing the indexer section, requires `cluster:read_secrets` over that node (`1132` otherwise). A node whose current file is not valid is repaired the same way ([Error Handling](#error-handling)) |
 | GET | `/cluster/{node_id}/configuration/{component}/{configuration}` | Active config, from the daemon that holds it. The valid pairs are `auth/auth`, `request/global`, `request/remote`, `request/internal` (remoted's `remoted.*` internal options), `wazuh-manager-db/wdb`, `wazuh-manager-db/internal` (`wazuh_db.*` internal options) and `wmodules/wmodules`; any other pair is an error. `auth/auth` carries the enrollment password, masked unless the caller holds `cluster:read_secrets` over that node; serving it in clear is logged as `secret_read` in that node's `cluster.log` |
 | GET | `/cluster/{node_id}/daemons/stats` | Daemon stats |
 | GET | `/cluster/{node_id}/daemons/remoted/tls` | TLS certificate validity of remoted's listener and its CA bundle (dates, `x509-sha256` identities, which CA signs the leaf). `available: false` with a `reason` when remoted on that node cannot answer |
@@ -564,8 +567,9 @@ own and one is enough, as with every other operator: `q=references.url=null` ret
 one reference that has no URL, and `q=references.url!=null` those with at least one that has it, so an object
 with both kinds of reference is returned by both. A MITRE field that holds the text `null` is not matched by it.
 On the other collections filtered in memory `null` is plain text. The collections filtered in SQL, such as
-agents, read the lowercase `null` as "no value" (`q=version=null` returns the agents with no version) and any
-other case as text.
+agents, read the lowercase `null` as "no value" for any field, a date included (`q=version=null` returns the
+agents with no version, `q=lastKeepAlive!=null` those that reported at least once) and any other case as text;
+there `null` takes only `=` and `!=`, and `<`, `>` or `~` answer `400` with error `1409`.
 
 With any other literal or operator, a clause on a nested field that no item has matches nothing
 (`q=references.nosuch!=x` returns no objects).
@@ -620,9 +624,9 @@ specification's `PermissionDeniedResponse`:
 | 404       | Not Found         | Invalid endpoint, or the named resource does not exist: a group (`1710`), a file in a group (`1006`), a cluster node (`1730`), an enrollment token (`1767`). A request without a valid token to an invalid endpoint gets `401` |
 | 405       | Method Not Allowed | Invalid HTTP method. A request without a valid token gets `401` |
 | 413       | Payload Too Large | Request body too large. The body carries `"error": 413` (the HTTP status, not an error code) |
-| 415       | Unsupported Media Type | A body sent with no `Content-Type` at all carries error `6002`, on every operation that takes a body, the `run_as` login included; `PUT /cluster/{node_id}/configuration` accepts `application/octet-stream`, but a body with no `Content-Type` is still refused there, not read as one. A `Content-Type` the operation's specification does not list is refused earlier, by the request validator: the body has only `title` and `detail` (`Unsupported Media Type`), with no Wazuh error code |
+| 415       | Unsupported Media Type | A body sent with no `Content-Type` at all carries error `6002`, on every operation that takes a body, the `run_as` login included; `PUT /cluster/{node_id}/configuration` accepts `application/octet-stream`, but a body with no `Content-Type` is still refused there, not read as one. The request validator runs first and reads a body with no `Content-Type` as the operation's first listed type, so a body that also fails the operation's schema answers `400`: `6002` is the answer to an otherwise valid body. A `Content-Type` the operation's specification does not list is refused earlier, by the request validator: the body has only `title` and `detail` (`Unsupported Media Type`), with no Wazuh error code |
 | 417       | Expectation Failed | An `Expect` header other than `100-continue`, on a declared route |
-| 429       | Too Many Requests | Rate limit exceeded (`6001` authenticated, `6005` unauthenticated), or too many logins already waiting for their password check (`6006`) |
+| 429       | Too Many Requests | Rate limit exceeded (`6001` authenticated, `6005` unauthenticated; both carry a `Retry-After` header with the seconds until the limit's minute ends), or too many logins already being checked, in the login queue or for one user from one client (`6006`, no `Retry-After`) |
 | 500       | Internal Error    | Check `logs/api.log`; also a request that exceeded `intervals.request_timeout` without `wait_for_complete=true` (`3021`), or a core daemon that is down (`1017`, below) |
 
 An invalid endpoint or method counts against the same rate limit as a declared route: `max_request_per_minute`
@@ -678,25 +682,57 @@ While one of the core daemons (`wazuh-manager-modulesd`, `wazuh-manager-analysis
 (`GET /cluster/status`, `GET /cluster/healthcheck`, `GET /cluster/{node_id}/status`) and
 `PUT /cluster/restart` and `PUT /cluster/reload` keep working, so a node can be inspected and restarted
 remotely. They work without `wazuh-manager-modulesd` too: when its control socket (`control.sock`) does not
-exist or refuses the connection, the node runs `bin/wazuh-manager-service-control restart|reload` itself
-(the helper modulesd would run) and logs a `WARNING` naming the socket error. The node waits up to 5
-seconds for the helper to accept, then up to 4 more for the configuration and credentials check it runs
-before handing the action to systemd. A refusal in either is a failed item `1904` (*The manager
-service-control helper refused the restart request*, or *the reload request*, with its exit code and reason,
-such as `the manager configuration or credentials check failed; the manager was not restarted`, or `… was not
-reloaded` for a reload), and the manager keeps running; a
-helper that cannot be run is `1903`. A failure the node no longer waits for (a longer check, or `systemctl`
-itself) is logged as an `ERROR` in `api.log` (`cluster.log` on a worker): `The manager restart run by
+exist or refuses the connection, the node does what modulesd would and logs a `WARNING` naming the socket
+error. On a systemd installation it has systemd run `bin/wazuh-manager-service-control` as root through a
+request file ([Restart and reload under systemd](../control/README.md#restart-and-reload-under-systemd)) and
+answers without waiting for it; a request it cannot make (the action's path unit is not active, or the file
+cannot be created) is `1903`. A refusal by the configuration and credentials
+check the helper runs first is then not an API error: the manager keeps running and the reason is in
+`wazuh-manager.log` and in the journal of `wazuh-manager-service-control@restart.service` (or `@reload`).
+Otherwise (no systemd) the node runs the helper itself and waits up to 5 seconds for it to accept, then up to 4
+more for that check. A refusal in either is a failed item `1904` (*The manager service-control helper
+refused the restart request*, or *the reload request*, with its exit code and reason, such as `the manager
+configuration or credentials check failed; the manager was not restarted`, or `… was not reloaded` for a
+reload), and the manager keeps running; a helper that cannot be run is `1903`. A failure the node no longer
+waits for (a longer check, or the action itself) is logged as an `ERROR` in `api.log` (`cluster.log` on a
+worker): `The manager restart run by
 wazuh-manager-service-control failed (exit code 1): …`. While modulesd runs, the request goes through its
-control socket instead, which answers as soon as the helper accepts. See
-[the control module](../control/README.md#manager-restart-and-reload).
+control socket instead, which answers as soon as the request file is written (with systemd) or the helper
+accepts. See [the control module](../control/README.md#manager-restart-and-reload).
+
+`wazuh-manager-clusterd` is what the master reaches the other nodes through. While it is down on the
+master, `GET /cluster/status` reports `"running": "no"`, `GET /cluster/{node_id}/status` still answers for
+the master itself, and `PUT /cluster/restart` and `PUT /cluster/reload` restart or reload the master alone
+(which starts the daemon again); a worker named in `nodes_list` is a failed item with error `3009`, as is
+any other name, since the nodes cannot be listed. Asked for every node (`nodes_list` omitted), the answer
+names only the master and its message says that the other nodes could not be reached. Every
+other `/cluster/*` request answers `500` with error `3009` (*Error executing distributed API request*) and
+the reason the local socket gave, and the same line is in `api.log`. This holds for a daemon that is not
+running: one that runs but does not answer makes every `/cluster/*` request but `GET /cluster/status` answer
+`500` with error `3020` after the request timeout, the master's status, restart and reload included, and is
+recovered from a shell.
+
+A node whose `wazuh-manager.conf` stopped being valid while it runs keeps answering.
+`GET /cluster/configuration/validation` reports it as a failed item with error `1130` and the validator's
+text, and `PUT /cluster/{node_id}/configuration` can replace the file: there is then no valid configuration to
+compare the new one with, so the upload is accepted only from a caller holding `cluster:read_secrets` over
+the node (`1132` otherwise), with both `upload_configuration` protections allowed (`1127`, `1129` otherwise),
+and a masked cluster key is refused by the schema (`1130`): send the key itself. The protections are read from
+the `api.yaml` of the node that owns the file, as for any upload. A file that does not exist is `1101`, and one
+the service account cannot read is refused with `1005` (*Error reading file*, with the reason and the account
+that read it): both are fixed from a shell. So is a master whose file
+is invalid while its `wazuh-manager-clusterd` is down, since the upload needs that daemon and a restart is
+refused by the configuration check.
 
 These codes are the framework's catalog (`framework/wazuh/core/exception.py`). The API process has a
 separate, startup-only catalog (`api/api/api_exception.py`) whose codes overlap numerically: `2000`
 invalid `api.yaml`, `2003` TLS certificate errors, `2004` configuration file not loadable, `2010`
 address already in use, `2011` logger setup error, `2012` `rbac.db` absent or failing its integrity check. They stop
 `wazuh-manager-apid` from starting and are printed as *Error when trying to start the Wazuh API* (or
-logged in `api.log` once the logger is set up); they are never returned to a client.
+logged in `api.log` once the logger is set up); they are never returned to a client. An absent `rbac.db` gives
+`2012` only when `wazuh-manager-apid` is run by hand: a start of the manager on a master seeds a new database
+first, with the default users, roles and policies and none of the previous ones
+([The published passwords](../../getting-started/credentials.md#the-published-passwords)).
 
 ---
 
@@ -713,3 +749,12 @@ The API layer (`api/validator.py`) validates all inputs with pre-compiled regex 
 | `q` filter | Query syntax (`field operator value;connector`) |
 | XML | Parsed with `defusedxml` |
 | Special chars | Separate patterns for names vs. paths |
+
+Three things this validation does not do:
+
+- **User names are case-sensitive.** `WAZUH` and `wazuh` are two users, and each logs in only with its
+  own spelling.
+- **A repeated key in a JSON body is not an error.** The last value is the one used.
+- **A JSON body is read as UTF-8.** A `charset` written after a space in the `Content-Type`
+  (`application/json; charset=utf-16`) is ignored; a body that is not valid UTF-8 answers `400` with
+  error `1911`.

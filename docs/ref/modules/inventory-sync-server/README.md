@@ -132,7 +132,9 @@ agent's documents). The situations an operator will recognize:
   they are pushed. Repeating the deletion clears both; it is idempotent, so re-running it is always
   safe. `src/wazuh_modules/inventory_sync_server/tools/send_delete_agent.py --verify` repeats it and
   counts the agent's documents before and after, which is the quickest way to see what a `200`
-  actually did (see [Test Tools](test-tools.md)).
+  actually did; it needs the indexer's admin client certificate, which a manager node of a
+  distributed deployment does not have (see [Test Tools](test-tools.md) for the indexer query to
+  run instead).
 - **Where are the metrics?** `GET /metrics` on the module's socket, UDS-local (agents can never
   reach it): `curl -s --unix-socket /var/wazuh-manager/queue/sockets/inventory-sync-http.sock
   http://localhost/metrics`. Shard depths/bytes tell you whether load is skewed;
@@ -160,7 +162,7 @@ agent's documents). The situations an operator will recognize:
 Two in-repo companions to these pages (plain paths — they live outside this book):
 
 - `src/wazuh_modules/inventory_sync_server/README.md` — the developer's map of the module: the
-  functional/non-functional requirements catalog, the full set of design decisions (D1–D39), the
+  functional/non-functional requirements catalog, the full set of design decisions (D1–D40), the
   annotated schema, the developer FAQ, and where to touch what.
 - `tools/manager_benchmark/` — the load harness: the same wire as a real fleet over UDS or
   through remoted, the `contract_*` scenarios that pin this module's `400`/`413`/`503` contracts,

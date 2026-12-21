@@ -151,9 +151,12 @@ public:
     bool operator==(const NamespaceId& other) const { return m_namespace == other.m_namespace; }
     bool operator!=(const NamespaceId& other) const { return m_namespace != other.m_namespace; }
 
+    /// A namespace is a directory of the store, so its name is bounded by the longest file name.
+    static constexpr std::size_t MAX_NAME_LENGTH {255};
+
     static inline bool isValidName(std::string_view ns)
     {
-        if (ns.empty())
+        if (ns.empty() || ns.size() > MAX_NAME_LENGTH)
         {
             return false;
         }

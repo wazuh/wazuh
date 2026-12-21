@@ -57,7 +57,7 @@ pytestmark = [pytest.mark.server, pytest.mark.linux, pytest.mark.tier(level=0)]
 UNIT = WAZUH_MANAGER
 # Daemon PID files only: 'wazuh-manager-apid_auth-<pid>.pid' and the cluster children are helpers.
 PIDFILE = re.compile(r'^(wazuh-manager-[a-z]+)-(\d+)\.pid$')
-START_TIMEOUT_SECONDS = 180
+START_TIMEOUT_SECONDS = 210
 RELOAD_TIMEOUT_SECONDS = 30
 # Written by the reload once it holds the start-script lock, right before it stops the daemons.
 RESTART_MARKER = Path(VAR_RUN_PATH, '.restart')

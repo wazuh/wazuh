@@ -63,11 +63,11 @@ APID_SCRIPT_MARKER = 'wazuh_manager_apid.py'
 
 DEFAULT_API_PORT = 55000
 
-# The retry budget in api/scripts/wazuh_manager_apid.py: BIND_MAX_RETRIES=5 retries on top of the
-# first attempt, with a BIND_BACKOFF_BASE_SECONDS=2 exponential backoff, i.e. ~62s of waiting in
+# The retry budget in api/scripts/wazuh_manager_apid.py: BIND_MAX_RETRIES=7 retries on top of the
+# first attempt, with a BIND_BACKOFF_BASE_SECONDS=2 exponential backoff, i.e. ~254s of waiting in
 # the worst case. Releasing the port well inside that leaves several attempts to spare.
 FIRST_BACKOFF_SECONDS = 2
-TOTAL_BIND_BUDGET_SECONDS = 62
+TOTAL_BIND_BUDGET_SECONDS = 254
 
 STATUS_TIMEOUT_SECONDS = 30
 LOG_TIMEOUT_SECONDS = 30

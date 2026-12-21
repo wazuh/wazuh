@@ -188,7 +188,8 @@ namespace manager_certs
     {
         none,        ///< A complete HTTP 200 whose body stayed under the cap.
         preparation, ///< `curl_easy_init()` or a security `setopt` refused: NOTHING was sent.
-        transfer     ///< The request was made and did not produce a complete 200.
+        transfer,    ///< The request was made and did not produce a complete 200.
+        verification ///< The local bundle did not verify the certificate the master presented.
     };
 
     /// What MasterTransport::get() came back with. `body` and `generation` are meaningless unless
@@ -245,6 +246,9 @@ namespace manager_certs
         TimeSource time {};               ///< Empty fields fall back to systemTimeSource().
         IoPort io {};
         LockIo lockIo {};
+        /// What to do about a bundle that does not exist, appended to the refusal. Empty means the
+        /// instruction for a node that publishes: provision it and run `stamp`.
+        std::string missingBundleHint {};
     };
 
     /**

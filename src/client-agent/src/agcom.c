@@ -335,7 +335,7 @@ void * agcom_main(__attribute__((unused)) void * arg) {
     }
 
     // Main loop
-    while (1) {
+    while (FOREVER()) {
         // Select
         FD_ZERO(&fdset);
         FD_SET(sock, &fdset);
@@ -358,14 +358,16 @@ void * agcom_main(__attribute__((unused)) void * arg) {
             continue;
         }
 
-        // Receive
-        os_calloc(OS_MAXSTR, sizeof(char), buffer);
+        // Receive. One byte more than the limit, so a request of exactly OS_MAXSTR bytes stays terminated.
+        os_calloc(OS_MAXSTR + 1, sizeof(char), buffer);
         switch (length = OS_RecvSecureTCP(peer, buffer, OS_MAXSTR), length) {
         case OS_SOCKTERR:
             merror("At agcom_main(): OS_RecvSecureTCP(): response size is bigger than expected");
+            close(peer);
             break;
         case -1:
             merror("At agcom_main(): OS_RecvSecureTCP(): %s", strerror(errno));
+            close(peer);
             break;
         case 0:
             mdebug1("Empty message from local client.");
@@ -388,7 +390,7 @@ void * agcom_main(__attribute__((unused)) void * arg) {
         os_free(buffer);
     }
 
-    /* Intentional cleanup code: the while(1) loop above currently exits only via
+    /* Intentional cleanup code: the main loop above currently exits only via
      * merror_exit(). This block ensures proper resource release if a graceful
      * exit path is added in the future. */
     // coverity[unreachable]

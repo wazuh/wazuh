@@ -18,6 +18,7 @@
 
 static int dbg_flag = 0;
 static int daemon_flag = 0;
+static int stderr_only = 0;
 static int pid;
 
 static struct{
@@ -219,6 +220,19 @@ static void _log_function(int level, const char *tag, const char * file, int lin
     va_copy(args2, args);
     va_copy(args3, args);
 
+    /* A command-line tool that reports to its caller: nothing is read from the configuration and
+       nothing is written to the log files. */
+    if (stderr_only) {
+        if (filename = strrchr(file, '/'), filename) {
+            file = filename + 1;
+        }
+        print_stderr_msg(timestamp, tag, file, line, func, strlevel[level], msg, true, args2);
+        free(timestamp);
+        va_end(args2);
+        va_end(args3);
+        return;
+    }
+
     if (!flags.initialized) {
         /* If not initialized and plain_only is true, we avoid reading the
            the ossec.conf file due to the call to many shared libraries (XML read, etc.).
@@ -345,6 +359,10 @@ static void _log_function(int level, const char *tag, const char * file, int lin
     /* args must be ended here */
     va_end(args2);
     va_end(args3);
+}
+
+void w_logging_stderr_only(void) {
+    stderr_only = 1;
 }
 
 void w_logging_init(){

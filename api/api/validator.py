@@ -17,7 +17,7 @@ _alphanumeric_param = re.compile(r'^[\w,\-.+\s:]+$')
 _ip_filter = re.compile(r'^[\w,\-.\s:/]+$')
 _symbols_alphanumeric_param = re.compile(r'^[\w,*<>!\-.+\s:/()\[\]\'\"|=~#]+$')
 _base64 = re.compile(r'^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$')
-_group_names = re.compile(r'^(?!^(\.{1,2}|all)$)[A-Za-z0-9.\-_]+$')
+_group_names = re.compile(r'^(?!^(\.{1,2}|all|null)$)[A-Za-z0-9.\-_]+$')
 _group_names_or_all = re.compile(r'^(?!^\.{1,2}$)[A-Za-z0-9.\-_]+$')
 _hashes = re.compile(r'^(?:[\da-fA-F]{32})?$|(?:[\da-fA-F]{40})?$|(?:[\da-fA-F]{56})?$|(?:[\da-fA-F]{64})?$|(?:['
                      r'\da-fA-F]{96})?$|(?:[\da-fA-F]{128})?$', re.ASCII)
@@ -38,6 +38,9 @@ _search_param = re.compile(r'^[^;|&^*>\x00-\x1f\x7f]+\Z')
 _sort_param = re.compile(r'^[\w_\-,\s+.]+$')
 _timeframe_type = re.compile(r'^(\d+[dhms]?)$', re.ASCII)
 _wpk_path = re.compile(r'^[\w\-.\\/:\s]*[^\/]\.wpk$')
+# The file name remoted delivers to agents: ASCII letters, digits, '.', '_' and '-', no leading dot, ending in
+# '.wpk', at most 255 characters.
+_wpk_name = re.compile(r'^[\w-][\w.-]{0,250}\.wpk\Z', re.ASCII)
 
 security_config_schema = {
     "type": "object",
@@ -369,13 +372,41 @@ def format_numbers_or_all(value):
     return check_exp(value, _numbers_or_all)
 
 
-# The largest agent id: an explicit agent id has at most eight digits, like every id the manager assigns.
-_AGENT_ID_MAX = 99999999
+# The ids of the security resources (users, roles, rules, policies) are SQLite row ids: one that does not fit a
+# signed 64-bit integer cannot be bound to a query, and none can exist. The length bound keeps int() under
+# Python's integer string conversion limit.
+_SECURITY_ID_MAX = 2 ** 63 - 1
+_SECURITY_ID_MAX_LENGTH = 32
+
+
+def _is_security_id(value) -> bool:
+    return (isinstance(value, str) and len(value) <= _SECURITY_ID_MAX_LENGTH and check_exp(value, _numbers)
+            and int(value) <= _SECURITY_ID_MAX)
+
+
+@Draft4Validator.FORMAT_CHECKER.checks("security_id")
+def format_security_id(value):
+    return _is_security_id(value)
+
+
+@Draft4Validator.FORMAT_CHECKER.checks("security_id_or_all")
+def format_security_id_or_all(value):
+    return value == 'all' or _is_security_id(value)
+
+
+# An inserted id above the id counter raises it, the counter never goes down, and the ids that follow must fit the 8
+# digits agents accept. Mirrors AGENT_INSERT_ID_MAX in src/shared/include/agent_validate_op.h and in
+# tools/migration/wazuh-migrate-identity.py.
+_AGENT_INSERT_ID_MAX = 9999999
+_AGENT_INSERT_ID_MAX_LENGTH = 32
 
 
 @Draft4Validator.FORMAT_CHECKER.checks("agent_id")
 def format_agent_id(value):
-    return isinstance(value, str) and check_exp(value, _numbers) and 0 < int(value) <= _AGENT_ID_MAX
+    # Leading zeros are allowed, as authd accepts them. The length bound keeps the request within what
+    # authd reads (OS_MAXSTR) and int() under Python's integer string conversion limit.
+    return (isinstance(value, str) and len(value) <= _AGENT_INSERT_ID_MAX_LENGTH and check_exp(value, _numbers)
+            and 0 < int(value) <= _AGENT_INSERT_ID_MAX)
 
 
 @Draft4Validator.FORMAT_CHECKER.checks("path")
@@ -389,7 +420,7 @@ def format_path(value):
 def format_wpk_path(value):
     if not is_safe_path(value, relative=False):
         return False
-    return check_exp(value, _wpk_path)
+    return check_exp(value, _wpk_path) and check_exp(value.rsplit('/', 1)[-1], _wpk_name)
 
 
 @Draft4Validator.FORMAT_CHECKER.checks("search")

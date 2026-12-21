@@ -47,6 +47,7 @@ all. The resolver never repairs an owner or a mode: an entry that does not match
 | `<CONF>/certs/indexer-ca.pem` | `root:wazuh-manager 0640`, exactly | resolver (import) or you | the CA the indexer connector trusts |
 | `<CONF>/certs/indexer-connector.pem`, `indexer-connector-key.pem` | `root:wazuh-manager 0640`, exactly | resolver (import) or you | client pair the manager presents to the indexer, only when `indexer.ssl.certificate` and `indexer.ssl.key` name them ([Configured file names](#configured-file-names)) |
 | `<CONF>/certs/.indexer-ca.imported`, `.indexer-connector.imported` | `root:wazuh-manager 0640` | resolver | markers: these files were imported, not staged |
+| `<CONF>/certs/root-ca.pem.lock` | `root:root 0600` (not checked by the resolver) | `wazuh-manager-certs` | empty lock file of the commands that rewrite the bundle; present once one of them has run |
 | `/etc/wazuh-indexer/export/` | `root`, any group, not group- or world-writable; `credentials.env` and `manager-client-key.pem` root's with no group or other bit (`0600`) | `wazuh-indexer` | read only: `credentials.env`, `ca.pem`, and `manager-client.pem`, `manager-client-key.pem` for a configured client pair when the indexer publishes them |
 | `/var/wazuh-manager/api/configuration/security/rbac.db` | `wazuh-manager:wazuh-manager 0640` (not checked by the resolver) | resolver (through `rbac_control.py`, as the service user) | Server API users, roles and policies |
 | `/var/wazuh-manager/queue/keystore/` | `wazuh-manager:wazuh-manager 0750`, files `0640` (not checked by the resolver) | resolver (through `wazuh-manager-keystore`) | the indexer username and password |
@@ -94,7 +95,8 @@ expanded or unescaped. No whitespace is allowed around the `=`:
 
 | Line | Result |
 |------|--------|
-| `NAME = value`, `export NAME=value`, `NAME='value` (unbalanced quote), `NAME= 'value'`, a name given twice, a line that is not UTF-8 | the whole file is rejected: `INVALID /etc/wazuh-manager/local.env:<line>: not a NAME=value line` — the same message for every case, naming the line |
+| `NAME = value`, `export NAME=value`, `NAME='value` (unbalanced quote), `NAME= 'value'`, a line that is not UTF-8 | the whole file is rejected: `INVALID /etc/wazuh-manager/local.env:<line>: not a NAME=value line` — the same message for every case, naming the line |
+| a name given twice (appending the same variable again, for example) | the whole file is rejected, naming the second line and the first: `INVALID /etc/wazuh-manager/local.env:<line>: NAME is already set in line <first line>` — keep one of the two lines |
 | `NAME= value` | accepted, and the space is part of the value: a password then breaks the rule, `INVALID NAME: may only use A-Z a-z 0-9 and . , _ + : @ % ^ = ~ - (set in /etc/wazuh-manager/local.env:<line>)` |
 
 ```bash
@@ -123,7 +125,9 @@ sudo apt-get install wazuh-manager
 ```
 
 systemd starts the manager from a clean environment, so a value needed at start belongs in `local.env`. Only
-`wazuh-manager-control start` run by hand sees the variables exported in its shell.
+`wazuh-manager-control start` run by hand sees the variables exported in its shell, and only until a later
+`systemctl start` or `restart`, or a Server API restart or reload, restarts those daemons inside the unit without
+them.
 
 ## The password policy
 
@@ -265,7 +269,9 @@ the next step (`--install` when the CA, the bundle or a server pair is missing o
 else start the manager) in place of ` - Configuration finished properly.`; it still exits `0` and finishes the
 installation.
 
-A fresh install with no indexer on the host:
+A fresh install with no indexer on the host, as the resolver prints it when run by hand (progress lines on
+standard output, the others on standard error, in this order on a terminal). The packages and `install.sh` hold
+its standard error back, so there the `MISSING` lines come together after the last progress line:
 
 ```text
 resolve-credentials: WAZUH_MANAGER_API_PASSWORD: generated
@@ -476,10 +482,13 @@ The resolver checks the files the daemons are configured to serve, under whateve
   While authd keeps the default names, `remoted.pem` is still issued for it. A bundle under another name is
   never created either (`… stage the agents' CA bundle there`).
 - **A turned-off listener** (`auth.disabled` set to `yes`, `https.enabled: false` in `api.yaml`, or `no` in any
-  case, quoted or not, as the Server API reads it) has its pair's files neither judged nor reported missing, but its
-  configured names still obey the location rule above: a name outside `/etc/wazuh-manager/certs` is `INVALID` and
-  refuses the start (error 22) even while that listener is off. `--install` still issues the default pairs whose
-  names are configured.
+  case, quoted or not, as the Server API reads it) has its pair's files neither judged nor reported missing by the
+  resolver, but its configured names still obey the location rule above: a name outside `/etc/wazuh-manager/certs` is
+  `INVALID` and refuses the start (error 22) even while that listener is off. `--install` still issues the default
+  pairs whose names are configured. The configuration validator's file check is separate and does not look at
+  `auth.disabled`: an `auth.ssl_manager_cert`, `ssl_manager_key` or `ssl_agent_ca` that names an absent file refuses
+  `check` and the start (error 20, `(1244): Invalid configuration at '/auth/ssl_manager_cert': file not found: …`)
+  while authd is off too.
 - **Reading the configuration.** Every mode, `--check` included, reads `wazuh-manager.conf` through
   `wazuh-manager-conf --skip-file-checks dump` and parses `api.yaml`; an absent `api.yaml`, or an option it does
   not set, means the Server API's default. When either cannot be read (the reader fails, does not answer within 60
@@ -502,8 +511,9 @@ For the indexer connection:
   wanted, and the client pair gets the leaf checks only (key, validity, not a CA, `clientAuth`), with no chain test.
 - **No client pair** (`certificate` and `key` both empty, the default) means none is wanted or imported: the connector
   authenticates with the `wazuh-manager` user and the indexer password alone. Set both for an indexer that requires
-  client certificates. One set without the other is refused:
-  `INVALID indexer.ssl.key: must be set together with indexer.ssl.certificate (set in /etc/wazuh-manager/wazuh-manager.conf)`.
+  client certificates. One set without the other is refused, naming the empty one:
+  `INVALID indexer.ssl.key: must be set together with indexer.ssl.certificate (set in /etc/wazuh-manager/wazuh-manager.conf)`,
+  or `INVALID indexer.ssl.certificate: must be set together with indexer.ssl.key (…)` when only the key is set.
 - A configuration with no `<ssl>` block takes the schema's defaults, an empty CA list and no client pair, so nothing
   is imported or required; the generated configuration always has the block.
 

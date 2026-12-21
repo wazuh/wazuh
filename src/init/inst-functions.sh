@@ -1342,6 +1342,11 @@ InstallCommon()
 
   ${INSTALL} -d -m 0750 -o root -g ${WAZUH_GROUP} ${INSTALLDIR}/var
   ${INSTALL} -d -m 0770 -o root -g ${WAZUH_GROUP} ${INSTALLDIR}/var/run
+  if [ "X${INSTYPE}" = "Xmanager" ]; then
+    # Service-control requests (see wazuh-manager-service-control@.service): only the service account may leave one,
+    # and only root may replace the directory (var is not writable by the group).
+    ${INSTALL} -d -m 0700 -o ${WAZUH_USER} -g ${WAZUH_GROUP} ${INSTALLDIR}/var/service-control
+  fi
   ${INSTALL} -d -m 0750 -o root -g ${WAZUH_GROUP} ${INSTALLDIR}/var/audit
 
   if [ "X${INSTYPE}" = "Xagent" ]; then
@@ -1565,7 +1570,10 @@ InstallLocal()
     ${INSTALL} -m 0750 -o root -g 0 build/engine/wazuh-engine ${INSTALLDIR}/bin/wazuh-manager-analysisd
 
     ### Install Python
-    ${MAKEBIN} wpython INSTALLDIR=${INSTALLDIR} TARGET=${INSTYPE}
+    # A cpython tree built from the pool sources (EXTERNAL_SRC_ONLY=yes) has the builder path in its
+    # RUNSHARED, so its "make install" only finds libwazuhext.so with this tree's own paths. Passed here,
+    # not in src/Makefile, because the cpython recipe there is an input of the cpython pool key.
+    ${MAKEBIN} wpython INSTALLDIR=${INSTALLDIR} TARGET=${INSTYPE} RUNSHARED="LD_LIBRARY_PATH=$(pwd)/external/cpython:$(pwd)/build/lib"
 
     ${MAKEBIN} --quiet -C ../framework install INSTALLDIR=${INSTALLDIR} WAZUH_GROUP=${WAZUH_GROUP}
     # Framework installation may leave this parent directory with default root:root 755.

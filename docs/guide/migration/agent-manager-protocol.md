@@ -62,7 +62,7 @@ by default (`POST /wazuh-manager/control`). Full contracts in
 | `s:` incremental inventory sync | `POST /stateful` — whole sessions only; the manager no longer accepts incremental syncs |
 | `merged.mg` pushed down the connection | `POST /download` with `{"resource_type":"config"}`, triggered by a `config_hash` change in a `notify` response |
 | WPK package pushed for remote upgrade | `POST /download` with `{"resource_type":"wpk"}` |
-| `u:upgrade_module:` upgrade acknowledgment | Still honored on the legacy channel, so remote upgrade of a 4.x agent keeps working |
+| `u:upgrade_module:` upgrade acknowledgment | Still honored on the legacy channel, so remote upgrade of a 4.x agent keeps working (agents connected over TCP only, see [Remote agent upgrade](remote-agent-upgrade.md#5-confirm-the-agents-connect-over-tcp)) |
 | Feed-update rescan driven by the manager | `POST /scan/vd`, requested by the agent when a `notify` response reports a newer `vd_feed_offset` |
 | `GET /agents/{id}/stats/{component}` on the server API | `POST /stats`, reported by the agent when `<agent><stats_report>` enables it (off by default) and indexed into `wazuh-agent-stats` |
 | `GET /agents/{id}/config/{component}/{configuration}` on the server API | `POST /config`, reported by the agent (`<agent><config_report>`) and indexed into `wazuh-agent-config` |
@@ -79,6 +79,10 @@ request; see [HTTPS Agent API](../../ref/modules/remoted/https-events-api.md#aut
 Authorization: Bearer <header>.<claims>.<signature>
 protocol-version: 1
 ```
+
+Agents of 5.0.1 or later also send `agent-instance`, a random value per agent process that is not a
+credential: the manager uses it to report an agent key used by more than one running agent (see
+[One key on more than one endpoint](../../ref/modules/remoted/https-events-api.md#one-key-on-more-than-one-endpoint)).
 
 The key is never transmitted. A token is accepted while `now - iat <= 60 s + 30 s` of tolerated
 skew and is never accepted more than 30 s before it was issued, so **the manager and its agents need

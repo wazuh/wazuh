@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 #include <base/logging.hpp>
 
+#include <cmstore/cmstore.hpp>
 #include <cmstore/types.hpp>
 
 #include "fileutils.hpp"
@@ -580,42 +581,7 @@ const std::vector<json::Json> CMStoreNS::getOutputsForSpace(std::string_view spa
         }
     }
 
-    std::vector<json::Json> outputs;
-
-    for (const auto& entry : std::filesystem::directory_iterator(outputsPath))
-    {
-        if (!entry.is_regular_file())
-        {
-            continue;
-        }
-
-        const auto ext = entry.path().extension();
-        if (ext != ".yml" && ext != ".yaml")
-        {
-            continue;
-        }
-
-        std::ifstream in(entry.path());
-        if (!in)
-        {
-            throw std::runtime_error(fmt::format("Failed to open output file '{}'", entry.path().string()));
-        }
-
-        std::string ymlContent((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-
-        try
-        {
-            auto jsonContent = json::Json(yml::Converter::loadYMLfromString(ymlContent));
-            outputs.emplace_back(std::move(jsonContent));
-        }
-        catch (const std::exception& e)
-        {
-            throw std::runtime_error(
-                fmt::format("Failed to parse output file '{}': {}", entry.path().string(), e.what()));
-        }
-    }
-
-    return outputs;
+    return readLocalOutputs(outputsPath);
 }
 
 /**************************************** KVDB ******************************************/

@@ -120,6 +120,22 @@ def test_get_node():
         assert get_node["type"] == test_dict["node_type"]
 
 
+def test_get_known_node():
+    """The node information survives a configuration that can no longer be read; it is an error only when it never
+    was read."""
+    test_dict = {"node_name": "worker1", "name": "wazuh", "node_type": "worker"}
+    expected = {"node": "worker1", "cluster": "wazuh", "type": "worker"}
+
+    with patch('wazuh.core.cluster.cluster.read_config', return_value=test_dict):
+        assert cluster.get_known_node() == expected
+
+    with patch('wazuh.core.cluster.cluster.read_config', side_effect=WazuhError(3006)):
+        assert cluster.get_known_node() == expected
+        with patch('wazuh.core.cluster.cluster._known_node', None):
+            with pytest.raises(WazuhError, match='.* 3006 .*'):
+                cluster.get_known_node()
+
+
 @pytest.mark.parametrize('filename, expected', [
     ('ossec.conf', True),
     ('x.swp', True),
@@ -559,6 +575,28 @@ def test_decompress_files_aggregate_limit(get_cluster_items_mock, tmp_path):
 
     # On rejection, decompress_files must remove the partial decompressed output.
     assert not os.path.exists(zip_path + 'dir')
+
+
+@patch('wazuh.core.cluster.cluster.get_cluster_items',
+       return_value={'intervals': {'communication': {'max_zip_size': 1073741824, 'compress_level': 0}}})
+def test_compress_decompress_files_non_utf8_name(get_cluster_items_mock, tmp_path):
+    """A file name that is not valid UTF-8 must reach the other node with the same bytes."""
+    name = os.fsdecode(b'qa5-\xff.txt')
+    wire = f'etc/shared/g/{name}'
+    os.makedirs(tmp_path / 'etc' / 'shared' / 'g')
+    with open(os.path.join(tmp_path, wire), 'wb') as f:
+        f.write(b'z')
+
+    with patch('wazuh.core.common.WAZUH_PATH', new=str(tmp_path)), \
+            patch('wazuh.core.common.CONF_PATH', new=str(tmp_path / 'etc')):
+        zip_path, logs = cluster.compress_files('worker1', [wire], {'missing': {wire: {}}, 'shared': {}})
+        assert not logs['debug']
+        ko_files, zip_dir = cluster.decompress_files(zip_path)
+
+    assert ko_files == {'missing': {wire: {}}, 'shared': {}}
+    assert os.listdir(os.fsencode(os.path.join(zip_dir, 'etc', 'shared', 'g'))) == [b'qa5-\xff.txt']
+    with open(os.path.join(zip_dir, wire), 'rb') as f:
+        assert f.read() == b'z'
 
 
 @pytest.mark.asyncio

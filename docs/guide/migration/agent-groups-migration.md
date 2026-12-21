@@ -7,7 +7,7 @@ Starting with Wazuh 5.0, the manager installation path changed from `/var/ossec/
 > There is no automatic migration tooling for agent groups. You must manually transfer your group configuration files to the new manager before reconnecting any agents.
 
 > [!IMPORTANT]
-> This guide covers the case where agents **re-enroll** against the 5.0 manager and therefore get new ids and only the groups their own `ossec.conf` declares. If you can carry `client.keys` and `global.db` from the 4.x manager, follow [Manager migration from 4.x to 5.0](manager-4x-to-5x.md) instead: agents keep their ids and every group assignment, including those made from the manager side, and nothing in this guide is needed.
+> This guide covers the case where agents **re-enroll** against the 5.0 manager and therefore get new ids and only the groups their own `ossec.conf` declares. If you can carry `client.keys` and `global.db` from the 4.x manager, follow [Manager migration from 4.x to 5.0](manager-4x-to-5x.md) instead: agents keep their ids and every group assignment, including those made from the manager side, and nothing in this guide is needed, except for agents with an id above `9999999` migrated with the tool.
 
 ## How group assignment works
 
@@ -200,11 +200,13 @@ missing group is logged at once, the ones in the next 90 seconds only at debug l
 logged one ends with `(and <n> more like it in the last <s> s)`. With several agents declaring
 missing groups, look for that suffix, or enable debug logging to see every one.
 
-On a 5.0 agent, which enrolls over HTTPS on `1517`, `ossec.log` shows the rejection relayed by `wazuh-manager-remoted` (HTTP `400`, authd code `9014`), and the agent keeps retrying:
+On a 5.0 agent, which enrolls over HTTPS on `1517`, `ossec.log` shows the rejection relayed by `wazuh-manager-remoted` (HTTP `400`, authd code `9014`) with the groups the agent asked for, and the agent keeps retrying:
 
 ```
-wazuh-agentd: ERROR: Enrollment rejected by the manager: invalid request. Invalid Group(s) Name(s)
+wazuh-agentd: ERROR: Enrollment rejected by the manager: a group in <enrollment><groups> ('Servers-EU') does not exist on the manager, or its name is not valid there (Invalid Group(s) Name(s)). Create the group on the manager, or fix <groups> in this agent's configuration.
 ```
+
+The line is repeated once an hour while the refusal lasts; the retries in between log at debug level.
 
 An agent installed with an enrollment token, on its first start, follows the first such line with
 `INFO: Token bootstrap: the manager refused the enrollment; retrying with the same enrollment token.`

@@ -585,6 +585,7 @@ class DisconnectedAgentSyncTasks:
         """
         try:
             with WazuhDBQueryAgents(
+                limit=None,
                 select=["id", "name", "status", "lastKeepAlive", "group", "dateAdd"],
                 query="status!=active",
             ) as db_query:

@@ -89,7 +89,8 @@ namespace invsync::sync
     {
         int status {400};
         std::string reason;
-        /// Figures for the manager's own log line; never sent to the agent. May be empty.
+        /// Figures for the manager's own log line; never sent to the agent. May be empty. On a 403 it
+        /// is the cluster name the session claims, or empty when the agent id is what differs.
         std::string detail;
     };
 
@@ -101,8 +102,9 @@ namespace invsync::sync
      * Order (design doc 02 §4): FlatBuffers verifier -> root/content type must be FullSession ->
      * shape (start present, module non-empty) -> identity (header a canonical agent id, the claimed
      * agent id byte-equal to it, cluster byte-equal to the manager's) -> mode x payload matrix ->
-     * per-payload rules (SyncData needs values >= 1; Cleans needs items >= 1; ChecksumModule needs
-     * an allowlisted index and a checksum) -> Start string caps (D39) and list caps (D26) ->
+     * Start.option inside its enum -> per-payload rules (SyncData needs values >= 1; Cleans needs
+     * items >= 1; ChecksumModule needs an allowlisted index and a checksum) -> Start string caps
+     * (D39) and list caps (D26) ->
      * reachable-bytes budget (D25: the objects the message reaches may not add up to more than the
      * body, which is what catches vector entries aliasing one string or table) -> the Start strings
      * stamped into every document must be valid UTF-8 (D29) -> the metadata budget (D34: the Start

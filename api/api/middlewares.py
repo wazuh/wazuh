@@ -7,6 +7,7 @@ import json
 import hashlib
 import time
 import logging
+import math
 import base64
 import jwt
 import asyncio
@@ -83,6 +84,10 @@ RATE_LIMIT_WINDOW_SECONDS = 60
 # Error code of the authenticated request limit, and the scope `extensions` key recording which limit refused a request
 AUTHENTICATED_RATE_LIMIT_CODE = 6001
 RATE_LIMIT_CODE_KEY = 'wazuh_rate_limit_code'
+# Error code of the unauthenticated request limit
+UNAUTHENTICATED_RATE_LIMIT_CODE = 6005
+# Header a request refused by one of the two request limits is answered with: the seconds until its window ends
+RETRY_AFTER_HEADER = 'Retry-After'
 # Error code of a login refused because too many password checks are already waiting (`api.authentication.LoginGate`)
 LOGIN_QUEUE_FULL_CODE = 6006
 
@@ -160,7 +165,42 @@ def rate_limited(request: Request, code: int) -> MaxRequestsException:
     extensions = request.scope.get('extensions')
     if isinstance(extensions, dict):
         extensions[RATE_LIMIT_CODE_KEY] = code
-    return MaxRequestsException(code=code)
+    exc = MaxRequestsException(code=code)
+    if (retry_after := get_retry_after(request, code)) is not None:
+        exc.headers = {RETRY_AFTER_HEADER: str(retry_after)}
+    return exc
+
+
+def get_retry_after(request: Request, code: int) -> Optional[int]:
+    """Return the seconds until the window of the bucket that refused `request` ends.
+
+    Only the two request rate limits have a window. A login refused because too many are being checked (6006) is
+    admitted again as soon as one of those in flight ends, which is not known here.
+
+    Parameters
+    ----------
+    request : Request
+        Request refused.
+    code : int
+        Wazuh error code of the limit hit.
+
+    Returns
+    -------
+    Optional[int]
+        Whole seconds, at least 1, or None if the limit has no window or its bucket is gone.
+    """
+    if code == AUTHENTICATED_RATE_LIMIT_CODE:
+        host, kind = request.client.host, 'authenticated'
+    elif code == UNAUTHENTICATED_RATE_LIMIT_CODE:
+        host, kind = get_client_key(request.client.host), 'unauthenticated'
+    else:
+        return None
+
+    bucket = general_request_stats.get(host, {}).get(kind)
+    if bucket is None:
+        return None
+    remaining = bucket['window_start'] + RATE_LIMIT_WINDOW_SECONDS - get_utc_now().timestamp()
+    return min(max(math.ceil(remaining), 1), RATE_LIMIT_WINDOW_SECONDS)
 
 
 def warn_rate_limited(host: str, user: str, authenticated: bool = True):
@@ -486,9 +526,14 @@ async def check_blocked_ip(request: Request) -> dict:
     client key across all users, under a limit `LOGIN_CLIENT_ATTEMPTS_FACTOR` times higher, which
     bounds what a client trying many user names can guess and keep in memory.
 
-    The attempt is counted in the same locked section that checks the block, before the
+    The attempt is reserved in the same locked section that checks the block, before the
     request is dispatched to authentication, so concurrent requests observe each other's
-    in-flight attempts instead of only already-recorded failures.
+    in-flight attempts instead of only already-recorded failures. A reserved attempt is not a
+    failure yet: only `fail_login_attempt` turns it into one, and only failures block. While the
+    failures recorded plus the attempts still in flight fill the limit, a further login is not
+    dispatched and answers 429 (6006) without being counted: no more credential checks than the
+    limit leaves room for ever run at once, and logins that are merely concurrent never block
+    their user.
 
     Parameters
     ----------
@@ -498,7 +543,15 @@ async def check_blocked_ip(request: Request) -> dict:
     Returns
     -------
     dict
-        The window each key's attempt was counted in (its entry's timestamp), for `settle_login_attempt`.
+        The window each key's attempt was counted in (its entry's timestamp), for `settle_login_attempt`
+        and `fail_login_attempt`.
+
+    Raises
+    ------
+    BlockedIPException
+        If one of the request's keys is blocked (403, 6000).
+    MaxRequestsException
+        If the attempts in flight leave no room for another one (429, 6006).
     """
     global ip_block, ip_stats
     access_conf = configuration.api_conf['access']
@@ -507,10 +560,14 @@ async def check_blocked_ip(request: Request) -> dict:
 
     async with ip_lock:
         now = get_utc_now().timestamp()
-        for key in limits:
-            if key in ip_stats and now - block_time >= ip_stats[key]['timestamp']:
+        for key, limit in limits.items():
+            if key not in ip_stats:
+                continue
+            if now - block_time >= ip_stats[key]['timestamp']:
                 del ip_stats[key]
                 ip_block.discard(key)
+            elif _failed_login_attempts(ip_stats[key]) >= limit:
+                ip_block.add(key)
 
         if any(key in ip_block for key in limits):
             host = request.client.host if request.client else ''
@@ -525,17 +582,23 @@ async def check_blocked_ip(request: Request) -> dict:
                        "to a high number of login attempts"
             )
 
-        for key, limit in limits.items():
+        if any(key in ip_stats and ip_stats[key]['attempts'] >= limit for key, limit in limits.items()):
+            raise MaxRequestsException(code=LOGIN_QUEUE_FULL_CODE)
+
+        for key in limits:
             # The timestamp is only set when the entry is created so `block_time` counts from the first attempt.
             if key not in ip_stats:
-                ip_stats[key] = {'attempts': 1, 'timestamp': now}
+                ip_stats[key] = {'attempts': 1, 'pending': 1, 'timestamp': now}
             else:
                 ip_stats[key]['attempts'] += 1
-
-            if ip_stats[key]['attempts'] >= limit:
-                ip_block.add(key)
+                ip_stats[key]['pending'] = ip_stats[key].get('pending', 0) + 1
 
         return {key: ip_stats[key]['timestamp'] for key in limits}
+
+
+def _failed_login_attempts(entry: dict) -> int:
+    """Attempts of a lockout entry that failed their credentials: all those counted but the ones in flight."""
+    return entry['attempts'] - entry.get('pending', 0)
 
 
 def _login_attempt_marker(request: Request) -> Optional[dict]:
@@ -585,10 +648,46 @@ async def settle_login_attempt(request: Request):
             # An entry with no outstanding attempts is dropped so the next window starts at the next attempt.
             if attempts > 0:
                 ip_stats[key]['attempts'] = attempts
+                if 'pending' in ip_stats[key]:
+                    ip_stats[key]['pending'] = max(ip_stats[key]['pending'] - 1, 0)
+                if _failed_login_attempts(ip_stats[key]) < limit:
+                    ip_block.discard(key)
             else:
                 del ip_stats[key]
-            if attempts < limit:
                 ip_block.discard(key)
+
+
+async def fail_login_attempt(request: Request):
+    """Record that the attempt reserved by `check_blocked_ip` failed its credentials.
+
+    The attempt stops being in flight and stays counted; a key whose failed attempts reach its
+    limit is blocked. Like a release, it happens at most once per request and only in the window
+    the attempt was counted in.
+
+    Parameters
+    ----------
+    request : Request
+        HTTP request.
+    """
+    global ip_block, ip_stats
+    marker = _login_attempt_marker(request)
+    limits = _login_attempt_limits(request, configuration.api_conf['access']['max_login_attempts'])
+
+    async with ip_lock:
+        if marker is not None:
+            if marker['settled']:
+                return
+            marker['settled'] = True
+        windows = marker.get('windows') if marker is not None else None
+        for key, limit in limits.items():
+            if key not in ip_stats:
+                continue
+            if isinstance(windows, dict) and windows.get(key) != ip_stats[key]['timestamp']:
+                continue
+
+            ip_stats[key]['pending'] = max(ip_stats[key].get('pending', 0) - 1, 0)
+            if _failed_login_attempts(ip_stats[key]) >= limit:
+                ip_block.add(key)
 
 
 async def charge_unauthenticated_request(request: Request, max_requests: int, error_code: int) -> int:
@@ -770,7 +869,8 @@ async def charge_request(request: Request, authenticated: bool) -> int:
     if authenticated:
         return await charge_authenticated_request(request, access['max_request_per_minute'],
                                                   AUTHENTICATED_RATE_LIMIT_CODE)
-    return await charge_unauthenticated_request(request, access['max_unauthenticated_request_per_minute'], 6005)
+    return await charge_unauthenticated_request(request, access['max_unauthenticated_request_per_minute'],
+                                                UNAUTHENTICATED_RATE_LIMIT_CODE)
 
 
 async def cleanup_general_request_stats(now: float = None) -> None:
@@ -925,17 +1025,19 @@ class CheckAuthContextSizeMiddleware(BaseHTTPMiddleware):
 
 
 class CheckBlockedIP(BaseHTTPMiddleware):
-    """Login lockout middleware: counts every login attempt at the gate, and releases it again
-    unless the request ended in a credential failure (`Unauthorized`, a 401)."""
+    """Login lockout middleware: reserves every login attempt at the gate, records it as failed if
+    the request ended in a credential failure (`Unauthorized`, a 401), and releases it otherwise."""
 
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         """"Update and check if the client IP is locked.
 
         A login refused for any other reason (the login queue being full, 6006; the authenticated
         rate limit, 6001; an error after the credentials were accepted) did not fail its
-        credentials, so its attempt is released: otherwise concurrent logins with the right
-        password lock their own user out. The 6005 rate limit is only raised above this layer for
-        a request that already failed authentication, which stays counted.
+        credentials, so its attempt is released. Only attempts recorded as failed block, so
+        logins with the right password never lock their own user out, however many run at once;
+        those the limit leaves no room for while others are in flight answer 429 (6006) at the
+        gate. The 6005 rate limit is only raised above this layer for a request that already
+        failed authentication, which stays counted.
         """
         if request.url.path not in {LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT} \
            or request.method not in {'GET', 'POST'}:
@@ -946,6 +1048,9 @@ class CheckBlockedIP(BaseHTTPMiddleware):
         try:
             return await call_next(request)
         except Unauthorized:
+            # Shielded like the release below: an attempt left in flight would hold its slot until its window ends.
+            with anyio.CancelScope(shield=True):
+                await fail_login_attempt(request)
             raise
         except Exception:
             await settle_login_attempt(request)

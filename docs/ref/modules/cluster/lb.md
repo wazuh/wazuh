@@ -125,7 +125,7 @@ replicated on a timer, or never replicated at all.
 | `var/multigroups/merged.mg` | yes | Multigroup configuration converges |
 | **`/etc/wazuh-manager/certs/`** | **no** | **Every node needs its own listener certificate, issued externally** |
 | **`var/upgrade/`** | **no** | **A custom WPK must be placed on every node by hand** |
-| **`queue/tasks/`** | **no** | Each node tracks task delivery on its own |
+| **`queue/tasks/`** | **no** | Each node tracks task delivery on its own: an agent the balancer moves to another node while that node's copy of a task is still pending is handed the same task, under the same id, a second time |
 | remoted's in-memory agent registry | no | Nothing to align: a node that has not met an agent reads its groups from its own replicated database. See [§7](#7-what-an-agent-observes-while-the-cluster-catches-up) |
 
 The replicated set is defined in
@@ -411,6 +411,12 @@ balancer's own certificate (termination) is not issued by the manager. See
 `wazuh-certs-tool` has one option for each TLS model. Which one you need follows directly from
 [§5](#5-tls-choose-a-model-before-issuing-certificates): whoever terminates the agent's TLS session
 is who needs a certificate carrying the agent-facing address.
+
+Both options belong to the Wazuh installation assistant's tool, built from its repository
+(`git clone https://github.com/wazuh/wazuh-installation-assistant`, then `bash builder.sh -c`
+writes `wazuh-certs-tool.sh`). The copy this repository keeps for its tests,
+`tools/devContainer/scripts/wazuh-certs-tool.sh`, has neither. A build that supports them lists
+`--agent-san` in `./wazuh-certs-tool.sh -h`.
 
 ##### Passthrough: `--agent-san`
 

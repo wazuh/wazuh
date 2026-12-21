@@ -325,7 +325,8 @@ TEST_F(CrudServiceNamespaceTest, DeleteNamespace_StoreFailureIsWrapped)
 
 TEST_F(CrudServiceNamespaceTest, DeleteNamespace_LongIdIsTruncatedInTheError)
 {
-    const std::string longId(5000, 'a');
+    // The longest namespace id
+    const std::string longId(255, 'a');
     const NamespaceId nsId {longId};
 
     EXPECT_CALL(*store, deleteNamespace(_)).Times(1).WillOnce(Throw(std::runtime_error {"low-level error"}));
@@ -340,7 +341,7 @@ TEST_F(CrudServiceNamespaceTest, DeleteNamespace_LongIdIsTruncatedInTheError)
         const std::string what {e.what()};
         EXPECT_EQ(what.find(longId), std::string::npos);
         EXPECT_THAT(what,
-                    ::testing::HasSubstr("Failed to delete namespace '" + std::string(128, 'a') + "... (5000 bytes)'"));
+                    ::testing::HasSubstr("Failed to delete namespace '" + std::string(128, 'a') + "... (255 bytes)'"));
         EXPECT_THAT(what, ::testing::HasSubstr("low-level error"));
     }
 }
@@ -2084,6 +2085,49 @@ TEST_F(CrudServiceImportNsFromDocTest, ImportsOutput)
     EXPECT_CALL(*nsPtr, createResource("output/indexer/0", ResourceType::OUTPUT, _)).Times(1);
 
     EXPECT_NO_THROW(service->importNamespace(nsId, kImportDocWithOutput, "", /*force=*/true));
+}
+
+// A forced import reads the assets as the synchronization does (a key the type does not take is dropped);
+// without force it is refused
+
+TEST_F(CrudServiceImportNsFromDocTest, UnsupportedAssetKeyIsDroppedOnlyWhenForced)
+{
+    constexpr const char* kDoc = R"({
+      "policy": {
+        "enabled": true,
+        "root_decoder": "decoder/wazuh-core-message/0",
+        "integrations": [],
+        "filters": [],
+        "enrichments": [],
+        "index_unclassified_events": false,
+        "index_discarded_events": false
+      },
+      "resources": {
+        "outputs": [
+          {
+            "name": "output/indexer/0",
+            "id": "b1111111-1111-4111-a111-111111111111",
+            "enabled": true,
+            "normalize": [{"map": [{"event.kind": "event"}]}]
+          }
+        ]
+      }
+    })";
+
+    ON_CALL(*nsPtr, getPolicy()).WillByDefault(Return(makeReturnPolicy()));
+    EXPECT_CALL(*nsPtr, createResource("output/indexer/0", ResourceType::OUTPUT, _)).Times(1);
+
+    EXPECT_NO_THROW(service->importNamespace(nsId, kDoc, "", /*force=*/true));
+
+    try
+    {
+        service->importNamespace(nsId, kDoc, "", /*force=*/false);
+        FAIL() << "Expected std::runtime_error";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_THAT(std::string {e.what()}, HasSubstr("Output document has the unsupported key 'normalize'"));
+    }
 }
 
 // Import integration resource

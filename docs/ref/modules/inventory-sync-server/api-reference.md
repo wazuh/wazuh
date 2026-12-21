@@ -48,7 +48,9 @@ The agent reports every module it can collect statistics from in one push, keyed
 
 The module moves `modules` under `wazuh.agent.statistics`, adds the envelope below, and indexes one
 document into `wazuh-agent-stats` whose **document id is the agent id**, so every push replaces the
-agent's previous report:
+agent's previous report. The agent's statistics report is disabled by default
+([`stats_report`](../client/configuration.md#stats_report)), so the index holds no document for an
+agent until that option is enabled on it:
 
 ```json,fragment
 {
@@ -71,7 +73,8 @@ Two details worth knowing:
 - The report is stored as it arrives. The module renames no metric and reshapes no module body, so the
   field names in the index are the ones the agent emits, and a metric the agent adds needs no change
   here, nor in the index template. This is by design, and it means the module does not restrict which
-  module names or keys an agent reports: `wazuh-agent-stats` is mapped `dynamic: strict_allow_templates`, so a
+  module names or keys an agent reports, only their number, length and depth
+  (see [Field bounds](#field-bounds-stats-and-config)): `wazuh-agent-stats` is mapped `dynamic: strict_allow_templates`, so a
   module or metric it does not declare under `statistics` is mapped by a dynamic template from the type
   of its first value. A metric whose type later changes makes the indexer reject the whole document,
   and the previous one stays; the write is fire-and-forget, so the agent is still answered `200`,
@@ -86,11 +89,51 @@ Two details worth knowing:
 holds a module whose body is not an object. The empty case is a rejection on purpose: indexing a
 report with no statistics would replace the agent's last good one.
 
+The faults `/stats` and `/config` share are answered with the same body on both, always in the
+`{"error":"<reason>","code":400}` order: `Missing agent id header`, `Agent id header must be a canonical
+agent id`, `Body nests deeper than the allowed limit`, `Malformed JSON body` (the body is not JSON at
+all), the [field bounds](#field-bounds-stats-and-config) reasons and `Report holds bytes that are not
+valid UTF-8`. The reasons about the shape of the body are each route's own: a body that is JSON but not an
+object is `Body must be a JSON object` on `/stats` and `Body must be a JSON object with a "modules"
+member` on `/config`, as are the reasons about `modules`.
+
 Both `/stats` and `/config` also answer `400` to a body that nests objects and arrays more than **256**
 levels deep, counting the root as level 1. This check runs on the raw bytes before parsing, so such a
 body never reaches the indexer. It protects modulesd: the JSON serializer recurses once per level, and a
 deep enough report would overflow the stack and crash the process. A report under the limit can still
 fail the indexer's own `index.mapping.depth.limit`, which is much lower.
+
+### Field bounds (`/stats` and `/config`)
+
+The member names below `modules` become fields of an index that holds every agent's report under one
+mapping, so both routes check them before accepting a report. A report outside these bounds is
+answered `400` and nothing is written:
+
+| Bound | Limit | `error` |
+|---|---|---|
+| Distinct fields below `modules`, objects included | 1000 | `Report names more fields than the allowed limit` |
+| Levels of member names below `modules` (the module name is level 1) | 16 | `Report nests its fields deeper than the allowed limit` |
+| Bytes in one member name, dots included | 255 | `Report holds a member name longer than the allowed limit` |
+| Control characters in a member name (a byte below `0x20`, or `0x7F`) | none | `Report holds a member name with a control character` |
+| Empty member name | none | `Report holds an empty member name` |
+| Empty dotted segment in a member name (`a..b`, `.a`, `a.`) | none | `Report holds a member name with an empty dotted segment` |
+
+A field is a path of member names, counted the way the indexer maps it: a name is split at each `.`
+(`{"a.b": 1}` and `{"a": {"b": 1}}` are the same field, and both count `a` and `a.b`), an array adds no
+level, and the elements of an array share the fields of the member that holds it, so a list of a
+thousand entries with the same five members names five fields. The first two limits are the index's
+own (`index.mapping.total_fields.limit` and `index.mapping.depth.limit` less the levels `modules` is
+mounted at): a report beyond them could not be stored whole whatever the mapping already held. The limits are
+fixed; the reports the agent's modules build stay well inside them.
+
+The bounds are per report. They do not reserve room in the mapping: the fields the index template
+declares and every field any agent has added count against the same limit, so a report inside the
+bounds — one naming close to 1000 new fields always — can still be accepted with `200` and then refused
+by the indexer, as described under [`POST /stats`](#post-stats).
+
+Through remoted the agent does not see which bound a report broke: remoted answers every refusal of
+this server with one fixed body (`Invalid stats document` / `Invalid config document`). The `error`
+values above are this server's own answer on its socket.
 
 ## Request headers
 
@@ -149,7 +192,8 @@ rather than being allowed to break the serialization of every request.
 Like `/stats`, the body is a `modules`-keyed object -- `{"modules": {"<module>": <config>, ...}}`,
 one entry per agent module (e.g. `fim`, `logcollector`). A module is unique per report by construction
 (object keys cannot repeat). Each module's `config` must be a JSON object (anything else is `400`), but
-its fields are never validated against a schema here -- it is copied through as is into
+its fields are never validated against a schema here, only against the
+[field bounds](#field-bounds-stats-and-config) -- it is copied through as is into
 `configuration.content`; per-module field typing lives entirely in the `wazuh-agent-config` index
 mapping. An empty `modules` object is rejected, for the same reason `/stats` rejects an empty report.
 
@@ -297,7 +341,8 @@ The body is a FlatBuffers `Message{FullSession}` (see [Schemas](flatbuffers.md))
 | `MetadataDelta` / `GroupDelta` | *(none)* | Reconciles agent metadata (or group membership) across the agent's already-indexed documents with one update-by-query, guarded by `global_version` so a stale update can never overwrite a newer one. |
 | `MetadataCheck` / `GroupCheck` | *(none)* | Same update, conditioned to touch only documents that differ — a cheap "repair if needed". |
 
-Sessions whose `Start.option` is `VDFirst` or `VDSync` additionally run the vulnerability scanner
+`Start.option` is `Sync`, `VDFirst` or `VDSync`; a value outside that enum is a `400`
+(`Invalid option`) whatever the mode and payload, like a `mode` outside its own. Sessions whose `Start.option` is `VDFirst` or `VDSync` additionally run the vulnerability scanner
 synchronously after their inventory is indexed, and the scan decides the answer (see
 [Architecture](architecture.md)); only `SyncData` sessions scan — a VD-flagged
 `Cleans`/`ChecksumModule` follows the normal path.
@@ -413,10 +458,12 @@ curl --unix-socket /var/wazuh-manager/queue/sockets/inventory-sync-http.sock htt
 
 A `/config` report, simulating what remoted forwards for an authenticated agent. The report replaces
 that agent's `wazuh-agent-config` document, so use an id no real agent has (`900` here, as the test
-tools do) and remove its documents afterwards with `send_delete_agent.py --agent-id 900`:
+tools do) and remove its documents afterwards with `send_delete_agent.py --agent-id 900`. Send only
+fields real agents report, as below: the deletion removes the document, but a field no agent
+reports stays in the index mapping, which all agents share, and counts against its field limit:
 
 ```bash
 curl --unix-socket /var/wazuh-manager/queue/sockets/inventory-sync-http.sock http://localhost/config \
   -X POST -H "Content-Type: application/json" -H "x-wazuh-agent-id: 900" \
-  -d '{"modules":{"fim":{"frequency":43200},"logcollector":{"localfile":[{"file":"/var/log/syslog","logformat":"syslog"}]}}}'
+  -d '{"modules":{"fim":{"syscheck":{"disabled":"no","frequency":43200}},"logcollector":{"localfile":[{"file":"/var/log/syslog","logformat":"syslog"}]}}}'
 ```

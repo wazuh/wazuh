@@ -48,7 +48,7 @@ The manager uses two directories, with no link between them:
 | Directory | Holds | Owner:group, mode |
 |---|---|---|
 | `/etc/wazuh-manager` | `wazuh-manager.conf`, `wazuh-manager-internal-options.conf`, `client.keys`, the agent groups under `shared/`, the enrollment password and token store; `ca/` and `export/`, root's only, hold the manager's CA and what it publishes for the dashboard ([Credentials](credentials.md#files-and-modes)) | `root:wazuh-manager`, `0770` |
-| `/etc/wazuh-manager/certs` | every TLS certificate and key the daemons read (see [Credentials and certificates](#credentials-and-certificates)) | `root:wazuh-manager`, `0750`; every file `root:wazuh-manager`, `0640` |
+| `/etc/wazuh-manager/certs` | every TLS certificate and key the daemons read (see [Credentials and certificates](#credentials-and-certificates)) | `root:wazuh-manager`, `0750`; every certificate and key `root:wazuh-manager`, `0640` |
 | `/var/wazuh-manager` | binaries, the Server API, databases, queues, logs and detection content | `root:wazuh-manager`, `0750` |
 
 The configuration directory is fixed: a source installation with a custom installation directory
@@ -98,7 +98,7 @@ sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='0.0.0.0' WAZUH_REMOTE_HTTPS_PORT='1517' rpm -
 | `WAZUH_REMOTE_LEGACY_ENABLED` | `remote.legacy.enabled` | `yes` |
 | `WAZUH_REMOTE_LEGACY_PORT` | `remote.legacy.port` | `1514` |
 | `WAZUH_REMOTE_LEGACY_PROTOCOL` | `remote.legacy.protocol` | `tcp` |
-| `WAZUH_REMOTE_LEGACY_LOCAL_IP` | `remote.legacy.local_ip` | `0.0.0.0` (not written when `WAZUH_REMOTE_LEGACY_IPV6='yes'`, so remoted listens on `::`) |
+| `WAZUH_REMOTE_LEGACY_LOCAL_IP` | `remote.legacy.local_ip` | `0.0.0.0` (not written when `WAZUH_REMOTE_LEGACY_IPV6='yes'`, so remoted listens on `::`). An address given here must be of the family `WAZUH_REMOTE_LEGACY_IPV6` selects (`0.0.0.0` excepted): the installer validates the file it generates and stops on a mismatch |
 | `WAZUH_REMOTE_LEGACY_QUEUE_SIZE` | `remote.legacy.queue_size` | `131072` |
 | `WAZUH_REMOTE_LEGACY_IPV6` | `remote.legacy.ipv6` | not set (`no`) |
 | `WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME` | `remote.legacy.rids_closing_time` | not set (`5m`) |
@@ -217,8 +217,8 @@ If the install already minted a CA before you staged yours, remove `ca/root-ca.k
 as above: the bundle is never rewritten, and pairs issued by the minted CA no longer chain. The next start
 publishes the new CA in `/etc/wazuh-manager/export/ca.pem`.
 
-Every file in `/etc/wazuh-manager/certs` is `root:wazuh-manager` `0640`, in a `root:wazuh-manager` `0750`
-directory: the daemons read their pairs after dropping privileges, through the group, but cannot replace or loosen
+Every certificate and key in `/etc/wazuh-manager/certs` is `root:wazuh-manager` `0640`, in a `root:wazuh-manager` `0750`
+directory (`root-ca.pem.lock`, the empty `root:root` `0600` lock file `wazuh-manager-certs` leaves beside the bundle, is not one of them): the daemons read their pairs after dropping privileges, through the group, but cannot replace or loosen
 them. To serve another certificate on the API, use other file names in `/etc/wazuh-manager/certs` and point
 `https.key` and `https.cert` at them, with the same owner and mode.
 
@@ -718,7 +718,7 @@ That is the **Package** and **From sources** methods: the agent is installed but
 ```console
 wazuh-agentd: ERROR: (4112): Invalid server address found: 'MANAGER_IP'
 wazuh-agentd: ERROR: (4128): This agent is not enrolled yet. Enroll it as root before starting it: echo '<TOKEN>' | /var/ossec/bin/wazuh-agent-auth
-wazuh-agentd: ERROR: (1215): No client configured. Exiting.
+wazuh-agentd: ERROR: (1215): Invalid agent configuration (see the error above). Exiting.
 ```
 
 Register it with [`wazuh-agent-auth`](../modules/client/README.md#enrolling-or-re-pointing-an-agent), which installs the trust anchor, enrolls, and writes the manager address the token names. Pipe the token into it, then start the agent:

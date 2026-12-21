@@ -207,7 +207,7 @@ useful than the status —
 | `413` | Body over the accepted size, on the wire or once decoded | [`remoted.auth_max_body_size`](configuration.md#remotedauth_max_body_size), [`remoted.auth_max_decoded_body_size`](configuration.md#remotedauth_max_decoded_body_size), [`https.max_body_size`](configuration.md#httpsmax_body_size) |
 | `429` | The endpoint's rate limit refused the request: on `/cacerts` before the handler runs, on `/enroll` from the handler once the credential is classified (see [`remoted.enroll.rate_limited`](#agent-enrollment--remotedenroll)). Structurally zero except on those two routes | [the `remote.https` rate options](configuration.md#rate-limits-of-the-unauthenticated-routes); the cause is [`remoted.<endpoint>.rate_limited`](#rate-limits--remotedendpointrate_limit) |
 | `500` | Internal error while building the reply; on `/enroll`, also an `authd` internal/parse/key-generation failure (9001/9002/9009) or any `authd` code the route does not map | diagnostic — a bug signal, report it |
-| `503` | Downstream failure or a deferred-limiter shed; on `/enroll`, `authd` at `max_agents` (9013), a worker rejection or failed forward to the master (9015/9016), a credential it could not journal (9031), an enrollment discarded past this node's own deadline (9032, also [`remoted.enroll.discarded_late`](#agent-enrollment--remotedenroll) when it arrived while this node still waited) — all in `remoted.enroll.authd_error` — or no clean answer from `authd` (`remoted.enroll.authd_unavailable`); on `/cacerts`, the `ca_mismatch` refusal (`remoted.cacerts.ca_mismatch`) | [`remoted.max_deferred_requests`](configuration.md#remotedmax_deferred_requests) for the limiter share; the [downstream failures](#downstream-failures--remotedforwarder) family for the forwarded routes; the `enroll`/`cacerts` families for theirs |
+| `503` | Downstream failure or a deferred-limiter shed; on `/enroll`, `authd` at `max_agents` (9013) or out of agent ids (9033), a worker rejection or failed forward to the master (9015/9016), a credential it could not journal (9031), an enrollment discarded past this node's own deadline (9032, also [`remoted.enroll.discarded_late`](#agent-enrollment--remotedenroll) when it arrived while this node still waited) — all in `remoted.enroll.authd_error` — or no clean answer from `authd` (`remoted.enroll.authd_unavailable`); on `/cacerts`, the `ca_mismatch` refusal (`remoted.cacerts.ca_mismatch`) | [`remoted.max_deferred_requests`](configuration.md#remotedmax_deferred_requests) for the limiter share; the [downstream failures](#downstream-failures--remotedforwarder) family for the forwarded routes; the `enroll`/`cacerts` families for theirs |
 | `other` | Any status outside the set above. Includes `/enroll` authentication `401`/encoding `415` responses and `/cacerts`'s `404`; other routes' gateway rejections are excluded | [`remoted.http_content_encoding_enabled`](configuration.md#remotedhttp_content_encoding_enabled) for the `415` share, which [`remoted.auth.reject.bad_encoding`](#authentication-rejections--remotedauthreject) counts by cause |
 
 Rejections produced by the **auth gateway** (bad MAC, clock skew, oversized body caught at
@@ -431,13 +431,14 @@ unit `count`.
 
 | Metric | Meaning |
 |---|---|
-| `remoted.scanvd.requests.total` | Requests reaching the handler |
+| `remoted.scanvd.requests.total` | Authenticated requests, the ones refused by the endpoint's own body checks included |
 | `remoted.scanvd.accepted` | 200: VD queued the scan (it will run) |
 | `remoted.scanvd.queue_full` | 503: VD answered `scan_queue_full` — the Task Manager's admission bound for pending `vd_scan` tasks is reached, so the scan could not be recorded ([vulnerability scanner metrics](../vulnerability-scanner/metrics.md)). **Not** `vd.capacity.503.total`, which the inventory sync server raises for its own VD lane on a different socket ([inventory sync server metrics](../inventory-sync-server/metrics.md#vulnerability-detection-lane--vd)) |
 | `remoted.scanvd.indexer_unavailable` | 503: VD reports no healthy indexer host |
 | `remoted.scanvd.vd_error` | 503 for any other reason: VD unreachable, not ready or disabled, unexpected answer |
 | `remoted.scanvd.version_mismatch` | 409: requested feed offset != current offset |
-| `remoted.scanvd.invalid_agent` | 400: agent id 0 reached the handler |
+| `remoted.scanvd.invalid_agent` | 400 `invalid_agent_id`: the agent id is not a positive number |
+| `remoted.scanvd.invalid_request` | 400 for a body the endpoint refuses before asking VD: `invalid_body` (empty or too large), `invalid_json`, `missing_type`, `invalid_type`, `missing_feed_offset` |
 
 ### Downloads — `remoted.download.*`
 

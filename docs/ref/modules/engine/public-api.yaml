@@ -214,6 +214,9 @@ paths:
       description: |
         Validates a complete **policy JSON document** by importing it into a temporary namespace.
 
+        The assets are read as a synchronized space reads them: a key an asset type does not take is dropped,
+        not refused (`POST /content/validate/resource` refuses it).
+
         The `full_policy` object must have exactly two keys: `policy` (the policy definition) and `resources`
         (an object with the `kvdbs`, `decoders`, `filters`, `outputs` and `integrations` to import). Integrations
         and KVDBs carry their name in `metadata.title`; the policy's own `metadata.title` is optional
@@ -226,7 +229,8 @@ paths:
 
         `space` may contain only letters, digits and `_`. Another character is refused with 400 and
         `'origin_space' contains invalid characters: '<space>'. ...`: the `space` value becomes the policy's
-        `origin_space`, and the message names that field.
+        `origin_space`, and the message names that field. A `space` longer than 255 characters is refused with 400
+        and `'origin_space' is too long: <n> characters. At most 255 are allowed.`
 
         ## Validation strategy
 
@@ -571,6 +575,12 @@ paths:
         `@timestamp` in the output is the time the engine took the test event, in UTC with nine fractional
         digits (nanoseconds), as on every event the engine processes, unless a decoder of the session
         overwrites it.
+
+        `result.output` is the output event as the pipeline produced it: integers keep their exact value over
+        the whole signed and unsigned 64-bit range, keys keep the event's order, and an event of any depth the
+        engine accepts (256 levels of objects and arrays) is returned. The response is ASCII-only JSON, so a
+        non-ASCII character is written as a `\u` escape. A client that needs integers above 2^53 must read
+        `result.output` with a parser that keeps 64-bit integers.
       requestBody:
         required: true
         content:
@@ -1085,6 +1095,9 @@ paths:
       description: |
         Validates a content resource payload before storing it, without a namespace: a resource is checked
         independently from other assets (referenced decoders and KVDBs need not exist).
+
+        A decoder or filter with a key its type does not take is refused with 400 and
+        `<Type> document has the unsupported key '<key>' (supported: ...)`.
 
         The request body must be a JSON object with a non-empty `type` and a non-empty `resource` object.
         `resource.id` must be present for every type (decoders, filters, integrations and KVDBs); identifiers are
@@ -1700,7 +1713,7 @@ components:
       properties:
         output:
           type: object
-          description: JSON output of the event
+          description: Output event as produced by the pipeline; numbers keep their exact value
         asset_traces:
           type: array
           items:

@@ -23,11 +23,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <errno.h>
+#include <sys/prctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 
 #include "../../wrappers/common.h"
 #include "../../wrappers/libc/stdio_wrappers.h"
+#include "../../wrappers/posix/stat_wrappers.h"
 #include "../../wrappers/posix/unistd_wrappers.h"
 #include "../../wrappers/wazuh/wazuh_modules/wm_control_wrappers.h"
 #include "wm_control.h"
@@ -43,6 +45,8 @@ static int closed_fds[2];
 static size_t closed_fds_count;
 static bool shutdown_after_credentials;
 static int recv_errno_on_empty;
+/* Off by default: gcov writes its coverage files through open() at exit. */
+static bool open_mocked;
 
 /* ------------------------------------------------------------------ */
 /* Setup / teardown                                                     */
@@ -62,6 +66,7 @@ static int setup_test_mode(void **state) {
 static int teardown_test_mode(void **state) {
     test_mode = 0;
     wm_shutdown_requested = 0;
+    open_mocked = false;
     return 0;
 }
 
@@ -170,7 +175,82 @@ int __wrap_CreateThread(void *(*function_pointer)(void *), void *data) {
     return outcome == 1;
 }
 
+extern int __real_open(const char *path, int flags, ...);
+
+int __wrap_open(const char *path, int flags, ...) {
+    if (!open_mocked) {
+        va_list args;
+        va_start(args, flags);
+        const mode_t mode = (flags & O_CREAT) ? va_arg(args, mode_t) : 0;
+        va_end(args);
+        return __real_open(path, flags, mode);
+    }
+    check_expected(path);
+    check_expected(flags);
+    const int fd = mock_type(int);
+    if (fd < 0) {
+        errno = EACCES;
+    }
+    return fd;
+}
+
+extern int __real_close(int fd);
+
+extern int __real_prctl(int option, ...);
+
+int __wrap_prctl(int option, ...) {
+    va_list args;
+    va_start(args, option);
+    const unsigned long arg2 = va_arg(args, unsigned long);
+    const unsigned long arg3 = va_arg(args, unsigned long);
+    const unsigned long arg4 = va_arg(args, unsigned long);
+    const unsigned long arg5 = va_arg(args, unsigned long);
+    va_end(args);
+    if (!test_mode) {
+        return __real_prctl(option, arg2, arg3, arg4, arg5);
+    }
+    check_expected(option);
+    return mock_type(int);
+}
+
+static void expect_no_new_privs(bool no_new_privs) {
+    expect_value(__wrap_prctl, option, PR_GET_NO_NEW_PRIVS);
+    will_return(__wrap_prctl, no_new_privs ? 1 : 0);
+}
+
+/* state is the output of systemctl is-active for the action's path unit; NULL for none. */
+static void expect_request_watched(const char *action, const char *state) {
+    static char command[128];
+    snprintf(command, sizeof(command), "systemctl is-active wazuh-manager-service-control-%s.path 2>/dev/null", action);
+    FILE *fp = (FILE *)2;
+    expect_popen(command, "r", fp);
+    will_return(__wrap_fgets, state);
+    expect_value(__wrap_fgets, __stream, fp);
+    expect_value(__wrap_pclose, __stream, fp);
+    will_return(__wrap_pclose, 0);
+}
+
+/* Without NoNewPrivileges the request file is used when the helper has no set-user-ID bit. */
+static void expect_helper_stat(int result, mode_t mode) {
+    static struct stat helper;
+    helper.st_mode = mode;
+    expect_string(__wrap_stat, __file, "bin/wazuh-manager-service-control");
+    will_return(__wrap_stat, result == 0 ? &helper : NULL);
+    will_return(__wrap_stat, result);
+}
+
+/* A real descriptor, so the fstat on it is real too. */
+static int open_regular_file(void) {
+    char path[] = "/tmp/test_wm_control_XXXXXX";
+    const int fd = mkstemp(path);
+    assert_true(fd >= 0);
+    unlink(path);
+    return fd;
+}
+
 static void expect_service_control_accepted(pid_t pid, int thread_outcome) {
+    expect_no_new_privs(false);
+    expect_helper_stat(0, S_IFREG | S_ISUID | 0750);
     will_return(__wrap_pipe, 10);
     will_return(__wrap_pipe, 11);
     will_return(__wrap_pipe, 0);
@@ -267,6 +347,48 @@ static void test_control_peer_uid_matches_process_uid(void **state) {
     assert_int_equal(closed_fds_count, 2);
     assert_int_equal(closed_fds[0], peer);
     assert_int_equal(closed_fds[1], socket);
+}
+
+/* The command is the whole message: one cut short by a NUL byte is not the command before the NUL. */
+static void assert_control_refuses_embedded_nul(const char *message, int length, const char *expected_log) {
+    const int socket = 100;
+    const int peer = 101;
+
+    expect_control_peer(getuid(), socket, peer);
+    expect_peer_recv_timeout(peer);
+
+    expect_value(__wrap_OS_RecvUnix, socket, peer);
+    expect_value(__wrap_OS_RecvUnix, size, OS_MAXSTR);
+    will_return(__wrap_OS_RecvUnix, message);
+    will_return(__wrap_OS_RecvUnix, length);
+
+    expect_string(__wrap__mterror, tag, WM_CONTROL_TEST_LOGTAG);
+    expect_string(__wrap__mterror, formatted_msg, expected_log);
+
+    expect_value(__wrap_OS_SendUnix, socket, peer);
+    expect_string(__wrap_OS_SendUnix, message, "Err");
+    expect_value(__wrap_OS_SendUnix, size, 0);
+    will_return(__wrap_OS_SendUnix, 0);
+
+    WM_CONTROL_CONTEXT.start(NULL);
+
+    assert_int_equal(received_commands, 1);
+    assert_int_equal(sent_responses, 1);
+    assert_int_equal(closed_fds_count, 2);
+    assert_int_equal(closed_fds[0], peer);
+    assert_int_equal(closed_fds[1], socket);
+}
+
+static void test_control_command_with_trailing_nul_is_unknown(void **state) {
+    const char message[] = "restart";
+
+    assert_control_refuses_embedded_nul(message, sizeof(message), "Unknown command: 'restart' followed by a NUL byte");
+}
+
+static void test_control_command_with_text_after_nul_is_unknown(void **state) {
+    const char message[] = "reload\0junk";
+
+    assert_control_refuses_embedded_nul(message, sizeof(message) - 1, "Unknown command: 'reload' followed by a NUL byte");
 }
 
 static void test_control_peer_unrelated_uid_is_rejected(void **state) {
@@ -418,6 +540,35 @@ static void test_dispatch_restart_with_args(void **state) {
     free(output);
 }
 
+static void test_dispatch_leading_space_is_unknown_command(void **state) {
+    /* Nothing before the space: there is no command for the rest to be the arguments of. */
+    const char *const inputs[] = {" ", " restart", NULL};
+
+    for (int i = 0; inputs[i]; i++) {
+        char command[16];
+        char expected_debug[64];
+        char expected_error[64];
+        char *output = NULL;
+
+        snprintf(command, sizeof(command), "%s", inputs[i]);
+        snprintf(expected_debug, sizeof(expected_debug), "Dispatching command: '%s'", inputs[i]);
+        snprintf(expected_error, sizeof(expected_error), "Unknown command: '%s'", inputs[i]);
+
+        expect_string(__wrap__mtdebug2, tag, WM_CONTROL_TEST_LOGTAG);
+        expect_string(__wrap__mtdebug2, formatted_msg, expected_debug);
+        expect_string(__wrap__mterror, tag, WM_CONTROL_TEST_LOGTAG);
+        expect_string(__wrap__mterror, formatted_msg, expected_error);
+
+        size_t ret = wm_control_dispatch(command, &output);
+
+        assert_non_null(output);
+        assert_string_equal(output, "Err");
+        assert_int_equal(ret, strlen("Err"));
+
+        free(output);
+    }
+}
+
 static void test_dispatch_unknown_command(void **state) {
     char command[] = "unknowncmd";
     char *output = NULL;
@@ -541,6 +692,9 @@ static void test_log_input_small_buffer_and_null(void **state) {
 static void test_execute_action_fork_fails(void **state) {
     char *output = NULL;
 
+    expect_no_new_privs(false);
+    /* A helper that cannot be examined is still run. */
+    expect_helper_stat(-1, 0);
     will_return(__wrap_pipe, 10);
     will_return(__wrap_pipe, 11);
     will_return(__wrap_pipe, 0);
@@ -615,6 +769,122 @@ static void test_execute_action_reaper_detach_fails(void **state) {
     assert_string_equal(output, "ok accepted");
     assert_int_equal(ret, strlen("ok accepted"));
 
+    free(output);
+}
+
+/* The helper cannot gain root under NoNewPrivileges, nor without its set-user-ID bit: the request is written. */
+static void assert_request_written(const char *action, bool no_new_privs) {
+    char *output = NULL;
+    char request[64];
+    char message[128];
+    snprintf(request, sizeof(request), "var/service-control/%s", action);
+    snprintf(message, sizeof(message), "Requested '%s' from systemd (request '%s')", action, request);
+    closed_fds_count = 0;
+    const int fd = open_regular_file();
+
+    open_mocked = true;
+    expect_no_new_privs(no_new_privs);
+    if (!no_new_privs) {
+        expect_helper_stat(0, S_IFREG | 0750);
+    }
+    expect_request_watched(action, "active\n");
+    expect_string(__wrap_open, path, request);
+    expect_value(__wrap_open, flags, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    will_return(__wrap_open, fd);
+    expect_string(__wrap__mtinfo, tag, WM_CONTROL_TEST_LOGTAG);
+    expect_string(__wrap__mtinfo, formatted_msg, message);
+
+    size_t ret = __real_wm_control_execute_action(action, "wazuh-manager", &output);
+    open_mocked = false;
+
+    assert_string_equal(output, "ok accepted");
+    assert_int_equal(ret, strlen("ok accepted"));
+    assert_int_equal(closed_fds_count, 1);
+    assert_int_equal(closed_fds[0], fd);
+
+    __real_close(fd);
+    free(output);
+}
+
+static void test_execute_action_no_new_privs_writes_request(void **state) {
+    assert_request_written("restart", true);
+    assert_request_written("reload", true);
+}
+
+static void test_execute_action_helper_not_setuid_writes_request(void **state) {
+    assert_request_written("restart", false);
+}
+
+/* With the path unit inactive (stopped or never started), failed or unknown, nothing would run it. */
+static void test_execute_action_request_unit_not_active(void **state) {
+    const char *states[] = {"inactive\n", "failed\n", NULL};
+
+    for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); i++) {
+        char *output = NULL;
+
+        expect_no_new_privs(true);
+        expect_request_watched("restart", states[i]);
+        expect_string(__wrap__mterror, tag, WM_CONTROL_TEST_LOGTAG);
+        expect_string(__wrap__mterror, formatted_msg,
+                      "Cannot request 'restart' from systemd: unit 'wazuh-manager-service-control-restart.path' "
+                      "is not active (start it with systemctl)");
+
+        size_t ret = __real_wm_control_execute_action("restart", "wazuh-manager", &output);
+
+        assert_string_equal(output, "err Service control request unit not active");
+        assert_int_equal(ret, strlen("err Service control request unit not active"));
+
+        free(output);
+    }
+}
+
+static void test_execute_action_systemd_request_fails(void **state) {
+    char *output = NULL;
+
+    open_mocked = true;
+    expect_no_new_privs(true);
+    expect_request_watched("restart", "active\n");
+    expect_string(__wrap_open, path, "var/service-control/restart");
+    expect_value(__wrap_open, flags, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    will_return(__wrap_open, -1);
+    expect_string(__wrap__mterror, tag, WM_CONTROL_TEST_LOGTAG);
+    expect_string(__wrap__mterror, formatted_msg,
+                  "Cannot create service control request 'var/service-control/restart': "
+                  "Permission denied (13)");
+
+    size_t ret = __real_wm_control_execute_action("restart", "wazuh-manager", &output);
+
+    assert_string_equal(output, "err Cannot write service control request");
+    assert_int_equal(ret, strlen("err Cannot write service control request"));
+    assert_int_equal(closed_fds_count, 0);
+
+    free(output);
+}
+
+static void test_execute_action_systemd_request_not_regular(void **state) {
+    char *output = NULL;
+    const int fd = open("/dev/null", O_WRONLY);
+    assert_true(fd >= 0);
+
+    open_mocked = true;
+    expect_no_new_privs(true);
+    expect_request_watched("reload", "active\n");
+    expect_string(__wrap_open, path, "var/service-control/reload");
+    expect_value(__wrap_open, flags, O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    will_return(__wrap_open, fd);
+    expect_string(__wrap__mterror, tag, WM_CONTROL_TEST_LOGTAG);
+    expect_string(__wrap__mterror, formatted_msg,
+                  "Service control request 'var/service-control/reload' is not a regular file");
+
+    size_t ret = __real_wm_control_execute_action("reload", "wazuh-manager", &output);
+    open_mocked = false;
+
+    assert_string_equal(output, "err Cannot write service control request");
+    assert_int_equal(ret, strlen("err Cannot write service control request"));
+    assert_int_equal(closed_fds_count, 1);
+    assert_int_equal(closed_fds[0], fd);
+
+    __real_close(fd);
     free(output);
 }
 
@@ -720,6 +990,8 @@ int main(void) {
     const struct CMUnitTest tests[] = {
         /* process_control peer authorization */
         cmocka_unit_test_setup_teardown(test_control_peer_uid_matches_process_uid,       setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_control_command_with_trailing_nul_is_unknown, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_control_command_with_text_after_nul_is_unknown, setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_control_peer_unrelated_uid_is_rejected,     setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_control_peer_closed_on_receive_error,       setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_control_peer_closed_on_empty_message,       setup_test_mode, teardown_test_mode),
@@ -728,6 +1000,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_dispatch_restart,            setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_dispatch_reload,             setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_dispatch_restart_with_args,  setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_dispatch_leading_space_is_unknown_command, setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_dispatch_unknown_command,    setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_dispatch_unknown_command_newline_is_escaped, setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_dispatch_unknown_command_long_is_truncated,  setup_test_mode, teardown_test_mode),
@@ -742,6 +1015,11 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_execute_action_reload_accepted,      setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_execute_action_reaper_thread_fails,  setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_execute_action_reaper_detach_fails,  setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_execute_action_no_new_privs_writes_request, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_execute_action_helper_not_setuid_writes_request, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_execute_action_request_unit_not_active, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_execute_action_systemd_request_fails,  setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_execute_action_systemd_request_not_regular, setup_test_mode, teardown_test_mode),
         /* wm_control_check_systemd */
         cmocka_unit_test_setup_teardown(test_check_systemd_no_run_dir,    setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_check_systemd_fopen_fails,   setup_test_mode, teardown_test_mode),

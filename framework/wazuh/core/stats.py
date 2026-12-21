@@ -177,6 +177,7 @@ _REMOTED_METRIC_GROUPS = {
         'version_mismatch': 'remoted.scanvd.version_mismatch',
         'queue_full': 'remoted.scanvd.queue_full',
         'invalid_agent': 'remoted.scanvd.invalid_agent',
+        'invalid_request': 'remoted.scanvd.invalid_request',
         'vd_error': 'remoted.scanvd.vd_error',
         'indexer_unavailable': 'remoted.scanvd.indexer_unavailable',
     },

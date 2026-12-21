@@ -122,13 +122,16 @@ Without a usable pair the manager **fails closed**, in four layers, from the out
    which the resolver does not follow, and any other way the service user is denied a file that root
    can read, since the validator runs as root and cannot tell. `wazuh-manager-authd` fails the same way on the same files (`SSL context
    setup failed (certificate '…', key '…'). authd reuses the HTTPS agent listener's pair, …`).
-4. **The module itself** fails to load a pair that passed both probes but is unusable (corrupt PEM,
+4. **`wazuh-manager-remoted`** then loads the files with the listener's own code, still before it
+   writes its PID file, and exits on a pair that passed the probes but is unusable (corrupt PEM,
    key/certificate mismatch): the error names the file it could not load, followed by OpenSSL's
    reason (`Cannot start the HTTPS agent listener: The configured TLS certificate '<c>' cannot be
    loaded (use_certificate_chain_file: no start line (PEM routines))`, and the same with `TLS private key
    '<k>'`, where a key that does not belong to the certificate reads `key values mismatch …`; the
    parenthesised OpenSSL library name at the end varies with the failure) and, as with
-   every other startup failure, `remoted` does not start.
+   every other startup failure, `remoted` does not start. `wazuh-manager-remoted -t` runs the same
+   load, so `wazuh-manager-control check` and the checks before a start report it first when they
+   run.
 
 `remote.https.ca_certificate` must be readable at start, since 5.x agents bootstrap their trust from
 `GET /cacerts`: the credential resolver's check (step 1) refuses it when it is not
@@ -197,7 +200,7 @@ a token is either exactly this profile or it is rejected.
 
 | Part | Value |
 | --- | --- |
-| JOSE header | exactly `{"alg":"HS256","kid":"<agent-id>","typ":"wazuh-agent+jwt"}` — no other member, `kid` in the canonical zero-padded form of the agent id (`001`, not `1`) |
+| JOSE header | exactly these three members, `{"alg":"HS256","kid":"<agent-id>","typ":"wazuh-agent+jwt"}` — no other member and no duplicate; their order and insignificant whitespace are not checked. `kid` in the canonical zero-padded form of the agent id (`001`, not `1`) |
 | Claims | exactly six: `exp`, `iat`, `iss` (`wazuh-agent/<agent-id>`), `jti`, `nbf` (= `iat`), `sub` (= `<agent-id>`). No `aud`: the `typ` fixes the domain of the token, and a fixed audience value would add nothing an operator could vary |
 | `iat`/`nbf`/`exp` | UNIX seconds, integers; the agent always emits `exp - iat` = 60 s, and the verifier accepts `0 < exp - iat <= 60` with `nbf = iat`. A token is accepted while `iat <= now + jwt_clock_skew`, `now <= exp + jwt_clock_skew` and `now - iat <= jwt_max_age + jwt_clock_skew` ([`remoted.jwt_max_age`](configuration.md#remotedjwt_max_age) 60 s, [`remoted.jwt_clock_skew`](configuration.md#remotedjwt_clock_skew) 30 s by default). Because `exp` is at most `iat + 60`, raising `jwt_max_age` above 60 s does not widen the window; only `jwt_clock_skew` does |
 | `jti` | 16 CSPRNG bytes, base64url (22 chars), fresh for every request — the agent never reuses a token, and the manager keeps no replay store (see below) |
@@ -234,6 +237,94 @@ The same shared implementation (`src/shared_modules/utils/jwt/`) signs on the ag
 the manager; the Go benchmark simulator and the Python tools reproduce it with their standard
 libraries only, and all of them are pinned to the same frozen test vectors
 (`tools/manager_benchmark/tool_simulator/internal/wire/testdata/jwt_vectors.json`).
+
+### One key on more than one endpoint
+
+An endpoint cloned or restored with its `client.keys` holds a valid credential, so the manager serves
+its requests: the channel is stateless and every request is authenticated on its own. The clones then
+report as one agent, and their events and inventory are stored under one agent id.
+
+**The `agent-instance` header.** An agent of 5.0.1 or later sends it with every authenticated request:
+
+```text
+agent-instance: <11 base64url characters>
+```
+
+The value is 8 CSPRNG bytes drawn when the agent process starts, in canonical unpadded base64url. It
+is kept in memory only and is not written to disk, so an endpoint cloned from a disk image or restored
+from a backup starts with a value of its own, and the value changes at every restart of the agent. It
+identifies the running agent process, not the endpoint, and it is not a credential: the manager reads
+it only after the token verifies, a request with a missing or malformed value is served as a request
+without the header, and the value is not part of the token (a 5.0.0 manager rejects a token with a
+member it does not know, and ignores a header). A load balancer or reverse proxy must forward it
+unchanged on every request, like `protocol-version`.
+
+**Detection.** For every verified request the auth middleware records the value in the agent's entry
+of the in-memory `client.keys` table, which keeps the last eight values seen for that agent (96 bytes
+per agent). An agent that restarts brings a value not seen before, and its previous value stops
+arriving. Two running agents alternate, so a value that is not the latest one keeps returning. On the
+fifth return inside 300 seconds remoted logs:
+
+```text
+WARNING: Agent key in use by more than one running agent: agent '001' (latest request from '<address>'). Its requests alternate between agent instances, so more than one endpoint holds this agent's client.keys entry (a cloned or restored endpoint), and their data is stored under one agent. On each duplicate, remove client.keys and enroll it again with a name of its own.
+```
+
+An agent id is named at most once every 300 seconds, and consecutive lines of one agent id are
+triggered by different endpoints when possible, so the address changes from one line to the next. The
+requests are still served: both endpoints hold the same credential and nothing tells the manager which
+one was enrolled.
+
+At most 50 agent ids are named per 300 seconds on a node. The agent ids detected past that are counted
+and not named: one line says the limit was reached, and the first line of a later period gives the
+count:
+
+```text
+WARNING: Agent key in use by more than one running agent: 50 agent ids listed in the last 300 s. Further ones are counted and not listed until the next period. A proxy that forwards the agent-instance header on some requests only causes this for every agent behind it.
+WARNING: Agent key in use by more than one running agent: 120 more agent id(s) were detected and not listed in the previous period.
+```
+
+**Fixing it.** On each duplicate: stop the agent, delete `client.keys`, give the endpoint a name of
+its own and enroll it again. A clone keeps the hostname of its source, and often an `<agent_name>` in
+its configuration, so without that change it asks for the name the original holds. What `authd` does
+with that request depends on its [`<force>`](../authd/enrollment-lifecycle.md#a-collision-and-what-key_hash-changes)
+settings. With the defaults it refuses it with `Duplicate name` while the original is active or has
+been disconnected for less than `force.disconnected_time` (1 h). Once the guards allow it, for example
+with the original stopped for longer than that or with `disconnected_time` disabled, the enrollment
+replaces the original's registration instead of adding an agent.
+
+**Limits.** The warning is a best-effort diagnostic. A duplicate is not reported when:
+
+- **Both agents are 5.0.0.** They do not send the header, their requests are tracked as one "no
+  instance" value and nothing tells them apart. The same holds for a 5.0.1 agent that could not draw
+  random bytes at start (it sends no header) and behind a proxy that removes the header from every
+  request.
+- **The clone carries the memory of a running agent**: a virtual machine cloned or restored from a
+  snapshot that includes memory, or a checkpointed container. Both processes then send the same value
+  until one of them restarts.
+- **Each clone talks to a different node.** The table is per `remoted` process and is not shared in a
+  cluster, so a node reports a shared key only when it receives requests of more than one of the
+  clones. Clones that each talk to a different node, directly or because the load balancer keeps
+  sending each one to the same node, are not detected.
+- **Their requests interleave fewer than five times in 300 seconds**, for example when the clones do
+  not run at the same time, or with a `notify_time` far above the default 10 s on agents that send
+  nothing else.
+- **Nine or more clones take turns in a fixed order**, because no value repeats inside the eight kept.
+  Agents send keepalives, events and inventory on separate timings, so a fixed order is not expected
+  to last, but nothing enforces that.
+- **`remoted` has just restarted.** The table starts empty, so detection starts over.
+
+And it can be reported without a duplicate when:
+
+- **An agent id is used with and without the header**: an agent that sends it and a tool that signs
+  with the same key, or a proxy that forwards the header on some requests only. The requests alternate
+  between a value and "no instance". Upgrading an agent from 5.0.0 changes the value once and is not
+  reported.
+- **An agent restarts three times inside 300 seconds and a request of each stopped process arrives
+  after the first one of its successor.** Each such late request counts as two returns; two restarts
+  like that stay below the limit.
+
+Behind a load balancer the address in the line is the balancer's. An agent that shares its key with a
+5.0.0 agent is reported like any other pair, with the 5.0.0 one as the "no instance" side.
 
 ### Registered address (`ip` column)
 
@@ -276,8 +367,22 @@ Notes:
 - An agent of one address family never matches an entry of the other.
 - An IPv6 zone id is ignored on both sides: a peer reported as `fe80::1%eth0` matches an entry written
   as `fe80::1`, and vice versa. The zone names a local interface, not the address being compared.
-- A line whose `ip` column is not a valid address or range is **skipped**, with a warning naming the
-  line number, and that agent is then treated as unknown. The rest of the file still loads.
+- A line whose `ip` column is not a valid address or range is **skipped** by the HTTPS listener, with a
+  warning naming the line number, and that agent is then treated as unknown. The rest of the file still
+  loads. The legacy key loader, which serves the legacy channel, `wazuh-manager-authd` and
+  `wazuh-manager-modulesd`, does the same with a line whose address it does not accept (an IPv6 address
+  with a zone id included): it logs
+  `WARNING: … client.keys line <n>: the address '<value>' registered for agent '<id>' is not a valid address or range; the agent is ignored until it is fixed.`,
+  leaves that agent out and loads every other one. The agent stays registered meanwhile: the line is
+  kept when `wazuh-manager-authd` rewrites the file (moved to its end), the agent keeps its row in the
+  manager's database, and neither its id nor its name is given to another agent (an insertion that
+  asks for either is refused as a duplicate). It can be deleted like any other agent
+  (`DELETE /agents`), which also removes its line. To fix it instead, **stop the manager on the master**, correct the
+  line and start the manager again: `wazuh-manager-authd` rewrites `client.keys` from memory, so a
+  correction made while it runs is lost. `client.keys` is replicated by the cluster, so the workers
+  follow. An agent that was refused for longer than its retry window may need a restart to connect
+  again. Enrollment and the
+  Server API refuse such an address, so only a hand-edited or restored file carries one.
 - The peer address is **not** part of the token. A NAT rewrite between agent and manager therefore
   does not invalidate it; the address gates authorization on top of authentication, it is not part
   of it.
@@ -358,6 +463,9 @@ same class ([RFC 6750 §3](https://www.rfc-editor.org/rfc/rfc6750#section-3)). E
 failure keeps the same generic message — the class is the machine-readable part, and it is
 deliberately coarser than the manager's own diagnosis (which stays in its log and in the
 `remoted.auth.reject.*` metrics): it tells the agent **what to do**, not what failed.
+`POST /enroll` carries the same class and message in its own nested envelope,
+`{"error":{"code":"<class>","message":"Invalid client authentication"}}`
+([Enrollment endpoint](#error-handling-2)).
 
 | `code` / `error_description` | `WWW-Authenticate` | Meaning | The agent should |
 |---|---|---|---|
@@ -375,6 +483,27 @@ that worker through the cluster's integrity sync, which each worker starts every
 that lands on such a worker right after enrolling (for example behind a round-robin load balancer)
 recovers on its own once the key has arrived — by retrying, or, where it took the answer for the loss
 of its identity, by enrolling again; nothing has to be done on the manager.
+
+The same delay applies to every other change of `client.keys`, because a worker authenticates with
+its own copy of the file and that copy follows the master's by one integrity sync (normally 5 to 20
+seconds, longer while a sync is slow or the master is unreachable):
+
+- **After a re-enrollment** (the agent keeps its id and gets a new key) a worker that has not
+  received the file yet still holds the previous key. It answers `invalid_signature` to a token
+  signed with the new key, and would still accept one signed with the previous key. The agent keeps
+  its identity on `invalid_signature`: it logs the refusal
+  (`the manager refused this request's credential (401, invalid_signature); keeping the current
+  identity and retrying`), keeps the batch and sends it again on its next attempt, which succeeds as
+  soon as the worker has the new key. No event is lost and the agent does not enroll again. The
+  class is the same one a wrong key gets for good, so one such line right after a re-enrollment is
+  expected, and a line that keeps repeating for longer than a sync takes is not.
+- **After a removal** (the agent is deleted, or its entry disabled, on the master) a worker keeps
+  accepting that agent's token until the file arrives, and answers `unknown_agent` from then on. To
+  confirm that an agent is cut off on every node, check that its entry is gone from `client.keys`
+  on each worker once the sync has run.
+
+Both intervals end on their own with the next integrity sync; they are not shortened by restarting
+`wazuh-manager-remoted`, which reads the same local file.
 
 Everything below the `401` rows keeps a numeric `code` equal to the HTTP status.
 
@@ -399,13 +528,16 @@ Everything below the `401` rows keeps a numeric `code` equal to the HTTP status.
 | `verification_mode full` and the client certificate does not carry the connecting peer's address                                                                                       | `403` | `Client certificate does not match the peer address` |
 
 A path that matches no route, or a known path with a method it is not registered for (no route
-answers `405`), is answered `404` with `{"error":"not_found"}` (no `code`) and the connection is
-closed. The `429` bodies of the rate-limited routes are documented with each route.
+answers `405`, and only the health probe answers `HEAD`), is answered `404` with
+`{"error":"not_found"}` (no `code`) and the connection is closed. The `429` bodies of the rate-limited routes are documented with each route.
 
 Before forwarding, remoted checks only the literal `H ` prefix and the 8 KiB limit on the
 following bytes before the first LF (or end of body). It does not parse JSON. A missing prefix or
 oversized slice returns `400 Invalid event batch` locally. Otherwise remoted forwards the decoded
-body unchanged, with `X-Wazuh-Agent-Id` set from the verified JWT identity.
+body unchanged, with `X-Wazuh-Agent-Id` set from the verified JWT identity and
+`X-Wazuh-Agent-Metadata` carrying the agent's name and groups as the manager holds them. The engine
+uses those for `wazuh.agent.name` and `wazuh.agent.groups` of the events, not the ones in the `H`
+line: see [which fields the manager vouches for](event-protocol.md#which-fields-the-manager-vouches-for).
 
 The engine validates the H-line JSON and identity before enqueueing. Each step of
 `/wazuh/agent/id` must appear exactly once, and the string id must equal the trusted carrier
@@ -495,7 +627,9 @@ manager-local Unix socket (`GET /`, `GET /metrics`, `GET /status`, `GET /tls` on
 [Certificate validity](certificate-validity.md) (`GET /tls`).
 
 - **`GET /`** — unauthenticated health probe. Returns `200` with
-  `{"status":"ok","module":"remoted"}`.
+  `{"status":"ok","module":"remoted"}`. `HEAD` on the same path answers the same status line and
+  headers without the body, for a balancer whose health check sends `HEAD`; any other method there
+  is a `404`, as on every route.
 - **`GET /cacerts`** — unauthenticated CA distribution: the PEM configured as
   [`remote.https.ca_certificate`](configuration.md#httpsca_certificate) (the CA that signs the
   listener certificate), served as re-serialised certificates with
@@ -670,8 +804,9 @@ Two more, about a registered address that no longer matches:
   90-second window as everything above.
 - **`client.keys line N: the address '<value>' registered for agent M is not a valid address or
   range`** (WARNING) means that line was skipped, so that agent is now treated as unknown. Fix the
-  column or re-enroll the agent. Not throttled: logged once per offending line each time
-  `client.keys` is (re)loaded.
+  column, or delete the agent and enroll it again: while the line is there its id and its name stay taken. Not throttled: logged once per offending line each time
+  `client.keys` is (re)loaded. The legacy key loader logs its own line for an address it does not
+  accept (see [the `ip` column rules](#registered-address-ip-column)).
 
 Seven more that are not about tuning:
 
@@ -1381,6 +1516,7 @@ agent. It is handed out exactly once per enrollment; each successful re-enrollme
 | `authd` refused a caller-supplied key or id (9019/9020) | `400` | unreachable from `/enroll` (self-enrollment never sends a key or an id); mapped for completeness |
 | Any other `authd` error code | `500` | Passed through with `authd`'s own code and message. |
 | `authd` `max_agents` reached (9013) | `503` | Server-wide capacity condition, not a rate limit — that one is the `429` row below. |
+| `authd` has no agent ID left (9033) | `503` | The id counter is at its maximum; ids are never reused, so removing agents does not clear it. |
 | Endpoint rate limit exceeded | `429` | `{"error":{"code":0,"message":"Enrollment is rate limited on this manager, retry later"}}`. Decided by remoted after the credential check and before `authd` is contacted, from the bucket of what the request proved: a verified password or enrollment token with uses left is charged after its body and version checks; anything else (a re-enrollment, no credential, a token the replica counts as exhausted) is charged right after the credential check, before the body is decoded. Carries `Retry-After` in whole seconds. Each ceiling is node-wide, so during a mass enrollment many agents can see this at once; each retries with its own backoff. See [`https.enroll_rate_limit`](configuration.md#httpsenroll_rate_limit). |
 | Re-enrollment already in progress (9030) | `409` | Retry after the pending rotation is committed; no second rotation is performed. |
 | Identity transition could not be recorded (9031) | `503` | No credential is handed out. See [journal admission and recovery limitations](../authd/architecture.md#the-identity-journal). |
@@ -1641,6 +1777,12 @@ the report. Every other root member is dropped.
 A report is **all or nothing** on both routes: one malformed module rejects the whole document rather
 than indexing a partial report the agent could not tell apart from a complete one.
 
+The sync server also bounds the fields a report names below `modules`: at most 1000 distinct fields,
+16 levels of member names and 255 bytes per name, and no member name that is empty, holds a control
+character or has an empty dotted segment. A report outside them is rejected with the same `400`; the
+counting rules are in the sync server's
+[API reference](../inventory-sync-server/api-reference.md#field-bounds-stats-and-config).
+
 ### Responses
 
 Both routes acknowledge the report with an empty JSON object:
@@ -1661,7 +1803,8 @@ the downstream body to a fixed local message.
 > `wazuh.agent.statistics` or `wazuh.agent.configuration.content` is mapped by a dynamic template from
 > the type of its first value (object, boolean, long, double, or `keyword` for a string), so an
 > agent-side addition needs no change to this endpoint, and none in the index template. This is by
-> design: neither remoted nor the sync server restricts the module names or keys an agent reports, and
+> design: neither remoted nor the sync server restricts the module names or keys an agent reports,
+> beyond the bounds on their number, length and depth given under [Request](#request-3), and
 > every key mapped this way counts against the field limit of an index all agents share. A key outside
 > those paths, or a value whose type conflicts with the existing mapping, makes the indexer reject the
 > whole document, and the previous one stays. Watch the sync server's own metrics rather than the

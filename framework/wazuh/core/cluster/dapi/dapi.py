@@ -512,7 +512,9 @@ class DistributedAPI:
             else:
                 raise rbac_exception
         except IndexError:
-            raise list(node_wrapper.failed_items.keys())[0]
+            # The node cannot read its own configuration. The error being reported must still reach the caller, so
+            # the name comes from what this process read when it started.
+            node = self.node_info.get('node', 'unknown-node')
 
         error_message = e.message if isinstance(e, exception.WazuhException) else exception.GENERIC_ERROR_MSG
         result = {node: {'error': error_message}
@@ -610,6 +612,12 @@ class DistributedAPI:
                                                                             ).encode()
                                                              ),
                                         object_hook=c_common.as_wazuh_object)
+                except json.decoder.JSONDecodeError:
+                    # Among several nodes, one unreadable answer is that node's failure, not the request's.
+                    if len(resolved_nodes) == 1:
+                        raise
+                    self.logger.error(f"The answer of node '{node_name}' could not be loaded as JSON.")
+                    result = WazuhError(3036, extra_message=f"answer of node '{node_name}'", ids={node_name})
                 except WazuhClusterError as e:
                     # 3022 is the node-identity error; any other cluster error is not about the node name.
                     if e.code == 3022:
@@ -914,8 +922,11 @@ class APIRequestQueue(WazuhRequestQueue):
             task_id = await node.send_string(json.dumps(result, cls=c_common.WazuhJSONEncoder).encode())
         except Exception as e:
             self.logger.error(f"Error in distributed API: {e}", exc_info=True)
+            # The requester loads the answer as JSON: plain text would be reported as its own failure (3036).
+            error = e if isinstance(e, WazuhException) else exception.WazuhInternalError(1000, extra_message=str(e))
             with contextlib.suppress(Exception):
-                await node.send_request(b"dapi_err", f"{name_2}{str(e)}".encode())
+                await node.send_request(b"dapi_err",
+                                        f"{name_2}{json.dumps(error, cls=c_common.WazuhJSONEncoder)}".encode())
         else:
             try:
                 await node.send_request(b"dapi_res", name_2.encode() + task_id)

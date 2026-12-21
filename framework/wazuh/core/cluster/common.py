@@ -2265,9 +2265,13 @@ async def send_data_to_wdb(data, timeout, info_type='agent-info'):
                     try:
                         agents = json.loads(chunk)[0]['data']
                         data['payload']['data'] = agents
+                        # A chunk refused because its agent is not in this node's database yet is the normal race
+                        # with the agent-info synchronization. The caller retries it and reports the agents that
+                        # stay unapplied, so the refusal itself is not an error line.
                         wdb_conn.send(
                             f"{data['set_data_command']} {json.dumps(data['payload'], separators=(',', ':'))}",
-                            raw=True
+                            raw=True,
+                            error_log_level=logging.DEBUG
                         )
                         _append_registry_publication(publications, _registry_publication(agents))
                         published = True

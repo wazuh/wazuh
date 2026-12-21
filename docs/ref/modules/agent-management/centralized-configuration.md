@@ -165,11 +165,13 @@ verify-agent-conf: OK
 |--------|--------|
 | *(none)* | Check `agent.conf` in every directory under `/etc/wazuh-manager/shared/`; a directory without one is reported as `File not found` and counts as a failure |
 | `-f <file>` | Check only that file. A relative path is resolved against `/var/wazuh-manager`, so give an absolute one |
-| `-d` | Debug output. Any option turns the scan of `/etc/wazuh-manager/shared/` off, so use it with `-f` |
+| `-d` | Debug output. It does not change what is checked: without `-f`, every group is still scanned |
 | `-V` | Print the version |
 | `-h` | Print the help and exit `1` |
 
-It exits `0` when every file is valid and `1` otherwise. Errors are printed on standard error; an XML
+A path given without `-f` is refused with `Unexpected argument: '<arg>'`, the help and exit `1`. It
+exits `0` when every file is valid and `1` otherwise. Errors are printed on standard error only,
+never written to the manager's log; an XML
 syntax error names the line (`(1226): Error reading XML file '<file>': <error> (line <n>).`). The
 `os`, `name` and `profile` filters are not evaluated here: every block is checked.
 

@@ -31,10 +31,13 @@ namespace remoted::scanvd
     // handler is a synchronous passthrough of VD's own admission, so there is no worker-side
     // family -- what became of an accepted scan is VD's to report (its dispatcher logs each
     // outcome), and a request VD refused was answered 503, which the agent knows to retry.
+    // requests.total counts every authenticated request, the ones the endpoint refuses on its
+    // own body checks included (those also move invalid_request, or invalid_agent for an id).
     constexpr auto METRIC_REQUESTS_TOTAL {"remoted.scanvd.requests.total"};
     constexpr auto METRIC_VERSION_MISMATCH {"remoted.scanvd.version_mismatch"};
     constexpr auto METRIC_QUEUE_FULL {"remoted.scanvd.queue_full"};
     constexpr auto METRIC_INVALID_AGENT {"remoted.scanvd.invalid_agent"};
+    constexpr auto METRIC_INVALID_REQUEST {"remoted.scanvd.invalid_request"};
     constexpr auto METRIC_ACCEPTED {"remoted.scanvd.accepted"};
     constexpr auto METRIC_VD_ERROR {"remoted.scanvd.vd_error"};
     constexpr auto METRIC_INDEXER_UNAVAILABLE {"remoted.scanvd.indexer_unavailable"};
@@ -50,13 +53,15 @@ namespace remoted::scanvd
         std::shared_ptr<wazuh::metrics::ICounter> requests;
         std::shared_ptr<wazuh::metrics::ICounter> versionMismatch; ///< 409s: requested offset != current offset.
         std::shared_ptr<wazuh::metrics::ICounter> queueFull;       ///< 503s: VD's dispatch queue at capacity.
-        std::shared_ptr<wazuh::metrics::ICounter> invalidAgent;    ///< 400s: agentId 0 reached the handler.
+        std::shared_ptr<wazuh::metrics::ICounter> invalidAgent;    ///< 400s: the agent id is not a positive number.
         std::shared_ptr<wazuh::metrics::ICounter> accepted;        ///< 200s: VD queued the scan -- it will run.
         std::shared_ptr<wazuh::metrics::ICounter> vdError;         ///< 503s for any other reason: VD unreachable, not
                                                                    ///< ready, stopping, or an unexpected answer.
         std::shared_ptr<wazuh::metrics::ICounter> indexerUnavailable; ///< 503s: VD refused because no indexer host is
                                                                       ///< healthy. VD's own reported cause (like
                                                                       ///< queueFull), NOT a relay failure.
+        std::shared_ptr<wazuh::metrics::ICounter> invalidRequest;     ///< 400s: the body failed the endpoint's own
+                                                                      ///< checks (size, JSON, type, feed_offset).
     };
 
     /// Resolves the remoted.scanvd.* family on @p manager (creating it on first call; totals
@@ -64,17 +69,20 @@ namespace remoted::scanvd
     inline ScanVdMetrics makeScanVdMetrics(wazuh::metrics::IManager& manager)
     {
         return ScanVdMetrics {
-            manager.getOrCreateCounter(METRIC_REQUESTS_TOTAL, "/scan/vd requests reaching the handler", "count"),
+            manager.getOrCreateCounter(METRIC_REQUESTS_TOTAL, "Authenticated /scan/vd requests", "count"),
             manager.getOrCreateCounter(
                 METRIC_VERSION_MISMATCH, "409 rejections: requested offset != current offset", "count"),
             manager.getOrCreateCounter(
                 METRIC_QUEUE_FULL, "503 rejections: VD's scan dispatch queue at capacity", "count"),
-            manager.getOrCreateCounter(METRIC_INVALID_AGENT, "400 rejections: agentId 0 reached the handler", "count"),
+            manager.getOrCreateCounter(
+                METRIC_INVALID_AGENT, "400 rejections: the agent id is not a positive number", "count"),
             manager.getOrCreateCounter(METRIC_ACCEPTED, "200 acceptances: VD queued the scan", "count"),
             manager.getOrCreateCounter(
                 METRIC_VD_ERROR, "503s relayed for non-capacity reasons: VD unreachable, not ready, ...", "count"),
             manager.getOrCreateCounter(
-                METRIC_INDEXER_UNAVAILABLE, "503 rejections: VD reports no healthy indexer host", "count")};
+                METRIC_INDEXER_UNAVAILABLE, "503 rejections: VD reports no healthy indexer host", "count"),
+            manager.getOrCreateCounter(
+                METRIC_INVALID_REQUEST, "400 rejections: the body failed the endpoint's own checks", "count")};
     }
 
     inline void incRequests(ScanVdMetrics& m)
@@ -124,6 +132,13 @@ namespace remoted::scanvd
         if (m.indexerUnavailable)
         {
             m.indexerUnavailable->add();
+        }
+    }
+    inline void incInvalidRequest(ScanVdMetrics& m)
+    {
+        if (m.invalidRequest)
+        {
+            m.invalidRequest->add();
         }
     }
 

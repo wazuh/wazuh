@@ -51,6 +51,24 @@ TEST(JwtSignerTest, ProducesTheTwoContractHeadersWithAVerifiableBearer)
     EXPECT_EQ(6u, decoded->claims.size()); // exactly the profile's six, no aud
 }
 
+TEST(JwtSignerTest, TheInstanceHeaderIsOnePerSignerAndTheSameInEveryAttempt)
+{
+    const ConfigKeyProvider provider {testAgentKeyHex()};
+    const JwtSigner signer {"001", provider};
+    const JwtSigner other {"001", provider};
+
+    const auto first = signer.sign(1700000000);
+    const auto second = signer.sign(1700000010);
+    const auto foreign = other.sign(1700000000);
+    ASSERT_TRUE(first && second && foreign);
+
+    const std::string prefix = "agent-instance: ";
+    ASSERT_EQ(prefix, first->instance.substr(0, prefix.size()));
+    EXPECT_EQ(prefix.size() + 11, first->instance.size()); // 8 bytes, base64url without padding
+    EXPECT_EQ(first->instance, second->instance);
+    EXPECT_NE(first->instance, foreign->instance);
+}
+
 TEST(JwtSignerTest, MatchesTheFrozenVectorExceptForTheRandomJti)
 {
     // The shared signer reproduces the vector byte for byte when given the vector's jti

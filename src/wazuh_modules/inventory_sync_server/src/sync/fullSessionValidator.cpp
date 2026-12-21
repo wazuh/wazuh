@@ -11,6 +11,7 @@
 #include "sync/fullSessionValidator.hpp"
 
 #include "common/agentId.hpp"
+#include "common/logText.hpp"
 #include "sync/stateIndexAllowlist.hpp"
 
 #include <algorithm>
@@ -354,7 +355,9 @@ namespace invsync::sync
         }
         if (claimedCluster != managerClusterName)
         {
-            return forbidden("identity mismatch");
+            auto failure = forbidden("identity mismatch");
+            failure.detail = invsync::common::forLog(claimedCluster);
+            return failure;
         }
 
         // 5. mode x payload matrix.
@@ -363,6 +366,14 @@ namespace invsync::sync
         if (!modeAcceptsPayload(mode, payloadType))
         {
             return badRequest("Invalid mode/payload combination");
+        }
+
+        // An option outside the enum is a protocol error, like a mode outside it. Read as "no
+        // scan" it would index a session whose sender asked for handling this manager does not have.
+        const auto option = start->option();
+        if (option < fb::Option_MIN || option > fb::Option_MAX)
+        {
+            return badRequest("Invalid option");
         }
 
         // 6. Per-payload shape.
@@ -482,9 +493,9 @@ namespace invsync::sync
         ValidatedSession validated;
         validated.session = session;
         validated.mode = mode;
-        validated.option = start->option();
+        validated.option = option;
         validated.payloadType = payloadType;
-        validated.isVD = start->option() == fb::Option_VDFirst || start->option() == fb::Option_VDSync;
+        validated.isVD = option == fb::Option_VDFirst || option == fb::Option_VDSync;
         validated.moduleName = std::string {viewOf(start->module_())};
         // The authenticated id, not the claim: equal by now, but the stored identity must never be
         // one the agent chose.

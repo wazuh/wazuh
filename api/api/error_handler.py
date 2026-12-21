@@ -16,6 +16,7 @@ from api.middlewares import LOGIN_ENDPOINT, RUN_AS_LOGIN_ENDPOINT, charge_reques
 from api.api_exception import ExpectFailedException
 from api.controllers.util import json_response, build_recursion_error_response, ERROR_CONTENT_TYPE
 from api.util import raise_if_exc
+from wazuh.core.exception import WazuhException
 
 logger = logging.getLogger('wazuh-api')
 
@@ -180,8 +181,12 @@ async def problem_error_handler(request: ConnexionRequest, exc: exceptions.Probl
     if not problem['detail']:
         del problem['detail']
 
-    return json_response(data=problem, pretty=request.query_params.get('pretty', 'false') == 'true',
-                         status_code=exc.__dict__['status'], content_type=ERROR_CONTENT_TYPE)
+    response = json_response(data=problem, pretty=request.query_params.get('pretty', 'false') == 'true',
+                             status_code=exc.__dict__['status'], content_type=ERROR_CONTENT_TYPE)
+    # A request refused by a rate limit carries the time its client has to wait (see `api.middlewares.rate_limited`)
+    if headers := getattr(exc, 'headers', None):
+        response.headers.update(headers)
+    return response
 
 
 async def content_size_handler(request: ConnexionRequest, exc: ContentSizeExceeded) -> ConnexionResponse:
@@ -264,3 +269,27 @@ async def unicode_decode_error_handler(request: ConnexionRequest, exc: UnicodeDe
     return json_response(data=problem,
                          pretty=request.query_params.get('pretty', 'false') == 'true',
                          status_code=400, content_type=ERROR_CONTENT_TYPE)
+
+
+async def wazuh_error_handler(request: ConnexionRequest, exc: WazuhException) -> ConnexionResponse:
+    """Handler for a framework error raised outside the call that turns such errors into answers.
+
+    Without it the error surfaces as a bare 500 that names no cause and leaves no line in the API log.
+
+    Parameters
+    ----------
+    request : ConnexionRequest
+        Incoming request.
+    exc : WazuhException
+        Raised exception.
+
+    Returns
+    -------
+    Response
+        The answer `raise_if_exc` gives for the same error, with its code and text.
+    """
+    logger.error(f'Error processing the API request: {exc.message}')
+    try:
+        raise_if_exc(exc)
+    except exceptions.ProblemException as problem:
+        return await problem_error_handler(request, problem)
