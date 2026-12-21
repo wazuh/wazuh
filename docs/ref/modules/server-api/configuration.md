@@ -95,7 +95,9 @@ Addresses the API listens on.
 - **Note:** Use a port of `1024` or higher. The API binds its sockets after it has switched to the `wazuh-manager`
   user, so a privileged port (below `1024`, such as `443`) fails at start with `EACCES` and the API does not start.
   To serve the API on such a port, keep it on its own port and put a reverse proxy or a port redirect (for example
-  an `iptables` `REDIRECT` rule) in front of it.
+  an `iptables` `REDIRECT` rule) in front of it. At start the API adds the port to the kernel's
+  `net.ipv4.ip_local_reserved_ports`, so that no outbound connection is given it as its local port (see
+  [Ephemeral port reservation](architecture.md#ephemeral-port-reservation)).
 
 ### max_upload_size
 
