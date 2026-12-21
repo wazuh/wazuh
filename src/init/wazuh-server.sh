@@ -690,9 +690,9 @@ get_wazuh_engine_pid()
 
     # Its output goes anywhere but this function's stdout, which the caller captures as the pid.
     if [ $USE_JSON = true ]; then
-        ${DIR}/bin/wazuh-manager-analysisd > /dev/null 2>&1
+        ${DIR}/bin/wazuh-manager-analysisd ${DEBUG_CLI} > /dev/null 2>&1
     else
-        ${DIR}/bin/wazuh-manager-analysisd 1>&2
+        ${DIR}/bin/wazuh-manager-analysisd ${DEBUG_CLI} 1>&2
     fi
 
     while [ $ticks -lt $max_ticks ]; do
