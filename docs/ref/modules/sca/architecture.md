@@ -243,7 +243,7 @@ Send data clean notification ────────► sca_notify_data_clean()
 
 ## Policy Removal Cleanup Flow
 
-When all SCA policies are removed from configuration while the module remains enabled, the module detects this at startup or during runtime and initiates a cleanup process.
+When all SCA policies are removed from configuration while the module remains enabled, the module detects this when it starts and initiates a cleanup process. The policy list is read once at start, and a configuration change restarts the agent, so a removal is always seen there.
 
 ### Behavior
 
@@ -251,14 +251,15 @@ When all SCA policies are removed from configuration while the module remains en
 |----------|--------|
 | **All policies removed** | DataClean sent to manager → sync and SCA databases deleted → module exits |
 | **Partial removal** | DBSync generates delete events → module continues with remaining policies |
+| **No policy loads at a scan** (every enabled policy file fails to parse or is missing) | Scan skipped with a warning → results and databases kept → next attempt one interval later |
 
 ### Flow
 
 ```
-Policy Loading
+Module start
       │
       ▼
-No enabled policies found?
+No enabled policies in the configuration?
       │
       ├─► No  → Continue normal scanning
       │

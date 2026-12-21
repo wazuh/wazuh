@@ -1,0 +1,10 @@
+- name: No enabled policy and no SCA data
+  description: Start the agent with its only policy disabled and an empty SCA database
+  configuration_parameters:
+    ENABLED: 'yes'
+    INTERVAL: 5
+    POLICY_FILE: ruleset/sca/single_check.yaml
+    POLICY_ENABLED: 'no'
+  metadata:
+    policy_file: single_check.yaml
+    policy_id: single_check
