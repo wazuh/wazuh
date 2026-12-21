@@ -212,7 +212,14 @@ static const char *_OS_Regex(const char *pattern, const char *str, const char **
     /* Will loop the whole string, trying to find a match */
     for (st = str; *st != '\0'; ++st) {
         if (++steps > OS_REGEX_MAX_STEPS) {
-            mdebug1("Regex '%s' exceeded %d matching steps: no match.", raw, OS_REGEX_MAX_STEPS);
+            static bool reported = false;
+
+            if (!reported) {
+                reported = true;
+                mwarn("Regex '%s' exceeded %d matching steps: no match. Further occurrences are logged at debug level.", raw, OS_REGEX_MAX_STEPS);
+            } else {
+                mdebug1("Regex '%s' exceeded %d matching steps: no match.", raw, OS_REGEX_MAX_STEPS);
+            }
             return (NULL);
         }
 
