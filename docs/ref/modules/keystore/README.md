@@ -55,7 +55,7 @@ printf '%s' '<password>' | /var/wazuh-manager/bin/wazuh-manager-keystore -f inde
 | `-f <family>` | Column family (namespace). Required |
 | `-k <key>` | Key name. Required |
 | `-v <value>` | Value (inline). Cannot be combined with `-vp` (`Invalid arguments.`) |
-| `-vp <path>` | Value read from the first line of a file (opened before the tool switches user, so a root-only file works) |
+| `-vp <path>` | Value read from the first line of a file (opened before the tool switches user, so a root-only file works); an empty first line is an error (`Error reading file.`) |
 | (stdin) | When neither `-v` nor `-vp` is given, the value is the first line of standard input; an empty line is an error |
 | `-g` | Print the stored value instead of writing one; exits 1 when the key is not set or empty. Cannot be combined with `-v`/`-vp` (`-g does not take a value.`) |
 | `-h` | Print the usage and exit 0 |
