@@ -1099,7 +1099,7 @@ checks:
       - pci_dss_v3.2.1: ["1.2.1", "2.2.2", "2.2.5"]
     condition: none
     rules:
-      - "c:systemctl is-enabled systemd-timesyncd.service -> r:^enabled"
+      - "c:systemctl is-enabled xinetd.service -> r:^enabled"
 
   # 2.2.1.1 Ensure time synchronization is in use. (Not Scored)
   - id: 36057
