@@ -44,6 +44,7 @@
 | [#41445](https://github.com/wazuh/wazuh/issues/41445) | Fixed the master's cluster daemon stopping all its work while it waited for `wazuh-manager-authd` or `wazuh-manager-remoted` to answer a request forwarded by a worker: the exchange is now asynchronous and bounded by a timeout (600 seconds, or the enrollment's deadline when the request carries one), after which the worker receives error `1014`. |
 | [#41972](https://github.com/wazuh/wazuh/pull/41972) | Fixed the asynchronous indexer connector discarding a batch answered `500`, `502`, `503` or `504`: `502`, `503` and `504` are resent with backoff until delivered and `500` up to 10 times. Events still queued when the connector stops are now logged and counted in `indexer.events.dropped`. |
 | [#42018](https://github.com/wazuh/wazuh/pull/42018) | Fixed a group commit refused by the indexer failing every inventory sync session in it: each session is now retried on its own and answered with its own result (new counter `sync.bulk.sessions.retried`). The synchronous indexer connector also drops its staged operations on every failed flush. |
+| [#42059](https://github.com/wazuh/wazuh/pull/42059) | Fixed the active response poller skipping a response that became searchable after its bookmark and holding the cluster daemon's event loop while it created tasks: each read now starts `active_response_lookback` seconds (120 by default) behind the bookmark, tasks are created in a dedicated thread, and a Task Manager `5xx` or missing answer holds the page instead of discarding the response. |
 
 ### Agent
 

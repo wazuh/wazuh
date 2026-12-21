@@ -178,3 +178,16 @@ class TestSheddingIsRetryable:
             client = TaskManagerHTTPClient()
             with pytest.raises(WazuhError, match='.*2019.*'):
                 client.create_task('001', 'agent_restart', 1756800000, {})
+
+
+@pytest.mark.parametrize('status', [400, 413, 500, 503])
+def test_a_non_2xx_answer_carries_its_status(status):
+    """A caller can tell a refusal (4xx) from a request that was shed or failed (5xx)."""
+    with patch('wazuh.core.task_http.httpx.Client') as mock_client_class:
+        mock_client_class.return_value.post.return_value = httpx.Response(status, text='no')
+
+        with pytest.raises(WazuhError) as raised:
+            TaskManagerHTTPClient().create_task('001', 'active_response', 1756800000, {})
+
+    assert raised.value.code == 2019
+    assert raised.value.status_code == status
