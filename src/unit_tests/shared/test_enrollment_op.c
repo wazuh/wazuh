@@ -1182,8 +1182,36 @@ void test_w_enrollment_load_pass_empty_file(void **state) {
     will_return(__wrap_fgets, NULL);
 #endif
     char buff[1024];
-    snprintf(buff, 1024, "Using password specified on file: %s", AUTHD_PASS);
-    expect_string(__wrap__minfo, formatted_msg, buff);
+    snprintf(buff, 1024, "Invalid password provided in file: %s. Ignoring it.", AUTHD_PASS);
+    expect_string(__wrap__mwarn, formatted_msg, buff);
+    expect_string(__wrap__minfo, formatted_msg, "No authentication password provided");
+
+    w_enrollment_load_pass(cert);
+    assert_int_equal(cert->authpass, NULL);
+}
+
+void test_w_enrollment_load_pass_file_short_first_line(void **state) {
+    w_enrollment_cert *cert = *state;
+
+    expect_string(__wrap_wfopen, path, AUTHD_PASS);
+    expect_string(__wrap_wfopen, mode, "r");
+    will_return(__wrap_wfopen, 4);
+#ifdef WIN32
+    expect_value(__wrap_fclose, _File, 4);
+    will_return(__wrap_fclose, 1);
+
+    expect_value(wrap_fgets, __stream, 4);
+    will_return(wrap_fgets, "\n");
+#else
+    expect_value(__wrap_fclose, _File, 4);
+    will_return(__wrap_fclose, 1);
+
+    expect_value(__wrap_fgets, __stream, 4);
+    will_return(__wrap_fgets, "\n");
+#endif
+    char buff[1024];
+    snprintf(buff, 1024, "Invalid password provided in file: %s. Ignoring it.", AUTHD_PASS);
+    expect_string(__wrap__mwarn, formatted_msg, buff);
     expect_string(__wrap__minfo, formatted_msg, "No authentication password provided");
 
     w_enrollment_load_pass(cert);
@@ -1284,6 +1312,7 @@ int main() {
         // w_enrollment_load_pass
         cmocka_unit_test(test_w_enrollment_load_pass_null_cert),
         cmocka_unit_test_setup_teardown(test_w_enrollment_load_pass_empty_file, test_setup_enrollment_load_pass, test_teardown_enrollment_load_pass),
+        cmocka_unit_test_setup_teardown(test_w_enrollment_load_pass_file_short_first_line, test_setup_enrollment_load_pass, test_teardown_enrollment_load_pass),
         cmocka_unit_test_setup_teardown(test_w_enrollment_load_pass_file_with_content, test_setup_enrollment_load_pass, test_teardown_enrollment_load_pass),
     };
 
