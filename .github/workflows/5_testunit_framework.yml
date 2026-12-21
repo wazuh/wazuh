@@ -29,6 +29,12 @@ on:
       - 'src/deps.lock.mk'
       # cluster/tests/test_utils.py checks the start-script lock and restart marker paths against it
       - 'src/init/wazuh-server.sh'
+      # cluster/tests/test_service_control_parity.py compares the restart/reload request of cluster/utils.py with
+      # the control module's, the helper's and the path units that watch it
+      - 'src/wazuh_modules/src/wm_control.c'
+      - 'src/util/manager_service_control/main.c'
+      - 'src/init/templates/wazuh-manager.service'
+      - 'src/init/templates/wazuh-manager-service-control*'
       # API unit tests (5_testunit_api.yml) and manager_config's C++ suites (5_testunit_managerconfig.yml)
       - '!api/api/**/test/**'
       - '!src/shared_modules/manager_config/tests/**'

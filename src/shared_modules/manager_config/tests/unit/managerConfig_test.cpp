@@ -23,8 +23,10 @@
 
 #include <unistd.h>
 
+#include "manager_config/legacy_local_ip.h"
 #include "manager_config/manager_config.hpp"
 #include "manager_config/manager_config_c.h"
+#include "os_cert_bundle.h"
 #include "systemCaBundle.hpp"
 #include "xmlToJson.hpp"
 
@@ -863,6 +865,15 @@ TEST(Semantics, LegacyLocalIpMustMatchTheListenerFamily)
     // a disabled listener binds nothing
     parseOk(legacy("<enabled>no</enabled><ipv6>yes</ipv6><local_ip>127.0.0.1</local_ip>"));
     parseOk(legacy("<enabled>no</enabled><local_ip>::1</local_ip>"));
+
+    // The verdict itself, which remoted's reader (Read_Remote_JSON) takes from the same function.
+    EXPECT_EQ(mconf_legacy_local_ip_family("127.0.0.1", false), MCONF_LEGACY_LOCAL_IP_MATCHES);
+    EXPECT_EQ(mconf_legacy_local_ip_family("0.0.0.0", false), MCONF_LEGACY_LOCAL_IP_MATCHES);
+    EXPECT_EQ(mconf_legacy_local_ip_family("::1", true), MCONF_LEGACY_LOCAL_IP_MATCHES);
+    EXPECT_EQ(mconf_legacy_local_ip_family("0.0.0.0", true), MCONF_LEGACY_LOCAL_IP_EVERY_INTERFACE);
+    EXPECT_EQ(mconf_legacy_local_ip_family("127.0.0.1", true), MCONF_LEGACY_LOCAL_IP_IPV4_ON_IPV6_LISTENER);
+    EXPECT_EQ(mconf_legacy_local_ip_family("2001:db8::1", false), MCONF_LEGACY_LOCAL_IP_IPV6_ON_IPV4_LISTENER);
+    EXPECT_EQ(mconf_legacy_local_ip_family("::ffff:10.0.0.1", false), MCONF_LEGACY_LOCAL_IP_IPV6_ON_IPV4_LISTENER);
 }
 
 TEST(Semantics, CheckFilesResolvesRelativeToHome)
@@ -1022,6 +1033,27 @@ TEST(Semantics, HttpsIndexerWithoutCaNeedsTheSystemBundle)
                     .empty());
     EXPECT_TRUE(manager_config::validateAll(indexerSsl(""), noFiles()).empty());
     std::filesystem::remove_all(dir);
+}
+
+TEST(Semantics, SystemCaBundleListMatchesTheOneTheCDownloadsProbe)
+{
+    // Utils::systemCaBundle() (this validator, the indexer connector, the engine) and os_find_ca_bundle()
+    // (the C downloads) each carry the list: a path only one of them knows makes a host pass the validator
+    // and fail the download, or the reverse. Same paths, same order.
+    std::vector<std::string> cList;
+    for (const char* const* candidate = os_ca_bundle_candidates; *candidate != nullptr; ++candidate)
+    {
+        cList.emplace_back(*candidate);
+    }
+    std::vector<std::string> cppList;
+    for (const auto path : Utils::SYSTEM_CA_BUNDLE_PATHS)
+    {
+        cppList.emplace_back(path);
+    }
+
+    EXPECT_EQ(cppList, cList)
+        << "src/shared_modules/utils/systemCaBundle.hpp and src/shared/src/os_cert_bundle.c must list the same "
+           "bundles in the same order";
 }
 
 TEST(Semantics, CaCertificateFileValidation)

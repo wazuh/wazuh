@@ -27,6 +27,11 @@ ProtectSystem=full
 # first; ca/, export/ and certs/ under the second). It reads the indexer's /etc/wazuh-indexer/export,
 # which stays read-only here. '-' skips a missing path.
 ReadWritePaths=WAZUH_HOME_TMP -/etc/wazuh-manager
+# The one kernel tunable left writable under ProtectKernelTunables below: wazuh-manager-apid, while still
+# root, adds the Server API port to it so that no outbound connection is given that port as its local
+# port (the default, 55000, is inside the ephemeral range). Only root can write it, so only the root
+# phase can; the daemons hold no capability. Everything else under /proc/sys and /sys stays read-only.
+ReadWritePaths=-/proc/sys/net/ipv4/ip_local_reserved_ports
 PrivateTmp=yes
 # Hides /home, /root and /run/user: an installation under /home cannot run under this unit.
 ProtectHome=yes

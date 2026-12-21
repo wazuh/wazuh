@@ -5,14 +5,17 @@ project(manager_config_utest)
 
 file(GLOB SOURCES *.cpp)
 
-add_executable(${PROJECT_NAME} ${SOURCES})
+# The C list of operating system CA bundles is compiled in (the file depends on libc only) so that the
+# suite can compare it with the C++ one in systemCaBundle.hpp: nothing else ties the two.
+add_executable(${PROJECT_NAME} ${SOURCES} ${SRC_FOLDER}/shared/src/os_cert_bundle.c)
 
 target_compile_definitions(${PROJECT_NAME} PRIVATE
   MANAGER_CONFIG_TEST_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/../vectors")
 
 target_include_directories(${PROJECT_NAME} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../src
                                                    ${CMAKE_CURRENT_BINARY_DIR}/../../generated
-                                                   ${SRC_FOLDER}/shared_modules/utils) # systemCaBundle.hpp
+                                                   ${SRC_FOLDER}/shared_modules/utils # systemCaBundle.hpp
+                                                   ${SRC_FOLDER}/shared/include) # os_cert_bundle.h
 
 target_link_libraries(
   ${PROJECT_NAME}

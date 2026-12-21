@@ -1,0 +1,5 @@
+full_filename,owner_name,group_name,mode,type,prot_permissions,size_bytes,size_error
+/var/wazuh-manager/bin/wazuh-manager-service-control,root,wazuh-manager,750,file,-rwxr-x---,,
+/usr/lib/systemd/system/wazuh-manager-service-control@.service,root,root,644,file,-rw-r--r--,,
+/usr/lib/systemd/system/wazuh-manager-service-control-restart.path,root,root,644,file,-rw-r--r--,,
+/usr/lib/systemd/system/wazuh-manager-service-control-reload.path,root,root,644,file,-rw-r--r--,,
