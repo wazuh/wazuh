@@ -31,6 +31,7 @@
 | [#40437](https://github.com/wazuh/wazuh/issues/40437) | Fixed the default runtime group of the manager's C code: outside an agent build it is now `wazuh-manager` instead of the agent's `wazuh`, a group that does not exist on a manager, so a log file recreated by a daemon running as root is never left unwritable for the daemons. |
 | [#38916](https://github.com/wazuh/wazuh/issues/38916) | The initial vulnerability-feed download resumes from the last durable cursor after a failed request or a manager restart instead of starting again from the first document, and logs the reason of every failed attempt. |
 | [#39945](https://github.com/wazuh/wazuh/issues/39945) | Fixed `libremoted_module.so` exporting the symbols of its bundled asio library: they are now local to the module, so another library loaded into `wazuh-manager-remoted` cannot bind to the module's asio state. |
+| [#39942](https://github.com/wazuh/wazuh/issues/39942) | Fixed the vulnerability scanner treating a failed read of an agent's existing findings as "no findings": the scan now fails and is retried instead of finishing without the deletions it owed, which left findings for removed packages in the index. A missing index still counts as no findings while nothing has been read yet. A failed `host.os` update no longer aborts the reconciliation, and the indexer connector's update-by-query error now carries the HTTP status and response body. |
 
 ### Agent
 
