@@ -536,8 +536,9 @@ public:
      *
      * When @p skipDot is false (default), the input is interpreted as a dot-separated path
      * (e.g. "a.b.c" → "/a/b/c"). The special value "." represents the root document and
-     * is converted to an empty string. Literal dots can be escaped with a backslash ("a\\.b"
-     * → "/a.b"), and a literal backslash is written as "\\\\".
+     * is converted to an empty string. A backslash escapes the next character: "a\\.b" → "/a.b",
+     * and a literal backslash is written as "\\\\", so a dot after it still separates
+     * ("a\\\\.b" → "/a\\/b"). A trailing lone backslash is dropped.
      *
      * When @p skipDot is true, dots are **not** treated as separators; the input is taken as
      * a single raw field name. Only JSON Pointer escaping is applied ('~' → '~0', '/' → '~1')
