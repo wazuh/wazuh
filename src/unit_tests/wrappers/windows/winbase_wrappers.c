@@ -13,6 +13,7 @@
 #include <setjmp.h>
 #include <cmocka.h>
 #include <tchar.h>
+#include <string.h>
 
 DWORD wrap_FormatMessage(DWORD dwFlags,
                          __UNUSED_PARAM(LPCVOID lpSource),
@@ -105,4 +106,58 @@ BOOL wrap_LookupPrivilegeValue(__UNUSED_PARAM(LPCSTR lpSystemName),
     check_expected(lpName);
     lpLuid = mock_type(PLUID);
     return mock();
+}
+
+WINBOOL wrap_BackupRead(__UNUSED_PARAM(HANDLE hFile),
+                        LPBYTE lpBuffer,
+                        DWORD nNumberOfBytesToRead,
+                        LPDWORD lpNumberOfBytesRead,
+                        WINBOOL bAbort,
+                        __UNUSED_PARAM(WINBOOL bProcessSecurity),
+                        __UNUSED_PARAM(LPVOID *lpContext)) {
+    const void *data;
+    DWORD bytes_read;
+
+    check_expected(nNumberOfBytesToRead);
+    check_expected(bAbort);
+
+    data = mock_type(const void *);
+    bytes_read = mock_type(DWORD);
+
+    if (data != NULL && bytes_read > 0) {
+        memcpy(lpBuffer, data, bytes_read);
+    }
+
+    if (lpNumberOfBytesRead != NULL) {
+        *lpNumberOfBytesRead = bytes_read;
+    }
+
+    return mock_type(WINBOOL);
+}
+
+void expect_BackupRead_call(DWORD bytes_to_read, WINBOOL abort, const void *data, DWORD bytes_read, WINBOOL ret) {
+    expect_value(wrap_BackupRead, nNumberOfBytesToRead, bytes_to_read);
+    expect_value(wrap_BackupRead, bAbort, abort);
+    will_return(wrap_BackupRead, data);
+    will_return(wrap_BackupRead, bytes_read);
+    will_return(wrap_BackupRead, ret);
+}
+
+WINBOOL wrap_BackupSeek(__UNUSED_PARAM(HANDLE hFile),
+                        DWORD dwLowBytesToSeek,
+                        __UNUSED_PARAM(DWORD dwHighBytesToSeek),
+                        LPDWORD lpdwLowByteSeeked,
+                        LPDWORD lpdwHighByteSeeked,
+                        __UNUSED_PARAM(LPVOID *lpContext)) {
+    check_expected(dwLowBytesToSeek);
+
+    *lpdwLowByteSeeked = dwLowBytesToSeek;
+    *lpdwHighByteSeeked = 0;
+
+    return mock_type(WINBOOL);
+}
+
+void expect_BackupSeek_call(DWORD low_bytes, WINBOOL ret) {
+    expect_value(wrap_BackupSeek, dwLowBytesToSeek, low_bytes);
+    will_return(wrap_BackupSeek, ret);
 }

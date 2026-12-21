@@ -23,6 +23,10 @@
 #undef  GetFileSecurity
 #define GetFileSecurity wrap_GetFileSecurity
 #define ReadDirectoryChangesW wrap_ReadDirectoryChangesW
+#undef  BackupRead
+#define BackupRead wrap_BackupRead
+#undef  BackupSeek
+#define BackupSeek wrap_BackupSeek
 
 DWORD wrap_FormatMessage(DWORD dwFlags,
                          LPCVOID lpSource,
@@ -63,5 +67,33 @@ WINBOOL wrap_ReadDirectoryChangesW(HANDLE hDirectory,
 BOOL wrap_LookupPrivilegeValue(LPCSTR lpSystemName,
                                LPCSTR lpName,
                                PLUID  lpLuid);
+
+WINBOOL wrap_BackupRead(HANDLE hFile,
+                        LPBYTE lpBuffer,
+                        DWORD nNumberOfBytesToRead,
+                        LPDWORD lpNumberOfBytesRead,
+                        WINBOOL bAbort,
+                        WINBOOL bProcessSecurity,
+                        LPVOID *lpContext);
+
+/**
+ * @brief Expect a call to BackupRead().
+ *
+ * @param bytes_to_read Expected number of bytes to read.
+ * @param abort Expected value of bAbort.
+ * @param data Data copied to the buffer (bytes_read bytes), or NULL.
+ * @param bytes_read Value returned in lpNumberOfBytesRead.
+ * @param ret Return value.
+ */
+void expect_BackupRead_call(DWORD bytes_to_read, WINBOOL abort, const void *data, DWORD bytes_read, WINBOOL ret);
+
+WINBOOL wrap_BackupSeek(HANDLE hFile,
+                        DWORD dwLowBytesToSeek,
+                        DWORD dwHighBytesToSeek,
+                        LPDWORD lpdwLowByteSeeked,
+                        LPDWORD lpdwHighByteSeeked,
+                        LPVOID *lpContext);
+
+void expect_BackupSeek_call(DWORD low_bytes, WINBOOL ret);
 
 #endif
