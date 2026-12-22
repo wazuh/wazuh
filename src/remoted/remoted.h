@@ -179,6 +179,23 @@ int nb_send(netbuffer_t * buffer, int socket);
  */
 int nb_queue(netbuffer_t * buffer, int socket, char * crypt_msg, ssize_t msg_size, char * agent_id);
 
+/**
+ * @brief Queue a message through TCP protocol without ever waiting for buffer space.
+ *
+ * For best-effort replies: the message is queued only if the socket's send buffer is empty, so a
+ * connection holds at most one pending reply. Unlike nb_queue(), it never sleeps the calling worker
+ * or retries, and nothing is counted or logged.
+ *
+ * @param buffer buffer where messages will be stored.
+ * @param socket socket id where send message.
+ * @param msg msg to send.
+ * @param msg_size message size.
+ *
+ * @return 0 on success.
+ * @return -1 if the socket's send buffer is not empty, the message does not fit, or the socket has no open slot.
+ */
+int nb_queue_nowait(netbuffer_t * buffer, int socket, const char * msg, size_t msg_size);
+
 /* Network counter */
 
 void rem_initList(int initial_size);

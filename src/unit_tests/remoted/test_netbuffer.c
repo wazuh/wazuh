@@ -390,6 +390,97 @@ void test_nb_recv_incomplete_second_message(void ** state) {
     assert_int_equal(netbuffer->buffers[sock].data_len, 14);
 }
 
+/* nb_queue_nowait() */
+
+static void expect_used(netbuffer_t * netbuffer, size_t used) {
+    expect_memory(__wrap_bqueue_used, queue, (bqueue_t *)netbuffer->buffers[sock].bqueue, sizeof(bqueue_t *));
+    will_return(__wrap_bqueue_used, used);
+}
+
+static void expect_push(netbuffer_t * netbuffer, const char * data, size_t length, int push_ret) {
+    expect_memory(__wrap_bqueue_push, queue, (bqueue_t *)netbuffer->buffers[sock].bqueue, sizeof(bqueue_t *));
+    expect_memory(__wrap_bqueue_push, data, data, length);
+    expect_value(__wrap_bqueue_push, length, length);
+    expect_value(__wrap_bqueue_push, flags, BQUEUE_NOFLAG);
+    will_return(__wrap_bqueue_push, push_ret);
+}
+
+void test_nb_queue_nowait_ok(void ** state) {
+    netbuffer_t *netbuffer = *state;
+
+    expect_value(__wrap_wnet_order, value, 5);
+    will_return(__wrap_wnet_order, 0b00110001001100100011001100110100); //1234
+
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_used(netbuffer, 0);
+    expect_push(netbuffer, "4321#pong", 9, 0);
+    expect_used(netbuffer, 9);
+
+    expect_memory(__wrap_wnotify_modify, notify, notify, sizeof(wnotify_t *));
+    expect_value(__wrap_wnotify_modify, fd, sock);
+    expect_value(__wrap_wnotify_modify, op, WO_READ | WO_WRITE);
+    will_return(__wrap_wnotify_modify, 0);
+
+    expect_function_call(__wrap_pthread_mutex_unlock);
+
+    assert_int_equal(nb_queue_nowait(netbuffer, sock, "#pong", 5), 0);
+}
+
+// Something is already queued: the reply is dropped, so a connection holds at most one pending reply.
+void test_nb_queue_nowait_pending(void ** state) {
+    netbuffer_t *netbuffer = *state;
+
+    expect_value(__wrap_wnet_order, value, 5);
+    will_return(__wrap_wnet_order, 0b00110001001100100011001100110100); //1234
+
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_used(netbuffer, 9);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+
+    assert_int_equal(nb_queue_nowait(netbuffer, sock, "#pong", 5), -1);
+}
+
+// A reply that does not fit is reported at once: no sleep, no retry, no discarded counter, no warning.
+void test_nb_queue_nowait_full(void ** state) {
+    netbuffer_t *netbuffer = *state;
+
+    expect_value(__wrap_wnet_order, value, 5);
+    will_return(__wrap_wnet_order, 0b00110001001100100011001100110100); //1234
+
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_used(netbuffer, 0);
+    expect_push(netbuffer, "4321#pong", 9, -1);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+
+    assert_int_equal(nb_queue_nowait(netbuffer, sock, "#pong", 5), -1);
+}
+
+void test_nb_queue_nowait_not_open(void ** state) {
+    netbuffer_t *netbuffer = *state;
+
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+    nb_close(netbuffer, sock);
+
+    expect_value(__wrap_wnet_order, value, 5);
+    will_return(__wrap_wnet_order, 0);
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+
+    assert_int_equal(nb_queue_nowait(netbuffer, sock, "#pong", 5), -1);
+}
+
+void test_nb_queue_nowait_out_of_range(void ** state) {
+    netbuffer_t *netbuffer = *state;
+
+    expect_value(__wrap_wnet_order, value, 5);
+    will_return(__wrap_wnet_order, 0);
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+
+    assert_int_equal(nb_queue_nowait(netbuffer, sock + 1, "#pong", 5), -1);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_nb_queue_ok, test_setup, test_teardown),
@@ -401,6 +492,11 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_nb_send_err, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_recv_incomplete_first_message, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_nb_recv_incomplete_second_message, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_nb_queue_nowait_ok, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_nb_queue_nowait_pending, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_nb_queue_nowait_full, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_nb_queue_nowait_not_open, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_nb_queue_nowait_out_of_range, test_setup, test_teardown),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

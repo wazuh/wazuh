@@ -8,6 +8,7 @@ All notable changes to this project will be documented in this file.
 #### Fixed
 
 - Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42887](https://github.com/wazuh/wazuh/pull/42887))
+- Fixed `wazuh-remoted` message workers waiting to send `#ping` replies. ([#42943](https://github.com/wazuh/wazuh/pull/42943))
 
 ### Agent
 
