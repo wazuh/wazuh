@@ -119,6 +119,82 @@ def test_aws_cloudwatchlogs_get_alerts(mock_debug, mock_sts_client, mock_remove_
     mock_close.assert_called_once()
 
 
+@patch('wazuh_integration.WazuhAWSDatabase.init_db')
+@patch('wazuh_integration.WazuhAWSDatabase.close_db')
+@patch('cloudwatchlogs.AWSCloudWatchLogs.purge_db')
+@patch('cloudwatchlogs.AWSCloudWatchLogs.save_data_db')
+@patch('cloudwatchlogs.AWSCloudWatchLogs.get_data_from_db')
+@patch('cloudwatchlogs.AWSCloudWatchLogs.get_alerts_within_range')
+@patch('cloudwatchlogs.AWSCloudWatchLogs.get_log_streams', return_value=[TEST_LOG_STREAM])
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('cloudwatchlogs.aws_tools.debug')
+def test_aws_cloudwatchlogs_get_alerts_skips_log_streams_without_new_events(mock_debug, mock_sts_client,
+                                                                            mock_get_log_streams,
+                                                                            mock_get_alerts_within_range,
+                                                                            mock_get_data_from_db, mock_save_data_db,
+                                                                            mock_purge, mock_close, mock_init):
+    """Test 'get_alerts' method does not request the events of a log stream whose last event was already processed."""
+    instance = utils.get_mocked_service(class_=cloudwatchlogs.AWSCloudWatchLogs, aws_log_groups=TEST_LOG_GROUP,
+                                        only_logs_after=utils.TEST_ONLY_LOGS_AFTER)
+    instance.last_event_timestamps = {TEST_LOG_STREAM: TEST_END_TIME}
+    mock_get_data_from_db.return_value = {'token': TEST_TOKEN, 'start_time': instance.only_logs_after_millis,
+                                          'end_time': TEST_END_TIME}
+
+    instance.get_alerts()
+
+    mock_get_alerts_within_range.assert_not_called()
+    mock_save_data_db.assert_not_called()
+    mock_debug.assert_any_call('Skipping log stream "{}" in log group "{}": no events after "{}"'.format(
+        TEST_LOG_STREAM, TEST_LOG_GROUP, TEST_END_TIME), 2)
+    mock_purge.assert_called_once_with(log_group=TEST_LOG_GROUP)
+    mock_close.assert_called_once()
+
+
+@pytest.mark.parametrize('reparse, remove_log_streams, db_values, last_event_timestamp, expected_result', [
+    # The last event of the log stream was already processed
+    (False, False, {'start_time': TEST_START_TIME, 'end_time': TEST_END_TIME}, TEST_END_TIME, True),
+    (False, False, {'start_time': TEST_START_TIME, 'end_time': TEST_END_TIME}, TEST_END_TIME - 1, True),
+    (False, False, {'start_time': None, 'end_time': TEST_END_TIME}, TEST_END_TIME, True),
+    # The log stream has events after the last one processed
+    (False, False, {'start_time': TEST_START_TIME, 'end_time': TEST_END_TIME}, TEST_END_TIME + 1, False),
+    # 'describe_log_streams' did not return the timestamp of the last event
+    (False, False, {'start_time': TEST_START_TIME, 'end_time': TEST_END_TIME}, None, False),
+    # The log stream was never processed
+    (False, False, None, TEST_END_TIME, False),
+    (False, False, {'start_time': None, 'end_time': None}, TEST_END_TIME, False),
+    # The events between only_logs_after and the first event processed are pending
+    (False, False, {'start_time': TEST_START_TIME + 1, 'end_time': TEST_END_TIME}, TEST_END_TIME, False),
+    # Every event has to be fetched again, or the log stream has to be removed
+    (True, False, {'start_time': TEST_START_TIME, 'end_time': TEST_END_TIME}, TEST_END_TIME, False),
+    (False, True, {'start_time': TEST_START_TIME, 'end_time': TEST_END_TIME}, TEST_END_TIME, False),
+])
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+def test_aws_cloudwatchlogs_log_stream_has_no_new_events(mock_sts_client, reparse: bool, remove_log_streams: bool,
+                                                         db_values: dict or None, last_event_timestamp: int or None,
+                                                         expected_result: bool):
+    """Test 'log_stream_has_no_new_events' method only allows skipping a log stream when nothing is left to fetch.
+
+    Parameters
+    ----------
+    reparse: bool
+        Whether to parse already parsed logs or not.
+    remove_log_streams: bool
+        Indicate if log streams should be removed after being fetched.
+    db_values: dict or None
+        The values stored in the DB for the log stream.
+    last_event_timestamp: int or None
+        The 'lastEventTimestamp' value returned by 'describe_log_streams' for the log stream.
+    expected_result: bool
+        Whether the log stream is expected to be skipped.
+    """
+    instance = utils.get_mocked_service(class_=cloudwatchlogs.AWSCloudWatchLogs, reparse=reparse,
+                                        remove_log_streams=remove_log_streams)
+    instance.last_event_timestamps = {TEST_LOG_STREAM: last_event_timestamp}
+
+    assert instance.log_stream_has_no_new_events(log_stream=TEST_LOG_STREAM, db_values=db_values,
+                                                 start_time=TEST_START_TIME) is expected_result
+
+
 @patch('wazuh_integration.WazuhIntegration.get_sts_client')
 @patch('cloudwatchlogs.aws_tools.debug')
 def test_aws_cloudwatchlogs_remove_aws_log_stream(mock_debug, mock_sts_client):
@@ -461,6 +537,22 @@ def test_aws_cloudwatchlogs_get_log_streams(mock_debug, mock_sts_client,
         mock_debug.assert_any_call('No log streams were found for log group "{}"'.format(TEST_LOG_GROUP), 1)
 
     assert expected_result_list == result_list
+
+
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+def test_aws_cloudwatchlogs_get_log_streams_stores_last_event_timestamps(mock_sts_client):
+    """Test 'get_log_streams' method keeps the timestamp of the last event of every log stream."""
+    instance = utils.get_mocked_service(class_=cloudwatchlogs.AWSCloudWatchLogs)
+
+    instance.client = MagicMock()
+    instance.client.describe_log_streams.side_effect = [
+        {'logStreams': [{'logStreamName': TEST_LOG_STREAM, 'lastEventTimestamp': TEST_END_TIME}],
+         'nextToken': 'string'},
+        {'logStreams': [{'logStreamName': 'next_log_stream'}]}]
+
+    instance.get_log_streams(TEST_LOG_GROUP)
+
+    assert instance.last_event_timestamps == {TEST_LOG_STREAM: TEST_END_TIME, 'next_log_stream': None}
 
 
 @patch('wazuh_integration.WazuhIntegration.get_sts_client')
