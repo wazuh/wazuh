@@ -216,6 +216,16 @@ else
     fail gen_remote_vars_roundtrip "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' remote: $(sed -n '/<remote>/,/<\/remote>/p' "$TMP/v.conf" 2> /dev/null | tr '\n' ' ')"
 fi
 
+# A legacy option without WAZUH_REMOTE_LEGACY_ENABLED leaves the listener off and says so.
+if gen "$TMP/l.conf" WAZUH_REMOTE_LEGACY_PORT=1514 \
+    && "$CLI" --skip-file-checks validate -f "$TMP/l.conf" 2> "$TMP/err" \
+    && [ "$(effective "$TMP/l.conf" remote.legacy.enabled)" = "false" ] \
+    && grep -q 'WARNING: WAZUH_REMOTE_LEGACY_\* options are set' "$TMP/gen.err"; then
+    pass gen_legacy_vars_without_enabled_warn
+else
+    fail gen_legacy_vars_without_enabled_warn "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)'"
+fi
+
 # The packages run the generator on hosts that may lack sed, grep, awk, openssl, hostname and
 # lsb_release: with none of them on PATH it still writes the same valid file (header, <auth>
 # certificate paths and a 32-hex-digit cluster key).
