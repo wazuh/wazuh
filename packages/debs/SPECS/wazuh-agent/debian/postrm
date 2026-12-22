@@ -7,6 +7,18 @@ set -e
 DIR="/var/ossec"
 WAZUH_TMP_DIR="${DIR}/packages_files/agent_config_files"
 
+# Checksums dpkg recorded for the files of the installed wazuh-agent, if any.
+MD5SUMS=$(dpkg-query --control-path wazuh-agent md5sums 2> /dev/null || true)
+[ -n "${MD5SUMS}" ] || MD5SUMS=/var/lib/dpkg/info/wazuh-agent.md5sums
+
+# is_shipped_file FILE: true when FILE, a regular file, holds what the installed package shipped
+# there. etc/ is writable by the wazuh group: timeout keeps a FIFO swapped in from blocking dpkg.
+is_shipped_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -f "${MD5SUMS}" ] || return 1
+    SHIPPED_SUM=$(awk -v p="${1#/}" '$2 == p { print $1; exit }' "${MD5SUMS}")
+    [ -n "${SHIPPED_SUM}" ] && [ "$(timeout 5 md5sum -- "$1" 2> /dev/null | cut -d' ' -f1)" = "${SHIPPED_SUM}" ]
+}
+
 case "$1" in
     failed-upgrade|abort-upgrade)
         # dpkg is rolling back to the previously installed package after a
@@ -17,11 +29,23 @@ case "$1" in
         # the agent service that old-prerm stopped before the abort, so
         # the agent can report upgrade_result back to the manager.
 
-        if [ -d "${WAZUH_TMP_DIR}" ]; then
+        # When the upgrade was run over a package whose postinst never restored the configuration,
+        # etc/ still holds the package placeholders: the agent cannot start on them, and the restart
+        # flag is kept for the postinst of the next attempt.
+        PLACEHOLDERS=""
+        for CONF_FILE in client.keys local_internal_options.conf ossec.conf; do
+            if [ -f ${WAZUH_TMP_DIR}/${CONF_FILE} ] && is_shipped_file ${DIR}/etc/${CONF_FILE}; then
+                PLACEHOLDERS="yes"
+            fi
+        done
+
+        if [ -n "${PLACEHOLDERS}" ]; then
+            echo "WARNING: the agent configuration in ${DIR}/etc was not restored, and its copy is kept at ${WAZUH_TMP_DIR}. Install the package again with dpkg -i to restore it; the agent was not restarted." >&2
+        elif [ -d "${WAZUH_TMP_DIR}" ]; then
             echo "Wazuh upgrade recovery files were preserved at ${WAZUH_TMP_DIR}. Restore them manually if needed." >&2
         fi
 
-        if [ -f ${WAZUH_TMP_DIR}/wazuh.restart ] ; then
+        if [ -z "${PLACEHOLDERS}" ] && [ -f ${WAZUH_TMP_DIR}/wazuh.restart ] ; then
             rm -f ${WAZUH_TMP_DIR}/wazuh.restart
             if command -v systemctl > /dev/null 2>&1 && systemctl > /dev/null 2>&1; then
                 systemctl daemon-reload > /dev/null 2>&1
