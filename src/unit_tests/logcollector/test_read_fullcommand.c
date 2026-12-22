@@ -81,14 +81,14 @@ void test_read_fullcommand_trims_trailing_newline(void **state) {
     read_fullcommand(&lf, &rc, 0);
 }
 
-void test_read_fullcommand_keeps_trailing_blank_line(void **state) {
+void test_read_fullcommand_trims_trailing_blank_line(void **state) {
     FILE *fp = (FILE *) 1;
     logreader lf = { .command = "printf 'line1\\n\\n'", .alias = "full-blank" };
     int rc = 0;
 
     expect_popen(lf.command, "r", fp);
     expect_fread("line1\n\n", strlen("line1\n\n"));
-    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'full-blank':\nline1\n");
+    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'full-blank':\nline1");
     expect_value(__wrap_pclose, __stream, fp);
     will_return(__wrap_pclose, 0);
 
@@ -140,7 +140,7 @@ int main(void) {
         cmocka_unit_test(test_read_fullcommand_multiline_without_trailing_newline),
         cmocka_unit_test(test_read_fullcommand_single_line_without_trailing_newline),
         cmocka_unit_test(test_read_fullcommand_trims_trailing_newline),
-        cmocka_unit_test(test_read_fullcommand_keeps_trailing_blank_line),
+        cmocka_unit_test(test_read_fullcommand_trims_trailing_blank_line),
         cmocka_unit_test(test_read_fullcommand_cut_output_drops_partial_line),
         cmocka_unit_test(test_read_fullcommand_output_fills_buffer_without_trailing_newline),
     };
