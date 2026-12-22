@@ -2,14 +2,32 @@
 
 #include "timeHelper.h"
 
+#include <time.h>
 #include <unistd.h>
 
+// The CentOS 6 agent builder's glibc headers lack it; the value is the kernel's.
+#ifndef CLOCK_BOOTTIME
+#define CLOCK_BOOTTIME 7
+#endif
+
+#include <atomic>
 #include <fstream>
+#include <optional>
 #include <sstream>
 
 namespace wazuh::container_baseline {
 
 namespace {
+
+std::atomic<std::int64_t> g_settledAgeSeconds{0};
+
+// /proc/<pid>/stat counts a process's start time on this clock.
+std::optional<int64_t> BootTimeTicks(long clk_tck)
+{
+    struct timespec now{};
+    if (::clock_gettime(CLOCK_BOOTTIME, &now) != 0) return std::nullopt;
+    return static_cast<int64_t>(now.tv_sec) * clk_tck + static_cast<int64_t>(now.tv_nsec) * clk_tck / 1000000000;
+}
 
 // Fields of /proc/<pid>/stat that this scanner cares about (1-indexed per proc(5)).
 struct ProcStat
@@ -123,8 +141,14 @@ std::string ProcessStateToString(char state)
 
 } // namespace
 
+void SetSettledProcessAge(std::chrono::seconds age)
+{
+    g_settledAgeSeconds.store(age.count());
+}
+
 std::vector<ProcessBaselineRow> ScanContainerProcesses(const std::string&        container_id,
-                                                        const std::vector<pid_t>& pids)
+                                                        const std::vector<pid_t>& pids,
+                                                        bool                      settled_only)
 {
     std::vector<ProcessBaselineRow> rows;
     if (container_id.empty() || pids.empty()) return rows;
@@ -132,9 +156,20 @@ std::vector<ProcessBaselineRow> ScanContainerProcesses(const std::string&       
     const auto clk_tck     = ::sysconf(_SC_CLK_TCK);
     const auto boot_epoch  = BootTimeEpochSeconds();
 
+    // A process younger than this is left out: if it lives that long, its own
+    // settle reads it.
+    std::optional<int64_t> youngest_start;
+    const auto settled_age = g_settledAgeSeconds.load();
+    if (settled_only && settled_age > 0 && clk_tck > 0) {
+        if (const auto now = BootTimeTicks(clk_tck)) {
+            youngest_start = *now - settled_age * clk_tck;
+        }
+    }
+
     for (const auto pid : pids) {
         const auto stat = ReadProcStat(pid);
         if (!stat.ok) continue; // process exited between resolve and read — skip.
+        if (youngest_start && stat.starttime_ticks > *youngest_start) continue;
 
         ProcessBaselineRow row;
         row.pid         = std::to_string(pid);

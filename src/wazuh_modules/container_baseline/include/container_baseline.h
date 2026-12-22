@@ -257,6 +257,10 @@ EXPORTED int cbaseline_run_syscollector_dbsync(const char*                connec
 #define CB_CLASS_HARDWARE  (1u << 7) /* dbsync_hwinfo */
 #define CB_CLASS_ALL       ((1u << 8) - 1u)
 
+/* Not a table: with CB_CLASS_PROCESSES, leaves out the processes that have run
+ * for less than cbaseline_set_settled_process_age(). */
+#define CB_SCAN_SETTLED_ONLY (1u << 31)
+
 /* Baseline inventory for ONLY the named containers.
  *
  * What a delta-driven caller needs: having learned that three containers
@@ -286,6 +290,10 @@ EXPORTED int cbaseline_run_syscollector_dbsync_for(const char*                co
  * (`<ports all="yes">`), not only its listening ones. Applies from the next
  * walk. */
 EXPORTED void cbaseline_set_ports_all(int all);
+
+/* The age CB_SCAN_SETTLED_ONLY asks a process to have reached, in seconds.
+ * 0, the default, leaves out none. */
+EXPORTED void cbaseline_set_settled_process_age(unsigned int seconds);
 
 /* --- container lifecycle delta ------------------------------------------- *
  *

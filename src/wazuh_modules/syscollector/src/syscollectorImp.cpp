@@ -92,6 +92,13 @@ constexpr std::chrono::milliseconds FRESHNESS_BUSY_TICK {250};
 // read this long after the first one.
 constexpr std::chrono::seconds FRESHNESS_FILE_WAIT {2};
 
+// A process that runs this long is read; a health check or a probe ends sooner.
+constexpr std::chrono::seconds FRESHNESS_PROCESS_SETTLE {5};
+
+// A container's processes are read at most this often for process changes: a
+// server that replaces its workers every few seconds is walked once per gap.
+constexpr std::chrono::seconds FRESHNESS_PROCESS_GAP {30};
+
 // RAII guard to ensure scanning flag is always cleaned up
 class ScanGuard
 {
@@ -1158,6 +1165,7 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     m_portsAll = portsAll;
 #if defined(__linux__)
     cbaseline_set_ports_all(portsAll ? 1 : 0);
+    cbaseline_set_settled_process_age(static_cast<unsigned int>(FRESHNESS_PROCESS_SETTLE.count()));
 #endif
     m_processes = processes;
     m_hotfixes = hotfixes;
@@ -1186,15 +1194,17 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
 
     {
         std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
-        m_freshnessEnabled = containerBaseline && (packages || users || groups || os || ports);
+        m_freshnessEnabled = containerBaseline && (packages || users || groups || os || ports || processes);
         m_lockHolders.clear();
 #if defined(__linux__)
         // A package also ships systemd units.
         m_lockHolders.setHolderClasses(CB_CLASS_PACKAGES | CB_CLASS_SERVICES);
 #endif
         m_lockHolders.setFileWait(m_freshnessFileWait);
+        m_lockHolders.setProcessTimes(FRESHNESS_PROCESS_SETTLE, FRESHNESS_PROCESS_GAP);
         m_freshnessAdmission.reset();
         m_freshnessWake = false;
+        m_freshnessSleepUntil.reset();
     }
 
     m_spDBSync      = std::move(dbSync);
@@ -1357,6 +1367,7 @@ void Syscollector::start()
         config.allFileEvents = m_users || m_groups || m_os;
         config.fileEvents = !config.fileNames.empty();
         config.listenerEvents = m_ports;
+        config.processEvents = m_processes;
         config.log = [this](ContainerFreshnessPoller::LogLevel level, const std::string & message)
         {
             switch (level)
@@ -1390,9 +1401,14 @@ void Syscollector::start()
         {
             noteContainerChanged(containerId);
         };
-        callbacks.listenerChanged = [this](const std::string & containerId)
+        callbacks.tablesChanged = [this](const std::string & containerId, unsigned classes)
         {
-            noteContainerListenerChange(containerId);
+            noteContainerTablesChanged(containerId, classes);
+        };
+        callbacks.processEvent = [this](const std::string & containerId, unsigned kind, int pid,
+                                        std::uint64_t ageNs, const std::string & comm)
+        {
+            noteContainerProcessEvent(containerId, kind, pid, ageNs, comm);
         };
 
         poller = std::make_unique<ContainerFreshnessPoller>(std::move(config),
@@ -4097,7 +4113,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
 
             for (auto& target : targets)
             {
-                const bool readsAll = target.second == 0 || (target.second & ~CB_CLASS_ALL) != 0;
+                const unsigned tables = target.second & ~CB_SCAN_SETTLED_ONLY;
+                const bool readsAll = tables == 0 || (tables & ~CB_CLASS_ALL) != 0;
 
                 if (readsAll || m_knownContainerIds.count(target.first) == 0)
                 {
@@ -4558,15 +4575,74 @@ void Syscollector::noteContainerChanged(const std::string& containerId)
     }
 }
 
-void Syscollector::noteContainerListenerChange(const std::string& containerId)
+void Syscollector::noteContainerTablesChanged(const std::string& containerId, unsigned classes)
 {
+    static_assert(LockHolders::PROCESSES == CB_CLASS_PROCESSES, "LockHolders reads the processes' class");
+    static_assert(LockHolders::SETTLED_ONLY == CB_SCAN_SETTLED_ONLY, "LockHolders narrows the processes' read");
+
+    const auto now = LockHolders::Clock::now();
     std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
 
-    if (m_freshnessEnabled && m_lockHolders.fileChanged(containerId, CB_CLASS_PORTS, LockHolders::Clock::now()))
+    if (!m_freshnessEnabled)
+    {
+        return;
+    }
+
+    const auto others = classes & ~CB_CLASS_PROCESSES;
+    bool wake = others != 0 && m_lockHolders.fileChanged(containerId, others, now);
+
+    if ((classes & CB_CLASS_PROCESSES) != 0)
+    {
+        wake = wakesFreshness(m_lockHolders.processesChanged(containerId, now)) || wake;
+    }
+
+    if (wake)
     {
         m_freshnessWake = true;
         m_freshnessCv.notify_all();
     }
+}
+
+void Syscollector::noteContainerProcessEvent(const std::string& containerId, unsigned kind, int pid,
+                                             std::uint64_t ageNs, const std::string& comm)
+{
+    const auto now = LockHolders::Clock::now();
+    const auto age = std::chrono::duration_cast<LockHolders::Clock::duration>(std::chrono::nanoseconds {ageNs});
+    std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
+
+    if (!m_freshnessEnabled || (m_freshnessAdmission && m_freshnessAdmission->count(containerId) == 0))
+    {
+        return;
+    }
+
+    const bool exited = kind == RT_PROCESS_EXIT;
+    const auto note = exited ? m_lockHolders.processExited(containerId, pid, age, now)
+                      : m_lockHolders.processStarted(containerId, pid, age, comm, now);
+
+    // One line per refresh: changes that join one already due are not logged.
+    if (note.due && note.settled)
+    {
+        m_logFunction(LOG_DEBUG, "Container inventory: container " + containerId + ": process '" + comm + "' (pid " +
+                      std::to_string(pid) + (exited ? ") exited." : ") replaced its program."));
+    }
+    else if (note.due && note.full)
+    {
+        m_logFunction(LOG_DEBUG, "Container inventory: container " + containerId + ": more than " +
+                      std::to_string(LockHolders::MAX_SETTLING) + " recently started processes are running.");
+    }
+
+    // Only when the control thread sleeps past it: a young process is usually
+    // due after one it already waits for, and an exit only removes one.
+    if (wakesFreshness(note.due))
+    {
+        m_freshnessWake = true;
+        m_freshnessCv.notify_all();
+    }
+}
+
+bool Syscollector::wakesFreshness(const std::optional<LockHolders::Clock::time_point>& due) const
+{
+    return due && (!m_freshnessSleepUntil || *due < *m_freshnessSleepUntil);
 }
 
 void Syscollector::freshnessTick()
@@ -4583,6 +4659,12 @@ void Syscollector::freshnessTick()
         {
             return !m_freshnessAdmission || m_freshnessAdmission->count(containerId) != 0;
         });
+
+        for (const auto& process : m_lockHolders.takeSettled())
+        {
+            m_logFunction(LOG_DEBUG, "Container inventory: container " + process.containerId + ": process '" +
+                          process.comm + "' (pid " + std::to_string(process.pid) + ") started.");
+        }
     }
 
     // Outside the freshness lock: the request can wait on the scan mutex.
@@ -4606,11 +4688,16 @@ void Syscollector::freshnessLoop()
 
         if (m_lockHolders.hasHolders())
         {
-            m_freshnessCv.wait_for(freshnessLock, m_freshnessBusyTick, woken);
+            m_freshnessSleepUntil = LockHolders::Clock::now() + m_freshnessBusyTick;
         }
-        else if (deadline)
+        else
         {
-            m_freshnessCv.wait_until(freshnessLock, *deadline, woken);
+            m_freshnessSleepUntil = deadline;
+        }
+
+        if (m_freshnessSleepUntil)
+        {
+            m_freshnessCv.wait_until(freshnessLock, *m_freshnessSleepUntil, woken);
         }
         else
         {
@@ -4623,6 +4710,7 @@ void Syscollector::freshnessLoop()
         }
 
         m_freshnessWake = false;
+        m_freshnessSleepUntil.reset();
         freshnessLock.unlock();
         freshnessTick();
         freshnessLock.lock();

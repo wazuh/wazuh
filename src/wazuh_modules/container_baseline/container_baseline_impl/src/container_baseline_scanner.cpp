@@ -531,7 +531,7 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         };
 
         if (reads(SCAN_PROCESSES)) {
-            for (auto row : ScanContainerProcesses(identity.container_id, pids)) {
+            for (auto row : ScanContainerProcesses(identity.container_id, pids, reads(SCAN_SETTLED_ONLY))) {
                 ApplyIdentity(row, identity);
                 emit("dbsync_processes", BuildProcessDbsyncRow(row));
             }

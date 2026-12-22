@@ -18,8 +18,8 @@
  * not by typedef identity.
  *
  * Event classes: files (open/create, attribute change, unlink, rename), each
- * as a struct rt_file_event, and listening sockets, as a struct
- * rt_socket_event.
+ * as a struct rt_file_event; listening sockets, as a struct rt_socket_event;
+ * and processes (start, new program, end), as a struct rt_process_event.
  */
 
 #ifndef RT_EVENT_CONTRACT_H
@@ -32,7 +32,7 @@
  * event also carries abi_major so a consumer that opened the engine before
  * a live reload can still detect a mismatch. */
 #define RT_ABI_MAJOR 2
-#define RT_ABI_MINOR 0
+#define RT_ABI_MINOR 1
 /* MAJOR 2: the ring buffer now carries struct rt_file_event_packed instead of
  * struct rt_file_event. The engine decodes each record into the struct
  * rt_file_event delivered to rt_sink_fn. The decoded struct grew from 12,424
@@ -46,6 +46,10 @@
  * held about 675 events. Sending only the used part of each path raises that
  * by two orders of magnitude, and a consumer that sets RT_SKIP_PROC_CONTEXT
  * pays for one path rather than three. Ported from 22d6def0b7 (4.14.11). */
+
+/* 2.1: added RT_EV_PROCESS and its record, struct rt_process_event. The
+ * other records are unchanged. */
+
 /* MINOR 1: added cwd/parent_cwd/parent_comm. Purely additive (appended
  * after the existing fields) — found missing when starting the FIM
  * cutover: host FIM's existing whodata "who" attribution (dynamic_file_
@@ -80,6 +84,23 @@ enum rt_event_type
      * Only `op_id` and `ret` are meaningful: it is not a file event and
      * carries no path. See the comment on rt_filter.report_completions. */
     RT_EV_OP_DONE = 6,
+
+    /* A process started, replaced its program, or ended. Delivered as struct
+     * rt_process_event; `kind` says which. */
+    RT_EV_PROCESS = 7,
+};
+
+/* rt_process_event.kind */
+enum rt_process_kind
+{
+    /* A new process (not a thread). The record names the child. */
+    RT_PROCESS_FORK = 1,
+    /* A process loaded a new program. A thread other than the leader that
+     * calls exec takes the leader's pid, so the record names the process. */
+    RT_PROCESS_EXEC = 2,
+    /* The last thread of a process exited. Two threads exiting together can
+     * each see themselves as the last, so one process can produce two. */
+    RT_PROCESS_EXIT = 3,
 };
 
 /* Per-handle file-name filter: the BPF program and the engine must agree on
@@ -235,6 +256,30 @@ struct rt_socket_event
     unsigned char protocol; /* IPPROTO_TCP or IPPROTO_UDP */
     unsigned char opened;   /* 1: the listener appeared, 0: it went away */
     unsigned short _reserved1;
+
+    char comm[RT_COMM_MAX];
+};
+
+/* Record for RT_EV_PROCESS. Its first 16 bytes match rt_file_event's, as
+ * rt_socket_event's do. */
+struct rt_process_event
+{
+    unsigned short abi_major;
+    unsigned short event_type;       /* RT_EV_PROCESS */
+    unsigned short flags;            /* enum rt_flags bitmask */
+    unsigned short _reserved0;
+    unsigned long long timestamp_ns; /* as in rt_file_event */
+
+    unsigned long long cgroup_id; /* for a fork, the parent's */
+    unsigned int pid;             /* the process (thread group) id; for a fork, the child's */
+    unsigned int dropped;         /* as in rt_file_event */
+
+    /* How long the process had existed when the event happened: since its
+     * fork, so an exec does not reset it. 0 for a fork. */
+    unsigned long long age_ns;
+
+    unsigned char kind; /* enum rt_process_kind */
+    unsigned char _reserved1[7];
 
     char comm[RT_COMM_MAX];
 };

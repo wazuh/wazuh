@@ -145,6 +145,8 @@
     FRIEND_TEST(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsLockHolderExits);                         \
     FRIEND_TEST(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds);                                   \
     FRIEND_TEST(SyscollectorImpTest, AListenerChangeIsRequestedOnceItsWaitEnds);                                       \
+    FRIEND_TEST(SyscollectorImpTest, AProcessIsRequestedOnceItHasRunForTheSettleTime);                                 \
+    FRIEND_TEST(SyscollectorImpTest, AProcessRecordWakesTheFreshnessThreadOnlyWhenDueSooner);                          \
     FRIEND_TEST(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitEnds);                         \
     FRIEND_TEST(SyscollectorImpTest, AnIncompleteListingThatNamesItsUnkeyedIdsStillArmsTheRestartReconcile)
 #else

@@ -323,7 +323,8 @@ namespace
 
     LockHolders::Clock::time_point at(double seconds)
     {
-        return T0 + std::chrono::duration_cast<LockHolders::Clock::duration>(std::chrono::duration<double> {seconds});
+        // Rounded: truncation lands a tick short on i686, where x87 keeps extra precision.
+        return T0 + std::chrono::round<LockHolders::Clock::duration>(std::chrono::duration<double> {seconds});
     }
 } // namespace
 
@@ -535,4 +536,273 @@ TEST(ContainerFreshnessAccountWaitTest, ClearForgetsTheWaits)
     holders.clear();
 
     EXPECT_FALSE(holders.nextDeadline());
+}
+
+namespace
+{
+    constexpr unsigned PROCESSES = LockHolders::PROCESSES;
+    // Read for a process change alone: young processes are left out.
+    constexpr unsigned PROCESS_CHANGE = LockHolders::PROCESSES | LockHolders::SETTLED_ONLY;
+
+    LockHolders::Clock::duration aged(double seconds)
+    {
+        return std::chrono::round<LockHolders::Clock::duration>(std::chrono::duration<double> {seconds});
+    }
+} // namespace
+
+TEST(ContainerFreshnessProcessTest, AYoungProcessThatEndsIsForgotten)
+{
+    LockHolders holders;
+    Processes processes;
+
+    // A health check: in and out of the container in milliseconds.
+    const auto started = holders.processStarted("a", 10, aged(0.05), "sh", T0);
+    EXPECT_FALSE(started.settled);
+    EXPECT_EQ(started.due, at(4.95));
+
+    const auto exited = holders.processExited("a", 10, aged(0.08), at(0.03));
+    EXPECT_FALSE(exited.settled);
+    EXPECT_FALSE(exited.due) << "an exit never wakes anyone";
+
+    EXPECT_FALSE(holders.nextDeadline());
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(10)).empty());
+    EXPECT_TRUE(holders.takeSettled().empty());
+}
+
+TEST(ContainerFreshnessProcessTest, AProcessStillRunningAtTheSettleTimeIsDueAfterTheWait)
+{
+    LockHolders holders;
+    Processes processes;
+
+    EXPECT_EQ(holders.processStarted("a", 10, aged(0), "worker", T0).due, at(5));
+    EXPECT_EQ(holders.nextDeadline(), at(5));
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(4.9)).empty());
+
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(5)).empty()) << "settled, now the wait";
+    const auto settled = holders.takeSettled();
+    ASSERT_EQ(settled.size(), 1u);
+    EXPECT_EQ(settled[0].containerId, "a");
+    EXPECT_EQ(settled[0].pid, 10);
+    EXPECT_EQ(settled[0].comm, "worker");
+
+    EXPECT_EQ(holders.nextDeadline(), at(7));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(7)), dueFor({"a"}, PROCESS_CHANGE));
+
+    // Its exit, later, is a change of its own.
+    const auto exited = holders.processExited("a", 10, aged(60), at(60));
+    EXPECT_TRUE(exited.settled);
+    EXPECT_EQ(exited.due, at(62));
+}
+
+TEST(ContainerFreshnessProcessTest, ASettledProcessReplacingItsProgramIsDueAfterTheWait)
+{
+    LockHolders holders;
+    Processes processes;
+
+    // An entrypoint script that runs its server ten seconds in.
+    const auto replaced = holders.processStarted("a", 10, aged(10), "nginx", T0);
+    EXPECT_TRUE(replaced.settled);
+    EXPECT_EQ(replaced.due, at(2));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(2)), dueFor({"a"}, PROCESS_CHANGE));
+}
+
+TEST(ContainerFreshnessProcessTest, AForkAndItsProgramAreOneProcess)
+{
+    LockHolders holders;
+    Processes processes;
+
+    EXPECT_EQ(holders.processStarted("a", 10, aged(0), "sh", T0).due, at(5));
+    EXPECT_FALSE(holders.processStarted("a", 10, aged(0.001), "nginx", at(0.001)).due) << "it keeps its time";
+
+    static_cast<void>(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(5)));
+    const auto settled = holders.takeSettled();
+    ASSERT_EQ(settled.size(), 1u);
+    EXPECT_EQ(settled[0].comm, "nginx");
+}
+
+TEST(ContainerFreshnessProcessTest, ChangesWithinTheGapAreReadOnceAtItsEnd)
+{
+    LockHolders holders;
+    Processes processes;
+
+    // A server replacing a worker every few seconds.
+    EXPECT_EQ(holders.processExited("a", 10, aged(6), T0).due, at(2));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(2)), dueFor({"a"}, PROCESS_CHANGE));
+
+    EXPECT_EQ(holders.processExited("a", 11, aged(6), at(3)).due, at(32)) << "kept while idle, for the gap";
+    EXPECT_FALSE(holders.processExited("a", 12, aged(6), at(10)).due) << "joins the refresh already due";
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(31)).empty());
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(32)), dueFor({"a"}, PROCESS_CHANGE));
+
+    // Once the gap has passed, the next change waits only the wait.
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(62)).empty());
+    EXPECT_EQ(holders.processExited("a", 13, aged(6), at(70)).due, at(72));
+}
+
+TEST(ContainerFreshnessProcessTest, OnlyARefreshServingAProcessChangeStartsTheGap)
+{
+    LockHolders holders;
+    Processes processes;
+
+    // A container's start reads every table; its entrypoint replacing itself
+    // seconds later is read after the wait, not the gap.
+    holders.markChanged("a", ALL);
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, T0), dueFor({"a"}));
+    EXPECT_EQ(holders.processStarted("a", 10, aged(8), "nginx", at(8)).due, at(10));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(10)), dueFor({"a"}, PROCESS_CHANGE));
+
+    // A refresh of every table that reads a pending change serves it.
+    EXPECT_EQ(holders.processExited("a", 11, aged(6), at(50)).due, at(52));
+    holders.markChanged("a", ALL);
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(51)), dueFor({"a"}));
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(52)).empty()) << "already read";
+    EXPECT_EQ(holders.processExited("a", 12, aged(6), at(55)).due, at(81));
+}
+
+TEST(ContainerFreshnessProcessTest, NoOtherTableWaitsForTheGap)
+{
+    constexpr unsigned ACCOUNTS = 1u << 2;
+    LockHolders holders;
+    Processes processes;
+
+    holders.processExited("a", 10, aged(6), T0);
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(2)), dueFor({"a"}, PROCESS_CHANGE));
+    EXPECT_EQ(holders.processExited("a", 11, aged(6), at(3)).due, at(32));
+
+    holders.fileChanged("a", ACCOUNTS, at(3));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(5)), dueFor({"a"}, ACCOUNTS));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(32)), dueFor({"a"}, PROCESS_CHANGE));
+}
+
+TEST(ContainerFreshnessProcessTest, OnlyTheProcessThatMakesTheProcessesDueIsReported)
+{
+    LockHolders holders;
+    Processes processes;
+
+    holders.processStarted("a", 10, aged(0), "worker", T0);
+    holders.processStarted("a", 11, aged(0), "worker", at(0.1));
+    static_cast<void>(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(5.1)));
+
+    const auto settled = holders.takeSettled();
+    ASSERT_EQ(settled.size(), 1u) << "the second joins the refresh the first made due";
+    EXPECT_EQ(settled[0].pid, 10);
+}
+
+TEST(ContainerFreshnessProcessTest, AYoungProcessOutlivesARefreshOfOtherTables)
+{
+    constexpr unsigned ACCOUNTS = 1u << 2;
+    LockHolders holders;
+    Processes processes;
+
+    holders.processStarted("a", 10, aged(0), "worker", T0);
+    holders.markChanged("a", ACCOUNTS);
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(1)), dueFor({"a"}, ACCOUNTS));
+
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(5)).empty());
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(7)), dueFor({"a"}, PROCESS_CHANGE));
+}
+
+TEST(ContainerFreshnessProcessTest, StartsPastTheCapReadTheProcessesInstead)
+{
+    LockHolders holders;
+    Processes processes;
+
+    for (int pid = 1; pid <= static_cast<int>(LockHolders::MAX_SETTLING); ++pid)
+    {
+        const auto started = holders.processStarted("a", pid, aged(0), "make", T0);
+        ASSERT_TRUE(started.due);
+        ASSERT_FALSE(started.full);
+    }
+
+    const auto past = holders.processStarted("a", 1000, aged(0), "make", at(0.1));
+    EXPECT_FALSE(past.settled) << "not a process of its own";
+    EXPECT_TRUE(past.full);
+    EXPECT_EQ(past.due, at(7.1)) << "once the starts left off the list can have settled";
+    EXPECT_FALSE(holders.processStarted("a", 1002, aged(0), "make", at(0.2)).due) << "joins it";
+
+    // Only running processes count.
+    holders.processExited("a", 1, aged(0.2), at(0.2));
+    const auto freed = holders.processStarted("a", 1001, aged(0), "make", at(0.3));
+    EXPECT_FALSE(freed.full) << "the exit freed a place";
+    EXPECT_EQ(freed.due, at(5.3));
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(2.1)).empty());
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(7.1)), dueFor({"a"}, PROCESS_CHANGE));
+    EXPECT_TRUE(holders.takeSettled().empty());
+}
+
+TEST(ContainerFreshnessProcessTest, LostProcessRecordsAreAProcessChange)
+{
+    LockHolders holders;
+    Processes processes;
+
+    EXPECT_EQ(holders.processesChanged("a", T0), at(7)) << "once the processes they would have listed can have settled";
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(6.9)).empty());
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(7)), dueFor({"a"}, PROCESS_CHANGE));
+}
+
+TEST(ContainerFreshnessProcessTest, AProcessSettlesAtExactlyTheSettleTime)
+{
+    LockHolders holders;
+
+    EXPECT_TRUE(holders.processStarted("a", 10, aged(5), "nginx", T0).settled);
+    EXPECT_FALSE(holders.processStarted("b", 10, aged(4.999), "nginx", T0).settled);
+    EXPECT_TRUE(holders.processExited("c", 10, aged(5), T0).settled);
+    EXPECT_FALSE(holders.processExited("d", 10, aged(4.999), T0).settled);
+}
+
+TEST(ContainerFreshnessProcessTest, ARefreshThatReadsTheProcessesAnywayReadsTheYoungOnes)
+{
+    LockHolders holders;
+    Processes processes;
+
+    holders.processExited("a", 10, aged(6), T0);
+    holders.markChanged("a", PROCESSES);
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(2)), dueFor({"a"}, PROCESSES));
+}
+
+TEST(ContainerFreshnessProcessTest, ARefusedContainerStartsNoGapAndReportsNoProcess)
+{
+    LockHolders holders;
+    Processes processes;
+    const auto refuseAll = [](const std::string&)
+    {
+        return false;
+    };
+
+    holders.processStarted("a", 10, aged(0), "worker", T0);
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), refuseAll, at(5)).empty());
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), refuseAll, at(7)).empty());
+    EXPECT_TRUE(holders.takeSettled().empty()) << "nothing is read for it";
+
+    // Admitted later, its first process change waits only the wait.
+    EXPECT_EQ(holders.processExited("a", 11, aged(6), at(10)).due, at(12));
+}
+
+TEST(ContainerFreshnessMergeTest, OnlyReadsThatAllLeaveOutYoungProcessesStaySo)
+{
+    constexpr unsigned ACCOUNTS = 1u << 2;
+
+    ContainerTables into {{"a", PROCESS_CHANGE}, {"b", PROCESS_CHANGE}, {"c", ACCOUNTS}};
+    mergeContainerTables(into, {{"a", ACCOUNTS}, {"b", PROCESSES}, {"c", PROCESS_CHANGE}, {"d", PROCESS_CHANGE}});
+
+    EXPECT_EQ(into["a"], PROCESS_CHANGE | ACCOUNTS) << "the other read leaves the processes alone";
+    EXPECT_EQ(into["b"], PROCESSES) << "a read of every process wins";
+    EXPECT_EQ(into["c"], PROCESS_CHANGE | ACCOUNTS);
+    EXPECT_EQ(into["d"], PROCESS_CHANGE);
+}
+
+TEST(ContainerFreshnessProcessTest, ClearForgetsTheProcesses)
+{
+    LockHolders holders;
+    Processes processes;
+
+    holders.processStarted("a", 10, aged(0), "worker", T0);
+    holders.processExited("b", 20, aged(6), T0);
+    static_cast<void>(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(2)));
+    holders.processStarted("c", 30, aged(0), "worker", at(2));
+    holders.clear();
+
+    EXPECT_FALSE(holders.nextDeadline());
+    EXPECT_TRUE(holders.takeSettled().empty());
+    EXPECT_EQ(holders.processExited("b", 21, aged(6), at(3)).due, at(5)) << "no gap left";
 }

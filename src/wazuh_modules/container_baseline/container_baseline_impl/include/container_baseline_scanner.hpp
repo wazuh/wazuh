@@ -164,10 +164,17 @@ inline constexpr unsigned SCAN_SERVICES  = 1u << 6;
 inline constexpr unsigned SCAN_HARDWARE  = 1u << 7;
 inline constexpr unsigned SCAN_ALL       = (1u << 8) - 1u;
 
-/// @brief 0, or a bit this build has no name for, means everything.
+/// @brief Not a table: with SCAN_PROCESSES, leaves out the processes younger
+/// than SetSettledProcessAge().
+inline constexpr unsigned SCAN_SETTLED_ONLY = 1u << 31;
+
+/// @brief 0, or a bit this build has no name for, means every table.
+/// SCAN_SETTLED_ONLY is kept.
 [[nodiscard]] inline unsigned NormalizeScanClasses(unsigned classes)
 {
-    return (classes == 0 || (classes & ~SCAN_ALL) != 0) ? SCAN_ALL : classes;
+    const unsigned settledOnly = classes & SCAN_SETTLED_ONLY;
+    const unsigned tables = classes & ~SCAN_SETTLED_ONLY;
+    return ((tables == 0 || (tables & ~SCAN_ALL) != 0) ? SCAN_ALL : tables) | settledOnly;
 }
 
 /// @brief Run the Syscollector inventory baseline (processes, ports, users,

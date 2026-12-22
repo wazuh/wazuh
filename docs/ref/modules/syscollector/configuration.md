@@ -235,8 +235,8 @@ How often every container is inventoried, independent of the wodle's `interval`.
 ### Changes inside a container
 
 When container inventory is enabled together with `<packages>`, `<users>`,
-`<groups>`, `<os>` or `<ports>`, changes to those inside a container are re-read
-without waiting for the `interval`. Only the tables a change can affect are read again.
+`<groups>`, `<os>`, `<ports>` or `<processes>`, changes to those inside a
+container are re-read without waiting for the `interval`. Only the tables a change can affect are read again.
 
 Installing, upgrading or removing a package needs `<packages>`, and re-reads that
 container's packages and services. A package manager locks its
@@ -281,6 +281,27 @@ container opens in the container's network namespace, or a listener that one
 closes (such as `ss -K` on the host), is read at the `interval`, and so is a
 bound UDP socket that connects to a single peer or disconnects from it.
 
+A process starting or ending needs `<processes>`. A process that has run for 5
+seconds inside a container re-reads that container's processes about 2 seconds
+later, and so does its exit, or the program it later runs in its place (an
+entrypoint script that starts its server with `exec`). A process that ends
+sooner, such as a health check, a probe or a quick `docker exec`, causes no
+refresh, and a refresh made for these changes leaves out the processes that have
+run for less than 5 seconds, so such a process is not reported. For these
+changes a container's processes are re-read at most every 30 seconds, so a
+server that replaces its workers every few seconds, or a build that starts
+hundreds of processes, has them re-read every 30 seconds while it does. A
+process that has exited but is not yet reaped by its parent is read as a zombie
+until the next refresh. A short-lived process that a refresh of every table
+reads, such as the one at a container's start, stays in the inventory until the
+container's processes are next read. When process records are lost, or more than
+256 processes younger than 5 seconds are running, the container's processes are
+read once those can have run for 5 seconds; a process that starts after that and
+is not tracked is read when they are next read. A process that renames itself or
+rewrites its command line without running a new program (a PostgreSQL backend
+showing its current query), and one that a process outside the container moves
+into it without running a new program, are read at the `interval`.
+
 Changes made before a container is watched, as it starts or while the agent
 starts, are read by its first scan: the start-up scan, or the first `interval`
 when `scan_on_start` is off. A transaction still running then is completed by
@@ -296,8 +317,8 @@ take no frontend lock (`/var/lib/dpkg/lock-frontend`), have their packages
 re-read at the `interval` only. An image whose `/etc/passwd` or `/etc/group` is
 a symbolic link is not watched for user and group changes.
 
-Lock use, file changes and listening sockets are detected with eBPF and are
-Linux only. When the eBPF engine cannot be used, this is logged once and
+Lock use, file changes, listening sockets and processes are detected with eBPF
+and are Linux only. When the eBPF engine cannot be used, this is logged once and
 container inventory keeps its `interval` and the Container Instances
 notifications:
 
@@ -311,6 +332,20 @@ this is logged instead:
 
 ```
 INFO: Container inventory: eBPF detection of listening ports is not available (<reason>); container ports are picked up by the periodic pass.
+```
+
+The same applies to processes:
+
+```
+INFO: Container inventory: eBPF detection of process changes is not available (<reason>); container processes are picked up by the periodic pass.
+```
+
+When more containers run than the kernel's event filter can hold, the other
+changes are watched by receiving every event on the host, which costs CPU.
+Processes are not: their detection stops, and this is logged once:
+
+```
+WARNING: Container inventory: the kernel event filter is full, so eBPF detection of process changes stopped; container processes are picked up by the periodic pass.
 ```
 
 ---

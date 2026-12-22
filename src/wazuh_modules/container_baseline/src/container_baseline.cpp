@@ -3,7 +3,9 @@
 #include "container_baseline_scanner.hpp"
 #include "container_instances_client.hpp"
 #include "network_scanner.hpp"
+#include "process_scanner.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <map>
@@ -30,6 +32,7 @@ static_assert(CB_CLASS_NETWORK == wazuh::container_baseline::SCAN_NETWORK, "CB_C
 static_assert(CB_CLASS_SERVICES == wazuh::container_baseline::SCAN_SERVICES, "CB_CLASS_* mirror SCAN_*");
 static_assert(CB_CLASS_HARDWARE == wazuh::container_baseline::SCAN_HARDWARE, "CB_CLASS_* mirror SCAN_*");
 static_assert(CB_CLASS_ALL == wazuh::container_baseline::SCAN_ALL, "CB_CLASS_* mirror SCAN_*");
+static_assert(CB_SCAN_SETTLED_ONLY == wazuh::container_baseline::SCAN_SETTLED_ONLY, "CB_SCAN_* mirror SCAN_*");
 
 namespace {
 
@@ -228,6 +231,11 @@ extern "C" int cbaseline_run_syscollector_dbsync_for(const char*                
 extern "C" void cbaseline_set_ports_all(int all)
 {
     wazuh::container_baseline::SetReportAllContainerSockets(all != 0);
+}
+
+extern "C" void cbaseline_set_settled_process_age(unsigned int seconds)
+{
+    wazuh::container_baseline::SetSettledProcessAge(std::chrono::seconds {seconds});
 }
 
 extern "C" int cbaseline_lifecycle_since(const char*         connector_socket_path,
