@@ -323,7 +323,8 @@ namespace
 
     LockHolders::Clock::time_point at(double seconds)
     {
-        return T0 + std::chrono::duration_cast<LockHolders::Clock::duration>(std::chrono::duration<double> {seconds});
+        // Rounded: truncation lands a tick short on i686, where x87 keeps extra precision.
+        return T0 + std::chrono::round<LockHolders::Clock::duration>(std::chrono::duration<double> {seconds});
     }
 } // namespace
 
@@ -545,7 +546,7 @@ namespace
 
     LockHolders::Clock::duration aged(double seconds)
     {
-        return std::chrono::duration_cast<LockHolders::Clock::duration>(std::chrono::duration<double> {seconds});
+        return std::chrono::round<LockHolders::Clock::duration>(std::chrono::duration<double> {seconds});
     }
 } // namespace
 
