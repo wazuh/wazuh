@@ -2,6 +2,7 @@
 #ifndef _ROUTER_TYPES_HPP
 #define _ROUTER_TYPES_HPP
 
+#include <algorithm>
 #include <functional>
 #include <list>
 #include <optional>
@@ -10,11 +11,14 @@
 #include <tuple>
 #include <unordered_set>
 
+#include <fmt/format.h>
+
 #include <base/logging.hpp>
 
 #include <base/baseTypes.hpp>
 #include <base/error.hpp>
 #include <base/name.hpp>
+#include <base/utils/stringUtils.hpp>
 #include <cmstore/types.hpp>
 
 namespace router
@@ -37,6 +41,39 @@ enum class Sync : std::uint8_t
     ERROR     ///< Error, can't get the namespace status
 };
 } // namespace env
+
+inline constexpr std::size_t MAX_ENTRY_NAME_LENGTH {255}; ///< Longest name of a route or a tester session
+
+/**
+ * @brief Check that a name can be given to a route or to a tester session.
+ *
+ * A name is 1 to MAX_ENTRY_NAME_LENGTH characters long and made of letters, digits, '_' and '-' only. Every
+ * request that refers to an entry carries its name, so a name is kept to what all of them can carry unchanged.
+ *
+ * @param name Name to check
+ * @return base::OptError Error if the name cannot be used
+ */
+inline base::OptError validateEntryName(std::string_view name)
+{
+    if (name.empty())
+    {
+        return base::Error {"Name cannot be empty"};
+    }
+
+    const auto isAllowed = [](unsigned char c)
+    {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    };
+    if (name.size() > MAX_ENTRY_NAME_LENGTH || !std::all_of(name.begin(), name.end(), isAllowed))
+    {
+        return base::Error {
+            fmt::format("Invalid name '{}': only letters, digits, '_' and '-' are allowed, up to {} characters",
+                        base::utils::string::truncateForMessage(name),
+                        MAX_ENTRY_NAME_LENGTH)};
+    }
+
+    return base::OptError {};
+}
 
 /**************************************************************************
  *                      Production types (router)                         *
@@ -81,9 +118,9 @@ public:
      */
     base::OptError validate() const
     {
-        if (m_name.empty())
+        if (auto error = validateEntryName(m_name))
         {
-            return base::Error {"Name cannot be empty"};
+            return error;
         }
         if (m_priority == 0)
         {
@@ -206,9 +243,9 @@ public:
      */
     base::OptError validate() const
     {
-        if (m_name.empty())
+        if (auto error = validateEntryName(m_name))
         {
-            return base::Error {"Name cannot be empty"};
+            return error;
         }
         return base::OptError {};
     }
