@@ -132,7 +132,7 @@ hlp/
 ├── CMakeLists.txt
 ├── include/hlp/                      # Public headers
 │   ├── hlp.hpp                       # All parser builder declarations + Params/ParserBuilder types
-│   ├── parser.hpp                    # Parser, SemToken, Mapper, SemParser, run(), combinators
+│   ├── parser.hpp                    # Parser, SemToken, Mapper, SemParser, parse(), run(), combinators
 │   └── abstractParser.hpp            # Result<T>, Parser<T>, makeSuccess/makeFailure
 ├── src/
 │   ├── syntax.hpp                    # Syntax-level parser type, combinators, basic parsers
@@ -153,7 +153,7 @@ hlp/
 │       ├── between.cpp              # getBetweenParser — match between delimiters
 │       ├── alphanumeric.cpp         # getAlphanumericParser
 │       ├── encodings.cpp            # getBinaryParser — base64 decoding
-│       ├── file.cpp                  # getFilePathParser — Windows/Unix paths
+│       ├── file.cpp                  # getFilePathParser, getFileFieldParser — Windows/Unix paths
 │       ├── ignore.cpp                # getIgnoreParser — skip repeated prefix
 │       ├── eof.cpp                   # getEofParser — match end of input
 │       ├── parse_field.hpp          # Field class + getField/unescape/updateDoc helpers
@@ -218,7 +218,8 @@ throws at build time. Builders declared in `hlp.hpp` live in namespace `hlp::par
 | `getUriNumericPortParser` | URI (ECS url), the port written as a number instead of a string (used by `parse_uri` for a target whose `port` is a numeric schema field) | Required | none |
 | `getUAParser` | User-Agent | Required | none |
 | `getFQDNParser` | Domain name | — | none |
-| `getFilePathParser` | File path | Required | none |
+| `getFilePathParser` | File path: writes `path` (the text before the last separator, the separator when it is the first character, the whole input without one), `name`, `ext` (empty without one) and, for a path with backslashes that starts with a letter and `:`, `drive_letter` | Required | none |
+| `getFileFieldParser` | File path, with the members the schema declares for a file: `path` (the whole path), `directory` (what `getFilePathParser` writes as `path`, nothing without a separator), `name`, `extension`, `drive_letter`; a part the path does not have is not written (used by `parse_file` for a target that declares those members) | Required | none |
 | `getJSONParser` | JSON value | — | none |
 | `getXMLParser` | XML document | Required | none, or `[module]`: `default` or `windows` |
 | `getDSVParser` | Delimiter-separated | Required | `[delimiter, quote, escape, header1, header2, ...]` (at least 5; the three characters single) |
@@ -235,10 +236,26 @@ throws at build time. Builders declared in `hlp.hpp` live in namespace `hlp::par
 // Run syntax → semantic → mapping pipeline
 std::optional<base::Error>
 parser::run(const Parser& parser, std::string_view text, json::Json& event, bool enableTrace = true);
+
+// Run syntax → semantic and hand the mappers to a consumer instead of applying them
+template<typename Consumer> // std::optional<base::Error>(const std::vector<Mapper>&)
+std::optional<base::Error>
+parser::parse(const Parser& parser, std::string_view text, bool enableTrace, Consumer&& consumer);
 ```
 
 `parser::run` returns an empty optional on success. On failure it returns a `base::Error`; when `enableTrace` is
 `false`, the error is still present but its `message` may be empty.
+
+`parser::parse` is the first two phases of `parser::run`, with the same errors; `parser::run` is `parser::parse`
+with a consumer that applies the mappers to the event. When the text is parsed, the consumer gets the mappers in
+the order they must be applied and returns the result of the call. It may apply them to as many documents as it
+needs, a mapper writes the same result each time: the `parse_*` helpers use it to validate what a parser writes on
+a document of their own before they apply it to the event, without parsing the text again. The mappers are only
+valid inside the consumer: they refer to the result of the syntax phase, which `parser::parse` owns, and may keep
+views into `text`. So `text` has to stay as it is until the last mapper is applied. When it lives in a document
+the mappers write to (the source field of a helper), a mapper that overwrites it can invalidate the view of a later
+one: that condition is the one `parser::run` has always had, and applying the mappers first to another document
+does not change it.
 
 ### HLP-Level Combinators (parser.hpp)
 
