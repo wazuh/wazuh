@@ -698,93 +698,67 @@ char *get_file_user(const char *path, char **sid) {
 }
 
 char *get_user(const char *path, char **sid, HANDLE hndl, SE_OBJECT_TYPE object_type) {
-    DWORD dwRtnCode = 0;
-    PSID pSidOwner = NULL;
-    BOOL bRtnBool = TRUE;
-    char AcctName[BUFFER_LEN];
-    char DomainName[BUFFER_LEN];
-    DWORD dwAcctName = BUFFER_LEN;
-    DWORD dwDomainName = BUFFER_LEN;
-    SID_NAME_USE eUse = SidTypeUnknown;
-    PSECURITY_DESCRIPTOR pSD = NULL;
-    LPSTR local_sid;
+    PSID principal_sid = NULL;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    LPSTR sid_text = NULL;
+    char *account = NULL;
+    char *domain = NULL;
     char *result;
 
     if (hndl == INVALID_HANDLE_VALUE) {
         os_strdup("", *sid);
-        *AcctName = '\0';
-        goto end;
+        goto cleanup;
     }
 
-    // Get the owner SID of the file or registry
-    dwRtnCode = GetSecurityInfo(hndl,                       // Object handle
-                                object_type,                // Object type (file or registry)
-                                OWNER_SECURITY_INFORMATION, // Security information bit flags
-                                &pSidOwner,                 // Owner SID
-                                NULL,                       // Group SID
-                                NULL,                       // DACL
-                                NULL,                       // SACL
-                                &pSD);                      // Security descriptor
-
-    if (!ConvertSidToStringSid(pSidOwner, &local_sid)) {
+    DWORD code = GetSecurityInfo(hndl, object_type, OWNER_SECURITY_INFORMATION,
+                                 &principal_sid, NULL, NULL, NULL, &descriptor);
+    if (code != ERROR_SUCCESS) {
+        os_strdup("", *sid);
+        mdebug1("GetSecurityInfo error code = (%lu), '%s'", code, win_strerror(code));
+        goto cleanup;
+    }
+    if (!principal_sid) {
         os_strdup("", *sid);
         mdebug1("The user's SID could not be extracted.");
+        goto cleanup;
+    }
+
+    if (ConvertSidToStringSid(principal_sid, &sid_text)) {
+        os_strdup(sid_text, *sid);
+        LocalFree(sid_text);
     } else {
-        os_strdup(local_sid, *sid);
-        LocalFree(local_sid);
+        os_strdup("", *sid);
+        mdebug1("The user's SID could not be extracted.");
     }
 
-    if (dwRtnCode != ERROR_SUCCESS) {
-        mdebug1("GetSecurityInfo error code = (%lu), '%s'", dwRtnCode, win_strerror(dwRtnCode));
-        *AcctName = '\0';
-        goto end;
-    }
-
-    // Second call to LookupAccountSid to get the account name.
-    bRtnBool = LookupAccountSid(NULL,                   // Name of local or remote computer
-                                pSidOwner,              // Security identifier
-                                AcctName,               // Account name buffer
-                                (LPDWORD)&dwAcctName,   // Size of account name buffer
-                                DomainName,             // Domain name
-                                (LPDWORD)&dwDomainName, // Size of domain name buffer
-                                &eUse);                 // SID type
-
-    // Check GetLastError for LookupAccountSid error condition.
-    if (bRtnBool == FALSE) {
-        DWORD dwErrorCode = 0;
-
-        dwErrorCode = GetLastError();
-
-        if (dwErrorCode == ERROR_NONE_MAPPED) {
-            mdebug1("Account owner not found for '%s'", path);
-        }
-        else {
-            LPSTR messageBuffer = NULL;
-            LPSTR end;
-
-            FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                          NULL, dwErrorCode, 0, (LPTSTR) &messageBuffer, 0, NULL);
-            if (end = strchr(messageBuffer, '\r'), end) {
+    code = (DWORD)w_get_account_info(principal_sid, &account, &domain);
+    if (code == ERROR_NONE_MAPPED) {
+        mdebug1("Account owner not found for '%s'", path);
+    } else if (code != ERROR_SUCCESS) {
+        LPSTR message = NULL;
+        FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                      NULL, code, 0, (LPTSTR)&message, 0, NULL);
+        if (message) {
+            char *end = strchr(message, '\r');
+            if (end) {
                 *end = '\0';
             }
-
-            mwarn(FIM_REGISTRY_ACC_SID, "user", dwErrorCode, messageBuffer);
-            LocalFree(messageBuffer);
         }
-
-        *AcctName = '\0';
+        mwarn(FIM_REGISTRY_ACC_SID, "user", code, message ? message : "Message unavailable");
+        if (message) {
+            LocalFree(message);
+        }
     }
 
-end:
-    if (pSD) {
-        LocalFree(pSD);
+cleanup:
+    result = wstr_replace(account ? account : "", " ", "\\ ");
+    os_free(account);
+    os_free(domain);
+    if (descriptor) {
+        LocalFree(descriptor);
     }
-
-    result = wstr_replace(AcctName, " ", "\\ ");
-
     return result;
 }
-
 
 /**
  * @brief Retrieves the permissions of a specific file (Windows)
@@ -869,7 +843,9 @@ static int process_ace_info(void *ace, cJSON *acl_json) {
         return 1;
     }
 
-    add_ace_to_json(acl_json, sid_str, account_name, ace_type ? "denied" : "allowed", mask);
+    /* Retain the SID as the stable identity when name resolution fails. */
+    add_ace_to_json(acl_json, sid_str, account_name ? account_name : sid_str,
+                    ace_type ? "denied" : "allowed", mask);
 
     LocalFree(sid_str);
     os_free(account_name);
@@ -990,27 +966,88 @@ end:
     return retval;
 }
 
+/* Account names are Windows UTF-16, not ANSI strings. */
+static char *sid_name_to_utf8(const WCHAR *input) {
+    int bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input, -1,
+                                    NULL, 0, NULL, NULL);
+    if (bytes <= 0) {
+        return NULL;
+    }
+
+    char *output = NULL;
+    os_calloc(bytes, sizeof(char), output);
+    if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, input, -1,
+                            output, bytes, NULL, NULL) != bytes) {
+        os_free(output);
+        return NULL;
+    }
+    return output;
+}
+
 int w_get_account_info(SID *sid, char **account_name, char **account_domain) {
-    SID_NAME_USE snu;
-    unsigned long a_name_size = 0;
-    unsigned long a_domain_size = 0;
-    int error;
+    SID_NAME_USE use = SidTypeUnknown;
+    DWORD name_chars = 0;
+    DWORD domain_chars = 0;
+    DWORD code;
+    WCHAR *name_wide = NULL;
+    WCHAR *domain_wide = NULL;
+    char *name_utf8 = NULL;
+    char *domain_utf8 = NULL;
 
-    if (error = LookupAccountSid(0, sid, NULL, &a_name_size, NULL, &a_domain_size, &snu), !error) {
-        // We must have this error at this point
-        if (error = GetLastError(), error != ERROR_INSUFFICIENT_BUFFER) {
-            return GetLastError();
-        }
+    if (!account_name || !account_domain) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    *account_name = NULL;
+    *account_domain = NULL;
+    if (!sid) {
+        return ERROR_INVALID_PARAMETER;
     }
 
-    os_calloc(a_name_size, sizeof(char), *account_name);
-    os_calloc(a_domain_size, sizeof(char), *account_domain);
-
-    if (error = LookupAccountSid(0, sid, *account_name, &a_name_size, *account_domain, &a_domain_size, &snu), !error) {
-        return GetLastError();
+    if (LookupAccountSidW(NULL, sid, NULL, &name_chars, NULL, &domain_chars, &use)) {
+        return ERROR_INVALID_DATA;
+    }
+    code = GetLastError();
+    if (code != ERROR_INSUFFICIENT_BUFFER) {
+        return (int)code;
+    }
+    if (!name_chars || name_chars > 32768 || domain_chars > 32768) {
+        return ERROR_BAD_LENGTH;
     }
 
-    return 0;
+    /* Sizes are WCHAR counts. Reserve an extra zero as a termination guard. */
+    if (!domain_chars) {
+        domain_chars = 1;
+    }
+    os_calloc(name_chars + 1, sizeof(WCHAR), name_wide);
+    os_calloc(domain_chars + 1, sizeof(WCHAR), domain_wide);
+
+    if (!LookupAccountSidW(NULL, sid, name_wide, &name_chars, domain_wide, &domain_chars, &use)) {
+        code = GetLastError();
+        goto cleanup;
+    }
+
+    if (!name_wide[0]) {
+        code = ERROR_INVALID_DATA;
+        goto cleanup;
+    }
+    name_utf8 = sid_name_to_utf8(name_wide);
+    domain_utf8 = sid_name_to_utf8(domain_wide);
+    if (!name_utf8 || !domain_utf8) {
+        code = ERROR_NO_UNICODE_TRANSLATION;
+        goto cleanup;
+    }
+    *account_name = name_utf8;
+    *account_domain = domain_utf8;
+    name_utf8 = NULL;
+    domain_utf8 = NULL;
+    code = ERROR_SUCCESS;
+
+cleanup:
+    os_free(name_wide);
+    os_free(domain_wide);
+    os_free(name_utf8);
+    os_free(domain_utf8);
+    return (int)code;
 }
 
 unsigned int w_directory_exists(const char *path){
@@ -1041,87 +1078,65 @@ char *get_group(__attribute__((unused)) int gid) {
 }
 
 char *get_registry_group(char **sid, HANDLE hndl) {
-    DWORD dwRtnCode = 0;
-    PSID pSidGroup = NULL;
-    BOOL bRtnBool = TRUE;
-    char GrpName[BUFFER_LEN];
-    char DomainName[BUFFER_LEN];
-    DWORD dwGrpName = BUFFER_LEN;
-    DWORD dwDomainName = BUFFER_LEN;
-    SID_NAME_USE eUse = SidTypeUnknown;
-    PSECURITY_DESCRIPTOR pSD = NULL;
+    PSID principal_sid = NULL;
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    LPSTR sid_text = NULL;
+    char *account = NULL;
+    char *domain = NULL;
     char *result;
-    LPSTR local_sid;
 
-    // Get the group SID of the file or registry
-    dwRtnCode = GetSecurityInfo(hndl,                       // Object handle
-                                SE_REGISTRY_KEY,            // Object type (file or registry)
-                                GROUP_SECURITY_INFORMATION, // Security information bit flags
-                                NULL,                       // Owner SID
-                                &pSidGroup,                 // Group SID
-                                NULL,                       // DACL
-                                NULL,                       // SACL
-                                &pSD);                      // Security descriptor
+    if (hndl == INVALID_HANDLE_VALUE) {
+        os_strdup("", *sid);
+        goto cleanup;
+    }
 
-    if (!ConvertSidToStringSid(pSidGroup, &local_sid)) {
+    DWORD code = GetSecurityInfo(hndl, SE_REGISTRY_KEY, GROUP_SECURITY_INFORMATION,
+                                 NULL, &principal_sid, NULL, NULL, &descriptor);
+    if (code != ERROR_SUCCESS) {
+        os_strdup("", *sid);
+        mdebug1("GetSecurityInfo error code = (%lu), '%s'", code, win_strerror(code));
+        goto cleanup;
+    }
+    if (!principal_sid) {
         os_strdup("", *sid);
         mdebug1("The user's SID could not be extracted.");
+        goto cleanup;
+    }
+
+    if (ConvertSidToStringSid(principal_sid, &sid_text)) {
+        os_strdup(sid_text, *sid);
+        LocalFree(sid_text);
     } else {
-        os_strdup(local_sid, *sid);
-        LocalFree(local_sid);
+        os_strdup("", *sid);
+        mdebug1("The user's SID could not be extracted.");
     }
 
-    if (dwRtnCode != ERROR_SUCCESS) {
-        mdebug1("GetSecurityInfo error code = (%lu), '%s'", dwRtnCode, win_strerror(dwRtnCode));
-        *GrpName = '\0';
-        goto end;
-    }
-
-    // Second call to LookupAccountSid to get the account name.
-    bRtnBool = LookupAccountSid(NULL,                   // Name of local or remote computer
-                                pSidGroup,              // Security identifier
-                                GrpName,                // Group name buffer
-                                (LPDWORD)&dwGrpName,    // Size of group name buffer
-                                DomainName,             // Domain name
-                                (LPDWORD)&dwDomainName, // Size of domain name buffer
-                                &eUse);                 // SID type
-
-    if (strncmp(GrpName, "None", 4) == 0) {
-        *GrpName = '\0';
-    }
-
-    // Check GetLastError for LookupAccountSid error condition.
-    if (bRtnBool == FALSE) {
-        DWORD dwErrorCode = 0;
-
-        dwErrorCode = GetLastError();
-        if (dwErrorCode == ERROR_NONE_MAPPED) {
-            mdebug1("Group not found for registry key");
-        }
-        else {
-            LPSTR messageBuffer = NULL;
-            LPSTR end;
-
-            FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
-                          NULL, dwErrorCode, 0, (LPTSTR) &messageBuffer, 0, NULL);
-            if (end = strchr(messageBuffer, '\r'), end) {
+    code = (DWORD)w_get_account_info(principal_sid, &account, &domain);
+    if (code == ERROR_NONE_MAPPED) {
+        mdebug1("Group not found for registry key");
+    } else if (code != ERROR_SUCCESS) {
+        LPSTR message = NULL;
+        FormatMessage(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                      NULL, code, 0, (LPTSTR)&message, 0, NULL);
+        if (message) {
+            char *end = strchr(message, '\r');
+            if (end) {
                 *end = '\0';
             }
-
-            mwarn(FIM_REGISTRY_ACC_SID, "group", dwErrorCode, messageBuffer);
-            LocalFree(messageBuffer);
         }
-
-        *GrpName = '\0';
+        mwarn(FIM_REGISTRY_ACC_SID, "group", code, message ? message : "Message unavailable");
+        if (message) {
+            LocalFree(message);
+        }
     }
 
-end:
-    if (pSD) {
-        LocalFree(pSD);
+cleanup:
+    result = wstr_replace(account && strncmp(account, "None", 4) != 0 ? account : "", " ", "\\ ");
+    os_free(account);
+    os_free(domain);
+    if (descriptor) {
+        LocalFree(descriptor);
     }
-
-    result = wstr_replace(GrpName, " ", "\\ ");
-
     return result;
 }
 

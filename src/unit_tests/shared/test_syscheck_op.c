@@ -3741,6 +3741,21 @@ static void test_get_file_user_CreateFile_error_generic(void **state) {
     assert_string_equal(array[0], "");
 }
 
+/* The first wide lookup reports the required WCHAR capacities. */
+static void expect_sid_probe(DWORD name_chars, DWORD domain_chars, DWORD error) {
+    will_return(wrap_LookupAccountSidW, name_chars);
+    will_return(wrap_LookupAccountSidW, domain_chars);
+    will_return(wrap_LookupAccountSidW, FALSE);
+    expect_GetLastError_call(error);
+}
+
+static void expect_sid_success(const WCHAR *name, const WCHAR *domain) {
+    expect_sid_probe(OS_SIZE_1024, OS_SIZE_1024, ERROR_INSUFFICIENT_BUFFER);
+    will_return(wrap_LookupAccountSidW, name);
+    will_return(wrap_LookupAccountSidW, domain);
+    will_return(wrap_LookupAccountSidW, TRUE);
+}
+
 static void test_get_file_user_GetSecurityInfo_error(void **state) {
     char **array = *state;
     char error_msg[OS_SIZE_1024];
@@ -3751,12 +3766,7 @@ static void test_get_file_user_GetSecurityInfo_error(void **state) {
     expect_CloseHandle_call((HANDLE)1234, 1);
 
     expect_GetSecurityInfo_call(NULL, (PSID)"", ERROR_ACCESS_DENIED);
-
-    expect_ConvertSidToStringSid_call("", FALSE);
-
     will_return(__wrap_win_strerror,"Access denied.");
-
-    expect_string(__wrap__mdebug1, formatted_msg, "The user's SID could not be extracted.");
 
     snprintf(error_msg,
              OS_SIZE_1024,
@@ -3782,8 +3792,7 @@ static void test_get_file_user_LookupAccountSid_error(void **state) {
 
     expect_ConvertSidToStringSid_call("sid", TRUE);
 
-    expect_LookupAccountSid_call("", "domainname", FALSE);
-    expect_GetLastError_call(ERROR_ACCESS_DENIED);
+    expect_sid_probe(0, 0, ERROR_ACCESS_DENIED);
     expect_FormatMessage_call("Access is denied.");
     expect_string(__wrap__mwarn, formatted_msg, "(6950): Error in LookupAccountSid getting user. (5): Access is denied.");
 
@@ -3806,8 +3815,7 @@ static void test_get_file_user_LookupAccountSid_error_none_mapped(void **state) 
 
     expect_ConvertSidToStringSid_call("sid", TRUE);
 
-    expect_LookupAccountSid_call("", "domainname", FALSE);
-    expect_GetLastError_call(ERROR_NONE_MAPPED);
+    expect_sid_probe(0, 0, ERROR_NONE_MAPPED);
 
     snprintf(error_msg,
              OS_SIZE_1024,
@@ -3834,11 +3842,11 @@ static void test_get_file_user_success(void **state) {
 
     expect_ConvertSidToStringSid_call("sid", TRUE);
 
-    expect_LookupAccountSid_call("accountName", "domainname", TRUE);
+    expect_sid_success(L"\x0422\x0435\x0441\x0442", L"domainname");
 
     array[0] = get_file_user("C:\\a\\path", &array[1]);
 
-    assert_string_equal(array[0], "accountName");
+    assert_string_equal(array[0], "\xD0\xA2\xD0\xB5\xD1\x81\xD1\x82");
     assert_string_equal(array[1], "sid");
 }
 
@@ -3847,12 +3855,7 @@ void test_w_get_account_info_LookupAccountSid_error_insufficient_buffer(void **s
     int ret;
     SID input;
 
-    will_return(wrap_LookupAccountSid, OS_SIZE_1024);   // Name size
-    will_return(wrap_LookupAccountSid, OS_SIZE_1024);   // Domain size
-    will_return(wrap_LookupAccountSid, 0);
-
-    will_return(wrap_GetLastError, ERROR_INVALID_NAME);
-    will_return(wrap_GetLastError, ERROR_INVALID_NAME);
+    expect_sid_probe(0, 0, ERROR_INVALID_NAME);
 
     ret = w_get_account_info(&input, &array[0], &array[1]);
 
@@ -3864,17 +3867,11 @@ void test_w_get_account_info_LookupAccountSid_error_second_call(void **state) {
     int ret;
     SID input;
 
-    will_return(wrap_LookupAccountSid, OS_SIZE_1024);   // Name size
-    will_return(wrap_LookupAccountSid, OS_SIZE_1024);   // Domain size
-    will_return(wrap_LookupAccountSid, 0);
-
-    will_return(wrap_GetLastError, ERROR_INSUFFICIENT_BUFFER);
-
-    will_return(wrap_LookupAccountSid, "accountName");
-    will_return(wrap_LookupAccountSid, "domainName");
-    will_return(wrap_LookupAccountSid, 0);
-
-    will_return(wrap_GetLastError, ERROR_INSUFFICIENT_BUFFER);
+    expect_sid_probe(OS_SIZE_1024, OS_SIZE_1024, ERROR_INSUFFICIENT_BUFFER);
+    will_return(wrap_LookupAccountSidW, L"accountName");
+    will_return(wrap_LookupAccountSidW, L"domainName");
+    will_return(wrap_LookupAccountSidW, FALSE);
+    expect_GetLastError_call(ERROR_INSUFFICIENT_BUFFER);
 
     ret = w_get_account_info(&input, &array[0], &array[1]);
 
@@ -3886,19 +3883,53 @@ void test_w_get_account_info_success(void **state) {
     int ret;
     SID input;
 
-    will_return(wrap_LookupAccountSid, OS_SIZE_1024);   // Name size
-    will_return(wrap_LookupAccountSid, OS_SIZE_1024);   // Domain size
-    will_return(wrap_LookupAccountSid, 1);
-
-    will_return(wrap_LookupAccountSid, "accountName");
-    will_return(wrap_LookupAccountSid, "domainName");
-    will_return(wrap_LookupAccountSid, 1);
+    expect_sid_success(L"accountName", L"domainName");
 
     ret = w_get_account_info(&input, &array[0], &array[1]);
 
     assert_int_equal(ret, 0);
     assert_string_equal(array[0], "accountName");
     assert_string_equal(array[1], "domainName");
+}
+
+void test_w_get_account_info_unicode(void **state) {
+    char **array = *state;
+    SID input;
+    expect_sid_success(L"\x0422\x0435\x0441\x0442", L"\x4E2D");
+    assert_int_equal(w_get_account_info(&input, &array[0], &array[1]), ERROR_SUCCESS);
+    assert_string_equal(array[0], "\xD0\xA2\xD0\xB5\xD1\x81\xD1\x82");
+    assert_string_equal(array[1], "\xE4\xB8\xAD");
+}
+
+void test_w_get_account_info_malformed_utf16(void **state) {
+    char **array = *state;
+    SID input;
+    const WCHAR malformed[] = {0xD800, 0};
+    expect_sid_success(malformed, L"domainName");
+    assert_int_equal(w_get_account_info(&input, &array[0], &array[1]), ERROR_NO_UNICODE_TRANSLATION);
+    assert_null(array[0]);
+    assert_null(array[1]);
+}
+
+void test_w_get_account_info_oversized_buffer(void **state) {
+    char **array = *state;
+    SID input;
+    expect_sid_probe(32769, 1, ERROR_INSUFFICIENT_BUFFER);
+    assert_int_equal(w_get_account_info(&input, &array[0], &array[1]), ERROR_BAD_LENGTH);
+    assert_null(array[0]);
+    assert_null(array[1]);
+}
+
+void test_w_get_account_info_empty_domain(void **state) {
+    char **array = *state;
+    SID input;
+    expect_sid_probe(12, 0, ERROR_INSUFFICIENT_BUFFER);
+    will_return(wrap_LookupAccountSidW, L"accountName");
+    will_return(wrap_LookupAccountSidW, L"");
+    will_return(wrap_LookupAccountSidW, TRUE);
+    assert_int_equal(w_get_account_info(&input, &array[0], &array[1]), ERROR_SUCCESS);
+    assert_string_equal(array[0], "accountName");
+    assert_string_equal(array[1], "");
 }
 
 void test_w_get_file_permissions_GetFileSecurity_error_on_size(void **state) {
@@ -4118,13 +4149,7 @@ void test_w_get_file_permissions_success(void **state) {
         will_return(wrap_IsValidSid, 1);
 
         // Inside w_get_account_info
-        will_return(wrap_LookupAccountSid, OS_SIZE_1024);   // Name size
-        will_return(wrap_LookupAccountSid, OS_SIZE_1024);   // Domain size
-        will_return(wrap_LookupAccountSid, 1);
-
-        will_return(wrap_LookupAccountSid, "accountName");
-        will_return(wrap_LookupAccountSid, "domainName");
-        will_return(wrap_LookupAccountSid, 1);
+        expect_sid_success(L"\x0422\x0435\x0441\x0442", L"domainName");
 
         expect_ConvertSidToStringSid_call(BASE_WIN_SID, TRUE);
     }
@@ -4141,12 +4166,74 @@ void test_w_get_file_permissions_success(void **state) {
 
     cJSON *ace_json = cJSON_GetObjectItem(permissions, BASE_WIN_SID);
     assert_non_null(ace_json);
-    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(ace_json, "name")), "accountName");
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(ace_json, "name")), "\xD0\xA2\xD0\xB5\xD1\x81\xD1\x82");
     assert_int_equal(cJSON_GetObjectItem(ace_json, "allowed")->valueint, 0);
     assert_null(cJSON_GetObjectItem(ace_json, "denied"));
 
     cJSON_Delete(permissions);
 }
+
+void test_w_get_file_permissions_unmapped_sid(void **state) {
+    cJSON *permissions = NULL;
+    int ret;
+    SECURITY_DESCRIPTOR sec_desc;
+    ACL_SIZE_INFORMATION acl_size = {
+        .AceCount = 1,
+    };
+    ACCESS_ALLOWED_ACE ace = {
+        .Header.AceType = ACCESS_ALLOWED_ACE_TYPE,
+    };
+
+    expect_string(__wrap_utf8_GetFileSecurity, utf8_path, "C:\\a\\path");
+    will_return(__wrap_utf8_GetFileSecurity, OS_SIZE_1024);
+    will_return(__wrap_utf8_GetFileSecurity, 1);
+
+    expect_string(__wrap_utf8_GetFileSecurity, utf8_path, "C:\\a\\path");
+    will_return(__wrap_utf8_GetFileSecurity, &sec_desc);
+    will_return(__wrap_utf8_GetFileSecurity, 1);
+
+    will_return(__wrap_cJSON_CreateObject, __real_cJSON_CreateObject());
+
+    will_return(wrap_GetSecurityDescriptorDacl, TRUE);
+    will_return(wrap_GetSecurityDescriptorDacl, (PACL)123456);
+    will_return(wrap_GetSecurityDescriptorDacl, 1);
+
+    will_return(wrap_GetAclInformation, &acl_size);
+    will_return(wrap_GetAclInformation, 1);
+
+    will_return(wrap_GetAce, &ace);
+    will_return(wrap_GetAce, 1);
+
+    // Inside process_ace_info
+    {
+        will_return(wrap_IsValidSid, 1);
+
+        // Inside w_get_account_info
+        expect_sid_probe(0, 0, ERROR_NONE_MAPPED);
+        expect_string(__wrap__mdebug2, formatted_msg, "No information could be extracted from the account linked to the SID. Error: 1332.");
+
+        expect_ConvertSidToStringSid_call(BASE_WIN_SID, TRUE);
+    }
+
+    // Inside add_ace_to_json
+    {
+        will_return(__wrap_cJSON_CreateObject, __real_cJSON_CreateObject());
+    }
+
+    ret = w_get_file_permissions("C:\\a\\path", &permissions);
+
+    assert_int_equal(ret, 0);
+    assert_non_null(permissions);
+
+    cJSON *ace_json = cJSON_GetObjectItem(permissions, BASE_WIN_SID);
+    assert_non_null(ace_json);
+    assert_string_equal(cJSON_GetStringValue(cJSON_GetObjectItem(ace_json, "name")), BASE_WIN_SID);
+    assert_int_equal(cJSON_GetObjectItem(ace_json, "allowed")->valueint, 0);
+    assert_null(cJSON_GetObjectItem(ace_json, "denied"));
+
+    cJSON_Delete(permissions);
+}
+
 
 void test_w_get_file_permissions_process_ace_info_error(void **state) {
     cJSON *permissions = NULL;
@@ -4280,7 +4367,6 @@ void test_get_registry_group_GetSecurityInfo_fails(void **state) {
     char error_msg[OS_SIZE_1024];
 
     expect_GetSecurityInfo_call(NULL, (PSID)"", ERROR_ACCESS_DENIED);
-    expect_ConvertSidToStringSid_call("", TRUE);
     will_return(__wrap_win_strerror, "Access denied.");
 
     snprintf(error_msg,
@@ -4308,7 +4394,7 @@ void test_get_registry_group_ConvertSidToStringSid_fails(void **state) {
 
     expect_string(__wrap__mdebug1, formatted_msg, "The user's SID could not be extracted.");
 
-    expect_LookupAccountSid_call("groupname", "domainname", TRUE);
+    expect_sid_success(L"groupname", L"domainname");
 
     group = get_registry_group(&group_id, hndl);
 
@@ -4326,8 +4412,7 @@ void test_get_registry_group_LookupAccountSid_fails(void **state) {
 
     expect_ConvertSidToStringSid_call("groupid", TRUE);
 
-    expect_LookupAccountSid_call("", "domainname", FALSE);
-    expect_GetLastError_call(ERROR_ACCESS_DENIED);
+    expect_sid_probe(0, 0, ERROR_ACCESS_DENIED);
     expect_FormatMessage_call("Access is denied.");
     expect_string(__wrap__mwarn, formatted_msg, "(6950): Error in LookupAccountSid getting group. (5): Access is denied.");
 
@@ -4347,8 +4432,7 @@ void test_get_registry_group_LookupAccountSid_not_found(void **state) {
 
     expect_ConvertSidToStringSid_call("groupid", TRUE);
 
-    expect_LookupAccountSid_call("", "domainname", FALSE);
-    expect_GetLastError_call(ERROR_NONE_MAPPED);
+    expect_sid_probe(0, 0, ERROR_NONE_MAPPED);
 
     expect_string(__wrap__mdebug1, formatted_msg, "Group not found for registry key");
 
@@ -4368,11 +4452,11 @@ void test_get_registry_group_success(void **state) {
 
     expect_ConvertSidToStringSid_call("groupid", TRUE);
 
-    expect_LookupAccountSid_call("groupname", "domainname", TRUE);
+    expect_sid_success(L"\x0413\x0440\x0443\x043F\x043F\x0430", L"domainname");
 
     group = get_registry_group(&group_id, hndl);
 
-    assert_string_equal(group, "groupname");
+    assert_string_equal(group, "\xD0\x93\xD1\x80\xD1\x83\xD0\xBF\xD0\xBF\xD0\xB0");
     assert_string_equal(group_id, "groupid");
 }
 
@@ -4530,13 +4614,7 @@ void test_get_registry_permissions_success(void **state) {
         will_return(wrap_IsValidSid, 1);
 
         // Inside w_get_account_info
-        will_return(wrap_LookupAccountSid, OS_SIZE_1024);   // Name size
-        will_return(wrap_LookupAccountSid, OS_SIZE_1024);   // Domain size
-        will_return(wrap_LookupAccountSid, 1);
-
-        will_return(wrap_LookupAccountSid, "accountName");
-        will_return(wrap_LookupAccountSid, "domainName");
-        will_return(wrap_LookupAccountSid, 1);
+        expect_sid_success(L"accountName", L"domainName");
 
         expect_ConvertSidToStringSid_call(BASE_WIN_SID, TRUE);
 
@@ -5164,6 +5242,10 @@ int main(int argc, char *argv[]) {
         cmocka_unit_test_setup_teardown(test_w_get_account_info_LookupAccountSid_error_insufficient_buffer, setup_string_array, teardown_string_array),
         cmocka_unit_test_setup_teardown(test_w_get_account_info_LookupAccountSid_error_second_call, setup_string_array, teardown_string_array),
         cmocka_unit_test_setup_teardown(test_w_get_account_info_success, setup_string_array, teardown_string_array),
+        cmocka_unit_test_setup_teardown(test_w_get_account_info_unicode, setup_string_array, teardown_string_array),
+        cmocka_unit_test_setup_teardown(test_w_get_account_info_malformed_utf16, setup_string_array, teardown_string_array),
+        cmocka_unit_test_setup_teardown(test_w_get_account_info_oversized_buffer, setup_string_array, teardown_string_array),
+        cmocka_unit_test_setup_teardown(test_w_get_account_info_empty_domain, setup_string_array, teardown_string_array),
 
         /* w_get_file_permissions tests */
         cmocka_unit_test(test_w_get_file_permissions_GetFileSecurity_error_on_size),
@@ -5174,6 +5256,7 @@ int main(int argc, char *argv[]) {
         cmocka_unit_test(test_w_get_file_permissions_GetAclInformation_error),
         cmocka_unit_test(test_w_get_file_permissions_GetAce_error),
         cmocka_unit_test(test_w_get_file_permissions_success),
+        cmocka_unit_test(test_w_get_file_permissions_unmapped_sid),
         cmocka_unit_test(test_w_get_file_permissions_process_ace_info_error),
 
         /* w_get_file_attrs tests */
