@@ -15,7 +15,6 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
-#include <regex>
 #include <string>
 #include <unordered_set>
 
@@ -62,43 +61,35 @@ void getDpkgInfo(const std::string& fileName, const std::function<void(nlohmann:
 
 void getDpkgPythonPackages(std::unordered_set<std::string>& pythonPackages)
 {
-    static const std::regex listPattern(R"(^python.*\.list$)");
-    static const auto PYTHON_INFO_FILES = std::array {std::make_pair(std::regex(R"(^.*\.egg-info$)"), "/PKG-INFO"),
-                                                      std::make_pair(std::regex(R"(^.*\.dist-info$)"), "/METADATA")};
+    constexpr auto PYTHON_INFO_FILES = std::array {std::make_pair(".egg-info", "/PKG-INFO"),
+                                                   std::make_pair(".dist-info", "/METADATA")};
     const file_system::FileSystemWrapper fileSystemWrapper;
 
     try
     {
         for (const auto& entry : fileSystemWrapper.list_directory(DPKG_INFO_PATH))
         {
-            if (fileSystemWrapper.is_regular_file(entry) &&
-                    std::regex_search(entry.filename().string(), listPattern))
+            const auto fileName {entry.filename().string()};
+
+            if (Utils::startsWith(fileName, "python") && Utils::endsWith(fileName, ".list") &&
+                    fileSystemWrapper.is_regular_file(entry))
             {
                 std::ifstream file(entry);
                 std::string line;
 
                 while (std::getline(file, line))
                 {
-                    std::smatch match;
-
-                    for (const auto& [pattern, extraFile] : PYTHON_INFO_FILES)
+                    for (const auto& [suffix, extraFile] : PYTHON_INFO_FILES)
                     {
-                        if (std::regex_search(line, match, pattern))
+                        if (Utils::endsWith(line, suffix))
                         {
-                            std::string baseInfoPath = match.str(0);
-
-                            if (fileSystemWrapper.is_regular_file(baseInfoPath))
+                            if (fileSystemWrapper.is_regular_file(line))
                             {
-                                pythonPackages.insert(std::move(baseInfoPath));
+                                pythonPackages.insert(line);
                             }
-                            else
+                            else if (auto metadataPath = line + extraFile; fileSystemWrapper.exists(metadataPath))
                             {
-                                std::string fullPath = baseInfoPath + extraFile;
-
-                                if (fileSystemWrapper.exists(fullPath))
-                                {
-                                    pythonPackages.insert(std::move(fullPath));
-                                }
+                                pythonPackages.insert(std::move(metadataPath));
                             }
                         }
                     }
