@@ -385,8 +385,9 @@ agent keeps its id and `client.keys`, and the step needs no `openssl` command:
 Do not copy the file from `var/incoming` into place by hand or re-run the upgrade to pick it up. A
 hand-copied anchor does not get the ownership and marker `--certs-only` writes (see the
 [client module reference](../../ref/modules/client/README.md)). Once the agent runs 5.x the manager
-no longer delivers its CA, so installing `openssl` afterwards changes nothing for that agent; install
-it on the agents still waiting to be upgraded.
+no longer delivers its CA, so installing `openssl` afterwards only lets a later upgrade install the
+copy already in `var/incoming`; the token above is the way to install the anchor now. Install
+`openssl` on the agents still waiting to be upgraded.
 
 ### Certificate requirements
 

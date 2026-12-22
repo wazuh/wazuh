@@ -19,6 +19,8 @@
 # STUB_TLS13_RC, STUB_RETRY_RC and STUB_K_RC set what the stub answers, so each case picks its
 # model; STUB_HANDSHAKE is what follows "* SSL connection using " on stderr when -v is given, and
 # STUB_CALLS a file that gets each call's arguments. A local listener stands in for the manager.
+# A sleeping process whose argv[0] is the tree's bin/wazuh-agentd, with its pid file in var/run,
+# stands in for the running agent, as the real daemon leaves them.
 #
 #   ./test_pkg_installer_probe.sh
 
@@ -30,7 +32,8 @@ checks=0
 
 WORK="$(mktemp -d)"
 LISTENER_PID=""
-trap '[ -n "${LISTENER_PID}" ] && kill "${LISTENER_PID}" 2>/dev/null; rm -rf "${WORK}"' EXIT
+AGENTD_PID=""
+trap '[ -n "${LISTENER_PID}" ] && kill "${LISTENER_PID}" 2>/dev/null; [ -n "${AGENTD_PID}" ] && kill "${AGENTD_PID}" 2>/dev/null; rm -rf "${WORK}"' EXIT
 
 check() {
 
@@ -51,7 +54,7 @@ check() {
 
 }
 
-sed -n '/^probe_build_target() {/,/^}/p;/^probe_curl() {/,/^}/p;/^probe_tls_version_ok() {/,/^}/p;/^probe_server() {/,/^}/p;/^probe_curl_verdict() {/,/^}/p;/^probe_server_verified() {/,/^}/p;/^probe_system_store() {/,/^}/p;/^probe_server_with_ca() {/,/^}/p' "${TARGET}" > "${WORK}/probe.sh"
+sed -n '/^probe_build_target() {/,/^}/p;/^probe_curl() {/,/^}/p;/^probe_tls_version_ok() {/,/^}/p;/^probe_server() {/,/^}/p;/^probe_curl_verdict() {/,/^}/p;/^probe_server_verified() {/,/^}/p;/^probe_system_store() {/,/^}/p;/^running_agentd_pid_file() {/,/^}/p;/^agentd_runs_current_ssl() {/,/^}/p;/^probe_server_with_ca() {/,/^}/p' "${TARGET}" > "${WORK}/probe.sh"
 
 # With --tlsv1.3 the stub exits STUB_TLS13_RC (default 4, option rejected). Without it, STUB_RETRY_RC
 # (default 35), or STUB_K_RC when the call also carries -k. A --cacert path that is not a file is
@@ -215,6 +218,39 @@ check "verified, no curl or wget: could not be checked" "2" \
 check "verified, no curl or wget: says so" "1" \
     "$(grep -c 'Neither curl nor wget found, so the manager' "${WORK}/logs/upgrade.log")"
 
+# wget without curl. The stub prints STUB_WGET_ERR on stderr, as BusyBox does even with -q, and
+# exits STUB_WGET_RC.
+mkdir -p "${WORK}/wgetonly"
+ln -sf "$(command -v date)" "${WORK}/wgetonly/date"
+cat > "${WORK}/wgetonly/wget" <<'STUB'
+#!/bin/bash
+[ -n "${STUB_WGET_ERR}" ] && echo "${STUB_WGET_ERR}" >&2
+exit "${STUB_WGET_RC:-0}"
+STUB
+chmod +x "${WORK}/wgetonly/wget"
+# $1 = exit code, $2 = stderr, $3 = log pattern. Prints the verdict and how many log lines match.
+wget_case() {
+    : > "${WORK}/logs/upgrade.log"
+    local rc
+    rc=$( cd "${WORK}" && PATH="${WORK}/wgetonly" STUB_WGET_RC="$1" STUB_WGET_ERR="$2" "$(command -v bash)" \
+        -c ". ./probe.sh; probe_server_verified 127.0.0.1 1 wazuh-manager; echo \$?" 2>/dev/null )
+    echo "${rc} $(grep -c -e "$3" "${WORK}/logs/upgrade.log")"
+}
+BUSYBOX_NOTE='wget: note: TLS certificate validation not implemented'
+check "wget: an answer is verified" "0 0" "$(wget_case 0 '' "${NOT_CHECKED}")"
+check "wget: an HTTP error status (8) is verified" "0 0" "$(wget_case 8 '' "${NOT_CHECKED}")"
+check "wget: a failed verification (5) is not verified" "1 0" "$(wget_case 5 '' "${NOT_CHECKED}")"
+check "wget: no answer (4) could not be checked" "2 1" "$(wget_case 4 '' "HTTPS check failed (wget exit 4), ${NOT_CHECKED}")"
+check "BusyBox wget with its own TLS: an answer that checked no certificate could not be checked" "2 1" \
+    "$(wget_case 0 "${BUSYBOX_NOTE}" "does not validate certificates, ${NOT_CHECKED}")"
+check "BusyBox wget with its own TLS: a refusal could not be checked either" "2 1" \
+    "$(wget_case 1 "${BUSYBOX_NOTE}
+wget: can't connect to remote host (127.0.0.1): Connection refused" "does not validate certificates")"
+check "BusyBox wget over OpenSSL: a certificate that does not verify is not verified" "1 0" \
+    "$(wget_case 1 '40A7:error:0A000086:SSL routines:tls_post_process_server_certificate:certificate verify failed:ssl/statem/statem_clnt.c:2104:' "${NOT_CHECKED}")"
+check "BusyBox wget over OpenSSL: a refusal could not be checked" "2 1" \
+    "$(wget_case 1 "wget: can't connect to remote host (127.0.0.1): Connection refused" "HTTPS check failed (wget exit 1), ${NOT_CHECKED}")"
+
 NO_CHECK='HTTPS check without'
 check "with CA, macOS: the CA verifies (0 on the retry)" "0 0" \
     "$(probe_and_log probe_server_with_ca "${MACOS_PASS}" 127.0.0.1 "${NO_CHECK}")"
@@ -272,9 +308,26 @@ done
     sed -n '/^    system)$/,/^    none)$/p' "${TARGET}" | sed '$d'
     echo 'esac'
 } > "${WORK}/gate.sh"
+mkdir -p "${WORK}/etc" "${WORK}/var/run"
+bash -c 'exec -a "$0" sleep 300' "${WORK}/bin/wazuh-agentd" > /dev/null 2>&1 &
+AGENTD_PID=$!
+# The running agent and its ossec.conf: "current" (default) when the agent started after the
+# file last changed, "stale" when the file changed after, "none" when no wazuh-agentd runs.
+set_agentd() {
+    rm -f "${WORK}"/var/run/wazuh-agentd-*.pid
+    : > "${WORK}/etc/ossec.conf"
+    case "$1" in
+        none) return ;;
+        stale) : > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid"
+               touch -t 202001010000 "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid" ;;
+        *) touch -t 202001010000 "${WORK}/etc/ossec.conf"
+           : > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid" ;;
+    esac
+}
 # $1 = OS, $2 = anchor available, $3 = what the stub curl answers with --tlsv1.3 (default 0,
-# verified). Fills the log.
+# verified), $4 = the running agent, as set_agentd() takes it. Fills the log.
 gate_case() {
+    set_agentd "${4:-current}"
     : > "${WORK}/logs/upgrade.log"
     ( cd "${WORK}" && PATH="${WORK}/bin:${PATH}" STUB_TLS13_RC="${3:-0}" OS="$1" ANCHOR_AVAILABLE="$2" \
         bash -c ". ./probe.sh; . ./gate.sh" > /dev/null 2>&1 )
@@ -308,6 +361,29 @@ gate_case Linux 0 7
 check "gate, Linux, store could not be checked, no anchor: proceeds" "1" \
     "$(gate_log "explicitly 'system' and the system trust store could not be checked against the manager's certificate at 127.0.0.1:1517 from this host.*proceeding")"
 check "gate, Linux, store could not be checked: does not abort" "0" "$(gate_log 'ABORT')"
+# Proceeding on a store that could not be checked rests on the running agent: it must run the
+# <ssl> the upgraded one will read.
+gate_case Linux 0 7 stale
+check "gate, Linux, could not be checked, ossec.conf changed since the agent started: aborts" "1" "$(gate_log 'ABORT 2')"
+check "gate, Linux, ossec.conf changed since the agent started: the abort says so" "1" \
+    "$(gate_log "no trust anchor is present at ./etc/certs/root-ca.pem, and ossec.conf changed after the running wazuh-agentd started.*Restart the agent so it reads ossec.conf.*hint Interrupting upgrade")"
+gate_case Darwin 0 0 stale
+check "gate, macOS, ossec.conf changed since the agent started: aborts" "1" "$(gate_log 'ABORT 2')"
+gate_case Linux 0 7 none
+check "gate, Linux, could not be checked, no running agent: aborts" "1" "$(gate_log 'ABORT 2')"
+check "gate, Linux, no running agent: the abort says so" "1" "$(gate_log "no running wazuh-agentd was found")"
+gate_case Linux 1 7 stale
+check "gate, Linux, could not be checked, anchor: the anchor decides, whatever ossec.conf did" "0" "$(gate_log 'ABORT')"
+gate_case Linux 0 60 none
+check "gate, Linux, store does not verify, no anchor, no running agent: the store verdict aborts" "1" \
+    "$(gate_log "explicitly 'system' but the system trust store does not verify")"
+gate_case Linux 0 0 stale
+check "gate, Linux, store verifies: proceeds, whatever ossec.conf did" "1" "$(gate_log 'already verifies')"
+# A pid file whose pid runs something else is not the agent.
+set_agentd current
+mv "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid" "${WORK}/var/run/wazuh-agentd-$$.pid"
+check "a pid file whose pid is not wazuh-agentd is not the running agent" "2" \
+    "$( cd "${WORK}" && bash -c '. ./probe.sh; agentd_runs_current_ssl; echo $?' )"
 
 # Whether --tlsv1.3 is detected once per run, not once per call.
 count_calls() {

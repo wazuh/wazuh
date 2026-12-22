@@ -417,8 +417,17 @@ probe_server_verified() {
         fi
         return ${VERDICT}
     elif command -v wget > /dev/null 2>&1; then
-        wget -q --timeout=${PROBE_TIMEOUT} --tries=1 -O /dev/null "https://${PROBE_HOST}:${2}${PROBE_PATH}"
+        WGET_ERR=$(wget -q --timeout=${PROBE_TIMEOUT} --tries=1 -O /dev/null "https://${PROBE_HOST}:${2}${PROBE_PATH}" 2>&1)
         RC=$?
+        # BusyBox's wget exits 1 on any failure and says why only on stderr, even with -q. Built
+        # with its own TLS it checks no certificate at all, and still exits 0.
+        case "${WGET_ERR}" in
+            *"validation not implemented"*)
+                echo "$(date +"%Y/%m/%d %H:%M:%S") - This host's wget (BusyBox) does not validate certificates, so the manager's certificate could not be checked against the system trust store." >> ./logs/upgrade.log
+                return 2
+                ;;
+            *verif*fail*) return 1 ;;
+        esac
         # 8 is an HTTP error status, after a verified handshake; 5 a failed verification.
         case ${RC} in
             0|8) return 0 ;;
@@ -440,6 +449,38 @@ probe_system_store() {
         return 2
     fi
     probe_server_verified "$@"
+}
+
+# Prints the pid file of the running wazuh-agentd, or nothing when none runs. A pid file can
+# outlive its daemon and its pid be taken by another process, so the pid must still run
+# wazuh-agentd (as pid_runs_daemon() checks in wazuh-control).
+running_agentd_pid_file() {
+    for pid_file in ./var/run/wazuh-agentd-*.pid; do
+        [ -f "${pid_file}" ] || continue
+        pid="${pid_file##*/wazuh-agentd-}"
+        pid="${pid%.pid}"
+        case "${pid}" in
+            ''|*[!0-9]*) continue ;;
+        esac
+        args=$(ps -ww -p "${pid}" -o args= 2>/dev/null) || continue
+        case "${args%% *}" in
+            */wazuh-agentd|wazuh-agentd) ;;
+            *) continue ;;
+        esac
+        echo "${pid_file}"
+        return 0
+    done
+}
+
+# Whether the running wazuh-agentd runs the <ssl> that ossec.conf holds now. It reads <ssl> only
+# when it starts ('wazuh-control reload' does not restart it) and writes its pid file after that,
+# so an ossec.conf newer than the pid file was edited after the agent read it. 0 yes, 1 ossec.conf
+# changed since, 2 no running wazuh-agentd.
+agentd_runs_current_ssl() {
+    AGENTD_PID_FILE=$(running_agentd_pid_file)
+    [ -n "${AGENTD_PID_FILE}" ] || return 2
+    [ ./etc/ossec.conf -nt "${AGENTD_PID_FILE}" ] && return 1
+    return 0
 }
 
 # Whether the manager's certificate verifies against the given CA file alone, at the
@@ -936,7 +977,11 @@ else
     if [ -z "${NO_ANCHOR_ADVICE}" ]; then
         NO_ANCHOR_ADVICE="To enable verification, mint a token on the master (${CA_TOKEN_CMD} --no-credential), then stop the agent, run ./bin/wazuh-agent-auth --token-file <file> --certs-only and start the agent."
     fi
-    echo "$(date +"%Y/%m/%d %H:%M:%S") - No trust anchor is present at ${DEFAULT_CA_FILE}; the upgraded agent will run unverified unless <ssl><verification_mode> and <certificate_authorities> are configured explicitly. ${NO_ANCHOR_ADVICE}" >> ./logs/upgrade.log
+    NO_ANCHOR_OUTCOME="the upgraded agent will run unverified unless <ssl><verification_mode> and <certificate_authorities> are configured explicitly"
+    if [ -f "${ANCHOR_MARKER_FILE}" ]; then
+        NO_ANCHOR_OUTCOME="${ANCHOR_MARKER_FILE} shows this agent held one, so with no <ssl><verification_mode> the upgraded agent refuses to start instead of running unverified"
+    fi
+    echo "$(date +"%Y/%m/%d %H:%M:%S") - No trust anchor is present at ${DEFAULT_CA_FILE}; ${NO_ANCHOR_OUTCOME}. ${NO_ANCHOR_ADVICE}" >> ./logs/upgrade.log
 fi
 
 # The recovery is spelled out once, on the line above; the gate's lines below point back to it.
@@ -999,8 +1044,20 @@ case "${SSL_VERIFICATION_MODE}" in
                 echo "$(date +"%Y/%m/%d %H:%M:%S") - <ssl><verification_mode> is explicitly 'system' and the system trust store ${SYSTEM_STORE_STATE}, but a trust anchor is present at ${DEFAULT_CA_FILE} -- the upgraded agent falls back to it when the OS trust store fails, so proceeding." >> ./logs/upgrade.log
             elif [ ${SYSTEM_STORE_RC} -eq 2 ]; then
                 # A WPK only reaches a connected agent, which under an explicit 'system' already
-                # verifies the manager against that store; the upgrade changes neither.
-                echo "$(date +"%Y/%m/%d %H:%M:%S") - <ssl><verification_mode> is explicitly 'system' and the system trust store ${SYSTEM_STORE_STATE} from this host, and no trust anchor is present at ${DEFAULT_CA_FILE}. The upgrade changes neither <ssl> nor the OS trust store, so the upgraded agent verifies the manager as the running agent does; proceeding." >> ./logs/upgrade.log
+                # verifies the manager against that store, as long as it runs the <ssl> the
+                # upgraded agent will read from ossec.conf.
+                agentd_runs_current_ssl
+                case $? in
+                    0) AGENTD_SSL_STATE="" ;;
+                    1) AGENTD_SSL_STATE="ossec.conf changed after the running wazuh-agentd started, so the upgraded agent may not verify the manager as the running one does" ;;
+                    *) AGENTD_SSL_STATE="no running wazuh-agentd was found to show that this <ssl> already connects" ;;
+                esac
+                if [ -z "${AGENTD_SSL_STATE}" ]; then
+                    echo "$(date +"%Y/%m/%d %H:%M:%S") - <ssl><verification_mode> is explicitly 'system' and the system trust store ${SYSTEM_STORE_STATE} from this host, and no trust anchor is present at ${DEFAULT_CA_FILE}. The running agent started after ossec.conf last changed, and the upgrade changes neither <ssl> nor the OS trust store, so the upgraded agent verifies the manager as the running agent does; proceeding." >> ./logs/upgrade.log
+                else
+                    echo "$(date +"%Y/%m/%d %H:%M:%S") - Upgrade failed. <ssl><verification_mode> is explicitly 'system' and the system trust store ${SYSTEM_STORE_STATE} from this host, no trust anchor is present at ${DEFAULT_CA_FILE}, and ${AGENTD_SSL_STATE}. Restart the agent so it reads ossec.conf, check that it connects, and retry the upgrade, or install the anchor. ${CA_HINT_REF} Interrupting upgrade." >> ./logs/upgrade.log
+                    abort_upgrade "2"
+                fi
             else
                 echo "$(date +"%Y/%m/%d %H:%M:%S") - Upgrade failed. <ssl><verification_mode> is explicitly 'system' but the system trust store ${SYSTEM_STORE_STATE}, and no trust anchor is present at ${DEFAULT_CA_FILE} to fall back to. Import the manager's CA into the OS trust store or install the anchor and retry, or switch to <verification_mode>certificate</verification_mode> with a <certificate_authorities> path. ${CA_HINT_REF} Interrupting upgrade." >> ./logs/upgrade.log
                 abort_upgrade "2"
@@ -1148,25 +1205,13 @@ fi
 # Prints "<pid> <start time>" for the running wazuh-agentd, or nothing when none runs. Compared
 # before and after the install, it tells a daemon the package's hooks really restarted from the
 # pre-upgrade one still running: being up afterwards proves nothing when the install did not touch
-# it. The start time guards against the new daemon reusing the old pid. A pid file can outlive its
-# daemon and its pid be taken by another process, so the pid must still run wazuh-agentd (as
-# pid_runs_daemon() checks in wazuh-control).
+# it. The start time guards against the new daemon reusing the old pid.
 agentd_identity() {
-    for pid_file in ./var/run/wazuh-agentd-*.pid; do
-        [ -f "${pid_file}" ] || continue
-        pid="${pid_file##*/wazuh-agentd-}"
-        pid="${pid%.pid}"
-        case "${pid}" in
-            ''|*[!0-9]*) continue ;;
-        esac
-        args=$(ps -ww -p "${pid}" -o args= 2>/dev/null) || continue
-        case "${args%% *}" in
-            */wazuh-agentd|wazuh-agentd) ;;
-            *) continue ;;
-        esac
-        echo "${pid} $(ps -p "${pid}" -o lstart= 2>/dev/null)"
-        return 0
-    done
+    pid_file=$(running_agentd_pid_file)
+    [ -n "${pid_file}" ] || return 0
+    pid="${pid_file##*/wazuh-agentd-}"
+    pid="${pid%.pid}"
+    echo "${pid} $(ps -p "${pid}" -o lstart= 2>/dev/null)"
 }
 
 AGENTD_BEFORE_INSTALL=$(agentd_identity)
