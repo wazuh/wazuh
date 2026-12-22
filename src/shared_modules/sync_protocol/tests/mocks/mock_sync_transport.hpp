@@ -35,11 +35,13 @@ class MockSyncTransport : public ISyncSessionTransport
             return m_available;
         }
 
-        bool sendSession(uint64_t session, const std::vector<uint8_t>& message) override
+        bool sendSession(uint64_t session, const std::vector<uint8_t>& message,
+                         const SyncSessionIdentity& identity) override
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_session = session;
             m_lastMessage = message;
+            m_lastIdentity = identity;
             m_sendCount++;
             m_cv.notify_all();
             return m_accept;
@@ -64,6 +66,12 @@ class MockSyncTransport : public ISyncSessionTransport
             return m_lastMessage;
         }
 
+        SyncSessionIdentity lastIdentity() const
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            return m_lastIdentity;
+        }
+
         int sendCount() const
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -84,6 +92,7 @@ class MockSyncTransport : public ISyncSessionTransport
         std::condition_variable m_cv;
         uint64_t m_session {0};
         std::vector<uint8_t> m_lastMessage;
+        SyncSessionIdentity m_lastIdentity;
         int m_sendCount {0};
         // Atomic: the test thread flips these while the protocol's worker reads them.
         std::atomic<bool> m_accept {true};

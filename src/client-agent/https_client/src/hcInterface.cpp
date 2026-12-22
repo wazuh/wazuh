@@ -61,6 +61,11 @@ namespace
         Stopping, ///< Stopping: the agent is already exiting, so it is only logged.
     };
 
+    SyncSessionIdentity sessionIdentity(const char* agentId, const char* clusterName)
+    {
+        return {agentId != nullptr ? agentId : "", clusterName != nullptr ? clusterName : ""};
+    }
+
     std::atomic<Lifecycle> g_lifecycle {Lifecycle::Idle};
     std::atomic<bool> g_fatalReported {false};
     std::atomic<full_log_fnc_t> g_agentLog {nullptr};
@@ -220,8 +225,8 @@ extern "C"
         }
     }
 
-    bool hc_submit_sync_session(hc_handle* handle, const char* session_id, const uint8_t* buffer,
-                                size_t length)
+    bool hc_submit_sync_session(hc_handle* handle, const char* session_id, const char* agent_id,
+                                const char* cluster_name, const uint8_t* buffer, size_t length)
     {
         if (handle == nullptr)
         {
@@ -230,7 +235,7 @@ extern "C"
 
         try
         {
-            return handle->impl.submitSyncSession(session_id, buffer, length);
+            return handle->impl.submitSyncSession(session_id, sessionIdentity(agent_id, cluster_name), buffer, length);
         }
         catch (...)
         {
@@ -238,8 +243,8 @@ extern "C"
         }
     }
 
-    bool hc_submit_sync_session_file(hc_handle* handle, const char* session_id, const char* file_path,
-                                     uint64_t size)
+    bool hc_submit_sync_session_file(hc_handle* handle, const char* session_id, const char* agent_id,
+                                     const char* cluster_name, const char* file_path, uint64_t size)
     {
         if (handle == nullptr)
         {
@@ -248,7 +253,8 @@ extern "C"
 
         try
         {
-            return handle->impl.submitSyncSessionFile(session_id, file_path, size);
+            return handle->impl.submitSyncSessionFile(session_id, sessionIdentity(agent_id, cluster_name), file_path,
+                                                      size);
         }
         catch (...)
         {
@@ -256,8 +262,8 @@ extern "C"
         }
     }
 
-    bool hc_send_sync_session(const char* socket_path, const char* session_id, const uint8_t* body,
-                              size_t length)
+    bool hc_send_sync_session(const char* socket_path, const char* session_id, const char* agent_id,
+                              const char* cluster_name, const uint8_t* body, size_t length)
     {
         if (socket_path == nullptr || session_id == nullptr)
         {
@@ -266,7 +272,7 @@ extern "C"
 
         try
         {
-            return sendSyncSession(socket_path, session_id, body, length);
+            return sendSyncSession(socket_path, session_id, sessionIdentity(agent_id, cluster_name), body, length);
         }
         catch (...)
         {

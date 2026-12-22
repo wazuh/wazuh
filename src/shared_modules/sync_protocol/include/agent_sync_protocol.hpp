@@ -243,6 +243,7 @@ class AgentSyncProtocol : public IAgentSyncProtocol
         /// @param uniqueIndices Vector of unique indices to be synchronized
         /// @param option Synchronization option.
         /// @param globalVersion Optional global version to include in the Start message
+        /// @param identity When given, receives the agentid and cluster_name written into Start.
         /// @return The Start offset, or a null offset when metadata or groups are
         ///         unavailable, or a stop was requested.
         flatbuffers::Offset<Wazuh::SyncSchema::Start> waitMetadataAndBuildStart(
@@ -250,7 +251,8 @@ class AgentSyncProtocol : public IAgentSyncProtocol
             Mode mode,
             const std::vector<std::string>& uniqueIndices,
             Option option = Option::SYNC,
-            std::optional<uint64_t> globalVersion = std::nullopt);
+            std::optional<uint64_t> globalVersion = std::nullopt,
+            SyncSessionIdentity* identity = nullptr);
 
         /// @brief One checksum declaration inside a session.
         struct ChecksumEntry
@@ -318,8 +320,9 @@ class AgentSyncProtocol : public IAgentSyncProtocol
 
         /// @brief Serializes a whole session as one FullSession message.
         /// @param content What the session carries.
+        /// @param identity Receives the agentid and cluster_name of its Start.
         /// @return The serialized message, or an empty vector on failure.
-        std::vector<uint8_t> buildFullSessionMessage(const SessionContent& content);
+        std::vector<uint8_t> buildFullSessionMessage(const SessionContent& content, SyncSessionIdentity& identity);
 
         /// @brief Defines the possible phases of a synchronization process.
         enum class SyncPhase

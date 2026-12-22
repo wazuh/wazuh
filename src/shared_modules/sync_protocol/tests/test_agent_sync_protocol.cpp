@@ -1637,6 +1637,7 @@ TEST_F(AgentSyncProtocolTest, StartCarriesTheCanonicalAgentId)
         agent_metadata_t metadata = {};
         strncpy(metadata.agent_id, stored.c_str(), sizeof(metadata.agent_id) - 1);
         strncpy(metadata.agent_name, "test-agent", sizeof(metadata.agent_name) - 1);
+        strncpy(metadata.cluster_name, "wazuh", sizeof(metadata.cluster_name) - 1);
         char* groups[] = {const_cast<char*>("group1")};
         metadata.groups = groups;
         metadata.groups_count = 1;
@@ -1671,6 +1672,9 @@ TEST_F(AgentSyncProtocolTest, StartCarriesTheCanonicalAgentId)
         ASSERT_NE(fullSession->start(), nullptr);
         ASSERT_NE(fullSession->start()->agentid(), nullptr);
         EXPECT_EQ(fullSession->start()->agentid()->str(), claimed) << "client.keys id '" << stored << "'";
+        // The session goes to agentd tagged with the same identity its Start carries.
+        EXPECT_EQ(mockSyncTransport->lastIdentity().agentId, claimed);
+        EXPECT_EQ(mockSyncTransport->lastIdentity().clusterName, "wazuh");
     }
 }
 

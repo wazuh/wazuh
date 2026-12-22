@@ -25,6 +25,7 @@ struct SignedHeaders
     std::string protocolVersion;
     std::string authorization;
     std::string instance; ///< Empty when the signer has none; then the header is not sent.
+    std::string agentId;  ///< The canonical id the token names (not a header).
 };
 
 /// Mints the credential of one attempt. The token binds the agent's identity

@@ -96,9 +96,9 @@ namespace
                 return ModuleConfig::fromC(config);
             }
 
-            bool submit(const std::string& id, const std::string& body)
+            bool submit(const std::string& id, const std::string& body, const SyncSessionIdentity& identity = {})
             {
-                return m_stream.submit(id, reinterpret_cast<const uint8_t*>(body.data()), body.size());
+                return m_stream.submit(id, reinterpret_cast<const uint8_t*>(body.data()), body.size(), identity);
             }
 
             ConfigKeyProvider m_keyProvider {"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"};
@@ -279,7 +279,7 @@ TEST_F(StatefulStreamTest, SessionQueuedBeforeAnIdChangeIsNotSent)
     const std::string path = ::testing::TempDir() + "hc_stateful_old_id.tmp";
     EXPECT_CALL(m_spoolFactory, spool(_, _)).WillOnce(Return(ByMove(makeSpoolAt(path, "body"))));
     m_authGate.reportAuthFailure();
-    ASSERT_TRUE(submit("sess-old", "body"));
+    ASSERT_TRUE(submit("sess-old", "body", {"001", ""}));
 
     m_signer.setAgentId("002");
     m_authGate.release();
@@ -291,15 +291,26 @@ TEST_F(StatefulStreamTest, SessionQueuedBeforeAnIdChangeIsNotSent)
     EXPECT_FALSE(fileExists(path));
 }
 
-TEST_F(StatefulStreamTest, AdoptedSessionQueuedBeforeAnIdChangeIsNotSent)
+// The module built it before the id changed and handed it over after: its Start still names 001.
+TEST_F(StatefulStreamTest, SessionBuiltBeforeAnIdChangeAndHandedOverAfterIsNotSent)
+{
+    m_signer.setAgentId("002");
+
+    expectNoSend();
+    EXPECT_CALL(m_sink, onSyncResponse("sess-late", 0, ""));
+    ASSERT_TRUE(submit("sess-late", "body", {"001", ""}));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+}
+
+TEST_F(StatefulStreamTest, AdoptedSessionBuiltBeforeAnIdChangeIsNotSent)
 {
     const std::string path = ::testing::TempDir() + "hc_intake_old_id.bin";
     {
         std::ofstream file {path, std::ios::binary};
         file << "body";
     }
-    ASSERT_TRUE(m_stream.submitFile("intake-old", path, 4));
     m_signer.setAgentId("002");
+    ASSERT_TRUE(m_stream.submitFile("intake-old", path, 4, {"001", ""}));
 
     expectNoSend();
     EXPECT_CALL(m_sink, onSyncResponse("intake-old", 0, ""));
@@ -308,25 +319,45 @@ TEST_F(StatefulStreamTest, AdoptedSessionQueuedBeforeAnIdChangeIsNotSent)
     EXPECT_FALSE(fileExists(path));
 }
 
-TEST_F(StatefulStreamTest, SessionQueuedAfterAnIdChangeIsSent)
+TEST_F(StatefulStreamTest, SessionBuiltForTheCurrentIdIsSent)
 {
     m_signer.setAgentId("002");
     EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
     EXPECT_CALL(m_sink, onSyncResponse("sess-new", 200, "{}"));
 
-    ASSERT_TRUE(submit("sess-new", "body"));
+    ASSERT_TRUE(submit("sess-new", "body", {"002", ""}));
     EXPECT_TRUE(m_stream.step(m_waiter));
 }
 
 TEST_F(StatefulStreamTest, SessionIsSentWhenReenrollmentKeepsTheId)
 {
     m_authGate.reportAuthFailure();
-    ASSERT_TRUE(submit("sess-same", "body"));
+    ASSERT_TRUE(submit("sess-same", "body", {"001", ""}));
     m_signer.setAgentId("001");
     m_authGate.release();
 
     EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
     EXPECT_CALL(m_sink, onSyncResponse("sess-same", 200, "{}"));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+}
+
+TEST_F(StatefulStreamTest, OtherSpellingsOfTheSameIdAreSent)
+{
+    EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    EXPECT_CALL(m_sink, onSyncResponse("sess-spelling", 200, "{}"));
+
+    ASSERT_TRUE(submit("sess-spelling", "body", {"1", ""}));
+    EXPECT_TRUE(m_stream.step(m_waiter));
+}
+
+TEST_F(StatefulStreamTest, SessionWithoutAnIdentityIsSent)
+{
+    m_signer.setAgentId("002");
+    m_cluster.set("wazuh");
+    EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    EXPECT_CALL(m_sink, onSyncResponse("sess-plain", 200, "{}"));
+
+    ASSERT_TRUE(submit("sess-plain", "body"));
     EXPECT_TRUE(m_stream.step(m_waiter));
 }
 
@@ -342,17 +373,16 @@ TEST_F(StatefulStreamTest, RetryStopsWhenTheIdChangesBetweenAttempts)
     EXPECT_CALL(m_sink, onSyncResponse("sess-retry-id", 0, ""));
     m_waiter.script({true});
 
-    ASSERT_TRUE(submit("sess-retry-id", "body"));
+    ASSERT_TRUE(submit("sess-retry-id", "body", {"001", ""}));
     EXPECT_TRUE(m_stream.step(m_waiter));
 }
 
-TEST_F(StatefulStreamTest, SessionQueuedBeforeAClusterRenameIsNotSent)
+TEST_F(StatefulStreamTest, SessionBuiltForAPreviousClusterNameIsNotSent)
 {
     const std::string path = ::testing::TempDir() + "hc_stateful_old_cluster.tmp";
     EXPECT_CALL(m_spoolFactory, spool(_, _)).WillOnce(Return(ByMove(makeSpoolAt(path, "body"))));
-    m_cluster.set("wazuh");
-    ASSERT_TRUE(submit("sess-old-cluster", "body"));
     m_cluster.set("wazuh2");
+    ASSERT_TRUE(submit("sess-old-cluster", "body", {"001", "wazuh"}));
 
     expectNoSend();
     EXPECT_CALL(m_sink, onSyncResponse("sess-old-cluster", 0, ""));
@@ -364,7 +394,7 @@ TEST_F(StatefulStreamTest, SessionQueuedBeforeAClusterRenameIsNotSent)
 TEST_F(StatefulStreamTest, SessionIsSentWhenTheClusterKeepsItsName)
 {
     m_cluster.set("wazuh");
-    ASSERT_TRUE(submit("sess-same-cluster", "body"));
+    ASSERT_TRUE(submit("sess-same-cluster", "body", {"001", "wazuh"}));
     m_cluster.set("wazuh");
 
     EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
@@ -372,9 +402,9 @@ TEST_F(StatefulStreamTest, SessionIsSentWhenTheClusterKeepsItsName)
     EXPECT_TRUE(m_stream.step(m_waiter));
 }
 
-TEST_F(StatefulStreamTest, SessionQueuedBeforeTheClusterIsKnownIsSent)
+TEST_F(StatefulStreamTest, SessionBuiltBeforeTheClusterIsKnownIsSent)
 {
-    ASSERT_TRUE(submit("sess-no-cluster", "body"));
+    ASSERT_TRUE(submit("sess-no-cluster", "body", {"001", ""}));
     m_cluster.set("wazuh");
 
     EXPECT_CALL(m_performer, perform(_)).WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
@@ -395,7 +425,7 @@ TEST_F(StatefulStreamTest, RetryStopsWhenTheClusterIsRenamedBetweenAttempts)
     EXPECT_CALL(m_sink, onSyncResponse("sess-retry-cluster", 0, ""));
     m_waiter.script({true});
 
-    ASSERT_TRUE(submit("sess-retry-cluster", "body"));
+    ASSERT_TRUE(submit("sess-retry-cluster", "body", {"001", "wazuh"}));
     EXPECT_TRUE(m_stream.step(m_waiter));
 }
 

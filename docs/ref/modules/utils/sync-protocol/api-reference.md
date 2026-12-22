@@ -673,8 +673,11 @@ Where `modules_log_level_t` is defined in `logging_helper.h`.
 #### Session Sender Function (Windows in-process transport)
 
 ```c
-typedef bool (*asp_sync_session_sender_fn)(const char* session_id, const uint8_t* buffer, size_t length);
+typedef bool (*asp_sync_session_sender_fn)(const char* session_id, const char* agent_id, const char* cluster_name,
+                                           const uint8_t* buffer, size_t length);
 ```
+
+`agent_id` and `cluster_name` are the ones the session's `Start` carries; `https_client` drops the session instead of sending it if the agent's ID or cluster name changed since.
 
 Registered via `asp_set_session_sender()` — see above.
 
@@ -687,11 +690,12 @@ class ISyncSessionTransport
 {
 public:
     virtual bool checkStatus() = 0;
-    virtual bool sendSession(uint64_t session, const std::vector<uint8_t>& message) = 0;
+    virtual bool sendSession(uint64_t session, const std::vector<uint8_t>& message,
+                             const SyncSessionIdentity& identity) = 0;
 };
 ```
 
-`SyncSocketTransport` is the real implementation: it streams one whole `FullSession` message over the agent's local `queue-sync` `AF_UNIX` STREAM socket (`queue/sockets/queue-sync`), which `agentd`'s HTTPS-client intake binds. Each session is one frame (`sync_session_wire.hpp`): the magic `WZSY`, a 4-byte little-endian id length, the id `<module>-<session>` (at most 256 characters from `[0-9A-Za-z._-]`), an 8-byte little-endian body length (at most 512 MiB) and the body; the intake answers one status byte, `1` (queued for `/stateful`) or `0` (refused, still the module's to retry). Socket reads and writes time out after 60 s. `sendSession()` reports whether the **agent** took the session, not whether the **manager** accepted it — the manager's verdict arrives asynchronously over the HTTPS response and is routed back through `parseResponseBuffer()`, which hands the status code to the private `applyHttpResult(int httpCode, std::string_view body, uint64_t expectedSession)`.
+`SyncSocketTransport` is the real implementation: it streams one whole `FullSession` message over the agent's local `queue-sync` `AF_UNIX` STREAM socket (`queue/sockets/queue-sync`), which `agentd`'s HTTPS-client intake binds. Each session is one frame (`sync_session_wire.hpp`): the magic `WZSY`, a 4-byte little-endian id length, the id `<module>-<session>` (at most 256 characters from `[0-9A-Za-z._-]`), the agent ID and the cluster name the `Start` carries (each a 4-byte little-endian length, at most 256, and the bytes), an 8-byte little-endian body length (at most 512 MiB) and the body; the intake answers one status byte, `1` (queued for `/stateful`) or `0` (refused, still the module's to retry). Socket reads and writes time out after 60 s. `sendSession()` reports whether the **agent** took the session, not whether the **manager** accepted it: the manager's verdict arrives asynchronously over the HTTPS response and is routed back through `parseResponseBuffer()`, which hands the status code to the private `applyHttpResult(int httpCode, std::string_view body, uint64_t expectedSession)`.
 
 `MQ_Functions`/`mq_start_fn`/`mq_send_binary_fn` are still declared in `agent_sync_protocol_c_interface_types.h` for ABI reasons but are not used by any current code path — the message-queue-based transport they described predates `SyncSocketTransport`/`FullSession`.
 

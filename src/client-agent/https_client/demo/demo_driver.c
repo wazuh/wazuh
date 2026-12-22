@@ -425,7 +425,7 @@ int main(int argc, char **argv)
     unsigned char session[4096];
     memcpy(session, "FULLSESSION:syscollector:", 25);
     memset(session + 25, 'D', sizeof session - 25);
-    hc_submit_sync_session(handle, "demo-sess-1", session, sizeof session);
+    hc_submit_sync_session(handle, "demo-sess-1", NULL, NULL, session, sizeof session);
 
     unsigned char *fim_session = NULL;
     size_t fim_len = 0;
@@ -443,7 +443,7 @@ int main(int argc, char **argv)
                "%.2f MB, checksum 0x%08x ==\n", entries, fim_len / (1024.0 * 1024.0),
                additive_checksum(fim_session, fim_len));
         fflush(stdout);
-        if (!hc_send_sync_session(sync_socket, "fim-full-sync-1", fim_session, fim_len))
+        if (!hc_send_sync_session(sync_socket, "fim-full-sync-1", NULL, NULL, fim_session, fim_len))
         {
             printf("   (!) failed to stream the session to %s\n", sync_socket);
         }
@@ -502,7 +502,7 @@ int main(int argc, char **argv)
                 printf("== periodic FIM full re-sync (%s, %.2f MB) ==\n", sid,
                        fim_len / (1024.0 * 1024.0));
                 fflush(stdout);
-                hc_send_sync_session(sync_socket, sid, fim_session, fim_len);
+                hc_send_sync_session(sync_socket, sid, NULL, NULL, fim_session, fim_len);
             }
             nap(2000);
         }

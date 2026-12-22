@@ -52,10 +52,13 @@ bool hc_submit_event(void *handle, const uint8_t *frame, size_t length)
     return false;
 }
 
-bool hc_submit_sync_session(void *handle, const char *session_id, const uint8_t *buffer, size_t length)
+bool hc_submit_sync_session(void *handle, const char *session_id, const char *agent_id, const char *cluster_name,
+                            const uint8_t *buffer, size_t length)
 {
     (void)handle;
     (void)session_id;
+    (void)agent_id;
+    (void)cluster_name;
     (void)buffer;
     (void)length;
     return false;
