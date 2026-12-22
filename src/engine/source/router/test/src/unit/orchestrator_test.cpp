@@ -714,6 +714,14 @@ TEST_F(OrchestratorTest, entryPostNameEmptyFailure)
     EXPECT_TRUE(m_orchestrator->postTestEntry(test::EntryPost {"", G_NAMESPACE_ID, 0}).has_value());
 }
 
+TEST_F(OrchestratorTest, entryPostNameOutsideGrammarFailure)
+{
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).Times(0);
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+
+    EXPECT_TRUE(m_orchestrator->postTestEntry(test::EntryPost {"qa5r sp", G_NAMESPACE_ID, 0}).has_value());
+}
+
 TEST_F(OrchestratorTest, entryPostAddEntryFailure)
 {
     m_orchestrator->expectPostEntryAddEntryFailure();
@@ -857,6 +865,14 @@ TEST_F(OrchestratorTest, entryPostPolicyNameEmptyFailureRouter)
 TEST_F(OrchestratorTest, entryPostNameEmptyFailureRouter)
 {
     EXPECT_TRUE(m_orchestrator->postEntry(prod::EntryPost {"", G_NAMESPACE_ID, 10}).has_value());
+}
+
+TEST_F(OrchestratorTest, entryPostNameOutsideGrammarFailureRouter)
+{
+    m_orchestrator->forEachWorkerMock([](auto worker) { EXPECT_CALL(*worker, get()).Times(0); });
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+
+    EXPECT_TRUE(m_orchestrator->postEntry(prod::EntryPost {"qa5r/", G_NAMESPACE_ID, 10}).has_value());
 }
 
 TEST_F(OrchestratorTest, entryPostPriorityEqualZeroFailureRouter)
@@ -1217,6 +1233,28 @@ TEST_F(OrchestratorTest, renameTestEntryToEmpty)
     EXPECT_TRUE(m_orchestrator->renameTestEntry("oldName", "").has_value());
 }
 
+TEST_F(OrchestratorTest, renameTestEntryToOutsideGrammar)
+{
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).Times(0);
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+
+    EXPECT_TRUE(m_orchestrator->renameTestEntry("oldName", "new name").has_value());
+}
+
+TEST_F(OrchestratorTest, renameTestEntryFromOutsideGrammarIsLookedUp)
+{
+    auto testerMock = std::make_shared<MockTester>();
+    auto itesterMock = std::static_pointer_cast<router::ITester>(testerMock);
+
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).WillRepeatedly(testing::Return(itesterMock));
+    EXPECT_CALL(*testerMock, renameEntry("old name", "newName")).WillOnce(testing::Return(std::nullopt));
+    EXPECT_CALL(*testerMock, getEntries()).WillOnce(testing::Return(std::list<test::Entry> {}));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_))
+        .WillOnce(::testing::Return(store::mocks::storeOk()));
+
+    EXPECT_FALSE(m_orchestrator->renameTestEntry("old name", "newName").has_value());
+}
+
 TEST_F(OrchestratorTest, renameTestEntryWorkerFails)
 {
     auto testerMock = std::make_shared<MockTester>();
@@ -1264,6 +1302,14 @@ TEST_F(OrchestratorTest, replaceTestEntryFromEmpty)
 TEST_F(OrchestratorTest, replaceTestEntryToEmpty)
 {
     EXPECT_TRUE(base::isError(m_orchestrator->replaceTestEntry("tmp", "")));
+}
+
+TEST_F(OrchestratorTest, replaceTestEntryToOutsideGrammar)
+{
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).Times(0);
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+
+    EXPECT_TRUE(base::isError(m_orchestrator->replaceTestEntry("tmp", "fin.al")));
 }
 
 TEST_F(OrchestratorTest, replaceTestEntrySameName)
