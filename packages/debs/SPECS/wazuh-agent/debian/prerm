@@ -6,10 +6,34 @@ set -e
 DIR="/var/ossec"
 WAZUH_TMP_DIR="${DIR}/packages_files/agent_config_files"
 
+# Checksums dpkg recorded for the files of the installed wazuh-agent, if any.
+MD5SUMS=$(dpkg-query --control-path wazuh-agent md5sums 2> /dev/null || true)
+[ -n "${MD5SUMS}" ] || MD5SUMS=/var/lib/dpkg/info/wazuh-agent.md5sums
+
+# is_shipped_file FILE: true when FILE, a regular file, holds what the installed package shipped
+# there. etc/ is writable by the wazuh group: timeout keeps a FIFO swapped in from blocking dpkg.
+is_shipped_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -f "${MD5SUMS}" ] || return 1
+    SHIPPED_SUM=$(awk -v p="${1#/}" '$2 == p { print $1; exit }' "${MD5SUMS}")
+    [ -n "${SHIPPED_SUM}" ] && [ "$(timeout 5 md5sum -- "$1" 2> /dev/null | cut -d' ' -f1)" = "${SHIPPED_SUM}" ]
+}
+
+# A postinst that failed before restoring the configuration leaves the package placeholders in etc/
+# and the real files in ${WAZUH_TMP_DIR}. An upgrade run over it keeps them for its preinst and
+# postinst; otherwise ${WAZUH_TMP_DIR} holds nothing of use and is emptied.
+KEEP_TMP_DIR=""
+if [ "$1" = "upgrade" ]; then
+    for CONF_FILE in client.keys local_internal_options.conf ossec.conf; do
+        if [ -f ${WAZUH_TMP_DIR}/${CONF_FILE} ] && is_shipped_file ${DIR}/etc/${CONF_FILE}; then
+            KEEP_TMP_DIR="yes"
+        fi
+    done
+fi
+
 # environment configuration
 if [ ! -d ${WAZUH_TMP_DIR} ]; then
     mkdir -p ${WAZUH_TMP_DIR}
-else
+elif [ -z "${KEEP_TMP_DIR}" ]; then
     rm -rf ${WAZUH_TMP_DIR}
     mkdir -p ${WAZUH_TMP_DIR}
 fi

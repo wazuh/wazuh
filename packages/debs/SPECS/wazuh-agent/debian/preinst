@@ -19,6 +19,18 @@ in_dir() {
     (cd -P -- "$1" 2> /dev/null && [ "$(pwd -P)" = "${REAL_DIR}${1#"${DIR}"}" ] && shift && "$@")
 }
 
+# Checksums dpkg recorded for the files of the installed wazuh-agent, if any.
+MD5SUMS=$(dpkg-query --control-path wazuh-agent md5sums 2> /dev/null || true)
+[ -n "${MD5SUMS}" ] || MD5SUMS=/var/lib/dpkg/info/wazuh-agent.md5sums
+
+# is_shipped_file FILE PATH: true when FILE, a regular file, holds what the installed package shipped
+# at PATH: the placeholder an unpack leaves in etc/ until postinst restores the real file.
+is_shipped_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -f "${MD5SUMS}" ] || return 1
+    SHIPPED_SUM=$(awk -v p="${2#/}" '$2 == p { print $1; exit }' "${MD5SUMS}")
+    [ -n "${SHIPPED_SUM}" ] && [ "$(md5sum < "$1" | cut -d' ' -f1)" = "${SHIPPED_SUM}" ]
+}
+
 # Copies the working directory's entries (etc/shared/, through in_dir) to ${WAZUH_TMP_DIR}/group.
 backup_shared_files() {
     set -- ./*
@@ -144,9 +156,17 @@ EOF
         # Back up the configuration files postinst restores. etc/ is writable by the wazuh group: a
         # link there is not ours to back up, and cp would carry its target's content into the
         # restored file. -P keeps one swapped in after the check a link, which postinst skips.
+        # A package placeholder is not backed up: after an interrupted upgrade it would replace the
+        # copy the first run took, and after an interrupted install it would replace the file
+        # postinst generates. The copy is hashed, in ${WAZUH_TMP_DIR}, never the file in etc/.
         for CONF_FILE in client.keys local_internal_options.conf ossec.conf; do
             if [ -f ${DIR}/etc/${CONF_FILE} ] && [ ! -L ${DIR}/etc/${CONF_FILE} ]; then
-                cp -fpP ${DIR}/etc/${CONF_FILE} ${WAZUH_TMP_DIR}/${CONF_FILE}
+                cp -fpP ${DIR}/etc/${CONF_FILE} ${WAZUH_TMP_DIR}/${CONF_FILE}.new
+                if is_shipped_file ${WAZUH_TMP_DIR}/${CONF_FILE}.new ${DIR}/etc/${CONF_FILE}; then
+                    rm -f ${WAZUH_TMP_DIR}/${CONF_FILE}.new
+                else
+                    mv -fT ${WAZUH_TMP_DIR}/${CONF_FILE}.new ${WAZUH_TMP_DIR}/${CONF_FILE}
+                fi
             fi
         done
 
