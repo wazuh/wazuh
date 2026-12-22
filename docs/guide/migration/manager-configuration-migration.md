@@ -181,12 +181,15 @@ rejected and the manager will not start; there is no automatic migration.
 ```xml
 <remote>
   <legacy>
+    <enabled>yes</enabled>
     <port>1514</port>
     <protocol>tcp</protocol>
     <local_ip>0.0.0.0</local_ip>
   </legacy>
 </remote>
 ```
+
+The installer writes `<enabled>no</enabled>`; set it to `yes` only while 4.x agents connect to this manager.
 
 ### `<auth>` section
 
