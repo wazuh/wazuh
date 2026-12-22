@@ -472,6 +472,30 @@ void test_Test_Syscheck_registry_wildcards(void **state)
     // Initializes and frees a configuration on the stack, as for a shared configuration pushed by the manager
     assert_int_equal(Test_Syscheck("test_syscheck_registry_wildcards.conf"), 0);
 }
+
+void test_Read_Syscheck_Config_registry_empty_entries(void **state)
+{
+    (void) state;
+
+    expect_function_call_any(__wrap_pthread_rwlock_wrlock);
+    expect_function_call_any(__wrap_pthread_rwlock_unlock);
+
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+
+    // Empty entries and entries made only of spaces: four in the first tag, one in each of the other two
+    expect_string_count(__wrap__mdebug2, formatted_msg, FIM_EMPTY_REGISTRY_CONFIG, 6);
+
+    assert_int_equal(Read_Syscheck_Config("test_syscheck_registry_entries.conf"), 0);
+
+    // Only the two registry paths are kept, without their trailing spaces
+    assert_non_null(syscheck.registry);
+    assert_string_equal(syscheck.registry[0].entry, "HKEY_LOCAL_MACHINE\\Software\\First");
+    assert_int_equal(syscheck.registry[0].arch, ARCH_32BIT);
+    assert_string_equal(syscheck.registry[1].entry, "HKEY_LOCAL_MACHINE\\Software\\Second");
+    assert_int_equal(syscheck.registry[1].arch, ARCH_32BIT);
+    assert_null(syscheck.registry[2].entry);
+    assert_null(syscheck.registry_wildcards);
+}
 #endif
 
 void test_read_data_unit_short_values(void **state)
@@ -1127,6 +1151,7 @@ int main(void) {
 #ifdef TEST_WINAGENT
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_registry_wildcards, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Test_Syscheck_registry_wildcards, setup_read_config, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_registry_empty_entries, setup_read_config, restart_syscheck),
 #endif
         cmocka_unit_test(test_read_data_unit_short_values),
         cmocka_unit_test_setup_teardown(test_getSyscheckConfig, setup_read_config, restart_syscheck),
