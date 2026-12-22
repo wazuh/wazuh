@@ -4331,6 +4331,40 @@ static void test_fim_get_data_no_hashes(void **state) {
     assert_string_equal(fim_data->local_data->hash_sha256, "");
 }
 
+static int teardown_file_max_size(void **state) {
+    syscheck.file_max_size = 1024;
+    return teardown_local_data(state);
+}
+
+static void test_fim_get_data_no_size_limit(void **state) {
+    fim_data_t *fim_data = *state;
+    directory_t configuration = { .options = CHECK_SIZE | CHECK_PERM | CHECK_MTIME | CHECK_OWNER | CHECK_GROUP |
+                                             CHECK_MD5SUM | CHECK_SHA1SUM | CHECK_SHA256SUM };
+    struct stat statbuf = { .st_mode = S_IFREG | 00444,
+                            .st_size = 4096,
+                            .st_uid = 0,
+                            .st_gid = 0,
+                            .st_ino = 1234,
+                            .st_dev = 2345,
+                            .st_mtime = 3456 };
+
+    // syscheck.file_max_size = 0 disables the size limit: the file is hashed
+    syscheck.file_max_size = 0;
+
+    expect_get_data(strdup("user"), strdup("group"), "test", 0);
+    expect_OS_MD5_SHA1_SHA256_File_call("test",
+                                        "d41d8cd98f00b204e9800998ecf8427e",
+                                        "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+                                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                                        OS_BINARY,
+                                        0,
+                                        0);
+
+    fim_data->local_data = fim_get_data("test", &configuration, &statbuf);
+
+    assert_non_null(fim_data->local_data);
+}
+
 static void test_fim_get_data_hash_error(void **state) {
     fim_data_t *fim_data = *state;
     directory_t configuration = { .options = CHECK_MD5SUM | CHECK_SHA1SUM | CHECK_SHA256SUM | CHECK_MTIME |
@@ -5842,6 +5876,7 @@ int main(void) {
         /* fim_get_data */
         cmocka_unit_test_teardown(test_fim_get_data, teardown_local_data),
         cmocka_unit_test_teardown(test_fim_get_data_no_hashes, teardown_local_data),
+        cmocka_unit_test_teardown(test_fim_get_data_no_size_limit, teardown_file_max_size),
         cmocka_unit_test(test_fim_get_data_hash_error),
 #ifdef TEST_WINAGENT
         cmocka_unit_test(test_fim_get_data_fail_to_get_file_premissions),
