@@ -61,6 +61,7 @@
 | [#28522](https://github.com/wazuh/wazuh/issues/28522) | Fixed the "Microsoft network server" and "Named Pipes that can be accessed anonymously" checks of the Windows Server 2012 and 2016 SCA policies reading the SMB client or LSA key instead of `LanManServer\Parameters`, and the Internet Connection Sharing and Print Spooler checks of those policies expecting the values that turn the setting on. |
 | [#28580](https://github.com/wazuh/wazuh/issues/28580) | Fixed the printer RPC checks of the Windows 10, Server 2016, 2019 and 2022 SCA policies reading `Windows NT\Printers` instead of `Windows NT\Printers\RPC`, and expecting values that do not match the setting each check names. |
 | [#24247](https://github.com/wazuh/wazuh/issues/24247) | Fixed the "Ensure 'Join Microsoft MAPS' is set to 'Disabled'" check of the Windows Server 2022 SCA policy reporting hosts that joined MAPS as Passed, and the same check of the Windows 10, 11, Server 2012 R2, 2019 and 2022 policies reporting hosts with `SpynetReporting` set to `0` as Failed. |
+| [#24247](https://github.com/wazuh/wazuh/issues/24247) | Fixed the "Ensure 'Turn off Microsoft Defender AntiVirus' is set to 'Disabled'" check of the Windows Server 2012 and 2022 SCA policies reading a registry key that does not exist. |
 
 ## Prior versions
 
