@@ -234,9 +234,9 @@ def update_user(user_id: str = None, password: str = None, current_user: str = N
                 raise WazuhError(5011)
 
             with AuthenticationManager() as auth_manager:
-                current_user_id = auth_manager.get_user(current_user)['id']
+                caller = auth_manager.get_user(current_user)
 
-            if current_user_id > MAX_ID_RESERVED:
+            if not caller or caller['id'] > MAX_ID_RESERVED:
                 raise WazuhError(5011)
 
     result = AffectedItemsWazuhResult(all_msg='User was successfully updated',
