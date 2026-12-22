@@ -10,7 +10,50 @@
 namespace
 {
 inline constexpr std::string_view LOG_MODULE_NAME = "CM::Store::NS"; ///< Log module name for CMStoreNS
+
+std::string
+fileCollisionMessage(const std::string& name, cm::store::ResourceType type, const std::filesystem::path& path)
+{
+    return fmt::format("Resource name '{}' of type '{}' collides with an existing resource file '{}'",
+                       name,
+                       cm::store::resourceTypeToString(type),
+                       path.filename().string());
 }
+
+/**
+ * @brief Tell whether a file is in the way of writing a resource under that path
+ *
+ * A regular file holding the resource's own `/id` is not: it is what an interrupted rename of that resource leaves
+ * behind, and writing over it completes the rename. Anything else that exists there (another resource's file, an
+ * unreadable file, a link to an existing file, a directory) is. Existence follows links, as in createResource: a
+ * dangling link counts as absent, and the write goes through it.
+ */
+bool isFileOfAnotherResource(const std::filesystem::path& path, const std::string& uuid)
+{
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) && !ec)
+    {
+        return false;
+    }
+
+    std::error_code statusEc;
+    if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path, statusEc)) || statusEc)
+    {
+        return true;
+    }
+
+    try
+    {
+        std::string fileUUID;
+        const auto json = fileutils::readJsonFile(path);
+        return json.getString(fileUUID, cm::store::pathns::JSON_ID_PATH) != json::RetGet::Success || fileUUID != uuid;
+    }
+    catch (const std::exception&)
+    {
+        return true;
+    }
+}
+} // namespace
 
 namespace cm::store
 {
@@ -317,11 +360,7 @@ std::string CMStoreNS::createResource(const std::string& name, ResourceType type
     std::error_code ec;
     if (std::filesystem::exists(resourcePath, ec) || ec)
     {
-        throw std::runtime_error(
-            fmt::format("Resource name '{}' of type '{}' collides with an existing resource file '{}'",
-                        name,
-                        resourceTypeToString(type),
-                        resourcePath.filename().string()));
+        throw std::runtime_error(fileCollisionMessage(name, type, resourcePath));
     }
 
     // Store resource to disk
@@ -383,7 +422,7 @@ void CMStoreNS::updateResourceByName(const std::string& name, ResourceType type,
     flushCacheToDisk();
 }
 
-void CMStoreNS::updateResourceByUUID(const std::string& uuid, const json::Json& content)
+void CMStoreNS::updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content)
 {
     // Get the UUID from content (Throws if missing/invalid)
     std::string contentUUID;
@@ -401,20 +440,120 @@ void CMStoreNS::updateResourceByUUID(const std::string& uuid, const json::Json& 
 
     std::unique_lock lock(m_mutex); // Acquire write cache and file lock
     // Resolve name-type from UUID
-    auto [name, type] = resolveNameFromUUIDUnlocked(uuid);
-    // Generate the file path
-    auto resourcePath = getResourcePaths(name, type);
-    // Store updated resource to disk
-    auto error = fileutils::upsertFile(resourcePath, content.str());
-    if (error.has_value())
+    const auto [oldName, type] = resolveNameFromUUIDUnlocked(uuid);
+    const auto oldPath = getResourcePaths(oldName, type);
+
+    const auto writeResource = [&content, type = type](const std::filesystem::path& path)
     {
-        throw std::runtime_error(fmt::format("Failed to update resource file '{}' of type '{}': {}",
-                                             resourcePath.string(),
-                                             resourceTypeToString(type),
-                                             error.value()));
+        auto error = fileutils::upsertFile(path, content.str());
+        if (error.has_value())
+        {
+            throw std::runtime_error(fmt::format("Failed to update resource file '{}' of type '{}': {}",
+                                                 path.string(),
+                                                 resourceTypeToString(type),
+                                                 error.value()));
+        }
+    };
+
+    if (name == oldName)
+    {
+        writeResource(oldPath);
+        flushCacheToDisk();
+        return;
     }
 
-    flushCacheToDisk();
+    // The name of an asset is part of its identity and of the references to it
+    if (type != ResourceType::INTEGRATION && type != ResourceType::KVDB)
+    {
+        throw std::runtime_error(fmt::format("Resource of type '{}' cannot be renamed", resourceTypeToString(type)));
+    }
+
+    // Generate the new file path, will throw if the new name is invalid
+    const auto newPath = getResourcePaths(name, type);
+    if (m_cache.existsNameType(name, type))
+    {
+        throw std::runtime_error(
+            fmt::format("Resource with name '{}' and type '{}' already exists", name, resourceTypeToString(type)));
+    }
+
+    // '/' is folded to '_' in file names, so the new name may map to the resource's own file
+    const bool samePath = newPath == oldPath;
+    if (!samePath && isFileOfAnotherResource(newPath, uuid))
+    {
+        throw std::runtime_error(fileCollisionMessage(name, type, newPath));
+    }
+
+    // Removes the new file unless it is also the old one, the resource's only copy
+    const auto discardNewFile = [&]()
+    {
+        if (samePath)
+        {
+            return;
+        }
+        if (auto error = fileutils::deleteFile(newPath); error.has_value())
+        {
+            LOG_WARNING(
+                "[{}] Failed to remove '{}' after a failed rename: {}", LOG_MODULE_NAME, newPath.string(), *error);
+        }
+    };
+    const auto setCachedName = [this, &uuid, type = type](const std::string& cachedName)
+    {
+        m_cache.removeEntryByUUID(uuid);
+        m_cache.addEntry(uuid, cachedName, type);
+    };
+
+    try
+    {
+        writeResource(newPath);
+    }
+    catch (const std::exception&)
+    {
+        discardNewFile();
+        throw;
+    }
+
+    // The index on disk names the new file before the old one goes, so a crash leaves the resource readable
+    setCachedName(name);
+    try
+    {
+        flushCacheToDisk();
+    }
+    catch (const std::exception&)
+    {
+        setCachedName(oldName);
+        discardNewFile();
+        throw;
+    }
+
+    if (!samePath)
+    {
+        if (auto error = fileutils::deleteFile(oldPath); error.has_value())
+        {
+            const auto message = fmt::format("Failed to rename resource '{}' of type '{}' to '{}': {}",
+                                             oldName,
+                                             resourceTypeToString(type),
+                                             name,
+                                             *error);
+            setCachedName(oldName);
+            try
+            {
+                flushCacheToDisk();
+            }
+            catch (const std::exception& e)
+            {
+                // The index on disk already names the new file: keep the rename, the old file stays behind
+                setCachedName(name);
+                LOG_ERROR(
+                    "[{}] Could not undo the rename of '{}' to '{}': {}", LOG_MODULE_NAME, oldName, name, e.what());
+                throw std::runtime_error(message);
+            }
+            discardNewFile();
+            throw std::runtime_error(message);
+        }
+    }
+
+    LOG_DEBUG(
+        "[{}] Renamed resource '{}' of type '{}' to '{}'", LOG_MODULE_NAME, oldName, resourceTypeToString(type), name);
 }
 
 void CMStoreNS::deleteResourceByName(const std::string& name, ResourceType type)
