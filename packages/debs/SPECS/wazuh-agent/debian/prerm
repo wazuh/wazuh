@@ -20,9 +20,10 @@ is_shipped_file() {
 
 # A postinst that failed before restoring the configuration leaves the package placeholders in etc/
 # and the real files in ${WAZUH_TMP_DIR}. An upgrade run over it keeps them for its preinst and
-# postinst; otherwise ${WAZUH_TMP_DIR} holds nothing of use and is emptied.
+# postinst, also as failed-upgrade (dpkg goes on with the upgrade after the old prerm failed);
+# otherwise ${WAZUH_TMP_DIR} holds nothing of use and is emptied.
 KEEP_TMP_DIR=""
-if [ "$1" = "upgrade" ]; then
+if [ "$1" = "upgrade" ] || [ "$1" = "failed-upgrade" ]; then
     for CONF_FILE in client.keys local_internal_options.conf ossec.conf; do
         if [ -f ${WAZUH_TMP_DIR}/${CONF_FILE} ] && is_shipped_file ${DIR}/etc/${CONF_FILE}; then
             KEEP_TMP_DIR="yes"
