@@ -4331,6 +4331,95 @@ static void test_fim_get_data_no_hashes(void **state) {
     assert_string_equal(fim_data->local_data->hash_sha256, "");
 }
 
+static void test_fim_get_data_empty_file(void **state) {
+    fim_data_t *fim_data = *state;
+    directory_t configuration = { .options = CHECK_SIZE | CHECK_PERM | CHECK_MTIME | CHECK_OWNER | CHECK_GROUP |
+                                             CHECK_MD5SUM | CHECK_SHA1SUM | CHECK_SHA256SUM };
+    struct stat statbuf = { .st_mode = S_IFREG | 00444,
+                            .st_size = 0,
+                            .st_uid = 0,
+                            .st_gid = 0,
+                            .st_ino = 1234,
+                            .st_dev = 2345,
+                            .st_mtime = 3456 };
+
+    // An empty file is not read: its hashes are the hashes of no data
+    expect_get_data(strdup("user"), strdup("group"), "test", 0);
+    fim_data->local_data = fim_get_data("test", &configuration, &statbuf);
+
+    assert_string_equal(fim_data->local_data->hash_md5, "d41d8cd98f00b204e9800998ecf8427e");
+    assert_string_equal(fim_data->local_data->hash_sha1, "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    assert_string_equal(fim_data->local_data->hash_sha256, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+}
+
+static void test_fim_get_data_file_over_size_limit(void **state) {
+    fim_data_t *fim_data = *state;
+    directory_t configuration = { .options = CHECK_SIZE | CHECK_PERM | CHECK_MTIME | CHECK_OWNER | CHECK_GROUP |
+                                             CHECK_MD5SUM | CHECK_SHA1SUM | CHECK_SHA256SUM };
+    struct stat statbuf = { .st_mode = S_IFREG | 00444,
+                            .st_size = 2048,
+                            .st_uid = 0,
+                            .st_gid = 0,
+                            .st_ino = 1234,
+                            .st_dev = 2345,
+                            .st_mtime = 3456 };
+
+    // Larger than syscheck.file_max_size: not hashed, so no hash is stored
+    expect_get_data(strdup("user"), strdup("group"), "test", 0);
+    fim_data->local_data = fim_get_data("test", &configuration, &statbuf);
+
+    assert_int_equal(fim_data->local_data->size, 2048);
+    assert_string_equal(fim_data->local_data->hash_md5, "");
+    assert_string_equal(fim_data->local_data->hash_sha1, "");
+    assert_string_equal(fim_data->local_data->hash_sha256, "");
+}
+
+static void test_fim_get_data_file_at_size_limit(void **state) {
+    fim_data_t *fim_data = *state;
+    directory_t configuration = { .options = CHECK_SIZE | CHECK_PERM | CHECK_MTIME | CHECK_OWNER | CHECK_GROUP |
+                                             CHECK_MD5SUM | CHECK_SHA1SUM | CHECK_SHA256SUM };
+    struct stat statbuf = { .st_mode = S_IFREG | 00444,
+                            .st_size = 1024,
+                            .st_uid = 0,
+                            .st_gid = 0,
+                            .st_ino = 1234,
+                            .st_dev = 2345,
+                            .st_mtime = 3456 };
+
+    // Exactly syscheck.file_max_size: not hashed, so no hash is stored
+    expect_get_data(strdup("user"), strdup("group"), "test", 0);
+    fim_data->local_data = fim_get_data("test", &configuration, &statbuf);
+
+    assert_string_equal(fim_data->local_data->hash_md5, "");
+    assert_string_equal(fim_data->local_data->hash_sha1, "");
+    assert_string_equal(fim_data->local_data->hash_sha256, "");
+}
+
+#ifndef TEST_WINAGENT
+static void test_fim_get_data_symlink(void **state) {
+    fim_data_t *fim_data = *state;
+    directory_t configuration = { .options = CHECK_SIZE | CHECK_PERM | CHECK_MTIME | CHECK_OWNER | CHECK_GROUP |
+                                             CHECK_MD5SUM | CHECK_SHA1SUM | CHECK_SHA256SUM };
+    struct stat statbuf = { .st_mode = S_IFLNK | 00777,
+                            .st_size = 21,
+                            .st_uid = 0,
+                            .st_gid = 0,
+                            .st_ino = 1234,
+                            .st_dev = 2345,
+                            .st_mtime = 3456 };
+
+    // A symbolic link is not hashed, so no hash is stored
+    expect_get_data(strdup("user"), strdup("group"), "test", 0);
+    fim_data->local_data = fim_get_data("test", &configuration, &statbuf);
+
+    assert_int_equal(fim_data->local_data->size, 21);
+    assert_string_equal(fim_data->local_data->permissions, "rwxrwxrwx");
+    assert_string_equal(fim_data->local_data->hash_md5, "");
+    assert_string_equal(fim_data->local_data->hash_sha1, "");
+    assert_string_equal(fim_data->local_data->hash_sha256, "");
+}
+#endif
+
 static void test_fim_get_data_hash_error(void **state) {
     fim_data_t *fim_data = *state;
     directory_t configuration = { .options = CHECK_MD5SUM | CHECK_SHA1SUM | CHECK_SHA256SUM | CHECK_MTIME |
@@ -5842,6 +5931,12 @@ int main(void) {
         /* fim_get_data */
         cmocka_unit_test_teardown(test_fim_get_data, teardown_local_data),
         cmocka_unit_test_teardown(test_fim_get_data_no_hashes, teardown_local_data),
+        cmocka_unit_test_teardown(test_fim_get_data_empty_file, teardown_local_data),
+        cmocka_unit_test_teardown(test_fim_get_data_file_over_size_limit, teardown_local_data),
+        cmocka_unit_test_teardown(test_fim_get_data_file_at_size_limit, teardown_local_data),
+#ifndef TEST_WINAGENT
+        cmocka_unit_test_teardown(test_fim_get_data_symlink, teardown_local_data),
+#endif
         cmocka_unit_test(test_fim_get_data_hash_error),
 #ifdef TEST_WINAGENT
         cmocka_unit_test(test_fim_get_data_fail_to_get_file_premissions),

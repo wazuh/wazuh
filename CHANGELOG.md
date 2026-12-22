@@ -52,6 +52,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#38924](https://github.com/wazuh/wazuh/issues/38924) | Fixed FIM storing the hashes of an empty file for symbolic links and for files over the hashing size limit (`syscheck.file_max_size`), which it never reads. Their hash fields are now empty, as when a hash check is disabled; after the upgrade the stored state of each such entry is updated once; with `notify_first_scan` enabled each is also reported as modified once, with the hash fields in `changed_fields`. |
 
 ## Prior versions
 
