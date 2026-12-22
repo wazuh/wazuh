@@ -44,6 +44,7 @@ namespace
         std::condition_variable cv;
         int count {0};
         std::string id;
+        SyncSessionIdentity identity;
         std::string path;
         uint64_t size {0};
     };
@@ -66,7 +67,7 @@ namespace
 
     bool sendBody(const std::string& sock, const std::string& id, const std::string& body)
     {
-        return sendSyncSession(sock, id, reinterpret_cast<const uint8_t*>(body.data()), body.size());
+        return sendSyncSession(sock, id, {"001", "wazuh"}, reinterpret_cast<const uint8_t*>(body.data()), body.size());
     }
 
     // Waits until the intake has delivered `n` sessions to the sink.
@@ -150,10 +151,12 @@ class SyncIntakeComponentTest : public ::testing::Test
     protected:
         SyncIntakeComponentTest()
             : m_intake(socketPath(), ::testing::TempDir(),
-                       [this](const std::string & id, const std::string & path, uint64_t size)
+                       [this](const std::string & id, const SyncSessionIdentity & identity,
+                              const std::string & path, uint64_t size)
         {
             std::lock_guard<std::mutex> lock(m_received.mutex);
             m_received.id = id;
+            m_received.identity = identity;
             m_received.path = path;
             m_received.size = size;
             m_received.count++;
@@ -184,6 +187,8 @@ TEST_F(SyncIntakeComponentTest, StreamsAMultiMegabyteSessionThroughTheSocket)
     ASSERT_TRUE(waitForCount(m_received, 1));
 
     EXPECT_EQ("big-1", m_received.id);
+    EXPECT_EQ("001", m_received.identity.agentId);
+    EXPECT_EQ("wazuh", m_received.identity.clusterName);
     EXPECT_EQ(3u * 1024 * 1024, m_received.size);
     EXPECT_EQ(body, readFile(m_received.path)); // The whole session landed on disk.
 
@@ -334,7 +339,7 @@ TEST_F(SyncIntakeComponentTest, StartTwiceIsSafeAndStopIsIdempotent)
 TEST(SyncIntakeSenderTest, SendToAMissingSocketFails)
 {
     const std::string body = "x";
-    EXPECT_FALSE(sendSyncSession("/tmp/hc_si_nonexistent.sock", "s",
+    EXPECT_FALSE(sendSyncSession("/tmp/hc_si_nonexistent.sock", "s", {},
                                  reinterpret_cast<const uint8_t*>(body.data()), body.size()));
 }
 
@@ -345,15 +350,15 @@ TEST(SyncIntakePathTest, APathTooLongForSunPathIsRefusedOnBothSides)
     // break the next start with EADDRINUSE. Both sides refuse instead.
     const std::string tooLong = "/tmp/" + std::string(120, 'p') + ".sock";
     SyncIntake intake {tooLong, ::testing::TempDir(),
-                       [](const std::string&, const std::string&, uint64_t)
+                       [](const std::string&, const SyncSessionIdentity&, const std::string&, uint64_t)
     {
         return true;
     }};
     EXPECT_FALSE(intake.start());
 
     const std::string body = "x";
-    EXPECT_FALSE(sendSyncSession(tooLong, "s", reinterpret_cast<const uint8_t*>(body.data()),
+    EXPECT_FALSE(sendSyncSession(tooLong, "s", {}, reinterpret_cast<const uint8_t*>(body.data()),
                                  body.size()));
-    EXPECT_FALSE(sendSyncSession("", "s", reinterpret_cast<const uint8_t*>(body.data()),
+    EXPECT_FALSE(sendSyncSession("", "s", {}, reinterpret_cast<const uint8_t*>(body.data()),
                                  body.size()));
 }

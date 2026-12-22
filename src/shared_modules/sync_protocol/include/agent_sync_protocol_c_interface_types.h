@@ -149,11 +149,17 @@ typedef void (*asp_logger_t)(modules_log_level_t level, const char* log);
 /// (SyncSocketTransport::frameSessionId()); the receiving side is expected to be https_client's
 /// own hc_submit_sync_session().
 /// @param session_id Null-terminated frame id.
+/// @param agent_id Null-terminated Start.agentid the session was built with.
+/// @param cluster_name Null-terminated Start.cluster_name the session was built with.
 /// @param buffer Serialized FullSession message bytes.
 /// @param length Length of buffer in bytes.
 /// @return true once the receiving client queued the session; false if it is not running, or
 ///         its queue is full.
-typedef bool (*asp_sync_session_sender_fn)(const char* session_id, const uint8_t* buffer, size_t length);
+typedef bool (*asp_sync_session_sender_fn)(const char* session_id,
+                                           const char* agent_id,
+                                           const char* cluster_name,
+                                           const uint8_t* buffer,
+                                           size_t length);
 
 /// @brief Struct containing function pointers for MQ operations.
 ///

@@ -2374,7 +2374,8 @@ static bool bridge_build_config(hc_config_t *config)
  * asp_set_session_sender() right after hc_start() succeeds below, deregistered before
  * hc_destroy() in w_https_client_stop() -- same lock discipline as
  * w_https_client_submit_event(), since both submit into the same running instance. */
-static bool bridge_submit_sync_session(const char *session_id, const uint8_t *buffer, size_t length)
+static bool bridge_submit_sync_session(const char *session_id, const char *agent_id, const char *cluster_name,
+                                       const uint8_t *buffer, size_t length)
 {
     if (session_id == NULL) {
         return false;
@@ -2385,7 +2386,7 @@ static bool bridge_submit_sync_session(const char *session_id, const uint8_t *bu
     w_mutex_lock(&g_https_client_lock);
 
     if (g_https_client != NULL && !g_https_client_stopping) {
-        ok = hc_submit_sync_session(g_https_client, session_id, buffer, length);
+        ok = hc_submit_sync_session(g_https_client, session_id, agent_id, cluster_name, buffer, length);
     }
 
     w_mutex_unlock(&g_https_client_lock);

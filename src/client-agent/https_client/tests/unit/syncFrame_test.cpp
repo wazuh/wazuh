@@ -61,14 +61,23 @@ namespace
     };
 
     std::string roundTrip(const std::string& id, const std::string& body, SyncFrameResult& result,
-                          uint64_t& sizeOut, std::string& idOut)
+                          uint64_t& sizeOut, std::string& idOut,
+                          const SyncSessionIdentity& identity = {"001", "wazuh"},
+                          SyncSessionIdentity* identityOut = nullptr)
     {
         MemPipe pipe;
-        EXPECT_TRUE(writeSyncSessionFrame(pipe.writer(), id,
+        EXPECT_TRUE(writeSyncSessionFrame(pipe.writer(), id, identity,
                                           reinterpret_cast<const uint8_t*>(body.data()), body.size()));
         const std::string path = ::testing::TempDir() + "hc_syncframe.tmp";
         std::FILE* out = std::fopen(path.c_str(), "wb");
-        result = readSyncSessionFrame(pipe.reader(), out, idOut, sizeOut);
+        SyncSessionIdentity read;
+        result = readSyncSessionFrame(pipe.reader(), out, idOut, read, sizeOut);
+
+        if (identityOut != nullptr)
+        {
+            *identityOut = read;
+        }
+
         std::fclose(out);
         std::ifstream in {path, std::ios::binary};
         std::string got {std::istreambuf_iterator<char> {in}, std::istreambuf_iterator<char> {}};
@@ -89,6 +98,38 @@ TEST(SyncFrameTest, RoundTripsASmallSession)
     EXPECT_EQ("sess-1", id);
     EXPECT_EQ(body.size(), size);
     EXPECT_EQ(body, got);
+}
+
+TEST(SyncFrameTest, RoundTripsTheIdentityTheStartWasBuiltWith)
+{
+    SyncFrameResult result {};
+    uint64_t size {0};
+    std::string id;
+    SyncSessionIdentity identity;
+
+    EXPECT_EQ("body", roundTrip("sess-1", "body", result, size, id, {"042", "cluster-b"}, &identity));
+    EXPECT_EQ(SyncFrameResult::Ok, result);
+    EXPECT_EQ("042", identity.agentId);
+    EXPECT_EQ("cluster-b", identity.clusterName);
+
+    EXPECT_EQ("body", roundTrip("sess-2", "body", result, size, id, {}, &identity));
+    EXPECT_EQ(SyncFrameResult::Ok, result);
+    EXPECT_TRUE(identity.agentId.empty());
+    EXPECT_TRUE(identity.clusterName.empty());
+}
+
+TEST(SyncFrameTest, AnOversizedIdentityFieldIsMalformed)
+{
+    SyncFrameResult result {};
+    uint64_t size {0};
+    std::string id;
+    const std::string tooLong(SYNC_IDENTITY_MAX_LENGTH + 1, '1');
+
+    roundTrip("sess-1", "body", result, size, id, {tooLong, "wazuh"});
+    EXPECT_EQ(SyncFrameResult::Malformed, result);
+
+    roundTrip("sess-1", "body", result, size, id, {"001", tooLong});
+    EXPECT_EQ(SyncFrameResult::Malformed, result);
 }
 
 TEST(SyncFrameTest, RoundTripsAMultiMegabyteSessionPastThe64kCap)
@@ -127,14 +168,15 @@ TEST(SyncFrameTest, TruncatedFrameIsDetected)
 {
     MemPipe pipe;
     const std::string body = "0123456789";
-    writeSyncSessionFrame(pipe.writer(), "sess", reinterpret_cast<const uint8_t*>(body.data()),
+    writeSyncSessionFrame(pipe.writer(), "sess", {"001", "wazuh"}, reinterpret_cast<const uint8_t*>(body.data()),
                           body.size());
     pipe.data.resize(pipe.data.size() - 4); // Chop the tail of the body.
 
     std::string id;
+    SyncSessionIdentity identity;
     uint64_t size {0};
     std::FILE* out = std::tmpfile();
-    EXPECT_EQ(SyncFrameResult::Truncated, readSyncSessionFrame(pipe.reader(), out, id, size));
+    EXPECT_EQ(SyncFrameResult::Truncated, readSyncSessionFrame(pipe.reader(), out, id, identity, size));
     std::fclose(out);
 }
 
@@ -144,9 +186,10 @@ TEST(SyncFrameTest, BadMagicIsMalformed)
     const std::string junk = "NOTAFRAMExxxxxxxxxxxxxxxx";
     pipe.data.assign(junk.begin(), junk.end());
     std::string id;
+    SyncSessionIdentity identity;
     uint64_t size {0};
     std::FILE* out = std::tmpfile();
-    EXPECT_EQ(SyncFrameResult::Malformed, readSyncSessionFrame(pipe.reader(), out, id, size));
+    EXPECT_EQ(SyncFrameResult::Malformed, readSyncSessionFrame(pipe.reader(), out, id, identity, size));
     std::fclose(out);
 }
 
@@ -154,13 +197,14 @@ TEST(SyncFrameTest, OversizedBodyLengthIsRejected)
 {
     MemPipe pipe;
     const std::string body = "x";
-    writeSyncSessionFrame(pipe.writer(), "s", reinterpret_cast<const uint8_t*>(body.data()),
+    writeSyncSessionFrame(pipe.writer(), "s", {"001", "wazuh"}, reinterpret_cast<const uint8_t*>(body.data()),
                           body.size());
     std::string id;
+    SyncSessionIdentity identity;
     uint64_t size {0};
     std::FILE* out = std::tmpfile();
     // Cap the body at 0 bytes: the 1-byte body exceeds it -> Malformed.
-    EXPECT_EQ(SyncFrameResult::Malformed, readSyncSessionFrame(pipe.reader(), out, id, size, 0));
+    EXPECT_EQ(SyncFrameResult::Malformed, readSyncSessionFrame(pipe.reader(), out, id, identity, size, 0));
     std::fclose(out);
 }
 
@@ -168,7 +212,7 @@ TEST(SyncFrameTest, WriteErrorIsReported)
 {
     const auto failingWrite = [](const void*, size_t) -> long { return -1; };
     const std::string body = "abc";
-    EXPECT_FALSE(writeSyncSessionFrame(failingWrite, "s",
+    EXPECT_FALSE(writeSyncSessionFrame(failingWrite, "s", {},
                                        reinterpret_cast<const uint8_t*>(body.data()), body.size()));
 }
 
@@ -178,9 +222,10 @@ TEST(SyncFrameTest, ZeroLengthIdIsMalformed)
     MemPipe pipe;
     pipe.data = {'W', 'Z', 'S', 'Y', 0, 0, 0, 0}; // magic + id_len(0)
     std::string id;
+    SyncSessionIdentity identity;
     uint64_t size {0};
     std::FILE* out = std::tmpfile();
-    EXPECT_EQ(SyncFrameResult::Malformed, readSyncSessionFrame(pipe.reader(), out, id, size));
+    EXPECT_EQ(SyncFrameResult::Malformed, readSyncSessionFrame(pipe.reader(), out, id, identity, size));
     std::fclose(out);
 }
 

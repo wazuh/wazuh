@@ -28,7 +28,7 @@ class LoopbackTransport final : public ISyncSessionTransport
             return true;
         }
 
-        bool sendSession(uint64_t session, const std::vector<uint8_t>&) override
+        bool sendSession(uint64_t session, const std::vector<uint8_t>&, const SyncSessionIdentity&) override
         {
             const std::string response = "HCRESULT:" + std::to_string(session) + ":200:";
             g_proto->parseResponseBuffer(reinterpret_cast<const uint8_t*>(response.data()), response.size());

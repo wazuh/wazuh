@@ -69,8 +69,10 @@ class HttpsClientFacade final
         void stop();
 
         bool submitEvent(const uint8_t* frame, size_t length);
-        bool submitSyncSession(const char* sessionId, const uint8_t* buffer, size_t length);
-        bool submitSyncSessionFile(const char* sessionId, const char* filePath, uint64_t size);
+        bool submitSyncSession(const char* sessionId, const SyncSessionIdentity& identity, const uint8_t* buffer,
+                               size_t length);
+        bool submitSyncSessionFile(const char* sessionId, const SyncSessionIdentity& identity, const char* filePath,
+                                   uint64_t size);
         void notifyNow();
         void setConfigHash(const char* configHash);
         bool setAgentIdentity(const char* agentId, const char* keyHex);

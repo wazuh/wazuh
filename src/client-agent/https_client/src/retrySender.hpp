@@ -13,6 +13,7 @@
 
 #include "authGate.hpp"
 #include "backoff.hpp"
+#include "clusterIdentity.hpp"
 #include "compressionGate.hpp"
 #include "iHttpPerformer.hpp"
 #include "iSigner.hpp"
@@ -74,7 +75,8 @@ class RetrySender final
                     CompressionGate* compressionGate = nullptr,
                     AuthGate* authGate = nullptr,
                     std::string serverEndpoint = {},
-                    std::chrono::milliseconds unknownAgentRetryBound = std::chrono::milliseconds {0});
+                    std::chrono::milliseconds unknownAgentRetryBound = std::chrono::milliseconds {0},
+                    const ClusterIdentity* cluster = nullptr);
 
         /// Drain: the best-effort single send on the stop path, which must never wait.
         enum class Mode : uint8_t { Normal, Drain };
@@ -123,6 +125,7 @@ class RetrySender final
         AuthGate* m_authGate;
         std::string m_serverEndpoint;
         std::chrono::milliseconds m_unknownAgentRetryBound;
+        const ClusterIdentity* m_cluster;
         const LogFn m_logFn {HTTPS_CLIENT_LOGTAG};
 };
 

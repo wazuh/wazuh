@@ -25,6 +25,10 @@
  *   magic      4 bytes  "WZSY"
  *   id_len     4 bytes  session-id length (bounded by SESSION_ID_MAX_LENGTH)
  *   id         id_len   session-id bytes (see isValidSessionId for the charset)
+ *   agent_len  4 bytes  Start.agentid length (bounded by SYNC_IDENTITY_MAX_LENGTH)
+ *   agent      agent_len
+ *   cluster_len 4 bytes Start.cluster_name length (same bound)
+ *   cluster    cluster_len
  *   body_len   8 bytes  session body length (bounded by SYNC_FRAME_MAX_BODY)
  *   body       body_len session bytes
  *
@@ -34,6 +38,16 @@
  */
 
 constexpr std::array<uint8_t, 4> SYNC_FRAME_MAGIC {'W', 'Z', 'S', 'Y'};
+
+/// The agent id and cluster name the session's Start was built with. The HTTPS client does not
+/// send a session to an agent id or a cluster other than these: the manager would answer 403.
+struct SyncSessionIdentity
+{
+    std::string agentId;
+    std::string clusterName;
+};
+
+constexpr uint32_t SYNC_IDENTITY_MAX_LENGTH = 256;
 
 constexpr uint64_t SYNC_FRAME_MAX_BODY = 512ULL * 1024 * 1024;    ///< 512 MB body cap.
 
