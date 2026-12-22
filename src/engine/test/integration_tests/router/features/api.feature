@@ -63,6 +63,18 @@ Feature: Router Routes API Management
     When I send a request to delete the route "route-not-exist"
     Then I should receive an error response indicating "The route not exist"
 
+  Scenario: Add a route with a name outside the allowed characters via API
+    Given I have a policy "testing" that has an integration called "wazuh-core-test" loaded
+    And I create a "default" route with priority "255" that points to policy "testing"
+    When I send a request to the router to add a new route called "bad.name" with priority "200" that points to policy "testing"
+    Then I should receive an error response indicating "Invalid name 'bad.name': only letters, digits, '_' and '-' are allowed, up to 255 characters"
+
+  Scenario: Delete a route by a name that only differs in a trailing slash via API
+    Given I have a policy "testing" that has an integration called "wazuh-core-test" loaded
+    And I create a "default" route with priority "255" that points to policy "testing"
+    When I send a request to delete the route "default/"
+    Then I should receive an error response indicating "The route not exist"
+
   Scenario: View of all the information of a certain route via API
     Given I have a policy "testing" that has an integration called "wazuh-core-test" loaded
     And I create a "default" route with priority "255" that points to policy "testing"

@@ -27,6 +27,18 @@ Feature: Tester API Management
     When I send a request to the tester to delete the session "non-existent"
     Then I should receive a failture response indicating that "The 'non-existent' environment does not exist."
 
+  Scenario: Add a session with a name outside the allowed characters via API
+    Given I have a policy "testing" that has an integration called "wazuh-core-test" loaded
+    And I create a "default" session that points to policy "testing"
+    When I send a request to the tester to add a new session called "bad name" with the data from policy:"testing"
+    Then I should receive a failture response indicating that "Invalid name 'bad name': only letters, digits, '_' and '-' are allowed, up to 255 characters"
+
+  Scenario: Remove a session by a name that only differs in a trailing slash via API
+    Given I have a policy "testing" that has an integration called "wazuh-core-test" loaded
+    And I create a "default" session that points to policy "testing"
+    When I send a request to the tester to delete the session "default/"
+    Then I should receive a failture response indicating that "The 'default/' environment does not exist."
+
   Scenario: Get all sessions via API
     Given I have a policy "testing" that has an integration called "wazuh-core-test" loaded
     And I create a "default" session that points to policy "testing"
