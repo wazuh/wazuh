@@ -323,29 +323,27 @@ static bool onlyVolatileFieldsChanged(ReturnTypeCallback result, const nlohmann:
     return anyVolatileChange;
 }
 
-static std::string getItemId(const nlohmann::json& item, const std::vector<std::string>& idFields)
+// Without a socket inode (Windows, macOS), sessions sharing a local address are told apart by the
+// remote address. Sockets with no remote end (UDP, listeners) can only be told apart by the process.
+// TIME_WAIT sockets keep the identity they had: they have no inode on Linux either.
+static std::string getPortKey(const nlohmann::json& item)
 {
-    Utils::HashData hash;
-
-    for (const auto& field : idFields)
+    if (0 != item.at("file_inode").get<int64_t>() || item.at("interface_state") == "time_wait")
     {
-        const auto& value{item.at(field)};
-
-        if (value.is_string())
-        {
-            const auto& valueString{value.get<std::string>()};
-            hash.update(valueString.c_str(), valueString.size());
-        }
-        else
-        {
-            const auto& valueNumber{value.get<unsigned long>()};
-            const auto valueString{std::to_string(valueNumber)};
-            hash.update(valueString.c_str(), valueString.size());
-        }
+        return {};
     }
 
-    const auto digest {hash.hash()};
-    return wazuh::hex_encode(digest.data(), digest.size());
+    const auto& destinationIp {item.at("destination_ip")};
+    const auto destinationPort {item.at("destination_port").get<int64_t>()};
+    auto key {(destinationIp.is_string() ? destinationIp.get<std::string>() : std::string {}) + ":" +
+              std::to_string(destinationPort)};
+
+    if (0 == destinationPort)
+    {
+        key += ":" + std::to_string(item.at("process_pid").get<int64_t>());
+    }
+
+    return key;
 }
 
 void Syscollector::notifyChange(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table)
@@ -1996,13 +1994,23 @@ nlohmann::json Syscollector::getPortsData()
     constexpr auto UDP_PROTOCOL { "udp" };
     auto data(m_spInfo->ports());
 
-    const std::vector<std::string> PORTS_ITEM_ID_FIELDS {"file_inode", "network_transport", "source_ip", "source_port"};
-
     if (!data.is_null())
     {
         sanitizeJsonValue(data);
-        std::unordered_set<std::string> seenItemIds;
-        seenItemIds.reserve(data.size());
+        std::unordered_set<std::string> seenPortIds;
+        seenPortIds.reserve(data.size());
+
+        const auto addPort = [this, &ret, &seenPortIds](nlohmann::json & item)
+        {
+            // Out of the checksum, so rows with an inode keep the checksum they had before it.
+            item["checksum"] = getItemChecksum(item);
+            item["port_key"] = getPortKey(item);
+
+            if (seenPortIds.insert(getPrimaryKeys(item, PORTS_TABLE)).second)
+            {
+                ret.push_back(item);
+            }
+        };
 
         for (auto& item : data)
         {
@@ -2010,51 +2018,17 @@ nlohmann::json Syscollector::getPortsData()
 
             if (Utils::startsWith(protocol, TCP_PROTOCOL))
             {
-                // All ports but TIME_WAIT: closed connections, a new set on every walk.
-                if (m_portsAll)
+                // All ports but TIME_WAIT (closed connections, a new set on every walk), or only listening ports.
+                const auto& state { item.at("interface_state") };
+
+                if (m_portsAll ? state != PORT_TIME_WAIT_STATE : state == PORT_LISTENING_STATE)
                 {
-                    if (item.at("interface_state") == PORT_TIME_WAIT_STATE)
-                    {
-                        continue;
-                    }
-
-                    const auto& itemId { getItemId(item, PORTS_ITEM_ID_FIELDS) };
-
-                    if (seenItemIds.insert(itemId).second)
-                    {
-                        item["checksum"] = getItemChecksum(item);
-                        item["item_id"] = itemId;
-                        ret.push_back(item);
-                    }
-                }
-                else
-                {
-                    // Only listening ports.
-                    const auto isListeningState { item.at("interface_state") == PORT_LISTENING_STATE };
-
-                    if (isListeningState)
-                    {
-                        const auto& itemId { getItemId(item, PORTS_ITEM_ID_FIELDS) };
-
-                        if (seenItemIds.insert(itemId).second)
-                        {
-                            item["checksum"] = getItemChecksum(item);
-                            item["item_id"] = itemId;
-                            ret.push_back(item);
-                        }
-                    }
+                    addPort(item);
                 }
             }
             else if (Utils::startsWith(protocol, UDP_PROTOCOL))
             {
-                const auto& itemId { getItemId(item, PORTS_ITEM_ID_FIELDS) };
-
-                if (seenItemIds.insert(itemId).second)
-                {
-                    item["checksum"] = getItemChecksum(item);
-                    item["item_id"] = itemId;
-                    ret.push_back(item);
-                }
+                addPort(item);
             }
         }
     }
@@ -2480,6 +2454,12 @@ std::string Syscollector::getPrimaryKeys([[maybe_unused]] const nlohmann::json& 
         std::string source_port = data.contains("source_port") ? std::to_string(data["source_port"].get<int>()) : "0";
 
         ret = file_inode + ":" + transport + ":" + source_ip + ":" + source_port;
+
+        // Empty for rows with an inode, which keeps their ID unchanged.
+        if (data.contains("port_key") && data["port_key"].is_string() && !data["port_key"].get_ref<const std::string&>().empty())
+        {
+            ret += ":" + data["port_key"].get<std::string>();
+        }
     }
     else if (table == NET_IFACE_TABLE)
     {

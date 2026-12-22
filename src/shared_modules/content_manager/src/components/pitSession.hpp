@@ -36,11 +36,10 @@
  *  - the consumer index's documents would otherwise show up in a `match_all` data query, so
  *    @ref scopeToData excludes them query-side and @ref isConsumerDoc lets the paginator drop any
  *    that still arrive (belt and braces: the two defences fail differently);
- *  - a sort key can end up unmapped across every index in the PIT, which makes the whole search
- *    fail. The consumer index lacking the key is not enough to cause that on its own — OpenSearch
- *    needs it mapped in only one index — but a cold start, where the data index has no documents
- *    and so no dynamic mapping either, is. The cursor sort carries an `unmapped_type` for that (see
- *    FactoryContentUpdater).
+ *  - a sort key unmapped in any index of the PIT fails that index's shard, and with
+ *    `allow_partial_search_results=false` the whole search: the consumer index never maps a content field,
+ *    and on a cold start the data index has no mapping either. Every sort on a content field carries an
+ *    `unmapped_type` for that (see FactoryContentUpdater and ContentHashDetector::hashSort).
  *
  * The PIT is opened by the constructor (which can therefore throw) and always released by the
  * destructor (which cannot).
@@ -98,7 +97,7 @@ public:
 
         return ConsumerGate::parse(search(1,
                                           ConsumerGate::statusQuery(m_config.consumerStatusId),
-                                          docSort(),
+                                          consumerSort(),
                                           std::nullopt,
                                           ConsumerGate::statusSourceFilter(),
                                           std::nullopt));
@@ -219,13 +218,23 @@ public:
         return it != hit.end() && it->is_string() && it->get_ref<const std::string&>() == m_config.consumerStatusIndex;
     }
 
-    /// `_doc` then `_id`: metafields every index of the PIT has, so no `unmapped_type` is needed even
-    /// with the consumer index in it, and `_id` breaks the ties `_doc` has across shards. Not
-    /// `_shard_doc`, which OpenSearch 2.x rejects ("No mapping found for [_shard_doc]").
+    /// `_doc` then `_id`, for countDocuments(): metafields every index of the PIT has, so no `unmapped_type` is
+    /// needed even with the consumer index in it, and `_id` breaks the ties `_doc` has across shards. Sorting on
+    /// `_id` builds and keeps loaded the `_id` fielddata of every index of the PIT, which is why the consumer check
+    /// uses consumerSort() and hash topics fetch with ContentHashDetector::hashSort(). Not `_shard_doc`, which
+    /// OpenSearch 2.x rejects even inside a PIT ("No mapping found for [_shard_doc]").
     static const nlohmann::json& docSort()
     {
         static const nlohmann::json sort =
             nlohmann::json::array({nlohmann::json {{"_doc", "asc"}}, nlohmann::json {{"_id", "asc"}}});
+        return sort;
+    }
+
+    /// `_doc` alone, for the consumer check: a lookup of one document by id has no tie to break, and leaving `_id`
+    /// out keeps the indexer from building `_id` fielddata for every index of the PIT on that check.
+    static const nlohmann::json& consumerSort()
+    {
+        static const nlohmann::json sort = nlohmann::json::array({nlohmann::json {{"_doc", "asc"}}});
         return sort;
     }
 

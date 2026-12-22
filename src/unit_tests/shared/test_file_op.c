@@ -1845,6 +1845,14 @@ void test_cldir_ex_ignore_win_network_path(void **state) {
     assert_int_equal(errno, EACCES);
 }
 
+void test_check_path_type_network_path(void **state) {
+    char *path = "\\\\server\\share\\dir";
+
+    expect_string(__wrap__mwarn, formatted_msg, "(9800): File access denied. Network path usage is not allowed: '\\\\server\\share\\dir'.");
+
+    assert_int_equal(check_path_type(path), 0);
+}
+
 void test_w_stat_local_path(void **state) {
     errno = 0;
     char *path = "C:\\file.txt";
@@ -4074,6 +4082,7 @@ int main(void) {
         cmocka_unit_test(test_cldir_ex_ignore_win_find_failure),
         cmocka_unit_test(test_cldir_ex_ignore_win_find_next_failure),
         cmocka_unit_test(test_cldir_ex_ignore_win_network_path),
+        cmocka_unit_test(test_check_path_type_network_path),
         cmocka_unit_test(test_w_stat_local_path),
         cmocka_unit_test(test_w_stat_network_path),
         cmocka_unit_test(test_w_stat64_local_path),

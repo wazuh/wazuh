@@ -360,6 +360,36 @@ void test_Test_Syscheck_registry_wildcards(void **state)
     // Initializes and frees a configuration on the stack, as for a shared configuration pushed by the manager
     assert_int_equal(Test_Syscheck("test_syscheck_registry_wildcards.conf"), 0);
 }
+
+void test_Read_Syscheck_Config_env_utf8(void **state)
+{
+    (void) state;
+    char long_dir[304] = "c:\\";
+    char warn_msg[400];
+
+    memset(long_dir + 3, 'a', 300);
+    long_dir[303] = '\0';
+    snprintf(warn_msg, sizeof(warn_msg), "(6947): Error formatting path: '%s'", long_dir);
+
+    // "C:\fimŞirket": 'Ş' is outside the ANSI code page
+    assert_true(SetEnvironmentVariableW(L"FIM_TEST_DIR", L"C:\\fim\x015Eirket"));
+
+    ignore_function_calls(__wrap_pthread_rwlock_wrlock);
+    ignore_function_calls(__wrap_pthread_rwlock_rdlock);
+    ignore_function_calls(__wrap_pthread_rwlock_unlock);
+    ignore_function_calls(__wrap_pthread_mutex_lock);
+    ignore_function_calls(__wrap_pthread_mutex_unlock);
+    expect_any_always(__wrap__mdebug1, formatted_msg);
+    expect_string(__wrap__mwarn, formatted_msg, warn_msg);
+
+    Read_Syscheck_Config("test_syscheck_env_utf8.conf");
+    SetEnvironmentVariableW(L"FIM_TEST_DIR", NULL);
+
+    assert_string_equal(((directory_t *)OSList_GetDataFromIndex(syscheck.directories, 0))->path, "c:\\fim\xc5\x9eirket");
+    assert_null(OSList_GetDataFromIndex(syscheck.directories, 1));
+    assert_string_equal(syscheck.ignore[0], "c:\\fim\xc5\x9eirket\\ignored.txt");
+    assert_string_equal(syscheck.nodiff[0], "c:\\fim\xc5\x9eirket\\db.conf");
+}
 #endif
 
 void test_read_data_unit_short_values(void **state)
@@ -1002,6 +1032,7 @@ int main(void) {
 #ifdef TEST_WINAGENT
         cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_registry_wildcards, setup_read_config, restart_syscheck),
         cmocka_unit_test_setup_teardown(test_Test_Syscheck_registry_wildcards, setup_read_config, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_Read_Syscheck_Config_env_utf8, setup_read_config, restart_syscheck),
 #endif
         cmocka_unit_test(test_read_data_unit_short_values),
         cmocka_unit_test_setup_teardown(test_getSyscheckConfig, setup_read_config, restart_syscheck),

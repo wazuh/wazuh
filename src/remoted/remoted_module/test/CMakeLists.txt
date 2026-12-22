@@ -9,7 +9,9 @@ link_directories(${SRC_FOLDER}/external/googletest/lib/)
 
 set(UNIT_SRC_DIR ${CMAKE_CURRENT_LIST_DIR}/unit)
 
-file(GLOB UNIT_SRC_FILES ${UNIT_SRC_DIR}/*.cpp)
+# CONFIGURE_DEPENDS: a test file added or removed is picked up by the next build, without a manual
+# configure step (an existing build tree would otherwise keep compiling the old list).
+file(GLOB UNIT_SRC_FILES CONFIGURE_DEPENDS ${UNIT_SRC_DIR}/*.cpp)
 
 add_executable(remoted_module_utest ${UNIT_SRC_FILES})
 
@@ -69,7 +71,17 @@ target_include_directories(
           # the utest translation units need it added here too.
           ${SRC_FOLDER}/external/nlohmann)
 
-add_test(NAME remoted_module_utest COMMAND remoted_module_utest)
-# The suite normally finishes in well under a minute; the TIMEOUT is a backstop so a parked
-# thread (gated fixtures, server pools) wedges CI with a kill + failure, never an infinite hang.
+# One binary, two tests: the agent listener's wire matrix (live TLS listeners, holds and deadlines) and
+# everything else. The matrix's filter is written once; the other test runs its negation, so the two
+# select every case exactly once. WIRE_MATRIX_GATE makes the matrix's own checks (wireCases_test.cpp)
+# fail when the filter leaves out -- or adds -- any case its manifest names, or selects none.
+set(REMOTED_WIRE_MATRIX_FILTER "WireTlsClientTest.*:WireCasesTest.*:AgentSlotReleaseTest.*:*AgentWire*")
+add_test(NAME remoted_module_wire_utest COMMAND remoted_module_utest --gtest_filter=${REMOTED_WIRE_MATRIX_FILTER})
+add_test(NAME remoted_module_utest COMMAND remoted_module_utest --gtest_filter=-${REMOTED_WIRE_MATRIX_FILTER})
+# Measured in a Debug build: the wire matrix about 175 s and the rest about 320 s without sanitizers;
+# about 180 s and about 335 s under ASAN. The TIMEOUT is not a budget: it is a backstop, so a parked
+# thread (gated fixtures, server pools, a hold never released) ends in a kill + failure, never an
+# endless hang.
+set_tests_properties(remoted_module_wire_utest PROPERTIES LABELS remoted_module_utest TIMEOUT 600 ENVIRONMENT
+                                                          WIRE_MATRIX_GATE=1)
 set_tests_properties(remoted_module_utest PROPERTIES LABELS remoted_module_utest TIMEOUT 600)

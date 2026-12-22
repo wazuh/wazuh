@@ -89,6 +89,16 @@ public:
 
     void put(std::string_view key, std::string_view value);
 
+    /**
+     * @brief Check whether the database holds no key.
+     *
+     * Opens an iterator at the first key; the read does not fill the block cache.
+     *
+     * @return true if there is no key
+     * @throws std::runtime_error with the RocksDB status if the read fails
+     */
+    bool isEmpty() const;
+
     const std::string& path() const noexcept { return m_path; }
 
     std::string getPath() const { return m_path; }
