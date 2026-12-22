@@ -427,8 +427,8 @@ sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='127.0.0.1' \
 The manager comes up complete — it creates its databases, the API answers, and every step below
 works against it — while no agent can reach it on `1514`, `1515` or `1517`. In
 [Step 5](#5-start-the-manager-open-it-to-the-fleet-and-verify-the-registry) you set
-`<remote><https><bind_addr>` back to `0.0.0.0` and `<remote><legacy><enabled>` to `yes`, and the
-fleet reconnects against a registry that already knows it. It is also what the
+`<remote><https><bind_addr>` back to `0.0.0.0` and, while 4.x agents remain, `<remote><legacy><enabled>`
+to `yes`, and the fleet reconnects against a registry that already knows it. It is also what the
 [migration tool](#3-restore-the-identity-data) wants: it talks to the API, which answers on loopback
 throughout.
 
@@ -728,6 +728,8 @@ knows every agent:
 </remote>
 ```
 
+Set `<legacy><enabled>yes</enabled>` only while 4.x agents remain; with none left, leave it at `no`.
+
 Then start it, or restart it if you left it running for the migration tool, and enable it, which
 the installer deliberately does not do:
 
@@ -739,8 +741,9 @@ grep -E "client-keys|authd" /var/wazuh-manager/logs/wazuh-manager.log | tail
 ```
 
 Expected: every daemon running, `wazuh-manager-remoted:client-keys: INFO: Loaded N agent key(s)
-from '/etc/wazuh-manager/client.keys'.` with your agent count (a later reload of the file prints `Reloaded N agent key(s)` instead), and authd `Accepting connections on port 1515.
-Shared-password enrollment is required.`
+from '/etc/wazuh-manager/client.keys'.` with your agent count (a later reload of the file prints `Reloaded N agent key(s)` instead), and, with the legacy channel on,
+authd `Accepting connections on port 1515. Shared-password enrollment is required.` (with it off,
+`Port 1515 was set as disabled.`)
 Then confirm the registry through the API, with the `wazuh` password published in
 `/etc/wazuh-manager/export/credentials.env`, or the 4.x one if you carried `rbac.db`:
 
