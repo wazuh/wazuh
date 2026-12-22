@@ -1407,6 +1407,60 @@ void test_c_group_download_all_files(void **state)
     os_free(r_group);
 }
 
+// remoted when the download module refuses a files.yml name with a directory: warn, do not move the file
+void test_c_group_download_file_in_subdirectory(void **state)
+{
+    group_t *group = (group_t *)state[0];
+
+    const char *group_name = "test_default";
+
+    // Initialize r_group structure
+    remote_files_group *r_group = NULL;
+    os_malloc(sizeof(remote_files_group), r_group);
+    os_strdup("r_group_name", r_group->name);
+
+    os_calloc(1, (2) * sizeof(file), r_group->files);
+    r_group->files[0].name = strdup("sub/agent.conf");
+    r_group->files[0].url = strdup("r_group->files_url");
+
+    r_group->files[1].name = NULL;
+
+    r_group->poll = 0;
+    r_group->current_polling_time = 0;
+    r_group->merge_file_index = -1;
+    r_group->merged_is_downloaded = 1;
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, (OSHash *)10);
+
+    expect_string(__wrap_w_parser_get_group, name, group->name);
+    will_return(__wrap_w_parser_get_group, r_group);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Downloading shared file 'etc/shared/test_default/sub/agent.conf' from 'r_group->files_url'");
+
+    expect_string(__wrap_wurl_request, url, r_group->files->url);
+    expect_string(__wrap_wurl_request, dest, "var/download/sub/agent.conf");
+    will_return(__wrap_wurl_request, OS_FILERR);
+
+    // No OS_MoveFile() expected: the strict mock fails the test if the file is moved
+    expect_string(__wrap__mwarn, formatted_msg, "Cannot open file 'etc/shared/test_default/sub/agent.conf'");
+
+    expect_string(__wrap_OS_MD5_File, fname, "etc/shared/test_default/merged.mg");
+    expect_value(__wrap_OS_MD5_File, mode, OS_TEXT);
+    will_return(__wrap_OS_MD5_File, "md5_test");
+    will_return(__wrap_OS_MD5_File, -1);
+
+    expect_string(__wrap__merror, formatted_msg, "Accessing file 'etc/shared/test_default/merged.mg'");
+
+    c_group(group_name, &group->f_time, &group->merged_sum, SHAREDCFG_DIR, true, false);
+
+    os_free(r_group->name)
+    os_free(r_group->files->name);
+    os_free(r_group->files->url);
+    os_free(r_group->files);
+    os_free(r_group);
+}
+
 void test_c_group_no_create_shared_file(void **state)
 {
     group_t *group = (group_t *)state[0];
@@ -6280,6 +6334,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_c_group_downloaded_file_no_poll, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_c_group_downloaded_file_is_corrupted, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_c_group_download_all_files, test_c_group_setup, test_c_group_teardown),
+        cmocka_unit_test_setup_teardown(test_c_group_download_file_in_subdirectory, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_c_group_no_create_shared_file, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_c_group_invalid_share_file, test_c_group_setup, test_c_group_teardown),
         cmocka_unit_test_setup_teardown(test_c_group_append_file_error, test_c_group_setup, test_c_group_teardown),

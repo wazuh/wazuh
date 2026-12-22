@@ -3278,6 +3278,11 @@ static int w_openat_nofollow_vetted(const char * basedir, const char * filename,
 
 
 FILE * w_fopen_nofollow(const char * basedir, const char * filename, const char * mode) {
+    return w_fopen_nofollow_ex(basedir, filename, mode, 0640);
+}
+
+
+FILE * w_fopen_nofollow_ex(const char * basedir, const char * filename, const char * mode, mode_t perms) {
     if (!basedir || !mode
         || (strcmp(mode, "w") && strcmp(mode, "wb") && strcmp(mode, "wx") && strcmp(mode, "wbx") && strcmp(mode, "a")
             && strcmp(mode, "ab"))
@@ -3296,6 +3301,9 @@ FILE * w_fopen_nofollow(const char * basedir, const char * filename, const char 
     int flags = (binary ? 0 : _O_TEXT) | (append ? _O_APPEND : 0);
     int fd;
     FILE * fp;
+
+    // The file takes the default permissions of the directory.
+    (void)perms;
 
     // OPEN_ALWAYS rather than CREATE_ALWAYS: the file must not be truncated before the handle has been
     // confirmed to be a regular file. CREATE_NEW for 'x' fails on any existing name.
@@ -3336,7 +3344,7 @@ FILE * w_fopen_nofollow(const char * basedir, const char * filename, const char 
     int fd = w_openat_nofollow_vetted(basedir, filename,
                                       O_WRONLY | O_CREAT | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (append ? O_APPEND : 0)
                                           | (exclusive ? O_EXCL : 0),
-                                      0640);
+                                      perms);
 
     if (fd < 0) {
         return NULL;
