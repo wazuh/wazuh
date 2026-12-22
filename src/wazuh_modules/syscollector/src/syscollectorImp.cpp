@@ -17,6 +17,7 @@
 #include "defer.hpp"
 #include <algorithm>
 #include <cstdint>
+#include <ctime>
 #include <iostream>
 #include <limits>
 #include <stack>
@@ -1539,9 +1540,16 @@ nlohmann::json Syscollector::ecsUsersData(const nlohmann::json& originalData, bo
                     ret[lastChangePointer] = originalData["user_password_last_change"];
                 }
 
-                if (lastChange <= std::numeric_limits<uint32_t>::max())
+                // A 32-bit time_t cannot represent values from 2038-01-19, so last_set_time stays null.
+                if (lastChange <= std::numeric_limits<uint32_t>::max() &&
+                        lastChange <= static_cast<int64_t>(std::numeric_limits<std::time_t>::max()))
                 {
-                    ret[lastSetTimePointer] = Utils::rawTimestampToISO8601(static_cast<uint32_t>(lastChange));
+                    const auto lastSetTime = Utils::rawTimestampToISO8601(static_cast<uint32_t>(lastChange));
+
+                    if (!lastSetTime.empty())
+                    {
+                        ret[lastSetTimePointer] = lastSetTime;
+                    }
                 }
             }
         }

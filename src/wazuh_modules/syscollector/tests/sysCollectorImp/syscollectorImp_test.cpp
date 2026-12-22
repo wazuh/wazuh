@@ -6857,13 +6857,16 @@ TEST_F(SyscollectorImpTest, usersWithPasswordChangeAboveInt32MaxReportNullLastCh
             if (index == "wazuh-states-inventory-users")
             {
                 EXPECT_TRUE(jsonData["user"]["password"]["last_change"].is_null());
-#ifdef WIN32
-                // The Windows gmtime_s wrapper rejects times from 2038-01-19T03:14:08Z, so the date is empty.
-                EXPECT_TRUE(jsonData["user"]["password"]["last_set_time"].is_null() ||
-                            jsonData["user"]["password"]["last_set_time"] == "");
-#else
-                EXPECT_EQ(jsonData["user"]["password"]["last_set_time"], "2038-01-19T03:14:08.000Z");
-#endif
+
+                if (sizeof(std::time_t) == 4)
+                {
+                    // No date is representable with a 32-bit time_t.
+                    EXPECT_TRUE(jsonData["user"]["password"]["last_set_time"].is_null());
+                }
+                else
+                {
+                    EXPECT_EQ(jsonData["user"]["password"]["last_set_time"], "2038-01-19T03:14:08.000Z");
+                }
             }
 
             wrapperPersist.callbackMock(id, operation, index, data, version);
