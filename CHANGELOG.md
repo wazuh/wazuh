@@ -3,6 +3,12 @@ All notable changes to this project will be documented in this file.
 
 ## [v4.10.7]
 
+### Manager
+
+#### Fixed
+
+- Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42887](https://github.com/wazuh/wazuh/pull/42887))
+
 ### Agent
 
 #### Fixed
