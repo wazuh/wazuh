@@ -121,6 +121,13 @@ TEST(checkStrIsIPv4, Invalid_format)
     EXPECT_FALSE(utils::ip::checkStrIsIPv4("1233.1.1.1"));
 }
 
+TEST(checkStrIsIPv4, Rejects_embedded_nul)
+{
+    std::array<uint8_t, 4> bytes {};
+    EXPECT_FALSE(utils::ip::checkStrIsIPv4(std::string("10.1.2.3\0junk", 13)));
+    EXPECT_FALSE(utils::ip::checkStrIsIPv4(std::string("10.1.2.3\0", 9), &bytes));
+}
+
 TEST(checkStrIsIPv4, Invalid_range)
 {
     EXPECT_FALSE(utils::ip::checkStrIsIPv4("-1.1.1.1"));

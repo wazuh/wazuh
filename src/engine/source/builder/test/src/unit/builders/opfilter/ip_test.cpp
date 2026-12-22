@@ -298,6 +298,9 @@ INSTANTIATE_TEST_SUITE_P(
         FilterT(R"({"target": 123})", opfilter::opBuilderHelperPublicIP, "target", {}, FAILURE()),
         FilterT(R"({"target": 123.45})", opfilter::opBuilderHelperPublicIP, "target", {}, FAILURE()),
         FilterT(R"({"target": {"target": "::1"}})", opfilter::opBuilderHelperPublicIP, "target", {}, FAILURE()),
+        // An address followed by an embedded NUL is not an IP address
+        FilterT(R"({"target": "8.8.8.8\u0000junk"})", opfilter::opBuilderHelperPublicIP, "target", {}, FAILURE()),
+        FilterT(R"({"target": "10.1.2.3\u0000junk"})", opfilter::opBuilderHelperPublicIP, "target", {}, FAILURE()),
         // Special IPs
         FilterT(R"({"target": "::1"})", opfilter::opBuilderHelperPublicIP, "target", {}, FAILURE()),
         FilterT(R"({"target": "127.0.0.1"})", opfilter::opBuilderHelperPublicIP, "target", {}, FAILURE()),
