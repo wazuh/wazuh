@@ -33,7 +33,7 @@ A password-protected authd expects `OSSEC PASS: <password> OSSEC A:'<name>'` ins
 that wants one is the token bootstrap above, not a shared secret in the benchmark. So `--bootstrap
 1515` requires an authd opened with `<auth><use_password>no</use_password></auth>`
 (`prepare_manager.sh --open-1515`), and a listener that is up: `<auth><legacy_enrollment>`, which
-follows `<remote><legacy><enabled>` when unset. If the manager rejects enrollment, the run **MUST**
+follows `<remote><legacy><enabled>` when unset (`--open-1515` sets it to `yes`). If the manager rejects enrollment, the run **MUST**
 fail loudly with the manager's own answer rather than retrying blindly (it does: exit `2`, with
 authd's `ERROR` line).
 

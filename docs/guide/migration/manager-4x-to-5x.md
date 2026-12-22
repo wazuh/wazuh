@@ -415,19 +415,19 @@ enrolls legitimately and takes the next free id, which is one the bundle is abou
 import then refuses to start, because the target already holds an agent, and with `--force` it fails
 on that agent with the manager's error `1708`. Either way you have two identities to reconcile by hand.
 
-Both are avoided the same way, by closing the window rather than racing it. Install with the agent
-listeners pointed away from the fleet, which the installation variables already support:
+Both are avoided the same way, by closing the window rather than racing it. The installer already
+leaves the legacy channel off; install with the HTTPS listener pointed away from the fleet as well, which
+the installation variables already support:
 
 ```bash
 sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='127.0.0.1' \
-     WAZUH_REMOTE_LEGACY_ENABLED='no' \
      dpkg -i wazuh-manager_*.deb
 ```
 
 The manager comes up complete — it creates its databases, the API answers, and every step below
 works against it — while no agent can reach it on `1514`, `1515` or `1517`. In
 [Step 5](#5-start-the-manager-open-it-to-the-fleet-and-verify-the-registry) you set
-`<remote><https><bind_addr>` back to `0.0.0.0` and `<remote><legacy><enabled>` back to `yes`, and the
+`<remote><https><bind_addr>` back to `0.0.0.0` and `<remote><legacy><enabled>` to `yes`, and the
 fleet reconnects against a registry that already knows it. It is also what the
 [migration tool](#3-restore-the-identity-data) wants: it talks to the API, which answers on loopback
 throughout.
@@ -683,10 +683,11 @@ Follow [Manager configuration migration](manager-configuration-migration.md) to 
 ones.
 
 While any 4.x agent remains, the manager needs the legacy channel and legacy enrollment
-listening. The installer writes `<remote><legacy><enabled>yes</enabled>` and
-`<auth><disabled>no</disabled>`, and `<auth><legacy_enrollment>`, which the installer does not write,
-has no default of its own and follows `<remote><legacy><enabled>`, so a default installation already
-accepts 4.x agents:
+listening. The installer writes `<remote><legacy><enabled>no</enabled>` (`yes` when installed with
+`WAZUH_REMOTE_LEGACY_ENABLED=yes`) and `<auth><disabled>no</disabled>`, and `<auth><legacy_enrollment>`,
+which the installer does not write, has no default of its own and follows `<remote><legacy><enabled>`, so
+a default installation does not accept 4.x agents. Set `<enabled>yes</enabled>` before the fleet
+reconnects, which opens `1514` and `1515`:
 
 ```xml,fragment
 <remote>

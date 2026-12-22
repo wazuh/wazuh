@@ -210,11 +210,13 @@
         "src/cmake/**",
         "src/external/CMakeLists.txt",
         "src/deps.lock.mk",
+        "src/init/**",
+        "etc/**",
         "tests/integration/conftest.py",
         "tests/integration/pytest.ini",
         "tests/integration/test_authd/**"
       ],
-      "_comment_paths": "authd stores every enrolled agent in wazuh-db (wdb_insert_agent, wdb_set_agent_credentials, wdb_remove_agent in src/os_auth/src/auth.c) and the tests read global.db back over wdb.sock. Every C daemon links libwazuh (src/shared/**), libconfig and, through it, manager_config (src/config/CMakeLists.txt:68-75), and loads wazuh-manager.conf with w_mconf_load()/w_mconf_section() (src/config/src/mconf-config.c); shared_modules/utils is on the include path of its C++ sources. (src/os_auth/CMakeLists.txt:76,96-97)."
+      "_comment_paths": "authd stores every enrolled agent in wazuh-db (wdb_insert_agent, wdb_set_agent_credentials, wdb_remove_agent in src/os_auth/src/auth.c) and the tests read global.db back over wdb.sock. Every C daemon links libwazuh (src/shared/**), libconfig and, through it, manager_config (src/config/CMakeLists.txt:68-75), and loads wazuh-manager.conf with w_mconf_load()/w_mconf_section() (src/config/src/mconf-config.c); shared_modules/utils is on the include path of its C++ sources. (src/os_auth/CMakeLists.txt:76,96-97). The installer (src/init/**, etc/**) writes the <remote><legacy> block that port 1515 follows when <auth><legacy_enrollment> is unset."
     },
     {
       "name": "manager_control",

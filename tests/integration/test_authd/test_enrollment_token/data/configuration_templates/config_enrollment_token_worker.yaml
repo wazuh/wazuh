@@ -3,6 +3,8 @@
       elements:
       - disabled:
           value: 'no'
+      - legacy_enrollment:
+          value: 'yes'
       - port:
           value: 1515
       - use_source_ip:

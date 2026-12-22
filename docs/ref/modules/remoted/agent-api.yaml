@@ -7,7 +7,7 @@ info:
     The agent-facing HTTPS API exposed by `wazuh-manager-remoted`. This is the agent-manager
     transport in 5.0: a 5.x agent enrolls, reports and receives work over these routes exclusively.
     The legacy encrypted (AES or Blowfish) TCP/UDP channel on port 1514 is a separate compatibility path for 4.x
-    agents (`<remote><legacy><enabled>`: off in the schema, written as `yes` by the installer) and is
+    agents (`<remote><legacy><enabled>`: off in the schema, written as `no` by the installer) and is
     not described here.
 
     The listener only runs when a TLS certificate and key are present on disk and readable by the

@@ -259,20 +259,20 @@ unless `--no-restart` is given.
 
 `--bootstrap 1515` enrolls the fleet through authd's plaintext-inside-TLS listener instead, which is
 kept for comparing the two first-contact paths. The listener must be up: `<auth><legacy_enrollment>`
-follows `<remote><legacy><enabled>` when it is not set, and the installer enables the legacy
-block. The sender's 1515 request carries no password, so authd must not require one, and that
-flip is explicit:
+follows `<remote><legacy><enabled>` when it is not set, and the installer leaves the legacy
+block disabled, so `--open-1515` writes `<legacy_enrollment>yes</legacy_enrollment>`. The sender's
+1515 request carries no password, so authd must not require one, and that flip is explicit:
 
 ```bash
-sudo ./prepare_manager.sh --open-1515      # ALSO sets use_password=no and removes /etc/wazuh-manager/authd.pass
+sudo ./prepare_manager.sh --open-1515      # ALSO sets legacy_enrollment=yes and use_password=no, and removes /etc/wazuh-manager/authd.pass
 ./run_benchmark.sh --scenario scenarios/real_syscollector_debian.json --mode agent --bootstrap 1515
 ```
 
 It opens unauthenticated enrollment to anything that can reach port 1515, which is why it is not the
 default, and a later `prepare_manager.sh` **without** the flag does not undo it: put
-`<use_password>` back by hand (the one-time `.bak` has the original) when done comparing. Each run
-records which bootstrap it used in `sender_summary.json` (`meta.bootstrap`) and `params.json`, so two
-runs are never confused for one another.
+`<use_password>` and `<legacy_enrollment>` back by hand (the one-time `.bak` has the original) when done
+comparing. Each run records which bootstrap it used in `sender_summary.json` (`meta.bootstrap`) and
+`params.json`, so two runs are never confused for one another.
 
 ### The Server API password
 

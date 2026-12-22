@@ -185,7 +185,7 @@ if [[ "$EFFECTIVE_MODE" == "agent" && -z "$ENROLL_TOKEN_FILE" && -z "${WAZUH_ENR
         echo "  Mint one and write it out with:  sudo ./prepare_manager.sh" >&2
         echo "  Or pass --enroll-token-file <file>, set WAZUH_ENROLLMENT_TOKEN, or" >&2
         echo "  bootstrap over the legacy listener with --bootstrap 1515" >&2
-        echo "  (which needs sudo ./prepare_manager.sh --open-1515)." >&2
+        echo "  (which needs sudo ./prepare_manager.sh --open-1515: it opens 1515 and drops the password)." >&2
         exit 1
     fi
 fi

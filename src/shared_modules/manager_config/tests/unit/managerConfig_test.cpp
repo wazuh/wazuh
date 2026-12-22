@@ -181,7 +181,7 @@ TEST(Load, GeneratedManagerFileKeepsUserValuesAndFillsTheRest)
 {
     const auto doc = parseOk(slurp(VECTORS / "valid" / "generated-manager.conf"));
     const auto remote = json(doc.sectionJson("remote"));
-    EXPECT_TRUE(rapidjson::Pointer("/legacy/enabled").Get(remote)->GetBool());
+    EXPECT_FALSE(rapidjson::Pointer("/legacy/enabled").Get(remote)->GetBool()) << "written by the installer";
     EXPECT_EQ(rapidjson::Pointer("/legacy/queue_size").Get(remote)->GetInt(), 131072) << "written by the installer";
     EXPECT_EQ(rapidjson::Pointer("/legacy/connection_overtake_time").Get(remote)->GetInt(), 60) << "filled default";
     EXPECT_STREQ(rapidjson::Pointer("/https/certificate").Get(remote)->GetString(),

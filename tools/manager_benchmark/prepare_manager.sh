@@ -42,13 +42,14 @@ set -euo pipefail
 #
 # --open-1515 additionally does the OLD flip -- <use_password>no</use_password>
 # and removing /etc/wazuh-manager/authd.pass -- which the legacy bootstrap needs, since the
-# 1515 protocol carries no credential:
+# 1515 protocol carries no credential, and writes <legacy_enrollment>yes</legacy_enrollment>,
+# since the installer leaves the legacy channel, and 1515 with it, disabled:
 #   sudo ./prepare_manager.sh --open-1515
 #   ./run_benchmark.sh --scenario ... --mode agent --bootstrap 1515
 # That is for comparing the two first-contact paths on one manager. It opens
 # unauthenticated enrollment to anything that can reach port 1515, and a later
-# run WITHOUT the flag does not undo it: put <use_password> back by hand (the
-# one-time .bak next to the config has the original) when done comparing.
+# run WITHOUT the flag does not undo it: put <use_password> and <legacy_enrollment> back by
+# hand (the one-time .bak next to the config has the original) when done comparing.
 #
 # The mint is checked against the running listener certificate (authd 9025), so
 # --address must be one of its SANs; the default is read from the certificate
@@ -466,6 +467,7 @@ if stale:
 # whatever it says, and a benchmark should not soften the manager it measures.
 if open_1515:
     new_block = set_child(new_block, "use_password", "no")
+    new_block = set_child(new_block, "legacy_enrollment", "yes")
 
 if new_block != block:
     text = text[:m.start()] + new_block + text[m.end():]
@@ -547,7 +549,7 @@ PY
 fi
 
 if $OPEN_1515; then
-    echo "  --open-1515: use_password=no (unauthenticated enrollment on port 1515 is now open)"
+    echo "  --open-1515: legacy_enrollment=yes, use_password=no (unauthenticated enrollment on port 1515 is now open)"
     PASS_FILE="$CONF_DIR/authd.pass"
     if [[ -f "$PASS_FILE" ]]; then
         rm -f "$PASS_FILE"

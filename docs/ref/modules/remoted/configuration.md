@@ -62,10 +62,17 @@ control/event dispatch threads, the per-agent metadata cache cleanup thread, the
 message-handler worker pool, and the fd closer thread).
 
 - **Default value:** `yes` when `<legacy>` is present; absence of the whole `<legacy>`
-  block is equivalent to `no`. The installer writes the block with `<enabled>yes</enabled>` (set
-  `WAZUH_REMOTE_LEGACY_ENABLED=no` at install time to write `no`), so an installed manager serves
-  the legacy channel until this is changed
+  block is equivalent to `no`. The installer writes the block with `<enabled>no</enabled>` (set
+  `WAZUH_REMOTE_LEGACY_ENABLED=yes` at install time to write `yes`), so an installed manager does not
+  serve the legacy channel until this is changed. Upgrades keep the value already configured
 - **Allowed values:** `yes`, `no`
+- **Security:** the legacy channel is the 4.x protocol, encrypted only with each agent's static key
+  (AES, or Blowfish when the agent is set to it), with no TLS and no forward secrecy. Legacy
+  enrollment on `1515` follows this value
+  ([`auth.legacy_enrollment`](../authd/configuration.md#legacy_enrollment)). Enable it only to serve
+  4.x agents, and turn it off (or filter `1514` and `1515` to the agent networks) once the fleet runs
+  5.x. While it stays on, keep `<auth><use_password>yes</use_password></auth>` so that `1515` only
+  enrolls agents that know the shared password.
 - **Note:** With `no`, remoted binds no legacy socket and starts no legacy thread; only
   5.x agents (served over `<https>`) can connect. `merged.mg`/group generation stays on
   regardless, since the HTTPS `/download` endpoint also serves it to 5.x agents.
@@ -1982,7 +1989,7 @@ at install time through the matching `WAZUH_REMOTE_*` variable):
     </https>
 
     <legacy>
-      <enabled>yes</enabled>
+      <enabled>no</enabled>
       <port>1514</port>
       <protocol>tcp</protocol>
       <local_ip>0.0.0.0</local_ip>

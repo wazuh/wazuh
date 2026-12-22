@@ -8,7 +8,7 @@ links to the reference page that explains it.
 | Channel | Port | Serves | Enabled |
 |---|---|---|---|
 | HTTPS agent API | `1517` ([`remote.https.port`](configuration.md#httpsport)) | 5.x agents | always |
-| Legacy encrypted channel | `1514` TCP ([`remote.legacy.port`](configuration.md#legacyport), [`protocol`](configuration.md#legacyprotocol)) | 4.x agents | when [`remote.legacy.enabled`](configuration.md#legacyenabled) is `yes` — as the installer writes it |
+| Legacy encrypted channel | `1514` TCP ([`remote.legacy.port`](configuration.md#legacyport), [`protocol`](configuration.md#legacyprotocol)) | 4.x agents | when [`remote.legacy.enabled`](configuration.md#legacyenabled) is `yes` (the installer writes `no`) |
 
 Every HTTPS route is served under [`https.global_prefix`](configuration.md#httpsglobal_prefix)
 (`/wazuh-manager/` by default); the routes are listed in [Architecture](architecture.md#endpoints)

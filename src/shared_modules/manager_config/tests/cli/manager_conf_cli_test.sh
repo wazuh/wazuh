@@ -194,16 +194,18 @@ if gen "$TMP/w.conf" \
     && [ -s "$TMP/w.conf" ] \
     && "$CLI" --skip-file-checks validate -f "$TMP/w.conf" 2> "$TMP/err" \
     && key=$(effective "$TMP/w.conf" cluster.key) && [ "$(printf '%s' "$key" | wc -c)" = 32 ] \
+    && [ "$(effective "$TMP/w.conf" remote.legacy.enabled)" = "false" ] \
     && [ ! -e "$MIRROR/wazuh.conf.temp" ]; then
     pass gen_conf_validates_strict
 else
-    fail gen_conf_validates_strict "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' key='${key:-}'"
+    fail gen_conf_validates_strict "gen.err='$(cat "$TMP/gen.err" 2> /dev/null)' err='$(cat "$TMP/err" 2> /dev/null)' key='${key:-}' legacy.enabled='$(effective "$TMP/w.conf" remote.legacy.enabled)'"
 fi
 
 if gen "$TMP/v.conf" \
     WAZUH_REMOTE_LEGACY_PROTOCOL=tcp,udp WAZUH_REMOTE_HTTPS_BIND_ADDR=0.0.0.0 WAZUH_REMOTE_HTTPS_DUAL_STACK=yes \
-    WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME=10m WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE=2M \
+    WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME=10m WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE=2M WAZUH_REMOTE_LEGACY_ENABLED=yes \
     && "$CLI" --skip-file-checks validate -f "$TMP/v.conf" 2> "$TMP/err" \
+    && [ "$(effective "$TMP/v.conf" remote.legacy.enabled)" = "true" ] \
     && [ "$(effective "$TMP/v.conf" remote.legacy.protocol)" = '["tcp","udp"]' ] \
     && [ "$(effective "$TMP/v.conf" remote.https.dual_stack)" = "true" ] \
     && [ "$(effective "$TMP/v.conf" remote.https.bind_addr)" = "0.0.0.0" ] \

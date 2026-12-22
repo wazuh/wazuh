@@ -805,7 +805,7 @@ WriteRemote()
     echo "    </https>" >> $NEWCONFIG
     echo "" >> $NEWCONFIG
     echo "    <legacy>" >> $NEWCONFIG
-    echo "      <enabled>${WAZUH_REMOTE_LEGACY_ENABLED:-yes}</enabled>" >> $NEWCONFIG
+    echo "      <enabled>${WAZUH_REMOTE_LEGACY_ENABLED:-no}</enabled>" >> $NEWCONFIG
     echo "      <port>${WAZUH_REMOTE_LEGACY_PORT:-1514}</port>" >> $NEWCONFIG
     echo "      <protocol>${WAZUH_REMOTE_LEGACY_PROTOCOL:-tcp}</protocol>" >> $NEWCONFIG
     if [ -n "${WAZUH_REMOTE_LEGACY_IPV6}" ]; then

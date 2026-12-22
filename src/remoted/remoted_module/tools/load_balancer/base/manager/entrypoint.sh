@@ -67,6 +67,10 @@ if [[ "$NODE_TYPE" != "master" ]]; then
     sed -i "s|<node_type>master</node_type>|<node_type>worker</node_type>|" "$CONF"
 fi
 
+# ---------------------------------------------------------------- legacy channel
+# The installer writes it disabled; the lab's 4.x agents (lab-agent4) enroll on 1515 and report on 1514.
+sed -i "/<legacy>/,/<\/legacy>/s|<enabled>no</enabled>|<enabled>yes</enabled>|" "$CONF"
+
 # ---------------------------------------------------------------- remoted HTTPS
 # ca_certificate is NOT in the shipped configuration, so it falls back to the schema
 # default (/etc/wazuh-manager/certs/root-ca.pem). Written explicitly here so GET /cacerts is testable
