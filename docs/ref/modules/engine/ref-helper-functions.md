@@ -27659,14 +27659,27 @@ Splits the input file path into its parts and writes them as members of the targ
 Behavior:
 - The whole non-empty input is the path. The separator is `\` when the input contains any backslash,
   otherwise `/`.
-- These members are written into the target field as strings, keeping any other member it has; a target
-  that is not an object becomes one:
+- The members are written into the target field as strings, keeping any other member it has; a target
+  that is not an object becomes one. Which members depends on the target.
+- Into a schema field that declares every member below as a string (`file`, `threat.indicator.file`, ...,
+  or an item of one written by its index), the members are the ones the schema declares, and a part the
+  path does not have is not written:
+  - `path`: the whole input.
+  - `directory`: the text before the last separator; the separator itself when it is the first character;
+    not written when there is no separator.
+  - `name`: the text after the last separator, or the whole input when there is no separator; not written
+    when it is empty.
+  - `extension`: the lowercased text after the last `.` of the name; not written when the name has no `.`
+    or ends with it.
+  - `drive_letter`: see below.
+- Into any other target (a temporary field, a field outside the schema):
   - `path`: the text before the last separator; the separator itself when it is the first character; the
     whole input when there is no separator.
   - `name`: the text after the last separator, or the whole input when there is no separator.
   - `ext`: the lowercased text after the last `.` of the name, or an empty string.
-  - `drive_letter`: only in backslash mode, the first character when it is an uppercase letter from `B`
-    to `Y` (`A` and `Z` are not recognized, and the `:` is not checked).
+  - `drive_letter`: see below.
+- `drive_letter` is written only in backslash mode, when the input starts with a letter followed by `:`.
+  It is the letter in uppercase.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
@@ -27681,6 +27694,7 @@ Notes:
 
 - The input field does not exist or is not a string.
 - The input is empty.
+- The target is a schema object field that does not declare a member the helper writes into it, for example `url`, which declares neither `name` nor `ext`. Nothing is written.
 
 ## Examples
 
@@ -27787,6 +27801,79 @@ normalize:
     "path": "/",
     "ext": "txt",
     "name": "file.txt"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 4
+
+The drive letter is written in uppercase
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_file($input)
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a:\\autoexec.bat",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a:\\autoexec.bat",
+  "target_field": {
+    "path": "a:",
+    "ext": "bat",
+    "drive_letter": "A",
+    "name": "autoexec.bat"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 5
+
+A Windows path that does not start with a drive has no drive letter
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_file($input)
+```
+
+#### Input Event
+
+```json
+{
+  "input": "Windows\\notepad.exe",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "Windows\\notepad.exe",
+  "target_field": {
+    "path": "Windows",
+    "ext": "exe",
+    "name": "notepad.exe"
   }
 }
 ```

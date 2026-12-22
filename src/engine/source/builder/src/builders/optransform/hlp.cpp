@@ -2,6 +2,7 @@
 #include "builders/optransform/hlp.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <optional>
 #include <type_traits>
@@ -93,6 +94,32 @@ namespace
 using ParserBuilder = std::function<hlp::parser::Parser(const hlp::Params& params)>;
 /// Builds the parser when what it writes depends on the schema of the target
 using SchemaParserBuilder = std::function<hlp::parser::Parser(const hlp::Params& params, const schemf::IValidator&)>;
+
+/**
+ * @brief Get the path of the schema field a target is written into.
+ *
+ * @param targetField Target field of the operation.
+ * @return The path of the target as it was written (a name may carry an escaped dot), without the index when the
+ * target is an item written by its index ("url.0" is the field "url"). Empty for the event root.
+ */
+std::string schemaFieldOf(const Reference& targetField)
+{
+    const DotPath target {targetField.dotPath()};
+    const auto& parts = target.parts();
+    if (parts.empty())
+    {
+        return {};
+    }
+
+    auto field = targetField.dotPath();
+    const auto& last = parts.back();
+    if (parts.size() > 1 && std::all_of(last.begin(), last.end(), [](unsigned char c) { return std::isdigit(c); }))
+    {
+        field.erase(field.size() - last.size() - 1);
+    }
+
+    return field;
+}
 
 TransformOp hlpBuilder(const Reference& targetField,
                        const std::vector<OpArg>& opArgs,
@@ -186,31 +213,53 @@ TransformOp hlpBuilder(const Reference& targetField,
             parser = std::move(parser)](base::Event event) -> TransformResult
     {
         // Check if source is a reference
-        // HLP mappers retain views into the source while mutating the event. MemoryPoolAllocator
-        // keeps the original string storage alive for the duration of parser::run().
+        // HLP mappers may retain views into the source while they write the event. The storage of a string that
+        // is replaced stays allocated in the document (MemoryPoolAllocator), and Json::setString() copies the
+        // value before it replaces one; a view into a value stored inline in its member does not have that
+        // protection once the member is overwritten.
         std::string_view sourceValue;
         if (auto ret = event->getString(sourceValue, source); ret != json::RetGet::Success)
         {
             RETURN_FAILURE(isTestMode, event, ret == json::RetGet::NotFound ? failureTrace1 : failureTrace2);
         }
 
-        // What goes into an object target of the schema is parsed apart and validated first, so a value that does
-        // not fit never reaches the event
+        // What goes into an object target of the schema is validated first, so a value that does not fit never
+        // reaches the event: the text is parsed once, and what the parser would write is applied to a document of
+        // its own, validated, and only then applied to the event
         if (runValidator != nullptr)
         {
-            json::Json staged;
-            if (auto error = hlp::parser::run(parser, sourceValue, staged, isTestMode); error)
+            auto invalid = false;
+            const auto validateAndMap = [&](const std::vector<hlp::parser::Mapper>& mappers) -> base::OptError
             {
-                RETURN_FAILURE(isTestMode, event, failureTrace + error.value().message);
+                json::Json staged;
+                for (const auto& mapper : mappers)
+                {
+                    mapper(staged);
+                }
+
+                if (const auto written = staged.getJson(target); written.has_value())
+                {
+                    if (auto error = runValidator(written.value()); base::isError(error))
+                    {
+                        invalid = true;
+                        return error;
+                    }
+                }
+
+                for (const auto& mapper : mappers)
+                {
+                    mapper(*event);
+                }
+
+                return base::noError();
+            };
+
+            if (auto error = hlp::parser::parse(parser, sourceValue, isTestMode, validateAndMap); error)
+            {
+                RETURN_FAILURE(isTestMode, event, (invalid ? failureTrace4 : failureTrace) + error.value().message);
             }
 
-            if (const auto parsed = staged.getJson(target); parsed.has_value())
-            {
-                if (auto invalid = runValidator(parsed.value()); base::isError(invalid))
-                {
-                    RETURN_FAILURE(isTestMode, event, failureTrace4 + invalid.value().message);
-                }
-            }
+            RETURN_SUCCESS(isTestMode, event, successTrace);
         }
 
         // Parse source
@@ -313,20 +362,8 @@ TransformOp uriParseBuilder(const Reference& targetField,
     // assets that parse into a temporary field expect
     const auto uriParser = [&targetField](const hlp::Params& params, const schemf::IValidator& schema)
     {
-        // The schema field of the target: an item written by its index ("url.0") is the field itself. The path is
-        // kept as it was written, a name may carry an escaped dot
-        const DotPath target {targetField.dotPath()};
-        const auto& parts = target.parts();
-        if (!parts.empty())
+        if (const auto field = schemaFieldOf(targetField); !field.empty())
         {
-            auto field = targetField.dotPath();
-            const auto& last = parts.back();
-            if (parts.size() > 1
-                && std::all_of(last.begin(), last.end(), [](unsigned char c) { return std::isdigit(c); }))
-            {
-                field.erase(field.size() - last.size() - 1);
-            }
-
             const DotPath port {field + ".port"};
             if (schema.hasField(port) && schema.getJsonType(port) == json::Json::Type::Number)
             {
@@ -352,7 +389,29 @@ TransformOp filePathParseBuilder(const Reference& targetField,
                                  const std::vector<OpArg>& opArgs,
                                  const std::shared_ptr<const IBuildCtx>& buildCtx)
 {
-    return detail::specificHLPBuilder(targetField, opArgs, buildCtx, parserGetter(HLPParserType::FILE));
+    // A target that declares every member of a file in the schema ("file", "threat.indicator.file") gets them by the
+    // names the schema gives them; any other target keeps the names the assets that parse into a temporary field
+    // read. A field that only shares some of the names ("url" has "path" and "extension") is not a file.
+    const auto fileParser = [&targetField](const hlp::Params& params, const schemf::IValidator& schema)
+    {
+        if (const auto field = schemaFieldOf(targetField); !field.empty())
+        {
+            const auto declared = [&schema, &field](const char* member)
+            {
+                const DotPath path {field + "." + member};
+                return schema.hasField(path) && schema.getJsonType(path) == json::Json::Type::String;
+            };
+
+            constexpr std::array FILE_MEMBERS {"path", "directory", "name", "extension", "drive_letter"};
+            if (std::all_of(FILE_MEMBERS.begin(), FILE_MEMBERS.end(), declared))
+            {
+                return hlp::parsers::getFileFieldParser(params);
+            }
+        }
+        return hlp::parsers::getFilePathParser(params);
+    };
+
+    return hlpBuilder(targetField, opArgs, buildCtx, nullptr, fileParser);
 }
 
 // +parse_json/[$ref|value]

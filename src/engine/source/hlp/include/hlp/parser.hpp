@@ -3,11 +3,14 @@
 #define _HLP_PARSER_HPP
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
+#include <base/error.hpp>
 #include <base/json.hpp>
 #include <fmt/format.h>
 
@@ -65,17 +68,26 @@ using Result = abs::Result<ResultT>; ///< HLP parser result type.
 using Parser = abs::Parser<ResultT>; ///< HLP parser type.
 
 /**
- * @brief Runs three steps of parsing: syntax, semantic and mapping. Returns an error if any of the steps fails at any
- * point. When enableTrace is false, error messages are omitted to avoid string allocation overhead.
+ * @brief Runs the syntax and semantic steps of parsing and hands the mappers that write the result to a consumer,
+ * instead of applying them to an event.
  *
+ * The consumer decides what the mappers are applied to, and may apply them to more than one document: a mapper
+ * writes the same result each time. The mappers are only valid inside the consumer: they refer to the result of the
+ * syntax step, which this function owns, and may keep views into the text. The text must therefore stay as it is
+ * until the last mapper is applied; when it lives in a document the mappers write to, that is the same condition
+ * run() has always had, and applying them first to another document does not change it.
+ * When enableTrace is false, error messages are omitted to avoid string allocation overhead.
+ *
+ * @tparam Consumer Callable as `std::optional<base::Error>(const std::vector<Mapper>&)`.
  * @param parser Parser to run
  * @param text Text to parse
- * @param event Event to map to
  * @param enableTrace If true, builds detailed error messages on failure. If false, returns empty error messages.
- * @return std::optional<base::Error>
+ * @param consumer Called with the mappers, in the order they must be applied, when the text was parsed.
+ * @return std::optional<base::Error> The error of the syntax or the semantic step, in which case the consumer is not
+ * called, or what the consumer returns.
  */
-inline std::optional<base::Error>
-run(const Parser& parser, std::string_view text, json::Json& event, bool enableTrace = true)
+template<typename Consumer>
+std::optional<base::Error> parse(const Parser& parser, std::string_view text, bool enableTrace, Consumer&& consumer)
 {
     // Syntax parsing
     auto synRes = parser(text);
@@ -125,13 +137,34 @@ run(const Parser& parser, std::string_view text, json::Json& event, bool enableT
         return std::move(error);
     }
 
-    // Mappings
-    for (const auto& mapper : mappers)
-    {
-        mapper(event);
-    }
+    return consumer(std::as_const(mappers));
+}
 
-    return std::nullopt;
+/**
+ * @brief Runs three steps of parsing: syntax, semantic and mapping. Returns an error if any of the steps fails at any
+ * point. When enableTrace is false, error messages are omitted to avoid string allocation overhead.
+ *
+ * @param parser Parser to run
+ * @param text Text to parse
+ * @param event Event to map to
+ * @param enableTrace If true, builds detailed error messages on failure. If false, returns empty error messages.
+ * @return std::optional<base::Error>
+ */
+inline std::optional<base::Error>
+run(const Parser& parser, std::string_view text, json::Json& event, bool enableTrace = true)
+{
+    return parse(parser,
+                 text,
+                 enableTrace,
+                 [&event](const std::vector<Mapper>& mappers) -> std::optional<base::Error>
+                 {
+                     for (const auto& mapper : mappers)
+                     {
+                         mapper(event);
+                     }
+
+                     return std::nullopt;
+                 });
 }
 
 /**
