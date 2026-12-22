@@ -315,3 +315,22 @@ TEST(ContainerStateTest, KubernetesLimitsComeFromTheStatusNotTheSpec)
     EXPECT_EQ(limitsWith("1", "1"), limitsWith("2", "1")) << "a requested resize is not yet a change";
     EXPECT_NE(limitsWith("2", "1"), limitsWith("2", "2"));
 }
+
+TEST(ContainerStateTest, KubernetesLimitsKeepOnlyCpuAndMemory)
+{
+    const auto limitsWith = [](const std::string& statusLimits)
+    {
+        const auto pod = k8s::parsePod(nlohmann::json::parse(R"({
+            "metadata": {"uid": "u1", "name": "p", "namespace": "default"},
+            "spec": {"containers": [{"name": "app"}]},
+            "status": {"containerStatuses": [{"name": "app", "containerID": "containerd://abc",
+                "resources": {"limits": )" + statusLimits + R"(}}]}
+        })"));
+        return pod.containers.at(0).limits;
+    };
+
+    const auto base = limitsWith(R"({"cpu": "1", "memory": "1Gi"})");
+    EXPECT_EQ(base, limitsWith(R"({"cpu": "1", "memory": "1Gi", "ephemeral-storage": "2Gi"})"));
+    EXPECT_NE(base, limitsWith(R"({"cpu": "1", "memory": "2Gi"})"));
+    EXPECT_NE(base, limitsWith(R"({"cpu": "1"})")) << "no memory limit is not the same as a limit";
+}

@@ -32,7 +32,7 @@ namespace wazuh::container_instances
         /// container that restarted looks like one that never moved.
         std::string startedAt;
 
-        /// containerStatuses[].resources.limits as JSON: the limits the node
+        /// CPU and memory of containerStatuses[].resources.limits as JSON: what the node
         /// applied, which an in-place resize changes. The spec changes earlier,
         /// before the container's cgroup does.
         std::string limits;

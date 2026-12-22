@@ -279,11 +279,13 @@ static std::string getRowChecksum(nlohmann::json item)
 
 // Runtime counters that move on their own between scans. They are part of the inventory state, so
 // they are stored and synchronized like any other column, but a scan where only these moved is not
-// a change worth reporting: it is muted on the stateless path. They are also left out of the item
-// checksum, so integrity stays stable while the state document keeps carrying current values.
+// a change worth reporting: it is muted on the stateless path. For host rows they are also left out
+// of the item checksum, so integrity stays stable while the state document keeps carrying current
+// values.
 static const std::map<std::string, std::vector<std::string>> VOLATILE_FIELDS_BY_TABLE
 {
     // On Linux cpu_speed is the current clock of the first core, which follows frequency scaling.
+    // Most other platforms give a nominal speed; a change to it alone is muted there as well.
     {HW_TABLE, {"memory_free", "memory_used", "cpu_speed"}},
     // A package's size is measured by walking its files, so it can come back different, or not
     // at all, without the package having changed: a file removed mid-walk, an entry cap or a

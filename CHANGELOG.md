@@ -101,7 +101,7 @@
 | [#42133](https://github.com/wazuh/wazuh/issues/42133) | Reported attribute changes made through a bind mount under the path they were made through, instead of another mount of the same filesystem. |
 | [#42133](https://github.com/wazuh/wazuh/issues/42133) | Stopped reporting attribute changes, deletions and renames that the kernel then refused. |
 | [#42610](https://github.com/wazuh/wazuh/issues/42610) | Stopped reporting a container's own file as a host file when its path matches a monitored one, while still reporting changes other mount namespaces make to the monitored files themselves. |
-| [#41701](https://github.com/wazuh/wazuh/issues/41701) | Stopped reporting a hardware change when only the CPU's current clock speed moved, or only the memory in use by a container. |
+| [#41701](https://github.com/wazuh/wazuh/issues/41701) | Stopped reporting a hardware change when only the CPU's clock speed moved, and a container's hardware, process, package or network interface change when only its memory in use, CPU time, package size or traffic counters moved. |
 
 ## Prior versions
 

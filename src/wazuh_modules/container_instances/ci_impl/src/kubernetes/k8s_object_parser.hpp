@@ -184,9 +184,20 @@ namespace wazuh::container_instances::k8s
                 container.startedAt = containerStatus.value("state", nlohmann::json::object())
                                       .value("running", nlohmann::json::object())
                                       .value("startedAt", "");
-                container.limits = containerStatus.value("resources", nlohmann::json::object())
-                                       .value("limits", nlohmann::json::object())
-                                       .dump();
+
+                // Only what cpu.max and memory.max are set from: a change to any
+                // other limit is not one the hardware row shows.
+                const auto statusLimits = containerStatus.value("resources", nlohmann::json::object())
+                                              .value("limits", nlohmann::json::object());
+                auto limits = nlohmann::json::object();
+                for (const char* key : {"cpu", "memory"})
+                {
+                    if (statusLimits.contains(key))
+                    {
+                        limits[key] = statusLimits[key];
+                    }
+                }
+                container.limits = limits.dump();
 
                 const auto specIt = specsByName.find(container.name);
                 if (specIt != specsByName.end())
