@@ -12406,8 +12406,8 @@ TEST_F(SyscollectorImpTest, HardwareDriftIsStoredButOnlyALimitChangeIsReported)
     const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
     EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
-    std::vector<nlohmann::json> stateless;
-    std::vector<nlohmann::json> stateful;
+    nlohmann::json stateless = nlohmann::json::array();
+    nlohmann::json stateful = nlohmann::json::array();
 
     Syscollector::instance().init(spInfoWrapper,
                                   [&stateless](const std::string & payload)
@@ -12428,12 +12428,15 @@ TEST_F(SyscollectorImpTest, HardwareDriftIsStoredButOnlyALimitChangeIsReported)
         [](double speed, int64_t used, int64_t total, const std::string & checksum)
         {
             return nlohmann::json::array({{{"serial_number", "sn"}, {"cpu_name", "cpu"}, {"cpu_cores", 2},
-                {"cpu_speed", speed}, {"memory_total", total}, {"memory_used", used},
-                {"memory_free", total - used}, {"checksum", checksum}}});
+                    {"cpu_speed", speed}, {"memory_total", total}, {"memory_used", used},
+                    {"memory_free", total - used}, {"checksum", checksum}
+                }});
         }
     };
 
-    for (const std::string scope : {"", "c1"})
+    const std::vector<std::string> scopes {"", "c1"};
+
+    for (const auto& scope : scopes)
     {
         SCOPED_TRACE("scope: '" + scope + "'");
         auto& syscollector {Syscollector::instance()};
@@ -12446,7 +12449,7 @@ TEST_F(SyscollectorImpTest, HardwareDriftIsStoredButOnlyALimitChangeIsReported)
         syscollector.updateChanges("dbsync_hwinfo", hardwareRow(800.0, 2000, 8000, "c"), scope, true);
         // The checksum alone: an upgraded host whose readings happen to match the stored ones.
         syscollector.updateChanges("dbsync_hwinfo", hardwareRow(800.0, 2000, 8000, "c2"), scope, true);
-        EXPECT_TRUE(stateless.empty()) << stateless.front().dump();
+        EXPECT_TRUE(stateless.empty()) << stateless.dump();
         ASSERT_EQ(stateful.size(), 3u);
         EXPECT_EQ(stateful[0]["host"]["cpu"]["speed"], 800);
 
