@@ -94,8 +94,9 @@ std::optional<std::wstring> ServicesHelper::readServiceDllFromParameters(const s
 
 bool ServicesHelper::isLocalFile(const std::wstring& path)
 {
-    // A mapped network drive would reach the network on every scan.
-    if (path.size() > 2 && path[1] == L':' && GetDriveTypeW(path.substr(0, 3).c_str()) == DRIVE_REMOTE)
+    // Only fixed drives: a network, removable or optical one would be reached on every scan, and an
+    // empty one can raise a "no disk" prompt.
+    if (path.size() < 2 || path[1] != L':' || GetDriveTypeW((path.substr(0, 2) + L"\\").c_str()) != DRIVE_FIXED)
     {
         return false;
     }
