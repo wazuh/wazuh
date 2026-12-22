@@ -1423,3 +1423,38 @@ TEST_F(RetrySenderTest, ConfiguredEndpointComposesWithFileBackedTargets)
 
     EXPECT_TRUE(decodeBearer(seenSpec.headers.back(), testAgentKeyHex())->signatureValid);
 }
+
+// A re-enrollment can swap the id between a separate agentId() read and sign(): the body built for
+// 001 must be compared with the id the token names, 002 here, or it goes out and gets a 403.
+TEST_F(RetrySenderTest, TheBodysIdIsComparedWithTheIdTheTokenNames)
+{
+    struct SwappedBeforeSigning final : ISigner
+    {
+        explicit SwappedBeforeSigning(const ISigner& signsAs)
+            : m_signsAs(signsAs)
+        {
+        }
+
+        std::optional<SignedHeaders> sign(std::time_t timestamp) const override
+        {
+            return m_signsAs.sign(timestamp);
+        }
+
+        std::string agentId() const override
+        {
+            return "001";
+        }
+
+        const ISigner& m_signsAs;
+    };
+
+    JwtSigner newIdentity("002", m_keyProvider);
+    SwappedBeforeSigning signer(newIdentity);
+    RetrySender sender(m_performer, signer, m_clock, m_backoff, false);
+    auto spec = makeSpec();
+    spec.target = "/stateful";
+    spec.agentId = "001";
+
+    EXPECT_CALL(m_performer, perform(_)).Times(0);
+    EXPECT_EQ(OutcomeClass::Permanent, sender.send(spec, m_waiter, 4).outcome);
+}

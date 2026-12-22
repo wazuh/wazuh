@@ -13,12 +13,22 @@
 #include "authFailureClass.hpp"
 #include "bodyCompressor.hpp"
 #include "clockSkew.hpp"
+#include "jwt/canonicalAgentId.hpp"
 #include "requestTarget.hpp"
 
 #include <algorithm>
 #include <cstdlib>
 #include <utility>
 #include <vector>
+
+namespace
+{
+    std::string canonicalAgentId(const std::string& agentId)
+    {
+        const auto canonical = jwt_profile::v1::CanonicalAgentId::parse(agentId);
+        return canonical ? canonical->text() : agentId;
+    }
+} // namespace
 
 RetrySender::RetrySender(IHttpPerformer& performer,
                          const ISigner& signer,
@@ -307,18 +317,7 @@ std::chrono::milliseconds RetrySender::unknownAgentStep(uint32_t step)
 
 RetrySender::Result RetrySender::attemptOnce(const HttpRequestSpec& base)
 {
-    // A re-enrollment changed the id since the body was built: the manager would answer 403.
-    if (!base.agentId.empty() && base.agentId != m_signer.agentId())
-    {
-        LOGFN_INFO(m_logFn,
-                   "https_client: not sending a %s request built for agent '%s'; the agent is now '%s'.",
-                   base.target.c_str(),
-                   base.agentId.c_str(),
-                   m_signer.agentId().c_str());
-        return {OutcomeClass::Permanent, {}};
-    }
-
-    // Same for a cluster rename: the manager checks the cluster name too.
+    // A cluster rename since the body was built: the manager would answer 403.
     if (m_cluster != nullptr && !base.clusterName.empty())
     {
         const auto current = m_cluster->get().name;
@@ -384,6 +383,18 @@ RetrySender::Result RetrySender::attemptOnce(const HttpRequestSpec& base)
     if (!headers)
     {
         return {OutcomeClass::Permanent, {}}; // Unusable credentials: retrying cannot help.
+    }
+
+    // Compared with the id this token names, not a separate read that a re-enrollment could
+    // swap before signing: a body built for another id gets a 403.
+    if (!base.agentId.empty() && canonicalAgentId(base.agentId) != headers->agentId)
+    {
+        LOGFN_INFO(m_logFn,
+                   "https_client: not sending a %s request built for agent '%s'; the agent is now '%s'.",
+                   base.target.c_str(),
+                   base.agentId.c_str(),
+                   headers->agentId.c_str());
+        return {OutcomeClass::Permanent, {}};
     }
 
     if (!headers->instance.empty())

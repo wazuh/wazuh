@@ -504,10 +504,14 @@ HC_EXPORTED bool hc_submit_event(hc_handle* handle, const uint8_t* frame, size_t
 /**
  * @brief Submit a whole sync session for /stateful. Asynchronous: the
  *        outcome arrives via on_sync_response with the same session_id.
+ *        agent_id and cluster_name are the Start.agentid and Start.cluster_name
+ *        the session was built with (NULL or empty: not checked); the session is
+ *        not sent once the agent signs as another id or the cluster has another name.
  *        Returns false when the client is not running or the session
  *        queue is full.
  */
 HC_EXPORTED bool hc_submit_sync_session(hc_handle* handle, const char* session_id,
+                                        const char* agent_id, const char* cluster_name,
                                         const uint8_t* buffer, size_t length);
 
 /**
@@ -518,6 +522,7 @@ HC_EXPORTED bool hc_submit_sync_session(hc_handle* handle, const char* session_i
  *        Returns false when the client is not running or the queue is full.
  */
 HC_EXPORTED bool hc_submit_sync_session_file(hc_handle* handle, const char* session_id,
+                                             const char* agent_id, const char* cluster_name,
                                              const char* file_path, uint64_t size);
 
 /**
@@ -528,6 +533,7 @@ HC_EXPORTED bool hc_submit_sync_session_file(hc_handle* handle, const char* sess
  *        Unix-only.
  */
 HC_EXPORTED bool hc_send_sync_session(const char* socket_path, const char* session_id,
+                                      const char* agent_id, const char* cluster_name,
                                       const uint8_t* body, size_t length);
 
 /* ---- control plane ---- */

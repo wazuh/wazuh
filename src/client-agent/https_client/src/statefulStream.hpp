@@ -11,6 +11,8 @@
 #ifndef _HC_STATEFUL_STREAM_HPP
 #define _HC_STATEFUL_STREAM_HPP
 
+#include "shared_modules/sync_protocol/include/sync_session_wire.hpp"
+
 #include "callbackSink.hpp"
 #include "fileCompressor.hpp"
 #include "moduleConfig.hpp"
@@ -50,12 +52,14 @@ class StatefulStream final
 
         /// Intake: spool the buffer to a temp file and enqueue it. Returns false
         /// when the queue is full or the spool fails.
-        bool submit(const std::string& sessionId, const uint8_t* buffer, size_t length);
+        bool submit(const std::string& sessionId, const uint8_t* buffer, size_t length,
+                    const SyncSessionIdentity& identity = {});
 
         /// Intake: adopt an already-spooled session file (the intake streamed it
         /// off the local socket). The file is deleted after the session is sent.
         /// Returns false when the queue is full.
-        bool submitFile(const std::string& sessionId, const std::string& filePath, uint64_t size);
+        bool submitFile(const std::string& sessionId, const std::string& filePath, uint64_t size,
+                        const SyncSessionIdentity& identity = {});
 
         /// One sender iteration: send the next queued session (if any) and report
         /// its result. Returns true when a session was processed.
@@ -69,8 +73,7 @@ class StatefulStream final
             std::string id;
             std::shared_ptr<SpoolFile> spool; ///< RAII-deletes the temp file when done.
             uint64_t size {0};
-            std::string agentId; ///< Signer identity when queued.
-            std::string clusterName; ///< Cluster name when queued; empty if not known yet.
+            SyncSessionIdentity identity; ///< What its Start carries; an empty field is not checked.
         };
 
         struct SendResult
@@ -85,7 +88,6 @@ class StatefulStream final
         };
 
         bool acceptableId(const std::string& sessionId) const;
-        std::string clusterName() const;
         bool enqueue(Session session);
         bool popNext(Session& out);
         SendResult sendSession(const Session& session, Waiter& waiter);
@@ -98,8 +100,6 @@ class StatefulStream final
         ISpoolFileFactory& m_spoolFactory;
         IFileCompressor& m_fileCompressor;
         ICallbackSink& m_sink;
-        const ISigner& m_signer;
-        const ClusterIdentity* m_cluster;
 
         mutable std::mutex m_mutex;
         std::deque<Session> m_queue;

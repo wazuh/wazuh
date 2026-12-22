@@ -197,12 +197,13 @@ void HttpsClientFacade::startSyncIntake()
     m_syncIntake = std::make_unique<SyncIntake>(
                        m_config.syncSocketPath,
                        spoolDir,
-                       [this](const std::string & sessionId, const std::string & path, uint64_t size)
+                       [this](const std::string & sessionId, const SyncSessionIdentity & identity,
+                              const std::string & path, uint64_t size)
     {
         // The intake streamed the session to `path`; hand it to the stateful
         // stream, which adopts and deletes it after sending — or right away if
         // it cannot take it.
-        if (!m_stateful.submitFile(sessionId, path, size))
+        if (!m_stateful.submitFile(sessionId, path, size, identity))
         {
             // Say so on both channels: the producer is another process and only
             // sees the intake's answer, while the outcome of every other session
@@ -445,7 +446,8 @@ bool HttpsClientFacade::submitEvent(const uint8_t* frame, size_t length)
     return result.accepted;
 }
 
-bool HttpsClientFacade::submitSyncSession(const char* sessionId, const uint8_t* buffer, size_t length)
+bool HttpsClientFacade::submitSyncSession(const char* sessionId, const SyncSessionIdentity& identity,
+                                          const uint8_t* buffer, size_t length)
 {
     std::lock_guard<std::mutex> lock(m_lifecycleMutex);
 
@@ -454,12 +456,13 @@ bool HttpsClientFacade::submitSyncSession(const char* sessionId, const uint8_t* 
         return false;
     }
 
-    const bool queued = m_stateful.submit(sessionId, buffer, length);
+    const bool queued = m_stateful.submit(sessionId, buffer, length, identity);
     m_statefulWaiter.notify(); // Wake the sender promptly.
     return queued;
 }
 
-bool HttpsClientFacade::submitSyncSessionFile(const char* sessionId, const char* filePath, uint64_t size)
+bool HttpsClientFacade::submitSyncSessionFile(const char* sessionId, const SyncSessionIdentity& identity,
+                                              const char* filePath, uint64_t size)
 {
     std::lock_guard<std::mutex> lock(m_lifecycleMutex);
 
@@ -468,7 +471,7 @@ bool HttpsClientFacade::submitSyncSessionFile(const char* sessionId, const char*
         return false;
     }
 
-    const bool queued = m_stateful.submitFile(sessionId, filePath, size);
+    const bool queued = m_stateful.submitFile(sessionId, filePath, size, identity);
     m_statefulWaiter.notify(); // Wake the sender promptly.
     return queued;
 }

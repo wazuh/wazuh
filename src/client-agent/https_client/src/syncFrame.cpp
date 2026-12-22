@@ -136,16 +136,41 @@ namespace
 
         return SyncFrameResult::Ok;
     }
+
+    SyncFrameResult readIdentityField(const SyncReadFn& read, std::string& field)
+    {
+        std::array<uint8_t, 4> lenBytes {};
+
+        if (const auto result = readAll(read, lenBytes.data(), 4); result != SyncFrameResult::Ok)
+        {
+            return result;
+        }
+
+        const uint32_t len = getU32(lenBytes.data());
+
+        if (len > SYNC_IDENTITY_MAX_LENGTH)
+        {
+            return SyncFrameResult::Malformed;
+        }
+
+        field.assign(len, '\0');
+        return len == 0 ? SyncFrameResult::Ok : readAll(read, field.data(), len);
+    }
 } // namespace
 
 bool writeSyncSessionFrame(const SyncWriteFn& write, const std::string& sessionId,
-                           const uint8_t* body, size_t length)
+                           const SyncSessionIdentity& identity, const uint8_t* body, size_t length)
 {
     std::vector<uint8_t> header;
-    header.reserve(SYNC_FRAME_MAGIC.size() + 4 + sessionId.size() + 8);
+    header.reserve(SYNC_FRAME_MAGIC.size() + 4 + sessionId.size() + 8 + identity.agentId.size() +
+                   identity.clusterName.size() + 8);
     header.insert(header.end(), SYNC_FRAME_MAGIC.begin(), SYNC_FRAME_MAGIC.end());
     putU32(header, static_cast<uint32_t>(sessionId.size()));
     header.insert(header.end(), sessionId.begin(), sessionId.end());
+    putU32(header, static_cast<uint32_t>(identity.agentId.size()));
+    header.insert(header.end(), identity.agentId.begin(), identity.agentId.end());
+    putU32(header, static_cast<uint32_t>(identity.clusterName.size()));
+    header.insert(header.end(), identity.clusterName.begin(), identity.clusterName.end());
     putU64(header, static_cast<uint64_t>(length));
 
     if (!writeAll(write, header.data(), header.size()))
@@ -157,7 +182,7 @@ bool writeSyncSessionFrame(const SyncWriteFn& write, const std::string& sessionI
 }
 
 SyncFrameResult readSyncSessionFrame(const SyncReadFn& read, std::FILE* out, std::string& sessionId,
-                                     uint64_t& size, uint64_t maxBody)
+                                     SyncSessionIdentity& identity, uint64_t& size, uint64_t maxBody)
 {
     std::array<uint8_t, 4> magic {};
 
@@ -199,6 +224,18 @@ SyncFrameResult readSyncSessionFrame(const SyncReadFn& read, std::FILE* out, std
         return SyncFrameResult::Malformed;
     }
 
+    SyncSessionIdentity readIdentity;
+
+    if (const auto result = readIdentityField(read, readIdentity.agentId); result != SyncFrameResult::Ok)
+    {
+        return result;
+    }
+
+    if (const auto result = readIdentityField(read, readIdentity.clusterName); result != SyncFrameResult::Ok)
+    {
+        return result;
+    }
+
     std::array<uint8_t, 8> bodyLenBytes {};
 
     if (const auto result = readAll(read, bodyLenBytes.data(), 8); result != SyncFrameResult::Ok)
@@ -219,6 +256,7 @@ SyncFrameResult readSyncSessionFrame(const SyncReadFn& read, std::FILE* out, std
     }
 
     sessionId = std::move(id);
+    identity = std::move(readIdentity);
     size = bodyLen;
     return SyncFrameResult::Ok;
 }

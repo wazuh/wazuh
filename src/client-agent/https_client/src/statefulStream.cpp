@@ -45,18 +45,12 @@ StatefulStream::StatefulStream(const ModuleConfig& config,
     , m_spoolFactory(spoolFactory)
     , m_fileCompressor(fileCompressor)
     , m_sink(sink)
-    , m_signer(signer)
-    , m_cluster(cluster)
     , m_maxQueue(STATEFUL_MAX_QUEUE)
 {
 }
 
-std::string StatefulStream::clusterName() const
-{
-    return m_cluster != nullptr ? m_cluster->get().name : std::string {};
-}
-
-bool StatefulStream::submit(const std::string& sessionId, const uint8_t* buffer, size_t length)
+bool StatefulStream::submit(const std::string& sessionId, const uint8_t* buffer, size_t length,
+                            const SyncSessionIdentity& identity)
 {
     if (!acceptableId(sessionId))
     {
@@ -71,15 +65,15 @@ bool StatefulStream::submit(const std::string& sessionId, const uint8_t* buffer,
         return false; // Spool failure: nothing enqueued.
     }
 
-    return enqueue(Session {sessionId, std::move(spool), length, m_signer.agentId(), clusterName()});
+    return enqueue(Session {sessionId, std::move(spool), length, identity});
 }
 
 bool StatefulStream::submitFile(const std::string& sessionId, const std::string& filePath,
-                                uint64_t size)
+                                uint64_t size, const SyncSessionIdentity& identity)
 {
     // Adopt the file first: it is ours from here on, so every rejection below
     // still deletes it instead of stranding it in the spool directory.
-    Session session {sessionId, std::make_shared<SpoolFile>(filePath), size, m_signer.agentId(), clusterName()};
+    Session session {sessionId, std::make_shared<SpoolFile>(filePath), size, identity};
 
     if (!acceptableId(sessionId))
     {
@@ -168,8 +162,8 @@ StatefulStream::SendResult StatefulStream::sendSession(const Session& session, W
     spec.maxResponseBytes = STATEFUL_MAX_RESPONSE_BYTES;
     spec.timeoutMs = m_config.statefulTimeoutMs;
     spec.headers.push_back("X-Session-Id: " + session.id); // Stable across retries (LRU dedup).
-    spec.agentId = session.agentId; // Start.agentid was stamped from the identity in use at submit time.
-    spec.clusterName = session.clusterName;
+    spec.agentId = session.identity.agentId;
+    spec.clusterName = session.identity.clusterName;
 
     // Compress once, up front -- not per retry attempt like the in-memory send
     // paths, since this body can be multi-MB and STATEFUL_MAX_ATTEMPTS allows

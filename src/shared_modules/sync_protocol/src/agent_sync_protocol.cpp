@@ -1041,7 +1041,8 @@ flatbuffers::Offset<Wazuh::SyncSchema::Start> AgentSyncProtocol::waitMetadataAnd
     Mode mode,
     const std::vector<std::string>& uniqueIndices,
     Option option,
-    std::optional<uint64_t> globalVersion)
+    std::optional<uint64_t> globalVersion,
+    SyncSessionIdentity* identity)
 {
     // Declare metadata variables outside try block for proper cleanup in catch
     agent_metadata_t metadata{};
@@ -1132,9 +1133,14 @@ flatbuffers::Offset<Wazuh::SyncSchema::Start> AgentSyncProtocol::waitMetadataAnd
         // with another spelling ("0001") must still synchronize, so the claim goes out in that same
         // canonical form. Anything that is not an id goes out verbatim, and the manager rejects it.
         const auto canonicalAgentId = jwt_profile::v1::CanonicalAgentId::parse(metadata.agent_id);
-        auto agentid =
-            builder.CreateString(canonicalAgentId ? canonicalAgentId->text() : std::string {metadata.agent_id});
+        const std::string agentIdText = canonicalAgentId ? canonicalAgentId->text() : std::string {metadata.agent_id};
+        auto agentid = builder.CreateString(agentIdText);
         auto clustername = builder.CreateString(metadata.cluster_name);
+
+        if (identity != nullptr)
+        {
+            *identity = {agentIdText, metadata.cluster_name};
+        }
 
         auto groups = builder.CreateVector(groups_vec);
 
@@ -1220,7 +1226,8 @@ uint64_t AgentSyncProtocol::nextSessionId()
     return (static_cast<uint64_t>(now) << 12) | (counter.fetch_add(1) & 0xFFF);
 }
 
-std::vector<uint8_t> AgentSyncProtocol::buildFullSessionMessage(const SessionContent& content)
+std::vector<uint8_t> AgentSyncProtocol::buildFullSessionMessage(const SessionContent& content,
+                                                                SyncSessionIdentity& identity)
 {
     try
     {
@@ -1232,7 +1239,8 @@ std::vector<uint8_t> AgentSyncProtocol::buildFullSessionMessage(const SessionCon
                                                            content.mode,
                                                            content.indices,
                                                            content.option,
-                                                           content.globalVersion);
+                                                           content.globalVersion,
+                                                           &identity);
 
         if (startOffset.IsNull())
         {
@@ -1382,7 +1390,8 @@ bool AgentSyncProtocol::runSession(const SessionContent& content)
         m_syncState.currentSession = session;
     }
 
-    const auto message = buildFullSessionMessage(content);
+    SyncSessionIdentity identity;
+    const auto message = buildFullSessionMessage(content, identity);
 
     if (message.empty())
     {
@@ -1407,7 +1416,7 @@ bool AgentSyncProtocol::runSession(const SessionContent& content)
             return false;
         }
 
-        if (!m_syncTransport->sendSession(session, message))
+        if (!m_syncTransport->sendSession(session, message, identity))
         {
             m_logger(LOG_DEBUG, "Failed to hand session " + std::to_string(session) + " to the agent.");
 

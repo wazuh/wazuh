@@ -599,7 +599,7 @@ TEST_F(FacadeE2eTest, LargeSyncSessionFromTheIntakeSocketReachesTheManager)
 
     std::string body(2u * 1024 * 1024, 'S'); // 2 MB, far past the 64 KB DGRAM cap.
     ASSERT_TRUE(
-        sendSyncSession(sockPath, "intake-session-1", reinterpret_cast<const uint8_t*>(body.data()), body.size()));
+        sendSyncSession(sockPath, "intake-session-1", {}, reinterpret_cast<const uint8_t*>(body.data()), body.size()));
 
     // The session crossed the socket, was spooled, and was POSTed to the mock.
     EXPECT_TRUE(waitFor(recorder.syncCount, 1, 5000));
@@ -642,7 +642,7 @@ TEST_F(FacadeE2eTest, AHeldStatefulRequestDoesNotStallStatelessOrControl)
 
     const std::string session(256 * 1024, 'H');
     ASSERT_TRUE(hc_submit_sync_session(
-                    handle, "held-session-1", reinterpret_cast<const uint8_t*>(session.data()), session.size()));
+                    handle, "held-session-1", nullptr, nullptr, reinterpret_cast<const uint8_t*>(session.data()), session.size()));
     std::this_thread::sleep_for(std::chrono::milliseconds {scaledTimeout(300)}); // Get inside the POST.
 
     // Stateless keeps going while the session is stuck mid-flight.
@@ -1178,7 +1178,7 @@ TEST_F(FacadeE2eTest, RegistersAndRunsTheDataStreams)
     const uint8_t frame[] = "1:/var/log/syslog:e2e";
     EXPECT_TRUE(hc_submit_event(handle, frame, sizeof(frame) - 1));
     const uint8_t session[] = "FULLSESSION:syscollector:body";
-    EXPECT_TRUE(hc_submit_sync_session(handle, "sess-e2e", session, sizeof(session) - 1));
+    EXPECT_TRUE(hc_submit_sync_session(handle, "sess-e2e", nullptr, nullptr, session, sizeof(session) - 1));
     EXPECT_TRUE(waitFor(recorder.syncCount, 1, 3000));
 
     hc_destroy(handle); // Drains (final flush + Notify) and joins.
