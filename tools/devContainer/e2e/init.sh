@@ -167,6 +167,9 @@ function open_manager_listeners() {
         s|<bind_addr>127\.0\.0\.1</bind_addr>|<bind_addr>0.0.0.0</bind_addr>|
     }" "$conf"
 
+    # The installer writes the legacy channel disabled; the 4.x containers enroll on 1515 and report on 1514.
+    sed -i "/<legacy>/,/<\/legacy>/s|<enabled>no</enabled>|<enabled>yes</enabled>|" "$conf"
+
     # Editors and package upgrades reset the group; remoted runs as wazuh-manager
     # and reports a permission failure as "Error reading XML file (line 0)".
     chown root:wazuh-manager "$conf"
