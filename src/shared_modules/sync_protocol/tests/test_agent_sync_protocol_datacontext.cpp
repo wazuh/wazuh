@@ -18,6 +18,7 @@
 
 #include "gmock/gmock.h"
 #include "mock_sync_transport.hpp"
+#include "integrity_progress_printer.hpp"
 #include "gtest/gtest.h"
 
 #include "agent_sync_protocol.hpp"
