@@ -102,6 +102,10 @@ def test_validation_check_exp_ok(exp, regex_name):
     ('543a', _numbers),
     ('number', _numbers_or_all),
     ('2380234all', _numbers_or_all),
+    ('5\n', _numbers),
+    ('all\n', _numbers_or_all),
+    ('\u0665', _numbers),
+    ('\uff15', _numbers_or_all),
     # names
     ('alphanumeric1_$param2', _alphanumeric_param),
     ('file-$', _array_names),
