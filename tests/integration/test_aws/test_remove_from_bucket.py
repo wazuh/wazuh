@@ -15,7 +15,7 @@ from wazuh_testing.modules.aws.patterns import REMOVE_S3_FILE
 # Local module imports
 from . import event_monitor
 from .configurator import configurator
-from .utils import ERROR_MESSAGE, TIMEOUT, local_internal_options
+from .utils import ERROR_MESSAGE, REMOVE_LOG_STREAM, TIMEOUT, local_internal_options
 
 pytestmark = [pytest.mark.agent, pytest.mark.linux]
 
@@ -215,6 +215,7 @@ def test_remove_log_stream(
             brief: Handle the monitoring of a specified file.
     assertions:
         - Check in the log that the module was called with correct parameters.
+        - Check in the log that the module removed the log stream.
         - Check in the log group that the created stream was removed.
     input_description:
         - The `configuration_defaults` file provides the module configuration for this test.
@@ -247,6 +248,14 @@ def test_remove_log_stream(
     )
 
     assert log_monitor.callback_result is not None, ERROR_MESSAGE['incorrect_parameters']
+
+    # The module logs the wodle output once the wodle exits, so the stream is gone by this line
+    log_monitor.start(
+        timeout=TIMEOUT[60],
+        callback=event_monitor.make_aws_callback(pattern=REMOVE_LOG_STREAM)
+    )
+
+    assert log_monitor.callback_result is not None, ERROR_MESSAGE['log_stream_not_removed']
 
     for log_client in logs_clients:
         assert not log_stream_exists(log_stream=metadata['log_stream_name'], log_group=log_group_name,
