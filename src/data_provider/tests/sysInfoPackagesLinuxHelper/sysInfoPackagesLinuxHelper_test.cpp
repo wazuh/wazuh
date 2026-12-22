@@ -348,6 +348,37 @@ TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgInformationEmptyOptionalFields)
     EXPECT_EQ("", jsPackageInfo["architecture"]);
 }
 
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgInformationAcceptedStatus)
+{
+    // A package with a trigger outstanding (libc-bin's ldconfig during an apt transaction) is still installed.
+    const std::vector<std::string> statuses
+    {
+        "install ok installed", "hold ok installed", "deinstall ok installed", "install ok triggers-pending", "install ok triggers-awaited"
+    };
+
+    for (const auto& status : statuses)
+    {
+        const auto& jsPackageInfo { PackageLinuxHelper::parseDpkg({"Package: libc-bin", "Status: " + status, "Version: 2.39-0ubuntu8.6"}) };
+        ASSERT_FALSE(jsPackageInfo.empty()) << status;
+        EXPECT_EQ("libc-bin", jsPackageInfo["name"]) << status;
+        EXPECT_EQ("2.39-0ubuntu8.6", jsPackageInfo["version_"]) << status;
+    }
+}
+
+TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgInformationRejectedStatus)
+{
+    const std::vector<std::string> statuses
+    {
+        "purge ok not-installed", "deinstall ok config-files", "install ok half-installed", "install reinstreq half-installed",
+        "install ok unpacked", "install ok half-configured", "install reinstreq installed", "install reinstreq triggers-pending"
+    };
+
+    for (const auto& status : statuses)
+    {
+        EXPECT_TRUE(PackageLinuxHelper::parseDpkg({"Package: libc-bin", "Status: " + status}).empty()) << status;
+    }
+}
+
 TEST_F(SysInfoPackagesLinuxHelperTest, parseDpkgInformationInvalidSize)
 {
     EXPECT_THROW(PackageLinuxHelper::parseDpkg({"Package: zlib1g-dev", "Status: install ok installed", "Installed-Size: abc"}),
