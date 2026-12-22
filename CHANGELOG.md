@@ -52,6 +52,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
 
 ## Prior versions
 
