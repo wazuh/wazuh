@@ -348,6 +348,10 @@ check "unset, marker but no anchor: aborts as the agent would refuse to start" "
       "$(log_count unset_marker "Upgrade failed. <ssl><verification_mode> is unset and no trust anchor is present at ./etc/certs/root-ca.pem, but ./etc/certs/.anchor-committed shows this agent held one")"
 check "the upgrade result is 2 with the marker but no anchor" "2" \
       "$(cat "${WORK}/unset_marker/var/upgrade/upgrade_result" 2>/dev/null)"
+check "unset, marker but no anchor: the no-anchor line does not promise an unverified agent" "0" \
+      "$(log_count unset_marker "will run unverified")"
+check "unset, marker but no anchor: the no-anchor line says the agent would refuse to start" "1" \
+      "$(log_count unset_marker "No trust anchor is present at ./etc/certs/root-ca.pem; ./etc/certs/.anchor-committed shows this agent held one, so with no <ssl><verification_mode> the upgraded agent refuses to start instead of running unverified")"
 
 CASE_SETUP=with_marker run_case unset_marker_anchor "${LEGACY_CONF}" yes 5.0.0 yes
 check "unset, marker and anchor: no abort" "0" "$(log_count unset_marker_anchor "Upgrade failed. <ssl>")"

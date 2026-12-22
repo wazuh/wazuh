@@ -10,8 +10,9 @@
 # That block is cut out of the real script and run against a throwaway install directory, with
 # stubs for the config reader, the trust store probe and abort_upgrade, so no manager, MSI or
 # Windows host is needed. The trust store probe itself, probe_server_verified(), is cut out the
-# same way and driven with a stubbed Invoke-WebRequest. Runs on any PowerShell 7 (pwsh), Linux
-# included.
+# same way and driven with a stubbed Invoke-WebRequest, together with probe_server(), which tells it
+# whether a handshake without verification works on this host. agent_runs_current_ssl() is driven
+# with a stubbed Get-Process. Runs on any PowerShell 7 (pwsh), Linux included.
 #
 #   pwsh -NoProfile -File test_do_upgrade_gate.ps1
 
@@ -32,8 +33,9 @@ $script:failures = 0
 # <certificate_authorities> ($null: absent). $anchor and $marker create certs\root-ca.pem and
 # certs\.anchor-committed. $probe is what the trust store probe answers. The case passes when the
 # gate aborts (or not) as $abort says, the log matches $pattern and, with $no_probe, the store
-# was never probed. $endpoint is the prefix the agent dials ("": none).
-function Test-Gate($name, $mode, $ca, $anchor, $marker, $probe, $abort, $pattern, $no_probe, $endpoint = 'wazuh-manager') {
+# was never probed. $endpoint is the prefix the agent dials ("": none) and $agent what
+# agent_runs_current_ssl answers.
+function Test-Gate($name, $mode, $ca, $anchor, $marker, $probe, $abort, $pattern, $no_probe, $endpoint = 'wazuh-manager', $agent = 'yes') {
     $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
     New-Item -ItemType Directory -Path (Join-Path $root "upgrade"), (Join-Path $root "certs") | Out-Null
     if ($anchor) { Set-Content -Path (Join-Path $root "certs/root-ca.pem") -Value "anchor" }
@@ -43,6 +45,7 @@ function Test-Gate($name, $mode, $ca, $anchor, $marker, $probe, $abort, $pattern
     $global:stub_ca = $ca
     $global:stub_probe = $probe
     $global:stub_probed = $false
+    $global:stub_agent = $agent
     $block = [ScriptBlock]::Create(@"
 function get_conf_value(`$block, `$sub, `$tag) {
     if (`$tag -eq 'verification_mode') { return `$global:stub_mode }
@@ -55,6 +58,9 @@ function abort_upgrade(`$code) {
 function probe_server_verified {
     `$global:stub_probed = `$true
     return `$global:stub_probe
+}
+function agent_runs_current_ssl {
+    return `$global:stub_agent
 }
 `$wazuhDir = '$root\'
 `$normalizedWazuhDir = '$root'
@@ -97,6 +103,8 @@ Test-Gate "unset, no anchor: proceeds under 'none'" $null $null $false $false "n
 Test-Gate "unset, no anchor: the hint names --certs-only" $null $null $false $false "not_verified" $false "mint a token on the master \(wazuh-manager-authd --create-enrollment-token --address 192\.0\.2\.10 --port 1517 --prefix wazuh-manager --no-credential\).*wazuh-agent-auth\.exe --token-file <file> --certs-only from [^ ]*[^\\] and start the agent" $true
 Test-Gate "unset, no anchor, unprefixed endpoint: the token keeps it unprefixed" $null $null $false $false "not_verified" $false "--address 192\.0\.2\.10 --port 1517 --prefix / --no-credential" $true ""
 Test-Gate "unset, marker but no anchor: aborts" $null $null $false $true "verified" $true "is unset and no trust anchor is present .* shows this agent held one" $true
+Test-Gate "unset, marker but no anchor: the no-anchor line says the agent would refuse to start" $null $null $false $true "verified" $true "No trust anchor is present at [^;]*; [^ ]*\.anchor-committed shows this agent held one, so with no <ssl><verification_mode> the upgraded agent refuses to start instead of running unverified" $true
+Test-Gate "unset, marker but no anchor: no line promises an unverified agent" $null $null $false $true "verified" $true "^(?![\s\S]*will run unverified)" $true
 Test-Gate "unset, anchor: 'full', the store is not probed" $null $null $true $false "not_verified" $false "A trust anchor will be in place" $true
 Test-Gate "unset, marker and anchor: no abort" $null $null $true $true "not_verified" $false "A trust anchor will be in place" $true
 Test-Gate "unset, <certificate_authorities> missing: 'certificate', aborts" $null "C:\missing\ca.pem" $false $false "verified" $true "'certificate' but <certificate_authorities> \('C:\\missing\\ca\.pem'\) is missing or unreadable" $true
@@ -110,7 +118,13 @@ Test-Gate "explicit full, CA missing: aborts even with an anchor" "full" "C:\mis
 # An explicit 'system' aborts only when the store was checked and does not verify the manager.
 Test-Gate "explicit system, verified: proceeds" "system" $null $false $false "verified" $false "already verifies the manager's certificate" $false
 Test-Gate "explicit system, not verified, no anchor: aborts" "system" $null $false $false "not_verified" $true "explicitly 'system' but the system trust store does not verify the manager's certificate at 192\.0\.2\.10:1517.*Import the manager's CA" $false
-Test-Gate "explicit system, could not be checked, no anchor: proceeds" "system" $null $false $false "unknown" $false "explicitly 'system' and the system trust store could not be checked against the manager's certificate at 192\.0\.2\.10:1517 from this host.*proceeding" $false
+# Proceeding on a store that could not be checked rests on the running agent: it must run the
+# <ssl> the upgraded one will read.
+Test-Gate "explicit system, could not be checked, no anchor: proceeds" "system" $null $false $false "unknown" $false "explicitly 'system' and the system trust store could not be checked against the manager's certificate at 192\.0\.2\.10:1517 from this host.*The running agent started after ossec\.conf last changed.*proceeding" $false
+Test-Gate "explicit system, could not be checked, no anchor, ossec.conf changed since the agent started: aborts" "system" $null $false $false "unknown" $true "no trust anchor is present at [^,]*, and ossec\.conf changed after the running agent started.*Restart the agent so it reads ossec\.conf.*See the 'No trust anchor' line above" $false 'wazuh-manager' 'changed'
+Test-Gate "explicit system, could not be checked, no anchor, no running agent: aborts" "system" $null $false $false "unknown" $true "and no running wazuh-agent process was found" $false 'wazuh-manager' 'not_running'
+Test-Gate "explicit system, could not be checked, anchor, ossec.conf changed: the anchor decides" "system" $null $true $false "unknown" $false "could not be checked against the manager's certificate at 192\.0\.2\.10:1517, but a trust anchor is present" $false 'wazuh-manager' 'changed'
+Test-Gate "explicit system, verified, ossec.conf changed: the store decides" "system" $null $false $false "verified" $false "already verifies the manager's certificate" $false 'wazuh-manager' 'changed'
 Test-Gate "explicit system, not verified, anchor: proceeds on the anchor" "system" $null $true $false "not_verified" $false "does not verify the manager's certificate at 192\.0\.2\.10:1517, but a trust anchor is present" $false
 Test-Gate "explicit system, could not be checked, anchor: proceeds on the anchor" "system" $null $true $false "unknown" $false "could not be checked against the manager's certificate at 192\.0\.2\.10:1517, but a trust anchor is present" $false
 Test-Gate "explicit system with a CA: aborts before probing" "system" "C:\ca.pem" $false $false "verified" $true "is 'system' but <certificate_authorities> \('C:\\ca\.pem'\) is also set" $true
@@ -122,7 +136,7 @@ Test-Gate "unknown mode: aborts" "Full" $null $true $false "verified" $true "'Fu
 
 # probe_server_verified(): how each failure of the verifying request is classified.
 $start = $source.IndexOf('function probe_server_verified(')
-$end = $source.IndexOf('# Defaults for the components an <endpoint> value leaves out')
+$end = $source.IndexOf('# Whether the running agent runs the <ssl> that ossec.conf holds now.')
 if ($start -lt 0 -or $end -le $start) {
     Write-Output "FAIL - probe_server_verified() was not found in $target"
     exit 1
@@ -183,6 +197,115 @@ Test-Verify "handshake failure and no unverified one: unknown" "SecureChannelFai
 Test-Verify "no answer: unknown" "Timeout" $true $false "unknown" "not possible: the HTTPS request failed before any verdict"
 Test-Verify "not a WebException: unknown" "other" $true $false "unknown" "not possible: the HTTPS request failed before any verdict on the certificate \(HttpRequestException"
 Test-Verify "no Invoke-WebRequest: unknown" $null $false $true "unknown" "Invoke-WebRequest is not available"
+
+# probe_server() then probe_server_verified(), as the script runs them: whether a handshake
+# without verification worked decides what a failed verified one means.
+$start = $source.IndexOf('function probe_server(')
+$end = $source.IndexOf('# Same target as probe_server(), but with the OS')
+if ($start -lt 0 -or $end -le $start) {
+    Write-Output "FAIL - probe_server() was not found in $target"
+    exit 1
+}
+$probe_server_fn = $source.Substring($start, $end - $start)
+if (-not ([System.Management.Automation.PSTypeName]'WazuhProbeTrust').Type) {
+    Add-Type -TypeDefinition 'public static class WazuhProbeTrust { public static System.Net.Security.RemoteCertificateValidationCallback Always = null; }'
+}
+
+# $server_failure and $verify_failure are what the stubbed Invoke-WebRequest throws on the
+# unverified and on the verified request ($null: it answers). probe_tcp answers $true. The case
+# passes when probe_server() leaves $flag in $script:probe_handshake_ok and the verified check
+# returns $expected.
+function Test-Handshake($name, $server_failure, $verify_failure, $flag, $expected) {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Path (Join-Path $root "upgrade") | Out-Null
+
+    $global:stub_failures = [System.Collections.Generic.Queue[object]]::new()
+    $global:stub_failures.Enqueue($server_failure)
+    $global:stub_failures.Enqueue($verify_failure)
+    $block = [ScriptBlock]::Create(@"
+function Get-Command(`$name) { return `$true }
+function probe_tcp(`$server, `$port) { return `$true }
+function Invoke-WebRequest(`$Uri, [switch]`$UseBasicParsing, `$TimeoutSec, [switch]`$DisableKeepAlive) {
+    `$failure = `$global:stub_failures.Dequeue()
+    if (`$null -eq `$failure) { return [pscustomobject]@{ StatusCode = 200 } }
+    throw [System.Net.WebException]::new('stubbed', [System.Net.WebExceptionStatus]::`$failure)
+}
+`$script:probe_handshake_ok = `$false
+$probe_server_fn
+$probe_fn
+`$null = probe_server '192.0.2.10' '1517' 'wazuh-manager'
+`$script:probe_handshake_ok
+probe_server_verified '192.0.2.10' '1517' 'wazuh-manager'
+"@)
+
+    Push-Location $root
+    $flag_left, $verdict = & $block
+    Pop-Location
+    Remove-Item -Recurse -Force $root
+
+    $script:checks++
+    if ($flag_left -eq $flag -and $verdict -eq $expected) {
+        Write-Output "ok   - $name"
+    } else {
+        $script:failures++
+        Write-Output "FAIL - $name"
+        Write-Output "--- probe_handshake_ok: $flag_left, verdict: $verdict ---"
+    }
+}
+
+Test-Handshake "unverified handshake works, verified one fails: not verified" $null "SecureChannelFailure" $true "not_verified"
+Test-Handshake "no handshake at all (TCP fallback): unknown" "SecureChannelFailure" "SecureChannelFailure" $false "unknown"
+Test-Handshake "unverified handshake works, verified one answers: verified" $null $null $true "verified"
+
+# agent_runs_current_ssl(): the running agent against the time ossec.conf was last written.
+$start = $source.IndexOf('function agent_runs_current_ssl')
+$end = $source.IndexOf('# Defaults for the components an <endpoint> value leaves out')
+if ($start -lt 0 -or $end -le $start) {
+    Write-Output "FAIL - agent_runs_current_ssl() was not found in $target"
+    exit 1
+}
+$agent_fn = $source.Substring($start, $end - $start)
+
+# $starts holds the start time of each wazuh-agent process the stubbed Get-Process returns, in
+# minutes from the time ossec.conf was written ("none": a process whose start time cannot be
+# read); $conf creates ossec.conf.
+function Test-Agent($name, $starts, $conf, $expected) {
+    $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Path $root | Out-Null
+    $written = [datetime]::new(2026, 1, 1, 12, 0, 0, [DateTimeKind]::Utc)
+    if ($conf) {
+        Set-Content -Path (Join-Path $root "ossec.conf") -Value "<ossec_config/>"
+        (Get-Item (Join-Path $root "ossec.conf")).LastWriteTimeUtc = $written
+    }
+    $global:stub_procs = @(foreach ($start in $starts) {
+        if ($start -eq 'none') { [pscustomobject]@{ StartTime = $null } }
+        else { [pscustomobject]@{ StartTime = $written.AddMinutes($start).ToLocalTime() } }
+    })
+    $block = [ScriptBlock]::Create(@"
+function Get-Process(`$Name, `$ErrorAction) { return `$global:stub_procs }
+`$wazuhDir = '$root'
+$agent_fn
+agent_runs_current_ssl
+"@)
+    $answer = & $block
+    Remove-Item -Recurse -Force $root
+
+    $script:checks++
+    if ($answer -eq $expected) {
+        Write-Output "ok   - $name"
+    } else {
+        $script:failures++
+        Write-Output "FAIL - $name"
+        Write-Output "--- returned: $answer ---"
+    }
+}
+
+Test-Agent "agent started after ossec.conf was written: yes" @(5) $true "yes"
+Test-Agent "ossec.conf written after the agent started: changed" @(-5) $true "changed"
+Test-Agent "one of two processes started before the write: changed" @(5, -5) $true "changed"
+Test-Agent "no wazuh-agent process: not_running" @() $true "not_running"
+Test-Agent "a start time that cannot be read: not_running" @('none') $true "not_running"
+Test-Agent "no ossec.conf: not_running" @(5) $false "not_running"
 
 Write-Output ""
 Write-Output "$($script:checks) checks, $($script:failures) failed"

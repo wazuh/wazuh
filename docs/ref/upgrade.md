@@ -530,7 +530,7 @@ No trust anchor is present at ./etc/certs/root-ca.pem; the upgraded agent will r
 <ssl><verification_mode> is unset and no trust anchor is present, so the upgraded agent resolves to 'none' and runs unverified, as the running agent does; proceeding. See the 'No trust anchor' line above for how to install the anchor.
 ```
 
-Upgrading again does not change this: the manager delivers its CA only when upgrading a 4.x agent. To have the agent verify the manager, install the anchor with [`wazuh-agent-auth --certs-only`](modules/client/README.md#enrolling-or-re-pointing-an-agent), which keeps the agent's id:
+Upgrading again does not change this: the manager delivers its CA only when upgrading a 4.x agent. The one exception is an agent left with `(4126)`: the copy of the CA waiting in `var/incoming` is installed by a later upgrade once `openssl` is found on the host. To have the agent verify the manager, install the anchor with [`wazuh-agent-auth --certs-only`](modules/client/README.md#enrolling-or-re-pointing-an-agent), which keeps the agent's id:
 
 1. On the master, mint a token. `--no-credential` is enough, since the token is only used to fetch and pin the CA. It must name the address, port and prefix the agent already dials, or `--certs-only` re-points the agent's `<manager><endpoint>` to the token's: use the host from the agent's `<endpoint>` (or `<address>`) as `--address`, and add `--port` and `--prefix` when the agent reaches the manager through something other than the master's own `remote.https` port and prefix, such as a load balancer (`--prefix /` when the agent dials the manager with no prefix):
    ```bash

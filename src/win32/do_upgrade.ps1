@@ -744,6 +744,29 @@ function probe_server_verified($server, $port, $endpoint) {
     }
 }
 
+# Whether the running agent runs the <ssl> that ossec.conf holds now. It reads <ssl> only when it
+# starts, so an ossec.conf written after the process started was edited after the agent read it.
+# Returns "yes", "changed", or "not_running" when no wazuh-agent process (or its start time) is
+# found.
+function agent_runs_current_ssl {
+    $procs = @(Get-Process -Name "wazuh-agent" -ErrorAction SilentlyContinue)
+    $conf = Get-Item (Join-Path $wazuhDir "ossec.conf") -ErrorAction SilentlyContinue
+    if ($procs.Count -eq 0 -or $null -eq $conf) {
+        return "not_running"
+    }
+    foreach ($proc in $procs) {
+        $started = $null
+        try { $started = $proc.StartTime } catch { }
+        if ($null -eq $started) {
+            return "not_running"
+        }
+        if ($conf.LastWriteTimeUtc -gt $started.ToUniversalTime()) {
+            return "changed"
+        }
+    }
+    return "yes"
+}
+
 # Defaults for the components an <endpoint> value leaves out, matching the agent's own
 # (DEFAULT_HTTPS_REMOTE_PORT and the manager's default global_prefix, #38491).
 $MEP_DEFAULT_PORT = "1517"
@@ -953,7 +976,11 @@ if ($anchor_available) {
         # Unprefixed endpoint: without an explicit '/' the token takes the master's global_prefix.
         $ca_token_cmd = "$($ca_token_cmd) --prefix /"
     }
-    write-output "$(Get-Date -format u) - No trust anchor is present at $($default_ca_file); the upgraded agent will run unverified unless <ssl><verification_mode> and <certificate_authorities> are configured explicitly. To enable verification, mint a token on the master ($($ca_token_cmd) --no-credential), then stop the agent, run wazuh-agent-auth.exe --token-file <file> --certs-only from $($normalizedWazuhDir) and start the agent." >> .\upgrade\upgrade.log
+    $no_anchor_outcome = "the upgraded agent will run unverified unless <ssl><verification_mode> and <certificate_authorities> are configured explicitly"
+    if (Test-Path -PathType Leaf $anchor_marker_file) {
+        $no_anchor_outcome = "$($anchor_marker_file) shows this agent held one, so with no <ssl><verification_mode> the upgraded agent refuses to start instead of running unverified"
+    }
+    write-output "$(Get-Date -format u) - No trust anchor is present at $($default_ca_file); $($no_anchor_outcome). To enable verification, mint a token on the master ($($ca_token_cmd) --no-credential), then stop the agent, run wazuh-agent-auth.exe --token-file <file> --certs-only from $($normalizedWazuhDir) and start the agent." >> .\upgrade\upgrade.log
 }
 
 # The recovery is spelled out once, on the line above; the gate's lines below point back to it.
@@ -1015,8 +1042,19 @@ if ($ssl_verification_mode -ceq "full" -or $ssl_verification_mode -ceq "certific
             write-output "$(Get-Date -format u) - <ssl><verification_mode> is explicitly 'system' and the system trust store $($system_store_state), but a trust anchor is present at $($default_ca_file) -- the upgraded agent falls back to it when the OS trust store fails, so proceeding." >> .\upgrade\upgrade.log
         } elseif ($system_store -eq "unknown") {
             # A WPK only reaches a connected agent, which under an explicit 'system' already
-            # verifies the manager against that store; the upgrade changes neither.
-            write-output "$(Get-Date -format u) - <ssl><verification_mode> is explicitly 'system' and the system trust store $($system_store_state) from this host, and no trust anchor is present at $($default_ca_file). The upgrade changes neither <ssl> nor the OS trust store, so the upgraded agent verifies the manager as the running agent does; proceeding." >> .\upgrade\upgrade.log
+            # verifies the manager against that store, as long as it runs the <ssl> the upgraded
+            # agent will read from ossec.conf.
+            $agent_ssl = agent_runs_current_ssl
+            if ($agent_ssl -eq "yes") {
+                write-output "$(Get-Date -format u) - <ssl><verification_mode> is explicitly 'system' and the system trust store $($system_store_state) from this host, and no trust anchor is present at $($default_ca_file). The running agent started after ossec.conf last changed, and the upgrade changes neither <ssl> nor the OS trust store, so the upgraded agent verifies the manager as the running agent does; proceeding." >> .\upgrade\upgrade.log
+            } else {
+                $agent_ssl_state = "no running wazuh-agent process was found to show that this <ssl> already connects"
+                if ($agent_ssl -eq "changed") {
+                    $agent_ssl_state = "ossec.conf changed after the running agent started, so the upgraded agent may not verify the manager as the running one does"
+                }
+                write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is explicitly 'system' and the system trust store $($system_store_state) from this host, no trust anchor is present at $($default_ca_file), and $($agent_ssl_state). Restart the agent so it reads ossec.conf, check that it connects, and retry the upgrade, or install the anchor. $($ca_hint_ref) Interrupting upgrade." >> .\upgrade\upgrade.log
+                abort_upgrade "2"
+            }
         } else {
             write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is explicitly 'system' but the system trust store $($system_store_state), and no trust anchor is present at $($default_ca_file) to fall back to. Import the manager's CA into the OS trust store or install the anchor and retry, or switch to <verification_mode>certificate</verification_mode> with a <certificate_authorities> path. $($ca_hint_ref) Interrupting upgrade." >> .\upgrade\upgrade.log
             abort_upgrade "2"
