@@ -217,6 +217,9 @@ target_link_libraries(builder_utest
 	fastmetrics::mocks
 	date::date
 )
+# The schema the engine ships, for the tests of the helpers that pick their member names from it
+target_compile_definitions(builder_utest PRIVATE
+	ENGINE_SCHEMA_PATH_TEST="${CMAKE_CURRENT_LIST_DIR}/../../ruleset/schemas/engine-schema.json")
 gtest_discover_tests(builder_utest)
 
 endif(ENGINE_BUILD_TEST)
@@ -230,6 +233,7 @@ add_executable(builder_benchmark
     ${BENCH_SRC_DIR}/geoEnrichment_bench.cpp
     ${SRC_DIR}/builders/opmap/benchmark/src/stringReplace_bench.cpp
     ${SRC_DIR}/builders/opmap/benchmark/src/arrayToObject_bench.cpp
+    ${SRC_DIR}/builders/optransform/benchmark/src/hlpObjectTarget_bench.cpp
 )
 target_include_directories(builder_benchmark
     PRIVATE
@@ -240,6 +244,7 @@ target_include_directories(builder_benchmark
 target_link_libraries(builder_benchmark
     PRIVATE
     builder
+    schemf
     benchmark::benchmark
     benchmark::benchmark_main
 )
