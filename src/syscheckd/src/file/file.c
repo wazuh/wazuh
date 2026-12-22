@@ -883,8 +883,9 @@ fim_file_data *fim_get_data(const char *file, const directory_t *configuration, 
     snprintf(data->hash_sha1, sizeof(os_sha1), "%s", "da39a3ee5e6b4b0d3255bfef95601890afd80709");
     snprintf(data->hash_sha256, sizeof(os_sha256), "%s", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 
-    // We won't calculate hash for symbolic links, empty or large files
-    if (S_ISREG(statbuf->st_mode) && (statbuf->st_size > 0 && (size_t)statbuf->st_size < syscheck.file_max_size) &&
+    // We won't calculate hash for symbolic links, empty or large files (file_max_size 0: no size limit)
+    if (S_ISREG(statbuf->st_mode) && statbuf->st_size > 0 &&
+        (syscheck.file_max_size == 0 || (size_t)statbuf->st_size < syscheck.file_max_size) &&
         (configuration->options & (CHECK_MD5SUM | CHECK_SHA1SUM | CHECK_SHA256SUM))) {
         if (OS_MD5_SHA1_SHA256_File(file, data->hash_md5, data->hash_sha1, data->hash_sha256,
                                     OS_BINARY, syscheck.file_max_size) < 0) {

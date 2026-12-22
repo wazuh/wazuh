@@ -52,6 +52,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42917](https://github.com/wazuh/wazuh/issues/42917) | Fixed FIM hashing no file when `syscheck.file_max_size` is 0, which `internal_options.conf` documents as disabling the size limit. Non-empty regular files of any size are now hashed; after the upgrade the stored state of each non-empty file is updated once; with `notify_first_scan` enabled each is also reported as modified once. |
 
 ## Prior versions
 
