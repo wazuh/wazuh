@@ -979,7 +979,12 @@ ${CRYPTO_LIB}: ${OPENSSL_LIB}
 
 ${OPENSSL_LIB}:
 ifeq (${TARGET},winagent)
-	cd ${EXTERNAL_OPENSSL} && CC=${MING_BASE}${CC} RC=${MING_BASE}windres ./Configure $(OPENSSL_FLAGS) mingw && ${MAKE} build_libs
+# mingw keeps the POSIX default prefix, so the openssl.cnf, engines and modules
+# directories built into libcrypto land under C:\usr\local, which any user can
+# create. All of them derive from --prefix, and only administrators can create
+# folders in C:\Program Files. Configure takes a non-POSIX prefix only when
+# cross-compiling, hence the cross prefix instead of a prefixed CC.
+	cd ${EXTERNAL_OPENSSL} && CC=${CC} RC=windres ./Configure $(OPENSSL_FLAGS) mingw --cross-compile-prefix=${MING_BASE} "--prefix=C:/Program Files/ossec-agent" && ${MAKE} build_libs
 else
 ifeq (${uname_S},Darwin)
 ifeq (${uname_M},arm64)
@@ -1334,7 +1339,7 @@ GZIP := gzip
 CURL := curl -so
 # README.md and src/external_dependencies.json describe this set: a change of the set, or of a library in it, updates both
 # (docs/dev/build-external-dependencies.md).
-DEPS_VERSION = 59
+DEPS_VERSION = 60
 RESOURCES_URL_BASE := https://packages.wazuh.com/deps/
 RESOURCES_URL := $(RESOURCES_URL_BASE)$(DEPS_VERSION)
 CPYTHON := cpython
