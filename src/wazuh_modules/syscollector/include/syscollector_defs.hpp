@@ -148,6 +148,7 @@
     FRIEND_TEST(SyscollectorImpTest, AProcessIsRequestedOnceItHasRunForTheSettleTime);                                 \
     FRIEND_TEST(SyscollectorImpTest, AProcessRecordWakesTheFreshnessThreadOnlyWhenDueSooner);                          \
     FRIEND_TEST(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitEnds);                         \
+    FRIEND_TEST(SyscollectorImpTest, HardwareDriftIsStoredButOnlyALimitChangeIsReported);                              \
     FRIEND_TEST(SyscollectorImpTest, AnIncompleteListingThatNamesItsUnkeyedIdsStillArmsTheRestartReconcile)
 #else
 #define SYSCOLLECTOR_FRIEND_TEST_DECLARATIONS

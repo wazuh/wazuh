@@ -283,7 +283,8 @@ static std::string getRowChecksum(nlohmann::json item)
 // checksum, so integrity stays stable while the state document keeps carrying current values.
 static const std::map<std::string, std::vector<std::string>> VOLATILE_FIELDS_BY_TABLE
 {
-    {HW_TABLE, {"memory_free", "memory_used"}},
+    // On Linux cpu_speed is the current clock of the first core, which follows frequency scaling.
+    {HW_TABLE, {"memory_free", "memory_used", "cpu_speed"}},
     // A package's size is measured by walking its files, so it can come back different, or not
     // at all, without the package having changed: a file removed mid-walk, an entry cap or a
     // deadline. Keeping it out of the checksum means such a scan neither reports a change nor
@@ -335,7 +336,9 @@ static void eraseVolatileFields(nlohmann::json& item, const std::string& table)
 
 // True when the only columns that moved are the table's volatile counters. dbsync reports "version"
 // as changed on every update and carries "sync" and the primary keys along unchanged, so none of
-// those count as a change here.
+// those count as a change here. "checksum" counts as volatile: a real change also moves its own
+// column, while container rows hash their volatile fields and a stored row may predate the current
+// list.
 static bool onlyVolatileFieldsChanged(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table)
 {
     const auto itTable {VOLATILE_FIELDS_BY_TABLE.find(table)};
@@ -358,7 +361,7 @@ static bool onlyVolatileFieldsChanged(ReturnTypeCallback result, const nlohmann:
             continue;
         }
 
-        if (std::find(volatileFields.begin(), volatileFields.end(), key) == volatileFields.end())
+        if ("checksum" != key && std::find(volatileFields.begin(), volatileFields.end(), key) == volatileFields.end())
         {
             return false;
         }
