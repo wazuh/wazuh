@@ -6548,6 +6548,75 @@ TEST_F(SyscollectorImpTest, servicePidChangeWithARealChangeIsReportedOnce)
     EXPECT_EQ(events[1]["process"]["pid"], 5678);
 }
 
+// A unit file can hold any byte in ExecStart (e.g. a \xNN escape), which reaches the item as is.
+TEST_F(SyscollectorImpTest, serviceWithInvalidUtf8DoesNotAbortScan)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    auto services = nlohmann::json::parse(EXPECT_CALL_SERVICES_JSON);
+    auto bad = services[0];
+    bad["service_id"] = "bad.service";
+    bad["process_executable"] = std::string{"/opt/caf\xe9/run"};
+    auto good = services[0];
+    good["service_id"] = "good.service";
+
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json::array({bad, good})));
+
+    std::mutex eventsMutex;
+    std::vector<nlohmann::json> events;
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&eventsMutex, &events](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+
+            if (parsed.at("collector") == "dbsync_services")
+            {
+                std::lock_guard<std::mutex> lock{eventsMutex};
+                events.push_back(parsed.at("data"));
+            }
+        }
+    };
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          persistFunction,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, false, true, false, true);
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds{2});
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    std::map<std::string, std::string> executables;
+
+    for (const auto& event : events)
+    {
+        executables[event.at("service").at("id").get<std::string>()] = event.at("process").at("executable").get<std::string>();
+    }
+
+    ASSERT_EQ(executables.size(), 2u);
+    EXPECT_EQ(executables["bad.service"], "/opt/caf\xEF\xBF\xBD/run");
+    EXPECT_EQ(executables["good.service"], services[0].at("process_executable").get<std::string>());
+}
+
 // Fields a platform does not have reach the document as null. Values that only look like the
 // placeholders, such as a 0 exit code, are kept.
 TEST_F(SyscollectorImpTest, serviceNotApplicableValuesAreReportedAsNull)
