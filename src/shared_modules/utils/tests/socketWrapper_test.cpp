@@ -699,3 +699,44 @@ TEST_F(SocketWrapperTest, ListenUnixCreatesSocketInPinnedDirectory)
 
     fs::remove_all(dir);
 }
+
+namespace
+{
+    mode_t gBindDirectoryMode;
+} // namespace
+
+class RecordBindDirectoryModePrimitives : public OSPrimitives
+{
+protected:
+    int bind(int sockfd, const struct sockaddr* addr, socklen_t addrlen)
+    {
+        const std::filesystem::path path {reinterpret_cast<const sockaddr_un*>(addr)->sun_path};
+        struct stat dirStat {};
+        gBindDirectoryMode = ::stat(path.parent_path().c_str(), &dirStat) == 0 ? dirStat.st_mode & 07777 : 0;
+        return OSPrimitives::bind(sockfd, addr, addrlen);
+    }
+};
+
+TEST_F(SocketWrapperTest, ListenUnixBindDirectoryIgnoresTheUmask)
+{
+    // The umask is per process: another thread narrowing it (TempFile() sets 0177) must not take the search
+    // permission off the directory the socket is created in.
+    namespace fs = std::filesystem;
+    const auto dir {fs::temp_directory_path() / ("socketWrapperUmaskTest_" + std::to_string(::getpid()))};
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    gBindDirectoryMode = 0;
+
+    {
+        Socket<RecordBindDirectoryModePrimitives> socketWrapper;
+        auto unixAddressBuilder {UnixAddress::builder()};
+        const auto previousMask {::umask(0177)};
+        EXPECT_NO_THROW(socketWrapper.listen(unixAddressBuilder.address((dir / "test.sock").string()).data()));
+        ::umask(previousMask);
+    }
+
+    EXPECT_EQ(gBindDirectoryMode, static_cast<mode_t>(S_IRWXU));
+    EXPECT_TRUE(fs::is_socket(fs::symlink_status(dir / "test.sock")));
+
+    fs::remove_all(dir);
+}
