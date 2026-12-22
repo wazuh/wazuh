@@ -443,6 +443,7 @@ get_rbac_actions:
           - PUT /manager/restart
           - GET /manager/configuration/validation
           - GET /manager/configuration/{component}/{configuration}
+          - GET /manager/version/check
 
       manager:update_config:
         description: Update current Wazuh manager configuration
