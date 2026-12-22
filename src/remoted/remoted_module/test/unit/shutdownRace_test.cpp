@@ -503,6 +503,9 @@ TEST(ShutdownRace, StopSequenceSurvivesConnectionsAcceptedButNeverWritten)
         config.port = remoted::test::findFreePort();
         config.certificatePath = certOpt->certPath;
         config.privateKeyPath = certOpt->keyPath;
+        // RESTinio does not serialize async_accept() with the close of its acceptor: with more than one
+        // I/O thread the two can run at the same time and crash inside asio.
+        config.ioThreads = 1;
         server->start(config);
 
         // Fire a burst right before stopping: widens the chance that at least one connection
