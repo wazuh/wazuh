@@ -10,6 +10,12 @@ All notable changes to this project will be documented in this file.
 - Fixed the Windows FIM warning for a directory that could not be checked for junctions or symbolic links reporting `(0): 'No error'` instead of the error that stopped the check. ([#42892](https://github.com/wazuh/wazuh/pull/42892))
 - Fixed the Windows rootcheck scan reporting garbled paths for NTFS alternate data streams with names longer than 123 characters. ([#42889](https://github.com/wazuh/wazuh/pull/42889))
 
+### Agent
+
+#### Fixed
+
+- Fixed the Windows agent service staying stopped after some MSI upgrades. ([#42402](https://github.com/wazuh/wazuh/pull/42402))
+
 ## [v4.10.6]
 
 ### Manager
