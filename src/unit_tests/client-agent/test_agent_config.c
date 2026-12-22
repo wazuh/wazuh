@@ -131,7 +131,7 @@ static void test_reports_every_section(void **state)
     test_agt.profile = "ubuntu, ubuntu24";
 
     const char *const expected[] = {
-        "config-profile", "notify_time", "time-reconnect",
+        "config-profile", "notify_time",
         "auto_restart", "remote_conf", "manager", "enrollment", "ssl", "batch",
         "stats_report", "config_report"
     };
@@ -150,14 +150,13 @@ static void test_reports_scalars_and_flags(void **state)
 
     test_agt.profile = "ubuntu, ubuntu24";
     test_agt.notify_time = 10;
-    test_agt.max_time_reconnect_try = 60;
     test_agt.flags.remote_conf = 1;
 
     cJSON *section = get_agent_section(&root);
 
     assert_string_field(section, "config-profile", "ubuntu, ubuntu24");
     assert_number_field(section, "notify_time", 10);
-    assert_number_field(section, "time-reconnect", 60);
+    assert_null(cJSON_GetObjectItem(section, "time-reconnect"));
     assert_string_field(section, "auto_restart", "yes");
     assert_string_field(section, "remote_conf", "yes");
 
@@ -196,8 +195,8 @@ static void test_reports_every_manager(void **state)
     cJSON *first = cJSON_GetArrayItem(managers, 0);
     assert_string_field(first, "address", "192.168.0.1");
     assert_number_field(first, "port", 1517);
-    assert_number_field(first, "max_retries", 5);
-    assert_number_field(first, "retry_interval", 10);
+    assert_null(cJSON_GetObjectItem(first, "max_retries"));
+    assert_null(cJSON_GetObjectItem(first, "retry_interval"));
     assert_null(cJSON_GetObjectItem(first, "scope_id"));
 
     cJSON *second = cJSON_GetArrayItem(managers, 1);

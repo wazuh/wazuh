@@ -115,11 +115,11 @@ int write_state() {
         "\n"
         "# Agent status:\n"
         "# - pending:      waiting to get connected.\n"
-        "# - connected:    connection established with manager in the last %d seconds.\n"
-        "# - disconnected: connection lost or no ACK received in the last %d seconds.\n"
+        "# - connected:    manager reachable over HTTPS.\n"
+        "# - disconnected: manager unreachable after agent.https_producer_pause_threshold consecutive failed keep-alive rounds.\n"
         W_AGENTD_FIELD_STATUS "='%s'\n"
         "\n"
-        "# Last time a keepalive was sent\n"
+        "# Last time a keepalive was accepted by the manager\n"
         W_AGENTD_FIELD_KEEP_ALIVE "='%s'\n"
         "\n"
         "# Number of generated events\n"
@@ -128,7 +128,7 @@ int write_state() {
         "# Number of events currently buffered\n"
         "# Always empty: the HTTPS accumulator reports occupancy as a ladder,\n"
         "# not as a count\n"
-        , __local_name, agt->notify_time, agt->max_time_reconnect_try, status,
+        , __local_name, status,
         last_keepalive, agent_state.msg_count);
 
         fprintf(fp, W_AGENTD_FIELD_MSG_BUFF "=''\n");

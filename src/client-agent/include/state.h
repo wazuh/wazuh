@@ -26,7 +26,7 @@
 #define W_AGENTD_JSON_ERROR       "error"          ///< An error code
 #define W_AGENTD_JSON_DATA        "data"           ///< The information of the response
 #define W_AGENTD_FIELD_STATUS     "status"         ///< Agent status
-#define W_AGENTD_FIELD_KEEP_ALIVE "last_keepalive" ///< Last time a keepalive was sent
+#define W_AGENTD_FIELD_KEEP_ALIVE "last_keepalive" ///< Last time a keepalive was accepted by the manager
 #define W_AGENTD_FIELD_MSG_COUNT  "msg_count"      ///< Number of generated events
 #define W_AGENTD_FIELD_MSG_BUFF   "msg_buffer"     ///< Number of current buffered events
 #define W_AGENTD_FIELD_EN_BUFF    "buffer_enabled" ///< Anti-flooding mechanism (buffer) is enable
@@ -67,7 +67,7 @@ typedef enum {
  */
 typedef struct agent_state_t {
     agent_status_t status;  ///< Agent status
-    time_t last_keepalive;  ///< Last time a keepalive was sent
+    time_t last_keepalive;  ///< Last time a keepalive was accepted by the manager
     unsigned int msg_count; ///< Number of generated events
     unsigned int task_dispatched;         ///< /control tasks routed to a handler
     unsigned int task_discarded_duplicate; ///< /control tasks discarded as duplicates
