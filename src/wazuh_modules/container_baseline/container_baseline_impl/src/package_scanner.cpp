@@ -131,8 +131,14 @@ class TempDbCopy final
 
             ~TempDir()
             {
-                std::error_code ec;
-                if (!path.empty()) std::filesystem::remove_all(path, ec);
+                if (path.empty()) return;
+
+                // By name: listing the directory fails when the agent has no
+                // descriptors left. The last three are sqlite's.
+                for (const auto* name : {"/rpmdb", "/rpmdb-wal", "/rpmdb-shm", "/rpmdb-journal"}) {
+                    ::unlink((path + name).c_str());
+                }
+                ::rmdir(path.c_str());
             }
         };
 
