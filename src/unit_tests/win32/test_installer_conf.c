@@ -12,6 +12,7 @@
 #include <setjmp.h>
 #include <cmocka.h>
 #include <windows.h>
+#include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -605,6 +606,28 @@ static void test_remove_all(void **state)
     remove_home();
 }
 
+static void test_secure_folder(void **state)
+{
+    BYTE sd[1024];
+    LPWSTR sddl = NULL;
+    wchar_t whome[MAX_PATH];
+    DWORD n;
+
+    (void)state;
+    make_home("", 0, PLACEHOLDER_CONF);
+    MultiByteToWideChar(CP_ACP, 0, home, -1, whome, MAX_PATH);
+    assert_int_equal(installer_secure_folder(whome), 0);
+    assert_true(GetFileSecurityW(whome, DACL_SECURITY_INFORMATION, sd, sizeof(sd), &n));
+    assert_true(
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &sddl, NULL));
+    /* Wine maps the ACL to the Unix mode, so the exact entries cannot be compared. */
+    assert_non_null(wcsstr(sddl, L"(A;OICI;FA;;;SY)"));
+    assert_null(wcsstr(sddl, L";;;WD)"));
+    LocalFree(sddl);
+    remove_home();
+    assert_int_equal(installer_secure_folder(whome), -1);
+}
+
 static void test_wait_exit(void **state)
 {
     wchar_t self[MAX_PATH];
@@ -659,6 +682,7 @@ int main(int argc, char **argv)
         cmocka_unit_test(test_pending_conflict),
         cmocka_unit_test(test_is_drive_root),
         cmocka_unit_test(test_remove_all),
+        cmocka_unit_test(test_secure_folder),
         cmocka_unit_test(test_wait_exit),
     };
 
