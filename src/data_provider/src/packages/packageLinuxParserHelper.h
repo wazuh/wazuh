@@ -89,11 +89,11 @@ namespace PackageLinuxHelper
         return ret;
     }
 
-    // dpkg keeps no install time. Its <pkg>.list (or <pkg>:<arch>.list for Multi-Arch: same) file is
-    // rewritten when the package is unpacked, so its mtime is the last install or upgrade.
     // 9999-12-31T23:59:59Z, the last time an ISO 8601 date can hold
     static constexpr int64_t MAX_ISO8601_EPOCH {253402300799};
 
+    // dpkg keeps no install time. Its <pkg>.list (or <pkg>:<arch>.list for Multi-Arch: same) file is
+    // rewritten when the package is unpacked, so its mtime is the last install or upgrade.
     static std::string dpkgInstallTime(const std::string& infoDir, const std::string& name, const std::string& architecture)
     {
         if (name.empty() || name.find('/') != std::string::npos || name.front() == '.')
