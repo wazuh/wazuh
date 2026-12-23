@@ -203,7 +203,8 @@ the group cannot read it), over 64 KiB or not canonical prints nothing on stdout
 stderr — `wazuh-manager-certs: inspect: warning: <path> cannot be read as a CRL file (<reason>)` —
 and the exit code does not change. The file is opened `O_NOFOLLOW` and read exactly as
 `--from-master` reads it before merging (`src/commands/crlFile.cpp`), so `inspect` never presents as
-fine a file the writers would refuse.
+fine a file the writers cannot read. A revoked serial that is negative is listed as
+`crl revoked serial: (negative)`; what the merge refuses in a readable file is `check`'s to say.
 
 ### `check` example
 
@@ -253,6 +254,10 @@ wazuh-manager-certs: check: warning: the issuer of the CRL of CN = Old Root CA (
 
 The other texts are `… the signature of the CRL of <issuer> (keyid <keyid>) does not verify; remoted
 will not serve it` and, for an unusable file, `… <path> cannot be read as a CRL file (<reason>)`.
+A CRL remoted serves but the merge refuses (the largest CRL number, a negative serial, a critical
+extension, a delta, partitioned or indirect CRL) gets `… the CRL of <issuer> (keyid <keyid>) <cause>;
+--from-master and import-crl will not merge it`: on a master, every worker's `--from-master` refuses the
+whole answer until that CRL is replaced.
 No `crl.pem`, or an empty one, adds nothing.
 
 ### `add` example

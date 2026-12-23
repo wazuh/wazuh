@@ -682,8 +682,9 @@ namespace manager_certs
      * kMaxCrlBytes, parseCrlFile). Absent (ENOENT): not one byte on either stream. Unusable (symlink,
      * not regular, not root's, unreadable, too large or not canonical): a warning on @p err, nothing
      * on @p out. Otherwise, for each CRL in file order, @p out gets a blank line and its issuer, key
-     * id, number, dates and revoked serials (revokedSerialsOf() order); after the last CRL (or for an
-     * empty file) a blank line and the digest of the file (crlContentSha256).
+     * id, number, dates and revoked serials (revokedSerialsOf() order; a negative one as
+     * "(negative)"); after the last CRL (or for an empty file) a blank line and the digest of the
+     * file (crlContentSha256).
      */
     void runInspectCrl(const std::filesystem::path& crlPath, std::ostream& out, std::ostream& err);
 
@@ -694,6 +695,9 @@ namespace manager_certs
      * "wazuh-manager-certs: check: warning: ". Absent or empty: nothing. Unusable: a warning. For
      * each CRL whose IssuerId (subject DN + keyIdOf) is no certificate's in @p bundle, or whose
      * issuer is in the bundle but crlSignedBy() is false: a warning that remoted will not serve it.
+     * For each CRL the merge of crl.pem refuses (largest CRL number, a negative serial, a critical
+     * extension, a delta, partitioned or indirect CRL): a warning that --from-master and import-crl
+     * will not merge it.
      */
     void runCheckCrl(const std::filesystem::path& crlPath, const ca_bundle::ParsedBundle& bundle, std::ostream& err);
 

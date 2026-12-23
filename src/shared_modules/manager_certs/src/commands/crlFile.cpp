@@ -338,7 +338,8 @@ namespace manager_certs
             out << "crl nextUpdate: " << formatAsn1Utc(X509_CRL_get0_nextUpdate(crl.get())) << '\n';
             for (const std::string& serial : ca_bundle::revokedSerialsOf(crl.get()))
             {
-                out << "crl revoked serial: " << serial << '\n';
+                // A negative serial has no hex form; an empty line would hide that it is there.
+                out << "crl revoked serial: " << (serial.empty() ? std::string {"(negative)"} : serial) << '\n';
             }
         }
         // The fingerprint of the whole set, the one remoted announces: a per-CRL one has no
@@ -394,6 +395,15 @@ namespace manager_certs
             {
                 err << prefix << "the signature of the CRL of " << crlNamed(crl.get())
                     << " does not verify; remoted will not serve it\n";
+            }
+
+            // What the merge refuses: remoted still serves such a CRL, and every worker's
+            // --from-master then refuses the whole answer.
+            const std::string refusal = crlProfileRefusal(crl.get());
+            if (!refusal.empty())
+            {
+                err << prefix << "the CRL of " << crlNamed(crl.get()) << ' ' << refusal
+                    << "; --from-master and import-crl will not merge it\n";
             }
         }
     }

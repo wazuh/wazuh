@@ -297,6 +297,14 @@ TEST(CrlReport, InspectListsEveryCrl)
     ASSERT_GE(report.out.size(), digestLine.size());
     EXPECT_EQ(report.out.substr(report.out.size() - digestLine.size()), digestLine) << report.out;
 
+    // A negative serial has no hex form: it is shown as such, not as an empty value.
+    const auto negative = pki::makeCrlOf(a.certificate.get(), a.key.get(), {"10", "-7"}, "43");
+    writeFileAs(path, fileOf({negative.get()}), 0, kBundleGroup, 0640);
+    const auto withNegative = inspect(path);
+    EXPECT_EQ(withNegative.err, "");
+    EXPECT_NE(withNegative.out.find("crl revoked serial: (negative)\ncrl revoked serial: 0A\n"), std::string::npos)
+        << withNegative.out;
+
     // An empty file is the canonical file without CRLs: just the digest of the empty set.
     writeFileAs(path, "", 0, kBundleGroup, 0640);
     const auto empty = inspect(path);
@@ -339,6 +347,19 @@ TEST(CrlReport, CheckWarnsWithoutFailing)
     EXPECT_NE(both.find("the issuer of the CRL of " + tagOf(outsider.certificate.get())), std::string::npos) << both;
     EXPECT_NE(both.find("the signature of the CRL of " + tagOf(a.certificate.get())), std::string::npos) << both;
     EXPECT_EQ(std::count(both.begin(), both.end(), '\n'), 2) << both;
+
+    // Served by remoted, refused by the merge: a negative serial, and the largest CRL number.
+    const auto negative = pki::makeCrlOf(a.certificate.get(), a.key.get(), {"5", "-7"}, "3");
+    writeFileAs(path, fileOf({negative.get()}), 0, kBundleGroup, 0640);
+    EXPECT_EQ(check(path, bundle),
+              std::string {kCheckWarning} + "the CRL of " + tagOf(a.certificate.get()) +
+                  " lists a negative serial number; --from-master and import-crl will not merge it\n");
+    const auto largest = pki::makeCrlOf(a.certificate.get(), a.key.get(), {"5"}, "9223372036854775807");
+    writeFileAs(path, fileOf({largest.get()}), 0, kBundleGroup, 0640);
+    EXPECT_EQ(check(path, bundle),
+              std::string {kCheckWarning} + "the CRL of " + tagOf(a.certificate.get()) +
+                  " has the largest CRL number there is; revoke could never write a later one; --from-master and "
+                  "import-crl will not merge it\n");
 
     // Everything right: nothing at all, and an empty file is not a warning either.
     const auto good = pki::makeCrlOf(a.certificate.get(), a.key.get(), {"5"}, "3");
