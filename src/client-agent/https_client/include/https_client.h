@@ -175,6 +175,10 @@ typedef struct hc_config_t
     /// Safety bound for a remote_upgrade WPK download; 0 -> 200 MiB.
     uint64_t wpk_max_download_bytes;
 
+    /// Largest shared configuration (merged.mg) accepted from /download, counted once
+    /// decompressed; 0 -> 1 GiB.
+    uint64_t config_max_download_bytes;
+
     char version[HC_MAX_VERSION];       ///< Product version for Startup.
     char config_checksum[HC_MAX_CHECKSUM]; ///< Local merged.mg SHA-256 seed. Compared
     ///< against the manager-reported

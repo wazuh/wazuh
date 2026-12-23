@@ -116,6 +116,18 @@ TEST_F(DownloadFetchersTest, TheConfigDownloadOffersZstd)
     EXPECT_EQ("zstd", sent.acceptEncoding);
 }
 
+TEST_F(DownloadFetchersTest, TheConfigDownloadIsCappedByItsOwnOption)
+{
+    m_config.configMaxDownloadBytes = 12345;
+
+    const auto sent = sentBy([this]
+    {
+        return m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter);
+    });
+
+    EXPECT_EQ(12345u, sent.maxResponseBytes);
+}
+
 TEST_F(DownloadFetchersTest, TheWpkDownloadOffersNoEncoding)
 {
     const auto sent = sentBy([this]

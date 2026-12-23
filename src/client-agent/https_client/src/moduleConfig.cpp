@@ -53,6 +53,7 @@ ModuleConfig ModuleConfig::fromC(const hc_config_t& config)
     typed.notifyIntervalS = orDefault<uint32_t>(config.notify_interval_s, 10);
     typed.rejectedRetryIntervalS = orDefault<uint32_t>(config.rejected_retry_interval_s, 60);
     typed.wpkMaxDownloadBytes = orDefault<uint64_t>(config.wpk_max_download_bytes, 200ULL * 1024 * 1024);
+    typed.configMaxDownloadBytes = orDefault<uint64_t>(config.config_max_download_bytes, 1024ULL * 1024 * 1024);
     typed.statsEnabled = config.stats_enabled;
     typed.statsIntervalS = orDefault<uint32_t>(config.stats_interval_s, 60);
     typed.configReportEnabled = config.config_report_enabled;

@@ -2267,6 +2267,8 @@ static bool bridge_build_config(hc_config_t *config)
         (uint32_t)getDefine_Int_default("agent", "https_unknown_agent_retry", 1000, 600000, 30000);
     config->wpk_max_download_bytes =
         (uint64_t)getDefine_Int_default("agent", "https_wpk_max_download_bytes", 1048576, 2147483647, 209715200);
+    config->config_max_download_bytes =
+        (uint64_t)getDefine_Int_default("agent", "https_config_max_download_bytes", 1048576, 2147483647, 1073741824);
 
     /* Per-stream retry budgets: TOTAL tries, so 1 means "never retry". A step's
      * worst case is roughly attempts x its timeout plus the jittered backoff
