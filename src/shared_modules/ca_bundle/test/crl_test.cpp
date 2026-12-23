@@ -426,7 +426,6 @@ namespace
     }
 } // namespace
 
-// CA-E1-1
 TEST(CrlPathFor, DerivesFromBundleDirectory)
 {
     EXPECT_EQ(crlPathFor("/etc/wazuh-manager/certs/root-ca.pem"),
@@ -436,7 +435,7 @@ TEST(CrlPathFor, DerivesFromBundleDirectory)
     EXPECT_EQ(ca_bundle::kMaxCrlBytes, 65536u);
 }
 
-// CA-E1-2, R28: the file is exactly serializeCrls() of its CRLs, so only the canonical order reads.
+// The file is exactly serializeCrls() of its CRLs, so only the canonical order reads.
 TEST(ParseCrlFile, AcceptsOnlyCanonicalOrder)
 {
     const CrlPki pki;
@@ -466,7 +465,6 @@ TEST(ParseCrlFile, AcceptsOnlyCanonicalOrder)
     }
 }
 
-// CA-E1-3
 TEST(SerializeCrls, SortsHandBuiltVector)
 {
     const CrlPki pki;
@@ -481,7 +479,7 @@ TEST(SerializeCrls, SortsHandBuiltVector)
     EXPECT_EQ(ordered, pemOfCrl(crlA.get()) + pemOfCrl(crlB.get()));
 }
 
-// CA-E1-4, R28: a block of another type is not part of a canonical file, however well formed it is.
+// A block of another type is not part of a canonical file, however well formed it is.
 TEST(ParseCrlFile, RejectsForeignBlocksAcceptsEmpty)
 {
     const CrlPki pki;
@@ -508,7 +506,7 @@ TEST(ParseCrlFile, RejectsForeignBlocksAcceptsEmpty)
     }
 }
 
-// R28: one byte added, removed or changed anywhere outside serializeCrls()'s output is not well formed.
+// One byte added, removed or changed anywhere outside serializeCrls()'s output is not well formed.
 TEST(ParseCrlFile, RejectsAnyByteOutsideCanonicalForm)
 {
     const CrlPki pki;
@@ -567,7 +565,6 @@ TEST(ParseCrlFile, RejectsAnyByteOutsideCanonicalForm)
     }
 }
 
-// CA-E1-5
 TEST(ParseCrlFile, AnyPemOrAsn1ErrorIsNotWellFormed)
 {
     const CrlPki pki;
@@ -591,7 +588,6 @@ TEST(ParseCrlFile, AnyPemOrAsn1ErrorIsNotWellFormed)
     }
 }
 
-// CA-E1-6
 TEST(ParseCrlFile, DuplicateIssuerIdIsNotWellFormed)
 {
     const CrlPki pki;
@@ -611,7 +607,6 @@ TEST(ParseCrlFile, DuplicateIssuerIdIsNotWellFormed)
     EXPECT_EQ(sameNameOtherKey.crls.size(), 2u);
 }
 
-// CA-E1-7
 TEST(ParseCrlFile, RequiresAkiAndCrlNumber)
 {
     const CrlPki pki;
@@ -634,7 +629,6 @@ TEST(ParseCrlFile, RequiresAkiAndCrlNumber)
     }
 }
 
-// CA-E1-8
 TEST(CrlNumberOf, ReadsAbsentNegativeAndOversized)
 {
     const CrlPki pki;
@@ -654,7 +648,6 @@ TEST(CrlNumberOf, ReadsAbsentNegativeAndOversized)
     EXPECT_EQ(numbered(std::string {"1180591620717411303424"}), std::nullopt); // 2^70
 }
 
-// CA-E1-9
 TEST(CrlSignedBy, RequiresNameKeyIdAndSignature)
 {
     const CrlPki pki;
@@ -747,7 +740,6 @@ TEST(CrlSignedBy, RequiresCrlSignWhenTheCaHasAKeyUsage)
     EXPECT_TRUE(crlSignedBy(crlA.get(), withCrlSign.get()));
 }
 
-// CA-E1-10
 TEST(CrlContentSha256, WireDefinition)
 {
     const CrlPki pki;
@@ -774,7 +766,6 @@ TEST(CrlContentSha256, WireDefinition)
     EXPECT_EQ(crlContentSha256({}), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
 }
 
-// CA-E1-11
 TEST(KeyIdOf, UsesSkiBytesOrPublicKeySha1)
 {
     const CrlPki pki;
@@ -789,7 +780,6 @@ TEST(KeyIdOf, UsesSkiBytesOrPublicKeySha1)
     EXPECT_EQ(keyIdOf(nullptr), "");
 }
 
-// CA-E1-12
 TEST(IssuerIdOf, CrlAndCaAgree)
 {
     const CrlPki pki;
@@ -817,7 +807,6 @@ TEST(IssuerIdOf, CrlAndCaAgree)
     EXPECT_FALSE(issuerIdOf(static_cast<const X509_CRL*>(nullptr)).has_value());
 }
 
-// CA-E1-13
 TEST(RevokedSerialsOf, FormatAndOrder)
 {
     const CrlPki pki;
@@ -829,7 +818,6 @@ TEST(RevokedSerialsOf, FormatAndOrder)
     EXPECT_EQ(revokedSerialsOf(crl.get()), expected);
 }
 
-// CA-E1-13
 TEST(SerialHexOf, MatchesCertificate)
 {
     auto key = makeTestKey();
@@ -840,7 +828,6 @@ TEST(SerialHexOf, MatchesCertificate)
     EXPECT_EQ(serialHexOf(static_cast<const X509*>(nullptr)), "");
 }
 
-// CA-E1-14
 TEST(ParseBundle, StillSkipsCrlBlocks)
 {
     const CrlPki pki;
@@ -852,7 +839,7 @@ TEST(ParseBundle, StillSkipsCrlBlocks)
     EXPECT_EQ(X509_cmp(parsed.certificates[0].get(), pki.caA.get()), 0);
 }
 
-// P2-1: the passphrase callback refuses, so an encrypted block is a read failure and never a prompt.
+// The passphrase callback refuses, so an encrypted block is a read failure and never a prompt.
 TEST(ParseCrlFile, NeverPromptsAndRejectsEncryptedBlocks)
 {
     const CrlPki pki;
@@ -872,7 +859,7 @@ TEST(ParseCrlFile, NeverPromptsAndRejectsEncryptedBlocks)
     }
 }
 
-// P2-2: only the empty input is well formed without a CRL; size is bounded.
+// Only the empty input is well formed without a CRL; size is bounded.
 TEST(ParseCrlFile, NonEmptyInputWithoutCrlIsNotWellFormed)
 {
     const CrlPki pki;
@@ -927,7 +914,7 @@ TEST(ParseCrlFile, NonEmptyInputWithoutCrlIsNotWellFormed)
     }
 }
 
-// P2-3: null and degenerate arguments.
+// Null and degenerate arguments.
 TEST(CrlModel, NullAndDegenerateArguments)
 {
     const CrlPki pki;
@@ -949,7 +936,7 @@ TEST(CrlModel, NullAndDegenerateArguments)
     EXPECT_EQ(serializeCrls({}), "");
 }
 
-// P2-3, P3-4: negative serials stay apart from positive ones; leading zero bytes are dropped.
+// Negative serials stay apart from positive ones; leading zero bytes are dropped.
 TEST(SerialHexOf, NegativeAndLeadingZeros)
 {
     const CrlPki pki;
@@ -967,7 +954,7 @@ TEST(SerialHexOf, NegativeAndLeadingZeros)
     EXPECT_EQ(serialHexOf(padded.get()), "0A");
 }
 
-// P2-3: numeric order, not string order.
+// Numeric order, not string order.
 TEST(SerialLess, NumericOrder)
 {
     EXPECT_TRUE(serialLess("FF", "0100"));
@@ -977,7 +964,7 @@ TEST(SerialLess, NumericOrder)
     EXPECT_FALSE(serialLess("0100", "0100"));
 }
 
-// P2-3: two issuers with the same name are ordered by key identifier, whatever the input order.
+// Two issuers with the same name are ordered by key identifier, whatever the input order.
 TEST(SerializeCrls, SameNameIssuersHaveOneOrder)
 {
     const CrlPki pki;
@@ -1004,7 +991,7 @@ TEST(SerializeCrls, SameNameIssuersHaveOneOrder)
     EXPECT_TRUE(reversed.crls.empty());
 }
 
-// P3-4: an empty or duplicated SKI and an empty AKI key identifier identify nobody.
+// An empty or duplicated SKI and an empty AKI key identifier identify nobody.
 TEST(KeyIdOf, DegenerateKeyIdentifiers)
 {
     const CrlPki pki;

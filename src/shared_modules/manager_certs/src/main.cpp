@@ -614,9 +614,10 @@ namespace
             }
         }
 
-        // `revoke` and `import-crl` get G0 only: they write crl.pem, which needs root, but they run
-        // on any node -- master or worker -- so G7 must not apply. An empty node type is what keeps
-        // writeEnvironmentFailure()'s worker check from ever firing here.
+        // `revoke` and `import-crl` get the root check only: they write crl.pem, which needs root,
+        // but they run on any node -- master or worker -- so the refusal of a cluster worker must
+        // not apply. An empty node type is what keeps writeEnvironmentFailure()'s worker check from
+        // ever firing here.
         if (command == "revoke" || command == "import-crl")
         {
             int guardExit = 0;

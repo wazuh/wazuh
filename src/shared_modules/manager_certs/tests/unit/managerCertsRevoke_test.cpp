@@ -1783,7 +1783,8 @@ TEST(Revoke, PrunesOnlyDeadIssuers)
         EXPECT_NE(crlOf(file, fx.ca.get()), nullptr);
     }
 
-    // The signing CA itself is not in the bundle: its new CRL is still written, with the R17 warning.
+    // The signing CA itself is not in the bundle: its new CRL is still written, with the warning that
+    // it is not in the bundle.
     {
         SCOPED_TRACE("signing CA outside the bundle");
         RevokeFixture fx;
