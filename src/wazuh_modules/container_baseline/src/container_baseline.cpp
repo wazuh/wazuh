@@ -115,6 +115,7 @@ ContainerStatusSink MakeStatusSink(cb_container_status_sink_t sink, void* user_d
         out.netns_host_scoped = status.netns_host_scoped ? 1 : 0;
         out.netns_unreadable  = status.netns_unreadable ? 1 : 0;
         out.unreadable_tables = status.unreadable_tables;
+        out.refused_tables    = status.refused_tables;
 
         /* `out` and the string it borrows both outlive the call: the sink
          * contract is synchronous, and a consumer that keeps the pointer past

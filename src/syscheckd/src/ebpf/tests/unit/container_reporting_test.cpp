@@ -52,6 +52,7 @@ namespace
     std::map<std::string, std::string> contexts;
     std::vector<std::pair<std::string, int>> persisted;
     std::vector<std::string> warnings;
+    unsigned refused_tables = 0;
     bool listed = false;
     bool connector_available = true;
     int pending_replies = 0;
@@ -146,6 +147,7 @@ namespace
                 contexts.clear();
                 persisted.clear();
                 warnings.clear();
+                refused_tables = 0;
                 listed = false;
                 connector_available = true;
                 pending_replies = 0;
@@ -441,6 +443,7 @@ extern "C" int __wrap_cbaseline_run_fim_dbsync(const char*,
 
         cb_container_status_t result {};
         result.container_id = id.c_str();
+        result.refused_tables = refused_tables;
         status(&result, ctx);
     }
 
@@ -448,6 +451,28 @@ extern "C" int __wrap_cbaseline_run_fim_dbsync(const char*,
     if (inside_walk) inside_walk();
 
     return static_cast<int>(files.size());
+}
+
+TEST_F(ContainerReportingTest, MissingOwnerNamesAreLoggedOncePerContainer)
+{
+    container_reporting_test_host(0);
+    admission = {{"a", true}};
+    files = {{"a", {"/etc/one"}}};
+    const auto logged = []()
+    {
+        return std::count_if(warnings.begin(), warnings.end(), [](const std::string & warning)
+        {
+            return warning.find("owner or group names") != std::string::npos;
+        });
+    };
+
+    for (const bool refused : {true, false, true})
+    {
+        refused_tables = refused ? CB_CLASS_ACCOUNTS : 0;
+        listed = false;
+        fim_run_container_baseline();
+    }
+    EXPECT_EQ(logged(), 1);
 }
 
 TEST_F(ContainerReportingTest, ASettledVerdictAppliesTheCapWhileAnotherSourceIsSilent)

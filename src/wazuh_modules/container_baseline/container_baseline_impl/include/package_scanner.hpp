@@ -1,6 +1,7 @@
 #pragma once
 
 #include "container_context.hpp"
+#include "container_file.hpp"
 
 #include <cstdint>
 #include <string>
@@ -68,7 +69,6 @@ enum class PackageDbFormat
 ///   - apk:        local parser (no apk support exists anywhere in sysinfo).
 /// More than MAX_TABLE_ROWS packages are reported as none, and so is an rpm
 /// database that returns more than one of the largest size can hold.
-/// @param failed Set when a database could not be read. Never cleared.
-[[nodiscard]] std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs, bool& failed);
+[[nodiscard]] std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs, ReadProblems& problems);
 
 } // namespace wazuh::container_baseline

@@ -32,20 +32,20 @@ bool EndsWith(const std::string& s, const std::string& suffix)
 
 // Units symlinked under any /etc/systemd/system/*.wants directory are the
 // enabled ones — `systemctl enable` creates exactly those links.
-std::set<std::string> EnabledUnits(const std::string& rootfs, bool& failed)
+std::set<std::string> EnabledUnits(const std::string& rootfs, ReadProblems& problems)
 {
     std::set<std::string> enabled;
     const std::string base = "/etc/systemd/system";
 
     std::vector<std::string> names;
-    if (ListContainerDirectory(rootfs, base, names) == FileState::Error) failed = true;
+    problems.note(ListContainerDirectory(rootfs, base, names));
 
     for (const auto& name : names)
     {
         if (!EndsWith(name, ".wants")) continue;
 
         std::vector<std::string> units;
-        if (ListContainerDirectory(rootfs, base + "/" + name, units) == FileState::Error) failed = true;
+        problems.note(ListContainerDirectory(rootfs, base + "/" + name, units));
         enabled.insert(units.begin(), units.end());
     }
     return enabled;
@@ -80,10 +80,10 @@ void ParseUnitFile(const std::string& contents, std::string& description, std::s
     }
 }
 
-std::vector<ServiceBaselineRow> ScanContainerServices(const std::string& rootfs, bool& failed)
+std::vector<ServiceBaselineRow> ScanContainerServices(const std::string& rootfs, ReadProblems& problems)
 {
     std::vector<ServiceBaselineRow> out;
-    const auto enabled = EnabledUnits(rootfs, failed);
+    const auto enabled = EnabledUnits(rootfs, problems);
 
     std::set<std::string> seen; // a unit may appear in several dirs — highest precedence wins.
     std::uint64_t remaining = MAX_DIRECTORY_FILES_BYTES;
@@ -91,7 +91,7 @@ std::vector<ServiceBaselineRow> ScanContainerServices(const std::string& rootfs,
     for (const char* dir : kUnitDirs)
     {
         std::vector<std::string> names;
-        if (ListContainerDirectory(rootfs, dir, names) == FileState::Error) failed = true;
+        problems.note(ListContainerDirectory(rootfs, dir, names));
 
         for (const auto& fname : names)
         {
@@ -102,7 +102,7 @@ std::vector<ServiceBaselineRow> ScanContainerServices(const std::string& rootfs,
             std::string content;
             const auto state = ReadContainerFile(rootfs, path, std::min(MAX_SMALL_FILE_BYTES, remaining), content);
 
-            if (state == FileState::Error) failed = true;
+            if (state == FileState::Error) problems.failed = true;
             if (state == FileState::Error || state == FileState::Absent) continue;
             remaining -= content.size();
 

@@ -20,6 +20,7 @@ inline constexpr std::uint64_t MAX_RPM_HEADER_BYTES      = 32ull << 20;  ///< On
 inline constexpr std::uint64_t MAX_DIRECTORY_FILES_BYTES = 32ull << 20;  ///< All the files read from a directory.
 inline constexpr std::size_t   MAX_DIRECTORY_ENTRIES     = 4096;
 inline constexpr std::size_t   MAX_TABLE_ROWS            = 100000;
+inline constexpr std::uint64_t MAX_USER_GROUPS_BYTES     = 64ull << 20; ///< The group lists of all users.
 
 enum class FileState
 {
@@ -27,6 +28,19 @@ enum class FileState
     Absent,
     Refused, ///< Not a type we read, or over a limit. Decided by the container's content.
     Error,   ///< The agent could not read it, so nothing is known about the content.
+};
+
+/// @brief What a scan left out. Scanners only ever set these.
+struct ReadProblems
+{
+    bool failed {false};  ///< The agent could not read a file, so an empty result says nothing.
+    bool refused {false}; ///< Data was not used: an unexpected file type, or over a limit.
+
+    void note(FileState state)
+    {
+        failed  = failed || state == FileState::Error;
+        refused = refused || state == FileState::Refused;
+    }
 };
 
 /// @brief A path inside a container, found but not opened for reading: the

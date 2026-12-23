@@ -81,16 +81,15 @@ struct AccountNames
     std::unordered_map<int64_t, std::string> users;
     std::unordered_map<int64_t, std::string> groups;
 
-    static AccountNames ForPid(pid_t pid)
+    static AccountNames ForPid(pid_t pid, ReadProblems& problems)
     {
         AccountNames names;
         const std::string rootfs = "/proc/" + std::to_string(pid) + "/root";
-        bool failed = false; // a file that cannot be read leaves its names empty.
-        for (const auto& user : ScanContainerUsers(rootfs, failed))
+        for (const auto& user : ScanContainerUsers(rootfs, problems))
         {
             names.users.emplace(user.uid, user.name);
         }
-        for (const auto& group : ScanContainerGroups(rootfs, failed))
+        for (const auto& group : ScanContainerGroups(rootfs, problems))
         {
             names.groups.emplace(group.gid, group.name);
         }
@@ -175,7 +174,7 @@ WalkResult WalkContainerPath(pid_t                      pid,
     const MountPolicy mount_policy{context};
     const auto        uid_map = IdMap::FromProc(pid, "uid_map");
     const auto        gid_map = IdMap::FromProc(pid, "gid_map");
-    const auto        names   = AccountNames::ForPid(pid);
+    const auto        names   = AccountNames::ForPid(pid, result.accounts);
     const dev_t       root_dev = root_st.st_dev;
 
     // Emits one row for an already-stat'ed leaf entry. Returns false when the

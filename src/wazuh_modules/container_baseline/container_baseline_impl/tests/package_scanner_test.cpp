@@ -14,6 +14,7 @@
 
 #include <gtest/gtest.h>
 
+using wazuh::container_baseline::ReadProblems;
 using wazuh::container_baseline::DetectPackageDbs;
 using wazuh::container_baseline::PackageBaselineRow;
 using wazuh::container_baseline::PackageDbFormat;
@@ -177,28 +178,28 @@ TEST_F(DetectPackageDbsTest, AnUnusableDatabaseHidesTheOlderOne)
     ASSERT_EQ(found.size(), 1u);
     EXPECT_EQ(found[0], PackageDbFormat::RpmSqlite);
 
-    bool failed = false;
-    EXPECT_TRUE(ScanContainerPackages(root_, failed).empty());
-    EXPECT_FALSE(failed);
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
 }
 
 TEST_F(DetectPackageDbsTest, ReadsDpkgAndStatusD)
 {
     const std::string block = "Package: base-files\nVersion: 12\nArchitecture: amd64\n";
-    bool failed = false;
+    ReadProblems problems;
 
     Touch("/var/lib/dpkg/status.d/base-files");
     std::ofstream{root_ + "/var/lib/dpkg/status.d/base-files"} << block;
     Touch("/var/lib/dpkg/status.d/base-files.md5sums");
-    auto rows = ScanContainerPackages(root_, failed);
+    auto rows = ScanContainerPackages(root_, problems);
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_EQ(rows[0].name, "base-files");
 
     std::ofstream{root_ + "/var/lib/dpkg/status"} << block << "Status: install ok installed\n\n";
-    rows = ScanContainerPackages(root_, failed);
+    rows = ScanContainerPackages(root_, problems);
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_EQ(rows[0].version, "12");
-    EXPECT_FALSE(failed);
+    EXPECT_FALSE(problems.failed);
 }
 
 // An RPM header blob: one tag (name), then its value.
@@ -219,11 +220,11 @@ TEST_F(DetectPackageDbsTest, ReadsRpmSqliteWithItsWal)
     ASSERT_EQ(SQLITE_DONE, sqlite3_step(insert));
     sqlite3_finalize(insert);
 
-    bool failed = false;
-    const auto rows = ScanContainerPackages(root_, failed);
+    ReadProblems problems;
+    const auto rows = ScanContainerPackages(root_, problems);
     sqlite3_close(db);
 
-    EXPECT_FALSE(failed);
+    EXPECT_FALSE(problems.failed);
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_EQ(rows[0].name, "bash");
 }
@@ -238,9 +239,10 @@ TEST_F(DetectPackageDbsTest, APackagesViewIsNotRead)
                                       nullptr, nullptr, nullptr));
     sqlite3_close(db);
 
-    bool failed = false;
-    EXPECT_TRUE(ScanContainerPackages(root_, failed).empty());
-    EXPECT_FALSE(failed);
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
+    EXPECT_TRUE(problems.refused);
 }
 
 class RpmBdbTest : public DetectPackageDbsTest
@@ -301,9 +303,9 @@ protected:
 
 TEST_F(RpmBdbTest, ReadsPackages)
 {
-    bool failed = false;
-    const auto rows = ScanContainerPackages(root_, failed);
-    EXPECT_FALSE(failed);
+    ReadProblems problems;
+    const auto rows = ScanContainerPackages(root_, problems);
+    EXPECT_FALSE(problems.failed);
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_EQ(rows[0].name, "bash");
 }
@@ -313,9 +315,9 @@ TEST_F(RpmBdbTest, PageCyclesAreNotFollowed)
     for (const char type : {char{13}, char{7}})
     {
         SelfLink(type, type == 13);
-        bool failed = false;
-        EXPECT_TRUE(ScanContainerPackages(root_, failed).empty());
-        EXPECT_TRUE(failed);
+        ReadProblems problems;
+        EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+        EXPECT_TRUE(problems.failed);
         TearDown();
         SetUp();
     }
@@ -328,14 +330,14 @@ TEST_F(DetectPackageDbsTest, MorePackagesThanTheLimitAreReportedAsNone)
         std::ofstream installed{root_ + "/lib/apk/db/installed"};
         for (std::size_t i = 0; i <= wazuh::container_baseline::MAX_TABLE_ROWS; ++i) installed << "P:a\n\n";
     }
-    bool failed = false;
-    EXPECT_TRUE(ScanContainerPackages(root_, failed).empty());
-    EXPECT_FALSE(failed);
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
 }
 
 TEST(ScanContainerPackages, MissingRootfsYieldsEmpty)
 {
-    bool failed = false;
-    EXPECT_TRUE(ScanContainerPackages("/proc/-1/root", failed).empty());
-    EXPECT_FALSE(failed);
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages("/proc/-1/root", problems).empty());
+    EXPECT_FALSE(problems.failed);
 }

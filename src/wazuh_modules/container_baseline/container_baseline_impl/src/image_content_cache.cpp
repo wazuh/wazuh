@@ -251,7 +251,7 @@ FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, I
     scan(fresh);
 
     // An empty key is not retained.
-    const bool failed = fresh.failed;
+    const bool failed = fresh.problems.failed;
     return cache.store(failed ? std::string {} : key, std::move(fresh));
 }
 

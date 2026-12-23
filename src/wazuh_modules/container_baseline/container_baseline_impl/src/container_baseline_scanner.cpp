@@ -373,6 +373,8 @@ int RunFimDbsyncBaselineFrom(const ContainerDiscoverer&        discover,
 
             if (walk.truncated) status.row_cap_hit = true;
             if (walk.root_unreadable) status.rootfs_unreadable = true;
+            if (walk.accounts.failed) status.unreadable_tables |= SCAN_ACCOUNTS;
+            if (walk.accounts.refused) status.refused_tables |= SCAN_ACCOUNTS;
 
             if (walk.root_missing) {
                 ++status.roots_missing;
@@ -562,21 +564,28 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         const auto imageDigest = identity.context ? identity.context->image_digest : std::string {};
         const auto rootfs = "/proc/" + std::to_string(pid) + "/root";
         unsigned   failedClasses = 0;
+        unsigned   refusedClasses = 0;
+        const auto noteProblems = [&](unsigned table, const ReadProblems& problems) {
+            if (problems.failed) failedClasses |= table;
+            if (problems.refused) refusedClasses |= table;
+        };
 
         if (reads(SCAN_ACCOUNTS)) {
             const auto accounts = FindOrScanImagePart(imageContent, imageDigest, ImagePart::accounts, rootfs,
                                                       [&rootfs](ImageContentCache::Entry& entry) {
-                                                          entry.users  = ScanContainerUsers(rootfs, entry.failed);
-                                                          entry.groups = ScanContainerGroups(rootfs, entry.failed);
+                                                          entry.users  = ScanContainerUsers(rootfs, entry.problems);
+                                                          entry.groups = ScanContainerGroups(rootfs, entry.problems);
 
                                                           // Either file alone would give wrong memberships.
-                                                          if (entry.failed) {
+                                                          if (entry.problems.failed) {
                                                               entry.users.clear();
                                                               entry.groups.clear();
                                                           }
-                                                          ResolveAccountMemberships(entry.users, entry.groups);
+                                                          if (!ResolveAccountMemberships(entry.users, entry.groups)) {
+                                                              entry.problems.refused = true;
+                                                          }
                                                       });
-            if (accounts->failed) failedClasses |= SCAN_ACCOUNTS;
+            noteProblems(SCAN_ACCOUNTS, accounts->problems);
 
             for (auto row : accounts->users) {
                 ApplyIdentity(row, identity);
@@ -592,9 +601,9 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         if (reads(SCAN_PACKAGES)) {
             const auto packages = FindOrScanImagePart(imageContent, imageDigest, ImagePart::packages, rootfs,
                                                       [&rootfs](ImageContentCache::Entry& entry) {
-                                                          entry.packages = ScanContainerPackages(rootfs, entry.failed);
+                                                          entry.packages = ScanContainerPackages(rootfs, entry.problems);
                                                       });
-            if (packages->failed) failedClasses |= SCAN_PACKAGES;
+            noteProblems(SCAN_PACKAGES, packages->problems);
 
             for (auto row : packages->packages) {
                 ApplyIdentity(row, identity);
@@ -605,9 +614,9 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         if (reads(SCAN_OS)) {
             const auto os = FindOrScanImagePart(imageContent, imageDigest, ImagePart::os, rootfs,
                                                 [&rootfs](ImageContentCache::Entry& entry) {
-                                                    entry.os = ScanContainerOs(rootfs, entry.failed);
+                                                    entry.os = ScanContainerOs(rootfs, entry.problems);
                                                 });
-            if (os->failed) failedClasses |= SCAN_OS;
+            noteProblems(SCAN_OS, os->problems);
 
             for (auto row : os->os) {
                 ApplyIdentity(row, identity);
@@ -642,9 +651,9 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         }
 
         if (reads(SCAN_SERVICES)) {
-            bool failed = false;
-            const auto services = ScanContainerServices(rootfs, failed);
-            if (failed) failedClasses |= SCAN_SERVICES;
+            ReadProblems problems;
+            const auto services = ScanContainerServices(rootfs, problems);
+            noteProblems(SCAN_SERVICES, problems);
 
             for (auto row : services) {
                 ApplyIdentity(row, identity);
@@ -678,6 +687,7 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
             status.netns_host_scoped = scope.netCollapsedToHost();
             status.netns_unreadable  = setnsFailed;
             status.unreadable_tables = failedClasses;
+            status.refused_tables    = refusedClasses;
             status_sink(status);
         }
     }

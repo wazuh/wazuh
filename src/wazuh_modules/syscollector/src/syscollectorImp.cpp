@@ -3419,6 +3419,8 @@ std::size_t Syscollector::sweepContainerRowsNotIn(const std::set<std::string>& k
             m_knownContainerIds.erase(staleId);
         }
 
+        m_scanErrors.forget(staleId + "/");
+
         releaseContainerCounts(staleId);
     }
 
@@ -3497,6 +3499,8 @@ std::size_t Syscollector::sweepContainerRows(const std::vector<std::string>& con
             std::lock_guard<std::mutex> lock {m_containerContextMutex};
             m_knownContainerIds.erase(containerId);
         }
+
+        m_scanErrors.forget(containerId + "/");
 
         // Deliberately no prune pass here: this path is told which containers
         // went and has no authoritative view of which still exist, so it
@@ -4010,7 +4014,24 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             ++rowCount;
         }
 
-        void onStatus(const char* containerId, bool partial, bool hostNetns, bool unreadableNetns, unsigned unreadableTables)
+        /// One message per table, a warning once a day even if it stops and
+        /// comes back: a container can cause both at will.
+        void logTables(unsigned tables, const std::string& what, const std::string& why)
+        {
+            for (unsigned table = 1; table <= CB_CLASS_ALL; table <<= 1)
+            {
+                if ((tables & table) == 0)
+                {
+                    continue;
+                }
+
+                const std::string message {"Container inventory: " + what + containerTablesLabel(table) + " of container " + current + why};
+                const auto level {self->m_scanErrors.failed(current + "/" + message, message)};
+                self->m_logFunction(level == LOG_ERROR ? LOG_WARNING : LOG_DEBUG, message);
+            }
+        }
+
+        void onStatus(const char* containerId, bool partial, bool hostNetns, bool unreadableNetns, unsigned unreadableTables, unsigned refusedTables)
         {
             if (!containerId)
             {
@@ -4031,12 +4052,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             absence.netnsUnreadable = unreadableNetns;
             absence.unreadableTables = unreadableTables;
 
-            if (unreadableTables != 0)
-            {
-                self->m_logFunction(LOG_WARNING, "Container inventory: could not read the files behind " +
-                                    containerTablesLabel(unreadableTables) + " of container " + current +
-                                    "; its stored rows are kept.");
-            }
+            logTables(unreadableTables, "could not read the files behind ", "; its stored rows are kept.");
+            logTables(refusedTables, "left out data of ", ": a file is not of the expected type, or the data is over a limit.");
 
             if (partial)
             {
@@ -4107,7 +4124,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                         status->partial != 0,
                         status->netns_host_scoped != 0,
                         status->netns_unreadable != 0,
-                        status->unreadable_tables);
+                        status->unreadable_tables,
+                        status->refused_tables);
         }
     };
 

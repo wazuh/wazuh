@@ -1,6 +1,7 @@
 #pragma once
 
 #include "container_context.hpp"
+#include "container_file.hpp"
 
 #include <string>
 #include <vector>
@@ -37,8 +38,8 @@ void ParseUnitFile(const std::string& contents, std::string& description, std::s
 /// enablement comes from *.wants symlinks, runtime state is "unknown". A
 /// single-process image with no systemd tree yields an empty result, not an
 /// error. A unit that is not a readable unit file, such as a masked one (a link
-/// to /dev/null), is reported without description or executable.
-/// @param failed Set when a file or directory could not be read. Never cleared.
-[[nodiscard]] std::vector<ServiceBaselineRow> ScanContainerServices(const std::string& rootfs, bool& failed);
+/// to /dev/null), is reported without description or executable, and is not a
+/// problem.
+[[nodiscard]] std::vector<ServiceBaselineRow> ScanContainerServices(const std::string& rootfs, ReadProblems& problems);
 
 } // namespace wazuh::container_baseline

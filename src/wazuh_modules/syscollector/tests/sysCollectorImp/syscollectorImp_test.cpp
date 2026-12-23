@@ -8859,6 +8859,7 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
     bool available = true;
     bool partial = false;
     unsigned unreadableTables = 0;
+    unsigned refusedTables = 0;
     containerListHook = [&](cb_container_id_sink_t sink, void* ctx)
     {
         if (!available)
@@ -8884,6 +8885,7 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
             outcome.netns_host_scoped = partial;
             outcome.netns_unreadable = partial;
             outcome.unreadable_tables = unreadableTables;
+            outcome.refused_tables = refusedTables;
             status(&outcome, ctx);
         }
 
@@ -8935,6 +8937,22 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
     module.runContainerBaselinePass();
     EXPECT_EQ(flags().count("b"), 1u) << "a table that could not be read keeps its rows";
     EXPECT_TRUE(events.empty());
+
+    auto log = module.m_logFunction;
+    std::vector<std::string> warnings;
+    module.m_logFunction = [&warnings](modules_log_level_t level, const std::string & message)
+    {
+        if (level == LOG_WARNING) warnings.push_back(message);
+    };
+    refusedTables = CB_CLASS_OS | CB_CLASS_PACKAGES;
+    module.runContainerBaselinePass();
+    refusedTables = 0;
+    module.runContainerBaselinePass();
+    refusedTables = CB_CLASS_OS;
+    module.runContainerBaselinePass();
+    refusedTables = 0;
+    module.m_logFunction = log;
+    EXPECT_EQ(warnings.size(), 2u) << "one per table, although it stopped and came back";
     unreadableTables = 0;
     scanned["b"] = true;
     module.m_paused = true;
@@ -11647,6 +11665,19 @@ TEST(ScanErrorLogTest, LogsARepeatedErrorOnceUntilTheTaskSucceeds)
     // After a successful run the same error is logged as an error again.
     scanErrors.succeeded("scanServices");
     EXPECT_EQ(scanErrors.failed("scanServices", "other error"), LOG_ERROR);
+}
+
+TEST(ScanErrorLogTest, ForgetsTheTasksWithAPrefix)
+{
+    ScanErrorLog scanErrors;
+
+    EXPECT_EQ(scanErrors.failed("a/x", "m"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("a/y", "m"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("b/x", "m"), LOG_ERROR);
+    scanErrors.forget("a/");
+    EXPECT_EQ(scanErrors.failed("a/x", "m"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("a/y", "m"), LOG_ERROR);
+    EXPECT_EQ(scanErrors.failed("b/x", "m"), LOG_DEBUG);
 }
 
 // A failure that lasts is logged as an error again once per reminder interval.

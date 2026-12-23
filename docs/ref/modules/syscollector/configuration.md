@@ -323,14 +323,25 @@ A container's files are read up to a size: 4 MiB for `/etc/passwd` and
 an rpm database with its write-ahead log. Up to 100,000 users, groups or
 packages are read per container. A file over its limit, or one that is not a
 regular file, such as a named pipe or a device, is treated as if the container
-did not have it, and a systemd unit in that case, such as a masked one, is
-reported without its description and executable. When the agent itself cannot
-read a file, for example because the disk is full, or an rpm database is
-inconsistent, the rows already stored are kept and this is logged:
+did not have it. When the group lists of a container's users add up to more than
+64 MiB, its users are reported without groups. All of these are logged:
 
 ```
-WARNING: Container inventory: could not read the files behind <tables> of container <id>; its stored rows are kept.
+WARNING: Container inventory: left out data of <table> of container <id>: a file is not of the expected type, or the data is over a limit.
 ```
+
+A systemd unit over its limit or that is not a regular file, such as a masked
+one, is reported without its description and executable, and is not logged. When
+the agent itself cannot read a file, for example because the disk is full, or an
+rpm database is inconsistent, the rows already stored are kept and this is
+logged:
+
+```
+WARNING: Container inventory: could not read the files behind <table> of container <id>; its stored rows are kept.
+```
+
+Both are logged as warnings at most once a day for each container and table, and
+as debug messages otherwise.
 
 Symbolic links inside a container are followed within its own file system. This
 needs the `openat2` system call, available since Linux 5.6. On a kernel without

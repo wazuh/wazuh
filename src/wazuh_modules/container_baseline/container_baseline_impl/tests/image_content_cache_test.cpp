@@ -457,8 +457,8 @@ TEST(FindOrScanImagePart, AFailedScanIsNotRetained)
     const auto rows = FindOrScanImagePart(cache, "sha256:a", ImagePart::accounts, root.at(""),
                                           [](ImageContentCache::Entry & entry)
     {
-        entry.failed = true;
+        entry.problems.failed = true;
     });
-    EXPECT_TRUE(rows->failed);
+    EXPECT_TRUE(rows->problems.failed);
     EXPECT_EQ(cache.size(), 0u);
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "container_context.hpp"
+#include "container_file.hpp"
 
 #include <string>
 #include <string_view>
@@ -37,8 +38,7 @@ struct OsBaselineRow : ContainerScoped
 /// (the documented precedence), from the container whose root is `rootfs`
 /// ("/proc/<pid>/root"). A scratch image has neither file — empty result, not
 /// an error, same semantics as the other rootfs scanners.
-/// @param failed Set when the file could not be read. Never cleared.
 /// @return 0 or 1 rows.
-[[nodiscard]] std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, bool& failed);
+[[nodiscard]] std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, ReadProblems& problems);
 
 } // namespace wazuh::container_baseline

@@ -115,12 +115,12 @@ TEST_F(ContainerFileTest, FailingToReadIsNotAbsence)
     ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &none));
 
     const FileState state = read("/etc/passwd");
-    bool failed = false;
-    const auto users = ScanContainerUsers(m_root, failed);
+    ReadProblems problems;
+    const auto users = ScanContainerUsers(m_root, problems);
 
     ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &saved));
     EXPECT_EQ(state, FileState::Error);
-    EXPECT_TRUE(failed);
+    EXPECT_TRUE(problems.failed);
     EXPECT_TRUE(users.empty());
 }
 
@@ -156,19 +156,20 @@ TEST_F(ContainerFileTest, ListsADirectoryInOrderUpToTheLimit)
 
 TEST_F(ContainerFileTest, UsrLibOsReleaseIsReadOnlyWhenEtcHasNone)
 {
-    bool failed = false;
+    ReadProblems problems;
     write("/usr/lib/os-release", "ID=lib\n");
-    const auto fallback = ScanContainerOs(m_root, failed);
+    const auto fallback = ScanContainerOs(m_root, problems);
     ASSERT_EQ(fallback.size(), 1u);
     EXPECT_EQ(fallback[0].platform, "lib");
 
     write("/etc/os-release", "");
-    EXPECT_TRUE(ScanContainerOs(m_root, failed).empty());
+    EXPECT_TRUE(ScanContainerOs(m_root, problems).empty());
 
     std::filesystem::remove(m_root + "/etc/os-release");
     ASSERT_EQ(0, ::mkfifo((m_root + "/etc/os-release").c_str(), 0600));
-    EXPECT_TRUE(ScanContainerOs(m_root, failed).empty());
-    EXPECT_FALSE(failed);
+    EXPECT_TRUE(ScanContainerOs(m_root, problems).empty());
+    EXPECT_FALSE(problems.failed);
+    EXPECT_TRUE(problems.refused);
 }
 
 TEST_F(ContainerFileTest, AMaskedUnitIsReportedWithoutDetails)
@@ -182,9 +183,10 @@ TEST_F(ContainerFileTest, AMaskedUnitIsReportedWithoutDetails)
     std::filesystem::create_directories(m_root + "/dev");
     ASSERT_EQ(0, ::mkfifo((m_root + "/dev/null").c_str(), 0600));
 
-    bool failed = false;
-    const auto units = ScanContainerServices(m_root, failed);
-    EXPECT_FALSE(failed);
+    ReadProblems problems;
+    const auto units = ScanContainerServices(m_root, problems);
+    EXPECT_FALSE(problems.failed);
+    EXPECT_FALSE(problems.refused);
     ASSERT_EQ(units.size(), 2u);
     EXPECT_EQ(units[0].name, "b");
     EXPECT_TRUE(units[0].description.empty());

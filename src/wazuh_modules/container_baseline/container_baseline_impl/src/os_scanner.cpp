@@ -57,7 +57,7 @@ bool ParseOsReleaseLine(std::string_view line, std::string& key, std::string& va
     return true;
 }
 
-std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, bool& failed)
+std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, ReadProblems& problems)
 {
     std::vector<OsBaselineRow> out;
     std::string content;
@@ -68,7 +68,7 @@ std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, bool& fail
     {
         state = ReadContainerFile(rootfs, "/usr/lib/os-release", MAX_OS_RELEASE_BYTES, content);
     }
-    if (state == FileState::Error) failed = true;
+    problems.note(state);
     if (state != FileState::Ok) return out;
 
     std::istringstream file{content};

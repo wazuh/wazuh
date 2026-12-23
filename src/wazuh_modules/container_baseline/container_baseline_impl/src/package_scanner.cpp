@@ -48,16 +48,23 @@ struct ReadFailure : std::runtime_error
     using std::runtime_error::runtime_error;
 };
 
+/// A file we do not use: an unexpected type, or over a limit.
+struct RefusedFile : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
+
 /// A database holds more than we read. Its packages are reported as none.
 struct OverLimit : std::runtime_error
 {
     using std::runtime_error::runtime_error;
 };
 
-/// @return false when there is nothing to use: absent, or refused.
+/// @return false when it is absent.
 bool Usable(FileState state, const std::string& path)
 {
     if (state == FileState::Error) throw ReadFailure{"Failed to read '" + path + "'"};
+    if (state == FileState::Refused) throw RefusedFile{"Refused '" + path + "'"};
     return state == FileState::Ok;
 }
 
@@ -103,14 +110,12 @@ class TempDbCopy final
             const auto    wal_path = db_path + "-wal"; // optional sidecar.
 
             if (!Usable(CopyContainerFile(rootfs, db_path, MAX_RPM_DB_BYTES, m_copy, db_size), db_path)) {
-                throw std::runtime_error{"Unusable rpmdb '" + db_path + "'"};
+                throw std::runtime_error{"No rpmdb '" + db_path + "'"};
             }
 
             const auto wal = CopyContainerFile(rootfs, wal_path, MAX_RPM_DB_BYTES - db_size, m_copy + "-wal", wal_size);
 
-            if (wal != FileState::Absent && !Usable(wal, wal_path)) {
-                throw std::runtime_error{"Unusable rpmdb '" + wal_path + "'"};
-            }
+            static_cast<void>(Usable(wal, wal_path));
         }
 
         TempDbCopy(const TempDbCopy&) = delete;
@@ -245,7 +250,7 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
             // A view or a virtual table has no root page, and can return rows
             // forever.
             if (QueryText("SELECT 'stored' FROM sqlite_master WHERE name='Packages' AND rootpage > 0;") != "stored") {
-                throw std::runtime_error{"No package table in rpmdb '" + db_path + "'"};
+                throw RefusedFile{"No package table in rpmdb '" + db_path + "'"};
             }
 
             // Also what a copy taken while rpm was writing can fail.
@@ -384,7 +389,7 @@ void ScanDpkg(const std::string& rootfs, std::vector<PackageBaselineRow>& out)
     flush();
 }
 
-void ScanDpkgStatusD(const std::string& rootfs, std::vector<PackageBaselineRow>& out)
+void ScanDpkgStatusD(const std::string& rootfs, std::vector<PackageBaselineRow>& out, ReadProblems& problems)
 {
     // Distroless images ship no /var/lib/dpkg/status; each package instead has
     // its own status-format file under status.d/ (usually without a Status
@@ -401,7 +406,9 @@ void ScanDpkgStatusD(const std::string& rootfs, std::vector<PackageBaselineRow>&
 
         const auto path = std::string{kDpkgStatusDDir} + "/" + name;
         std::string content;
-        if (!Usable(ReadContainerFile(rootfs, path, std::min(MAX_SMALL_FILE_BYTES, remaining), content), path)) continue;
+        const auto state = ReadContainerFile(rootfs, path, std::min(MAX_SMALL_FILE_BYTES, remaining), content);
+        problems.note(state);
+        if (state != FileState::Ok) continue;
         remaining -= content.size();
 
         std::istringstream file{content};
@@ -544,7 +551,7 @@ std::vector<PackageDbFormat> DetectPackageDbs(const std::string& rootfs)
     return found;
 }
 
-std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs, bool& failed)
+std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs, ReadProblems& problems)
 {
     std::vector<PackageBaselineRow> out;
 
@@ -555,7 +562,7 @@ std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs,
                     ScanDpkg(rootfs, out);
                     break;
                 case PackageDbFormat::DpkgStatusD:
-                    ScanDpkgStatusD(rootfs, out);
+                    ScanDpkgStatusD(rootfs, out, problems);
                     break;
                 case PackageDbFormat::Apk:
                     ScanApk(rootfs, out);
@@ -568,8 +575,11 @@ std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs,
                     break;
             }
         } catch (const ReadFailure&) {
-            failed = true;
+            problems.failed = true;
+        } catch (const RefusedFile&) {
+            problems.refused = true;
         } catch (const OverLimit&) {
+            problems.refused = true;
             return {};
         } catch (...) {
             // A corrupt database yields whatever was parsed before the
@@ -577,7 +587,10 @@ std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs,
         }
     }
 
-    if (out.size() > MAX_TABLE_ROWS) out.clear();
+    if (out.size() > MAX_TABLE_ROWS) {
+        problems.refused = true;
+        out.clear();
+    }
     return out;
 }
 
