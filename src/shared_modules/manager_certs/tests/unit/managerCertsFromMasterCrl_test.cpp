@@ -811,6 +811,11 @@ TEST(FromMasterCrl, LocalSubsetTakesTheMasters)
         EXPECT_EQ(run.exitCode, 0) << masterNumber << ": " << run.err;
         EXPECT_EQ(readFile(fx.crlPath), fileOf({fromMaster.get()})) << masterNumber;
         EXPECT_EQ(lastLineOf(run.out), fx.importedLine(1, digestOf({fromMaster.get()}))) << masterNumber;
+        // The stored CRL number went down only with the master's 40, and only that is warned about.
+        const std::string loweredWarning = std::string {kWarningPrefix} + "the CRL of " + issuerTag(fx.ca.get()) +
+                                           " now has CRL number 40, lower than the 50 it replaces: it revokes more "
+                                           "serials, and the serials decide\n";
+        EXPECT_EQ(run.err, masterNumber == "40" ? loweredWarning : std::string {}) << masterNumber;
     }
 }
 

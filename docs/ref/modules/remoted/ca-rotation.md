@@ -457,7 +457,11 @@ and one CRL that fails refuses all of it (exit 1, `crl.pem` untouched):
 
 The CRLs of other issuers already in `crl.pem` are kept byte for byte; a CRL whose CA left the bundle is dropped
 when the file is written. The merge is the one of `--from-master`: per issuer, by serial sets. A CRL with fewer
-serials than the stored one changes nothing (`CRLs already up to date; nothing written`). One with the same serials
+serials than the stored one changes nothing (`CRLs already up to date; nothing written`). One with more serials
+replaces it whatever its CRL number: when that number is lower than the stored one, the command says so with the warning
+`the CRL of <issuer> (keyid <hex>) now has CRL number <n>, lower than the <m> it replaces: it revokes more serials, and the serials decide`
+and still exits 0. Anything that reads `GET /crl` must compare the CRLs by their revoked serials or by the
+`Wazuh-CRL-Digest`, not by CRL number. One with the same serials
 replaces the stored one only when it is a later issue (a higher CRL number, or the same number with a later
 `thisUpdate`): that is how a reissued CRL brings its new `nextUpdate`, and how a worker converges on the master's
 digest.

@@ -259,6 +259,7 @@ namespace manager_certs
         std::vector<ca_bundle::X509CrlPtr> taken; ///< Issuers this node had no live CRL of.
         std::size_t importedCount = 0;
         std::vector<std::string> conflicts;
+        std::vector<std::string> lowered; ///< Replacements that lower a CRL number; said only if written.
         for (auto& crl : incoming)
         {
             if (!isLive(crl.get(), bundle.parsed))
@@ -293,7 +294,17 @@ namespace manager_certs
             }
             if (std::includes(theirs.begin(), theirs.end(), mine.begin(), mine.end(), ca_bundle::serialLess))
             {
-                // A strict superset: the master's CRL replaces this node's in place.
+                // A strict superset: the master's CRL replaces this node's in place. The serials
+                // decide, so the stored CRL number can go down; a reader that orders CRLs by number
+                // would take the replacement for an older issue, hence the warning.
+                const std::int64_t theirNumber = ca_bundle::crlNumberOf(crl.get()).value_or(-1);
+                const std::int64_t myNumber = ca_bundle::crlNumberOf(localCrl.get()).value_or(-1);
+                if (theirNumber < myNumber)
+                {
+                    lowered.push_back("the CRL of " + crlNamed(crl.get()) + " now has CRL number " +
+                                      std::to_string(theirNumber) + ", lower than the " + std::to_string(myNumber) +
+                                      " it replaces: it revokes more serials, and the serials decide");
+                }
                 localCrl = std::move(crl);
                 ++importedCount;
                 continue;
@@ -400,6 +411,7 @@ namespace manager_certs
             warnings.insert(warnings.begin(), written.message);
         }
         warnings.insert(warnings.begin() + (written.message.empty() ? 0 : 1), dropped.begin(), dropped.end());
+        warnings.insert(warnings.end(), lowered.begin(), lowered.end());
         flushWarnings();
         return 0;
     }

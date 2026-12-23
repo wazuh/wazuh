@@ -549,8 +549,9 @@ namespace manager_certs
      *  - C6 a master CRL that is not live is ignored, with a warning always. Per issuer, live master
      *    against live local: no local -- taken; master's serials a subset of the local ones (equal
      *    included) -- the local one is kept, the same object, byte for byte; local ones a proper
-     *    subset of the master's -- taken; issuer only local -- kept. Each side with serials the other
-     *    lacks -- 1, one line per issuer, nothing written.
+     *    subset of the master's -- taken, whatever its CRL number: one lower than the local CRL's is
+     *    warned about when the file is written; issuer only local -- kept. Each side with serials
+     *    the other lacks -- 1, one line per issuer, nothing written.
      *  - C7 result = kept local CRLs + taken ones. Empty: nothing is written; if crl.pem had CRLs (all
      *    dead) -- 0 with a warning. serializeCrls(result) equal to the bytes read in C4, or an empty
      *    result -- 0, nothing written. Empty serialisation of a non-empty result, or an empty

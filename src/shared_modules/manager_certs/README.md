@@ -372,7 +372,10 @@ doc-comment). The command's exit code is then the CRL half's. Its messages start
 - **Merged by serial sets, per issuer** (subject name + key identifier): a master CRL whose serials
   this node already has keeps the local CRL byte for byte, unless it revokes exactly the same serials
   in a later issue (a higher CRL number, or the same number with a later thisUpdate), which replaces
-  it; a local one that is a proper subset is replaced; an issuer only one side has is kept or taken. A local CRL
+  it; a local one that is a proper subset is replaced, whatever the CRL numbers say, so **the stored CRL
+  number of an issuer can go down** (warned: `the CRL of <issuer> (keyid <keyid>) now has CRL number <n>, lower
+  than the <m> it replaces: it revokes more serials, and the serials decide`). A consumer of `GET /crl` must not
+  apply a "never accept a lower CRL number" rule: it would skip that CRL. An issuer only one side has is kept or taken. A local CRL
   whose CA is no longer in the bundle is dropped (said only when something is written); a master CRL
   not signed by a CA of the local bundle is ignored with a warning. If nothing changes, nothing is
   written (inode and mtime intact); an empty result is never written and `crl.pem` is never removed.
