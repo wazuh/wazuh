@@ -13,6 +13,9 @@ All notable changes to this project will be documented in this file.
 - Fixed the validation of the configuration uploaded through `PUT /manager/configuration` and `PUT /cluster/{node_id}/configuration` so that it matches the configuration the daemons read in more cases. Processing instructions are now rejected. ([#42763](https://github.com/wazuh/wazuh/pull/42763))
 - Fixed `wazuh-analysisd` logtest sessions adding their rules to the rule index of the running ruleset, where they stayed after the session closed. ([#42772](https://github.com/wazuh/wazuh/pull/42772))
 - Fixed OS_Regex matching time not being bounded. A pattern now gives up after 10 million matching steps and does not match. A warning is logged the first time. ([#42775](https://github.com/wazuh/wazuh/pull/42775))
+- Fixed two memory leaks in the `wazuh-analysisd` FIM event decoder: it did not release the fields of events that it does not process, nor the previous value of a field when it replaced it. ([#42639](https://github.com/wazuh/wazuh/pull/42639))
+- Fixed the `ossec-alert` decoder in `wazuh-analysisd` keeping a copy of every `srcip` and `user` field of a forwarded alert line that repeats them, instead of only the last one. ([#42726](https://github.com/wazuh/wazuh/pull/42726))
+- Fixed the `ossec-alert` decoders of `wazuh-analysisd` keeping the predecoded program name and timestamp of an event after replacing its log. Alerts from these events no longer include the `predecoder` fields. ([#42691](https://github.com/wazuh/wazuh/pull/42691))
 
 ### Agent
 
@@ -64,9 +67,6 @@ All notable changes to this project will be documented in this file.
 - Fixed the manager start sometimes succeeding with `use_password` enabled and an empty `authd.pass`, which left every daemon running except `wazuh-authd`. `wazuh-authd` now checks the file before going to the background, so the start fails at once instead of after 60 seconds or not at all. ([#42341](https://github.com/wazuh/wazuh/pull/42341))
 - Fixed a spurious `StarletteDeprecationWarning` printed by `cluster_control`, `agent_groups`, `agent_upgrade` and other framework CLI tools at startup. ([#42406](https://github.com/wazuh/wazuh/pull/42406))
 - Fixed the API answering 500 to a request body over `max_upload_size`, and 417 before reading the body when the request carried `Expect: 100-continue`, which left the client without an answer. Both are now refused with 413 and a message that names the limit, which the API log also records. ([#42519](https://github.com/wazuh/wazuh/issues/42519))
-- Fixed two memory leaks in the `wazuh-analysisd` FIM event decoder: it did not release the fields of events that it does not process, nor the previous value of a field when it replaced it. ([#42639](https://github.com/wazuh/wazuh/pull/42639))
-- Fixed the `ossec-alert` decoder in `wazuh-analysisd` keeping a copy of every `srcip` and `user` field of a forwarded alert line that repeats them, instead of only the last one. ([#42726](https://github.com/wazuh/wazuh/pull/42726))
-- Fixed the `ossec-alert` decoders of `wazuh-analysisd` keeping the predecoded program name and timestamp of an event after replacing its log. Alerts from these events no longer include the `predecoder` fields. ([#42691](https://github.com/wazuh/wazuh/pull/42691))
 
 ### Agent
 
