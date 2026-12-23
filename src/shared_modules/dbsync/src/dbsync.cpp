@@ -1023,6 +1023,11 @@ void DBSyncTxn::getDeletedRows(ResultCallbackData  callbackData)
     PipelineFactory::instance().pipeline(m_txn)->getDeleted(callbackWrapper);
 }
 
+void DBSyncTxn::keepUnsyncedRows()
+{
+    PipelineFactory::instance().pipeline(m_txn)->keepRowsOnClose();
+}
+
 SelectQuery& SelectQuery::columnList(const std::vector<std::string>& fields)
 {
     m_jsQuery["query"]["column_list"] = fields;

@@ -8923,6 +8923,12 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
     partial = true;
     module.runContainerBaselinePass();
     EXPECT_EQ(flags().at("b"), 1) << "a partial scan still processes the observed rows";
+    events.clear();
+    scanned["b"] = false;
+    module.runContainerBaselinePass();
+    EXPECT_EQ(flags().count("b"), 1u) << "a partial scan keeps the rows it did not read";
+    EXPECT_TRUE(events.empty());
+    scanned["b"] = true;
     module.m_paused = true;
     module.runContainerBaselinePass();
     module.m_paused = false;

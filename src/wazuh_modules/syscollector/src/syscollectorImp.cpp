@@ -603,6 +603,10 @@ void Syscollector::updateChanges(const std::string& table,
     {
         txn.getDeletedRows(callback);
     }
+    else
+    {
+        txn.keepUnsyncedRows();
+    }
 }
 
 Syscollector::Syscollector()
