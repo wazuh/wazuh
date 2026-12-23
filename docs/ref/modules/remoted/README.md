@@ -6,9 +6,9 @@ It serves two channels at once, and they share almost nothing:
 
 - The **HTTPS agent API** on port `1517` — the transport in 5.0. A 5.x agent enrolls, reports and receives work over it exclusively.
 - The **legacy encrypted TCP/UDP channel** on port `1514` (AES, or Blowfish when the 4.x agent is set to it) — kept only to serve 4.x agents. The
-  schema leaves it off when `<remote><legacy>` is absent, and the installer writes
-  `<legacy><enabled>no</enabled>` into `/etc/wazuh-manager/wazuh-manager.conf`, so an installed manager does not listen
-  on `1514` until an operator sets it to `yes` (see [`legacy.enabled`](configuration.md#legacyenabled)).
+  schema leaves it off when `<remote><legacy>` is absent, and the installer writes no `<legacy>` block
+  into `/etc/wazuh-manager/wazuh-manager.conf`, so an installed manager does not listen
+  on `1514` until an operator adds one with `<enabled>yes</enabled>` (see [`legacy.enabled`](configuration.md#legacyenabled)).
 
 Every HTTPS route is served under the [`https.global_prefix`](configuration.md#httpsglobal_prefix),
 `/wazuh-manager/` by default: `POST /stateless` below is `POST /wazuh-manager/stateless` on the wire,

@@ -20,7 +20,7 @@ parser).
 regenerated defaults next to it as `wazuh-manager.conf.new`.
 
 The generated file is the installer's choice, not the schema defaults: it writes the legacy listener block
-(`remote.legacy`, `1514/tcp`) with `enabled` set to `no` unless `WAZUH_REMOTE_LEGACY_ENABLED=yes`, sets `auth.purge` to `yes` (default `no`),
+(`remote.legacy`, `1514/tcp`) only when a `WAZUH_REMOTE_LEGACY_*` variable is set, with `enabled` set to `no` unless `WAZUH_REMOTE_LEGACY_ENABLED=yes`, sets `auth.purge` to `yes` (default `no`),
 names `https://127.0.0.1:9200` in `indexer.hosts` with the CA
 `/etc/wazuh-manager/certs/indexer-ca.pem`, and writes a random `cluster.key`; it has no `wdb` or `task-manager`
 section, so those take their defaults. A source installation that answers no to the enrollment service

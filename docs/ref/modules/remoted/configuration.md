@@ -62,9 +62,9 @@ control/event dispatch threads, the per-agent metadata cache cleanup thread, the
 message-handler worker pool, and the fd closer thread).
 
 - **Default value:** `yes` when `<legacy>` is present; absence of the whole `<legacy>`
-  block is equivalent to `no`. The installer writes the block with `<enabled>no</enabled>` (set
-  `WAZUH_REMOTE_LEGACY_ENABLED=yes` at install time to write `yes`), so an installed manager does not
-  serve the legacy channel until this is changed. Upgrades keep the value already configured
+  block is equivalent to `no`. The installer does not write the block (set
+  `WAZUH_REMOTE_LEGACY_ENABLED=yes` at install time to write it with `yes`), so an installed manager does not
+  serve the legacy channel until `<legacy><enabled>yes</enabled></legacy>` is added inside `<remote>`. Upgrades keep the value already configured
 - **Allowed values:** `yes`, `no`
 - **Security:** the legacy channel is the 4.x protocol, encrypted only with each agent's static key
   (AES, or Blowfish when the agent is set to it), with no TLS and no forward secrecy. Legacy
@@ -1988,14 +1988,6 @@ at install time through the matching `WAZUH_REMOTE_*` variable):
       <ca_certificate>/etc/wazuh-manager/certs/root-ca.pem</ca_certificate>
     </https>
 
-    <legacy>
-      <enabled>no</enabled>
-      <port>1514</port>
-      <protocol>tcp</protocol>
-      <local_ip>0.0.0.0</local_ip>
-      <queue_size>131072</queue_size>
-    </legacy>
-
     <agents>
       <allow_higher_versions>no</allow_higher_versions>
     </agents>
@@ -2003,12 +1995,16 @@ at install time through the matching `WAZUH_REMOTE_*` variable):
 </wazuh_config>
 ```
 
-The other sections the installer writes are omitted here.
+It writes no `<legacy>` block unless a `WAZUH_REMOTE_LEGACY_*` variable is set; with
+`WAZUH_REMOTE_LEGACY_ENABLED=yes` the block holds `<enabled>yes</enabled>`, `<port>1514</port>`,
+`<protocol>tcp</protocol>`, `<local_ip>0.0.0.0</local_ip>` and `<queue_size>131072</queue_size>`. The
+other sections the installer writes are omitted here.
 
 ### HTTPS Only (no 4.x agents)
 
-Turn the legacy channel off once no 4.x agent is left; nothing is bound on `1514` afterwards, and
-remote upgrades of agents below v5.0.0 are refused:
+Turn the legacy channel off once no 4.x agent is left, by removing the `<legacy>` block or setting
+`<enabled>no</enabled>`; nothing is bound on `1514` afterwards, and remote upgrades of agents below v5.0.0
+are refused:
 
 ```xml,fragment
 <remote>

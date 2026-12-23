@@ -4,7 +4,7 @@
 port `1517`. This is the agent-manager transport in 5.0: a 5.x agent enrolls, reports and receives
 work over it exclusively. The classic encrypted (AES or Blowfish) TCP/UDP channel on port `1514` still exists, but
 only to keep serving 4.x agents, and only while `<remote><legacy>` is present and enabled: an absent
-`<legacy>` block leaves it off, and the installer writes `<enabled>no</enabled>`, so an installed
+`<legacy>` block leaves it off, and the installer does not write one, so an installed
 manager listens on `1514` only after an operator turns it on — see
 [`legacy.enabled`](configuration.md#legacyenabled).
 

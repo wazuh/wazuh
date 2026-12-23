@@ -8,9 +8,9 @@ AES, carried over UDP or a persistent TCP connection on port `1514` — has been
 exclusively; it has no legacy code path at all.
 
 The manager keeps serving 4.x agents on the old channel while `<remote><legacy>` is enabled. An
-absent `<legacy>` block leaves it off, and the configuration the installer generates disables it, so a freshly installed
-manager serves only 5.x agents. To serve 4.x agents, install with `WAZUH_REMOTE_LEGACY_ENABLED=yes`, or set
-`<remote><legacy><enabled>yes</enabled>` afterwards and restart the manager, before you connect or upgrade them;
+absent `<legacy>` block leaves it off, and the installer does not write one, so a freshly installed
+manager serves only 5.x agents. To serve 4.x agents, install with `WAZUH_REMOTE_LEGACY_ENABLED=yes`, or add
+`<legacy><enabled>yes</enabled></legacy>` inside `<remote>` afterwards and restart the manager, before you connect or upgrade them;
 [retire the legacy channel](#retiring-the-legacy-channel) once none is left.
 
 This guide covers the **channel**: which listeners exist, what moved where on the wire, and what an
@@ -34,7 +34,7 @@ to**. Anything that relied on that mapping is gone or reworked.
 | Port | Listener | 5.0 status |
 | --- | --- | --- |
 | `1517` | Remoted HTTPS agent API | **Default.** Always enabled. Serves 5.x agents, enrollment included. |
-| `1514` | Remoted legacy AES TCP/UDP | Bound only when `<remote><legacy>` is present and enabled. Absent from the configuration it is off, and the installer writes `<legacy><enabled>no</enabled>` (`WAZUH_REMOTE_LEGACY_ENABLED=yes` at install time writes `yes`). Serves 4.x agents. |
+| `1514` | Remoted legacy AES TCP/UDP | Bound only when `<remote><legacy>` is present and enabled. Absent from the configuration it is off, and the installer writes no `<legacy>` block (`WAZUH_REMOTE_LEGACY_ENABLED=yes` at install time writes one with `<enabled>yes</enabled>`). Serves 4.x agents. |
 | `1515` | `authd` TLS enrollment | Follows `<remote><legacy>` unless `<auth><legacy_enrollment>` sets it explicitly, so it is closed on an installed manager until the legacy channel is enabled. Only needed by 4.x agents. |
 
 Open `1517/tcp` on the manager before migrating any agent. If your fleet is fully on 5.x, `1514` and

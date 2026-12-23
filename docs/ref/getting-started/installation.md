@@ -95,7 +95,7 @@ sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='0.0.0.0' WAZUH_REMOTE_HTTPS_PORT='1517' rpm -
 | `WAZUH_REMOTE_HTTPS_GROUPS` | `remote.https.groups` | not set (the TLS library's groups, or those `OPENSSL_CONF` sets) |
 | `WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE` | `remote.https.max_body_size` | not set (`10M`, 10 MiB) |
 | `WAZUH_REMOTE_HTTPS_DUAL_STACK` | `remote.https.dual_stack` | not set (`no`) |
-| `WAZUH_REMOTE_LEGACY_ENABLED` | `remote.legacy.enabled` | `no` |
+| `WAZUH_REMOTE_LEGACY_ENABLED` | `remote.legacy.enabled` | `no` (no `<legacy>` block, see below) |
 | `WAZUH_REMOTE_LEGACY_PORT` | `remote.legacy.port` | `1514` |
 | `WAZUH_REMOTE_LEGACY_PROTOCOL` | `remote.legacy.protocol` | `tcp` |
 | `WAZUH_REMOTE_LEGACY_LOCAL_IP` | `remote.legacy.local_ip` | `0.0.0.0` (not written when `WAZUH_REMOTE_LEGACY_IPV6='yes'`, so remoted listens on `::`) |
@@ -107,7 +107,7 @@ sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='0.0.0.0' WAZUH_REMOTE_HTTPS_PORT='1517' rpm -
 
 Options marked "not set" are only written to the configuration file when their variable is provided; the value in parentheses is the built-in default applied by `wazuh-manager-remoted`. See the [remoted configuration reference](../modules/remoted/configuration.md) for the meaning and accepted values of each option.
 
-The generated configuration always contains a `<legacy>` block with `<enabled>no</enabled>`, so an installed manager listens only on the HTTPS listener (`1517`) and serves 5.x agents only. Install with `WAZUH_REMOTE_LEGACY_ENABLED='yes'`, or set [`legacy.enabled`](../modules/remoted/configuration.md#legacyenabled) to `yes` afterwards and restart the manager, for a manager that also serves 4.x agents on port `1514/tcp`. The generated configuration does not write `<auth><legacy_enrollment>`: it follows the legacy listener, so port `1515` opens with it, and `wazuh-manager-conf get auth.legacy_enrollment` reports it as not set even when the listener is up.
+The generated configuration has no `<legacy>` block unless a `WAZUH_REMOTE_LEGACY_*` variable is set, so an installed manager listens only on the HTTPS listener (`1517`) and serves 5.x agents only. The `remote.legacy` values in the table are written only with that block, and with any of them set but not `WAZUH_REMOTE_LEGACY_ENABLED='yes'` the block carries `<enabled>no</enabled>` and the installer prints `WARNING: WAZUH_REMOTE_LEGACY_* options are set but the generated configuration leaves the legacy listener disabled; set WAZUH_REMOTE_LEGACY_ENABLED=yes to serve 4.x agents.` Install with `WAZUH_REMOTE_LEGACY_ENABLED='yes'`, or add `<legacy><enabled>yes</enabled></legacy>` inside `<remote>` afterwards ([`legacy.enabled`](../modules/remoted/configuration.md#legacyenabled)) and restart the manager, for a manager that also serves 4.x agents on port `1514/tcp`. The generated configuration does not write `<auth><legacy_enrollment>`: it follows the legacy listener, so port `1515` opens with it, and `wazuh-manager-conf get auth.legacy_enrollment` reports it as not set even when the listener is up.
 
 Write `WAZUH_REMOTE_HTTPS_MAX_BODY_SIZE` as the configuration accepts it — a byte count with an optional single-letter suffix (`B`, `K`, `M`, `G`), such as `20M`. The installer refuses anything else — a two-letter suffix such as `20MB`, zero, or more than `1G` (1073741824 bytes) — before writing the configuration.
 

@@ -189,7 +189,7 @@ rejected and the manager will not start; there is no automatic migration.
 </remote>
 ```
 
-The installer writes `<enabled>no</enabled>`; set it to `yes` only while 4.x agents connect to this manager.
+The installer writes no `<legacy>` block; add one with `<enabled>yes</enabled>` only while 4.x agents connect to this manager.
 
 ### `<auth>` section
 

@@ -18,7 +18,7 @@ writes that straight to wazuh-db — see
 [HTTPS Agent API](https-events-api.md#control-endpoint-post-control).
 
 **The cache below belongs to the legacy channel.** It runs only when `<remote><legacy>` is
-present and enabled; with `<legacy><enabled>no</enabled>`, as the installer writes it, none of it
+present and enabled; with no `<legacy>` block, as the installer leaves it, none of it
 is active.
 
 <a id="how-it-works"></a>

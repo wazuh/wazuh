@@ -427,8 +427,8 @@ sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='127.0.0.1' \
 The manager comes up complete — it creates its databases, the API answers, and every step below
 works against it — while no agent can reach it on `1514`, `1515` or `1517`. In
 [Step 5](#5-start-the-manager-open-it-to-the-fleet-and-verify-the-registry) you set
-`<remote><https><bind_addr>` back to `0.0.0.0` and, while 4.x agents remain, `<remote><legacy><enabled>`
-to `yes`, and the fleet reconnects against a registry that already knows it. It is also what the
+`<remote><https><bind_addr>` back to `0.0.0.0` and, while 4.x agents remain, add
+`<legacy><enabled>yes</enabled></legacy>` to `<remote>`, and the fleet reconnects against a registry that already knows it. It is also what the
 [migration tool](#3-restore-the-identity-data) wants: it talks to the API, which answers on loopback
 throughout.
 
@@ -436,8 +436,8 @@ Stopping the agents works too. On a fleet of any size the two variables are the 
 and they need nothing of the endpoints.
 
 A manager that is already installed and running, as on the OVA and the AMI, cannot take the variables.
-Set `<remote><https><bind_addr>` to `127.0.0.1` and `<remote><legacy><enabled>` to `no` in
-`/etc/wazuh-manager/wazuh-manager.conf` and restart it, or keep the host on a network the fleet does
+Set `<remote><https><bind_addr>` to `127.0.0.1` (and `<remote><legacy><enabled>` to `no`, if the file has a
+`<legacy>` block) in `/etc/wazuh-manager/wazuh-manager.conf` and restart it, or keep the host on a network the fleet does
 not reach until [Step 5](#5-start-the-manager-open-it-to-the-fleet-and-verify-the-registry).
 
 **An agent on the server host waits until the end.** An agent installed on the manager's own host
@@ -683,10 +683,10 @@ Follow [Manager configuration migration](manager-configuration-migration.md) to 
 ones.
 
 While any 4.x agent remains, the manager needs the legacy channel and legacy enrollment
-listening. The installer writes `<remote><legacy><enabled>no</enabled>` (`yes` when installed with
-`WAZUH_REMOTE_LEGACY_ENABLED=yes`) and `<auth><disabled>no</disabled>`, and `<auth><legacy_enrollment>`,
+listening. The installer writes no `<remote><legacy>` block (one with `<enabled>yes</enabled>` when installed with
+`WAZUH_REMOTE_LEGACY_ENABLED=yes`) and writes `<auth><disabled>no</disabled>`, and `<auth><legacy_enrollment>`,
 which the installer does not write, has no default of its own and follows `<remote><legacy><enabled>`, so
-a default installation does not accept 4.x agents. Set `<enabled>yes</enabled>` before the fleet
+a default installation does not accept 4.x agents. Add the block with `<enabled>yes</enabled>` before the fleet
 reconnects, which opens `1514` and `1515`:
 
 ```xml,fragment
@@ -728,7 +728,7 @@ knows every agent:
 </remote>
 ```
 
-Set `<legacy><enabled>yes</enabled>` only while 4.x agents remain; with none left, leave it at `no`.
+Set `<legacy><enabled>yes</enabled>` only while 4.x agents remain; with none left, leave the `<legacy>` block out.
 
 Then start it, or restart it if you left it running for the migration tool, and enable it, which
 the installer deliberately does not do:
@@ -956,7 +956,7 @@ behind the keys and sends a fleet down the second path for no reason.
 
 ## 8. Retire the legacy channel
 
-Once no 4.x agent remains, set `<remote><legacy><enabled>no</enabled>` (legacy enrollment on `1515`
+Once no 4.x agent remains, remove the `<remote><legacy>` block or set its `<enabled>` to `no` (legacy enrollment on `1515`
 follows it unless `<auth><legacy_enrollment>` is set explicitly) and close `1514` and `1515`, as
 described in
 [Retiring the legacy channel](agent-manager-protocol.md#retiring-the-legacy-channel).

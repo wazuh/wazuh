@@ -14,13 +14,13 @@ authentication, their threading, nor their code:
 | Transport | TLS 1.3 over TCP | TCP or UDP, payloads encrypted with AES (or Blowfish, when the 4.x agent is set to it) |
 | Authentication | per-request `wazuh-agent+jwt` bearer token (HS256) self-signed with the agent's pre-shared key | encryption key derived from the agent's `client.keys` entry |
 | Direction | agent-initiated requests only; work is handed back in responses | the manager can send to the agent unprompted (requests, shared files) |
-| Enabled | always | only when `<remote><legacy>` is present and enabled — an absent `<legacy>` block is off, and so is the one the installer writes ([`legacy.enabled`](configuration.md#legacyenabled)) |
+| Enabled | always | only when `<remote><legacy>` is present and enabled — an absent `<legacy>` block is off, and the installer writes none ([`legacy.enabled`](configuration.md#legacyenabled)) |
 | Serves | 5.x agents | 4.x agents |
 | Implemented in | C++ (`remoted_module`) | C |
 
 A 5.x agent uses the HTTPS API exclusively — it has no legacy code path at all. The legacy channel
-exists to keep 4.x agents working during a migration. The installer writes
-`<legacy><enabled>no</enabled>`, so it runs on an installed manager only after an operator turns it on;
+exists to keep 4.x agents working during a migration. The installer writes no `<legacy>` block, so it
+runs on an installed manager only after an operator turns it on;
 when `<remote><legacy>` is absent or disabled, `start_legacy_subsystems()` is a no-op: no listener is bound, and the legacy keystore,
 metadata cache, event queue and dispatcher threads are never created.
 
