@@ -25,6 +25,7 @@ All notable changes to this project will be documented in this file.
 
 #### Fixed
 
+- Fixed the Windows agent never subscribing to an event channel whose first subscription failed when the agent started, as happens to `Microsoft-Windows-Windows Defender/Operational` when the agent starts before the channel's publisher is registered on boot (`EvtSubscribe()` returns 15007), which left the channel unmonitored until the agent was restarted. The subscription is now retried every `reconnect_time` seconds. ([#5214](https://github.com/wazuh/wazuh/issues/5214))
 - Fixed the Windows rootcheck scan reporting garbled paths for NTFS alternate data streams with names longer than 123 characters. ([#42873](https://github.com/wazuh/wazuh/pull/42873))
 - Fixed the FIM warning for a `recursion_level` above 320 naming 320 as the depth set, while the agent applies `syscheck.default_max_depth` (256 by default). The warning now names the depth applied, also when `wazuh-agentd` or `verify-agent-conf` check a shared configuration. ([#42623](https://github.com/wazuh/wazuh/pull/42623))
 - Fixed agent and manager daemons crashing on a `<wodle>` without a `name` attribute. ([#42632](https://github.com/wazuh/wazuh/pull/42632))
