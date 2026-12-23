@@ -78,7 +78,7 @@ Keep each library's code inside its own block: a change there rebuilds only that
 | Approves | the code, for merging | one job of one run, at one commit |
 | Where | Files changed > Review changes | the run page > **Review deployments** |
 | Who | the reviewers branch protection requires | the environment reviewers (one is enough) |
-| Self-approval | no | no: whoever triggered the run cannot |
+| Self-approval | no | yes: the environment does not prevent it |
 
 The run executes the workflow files of the PR, so review the whole diff at that commit, workflows included, before approving. On the run page: **Review deployments**, tick `deps-publish`, **Approve and deploy**. **Reject** fails the run and uploads nothing. From the CLI:
 
