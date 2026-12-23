@@ -426,6 +426,11 @@ TEST_F(SysInfoWinOfflineRegistryTest, FileHandleIsKeptWhenTheLibraryClosesIt)
  */
 struct UnmeasuredDirectorySize
 {
+    static std::optional<bool> exists(const std::string&)
+    {
+        return std::nullopt;
+    }
+
     static std::optional<std::uintmax_t> measure(const std::string&)
     {
         return std::nullopt;
