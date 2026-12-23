@@ -428,19 +428,7 @@ void save_controlmsg(const keyentry * key, char *r_msg, size_t msg_length, int *
                 snprintf(msg, OS_SIZE_1024, AG_STOP_MSG, key->name, key->ip->ip);
 
                 /* Send stopped message */
-                if (SendMSG(logr.m_queue, msg, srcmsg, SECURE_MQ) < 0) {
-                    merror(QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
-
-                    // Try to reconnect infinitely
-                    logr.m_queue = StartMQ(DEFAULTQUEUE, WRITE, INFINITE_OPENQ_ATTEMPTS);
-
-                    minfo("Successfully reconnected to '%s'", DEFAULTQUEUE);
-
-                    if (SendMSG(logr.m_queue, msg, srcmsg, SECURE_MQ) < 0) {
-                        // Something went wrong sending a message after an immediate reconnection...
-                        merror(QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
-                    }
-                }
+                rem_send_to_queue(msg, srcmsg);
             }
         } else {
             /* Update message */

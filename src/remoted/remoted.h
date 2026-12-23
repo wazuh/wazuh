@@ -78,6 +78,18 @@ void HandleSyslogTCP(void) __attribute__((noreturn));
 /* Handle Secure connections */
 void HandleSecure() __attribute__((noreturn));
 
+/**
+ * @brief Send a message from an agent to the analysis queue, reconnecting to the queue if it is not available
+ *
+ * Each message handler thread has its own connection to the queue, opened on its first message. SendMSG() closes
+ * it when the message cannot be sent, so no other thread may use that descriptor.
+ *
+ * @param message Message to send.
+ * @param srcmsg Location of the message: "[<agent id>] (<agent name>) <agent IP>".
+ * @return 0 if the message was sent, -1 otherwise.
+ */
+int rem_send_to_queue(const char * message, const char * srcmsg);
+
 /* Forward active response events */
 void *AR_Forward(void *arg) __attribute__((noreturn));
 
