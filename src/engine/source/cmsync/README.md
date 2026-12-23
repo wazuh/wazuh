@@ -178,7 +178,7 @@ cmsync/
     │   ├── cmsync_test.cpp          # Unit tests
     │   └── routeStatusReporter_test.cpp  # RouteStatusReporter unit tests
     └── src/component/
-        └── cmsync_test.cpp          # Component tests (currently disabled)
+        └── cmsync_test.cpp          # Component test with the real router
 ```
 
 ## Public Interface
@@ -318,14 +318,13 @@ return true if any space has no route and is not disabled by policy
 | `cmsync_cmsync` | STATIC | `cmsync::cmsync` | `base`, `cmsync::icmsync`, `cmcrud::icmcrud`, `store::istore`, `router::irouter`, `wIndexerConnector::iwIndexerConnector` |
 | `cmsync_mocks` | INTERFACE | `cmsync::mocks` | `GTest::gmock`, `cmsync::icmsync` |
 | `cmsync_utest` | Executable | — | `GTest::gtest_main`, `GTest::gmock`, `cmsync::cmsync`, `router::mocks`, `store::mocks`, `wIndexerConnector::mocks`, `cmcrud::mocks` |
-
-Component tests (`cmsync_ctest`) are defined but currently commented out in the CMakeLists.
+| `cmsync_ctest` | Executable | — | `GTest::gmock_main`, `base`, `cmsync::cmsync`, `router::router`, `builder::mocks`, `bk::mocks`, `fastqueue::mocks`, `fastmetrics::mocks`, `rawevtindexer::mocks`, `wIndexerConnector::mocks`, `cmcrud::mocks` |
 
 ## Testing
 
 - **Unit tests** (`test/src/unit/cmsync_test.cpp`) — test the full lifecycle with all four dependencies mocked (strict mocks): constructor initialisation (first-setup vs. restore), state serialisation to/from store, the `synchronize()` flow for each of the four cases, `requestShutdown()` abort behaviour (before loop, mid-loop, before download, hot-swap failure rollback, a route lookup or route hot swap failing because of the shutdown → `INFO` abort line, the same failures at runtime → `WARNING`/`ERROR`), the early-retry return value and `earlyRetryInterval()`, and the status snapshot.
 - **Unit tests** (`test/src/unit/routeStatusReporter_test.cpp`) — `RouteStatusReporter` against the real log lines and their level (`captureLogs()` and `countAtLevel()` of `test/src/unit/captureLogs.hpp`, shared with `cmsync_test.cpp`; the stream alone does not tell INFO from DEBUG or WARNING from ERROR): the first-start INFO vs restart WARNING, transitions only, silence after `requestShutdown()`, a report parked in the router query while `requestShutdown()` returns (thread coordination through promises, no sleeps), and callback exceptions.
-- **Component tests** (`test/src/component/cmsync_test.cpp`) — exist in the tree but are currently disabled in the build.
+- **Component test** (`test/src/component/cmsync_test.cpp`, target `cmsync_ctest`) — the real `CMSync` and the real `router::Orchestrator` over one in-memory store, with the indexer, the crud service, the builder and the controllers mocked. A synchronization is cut by the shutdown while it downloads a namespace; both objects are then rebuilt from the same store with the indexer unreachable. It checks that the cut cycle commits nothing, that the route comes back enabled on its previous namespace (the builder refuses a deleted namespace) and that an event reaches that namespace's controller exactly once. The only wait is on that delivery, bounded by a timeout that just stops a hung run.
 - **Mock** (`test/mocks/cmsync/mockCMSync.hpp`) — provides `MockCMSync` for downstream consumers that mock the `ICMSync` interface (`api/status` tests).
 
 ## Consumers
