@@ -78,6 +78,18 @@ void expectStateDocHasSpaces(const store::Doc& doc, const std::vector<std::strin
     }
 }
 
+// Namespace id that a dumped state document holds for its first space
+std::string storedNamespaceId(const store::Doc& doc)
+{
+    std::string nsId;
+    const auto config = doc.getArray();
+    if (config.has_value() && !config->empty())
+    {
+        config->at(0).getString(nsId, "/namespace_id");
+    }
+    return nsId;
+}
+
 router::prod::Entry makeRouterEntry(const std::string& name,
                                     const std::string& nsId,
                                     std::size_t priority,
@@ -416,6 +428,125 @@ TEST_F(CMSyncSynchronizeTest, Case1_PolicyDisabledWithExistingRoute)
         .WillRepeatedly(::testing::Return(store::mocks::storeOk()));
 
     EXPECT_FALSE(sync->synchronize());
+}
+
+// Case 1: the route removal fails — the route still serves its namespace, so namespace and stored id are kept
+TEST_F(CMSyncSynchronizeTest, Case1_KeepsNamespaceWhenRouteRemovalFails)
+{
+    auto state = createStoredStateWithNs("standard", "old_ns");
+    auto sync = createSyncWithState(state);
+
+    EXPECT_CALL(*indexer, existsPolicy(::testing::Eq("standard"))).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*indexer, isConsumerReadyForSync(::testing::_)).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*indexer, getPolicyHashAndEnabled(::testing::Eq("standard"), ::testing::_))
+        .WillOnce(::testing::Return(std::optional(std::make_pair(std::string("hash1"), false))));
+
+    EXPECT_CALL(*router, existsEntry("cmsync_standard")).WillOnce(::testing::Return(true));
+    auto entry = makeRouterEntry("cmsync_standard", "old_ns", 1, router::env::State::ENABLED, "hash1");
+    EXPECT_CALL(*router, getEntry("cmsync_standard"))
+        .WillOnce(::testing::Return(base::RespOrError<router::prod::Entry>(entry)));
+    EXPECT_CALL(*router, deleteEntry("cmsync_standard")).WillOnce(::testing::Return(base::Error {"route error"}));
+
+    // Only the disabled-by-policy flag is dumped; the strict crud mock refuses any namespace deletion
+    std::string dumpedNamespaceId;
+    EXPECT_CALL(*store, upsertDoc(STORE_NAME_CMSYNC, ::testing::_))
+        .WillOnce(::testing::Invoke(
+            [&dumpedNamespaceId](const base::Name&, const store::Doc& doc)
+            {
+                dumpedNamespaceId = storedNamespaceId(doc);
+                return store::mocks::storeOk();
+            }));
+
+    bool pending {true};
+    const auto logs = captureLogs([&]() { pending = sync->synchronize(); });
+
+    EXPECT_FALSE(pending);
+    EXPECT_EQ(countAtLevel(logs.warn, "warning", "Failed to delete route 'cmsync_standard'"), 1) << logs.warn;
+    EXPECT_EQ(dumpedNamespaceId, "old_ns");
+
+    const auto status = sync->getSpacesStatus();
+    ASSERT_EQ(status.size(), 1U);
+    EXPECT_EQ(status[0].status, base::SyncStatus::FAILED);
+    EXPECT_TRUE(status[0].available); // the route is still deployed
+    EXPECT_FALSE(status[0].enabled);  // follows the disabled remote policy
+}
+
+// Case 1: the router refuses the removal because the engine is stopping — an abort, not a warning
+TEST_F(CMSyncSynchronizeTest, Case1_ReportsRouteRemovalAbortedByShutdownAsInfo)
+{
+    auto state = createStoredStateWithNs("standard", "old_ns");
+    auto sync = createSyncWithState(state);
+
+    EXPECT_CALL(*indexer, existsPolicy(::testing::Eq("standard"))).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*indexer, isConsumerReadyForSync(::testing::_)).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*indexer, getPolicyHashAndEnabled(::testing::Eq("standard"), ::testing::_))
+        .WillOnce(::testing::Return(std::optional(std::make_pair(std::string("hash1"), false))));
+
+    EXPECT_CALL(*router, existsEntry("cmsync_standard")).WillOnce(::testing::Return(true));
+    auto entry = makeRouterEntry("cmsync_standard", "old_ns", 1, router::env::State::ENABLED, "hash1");
+    EXPECT_CALL(*router, getEntry("cmsync_standard"))
+        .WillOnce(::testing::Return(base::RespOrError<router::prod::Entry>(entry)));
+    EXPECT_CALL(*router, deleteEntry("cmsync_standard"))
+        .WillOnce(::testing::DoAll(::testing::InvokeWithoutArgs([&sync]() { sync->requestShutdown(); }),
+                                   ::testing::Return(base::Error {"Orchestrator has been shutdown"})));
+
+    EXPECT_CALL(*store, upsertDoc(STORE_NAME_CMSYNC, ::testing::_))
+        .WillOnce(::testing::Return(store::mocks::storeOk()));
+
+    logging::setLevel(logging::Level::Info);
+    const auto logs = captureLogs([&]() { EXPECT_NO_THROW(sync->synchronize()); });
+    logging::setLevel(logging::Level::Warn);
+
+    EXPECT_EQ(countAtLevel(logs.info, "info", "Synchronization aborted for space 'standard' by the shutdown: "), 1)
+        << logs.info;
+    EXPECT_EQ(countAtLevel(logs.info, "info", "Orchestrator has been shutdown"), 1) << logs.info;
+    EXPECT_EQ(logs.warn.find("Failed to delete route"), std::string::npos) << logs.warn;
+    EXPECT_EQ(sync->getSpacesStatus()[0].status, base::SyncStatus::FAILED);
+}
+
+// Case 1: a removal that failed is retried by the next cycle, which then drops the namespace
+TEST_F(CMSyncSynchronizeTest, Case1_RemovesNamespaceOnceRouteRemovalSucceeds)
+{
+    auto state = createStoredStateWithNs("standard", "old_ns");
+    auto sync = createSyncWithState(state);
+
+    EXPECT_CALL(*indexer, existsPolicy(::testing::Eq("standard"))).Times(2).WillRepeatedly(::testing::Return(true));
+    EXPECT_CALL(*indexer, isConsumerReadyForSync(::testing::_)).Times(2).WillRepeatedly(::testing::Return(true));
+    EXPECT_CALL(*indexer, getPolicyHashAndEnabled(::testing::Eq("standard"), ::testing::_))
+        .Times(2)
+        .WillRepeatedly(::testing::Return(std::optional(std::make_pair(std::string("hash1"), false))));
+
+    EXPECT_CALL(*router, existsEntry("cmsync_standard")).Times(2).WillRepeatedly(::testing::Return(true));
+    auto entry = makeRouterEntry("cmsync_standard", "old_ns", 1, router::env::State::ENABLED, "hash1");
+    EXPECT_CALL(*router, getEntry("cmsync_standard"))
+        .Times(2)
+        .WillRepeatedly(::testing::Return(base::RespOrError<router::prod::Entry>(entry)));
+    EXPECT_CALL(*router, deleteEntry("cmsync_standard"))
+        .WillOnce(::testing::Return(base::Error {"route error"}))
+        .WillOnce(::testing::Return(std::nullopt));
+
+    EXPECT_CALL(*crud, deleteNamespace(cm::store::NamespaceId("old_ns"))).Times(1);
+
+    std::vector<std::string> dumpedNamespaceIds;
+    EXPECT_CALL(*store, upsertDoc(STORE_NAME_CMSYNC, ::testing::_))
+        .Times(2) // the disabled-by-policy flag in the first cycle, the dummy namespace id in the second
+        .WillRepeatedly(::testing::Invoke(
+            [&dumpedNamespaceIds](const base::Name&, const store::Doc& doc)
+            {
+                dumpedNamespaceIds.push_back(storedNamespaceId(doc));
+                return store::mocks::storeOk();
+            }));
+
+    sync->synchronize();
+    ASSERT_EQ(dumpedNamespaceIds.size(), 1U);
+    EXPECT_EQ(dumpedNamespaceIds[0], "old_ns");
+    ASSERT_EQ(sync->getSpacesStatus()[0].status, base::SyncStatus::FAILED);
+
+    sync->synchronize();
+    ASSERT_EQ(dumpedNamespaceIds.size(), 2U);
+    EXPECT_NE(dumpedNamespaceIds[1], "old_ns");
+    EXPECT_EQ(sync->getSpacesStatus()[0].status, base::SyncStatus::READY);
+    EXPECT_FALSE(sync->getSpacesStatus()[0].available);
 }
 
 // Case 1: Policy disabled in indexer, no route — just skips
