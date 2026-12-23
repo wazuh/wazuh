@@ -10,53 +10,101 @@
 
 #include "shared_config_warning.h"
 
+#include <inttypes.h>
+#include <stdbool.h>
+
 #include "agentd.h" /* startup_gate_is_ready() */
 #include "sha256_op.h"
 
-static os_sha256 rejected_hash;
-static time_t warned_at;
+static struct {
+    shared_config_problem_t problem;
+    os_sha256 hash; ///< Empty when there is nothing to report.
+    time_t warned_at;
+} pending;
 
-static void warn_rejected(time_t now)
+static uint64_t max_bytes;
+static uint32_t timeout_ms;
+
+static void warn_invalid(const char *effect)
 {
-    if (startup_gate_is_ready()) {
-        mwarn("The shared configuration the manager provides (hash=%s) is invalid; the agent keeps "
-              "its current configuration until the manager provides a valid one.",
-              rejected_hash);
-    } else {
-        mwarn("The shared configuration the manager provides (hash=%s) is invalid; the modules stay "
-              "on hold until the manager provides a valid one.",
-              rejected_hash);
+    mwarn("The shared configuration the manager provides (hash=%s) is invalid; %s until the manager "
+          "provides a valid one.", pending.hash, effect);
+}
+
+static void warn_too_large(const char *effect)
+{
+    mwarn("The shared configuration the manager provides (hash=%s) is larger than "
+          "agent.https_config_max_download_bytes (%" PRIu64 " bytes); %s until the manager provides a "
+          "smaller one or the limit is raised.", pending.hash, max_bytes, effect);
+}
+
+static void warn_timed_out(const char *effect)
+{
+    mwarn("The shared configuration the manager provides (hash=%s) could not be downloaded within "
+          "agent.https_stateful_timeout (%" PRIu32 " ms); %s and the download will be tried again.",
+          pending.hash, timeout_ms, effect);
+}
+
+static void warn_pending(time_t now)
+{
+    const char *effect = startup_gate_is_ready() ? "the agent keeps its current configuration"
+                                                 : "the modules stay on hold";
+
+    switch (pending.problem) {
+        case SHARED_CONFIG_INVALID:
+            warn_invalid(effect);
+            break;
+        case SHARED_CONFIG_TOO_LARGE:
+            warn_too_large(effect);
+            break;
+        case SHARED_CONFIG_TIMED_OUT:
+            warn_timed_out(effect);
+            break;
     }
 
-    warned_at = now;
+    pending.warned_at = now;
 }
 
-void shared_config_warning_reset(void)
+static bool interval_elapsed(time_t now)
 {
-    rejected_hash[0] = '\0';
-    warned_at = 0;
+    return now - pending.warned_at >= SHARED_CONFIG_WARN_INTERVAL;
 }
 
-void shared_config_warning_raise(const char *hash, time_t now)
+void shared_config_warning_reset(uint64_t max_download_bytes, uint32_t download_timeout_ms)
 {
-    snprintf(rejected_hash, sizeof(rejected_hash), "%s", hash ? hash : "?");
-    warn_rejected(now);
+    memset(&pending, 0, sizeof(pending));
+    max_bytes = max_download_bytes;
+    timeout_ms = download_timeout_ms;
+}
+
+void shared_config_warning_raise(shared_config_problem_t problem, const char *hash, time_t now)
+{
+    const char *reported = hash ? hash : "?";
+
+    if (pending.problem == problem && strcmp(pending.hash, reported) == 0 && !interval_elapsed(now)) {
+        return;
+    }
+
+    pending.problem = problem;
+    snprintf(pending.hash, sizeof(pending.hash), "%s", reported);
+    warn_pending(now);
 }
 
 void shared_config_warning_on_manager_hash(const char *manager_hash, time_t now)
 {
-    if (!rejected_hash[0]) {
+    if (!pending.hash[0]) {
         return;
     }
 
-    if (!manager_hash || strcmp(manager_hash, rejected_hash) != 0) {
+    if (!manager_hash || strcmp(manager_hash, pending.hash) != 0) {
         // The manager moved on; whatever it advertises now is downloaded
         // and validated on its own.
-        rejected_hash[0] = '\0';
+        pending.hash[0] = '\0';
         return;
     }
 
-    if (now - warned_at >= SHARED_CONFIG_WARN_INTERVAL) {
-        warn_rejected(now);
+    // A timed out download is tried again right after this, and reports itself if it fails.
+    if (pending.problem != SHARED_CONFIG_TIMED_OUT && interval_elapsed(now)) {
+        warn_pending(now);
     }
 }

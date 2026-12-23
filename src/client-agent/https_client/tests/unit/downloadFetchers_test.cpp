@@ -306,6 +306,19 @@ TEST_F(ConfigDownloadLogTest, AnOversizedErrorReplyIsNotAnOversizedConfiguration
     EXPECT_EQ(ConfigDownloadFailure::Other, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
 }
 
+// Only once the manager has the request does a timeout say the configuration took too long.
+TEST_F(ConfigDownloadLogTest, ATimeoutCountsOnlyAfterTheRequestWasSent)
+{
+    auto timeout = failedAttempt(TransportStatus::Timeout, "(28) Operation timed out", false);
+    answer(timeout);
+    m_waiter.script({true, true});
+    EXPECT_EQ(ConfigDownloadFailure::Other, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
+
+    timeout.requestSent = true;
+    answer(timeout);
+    EXPECT_EQ(ConfigDownloadFailure::TimedOut, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
+}
+
 // The next notify usually fixes these, so they stay out of the default log level.
 TEST_F(ConfigDownloadLogTest, OtherFailedDownloadsStayAtDebugLevel)
 {

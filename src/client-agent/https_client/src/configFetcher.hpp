@@ -30,6 +30,7 @@ enum class ConfigDownloadFailure
 {
     None,
     TooLarge, ///< Over agent.https_config_max_download_bytes: the same bytes would fail again.
+    TimedOut, ///< The manager took the request, but agent.https_stateful_timeout ran out.
     Other     ///< The next notify downloads it again.
 };
 

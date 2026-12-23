@@ -11,24 +11,33 @@
 #ifndef _SHARED_CONFIG_WARNING_H
 #define _SHARED_CONFIG_WARNING_H
 
+#include <stdint.h>
 #include <time.h>
 
-/* A configuration that failed validation is not downloaded again while the
- * manager keeps advertising the same hash: the same bytes would fail the same
- * way. That leaves the agent waiting on the manager, with the modules on hold if
+/* A configuration that failed validation, or is over the download limit, is not
+ * downloaded again while the manager keeps advertising the same hash: the same
+ * bytes would fail the same way. That leaves the agent waiting on the manager, with the modules on hold if
  * the startup gate is still closed, so it is announced at WARNING level when it
  * happens and again every SHARED_CONFIG_WARN_INTERVAL seconds for as long as the
- * manager keeps advertising it.
+ * manager keeps advertising it. One that timed out is downloaded again on the
+ * next Notify, so it is announced by its own failures, at the same pace.
  *
  * No locking: every call comes from the https_client module's dispatcher thread,
  * or from before that thread starts. */
 #define SHARED_CONFIG_WARN_INTERVAL 600
 
-/// Forget any problem. For a client that starts over.
-void shared_config_warning_reset(void);
+typedef enum {
+    SHARED_CONFIG_INVALID,   ///< Failed validation.
+    SHARED_CONFIG_TOO_LARGE, ///< Over agent.https_config_max_download_bytes.
+    SHARED_CONFIG_TIMED_OUT  ///< Not downloaded within agent.https_stateful_timeout.
+} shared_config_problem_t;
 
-/// Warn that the configuration with this hash is invalid, and remember it.
-void shared_config_warning_raise(const char *hash, time_t now);
+/// Forget any problem and take the limits the warnings quote. For a client that starts over.
+void shared_config_warning_reset(uint64_t max_download_bytes, uint32_t download_timeout_ms);
+
+/// Warn about the configuration with this hash and remember it. Does nothing if the same problem
+/// was announced less than SHARED_CONFIG_WARN_INTERVAL seconds ago.
+void shared_config_warning_raise(shared_config_problem_t problem, const char *hash, time_t now);
 
 /// Take the hash the manager advertises: warn again if the interval has passed and it is still
 /// the remembered one, or forget that one if the manager moved on.

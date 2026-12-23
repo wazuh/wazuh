@@ -146,6 +146,20 @@ void CallbackDispatcher::onConfigDownloaded(const std::string& configHash,
     });
 }
 
+void CallbackDispatcher::onConfigDownloadFailed(const std::string& configHash,
+                                                hc_config_download_failure_t failure)
+{
+    if (m_callbacks.on_config_download_failed == nullptr)
+    {
+        return;
+    }
+
+    enqueue([this, configHash, failure]
+    {
+        m_callbacks.on_config_download_failed(configHash.c_str(), failure, m_callbacks.user_data);
+    });
+}
+
 void CallbackDispatcher::onUpgradeReady(const std::string& taskId, const std::string& wpkFile,
                                         std::shared_ptr<SpoolFile> file, const std::string& installer)
 {

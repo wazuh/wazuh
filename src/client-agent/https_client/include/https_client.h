@@ -104,6 +104,15 @@ typedef enum hc_result_t
     HC_RESULT_ERROR
 } hc_result_t;
 
+/** @brief Why a shared configuration could not be downloaded, when an administrator can act on it. */
+typedef enum hc_config_download_failure_t
+{
+    HC_CONFIG_DOWNLOAD_TOO_LARGE = 0, ///< Over config_max_download_bytes. Not downloaded again until
+    ///< the manager reports another hash.
+    HC_CONFIG_DOWNLOAD_TIMED_OUT      ///< Not complete within stateful_timeout_ms. The next Notify
+    ///< downloads it again.
+} hc_config_download_failure_t;
+
 /* /enroll default budget; it must exceed remoted's default http_request_timeout, or the agent
  * abandons an enrollment authd goes on to apply. */
 #define HC_DEFAULT_ENROLL_TIMEOUT_MS 35000u
@@ -356,6 +365,10 @@ typedef struct hc_callbacks_t
     /// hc_set_config_hash() with the hash actually on disk.
     void (*on_config_downloaded)(const char* config_hash, const char* file_path,
                                  void* user_data);
+    /// The configuration with this hash could not be downloaded, for one of the
+    /// reasons in hc_config_download_failure_t; any other failure is only logged.
+    /// Fired on every such attempt, so the consumer limits how often it reports it.
+    void (*on_config_download_failed)(const char* config_hash, int failure, void* user_data);
     /// The config hash the manager reported on the last accepted Notify,
     /// whether or not it differed from ours. Fired on every Notify so a
     /// consumer holding a gate on the manager-validated configuration (the
