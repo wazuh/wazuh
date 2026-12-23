@@ -318,13 +318,28 @@ AGENTD_PID=$!
 # The running agent and its ossec.conf: "current" (default) when the agent started after the
 # file last changed, even with an old mtime; "stale" when the file was edited after; "copied" when
 # a copy that keeps an older mtime (cp -p, rsync -a, a restored backup) replaced it after;
-# "none" when no wazuh-agentd runs. Every ossec.conf written here gets a 2020 mtime, so only its
-# ctime tells these apart.
+# "none" when no wazuh-agentd runs. With ossec.conf a symbolic link to ossec.real.conf:
+# "link_current" when both were there before the agent started, "link_edited" when the file it
+# points to was edited after, and "link_repointed" when the link was pointed after to another file
+# that was there before. Every ossec.conf written here gets a 2020 mtime, so only its ctime tells
+# these apart.
 set_agentd() {
-    rm -f "${WORK}"/var/run/wazuh-agentd-*.pid "${WORK}/etc/ossec.conf"
+    rm -f "${WORK}"/var/run/wazuh-agentd-*.pid "${WORK}/etc/ossec.conf" "${WORK}"/etc/ossec.*.conf
     : > "${WORK}/etc/ossec.conf.bak"
     touch -t 202001010000 "${WORK}/etc/ossec.conf.bak"
     case "$1" in
+        link_*) cp -p "${WORK}/etc/ossec.conf.bak" "${WORK}/etc/ossec.real.conf"
+                cp -p "${WORK}/etc/ossec.conf.bak" "${WORK}/etc/ossec.other.conf"
+                ln -s ossec.real.conf "${WORK}/etc/ossec.conf"
+                sleep 1
+                : > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid"
+                case "$1" in
+                    link_edited) sleep 1
+                                 echo '<ossec_config/>' >> "${WORK}/etc/ossec.real.conf"
+                                 touch -t 202001010000 "${WORK}/etc/ossec.real.conf" ;;
+                    link_repointed) sleep 1
+                                    ln -sfn ossec.other.conf "${WORK}/etc/ossec.conf" ;;
+                esac ;;
         none) cp -p "${WORK}/etc/ossec.conf.bak" "${WORK}/etc/ossec.conf" ;;
         stale) : > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid"
                sleep 1
@@ -419,6 +434,15 @@ check "a copy with an older mtime put in place after the agent started (cp -p): 
 check "BusyBox (stat, no -cnewer): an ossec.conf there before the agent started: current" "0" "$(runs_current_ssl current busybox)"
 check "BusyBox (stat, no -cnewer): a copy put in place after the agent started: changed" "1" "$(runs_current_ssl copied busybox)"
 check "neither find -cnewer nor stat: could not be compared" "3" "$(runs_current_ssl current neither)"
+# The agent reads ossec.conf through a symbolic link: both the link and the file it points to count.
+for finder in "" busybox; do
+    with="${finder:+BusyBox (stat, no -cnewer): }"
+    check "${with}a symbolic link, both there before the agent started: current" "0" "$(runs_current_ssl link_current "${finder}")"
+    check "${with}a symbolic link whose file was edited after the agent started: changed" "1" "$(runs_current_ssl link_edited "${finder}")"
+    check "${with}a symbolic link pointed to another, older file after the agent started: changed" "1" "$(runs_current_ssl link_repointed "${finder}")"
+done
+gate_case Linux 0 7 link_edited
+check "gate, Linux, could not be checked, the file a symbolic ossec.conf points to was edited: aborts" "1" "$(gate_log 'ABORT 2')"
 gate_case Linux 0 7 copied
 check "gate, Linux, could not be checked, a copy replaced ossec.conf since the agent started: aborts" "1" "$(gate_log 'ABORT 2')"
 printf '#!/bin/sh\nexit 1\n' > "${WORK}/bin/find"
