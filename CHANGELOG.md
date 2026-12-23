@@ -22,6 +22,7 @@ All notable changes to this project will be documented in this file.
 - Fixed Windows Syscollector sometimes reporting package names and versions with random characters at the end, or made only of random characters, when their registry values have an odd or empty length or are not text, and Microsoft Store app install times built from random data when their registry value is shorter than 8 bytes. ([#42366](https://github.com/wazuh/wazuh/pull/42366))
 - Fixed the Windows Syscollector browser extensions inventory not applying the profile file checks that Linux and macOS apply. It now opens profile files without following a link in the last path component, skips extension directories that are links or junctions, and only reads files owned by the account the profile is registered to (or by the Administrators group, for an administrator). ([#42803](https://github.com/wazuh/wazuh/pull/42803))
 - Fixed the Linux packages inventory dropping every package read after a malformed `/var/lib/dpkg/status` entry or snap. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
+- Reworked the install folder setup of the Windows agent installer, which no longer accepts a drive root. ([#42978](https://github.com/wazuh/wazuh/pull/42978))
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 
 ### Manager
