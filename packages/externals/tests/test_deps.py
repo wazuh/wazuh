@@ -1116,7 +1116,7 @@ def test_key_deterministic(key_repo):
     reference = deps.keys(document, deps.REPO)
     entries = {e["name"]: e for e in document["entries"]}
     expected = sorted(f"{deps.ref(entries[n], k)} {h}" for n, (k, h) in reference.items())
-    assert len(expected) == 49
+    assert len(expected) == 48
     for seed in ("1", "2"):
         result = subprocess.run([sys.executable, str(SCRIPT), "key"], capture_output=True, text=True, cwd=repo,
                                 env=dict(os.environ, PYTHONHASHSEED=seed))
@@ -1602,7 +1602,7 @@ def test_lock_roundtrip(tmp_path):
     assert run("lock", "--output", str(lock)).returncode == 0
     assert lock.read_text(encoding="utf-8") == first
     lines = first.splitlines()
-    assert len(lines) == 50 and lines[0].startswith("#")
+    assert len(lines) == 49 and lines[0].startswith("#")
     names = [line.split()[0].removeprefix("DEP_REF_") for line in lines[1:]]
     assert names == sorted(names)
 
@@ -1900,7 +1900,7 @@ def pool_mirror(root, **inputs_hash):
                                                ({"curl": "0" * 64}, "inputs_hash differs")], ids=["ok", "missing", "hash"])
 def test_pool_check(override, expected, tmp_path):
     document, pool = pool_mirror(tmp_path, **override)
-    assert len(document["entries"]) == 49
+    assert len(document["entries"]) == 48
     result = deps.pool_check(document, pool)
     if expected is None:
         assert result == []
