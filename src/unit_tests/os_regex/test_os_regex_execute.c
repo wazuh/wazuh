@@ -475,6 +475,10 @@ void test_regex_execute_regex_matching(void ** state) {
     */
     result.expected_failed_tests = 211; ///< Number of tests that ignore the results and fail.
 
+    // The matching steps suite reaches the budget twice: a warning the first time, debug afterwards
+    expect_string(__wrap__mwarn, formatted_msg, "Regex '\\S+,\\S+,\\S+,\\S+,\\S+;' exceeded 10000000 matching steps: no match. Further occurrences are logged at debug level.");
+    expect_string(__wrap__mdebug1, formatted_msg, "Regex '\\S+,\\S+,\\S+,\\S+,\\S+;' exceeded 10000000 matching steps: no match.");
+
     // Load tests suite
     cJSON * json_file = readFile();
     assert_true(cJSON_IsArray(json_file));
