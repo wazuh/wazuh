@@ -171,6 +171,15 @@ The write lock (`m_syncMutex`) is held for the full snapshot → build → publi
 
 Every route mutation (add, remove, rebuild, priority change, hot swap) is replicated across **all** N router workers via `forEachRouterWorker()`. This ensures every worker thread processes the same set of routes. After mutations, the configuration is persisted to the Store.
 
+During a shutdown a production route mutation (`postEntry`, `deleteEntry`, `reloadEntry`, `changeEntryPriority`, `hotSwapNamespace`) either commits or is refused:
+
+- `requestShutdown()` sets the shutdown flag, stops the workers and then, under the write lock (`m_syncMutex`), releases the workers and the Store.
+- A mutation reads the flag once it holds the write lock. If it is set, it returns `Orchestrator has been shutdown` without touching a worker or the Store (`hotSwapNamespace` returns `Router is not available` when its entry lookup already sees the flag).
+- A mutation admitted before the flag was set runs to the end and persists the configuration, also when the shutdown starts meanwhile: the workers and the Store are released only under the lock it holds. A success therefore always means "applied to every worker and written to the Store".
+- A hot swap checks the flag again before each worker, because every swap builds an environment. When it stops there it returns `Hot swap aborted: orchestrator shutting down` and does not write the Store: the workers already swapped keep the new namespace in memory, the stored table keeps the old one.
+
+Callers that commit their own state after a route mutation (for example `cmsync`, which deletes the previous namespace) can rely on the returned error to roll back.
+
 ### Event Queue Contention Monitoring
 
 `postEvent()` monitors the production queue load ratio, by slot count and by bytes (`analysisd.event_queue_max_bytes`):
