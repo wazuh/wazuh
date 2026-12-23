@@ -669,7 +669,7 @@ stages:
       status_code: 403
       json:
         error: 4000
-        detail: "Permission denied: Resource type: role:id, resources: role:id:103, role:id:105"
+        detail: "Permission denied: Resource type: role:id, action: security:update, resources: role:id:103, role:id:105"
 
   # A rename does not change what the linked roles grant, so the permission over the policy is enough.
   - name: Rename one specified policy in the system (Allow)

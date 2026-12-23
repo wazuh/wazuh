@@ -1367,12 +1367,20 @@ static pass_line_t read_password_line(FILE *fp, char **out) {
     return PASS_LINE_OK;
 }
 
+#define PASS_UNREADABLE_MSG "Unable to read authentication password from '%s': %s. The wazuh-manager group " \
+                            "must be able to read it, for example with owner root:wazuh-manager and mode 660."
+
 char *w_authd_load_password(const char *path, bool *generated) {
     FILE *fp;
 
     *generated = false;
 
-    if (fp = wfopen(path, "r"), fp) {
+    if (fp = wfopen(path, "r"), !fp && errno != ENOENT) {
+        /* Present but unreadable: never fall through to generating, which would overwrite it. */
+        merror_exit(PASS_UNREADABLE_MSG, path, strerror(errno));
+    }
+
+    if (fp) {
         char *pass = NULL;
         pass_line_t status = read_password_line(fp, &pass);
 
@@ -1437,7 +1445,7 @@ int w_authd_check_password_file(const char *path) {
         if (errno == ENOENT) {
             return 0;
         }
-        merror("Invalid password provided in '%s'.", path);
+        merror(PASS_UNREADABLE_MSG, path, strerror(errno));
         return -1;
     }
 

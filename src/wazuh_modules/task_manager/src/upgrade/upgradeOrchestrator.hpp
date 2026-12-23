@@ -128,6 +128,8 @@ namespace task_manager::upgrade
             std::string wpkSha1;
             std::string versionsUrl;
             std::string installer;
+            /// @brief Replaces the code's own text in the response when non-empty.
+            std::string message;
         };
 
         void resolve(const UpgradeRequest& request,
