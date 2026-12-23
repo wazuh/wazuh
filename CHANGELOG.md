@@ -176,6 +176,7 @@
 | [#40349](https://github.com/wazuh/wazuh/pull/40349) | Changed the AWS module to pass inline `access_key`/`secret_key` to its script through the environment instead of the command line. |
 | [#40531](https://github.com/wazuh/wazuh/issues/40531) | Aligned `host.os.kernel`, `host.os.display_version` and `host.os.full` in the syscollector system inventory with the inventory schema. |
 | [#42062](https://github.com/wazuh/wazuh/pull/42062) | The Windows agent binaries are built with the stack protector (`-fstack-protector-strong`). |
+| [#NNNNN](https://github.com/wazuh/wazuh/pull/NNNNN) | The Linux agent packages no longer include Oracle Berkeley DB. The RPM package inventory is read with the bundled librpm, which now also reads Berkeley DB and SQLite RPM databases, so on systems with an SQLite RPM database it no longer depends on the `rpm` binary. |
 
 #### Removed
 
