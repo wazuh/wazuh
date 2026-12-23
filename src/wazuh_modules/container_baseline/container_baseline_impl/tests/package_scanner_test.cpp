@@ -1,6 +1,7 @@
 #include "container_file.hpp"
 #include "package_scanner.hpp"
 
+#include <db.h>
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -200,20 +201,21 @@ TEST_F(DetectPackageDbsTest, ReadsDpkgAndStatusD)
     EXPECT_FALSE(failed);
 }
 
+// An RPM header blob: one tag (name), then its value.
+const std::string kBashHeader("\0\0\0\1\0\0\0\5\0\0\3\xe8\0\0\0\6\0\0\0\0\0\0\0\1bash\0", 29);
+
 TEST_F(DetectPackageDbsTest, ReadsRpmSqliteWithItsWal)
 {
     // The row is only in the write-ahead log until the last connection closes.
     Touch("/var/lib/rpm/rpmdb.sqlite");
     sqlite3* db = nullptr;
     ASSERT_EQ(SQLITE_OK, sqlite3_open((root_ + "/var/lib/rpm/rpmdb.sqlite").c_str(), &db));
-    ASSERT_EQ(SQLITE_OK, sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE Packages(hnum INTEGER PRIMARY KEY, blob BLOB);",
-                                      nullptr, nullptr, nullptr));
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE Packages(hnum INTEGER PRIMARY KEY, blob BLOB);"
+                                      "INSERT INTO Packages(blob) VALUES (NULL);", nullptr, nullptr, nullptr));
 
-    // An RPM header blob: one tag (name), then its value.
-    const std::string blob("\0\0\0\1\0\0\0\5\0\0\3\xe8\0\0\0\6\0\0\0\0\0\0\0\1bash\0", 29);
     sqlite3_stmt* insert = nullptr;
     ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(db, "INSERT INTO Packages(blob) VALUES (?);", -1, &insert, nullptr));
-    sqlite3_bind_blob(insert, 1, blob.data(), static_cast<int>(blob.size()), SQLITE_STATIC);
+    sqlite3_bind_blob(insert, 1, kBashHeader.data(), static_cast<int>(kBashHeader.size()), SQLITE_STATIC);
     ASSERT_EQ(SQLITE_DONE, sqlite3_step(insert));
     sqlite3_finalize(insert);
 
@@ -224,6 +226,99 @@ TEST_F(DetectPackageDbsTest, ReadsRpmSqliteWithItsWal)
     EXPECT_FALSE(failed);
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_EQ(rows[0].name, "bash");
+}
+
+TEST_F(DetectPackageDbsTest, APackagesViewIsNotRead)
+{
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    sqlite3* db = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_open((root_ + "/var/lib/rpm/rpmdb.sqlite").c_str(), &db));
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(db, "CREATE VIEW Packages(hnum, blob) AS WITH RECURSIVE r(n) AS "
+                                      "(SELECT 1 UNION ALL SELECT n + 1 FROM r) SELECT n, zeroblob(64) FROM r;",
+                                      nullptr, nullptr, nullptr));
+    sqlite3_close(db);
+
+    bool failed = false;
+    EXPECT_TRUE(ScanContainerPackages(root_, failed).empty());
+    EXPECT_FALSE(failed);
+}
+
+class RpmBdbTest : public DetectPackageDbsTest
+{
+protected:
+    void SetUp() override
+    {
+        DetectPackageDbsTest::SetUp();
+        path_ = root_ + "/var/lib/rpm/Packages";
+        std::filesystem::create_directories(root_ + "/var/lib/rpm");
+
+        DB* db = nullptr;
+        ASSERT_EQ(0, db_create(&db, nullptr, 0));
+        ASSERT_EQ(0, db->set_pagesize(db, 4096));
+        ASSERT_EQ(0, db->open(db, nullptr, path_.c_str(), nullptr, DB_HASH, DB_CREATE, 0600));
+
+        // rpm's metadata record, then one large enough to need overflow pages.
+        Put(db, 0, std::string(4, '\0'));
+        Put(db, 1, kBashHeader + std::string(10000, 'x'));
+        ASSERT_EQ(0, db->close(db, 0));
+    }
+
+    static void Put(DB* db, int id, std::string value)
+    {
+        DBT key {};
+        DBT data {};
+        key.data  = &id;
+        key.size  = sizeof(id);
+        data.data = value.data();
+        data.size = static_cast<u_int32_t>(value.size());
+        ASSERT_EQ(0, db->put(db, nullptr, &key, &data, 0));
+    }
+
+    /// Link every page of a type to itself.
+    void SelfLink(char type, bool empty) const
+    {
+        std::fstream file{path_, std::ios::binary | std::ios::in | std::ios::out};
+        const auto pages = static_cast<uint32_t>(std::filesystem::file_size(path_) / 4096);
+        int patched = 0;
+
+        for (uint32_t page = 1; page < pages; ++page)
+        {
+            char found = 0;
+            file.seekg(page * 4096 + 25);
+            file.get(found);
+            if (found != type) continue;
+
+            file.seekp(page * 4096 + 16);
+            file.write(reinterpret_cast<const char*>(&page), sizeof(page));
+            if (empty) file.write("\0\0", 2);
+            ++patched;
+        }
+        ASSERT_GT(patched, 0);
+    }
+
+    std::string path_;
+};
+
+TEST_F(RpmBdbTest, ReadsPackages)
+{
+    bool failed = false;
+    const auto rows = ScanContainerPackages(root_, failed);
+    EXPECT_FALSE(failed);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].name, "bash");
+}
+
+TEST_F(RpmBdbTest, PageCyclesAreNotFollowed)
+{
+    for (const char type : {char{13}, char{7}})
+    {
+        SelfLink(type, type == 13);
+        bool failed = false;
+        EXPECT_TRUE(ScanContainerPackages(root_, failed).empty());
+        EXPECT_TRUE(failed);
+        TearDown();
+        SetUp();
+    }
 }
 
 TEST_F(DetectPackageDbsTest, MorePackagesThanTheLimitAreReportedAsNone)

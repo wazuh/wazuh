@@ -16,8 +16,10 @@
 #include <stdlib.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -38,8 +40,16 @@ constexpr auto kApkInstalledPath = "/lib/apk/db/installed";
 constexpr const char* kRpmSqliteProbes[] = {"/var/lib/rpm/rpmdb.sqlite", "/usr/lib/sysimage/rpm/rpmdb.sqlite"};
 constexpr const char* kRpmBdbProbes[]    = {"/var/lib/rpm/Packages", "/usr/lib/sysimage/rpm/Packages"};
 
+constexpr std::chrono::seconds kSqliteTimeLimit{30};
+
 /// The agent failed to read a database, as opposed to the database being unusable.
 struct ReadFailure : std::runtime_error
+{
+    using std::runtime_error::runtime_error;
+};
+
+/// A database holds more than we read. Its packages are reported as none.
+struct OverLimit : std::runtime_error
 {
     using std::runtime_error::runtime_error;
 };
@@ -74,7 +84,8 @@ bool Usable(FileState state, const std::string& path)
 /// private temp dir and opened there. That also solves two problems a direct
 /// open would have anyway: no lock/journal side-files ever touch the
 /// container's rootfs (which may be a read-only layer), and a pending -wal
-/// left by rpm can be applied, since the copy is ours to write.
+/// left by rpm can be applied, since the copy is ours to write. Berkeley DB
+/// reads a copy too, so the container cannot change it once it is checked.
 class TempDbCopy final
 {
     public:
@@ -85,7 +96,7 @@ class TempDbCopy final
                 throw ReadFailure{"Failed to create temp dir for rpmdb copy"};
             }
             m_dir.path = tmpl;
-            m_copy     = m_dir.path + "/rpmdb.sqlite";
+            m_copy     = m_dir.path + "/rpmdb";
 
             std::uint64_t db_size  = 0;
             std::uint64_t wal_size = 0;
@@ -124,6 +135,91 @@ class TempDbCopy final
         std::string m_copy;
 };
 
+/// Whether every chain of linked pages in a Berkeley DB hash file ends. libdb
+/// follows them inside a single call, which never returns on a cycle.
+[[nodiscard]] bool BdbChainsEnd(const std::string& path)
+{
+    constexpr std::size_t kPageHeaderSize = 26;
+    constexpr std::size_t kMetaSize       = 76;
+    constexpr uint32_t    kHashMagic      = 0x061561;
+    constexpr uint8_t     kUnused = 0, kHashUnsorted = 2, kOverflow = 7, kHashMeta = 8, kHash = 13;
+
+    std::ifstream file{path, std::ios::binary};
+    char          header[kMetaSize];
+    if (!file.read(header, sizeof(header))) return false;
+
+    const auto word = [&header](std::size_t offset) {
+        uint32_t value = 0;
+        std::memcpy(&value, header + offset, sizeof(value));
+        return value;
+    };
+
+    // rpm writes in the byte order of its host, which is the container's.
+    const auto pageSize  = word(20);
+    const auto maxBucket = word(72);
+    if (word(12) != kHashMagic || pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) != 0) return false;
+
+    std::error_code ec;
+    const auto pages = static_cast<uint32_t>(std::filesystem::file_size(path, ec) / pageSize);
+    if (ec || maxBucket >= pages) return false; // libdb visits every bucket.
+
+    std::vector<uint32_t> next(pages, 0);
+
+    for (uint32_t page = 1; page < pages; ++page) {
+        file.seekg(static_cast<std::streamoff>(page) * pageSize);
+        if (!file.read(header, kPageHeaderSize)) return false;
+
+        const auto type = static_cast<uint8_t>(header[25]);
+        if (type == kHash || type == kHashUnsorted || type == kOverflow) {
+            next[page] = word(16) < pages ? word(16) : 0;
+        } else if (type != kUnused && type != kHashMeta) {
+            return false; // rpm stores no duplicate keys, the only use of other types here.
+        }
+    }
+
+    std::vector<uint32_t> visitedFrom(pages, 0);
+
+    for (uint32_t start = 1; start < pages; ++start) {
+        uint32_t page = start;
+        while (page != 0 && visitedFrom[page] == 0) {
+            visitedFrom[page] = start;
+            page              = next[page];
+        }
+        if (page != 0 && visitedFrom[page] == start) return false;
+    }
+    return true;
+}
+
+/// Bounds what a database serves: a small file can return the same records
+/// over and over. Refuses more than a file of the largest size can hold once.
+class LimitedRpmDb final : public IBerkeleyDbWrapper
+{
+    public:
+        explicit LimitedRpmDb(std::unique_ptr<IBerkeleyDbWrapper> db)
+            : m_db{std::move(db)}
+        {
+        }
+
+        int32_t getRow(DBT& key, DBT& data) override
+        {
+            const auto ret = m_db->getRow(key, data);
+            if (ret != 0) return ret;
+
+            m_bytes += data.size;
+
+            // One more record than packages: Berkeley DB has a metadata one.
+            if (++m_records > MAX_TABLE_ROWS + 1 || data.size > MAX_RPM_HEADER_BYTES || m_bytes > MAX_RPM_DB_BYTES) {
+                throw OverLimit{"Too much data in the rpmdb"};
+            }
+            return ret;
+        }
+
+    private:
+        std::unique_ptr<IBerkeleyDbWrapper> m_db;
+        std::size_t                         m_records{0};
+        std::uint64_t                       m_bytes{0};
+};
+
 /// Serves rpmdb.sqlite package-header blobs through the same one-method
 /// interface BerkeleyDbWrapper implements, so BerkeleyRpmDBReader's
 /// backend-agnostic header-blob parser handles both RPM backends unchanged.
@@ -143,6 +239,19 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
                 throw std::runtime_error{"Failed to open rpmdb '" + db_path + "': " + msg};
             }
             m_db.reset(db);
+
+            sqlite3_progress_handler(db, 10000, &SqliteRpmDbWrapper::PastDeadline, this);
+
+            // A view or a virtual table has no root page, and can return rows
+            // forever.
+            if (QueryText("SELECT 'stored' FROM sqlite_master WHERE name='Packages' AND rootpage > 0;") != "stored") {
+                throw std::runtime_error{"No package table in rpmdb '" + db_path + "'"};
+            }
+
+            // Also what a copy taken while rpm was writing can fail.
+            if (QueryText("PRAGMA quick_check('Packages');") != "ok") {
+                throw ReadFailure{"Inconsistent rpmdb '" + db_path + "'"};
+            }
 
             sqlite3_stmt* stmt = nullptr;
 
@@ -166,11 +275,13 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
                 return 0;
             }
 
-            if (sqlite3_step(m_stmt.get()) != SQLITE_ROW) return 1; // non-zero = cursor end.
+            const auto ret = sqlite3_step(m_stmt.get());
+            if (ret == SQLITE_DONE) return 1; // non-zero = cursor end.
+            if (ret != SQLITE_ROW) throw ReadFailure{std::string{"Failed to read rpmdb: "} + sqlite3_errmsg(m_db.get())};
 
             const auto* blob = sqlite3_column_blob(m_stmt.get(), 0);
             const auto  size = sqlite3_column_bytes(m_stmt.get(), 0);
-            if (blob == nullptr || size <= 0) return getRow(key, data); // NULL blob row: skip to the next.
+            if (blob == nullptr || size <= 0) return 0; // an empty record, which the reader skips.
 
             m_current_blob.assign(static_cast<const uint8_t*>(blob), static_cast<const uint8_t*>(blob) + size);
             data.data = m_current_blob.data();
@@ -185,6 +296,25 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
             void operator()(sqlite3_stmt* stmt) const { sqlite3_finalize(stmt); }
         };
 
+        static int PastDeadline(void* self)
+        {
+            return std::chrono::steady_clock::now() > static_cast<SqliteRpmDbWrapper*>(self)->m_deadline ? 1 : 0;
+        }
+
+        /// The first column of a query's first row, or empty.
+        [[nodiscard]] std::string QueryText(const char* sql) const
+        {
+            sqlite3_stmt* raw = nullptr;
+            if (sqlite3_prepare_v2(m_db.get(), sql, -1, &raw, nullptr) != SQLITE_OK) return {};
+
+            const std::unique_ptr<sqlite3_stmt, SqliteCloser> stmt{raw};
+            if (sqlite3_step(raw) != SQLITE_ROW) return {};
+
+            const auto* text = sqlite3_column_text(raw, 0);
+            return text == nullptr ? std::string{} : reinterpret_cast<const char*>(text);
+        }
+
+        const std::chrono::steady_clock::time_point m_deadline{std::chrono::steady_clock::now() + kSqliteTimeLimit};
         TempDbCopy                                  m_temp_copy;
         std::unique_ptr<sqlite3, SqliteCloser>      m_db;
         std::unique_ptr<sqlite3_stmt, SqliteCloser> m_stmt;
@@ -302,11 +432,16 @@ void ScanDpkgStatusD(const std::string& rootfs, std::vector<PackageBaselineRow>&
     }
 }
 
-void ScanRpm(std::shared_ptr<IBerkeleyDbWrapper> wrapper, std::vector<PackageBaselineRow>& out)
+void ScanRpm(std::unique_ptr<IBerkeleyDbWrapper> wrapper, std::vector<PackageBaselineRow>& out)
 {
-    BerkeleyRpmDBReader reader{std::move(wrapper)};
+    BerkeleyRpmDBReader reader{std::make_shared<LimitedRpmDb>(std::move(wrapper))};
+    std::uint64_t       text = 0;
 
     for (auto row_str = reader.getNext(); !row_str.empty() && out.size() <= MAX_TABLE_ROWS; row_str = reader.getNext()) {
+        // The fields of one record can all point at the same bytes.
+        text += row_str.size();
+        if (text > MAX_PACKAGE_LIST_BYTES) throw OverLimit{"Too much package data in the rpmdb"};
+
         try {
             if (auto pkg = PackageLinuxHelper::parseRpm(row_str); !pkg.empty()) {
                 out.push_back(RowFromHelperJson(pkg, "rpm"));
@@ -319,16 +454,14 @@ void ScanRpm(std::shared_ptr<IBerkeleyDbWrapper> wrapper, std::vector<PackageBas
 
 void ScanRpmBdb(const std::string& rootfs, std::vector<PackageBaselineRow>& out)
 {
-    const auto path  = FirstExisting(rootfs, kRpmBdbProbes);
-    const auto found = FindContainerPath(rootfs, path);
-    if (!Usable(found.state, path)) return;
+    const TempDbCopy copy{rootfs, FirstExisting(rootfs, kRpmBdbProbes)};
 
-    // Berkeley DB opens it by name, so it is checked here. A procfs file
-    // reports size 0.
-    const auto size = static_cast<std::uint64_t>(found.st.st_size);
-    if (!S_ISREG(found.st.st_mode) || size == 0 || size > MAX_RPM_DB_BYTES) return;
+    if (std::filesystem::file_size(copy.path()) == 0) return;
 
-    ScanRpm(std::make_shared<BerkeleyDbWrapper>("/proc/self/fd/" + std::to_string(found.fd.get())), out);
+    // Also what a copy taken while rpm was writing can fail.
+    if (!BdbChainsEnd(copy.path())) throw ReadFailure{"Inconsistent rpm Packages database"};
+
+    ScanRpm(std::make_unique<BerkeleyDbWrapper>(copy.path()), out);
 }
 
 void ScanApk(const std::string& rootfs, std::vector<PackageBaselineRow>& out)
@@ -428,7 +561,7 @@ std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs,
                     ScanApk(rootfs, out);
                     break;
                 case PackageDbFormat::RpmSqlite:
-                    ScanRpm(std::make_shared<SqliteRpmDbWrapper>(rootfs, FirstExisting(rootfs, kRpmSqliteProbes)), out);
+                    ScanRpm(std::make_unique<SqliteRpmDbWrapper>(rootfs, FirstExisting(rootfs, kRpmSqliteProbes)), out);
                     break;
                 case PackageDbFormat::RpmBdb:
                     ScanRpmBdb(rootfs, out);
@@ -436,6 +569,8 @@ std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs,
             }
         } catch (const ReadFailure&) {
             failed = true;
+        } catch (const OverLimit&) {
+            return {};
         } catch (...) {
             // A corrupt database yields whatever was parsed before the
             // failure; other databases (and the rest of the baseline) go on.

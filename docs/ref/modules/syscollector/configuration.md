@@ -325,8 +325,8 @@ packages are read per container. A file over its limit, or one that is not a
 regular file, such as a named pipe or a device, is treated as if the container
 did not have it, and a systemd unit in that case, such as a masked one, is
 reported without its description and executable. When the agent itself cannot
-read a file, for example because the disk is full, the rows already stored are
-kept and this is logged:
+read a file, for example because the disk is full, or an rpm database is
+inconsistent, the rows already stored are kept and this is logged:
 
 ```
 WARNING: Container inventory: could not read the files behind <tables> of container <id>; its stored rows are kept.

@@ -16,6 +16,7 @@ inline constexpr std::uint64_t MAX_OS_RELEASE_BYTES      = 64ull << 10;
 inline constexpr std::uint64_t MAX_SMALL_FILE_BYTES      = 1ull << 20;   ///< One systemd unit or status.d file.
 inline constexpr std::uint64_t MAX_PACKAGE_LIST_BYTES    = 32ull << 20;  ///< dpkg status, apk installed.
 inline constexpr std::uint64_t MAX_RPM_DB_BYTES          = 512ull << 20; ///< With its -wal.
+inline constexpr std::uint64_t MAX_RPM_HEADER_BYTES      = 32ull << 20;  ///< One package's record.
 inline constexpr std::uint64_t MAX_DIRECTORY_FILES_BYTES = 32ull << 20;  ///< All the files read from a directory.
 inline constexpr std::size_t   MAX_DIRECTORY_ENTRIES     = 4096;
 inline constexpr std::size_t   MAX_TABLE_ROWS            = 100000;
