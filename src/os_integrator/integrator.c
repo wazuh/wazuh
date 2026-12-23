@@ -104,6 +104,24 @@ static char *mask_secrets(const char *line, const IntegratorConfig *config)
     return masked;
 }
 
+/* Create a file that only the Wazuh user can access. It fails if the path already exists */
+static FILE *integrator_create_file(const char *path)
+{
+    FILE *fp;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+    if (fd < 0) {
+        return NULL;
+    }
+
+    if (fp = fdopen(fd, "w"), !fp) {
+        close(fd);
+        unlink(path);
+    }
+
+    return fp;
+}
+
 void OS_IntegratorD(IntegratorConfig **integrator_config)
 {
     int s = 0;
@@ -368,7 +386,7 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
             snprintf(exec_tmp_file, 2048, "/tmp/%s-%d-%ld.alert",
                         integrator_config[s]->name, (int)time(0), (long int)os_random());
 
-            fp = wfopen(exec_tmp_file, "w");
+            fp = integrator_create_file(exec_tmp_file);
             if(!fp)
             {
                 mdebug2("File %s couldn't be created.", exec_tmp_file);
@@ -462,7 +480,7 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
                 snprintf(opt_tmp_file, 2048, "/tmp/%s-%d-%ld.options",
                             integrator_config[s]->name, (int)time(0), (long int) os_random());
 
-                fp = wfopen(opt_tmp_file, "w");
+                fp = integrator_create_file(opt_tmp_file);
                 if (!fp) {
                     mdebug2("File %s couldn't be created.", opt_tmp_file);
                     opt_tmp_file[0] = '\0';
