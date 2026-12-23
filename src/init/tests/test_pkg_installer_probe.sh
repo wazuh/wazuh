@@ -321,10 +321,12 @@ AGENTD_PID=$!
 # "none" when no wazuh-agentd runs. With ossec.conf a symbolic link to ossec.real.conf:
 # "link_current" when both were there before the agent started, "link_edited" when the file it
 # points to was edited after, and "link_repointed" when the link was pointed after to another file
-# that was there before. Every ossec.conf written here gets a 2020 mtime, so only its ctime tells
-# these apart.
+# that was there before. "chain_current" and "chain_repointed" do the same with ossec.conf a link
+# to the link ossec.mid.conf, which points to ossec.real.conf and is pointed in turn. Every
+# ossec.conf written here gets a 2020 mtime, so only its ctime tells these apart.
 set_agentd() {
     rm -f "${WORK}"/var/run/wazuh-agentd-*.pid "${WORK}/etc/ossec.conf" "${WORK}"/etc/ossec.*.conf
+    rm -rf "${WORK}/shim"
     : > "${WORK}/etc/ossec.conf.bak"
     touch -t 202001010000 "${WORK}/etc/ossec.conf.bak"
     case "$1" in
@@ -340,6 +342,16 @@ set_agentd() {
                     link_repointed) sleep 1
                                     ln -sfn ossec.other.conf "${WORK}/etc/ossec.conf" ;;
                 esac ;;
+        chain_*) cp -p "${WORK}/etc/ossec.conf.bak" "${WORK}/etc/ossec.real.conf"
+                 cp -p "${WORK}/etc/ossec.conf.bak" "${WORK}/etc/ossec.other.conf"
+                 ln -s ossec.real.conf "${WORK}/etc/ossec.mid.conf"
+                 ln -s ossec.mid.conf "${WORK}/etc/ossec.conf"
+                 sleep 1
+                 : > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid"
+                 if [ "$1" = "chain_repointed" ]; then
+                     sleep 1
+                     ln -sfn ossec.other.conf "${WORK}/etc/ossec.mid.conf"
+                 fi ;;
         none) cp -p "${WORK}/etc/ossec.conf.bak" "${WORK}/etc/ossec.conf" ;;
         stale) : > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid"
                sleep 1
@@ -440,9 +452,36 @@ for finder in "" busybox; do
     check "${with}a symbolic link, both there before the agent started: current" "0" "$(runs_current_ssl link_current "${finder}")"
     check "${with}a symbolic link whose file was edited after the agent started: changed" "1" "$(runs_current_ssl link_edited "${finder}")"
     check "${with}a symbolic link pointed to another, older file after the agent started: changed" "1" "$(runs_current_ssl link_repointed "${finder}")"
+    check "${with}a symbolic link to another link, untouched: could not be told" "3" "$(runs_current_ssl chain_current "${finder}")"
+    check "${with}a symbolic link to another link pointed to an older file after the agent started: could not be told" "3" "$(runs_current_ssl chain_repointed "${finder}")"
 done
+# A link to an absolute path is read from there, not from etc/. The agent starts after the links
+# are made.
+set_agentd link_current
+ln -sfn "${WORK}/etc/ossec.real.conf" "${WORK}/etc/ossec.conf"
+sleep 1
+: > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid"
+check "a symbolic link to an absolute path of a file: current" "0" \
+    "$( cd "${WORK}" && bash -c '. ./probe.sh; agentd_runs_current_ssl; echo $?' )"
+ln -sfn "${WORK}/etc/ossec.real.conf" "${WORK}/etc/ossec.mid.conf"
+ln -sfn "${WORK}/etc/ossec.mid.conf" "${WORK}/etc/ossec.conf"
+sleep 1
+: > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid"
+check "a symbolic link to an absolute path of another link: could not be told" "3" \
+    "$( cd "${WORK}" && bash -c '. ./probe.sh; agentd_runs_current_ssl; echo $?' )"
+# A link that readlink cannot read cannot be told either.
+set_agentd link_current
+mkdir -p "${WORK}/shim"
+printf '#!/bin/sh\nexit 1\n' > "${WORK}/shim/readlink"
+chmod +x "${WORK}/shim/readlink"
+check "a symbolic link that readlink cannot read: could not be told" "3" \
+    "$( cd "${WORK}" && PATH="${WORK}/shim:${PATH}" bash -c '. ./probe.sh; agentd_runs_current_ssl; echo $?' )"
+rm -rf "${WORK}/shim"
 gate_case Linux 0 7 link_edited
 check "gate, Linux, could not be checked, the file a symbolic ossec.conf points to was edited: aborts" "1" "$(gate_log 'ABORT 2')"
+gate_case Linux 0 7 chain_repointed
+check "gate, Linux, could not be checked, ossec.conf a link to a link: aborts" "1" "$(gate_log 'ABORT 2')"
+check "gate, Linux, ossec.conf a link to a link: the abort says it could not tell" "1" "$(gate_log 'could not tell whether ossec.conf changed after the running wazuh-agentd started')"
 gate_case Linux 0 7 copied
 check "gate, Linux, could not be checked, a copy replaced ossec.conf since the agent started: aborts" "1" "$(gate_log 'ABORT 2')"
 printf '#!/bin/sh\nexit 1\n' > "${WORK}/bin/find"
