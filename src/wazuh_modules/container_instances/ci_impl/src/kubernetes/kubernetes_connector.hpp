@@ -45,6 +45,9 @@ namespace wazuh::container_instances
 
         void handleWatchEvent(const PodWatchEvent& event);
 
+        /// Runs a reconcile the debounce deferred, once its window has passed.
+        void flushPendingReconcile();
+
         IKubernetesApiClient& m_client;
         const ICgroupResolver& m_resolver;
         IMetadataStore& m_store;

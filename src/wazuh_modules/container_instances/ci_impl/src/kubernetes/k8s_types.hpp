@@ -31,6 +31,11 @@ namespace wazuh::container_instances
         /// discriminator: a restart keeps the container id, so without this a
         /// container that restarted looks like one that never moved.
         std::string startedAt;
+
+        /// CPU and memory of containerStatuses[].resources.limits as JSON: what the node
+        /// applied, which an in-place resize changes. The spec changes earlier,
+        /// before the container's cgroup does.
+        std::string limits;
     };
 
     struct PodSnapshot

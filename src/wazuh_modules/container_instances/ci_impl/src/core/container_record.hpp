@@ -161,6 +161,11 @@ namespace wazuh::container_instances
         /// without this field the two look identical from outside: both simply
         /// stop having a process.
         ContainerState state {ContainerState::unknown};
+
+        /// The runtime's CPU and memory limits, serialized as the runtime reports
+        /// them. Only compared, never interpreted: the runtime applies a limit
+        /// change on the host, where nothing inside the container can see it.
+        std::string limits;
     };
 
     /// Records are immutable after publication so IPC readers can hold one after the

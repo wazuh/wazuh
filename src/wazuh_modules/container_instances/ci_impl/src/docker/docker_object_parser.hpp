@@ -115,6 +115,19 @@ namespace wazuh::container_instances::docker
             record.ociMounts.push_back(std::move(entry));
         }
 
+        // What memory.max and cpu.max are set from. Copied as JSON values, so a
+        // limit of 2 GiB or more is not narrowed to int on the way.
+        const auto hostConfig = body.value("HostConfig", nlohmann::json::object());
+        auto limits = nlohmann::json::object();
+        for (const char* key : {"Memory", "NanoCpus", "CpuQuota", "CpuPeriod"})
+        {
+            if (hostConfig.contains(key))
+            {
+                limits[key] = hostConfig[key];
+            }
+        }
+        record.limits = limits.dump();
+
         return detail;
     }
 

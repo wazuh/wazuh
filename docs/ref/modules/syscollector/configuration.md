@@ -302,6 +302,13 @@ rewrites its command line without running a new program (a PostgreSQL backend
 showing its current query), and one that a process outside the container moves
 into it without running a new program, are read at the `interval`.
 
+A change to a container's CPU or memory limit, which the runtime makes on the
+host (`docker update --cpus` or `--memory`, or an in-place resize of a
+Kubernetes pod once the node has applied it), re-reads that container within
+seconds. With `<hardware>`, its hardware row then shows the new limit, and a
+container with no limit shows the host's CPU count and memory. Swap limits and
+memory reservations cause no refresh.
+
 Changes made before a container is watched, as it starts or while the agent
 starts, are read by its first scan: the start-up scan, or the first `interval`
 when `scan_on_start` is off. A transaction still running then is completed by

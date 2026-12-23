@@ -60,6 +60,7 @@
 | [#41698](https://github.com/wazuh/wazuh/issues/41698) | Refreshed container inventory within seconds when a user, a group or the operating system record changes inside a container. |
 | [#41699](https://github.com/wazuh/wazuh/issues/41699) | Refreshed container inventory within seconds when a service starts or stops listening inside a container. |
 | [#41700](https://github.com/wazuh/wazuh/issues/41700) | Refreshed container inventory within seconds when a long-running process starts or exits inside a container. |
+| [#41701](https://github.com/wazuh/wazuh/issues/41701) | Refreshed container inventory within seconds when a container's CPU or memory limit changes. |
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Inventoried only the containers that changed between full scans instead of every container each time. |
 | [#37203](https://github.com/wazuh/wazuh/issues/37203) | Reported when a host's legacy cgroup layout leaves container security unable to identify containers, which previously failed silently. |
 | [#37203](https://github.com/wazuh/wazuh/issues/37203) | Added container inventory on hosts using the legacy cgroup layout, such as RHEL 8. |
@@ -100,6 +101,7 @@
 | [#42133](https://github.com/wazuh/wazuh/issues/42133) | Reported attribute changes made through a bind mount under the path they were made through, instead of another mount of the same filesystem. |
 | [#42133](https://github.com/wazuh/wazuh/issues/42133) | Stopped reporting attribute changes, deletions and renames that the kernel then refused. |
 | [#42610](https://github.com/wazuh/wazuh/issues/42610) | Stopped reporting a container's own file as a host file when its path matches a monitored one, while still reporting changes other mount namespaces make to the monitored files themselves. |
+| [#41701](https://github.com/wazuh/wazuh/issues/41701) | Stopped reporting a hardware change when only the CPU's clock speed moved, and a container's hardware, process, package or network interface change when only its memory in use, CPU time, package size or traffic counters moved. |
 
 ## Prior versions
 

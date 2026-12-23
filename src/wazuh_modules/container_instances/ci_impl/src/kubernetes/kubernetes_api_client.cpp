@@ -133,7 +133,8 @@ namespace wazuh::container_instances
 
     WatchOutcome KubernetesApiClient::watchPods(const std::string& resourceVersion,
                                                 const PodEventSink& sink,
-                                                const StopController& stop)
+                                                const StopController& stop,
+                                                const std::function<void()>& onIdle)
     {
         HttpRequestSpec spec;
         try
@@ -148,6 +149,7 @@ namespace wazuh::container_instances
             return outcome;
         }
         spec.totalTimeout = std::chrono::milliseconds {0}; // Intentionally unterminated.
+        spec.onIdle = onIdle;
 
         NdjsonFramer framer;
         bool sawGone = false;

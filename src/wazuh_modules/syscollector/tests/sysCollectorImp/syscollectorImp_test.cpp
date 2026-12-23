@@ -546,7 +546,7 @@ static bool waitUntil(const std::function<bool()>& predicate,
 // Expected results for persist callback - shared across all tests
 static const auto expectedPersistHW
 {
-    R"({"checksum":{"hash":{"sha1":"05de049f5eaaf072b338a135039930089535cdc4"}},"host":{"cpu":{"cores":2,"name":"Intel(R) Core(TM) i5-9400 CPU @ 2.90GHz","speed":2904},"memory":{"free":1000000,"total":4000000,"usage":0.75,"used":3000000},"serial_number":"Intel Corporation"}})"
+    R"({"checksum":{"hash":{"sha1":"b04aef853a4575e5f0a908253c1050a5227b1542"}},"host":{"cpu":{"cores":2,"name":"Intel(R) Core(TM) i5-9400 CPU @ 2.90GHz","speed":2904},"memory":{"free":1000000,"total":4000000,"usage":0.75,"used":3000000},"serial_number":"Intel Corporation"}})"
 };
 static const auto expectedPersistOS
 {
@@ -6513,7 +6513,7 @@ TEST_F(SyscollectorImpTest, volatileCountersRefreshStateWithoutStatelessNoise)
         // dbsync_hwinfo.cpu_speed is a DOUBLE column; the shared fixture's plain "2904"
         // literal parses as a JSON integer, which permanently mismatches the DB-stored
         // value on every diff comparison. Force it to the float type the column expects.
-        data["cpu_speed"] = data["cpu_speed"].get<double>();
+        data["cpu_speed"] = data["cpu_speed"].get<double>() + hwCallCount;
         ++hwCallCount;
         return data;
     }));
@@ -12397,6 +12397,68 @@ TEST_F(SyscollectorImpTest, AnExistingDatabaseIsUpgradedWithoutLosingWhatItHeld)
     sqlite3_finalize(stmt);
 
     sqlite3_close(db);
+}
+
+// A checksum that moves along with volatile fields only is what a container row does on every read,
+// and what a host row does on the first scan after an upgrade that adds a field to the list.
+TEST_F(SyscollectorImpTest, HardwareDriftIsStoredButOnlyALimitChangeIsReported)
+{
+    const auto spInfoWrapper {std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    nlohmann::json stateless = nlohmann::json::array();
+    nlohmann::json stateful = nlohmann::json::array();
+
+    Syscollector::instance().init(spInfoWrapper,
+                                  [&stateless](const std::string & payload)
+    {
+        stateless.push_back(nlohmann::json::parse(payload));
+    },
+    [&stateful](const std::string&, Operation_t, const std::string&, const std::string & data, uint64_t)
+    {
+        stateful.push_back(nlohmann::json::parse(data));
+    },
+    logFunction,
+    SYSCOLLECTOR_TEST_DB_PATH, "", "",
+    3600, false, true, false, false, false, false, false,
+    false, false, false, false, false, false, false);
+
+    const auto hardwareRow
+    {
+        [](double speed, int64_t used, int64_t total, const std::string & checksum)
+        {
+            return nlohmann::json::array({{{"serial_number", "sn"}, {"cpu_name", "cpu"}, {"cpu_cores", 2},
+                    {"cpu_speed", speed}, {"memory_total", total}, {"memory_used", used},
+                    {"memory_free", total - used}, {"checksum", checksum}
+                }});
+        }
+    };
+
+    const std::vector<std::string> scopes {"", "c1"};
+
+    for (const auto& scope : scopes)
+    {
+        SCOPED_TRACE("scope: '" + scope + "'");
+        auto& syscollector {Syscollector::instance()};
+
+        syscollector.updateChanges("dbsync_hwinfo", hardwareRow(4100.0, 1000, 8000, "a"), scope, false);
+        stateless.clear();
+        stateful.clear();
+
+        syscollector.updateChanges("dbsync_hwinfo", hardwareRow(800.0, 1000, 8000, "b"), scope, true);
+        syscollector.updateChanges("dbsync_hwinfo", hardwareRow(800.0, 2000, 8000, "c"), scope, true);
+        // The checksum alone: an upgraded host whose readings happen to match the stored ones.
+        syscollector.updateChanges("dbsync_hwinfo", hardwareRow(800.0, 2000, 8000, "c2"), scope, true);
+        EXPECT_TRUE(stateless.empty()) << stateless.dump();
+        ASSERT_EQ(stateful.size(), 3u);
+        EXPECT_EQ(stateful[0]["host"]["cpu"]["speed"], 800);
+
+        syscollector.updateChanges("dbsync_hwinfo", hardwareRow(900.0, 2000, 9000, "d"), scope, true);
+        ASSERT_EQ(stateless.size(), 1u);
+        EXPECT_EQ(stateless[0]["data"]["host"]["previous"]["memory"]["total"], 8000);
+    }
+
+    Syscollector::instance().destroy();
 }
 
 TEST_F(SyscollectorImpTest, AContainerRowNoLongerCollidesWithTheHostRow)

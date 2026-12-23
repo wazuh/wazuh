@@ -32,7 +32,10 @@ namespace wazuh::container_instances
 
         [[nodiscard]] PodList listPods() override;
         [[nodiscard]] WatchOutcome
-        watchPods(const std::string& resourceVersion, const PodEventSink& sink, const StopController& stop) override;
+        watchPods(const std::string& resourceVersion,
+                  const PodEventSink& sink,
+                  const StopController& stop,
+                  const std::function<void()>& onIdle = {}) override;
         [[nodiscard]] WorkloadIndex listWorkloads() override;
 
     private:

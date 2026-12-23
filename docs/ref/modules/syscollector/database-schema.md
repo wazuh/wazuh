@@ -37,7 +37,7 @@ These schemas define the standardized format for inventory data that is sent to 
 Every inventory table ends with the same three columns:
 
 - `sync`: `1` once the row is synchronized; `0` while a per-index document limit holds it back.
-- `checksum`: hash of the row, used to detect changes. Runtime counters that move between scans (memory free/used in `dbsync_hwinfo`, `utime`/`stime` in `dbsync_processes`, the traffic counters in `dbsync_network_iface`) are left out of it.
+- `checksum`: hash of the row, used to detect changes. Runtime counters that move between scans (memory free/used and CPU speed in `dbsync_hwinfo`, `utime`/`stime` in `dbsync_processes`, the traffic counters in `dbsync_network_iface`) and the package size in `dbsync_packages` are left out of it in host rows. In container rows they are part of it.
 - `version`: version of the row, sent as `document_version` in its stateful event.
 
 The package version columns are named `version_` (`dbsync_packages`) and `package_version_` (`dbsync_browser_extensions`), so they do not clash with `version`.

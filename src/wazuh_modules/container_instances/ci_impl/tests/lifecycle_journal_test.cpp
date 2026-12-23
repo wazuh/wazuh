@@ -276,6 +276,27 @@ TEST(LifecycleJournalTest, AUnitCgroupAppearingLaterIsPublishedOnItsOwn)
     EXPECT_EQ((std::vector<std::uint64_t> {12, 13}), delta.events[0].record->extraHostKeys);
 }
 
+TEST(LifecycleJournalTest, ALimitsChangeIsPublishedAsResources)
+{
+    // `docker update` and an in-place pod resize change nothing inside the
+    // container; the runtime's limits are the only thing that moves.
+    auto store = MakeStore();
+
+    auto before = MakeRecord("limited", 11);
+    before.limits = R"({"Memory":1073741824})";
+    store.applySnapshot(kDocker, {before}, {11}, Now());
+    const auto afterAdd = store.lifecycleCursor();
+
+    auto after = before;
+    after.limits = R"({"Memory":2147483648})";
+    store.applySnapshot(kDocker, {after}, {11}, Now());
+
+    const auto delta = store.lifecycleSince(afterAdd);
+    ASSERT_EQ(1u, delta.events.size());
+    EXPECT_EQ(LifecycleKind::changed, delta.events[0].kind);
+    EXPECT_EQ(LIFECYCLE_RESOURCES, delta.events[0].changed);
+}
+
 TEST(LifecycleJournalTest, AKeySetChangeAlongsideARelabelIsStillPublished)
 {
     // The suppression is on "nothing but metadata", not on equality with it.
