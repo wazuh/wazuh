@@ -35,6 +35,8 @@ class IRpmLibWrapper
         virtual int headerGet(Header h, rpmTagVal tag, rpmtd td, headerGetFlags flags) = 0;
         virtual const char* rpmtdGetString(rpmtd td) = 0;
         virtual uint64_t rpmtdGetNumber(rpmtd td) = 0;
+        virtual const char* rpmtdNextString(rpmtd td) = 0;
+        virtual void rpmtdFreeData(rpmtd td) = 0;
         virtual int rpmtsRun(rpmts ts, rpmps okProbs, rpmprobFilterFlags ignoreSet) = 0;
         virtual rpmdbMatchIterator rpmtsInitIterator(const rpmts ts, rpmDbiTagVal rpmtag, const void* keypointer, size_t keylen) = 0;
         virtual rpmVSFlags rpmtsSetVSFlags(rpmts ts, rpmVSFlags vsflags) = 0;

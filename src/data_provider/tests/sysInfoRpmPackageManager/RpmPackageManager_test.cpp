@@ -43,6 +43,8 @@ class RpmLibMock : public IRpmLibWrapper
         MOCK_METHOD(int, headerGet, (Header h, rpmTagVal tag, rpmtd td, headerGetFlags flags), (override));
         MOCK_METHOD(const char*, rpmtdGetString, (rpmtd td), (override));
         MOCK_METHOD(uint64_t, rpmtdGetNumber, (rpmtd td), (override));
+        MOCK_METHOD(const char*, rpmtdNextString, (rpmtd td), (override));
+        MOCK_METHOD(void, rpmtdFreeData, (rpmtd td), (override));
         MOCK_METHOD(int, rpmtsRun, (rpmts ts, rpmps okProbs, rpmprobFilterFlags ignoreSet), (override));
         MOCK_METHOD(rpmdbMatchIterator, rpmtsInitIterator, (const rpmts ts, rpmDbiTagVal rpmtag, const void* keypointer, size_t keylen), (override));
         MOCK_METHOD(rpmVSFlags, rpmtsSetVSFlags, (rpmts ts, rpmVSFlags vsflags), (override));

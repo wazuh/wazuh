@@ -58,6 +58,8 @@ class RpmLibMock
         MOCK_METHOD(int, headerGet, (Header h, rpmTagVal tag, rpmtd td, headerGetFlags flags));
         MOCK_METHOD(const char*, rpmtdGetString, (rpmtd td));
         MOCK_METHOD(uint64_t, rpmtdGetNumber, (rpmtd td));
+        MOCK_METHOD(const char*, rpmtdNextString, (rpmtd td));
+        MOCK_METHOD(void, rpmtdFreeData, (rpmtd td));
         MOCK_METHOD(int, rpmtsRun, (rpmts ts, rpmps okProbs, rpmprobFilterFlags ignoreSet));
         MOCK_METHOD(rpmdbMatchIterator, rpmtsInitIterator, (const rpmts ts, rpmDbiTagVal rpmtag, const void* keypointer, size_t keylen));
         MOCK_METHOD(rpmVSFlags, rpmtsSetVSFlags, (rpmts ts, rpmVSFlags vsflags));
@@ -120,6 +122,14 @@ const char* rpmtdGetString(rpmtd td)
 uint64_t rpmtdGetNumber(rpmtd td)
 {
     return gs_rpm_mock->rpmtdGetNumber(td);
+}
+const char* rpmtdNextString(rpmtd td)
+{
+    return gs_rpm_mock->rpmtdNextString(td);
+}
+void rpmtdFreeData(rpmtd td)
+{
+    gs_rpm_mock->rpmtdFreeData(td);
 }
 int rpmtsRun(rpmts ts, rpmps okProbs, rpmprobFilterFlags ignoreSet)
 {

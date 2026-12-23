@@ -84,6 +84,16 @@ class RpmLib final : public IRpmLibWrapper
             return ::rpmtdGetNumber(td);
         }
 
+        const char* rpmtdNextString(rpmtd td) override
+        {
+            return ::rpmtdNextString(td);
+        }
+
+        void rpmtdFreeData(rpmtd td) override
+        {
+            ::rpmtdFreeData(td);
+        }
+
         int rpmtsRun(rpmts ts, rpmps okProbs, rpmprobFilterFlags ignoreSet) override
         {
             return ::rpmtsRun(ts, okProbs, ignoreSet);
