@@ -1995,7 +1995,8 @@ at install time through the matching `WAZUH_REMOTE_*` variable):
 </wazuh_config>
 ```
 
-It writes no `<legacy>` block unless a `WAZUH_REMOTE_LEGACY_*` variable is set; with
+It writes no `<legacy>` block unless `WAZUH_REMOTE_LEGACY_ENABLED=yes` or another `WAZUH_REMOTE_LEGACY_*`
+variable is set; with
 `WAZUH_REMOTE_LEGACY_ENABLED=yes` the block holds `<enabled>yes</enabled>`, `<port>1514</port>`,
 `<protocol>tcp</protocol>`, `<local_ip>0.0.0.0</local_ip>` and `<queue_size>131072</queue_size>`. The
 other sections the installer writes are omitted here.

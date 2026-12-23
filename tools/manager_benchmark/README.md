@@ -260,7 +260,7 @@ unless `--no-restart` is given.
 `--bootstrap 1515` enrolls the fleet through authd's plaintext-inside-TLS listener instead, which is
 kept for comparing the two first-contact paths. The listener must be up: `<auth><legacy_enrollment>`
 follows `<remote><legacy><enabled>` when it is not set, and the installer leaves the legacy
-block disabled, so `--open-1515` writes `<legacy_enrollment>yes</legacy_enrollment>`. The sender's
+channel off, so `--open-1515` writes `<legacy_enrollment>yes</legacy_enrollment>`. The sender's
 1515 request carries no password, so authd must not require one, and that flip is explicit:
 
 ```bash
