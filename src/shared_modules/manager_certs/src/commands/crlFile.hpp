@@ -104,6 +104,23 @@ namespace manager_certs
     /// are cleared.
     bool isLive(const X509_CRL* crl, const ca_bundle::ParsedBundle& bundle);
 
+    /// Whether some entry of @p crl has a negative serial number: ca_bundle::serialHexOf() gives
+    /// every one of them the same empty string, so a comparison of serial sets takes two CRLs
+    /// that revoke different negative serials for the same set.
+    bool listsANegativeSerial(const X509_CRL* crl);
+
+    /**
+     * @brief Why @p crl is not one the merge of `crl.pem` may take from outside this node.
+     *
+     * Refused: no AKI key identifier; no usable CRL number, or the largest one (`revoke` numbers its
+     * CRL above the stored one); a negative serial; any critical extension; and the extensions of
+     * delta, partitioned and indirect CRLs even when they are not marked critical.
+     *
+     * @return The refusal, worded to follow the CRL's name ("has no ..."); empty when there is
+     *         none. The OpenSSL error queue is left empty.
+     */
+    std::string crlProfileRefusal(const X509_CRL* crl);
+
 } // namespace manager_certs
 
 #endif // _MANAGER_CERTS_CRL_FILE_HPP

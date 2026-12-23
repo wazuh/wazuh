@@ -15,15 +15,10 @@
 
 #include <ca_bundle/ca_bundle.hpp>
 
-#include <openssl/asn1.h>
 #include <openssl/err.h>
-#include <openssl/objects.h>
 #include <openssl/x509.h>
 
-#include <algorithm>
 #include <ctime>
-#include <initializer_list>
-#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -31,76 +26,6 @@
 
 namespace manager_certs
 {
-    namespace
-    {
-        /// The name of @p extension as OBJ_obj2txt() gives it: the long name of a known one, the
-        /// dotted OID of any other.
-        std::string extensionName(X509_EXTENSION* extension)
-        {
-            char name[128] = {};
-            OBJ_obj2txt(name, sizeof(name), X509_EXTENSION_get_object(extension), 0);
-            ERR_clear_error();
-            return name;
-        }
-
-        /// Whether @p extension says something this tool does not model: any critical extension,
-        /// and those of delta, partitioned and indirect CRLs (@p refusedNids) even when a
-        /// non-conforming CA leaves them non-critical.
-        bool unsupported(X509_EXTENSION* extension, std::initializer_list<int> refusedNids)
-        {
-            if (X509_EXTENSION_get_critical(extension) != 0)
-            {
-                return true;
-            }
-            const int nid = OBJ_obj2nid(X509_EXTENSION_get_object(extension));
-            return std::find(refusedNids.begin(), refusedNids.end(), nid) != refusedNids.end();
-        }
-
-        /// The first extension of @p crl, or of one of its entries, that unsupported() refuses;
-        /// empty when there is none.
-        std::string unsupportedExtensionOf(const X509_CRL* crl)
-        {
-            for (int i = 0; i < X509_CRL_get_ext_count(crl); ++i)
-            {
-                X509_EXTENSION* extension = X509_CRL_get_ext(crl, i);
-                if (unsupported(extension, {NID_issuing_distribution_point, NID_delta_crl}))
-                {
-                    return extensionName(extension);
-                }
-            }
-            const STACK_OF(X509_REVOKED)* entries = X509_CRL_get_REVOKED(const_cast<X509_CRL*>(crl));
-            for (int i = 0; i < sk_X509_REVOKED_num(entries); ++i)
-            {
-                const X509_REVOKED* entry = sk_X509_REVOKED_value(entries, i);
-                for (int j = 0; j < X509_REVOKED_get_ext_count(entry); ++j)
-                {
-                    X509_EXTENSION* extension = X509_REVOKED_get_ext(entry, j);
-                    if (unsupported(extension, {NID_certificate_issuer}))
-                    {
-                        return extensionName(extension);
-                    }
-                }
-            }
-            return {};
-        }
-
-        /// Whether some entry of @p crl has a negative serial number: serialHexOf() cannot tell
-        /// one from its absolute value, so the serial-set merge would lose or un-revoke it.
-        bool listsANegativeSerial(const X509_CRL* crl)
-        {
-            const STACK_OF(X509_REVOKED)* entries = X509_CRL_get_REVOKED(const_cast<X509_CRL*>(crl));
-            for (int i = 0; i < sk_X509_REVOKED_num(entries); ++i)
-            {
-                const ASN1_INTEGER* serial = X509_REVOKED_get0_serialNumber(sk_X509_REVOKED_value(entries, i));
-                if (serial == nullptr || (ASN1_STRING_type(serial) & V_ASN1_NEG) != 0)
-                {
-                    return true;
-                }
-            }
-            return false;
-        }
-    } // namespace
-
     int runImportCrl(WriteRequest request,
                      const FromMasterCrlRequest& crl,
                      const std::string& input,
@@ -134,35 +59,13 @@ namespace manager_certs
             const X509_CRL* each = read.crls[i].get();
             const std::string which =
                 "CRL #" + std::to_string(i + 1) + " of " + inputDisplay + " (issuer " + crlIssuerText(each) + ")";
+            const std::string refusal = crlProfileRefusal(each);
+            if (!refusal.empty())
+            {
+                return refuse(1, which + " " + refusal);
+            }
+            // crlProfileRefusal() refuses a CRL without an issuer identity, so it is present here.
             const std::optional<ca_bundle::IssuerId> issuer = ca_bundle::issuerIdOf(each);
-            if (!issuer)
-            {
-                return refuse(1,
-                              which + " has no authority key identifier (a version 1 CRL has none); issue it "
-                                      "with authorityKeyIdentifier and crlNumber");
-            }
-            const std::optional<std::int64_t> number = ca_bundle::crlNumberOf(each);
-            if (!number)
-            {
-                return refuse(1, which + " has no usable CRL number (absent, negative or larger than 63 bits)");
-            }
-            if (*number == std::numeric_limits<std::int64_t>::max())
-            {
-                // revoke numbers its CRL above the stored one: this one would leave it nowhere to go.
-                return refuse(1, which + " has the largest CRL number there is; revoke could never write a later one");
-            }
-            if (listsANegativeSerial(each))
-            {
-                return refuse(1, which + " lists a negative serial number");
-            }
-            const std::string extension = unsupportedExtensionOf(each);
-            if (!extension.empty())
-            {
-                return refuse(1,
-                              which + " carries the extension " + extension +
-                                  "; critical extensions and delta, partitioned and indirect CRLs are not "
-                                  "supported");
-            }
             if (!issuers.insert(*issuer).second)
             {
                 return refuse(1, inputDisplay + " holds two CRLs of " + crlNamed(each) + "; import one per issuer");

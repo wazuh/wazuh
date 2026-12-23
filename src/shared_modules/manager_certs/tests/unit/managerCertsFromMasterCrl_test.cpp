@@ -2294,6 +2294,237 @@ TEST(ImportCrl, CriticalExtensionsRefuse)
     }
 }
 
+// ===================================== --from-master: the profile of what the master serves ===
+
+TEST(FromMasterCrl, ServedCrlOutsideTheProfileRefuses)
+{
+    SKIP_UNLESS_ROOT();
+
+    struct Row
+    {
+        std::string label;
+        std::function<void(CrlShape&)> shape;
+        bool second; ///< Served with a good CRL of another CA.
+        std::string tail;
+    };
+    const std::string unsupportedTail = "; critical extensions and delta, partitioned and indirect CRLs are not "
+                                        "supported";
+    const auto extension = [&unsupportedTail](const std::string& name)
+    {
+        return "carries the extension " + name + unsupportedTail;
+    };
+    const std::string negativeSerial = "lists a negative serial number";
+    const std::vector<Row> rows {
+        {"crlNumber INT64_MAX",
+         [](CrlShape& s) { s.number = "9223372036854775807"; },
+         false,
+         "has the largest CRL number there is; revoke could never write a later one"},
+        {"serial -01 alone", [](CrlShape& s) { s.serials = {"10", "-1", "255"}; }, false, negativeSerial},
+        {"serial -01 with another CA's CRL",
+         [](CrlShape& s) { s.serials = {"10", "-1", "255"}; },
+         true,
+         negativeSerial},
+        {"critical deltaCRLIndicator",
+         [](CrlShape& s)
+         {
+             s.extend = [](X509_CRL* crl)
+             {
+                 addToCrl(crl, deltaExtension(true));
+             };
+         },
+         false,
+         extension(extensionNameOf(NID_delta_crl))},
+        {"deltaCRLIndicator not marked critical",
+         [](CrlShape& s)
+         {
+             s.extend = [](X509_CRL* crl)
+             {
+                 addToCrl(crl, deltaExtension(false));
+             };
+         },
+         false,
+         extension(extensionNameOf(NID_delta_crl))},
+        {"issuingDistributionPoint not marked critical",
+         [](CrlShape& s)
+         {
+             s.extend = [](X509_CRL* crl)
+             {
+                 addToCrl(crl, configuredExtension(NID_issuing_distribution_point, "onlyuser:TRUE"));
+             };
+         },
+         false,
+         extension(extensionNameOf(NID_issuing_distribution_point))},
+        {"entry with certificateIssuer not marked critical",
+         [](CrlShape& s)
+         {
+             s.extend = [](X509_CRL* crl)
+             {
+                 addToFirstEntry(crl, certificateIssuerExtension(false));
+             };
+         },
+         false,
+         extension(extensionNameOf(NID_certificate_issuer))},
+        {"unknown critical extension in the CRL",
+         [](CrlShape& s)
+         {
+             s.extend = [](X509_CRL* crl)
+             {
+                 addToCrl(crl, unknownExtension(true));
+             };
+         },
+         false,
+         extension(unknownExtensionName())},
+    };
+    for (const auto& row : rows)
+    {
+        // Local {0A, FF} numbered 50. Each served CRL lists at least those serials under a higher
+        // number, so the merge would take it.
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const auto local = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10", "255"}, "50");
+        fx.writeCrls({local.get()});
+        const FileState before = stateOf(fx.crlPath);
+        CrlShape shape = shapeOf(fx.ca.get(), fx.caKey.get(), {"10", "255"}, clock.wall);
+        shape.number = "60";
+        row.shape(shape);
+        const auto bad = buildCrl(shape);
+        const OtherCa b {"from-master-crl-ca-b"};
+        const auto crlOfB = CrlFixture::crlBy(b.ca.get(), b.key.get(), {"300"});
+
+        RoutedMaster master;
+        fx.bundleIsCurrent(master);
+        master.crl = row.second ? crlAnswer({bad.get(), crlOfB.get()}) : crlAnswer({bad.get()});
+        // The refusal counts the CRLs in the order the master serves them.
+        const auto served = ca_bundle::parseCrlFile(master.crl.body);
+        ASSERT_TRUE(served.wellFormed) << row.label;
+        std::size_t position = 0;
+        for (std::size_t i = 0; i < served.crls.size(); ++i)
+        {
+            if (X509_NAME_cmp(X509_CRL_get_issuer(served.crls[i].get()), X509_get_subject_name(fx.ca.get())) == 0)
+            {
+                position = i + 1;
+            }
+        }
+        LockRecorder locks;
+        PullOptions options;
+        options.crlLockIo = recordingLockIo(locks);
+
+        const auto run = fx.pull(master, clock, options);
+
+        EXPECT_EQ(run.exitCode, 1) << row.label << ": " << run.err;
+        EXPECT_TRUE(contains(run.err,
+                             std::string {kPrefix} + "CRL #" + std::to_string(position) + " served by " + kCrlUrl +
+                                 " (issuer " + onelineOf(X509_get_subject_name(fx.ca.get())) + ") " + row.tail))
+            << row.label << ": " << run.err;
+        EXPECT_TRUE(locks.operations.empty()) << row.label;
+        EXPECT_TRUE(stateOf(fx.crlPath) == before) << row.label;
+        EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u) << row.label;
+        EXPECT_FALSE(contains(run.out, "imported")) << row.label << ": " << run.out;
+    }
+
+    // Control: an unknown extension that is not critical, and an entry with a reasonCode, import.
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        CrlShape shape = shapeOf(fx.ca.get(), fx.caKey.get(), {"10", "255"}, clock.wall);
+        shape.extend = [](X509_CRL* crl)
+        {
+            addToCrl(crl, unknownExtension(false));
+            addToFirstEntry(crl, reasonCodeExtension());
+        };
+        const auto good = buildCrl(shape);
+
+        RoutedMaster master;
+        fx.bundleIsCurrent(master);
+        master.crl = crlAnswer({good.get()});
+
+        const auto run = fx.pull(master, clock);
+
+        EXPECT_EQ(run.exitCode, 0) << run.err;
+        EXPECT_EQ(readFile(fx.crlPath), fileOf({good.get()}));
+        EXPECT_EQ(lastLineOf(run.out), fx.importedLine(1, digestOf({good.get()}))) << run.out;
+    }
+}
+
+TEST(FromMasterCrl, LocalNegativeSerialRefuses)
+{
+    SKIP_UNLESS_ROOT();
+
+    // The local CRL lists -05, which the comparison of serial sets cannot tell from any other
+    // negative serial: the merge refuses the file instead of deciding with it.
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    CrlShape shape = shapeOf(fx.ca.get(), fx.caKey.get(), {"-5"}, clock.wall);
+    shape.number = "50";
+    const auto local = buildCrl(shape);
+    const auto fromMaster = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17"}, "60");
+    fx.writeCrls({local.get()});
+    const FileState before = stateOf(fx.crlPath);
+
+    RoutedMaster master;
+    fx.bundleIsCurrent(master);
+    master.crl = crlAnswer({fromMaster.get()});
+
+    const auto run = fx.pull(master, clock);
+
+    EXPECT_EQ(run.exitCode, 2) << run.err;
+    EXPECT_TRUE(contains(run.err,
+                         std::string {kPrefix} + fx.crlPath.string() + " cannot be used (the CRL of " +
+                             issuerTag(fx.ca.get()) + " lists a negative serial number)" + kHostileTail))
+        << run.err;
+    EXPECT_TRUE(stateOf(fx.crlPath) == before);
+    EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u);
+    EXPECT_FALSE(contains(run.out, "imported")) << run.out;
+}
+
+TEST(FromMasterCrl, LocalNegativeSerialOfADeadIssuerIsDropped)
+{
+    SKIP_UNLESS_ROOT();
+
+    // The CRL that lists -05 belongs to a CA this node no longer trusts: it is never compared, and
+    // is pruned by the write like any other dead CRL.
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const OtherCa gone {"from-master-crl-ca-gone"};
+    CrlShape shape = shapeOf(gone.ca.get(), gone.key.get(), {"-5"}, clock.wall);
+    const auto dead = buildCrl(shape);
+    const auto fromMaster = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17"}, "60");
+    fx.writeCrls({dead.get()});
+
+    RoutedMaster master;
+    fx.bundleIsCurrent(master);
+    master.crl = crlAnswer({fromMaster.get()});
+
+    const auto run = fx.pull(master, clock);
+
+    EXPECT_EQ(run.exitCode, 0) << run.err;
+    EXPECT_EQ(readFile(fx.crlPath), fileOf({fromMaster.get()}));
+}
+
+TEST(ImportCrl, LocalNegativeSerialRefuses)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    CrlShape shape = shapeOf(fx.ca.get(), fx.caKey.get(), {"-5"}, clock.wall);
+    shape.number = "50";
+    const auto local = buildCrl(shape);
+    const auto fileOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17"}, "60");
+    fx.writeCrls({local.get()});
+    const FileState before = stateOf(fx.crlPath);
+
+    const auto run = importCrl(fx, clock, pemOfCrl(fileOfA.get()));
+
+    EXPECT_EQ(run.exitCode, 2) << run.err;
+    EXPECT_TRUE(contains(run.err,
+                         std::string {kImportPrefix} + fx.crlPath.string() + " cannot be used (the CRL of " +
+                             issuerTag(fx.ca.get()) + " lists a negative serial number)" + kImportHostileTail))
+        << run.err;
+    EXPECT_TRUE(stateOf(fx.crlPath) == before);
+    EXPECT_EQ(crlTemporaryCount(fx.bundleDirectory), 0u);
+    EXPECT_FALSE(contains(run.out, "imported")) << run.out;
+}
+
 TEST(ImportCrl, TwoCrlsOfOneIssuerRefuse)
 {
     SKIP_UNLESS_ROOT();

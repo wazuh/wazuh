@@ -16,14 +16,19 @@
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/objects.h>
 #include <openssl/x509.h>
 
 #include <fcntl.h>
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <ctime>
+#include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -35,6 +40,57 @@ namespace manager_certs
     namespace
     {
         using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free)>;
+
+        /// The name of @p extension as OBJ_obj2txt() gives it: the long name of a known one, the
+        /// dotted OID of any other.
+        std::string extensionName(X509_EXTENSION* extension)
+        {
+            char name[128] = {};
+            OBJ_obj2txt(name, sizeof(name), X509_EXTENSION_get_object(extension), 0);
+            ERR_clear_error();
+            return name;
+        }
+
+        /// Whether @p extension says something this tool does not model: any critical extension,
+        /// and those of delta, partitioned and indirect CRLs (@p refusedNids) even when a
+        /// non-conforming CA leaves them non-critical.
+        bool unsupported(X509_EXTENSION* extension, std::initializer_list<int> refusedNids)
+        {
+            if (X509_EXTENSION_get_critical(extension) != 0)
+            {
+                return true;
+            }
+            const int nid = OBJ_obj2nid(X509_EXTENSION_get_object(extension));
+            return std::find(refusedNids.begin(), refusedNids.end(), nid) != refusedNids.end();
+        }
+
+        /// The first extension of @p crl, or of one of its entries, that unsupported() refuses;
+        /// empty when there is none.
+        std::string unsupportedExtensionOf(const X509_CRL* crl)
+        {
+            for (int i = 0; i < X509_CRL_get_ext_count(crl); ++i)
+            {
+                X509_EXTENSION* extension = X509_CRL_get_ext(crl, i);
+                if (unsupported(extension, {NID_issuing_distribution_point, NID_delta_crl}))
+                {
+                    return extensionName(extension);
+                }
+            }
+            const STACK_OF(X509_REVOKED)* entries = X509_CRL_get_REVOKED(const_cast<X509_CRL*>(crl));
+            for (int i = 0; i < sk_X509_REVOKED_num(entries); ++i)
+            {
+                const X509_REVOKED* entry = sk_X509_REVOKED_value(entries, i);
+                for (int j = 0; j < X509_REVOKED_get_ext_count(entry); ++j)
+                {
+                    X509_EXTENSION* extension = X509_REVOKED_get_ext(entry, j);
+                    if (unsupported(extension, {NID_certificate_issuer}))
+                    {
+                        return extensionName(extension);
+                    }
+                }
+            }
+            return {};
+        }
 
         CrlFileRead unusable(std::string reason)
         {
@@ -208,6 +264,51 @@ namespace manager_certs
         }
         ERR_clear_error();
         return live;
+    }
+
+    bool listsANegativeSerial(const X509_CRL* crl)
+    {
+        const STACK_OF(X509_REVOKED)* entries = X509_CRL_get_REVOKED(const_cast<X509_CRL*>(crl));
+        for (int i = 0; i < sk_X509_REVOKED_num(entries); ++i)
+        {
+            const ASN1_INTEGER* serial = X509_REVOKED_get0_serialNumber(sk_X509_REVOKED_value(entries, i));
+            if (serial == nullptr || (ASN1_STRING_type(serial) & V_ASN1_NEG) != 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::string crlProfileRefusal(const X509_CRL* crl)
+    {
+        std::string refusal;
+        const std::optional<std::int64_t> number = ca_bundle::crlNumberOf(crl);
+        if (!ca_bundle::issuerIdOf(crl))
+        {
+            refusal = "has no authority key identifier (a version 1 CRL has none); issue it with "
+                      "authorityKeyIdentifier and crlNumber";
+        }
+        else if (!number)
+        {
+            refusal = "has no usable CRL number (absent, negative or larger than 63 bits)";
+        }
+        else if (*number == std::numeric_limits<std::int64_t>::max())
+        {
+            // revoke numbers its CRL above the stored one: this one would leave it nowhere to go.
+            refusal = "has the largest CRL number there is; revoke could never write a later one";
+        }
+        else if (listsANegativeSerial(crl))
+        {
+            refusal = "lists a negative serial number";
+        }
+        else if (const std::string extension = unsupportedExtensionOf(crl); !extension.empty())
+        {
+            refusal = "carries the extension " + extension +
+                      "; critical extensions and delta, partitioned and indirect CRLs are not supported";
+        }
+        ERR_clear_error();
+        return refusal;
     }
 
     void runInspectCrl(const std::filesystem::path& crlPath, std::ostream& out, std::ostream& err)

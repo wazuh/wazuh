@@ -152,6 +152,19 @@ namespace manager_certs
         {
             return refuse(1, "the CRL served by " + url + " does not match its " + kCrlDigestHeader + " header");
         }
+        // The master's crl.pem may hold CRLs this tool did not write; each is held to what
+        // import-crl asks of a file, and the first that fails refuses the whole answer.
+        for (std::size_t i = 0; i < served.crls.size(); ++i)
+        {
+            const X509_CRL* each = served.crls[i].get();
+            const std::string refusal = crlProfileRefusal(each);
+            if (!refusal.empty())
+            {
+                return refuse(1,
+                              "CRL #" + std::to_string(i + 1) + " served by " + url + " (issuer " +
+                                  crlIssuerText(each) + ") " + refusal);
+            }
+        }
 
         CrlMergeWording wording;
         wording.prefix = prefix;
@@ -217,6 +230,14 @@ namespace manager_certs
         {
             if (isLive(crl.get(), bundle.parsed))
             {
+                // The comparison below cannot tell one negative serial from another, so it could
+                // replace this CRL with one that does not revoke it.
+                if (listsANegativeSerial(crl.get()))
+                {
+                    return refuse(2,
+                                  crlShown + " cannot be used (the CRL of " + crlNamed(crl.get()) +
+                                      " lists a negative serial number" + wording.unusableAdvice);
+                }
                 kept.push_back(std::move(crl));
                 continue;
             }

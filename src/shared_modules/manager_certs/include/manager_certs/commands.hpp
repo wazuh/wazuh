@@ -536,11 +536,14 @@ namespace manager_certs
      *    touched: request preparation failure -- 2; 404 -- 0, crl.pem left as it is; 429 -- 2; any
      *    other status but 0 and 200 -- 1; transfer failure with status 0 or 200, or no failure with
      *    status 0 -- 2; 200 without the header, with a body that is not a canonical CRL file, or
-     *    with a header different from crlContentSha256 of the body's CRLs -- 1.
+     *    with a header different from crlContentSha256 of the body's CRLs -- 1; a served CRL
+     *    outside the profile import-crl asks of a file (CRL number INT64_MAX, a negative serial,
+     *    a critical extension, a delta, partitioned or indirect CRL) -- 1.
      *  - C3 only after a valid 200: lockDirectoryShared(caDirectory, boundedLockIo(lockIo, time, 0)) --
      *    one LOCK_SH|LOCK_NB attempt, no wait; ENOENT goes on without a lock; any other failure -- 2.
      *  - C4 the local crl.pem: absent means none (create). A symlink, not regular, not root's,
-     *    unreadable, over kMaxCrlBytes or not canonical -- 2, and it is never overwritten.
+     *    unreadable, over kMaxCrlBytes or not canonical -- 2, and it is never overwritten. A live
+     *    CRL in it that lists a negative serial -- 2 as well: serial sets with one cannot be compared.
      *  - C5 a local CRL that is not live is dead: it leaves the result and is not compared; it
      *    warns only if something is written.
      *  - C6 a master CRL that is not live is ignored, with a warning always. Per issuer, live master
