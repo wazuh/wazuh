@@ -73,15 +73,19 @@
  *      1 bundle read.
  *
  * Warnings (emitted by this source, never by the `GET /crl` handler):
- *   - On EVERY reread, whether snapshot() or descriptor() triggered it, for each cause still
- *     PRESENT after it: `LogThrottle::record()` on that cause's own throttle (five of them, window
+ *   - On EVERY reread, whether snapshot() or descriptor() triggered it, for each read cause still
+ *     PRESENT after it: `LogThrottle::record()` on that cause's own throttle (four of them, window
  *     `warnWindow`) under the mutex; the lines it lets through are emitted AFTER the mutex is
  *     released, through `warn` when it is not empty, otherwise as a WARNING of the module's log.
- *   - Per STATE, not per event: repeated (throttled) for as long as the cause lasts, silent as soon
- *     as it is gone. A missing or emptied `crl.pem` (rows 1-2) is the normal state and warns nothing.
- *   - One cause per flag of CrlSnapshot (`droppedNow > 0`, `crlReadFailure`, `crlMalformed`,
+ *   - The read causes warn per STATE, not per event: repeated (throttled) for as long as the cause
+ *     lasts, silent as soon as it is gone. A missing or emptied `crl.pem` (rows 1-2) is the normal
+ *     state and warns nothing.
+ *   - Dropped CRLs warn per EVALUATION: one line, unthrottled, from the reread that evaluated (row
+ *     7) with `droppedNow > 0`. The drop lasts until `crl.pem` or the bundle is rewritten, so a
+ *     cache hit or a "keep" says nothing more about it.
+ *   - One read cause per flag of CrlSnapshot (`crlReadFailure`, `crlMalformed`,
  *     `bundleReadFailure`, `bundleMalformed`); each line is a prefix plus the
- *     cause's text (the wording is the tests' to pin). The `dropped` cause has no prefix; every
+ *     cause's text (the wording is the tests' to pin). The `dropped` line has no prefix; every
  *     other one says whether the last good set is kept (`digest` present after the reread) or no
  *     CRL is served (nullopt).
  */
@@ -159,8 +163,8 @@ namespace remoted::http
          * @param clock      What descriptor() measures kDescriptorRefresh with. An empty function
          *                   falls back to the default rather than being called.
          * @param warn       Where the warning lines go (see WarningSink); empty = the module's log.
-         * @param warnWindow The window of each of the six per-cause throttles. A zero window lets
-         *                   every reread with a present cause emit its line.
+         * @param warnWindow The window of each of the four read-cause throttles. A zero window lets
+         *                   every reread with a present read cause emit its line.
          */
         explicit CrlSource(std::string bundlePath,
                            FileReader reader = readFileBounded,

@@ -893,6 +893,7 @@ TEST(CrlSource, WarnsOnEveryRereadWhoeverAsks)
         std::function<void(const Env&)> apply;
         std::function<void(const Env&)> remove;
         std::string expected;
+        bool perEvaluation {false}; ///< Warned once by the reread that evaluated, whatever the window.
     };
 
     const auto eaccesText =
@@ -926,7 +927,8 @@ TEST(CrlSource, WarnsOnEveryRereadWhoeverAsks)
                               }
                           },
                           writeA,
-                          droppedLine(1)});
+                          droppedLine(1),
+                          true});
         causes.push_back({"crl.pem unreadable",
                           withLastGood,
                           [](const Env& env) { env.reader.fail(env.crlPath, ReadStatus::CannotOpen, EACCES); },
@@ -1006,7 +1008,13 @@ TEST(CrlSource, WarnsOnEveryRereadWhoeverAsks)
                 }
 
                 reread();
-                if (zeroWindow)
+                if (cause.perEvaluation)
+                {
+                    // Per evaluation: the rereads that find the same files say nothing more.
+                    reread();
+                    EXPECT_EQ(env.warnings.count(), 1U);
+                }
+                else if (zeroWindow)
                 {
                     // Per state, not per event: every reread with the cause still present warns.
                     reread();
@@ -1057,7 +1065,8 @@ TEST(CrlSource, WarnsOnEveryRereadWhoeverAsks)
         EXPECT_EQ(env.warnings.count(), 0U);
     }
 
-    // Two causes at once: one line each.
+    // A drop, then a read cause on top of it: the drop was said by its evaluation, and only the
+    // new cause speaks.
     for (const auto trigger : {Trigger::Descriptor, Trigger::Snapshot})
     {
         SCOPED_TRACE(trigger == Trigger::Descriptor ? "two causes, descriptor()" : "two causes, snapshot()");
@@ -1082,15 +1091,11 @@ TEST(CrlSource, WarnsOnEveryRereadWhoeverAsks)
 
         replaceFile(env.crlPath, remoted::test::crls::nonCanonicalOf(setOf({&pki.crlA, &pki.crlB})));
         reread();
-        auto lines = env.warnings.since(1);
-        std::sort(lines.begin(), lines.end());
-        std::vector<std::string> expected {droppedLine(1),
-                                           std::string {kKeepPrefix} + "crl.pem is not a canonical CRL file"};
-        std::sort(expected.begin(), expected.end());
-        EXPECT_EQ(lines, expected);
+        EXPECT_EQ(env.warnings.since(1),
+                  std::vector<std::string> {std::string {kKeepPrefix} + "crl.pem is not a canonical CRL file"});
     }
 
-    // A second, different drop while one is already present is the same cause: still throttled.
+    // A second, different drop is a new evaluation: it warns again, inside the default window too.
     {
         SCOPED_TRACE("a second drop");
         const auto otherForeign = makeTestCa("crl-test-ca-d", "\x0d-key-d");
@@ -1106,7 +1111,13 @@ TEST(CrlSource, WarnsOnEveryRereadWhoeverAsks)
         const auto snapshot = source->snapshot();
         EXPECT_EQ(snapshot.droppedNow, 1U);
         EXPECT_EQ(source->evaluations(), 2U);
-        EXPECT_EQ(env.warnings.count(), 1U);
+        EXPECT_EQ(env.warnings.lines(), (std::vector<std::string> {droppedLine(1), droppedLine(1)}));
+
+        // And the cache hits after it stay silent.
+        source->snapshot();
+        env.clock.advance(CrlSource::kDescriptorRefresh);
+        source->descriptor();
+        EXPECT_EQ(env.warnings.count(), 2U);
     }
 }
 

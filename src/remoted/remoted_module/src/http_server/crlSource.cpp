@@ -51,7 +51,6 @@ namespace remoted::http
             , reader {fileReader ? std::move(fileReader) : FileReader {readFileBounded}}
             , clock {steadyClock ? std::move(steadyClock) : Clock {std::chrono::steady_clock::now}}
             , warn {std::move(sink)}
-            , droppedThrottle {window}
             , crlReadThrottle {window}
             , crlMalformedThrottle {window}
             , bundleReadThrottle {window}
@@ -91,8 +90,12 @@ namespace remoted::http
 
         std::uint64_t evaluations {0};
 
+        /// The last evaluation dropped CRLs and its warning has not been handed out yet. Per
+        /// evaluation, not per reread: the drop lasts until crl.pem or the bundle is rewritten,
+        /// and a cache hit has nothing new to say about it.
+        bool dropWarningDue {false};
+
         // One throttle per cause, so one cause never hides behind another's silence.
-        common::LogThrottle droppedThrottle;
         common::LogThrottle crlReadThrottle;
         common::LogThrottle crlMalformedThrottle;
         common::LogThrottle bundleReadThrottle;
@@ -104,6 +107,7 @@ namespace remoted::http
             current.pem.clear();
             current.digest.reset();
             current.droppedNow = 0;
+            dropWarningDue = false;
             hasKey = false;
             keyCrlHash.clear();
             keyBundleHash.clear();
@@ -163,6 +167,7 @@ namespace remoted::http
             }
 
             current.droppedNow = dropped;
+            dropWarningDue = dropped > 0;
             pending += dropped;
         }
 
@@ -244,7 +249,8 @@ namespace remoted::http
             keyBundleHash = std::move(bundleHash);
         }
 
-        /// The warning lines the state left by a reread lets through its throttles.
+        /// The warning lines of a reread: the drops of a new evaluation, and what the state it left
+        /// lets through its throttles.
         std::vector<std::string> warningsLocked()
         {
             std::vector<std::string> lines;
@@ -257,15 +263,12 @@ namespace remoted::http
                 }
             };
 
-            if (current.droppedNow > 0)
+            if (dropWarningDue)
             {
-                consider(droppedThrottle,
-                         [this]
-                         {
-                             return "CRL: " + std::to_string(current.droppedNow) +
-                                    " CRL(s) of crl.pem are not being served: not signed by any certificate of the "
-                                    "CA bundle";
-                         });
+                dropWarningDue = false;
+                lines.push_back("CRL: " + std::to_string(current.droppedNow) +
+                                " CRL(s) of crl.pem are not being served: not signed by any certificate of the CA "
+                                "bundle");
             }
             if (current.crlReadFailure)
             {

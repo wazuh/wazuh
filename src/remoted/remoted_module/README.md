@@ -730,7 +730,8 @@ src/endpoints/
   longer in the current one, and the source warns at most once every 90 s per cause, with the prefix `CRL: keeping the
   last good CRL set: ` (or `CRL: no CRL is served: ` when there is none); CRLs not signed by any certificate of the
   bundle are dropped, and the warning `CRL: <n> CRL(s) of crl.pem are not being served: not signed by any
-  certificate of the CA bundle` says so. The warnings are the source's, never the handler's.
+  certificate of the CA bundle` says so. That one is logged once per evaluation (when `crl.pem` or the bundle
+  changed), not while the drop lasts. The warnings are the source's, never the handler's.
 
   The dropped count is `remoted.crl.invalid_dropped`: it is added at each evaluation but handed to the
   handler only with a snapshot, so it only moves with a `GET /crl` (the warning does not wait for one). The

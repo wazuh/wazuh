@@ -240,7 +240,8 @@ Four things to know when the numbers do not line up:
   `--from-master` print and the `crl digest:` line of `inspect`. When some CRL is not signed by any
   certificate of the bundle, remoted leaves it out, logs the WARNING
   `CRL: <n> CRL(s) of crl.pem are not being served: not signed by any certificate of the CA bundle`
-  (at most once every 90 s) and the value is the digest of the rest.
+  (once, each time `crl.pem` or the bundle changes and a CRL is still left out) and the value is the
+  digest of the rest.
 - `remoted.crl.invalid_dropped` counts those CRLs only when somebody calls `GET /crl`: the warning does not
   wait for a `GET /crl` (an agent's notify rereads the file too), the counter does.
 - While `crl.pem` or the bundle is unreadable or malformed, remoted keeps serving and announcing the set
