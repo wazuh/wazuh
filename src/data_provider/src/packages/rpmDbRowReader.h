@@ -37,6 +37,7 @@ class RpmDbRowReader final
         rpmtd m_dataContainer {nullptr};
         rpmdbMatchIterator m_matches {nullptr};
         bool m_databaseOpen {false};
+        int m_logMask {0};
         bool m_berkeleyDatabase;
         bool m_end {false};
 
@@ -62,6 +63,8 @@ class RpmDbRowReader final
             {
                 m_rpmlib->rpmtsFree(m_transactionSet);
             }
+
+            m_rpmlib->rpmlogSetMask(m_logMask);
         }
 
         [[noreturn]] void fail(const char* message)
@@ -141,6 +144,10 @@ class RpmDbRowReader final
               m_session {std::move(rpmlib)},
               m_berkeleyDatabase {berkeleyDatabase}
         {
+            // librpm warns on stderr about what is normal here: a database in a format its configuration does not
+            // name, or the indexes an old database lacks. Only its errors are let through while the database is in
+            // use; the previous threshold is restored when it is released.
+            m_logMask = m_rpmlib->rpmlogSetMask(RPMLOG_UPTO(RPMLOG_ERR));
             m_transactionSet = m_rpmlib->rpmtsCreate();
 
             if (!m_transactionSet)

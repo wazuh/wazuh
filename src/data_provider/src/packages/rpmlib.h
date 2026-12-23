@@ -39,6 +39,11 @@ class RpmLib final : public IRpmLibWrapper
             ::rpmFreeMacros(nullptr);
         }
 
+        int rpmlogSetMask(int mask) override
+        {
+            return ::rpmlogSetMask(mask);
+        }
+
         rpmtd rpmtdNew() override
         {
             return ::rpmtdNew();

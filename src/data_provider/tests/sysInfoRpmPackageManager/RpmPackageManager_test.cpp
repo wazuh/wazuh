@@ -34,6 +34,7 @@ class RpmLibMock : public IRpmLibWrapper
         MOCK_METHOD(int, rpmReadConfigFiles, (const char* file, const char* target), (override));
         MOCK_METHOD(void, rpmFreeRpmrc, (), (override));
         MOCK_METHOD(void, rpmFreeMacros, (), (override));
+        MOCK_METHOD(int, rpmlogSetMask, (int mask), (override));
         MOCK_METHOD(rpmtd, rpmtdNew, (), (override));
         MOCK_METHOD(void, rpmtdFree, (rpmtd td), (override));
         MOCK_METHOD(rpmts, rpmtsCreate, (), (override));

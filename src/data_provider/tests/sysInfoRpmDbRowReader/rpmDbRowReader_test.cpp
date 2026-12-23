@@ -36,6 +36,7 @@ class RpmLibMock : public IRpmLibWrapper
         MOCK_METHOD(int, rpmReadConfigFiles, (const char* file, const char* target), (override));
         MOCK_METHOD(void, rpmFreeRpmrc, (), (override));
         MOCK_METHOD(void, rpmFreeMacros, (), (override));
+        MOCK_METHOD(int, rpmlogSetMask, (int mask), (override));
         MOCK_METHOD(rpmtd, rpmtdNew, (), (override));
         MOCK_METHOD(void, rpmtdFree, (rpmtd td), (override));
         MOCK_METHOD(rpmts, rpmtsCreate, (), (override));
@@ -352,6 +353,9 @@ TEST_F(RpmDbRowReaderTest, WalksThePrimaryDatabaseReadOnly)
     {
         InSequence sequence;
         EXPECT_CALL(*mock, rpmReadConfigFiles(nullptr, nullptr)).WillOnce(Return(0));
+        // librpm warns on stderr about what is normal here (a database in a format its configuration does not
+        // name, indexes an old database lacks): only its errors are let through while the database is in use.
+        EXPECT_CALL(*mock, rpmlogSetMask(RPMLOG_UPTO(RPMLOG_ERR))).WillOnce(Return(RPMLOG_UPTO(RPMLOG_WARNING)));
         EXPECT_CALL(*mock, rpmtsCreate()).WillOnce(Return(TS));
         EXPECT_CALL(*mock, rpmtsSetVSFlags(TS, RPMVSF_MASK_NOSIGNATURES));
         EXPECT_CALL(*mock, rpmtsOpenDB(TS, O_RDONLY)).WillOnce(Return(0));
@@ -365,12 +369,27 @@ TEST_F(RpmDbRowReaderTest, WalksThePrimaryDatabaseReadOnly)
         EXPECT_CALL(*mock, rpmtdFree(TD));
         EXPECT_CALL(*mock, rpmtsCloseDB(TS));
         EXPECT_CALL(*mock, rpmtsFree(TS));
+        EXPECT_CALL(*mock, rpmlogSetMask(RPMLOG_UPTO(RPMLOG_WARNING)));
         EXPECT_CALL(*mock, rpmFreeMacros());
         EXPECT_CALL(*mock, rpmFreeRpmrc());
     }
 
     RpmDbRowReader reader {mock, true};
     EXPECT_TRUE(reader.getNext().empty());
+}
+
+TEST_F(RpmDbRowReaderTest, LogMaskIsRestoredWhenTheDatabaseCannotBeOpened)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    EXPECT_CALL(*mock, rpmtsCreate()).WillOnce(Return(TS));
+    EXPECT_CALL(*mock, rpmtsOpenDB(TS, O_RDONLY)).WillOnce(Return(-1));
+    {
+        InSequence sequence;
+        EXPECT_CALL(*mock, rpmlogSetMask(RPMLOG_UPTO(RPMLOG_ERR))).WillOnce(Return(RPMLOG_UPTO(RPMLOG_DEBUG)));
+        EXPECT_CALL(*mock, rpmlogSetMask(RPMLOG_UPTO(RPMLOG_DEBUG)));
+    }
+
+    EXPECT_EQ("rpmtsOpenDB failed", constructionError(mock));
 }
 
 TEST_F(RpmDbRowReaderTest, ConfigFilesFailure)

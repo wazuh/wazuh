@@ -13,6 +13,7 @@
 #include <rpm/header.h>
 #include <rpm/rpmdb.h>
 #include <rpm/rpmlib.h>
+#include <rpm/rpmlog.h>
 #include <rpm/rpmts.h>
 #include <rpm/rpmmacro.h>
 #include <fcntl.h>
@@ -57,6 +58,7 @@ class RpmLibMock
         MOCK_METHOD(int, rpmReadConfigFiles, (const char* file, const char* target));
         MOCK_METHOD(void, rpmFreeRpmrc, ());
         MOCK_METHOD(void, rpmFreeMacros, ());
+        MOCK_METHOD(int, rpmlogSetMask, (int mask));
         MOCK_METHOD(rpmtd, rpmtdNew, ());
         MOCK_METHOD(rpmtd, rpmtdFree, (rpmtd td));
         MOCK_METHOD(rpmts, rpmtsCreate, ());
@@ -94,6 +96,10 @@ void rpmFreeMacros(rpmMacroContext mc)
 {
     (void)mc;
     gs_rpm_mock->rpmFreeMacros();
+}
+int rpmlogSetMask(int mask)
+{
+    return gs_rpm_mock->rpmlogSetMask(mask);
 }
 rpmtd rpmtdNew()
 {
@@ -191,12 +197,15 @@ namespace
     const auto TD = reinterpret_cast<rpmtd>(0x4D);
     const auto ITERATOR = reinterpret_cast<rpmdbMatchIterator>(0x41);
     const auto HEADER = reinterpret_cast<Header>(0xFE);
+    constexpr int PREVIOUS_LOG_MASK = RPMLOG_UPTO(RPMLOG_WARNING);
 
     // What RpmDbRowReader does with librpm to open the database and to close it: the primary database,
     // read-only, and no transaction run (that is RpmPackageManager's way, kept for NDB).
     void expectRowReaderSession(RpmLibMock& rpm)
     {
         EXPECT_CALL(rpm, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(0));
+        EXPECT_CALL(rpm, rpmlogSetMask(RPMLOG_UPTO(RPMLOG_ERR))).Times(1).WillOnce(Return(PREVIOUS_LOG_MASK));
+        EXPECT_CALL(rpm, rpmlogSetMask(PREVIOUS_LOG_MASK)).Times(1);
         EXPECT_CALL(rpm, rpmtsCreate()).Times(1).WillOnce(Return(TS));
         EXPECT_CALL(rpm, rpmtsSetVSFlags(TS, RPMVSF_MASK_NOSIGNATURES)).Times(1).WillOnce(Return(0));
         EXPECT_CALL(rpm, rpmtsOpenDB(TS, O_RDONLY)).Times(1).WillOnce(Return(0));
@@ -449,6 +458,8 @@ TEST(SysInfoPackageLinuxParserRPM_test, rpmFallbackFromRowReaderOpenError)
     EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(0));
     EXPECT_CALL(*rpm_mock, rpmtsCreate()).Times(1).WillOnce(Return(TS));
     EXPECT_CALL(*rpm_mock, rpmtsOpenDB(TS, O_RDONLY)).Times(1).WillOnce(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmlogSetMask(RPMLOG_UPTO(RPMLOG_ERR))).Times(1).WillOnce(Return(PREVIOUS_LOG_MASK));
+    EXPECT_CALL(*rpm_mock, rpmlogSetMask(PREVIOUS_LOG_MASK)).Times(1);
     EXPECT_CALL(*rpm_mock, rpmtsInitIterator(_, _, _, _)).Times(0);
     EXPECT_CALL(*rpm_mock, rpmtsFree(TS)).Times(1).WillOnce(Return(nullptr));
     EXPECT_CALL(*rpm_mock, rpmFreeMacros()).Times(1);
@@ -627,6 +638,7 @@ TEST(SysInfoPackageLinuxParserRPM_test, pythonPackagesFromLibRPMWithNdbDatabase)
     EXPECT_CALL(*rpm_mock, headerGet(HEADER, _, TD, HEADERGET_DEFAULT)).Times(AnyNumber()).WillRepeatedly(Return(1));
     EXPECT_CALL(*rpm_mock, rpmtdGetString(TD)).Times(AnyNumber()).WillRepeatedly(Return("python3-foo"));
     EXPECT_CALL(*rpm_mock, rpmtdGetNumber(TD)).Times(AnyNumber()).WillRepeatedly(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmlogSetMask(_)).Times(0);
     EXPECT_CALL(*rpm_mock, rpmfiNew(TS, HEADER, RPMTAG_BASENAMES, _)).Times(1).WillOnce(Return(fi));
     EXPECT_CALL(*rpm_mock, rpmfiFC(fi)).Times(1).WillOnce(Return(1));
     EXPECT_CALL(*rpm_mock, rpmfiNext(fi)).Times(1).WillOnce(Return(0));
