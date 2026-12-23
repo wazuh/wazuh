@@ -15,6 +15,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <string>
 
 /**
  * @brief Rate-limits a repeated log line to one emission per window, aggregating the
@@ -102,6 +103,16 @@ class LogRateLimiter final
         {
             m_hasEmitted = false;
             m_pending = 0;
+        }
+
+        /// The suffix a line this limits carries for what it stands for: " (N more suppressed in the
+        /// last W s)", W being this limiter's window, or nothing when it stands for itself alone.
+        std::string suppressedNote(const Decision& decision) const
+        {
+            return decision.suppressed > 0
+                   ? " (" + std::to_string(decision.suppressed) + " more suppressed in the last " +
+                   std::to_string(std::chrono::duration_cast<std::chrono::seconds>(m_window).count()) + "s)"
+                   : std::string();
         }
 
     private:
