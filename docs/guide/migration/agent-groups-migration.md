@@ -124,6 +124,13 @@ On every **agent** that should belong to a non-default group, confirm the group 
 With the group folders in place and each agent's group configured, start each agent. The group is only sent when the agent **enrolls**, so an agent still holding a stale key from the old manager must enroll fresh.
 
 > [!IMPORTANT]
+> Agents still on 4.x enroll on `1515` and connect on `1514`, and a default installation keeps both
+> closed. While any remain, `sudo /var/wazuh-manager/bin/wazuh-manager-conf get remote.legacy.enabled`
+> must print `true` on every manager node the 4.x agents reach: set `<remote><legacy><enabled>` to `yes`
+> in `/etc/wazuh-manager/wazuh-manager.conf`, adding `<legacy><enabled>yes</enabled></legacy>` inside
+> `<remote>` if the file has no `<legacy>` block, and restart the manager before you start them.
+
+> [!IMPORTANT]
 > Starting with Wazuh 5.0, the enrollment service requires a password by default (`auth.use_password` defaults to `yes`, and the installer writes `yes`). Before starting each agent, copy the enrollment password from the manager:
 >
 > ```bash
