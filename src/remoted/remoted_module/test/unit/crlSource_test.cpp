@@ -1171,8 +1171,11 @@ TEST(CrlSource, ConcurrentCallersSeeWholeSnapshots)
     const auto digestY = recomputedDigestOfPem(fileY);
     replaceFile(crlPath, fileX);
 
+    // A hand-moved clock, pushed past descriptor()'s window by the writer on every round, so
+    // descriptor() rereads while the file changes instead of answering from its last state.
+    ManualClock clock;
     WarningRecorder warnings;
-    CrlSource source {bundlePath, readFileBounded, std::chrono::steady_clock::now, warnings};
+    CrlSource source {bundlePath, readFileBounded, clock, warnings};
 
     std::atomic<bool> stop {false};
     std::atomic<int> failures {0};
@@ -1203,6 +1206,7 @@ TEST(CrlSource, ConcurrentCallersSeeWholeSnapshots)
                             for (int round = 0; round < 200; ++round)
                             {
                                 replaceFile(crlPath, round % 2 == 0 ? fileY : fileX);
+                                clock.advance(CrlSource::kDescriptorRefresh);
                                 std::this_thread::sleep_for(1ms);
                             }
                             stop = true;

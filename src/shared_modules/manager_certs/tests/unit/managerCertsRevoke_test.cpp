@@ -1840,34 +1840,56 @@ TEST(Revoke, PrunesOnlyDeadIssuers)
 TEST(Revoke, ConcurrentRevokesKeepBothSerials)
 {
     SKIP_UNLESS_ROOT();
-    RevokeFixture fx;
-    TestClock unused;
-    const auto first = fx.leaf("4096");
-    const auto second = fx.leaf("4097");
 
     // Real clock, real flock: two revokes that both read "no crl.pem" would lose one serial (or
-    // fail the second linkat); with the bundle lock both land.
-    RevokeRequest firstRequest = fx.request(unused, pki::pemOfCertificate(first.get()));
-    RevokeRequest secondRequest = fx.request(unused, pki::pemOfCertificate(second.get()));
-    firstRequest.time = TimeSource {};
-    secondRequest.time = TimeSource {};
-    firstRequest.lockTimeoutSeconds = 8;
-    secondRequest.lockTimeoutSeconds = 8;
+    // fail the second linkat); with the bundle lock both land. Several rounds, each on a fresh
+    // node and with both threads released together, so the two really overlap.
+    for (int round = 0; round < 3; ++round)
+    {
+        SCOPED_TRACE("round " + std::to_string(round));
+        RevokeFixture fx;
+        TestClock unused;
+        const auto first = fx.leaf("4096");
+        const auto second = fx.leaf("4097");
 
-    RevokeRun firstRun;
-    RevokeRun secondRun;
-    std::thread one {[&]() { firstRun = revoke(firstRequest); }};
-    std::thread two {[&]() { secondRun = revoke(secondRequest); }};
-    one.join();
-    two.join();
+        RevokeRequest firstRequest = fx.request(unused, pki::pemOfCertificate(first.get()));
+        RevokeRequest secondRequest = fx.request(unused, pki::pemOfCertificate(second.get()));
+        firstRequest.time = TimeSource {};
+        secondRequest.time = TimeSource {};
+        firstRequest.lockTimeoutSeconds = 8;
+        secondRequest.lockTimeoutSeconds = 8;
 
-    EXPECT_EQ(firstRun.exitCode, 0) << firstRun.err;
-    EXPECT_EQ(secondRun.exitCode, 0) << secondRun.err;
-    const auto file = fx.readCrls();
-    const X509_CRL* crl = crlOf(file, fx.ca.get());
-    ASSERT_NE(crl, nullptr);
-    EXPECT_TRUE(lists(crl, ca_bundle::serialHexOf(first.get())));
-    EXPECT_TRUE(lists(crl, ca_bundle::serialHexOf(second.get())));
+        RevokeRun firstRun;
+        RevokeRun secondRun;
+        std::atomic<int> ready {0};
+        std::atomic<bool> go {false};
+        const auto released = [&](RevokeRun& run, const RevokeRequest& request)
+        {
+            ++ready;
+            while (!go.load())
+            {
+                std::this_thread::yield();
+            }
+            run = revoke(request);
+        };
+        std::thread one {[&]() { released(firstRun, firstRequest); }};
+        std::thread two {[&]() { released(secondRun, secondRequest); }};
+        while (ready.load() < 2)
+        {
+            std::this_thread::yield();
+        }
+        go = true;
+        one.join();
+        two.join();
+
+        EXPECT_EQ(firstRun.exitCode, 0) << firstRun.err;
+        EXPECT_EQ(secondRun.exitCode, 0) << secondRun.err;
+        const auto file = fx.readCrls();
+        const X509_CRL* crl = crlOf(file, fx.ca.get());
+        ASSERT_NE(crl, nullptr);
+        EXPECT_TRUE(lists(crl, ca_bundle::serialHexOf(first.get())));
+        EXPECT_TRUE(lists(crl, ca_bundle::serialHexOf(second.get())));
+    }
 }
 
 TEST(Revoke, WorksOnWorkerWithWarning)

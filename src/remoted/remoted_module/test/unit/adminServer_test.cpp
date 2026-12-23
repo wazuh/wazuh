@@ -885,6 +885,9 @@ TEST_F(AdminServerTest, GetMetricsCountsCrlRateLimitRefusals)
     const auto rateLimitedBefore = metricValue(*client, "remoted.crl.rate_limited");
     const auto c429Before = metricValue(*client, "remoted.http.crl.responses.429");
 
+    // The route's own bucket is sized by the configured value, not by the default.
+    EXPECT_EQ(metricValue(*client, "remoted.crl.rate_limit.limit"), 1.0);
+
     int refused = 0;
     for (int request = 0; request < 50 && refused == 0; ++request)
     {
