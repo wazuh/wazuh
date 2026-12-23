@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42887](https://github.com/wazuh/wazuh/pull/42887))
 - Fixed `wazuh-remoted` message workers waiting to send `#ping` replies. ([#42943](https://github.com/wazuh/wazuh/pull/42943))
 - Fixed `wazuh-analysisd` parsing the alert agent IP from event locations that do not follow the `(name) ip->location` format. ([#42723](https://github.com/wazuh/wazuh/pull/42723))
+- Fixed the validation of the configuration uploaded through `PUT /manager/configuration` and `PUT /cluster/{node_id}/configuration` so that it matches the configuration the daemons read in more cases. Processing instructions are now rejected. ([#42763](https://github.com/wazuh/wazuh/pull/42763))
 
 ### Agent
 

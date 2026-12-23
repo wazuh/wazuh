@@ -2092,6 +2092,16 @@ WODLE_COMMAND = '<wodle name="command"><command>touch /tmp/pwn</command></wodle>
     (f'<ossec_config><![CDATA[ !> {LOCALFILE_COMMAND} ]]></ossec_config>', 1113),
     (f'<ossec_config><![CDATA[ <!-- !> {LOCALFILE_COMMAND} ]]> --></ossec_config>', 1113),
     (f'<ossec_config><labels a="<!--x"/>{LOCALFILE_COMMAND}<!-- y -->"/></ossec_config>', 1113),
+    (f'<ossec_config><logging><?x a="<!" /?></logging>{LOCALFILE_COMMAND}<logging><!-- -->?></logging>'
+     '</ossec_config>', 1113),
+    (f'<ossec_config><logging><!-- !><?x a="<!-- " /?></logging>{LOCALFILE_COMMAND}<logging>-->?></logging>'
+     '</ossec_config>', 1113),
+    (f'<ossec_config><logging><!-- !><x a="<!" /></logging>{LOCALFILE_COMMAND}<logging>!>"/>--></logging>'
+     '</ossec_config>', 1113),
+    (f'<ossec_config><logging><![CDATA[ !><x a="<!" /></logging>{LOCALFILE_COMMAND}<logging>!>"/><!-- ]]> -->'
+     '</logging></ossec_config>', 1113),
+    (f'<ossec_config><logging><!-- !>\\<!x!>\\<x a="<!" /></logging>{LOCALFILE_COMMAND}<logging>!>"/>-->'
+     '</logging></ossec_config>', 1113),
     ('<ossec_config><localfile><log_format>command</log_format><command>touch /tmp/pwn</command>'
      '\\<log_format>syslog\\</log_format></localfile></ossec_config>', 1124),
     ('<ossec_config><wodle name="command">\\</wodle><command>touch /tmp/pwn</command>\\<wodle>\\<x/></wodle>'
