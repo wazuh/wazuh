@@ -19,6 +19,7 @@
 #include <variant>
 
 using ::testing::_;
+using ::testing::AnyNumber;
 using ::testing::InSequence;
 using ::testing::Invoke;
 using ::testing::NiceMock;
@@ -65,10 +66,11 @@ namespace
     const auto ITERATOR = reinterpret_cast<rpmdbMatchIterator>(0x41);
 
     // A package header as librpm would return it: only the tags listed exist.
-    using FakeHeader = std::map<rpmTagVal, std::variant<std::string, uint64_t>>;
+    using FakeValue = std::variant<std::string, uint64_t, std::vector<std::string>>;
+    using FakeHeader = std::map<rpmTagVal, FakeValue>;
 
     // Serves a list of headers through the mock: rpmdbNextIterator() walks them, headerGet() answers whether the
-    // tag exists and rpmtdGetString()/rpmtdGetNumber() return the value of the last tag fetched.
+    // tag exists and rpmtdGetString()/rpmtdGetNumber()/rpmtdNextString() return the value of the last tag fetched.
     class FakeRpmDb final
     {
         public:
@@ -83,12 +85,15 @@ namespace
                     m_current = m_next < m_headers.size() ? &m_headers[m_next++] : nullptr;
                     return reinterpret_cast<Header>(m_current);
                 }));
-                ON_CALL(mock, headerGet(_, _, TD, HEADERGET_DEFAULT)).WillByDefault(Invoke([this](Header h, rpmTagVal tag, rpmtd, headerGetFlags)
+                ON_CALL(mock, headerGet(_, _, TD, _)).WillByDefault(Invoke([this](Header h, rpmTagVal tag, rpmtd, headerGetFlags flags)
                 {
                     EXPECT_EQ(reinterpret_cast<Header>(m_current), h);
                     EXPECT_EQ(0, m_pendingData) << "rpmtdFreeData() was not called before fetching tag " << tag;
+                    // The file list is a header extension: librpm builds it only when asked with HEADERGET_EXT.
+                    EXPECT_EQ(RPMTAG_FILENAMES == tag ? HEADERGET_EXT : HEADERGET_DEFAULT, flags) << "tag " << tag;
                     const auto it {m_current->find(tag)};
                     m_value = it != m_current->end() ? &it->second : nullptr;
+                    m_nextString = 0;
 
                     if (m_value)
                     {
@@ -104,6 +109,11 @@ namespace
                 ON_CALL(mock, rpmtdGetNumber(TD)).WillByDefault(Invoke([this](rpmtd)
                 {
                     return std::get<uint64_t>(*m_value);
+                }));
+                ON_CALL(mock, rpmtdNextString(TD)).WillByDefault(Invoke([this](rpmtd)
+                {
+                    const auto& strings {std::get<std::vector<std::string>>(*m_value)};
+                    return m_nextString < strings.size() ? strings[m_nextString++].c_str() : nullptr;
                 }));
                 ON_CALL(mock, rpmtdFreeData(TD)).WillByDefault(Invoke([this](rpmtd)
                 {
@@ -121,7 +131,8 @@ namespace
             std::vector<FakeHeader> m_headers;
             size_t m_next {0};
             FakeHeader* m_current {nullptr};
-            std::variant<std::string, uint64_t>* m_value {nullptr};
+            FakeValue* m_value {nullptr};
+            size_t m_nextString {0};
             int m_pendingData {0};
     };
 
@@ -142,12 +153,24 @@ namespace
         };
     }
 
+    FakeHeader packageWithFiles(const std::string& name, const std::string& release, std::vector<std::string> files)
+    {
+        return
+        {
+            {RPMTAG_NAME, name},
+            {RPMTAG_VERSION, std::string {"3.6.8"}},
+            {RPMTAG_RELEASE, release},
+            {RPMTAG_ARCH, std::string {"x86_64"}},
+            {RPMTAG_FILENAMES, std::move(files)},
+        };
+    }
+
     // Runs the reader's constructor and returns the message of the std::runtime_error it throws.
     std::string constructionError(const std::shared_ptr<RpmLibMock>& mock)
     {
         try
         {
-            RpmDbRowReader reader {mock};
+            RpmDbRowReader reader {mock, true};
         }
         catch (const std::runtime_error& e)
         {
@@ -162,7 +185,7 @@ TEST_F(RpmDbRowReaderTest, RowWithEveryField)
 {
     auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
     FakeRpmDb db {*mock, {fullHeader()}};
-    RpmDbRowReader reader {mock};
+    RpmDbRowReader reader {mock, true};
 
     // Same layout as the row of `rpm -qa --qf` that PackageLinuxHelper::parseRpm() consumes:
     // name, arch, summary, size, epoch, release, version, vendor, installtime, group.
@@ -197,7 +220,7 @@ TEST_F(RpmDbRowReaderTest, MissingTagsAreEmptyFields)
             }
         }
     };
-    RpmDbRowReader reader {mock};
+    RpmDbRowReader reader {mock, true};
 
     const auto row {reader.getNext()};
     EXPECT_EQ("zlib\tx86_64\t\t\t\t21.el7_9\t1.2.7\t\t\t\t\n", row);
@@ -221,7 +244,7 @@ TEST_F(RpmDbRowReaderTest, EpochZeroIsKept)
     header[RPMTAG_VERSION] = std::string {"1.38"};
     header[RPMTAG_RELEASE] = std::string {"422.el8"};
     FakeRpmDb db {*mock, {header}};
-    RpmDbRowReader reader {mock};
+    RpmDbRowReader reader {mock, true};
 
     // An epoch tag that is present with value 0 is not the same as an absent one: `rpm -qa` and the
     // Berkeley DB reader both report "0:" in the version.
@@ -238,7 +261,7 @@ TEST_F(RpmDbRowReaderTest, SizeIsReportedUnsigned)
     auto small {fullHeader()};
     small[RPMTAG_SIZE] = uint64_t {1048576};
     FakeRpmDb db {*mock, {big, small}};
-    RpmDbRowReader reader {mock};
+    RpmDbRowReader reader {mock, true};
 
     // 3 GiB does not fit in a signed 32-bit integer: it must not come out negative.
     EXPECT_EQ(3221225472, PackageLinuxHelper::parseRpm(reader.getNext()).at("size"));
@@ -251,7 +274,7 @@ TEST_F(RpmDbRowReaderTest, EveryPackageThenEmptyRow)
     auto second {fullHeader()};
     second[RPMTAG_NAME] = std::string {"zlib"};
     FakeRpmDb db {*mock, {fullHeader(), second}};
-    RpmDbRowReader reader {mock};
+    RpmDbRowReader reader {mock, true};
 
     // Two packages and the end of the database: the iterator is not asked again once it is exhausted.
     EXPECT_CALL(*mock, rpmdbNextIterator(ITERATOR)).Times(3);
@@ -287,7 +310,7 @@ TEST_F(RpmDbRowReaderTest, WalksThePrimaryDatabaseReadOnly)
         EXPECT_CALL(*mock, rpmFreeRpmrc());
     }
 
-    RpmDbRowReader reader {mock};
+    RpmDbRowReader reader {mock, true};
     EXPECT_TRUE(reader.getNext().empty());
 }
 
@@ -356,8 +379,106 @@ TEST_F(RpmDbRowReaderTest, OnlyOneLibrpmSessionAtATime)
 {
     auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
     FakeRpmDb db {*mock, {}};
-    RpmDbRowReader reader {mock};
+    RpmDbRowReader reader {mock, true};
 
     // librpm keeps process-wide state: a second reader (or RpmPackageManager) must not start while one is alive.
     EXPECT_EQ("there is another RPM instance already created", constructionError(mock));
+}
+
+TEST_F(RpmDbRowReaderTest, PythonFilesWithTheBerkeleyNameRule)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    FakeRpmDb db
+    {
+        *mock,
+        {
+            packageWithFiles("platform-python-setuptools", "62.el8", {"/usr/lib/python3.6/site-packages/setuptools-39.2.0.dist-info", "/usr/lib/python3.6/site-packages/setuptools/__init__.py"}),
+            packageWithFiles("libpython-foo", "1.el8", {"/usr/lib/python3.6/site-packages/foo-1.0.egg-info"}),
+            packageWithFiles("python3-libs", "62.el8", {"/usr/lib64/python3.6/site-packages/libs-3.6.8.egg-info"}),
+            packageWithFiles("bash", "1.python3.el8", {"/usr/bin/bash"}),
+        }
+    };
+    EXPECT_CALL(*mock, headerGet(_, _, TD, HEADERGET_DEFAULT)).Times(AnyNumber());
+    // Only the two packages whose name starts with "python" or "platform-python" have their file list fetched.
+    EXPECT_CALL(*mock, headerGet(_, RPMTAG_FILENAMES, TD, HEADERGET_EXT)).Times(2);
+    RpmDbRowReader reader {mock, true};
+
+    std::vector<std::string> files;
+    EXPECT_TRUE(reader.getNextPythonFiles(files));
+    EXPECT_EQ(2u, files.size());
+    EXPECT_TRUE(reader.getNextPythonFiles(files));
+    EXPECT_EQ(2u, files.size());
+    EXPECT_TRUE(reader.getNextPythonFiles(files));
+    EXPECT_EQ(3u, files.size());
+    EXPECT_TRUE(reader.getNextPythonFiles(files));
+    EXPECT_FALSE(reader.getNextPythonFiles(files));
+    EXPECT_FALSE(reader.getNextPythonFiles(files));
+
+    const std::vector<std::string> expected
+    {
+        "/usr/lib/python3.6/site-packages/setuptools-39.2.0.dist-info",
+        "/usr/lib/python3.6/site-packages/setuptools/__init__.py",
+        "/usr/lib64/python3.6/site-packages/libs-3.6.8.egg-info",
+    };
+    EXPECT_EQ(expected, files);
+    EXPECT_EQ(0, db.pendingData());
+}
+
+TEST_F(RpmDbRowReaderTest, PythonFilesWithTheQueryNameRule)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    FakeRpmDb db
+    {
+        *mock,
+        {
+            packageWithFiles("libpython-foo", "1.el9", {"/usr/lib/python3.9/site-packages/foo-1.0.egg-info"}),
+            packageWithFiles("bash", "1.python3.el9", {"/usr/bin/bash"}),
+            packageWithFiles("zlib", "1.el9", {"/usr/lib64/libz.so.1"}),
+            packageWithFiles("python3-libs", "62.el9", {"/usr/lib64/python3.9/site-packages/libs-3.9.egg-info"}),
+        }
+    };
+    EXPECT_CALL(*mock, headerGet(_, _, TD, HEADERGET_DEFAULT)).Times(AnyNumber());
+    // As `rpm -qa | grep python` does: "python" anywhere in name-version-release.architecture.
+    EXPECT_CALL(*mock, headerGet(_, RPMTAG_FILENAMES, TD, HEADERGET_EXT)).Times(3);
+    RpmDbRowReader reader {mock, false};
+
+    std::vector<std::string> files;
+
+    while (reader.getNextPythonFiles(files));
+
+    const std::vector<std::string> expected
+    {
+        "/usr/lib/python3.9/site-packages/foo-1.0.egg-info",
+        "/usr/bin/bash",
+        "/usr/lib64/python3.9/site-packages/libs-3.9.egg-info",
+    };
+    EXPECT_EQ(expected, files);
+    EXPECT_EQ(0, db.pendingData());
+}
+
+TEST_F(RpmDbRowReaderTest, PythonPackageWithoutFiles)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    FakeRpmDb db
+    {
+        *mock,
+        {
+            {{RPMTAG_NAME, std::string {"python3-empty"}}},
+            packageWithFiles("python3-libs", "62.el8", {"/usr/lib64/python3.6/site-packages/libs-3.6.8.egg-info"}),
+        }
+    };
+    RpmDbRowReader reader {mock, true};
+
+    // The files found so far are kept: the reader only appends.
+    std::vector<std::string> files {"/already/there.egg-info"};
+
+    while (reader.getNextPythonFiles(files));
+
+    const std::vector<std::string> expected
+    {
+        "/already/there.egg-info",
+        "/usr/lib64/python3.6/site-packages/libs-3.6.8.egg-info",
+    };
+    EXPECT_EQ(expected, files);
+    EXPECT_EQ(0, db.pendingData());
 }

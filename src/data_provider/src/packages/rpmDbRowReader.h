@@ -14,6 +14,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 // For O_RDONLY
 #include <fcntl.h>
@@ -34,6 +36,7 @@ class RpmDbRowReader final
         rpmtd m_dataContainer {nullptr};
         rpmdbMatchIterator m_matches {nullptr};
         bool m_databaseOpen {false};
+        bool m_berkeleyNameRule;
         bool m_end {false};
 
         // The iterator is freed before the database it reads is closed.
@@ -64,6 +67,19 @@ class RpmDbRowReader final
         {
             release();
             throw std::runtime_error {message};
+        }
+
+        // The iterator is not asked again once it is exhausted.
+        Header nextHeader()
+        {
+            const auto header {m_end ? nullptr : m_rpmlib->rpmdbNextIterator(m_matches)};
+
+            if (!header)
+            {
+                m_end = true;
+            }
+
+            return header;
         }
 
         // An absent tag is an empty field.
@@ -100,10 +116,27 @@ class RpmDbRowReader final
             return retVal;
         }
 
+        // Each rule is the one of the reader this class replaces, so the same Python packages are skipped as owned
+        // by an RPM: the Berkeley DB reader took the names starting with "python" or "platform-python", and the
+        // `rpm -qa | grep python` query takes "python" anywhere in name-version-release.architecture.
+        bool isPythonPackage(Header header) const
+        {
+            const auto name {getString(header, RPMTAG_NAME)};
+
+            if (m_berkeleyNameRule)
+            {
+                return name.rfind("python", 0) == 0 || name.rfind("platform-python", 0) == 0;
+            }
+
+            const auto nvra {name + "-" + getString(header, RPMTAG_VERSION) + "-" + getString(header, RPMTAG_RELEASE) + "." + getString(header, RPMTAG_ARCH)};
+            return nvra.find("python") != std::string::npos;
+        }
+
     public:
-        explicit RpmDbRowReader(std::shared_ptr<IRpmLibWrapper> rpmlib)
-            : m_rpmlib {rpmlib}
-            , m_session {std::shared_ptr<IRpmLibWrapper> {rpmlib}}
+        RpmDbRowReader(std::shared_ptr<IRpmLibWrapper> rpmlib, const bool berkeleyNameRule)
+            : m_rpmlib {rpmlib},
+              m_session {std::move(rpmlib)},
+              m_berkeleyNameRule {berkeleyNameRule}
         {
             m_transactionSet = m_rpmlib->rpmtsCreate();
 
@@ -149,7 +182,7 @@ class RpmDbRowReader final
         std::string getNext()
         {
             std::string retVal;
-            const auto header {m_end ? nullptr : m_rpmlib->rpmdbNextIterator(m_matches)};
+            const auto header {nextHeader()};
 
             if (header)
             {
@@ -166,12 +199,36 @@ class RpmDbRowReader final
                 retVal += getString(header, RPMTAG_GROUP) + "\t";
                 retVal += "\n";
             }
-            else
-            {
-                m_end = true;
-            }
 
             return retVal;
+        }
+
+        // Appends the files of the next package when it is a Python package. Returns false when there are no more
+        // packages.
+        bool getNextPythonFiles(std::vector<std::string>& files)
+        {
+            const auto header {nextHeader()};
+
+            if (!header)
+            {
+                return false;
+            }
+
+            // The file names as a header extension: librpm joins directory and base names and checks their indexes.
+            if (isPythonPackage(header) && m_rpmlib->headerGet(header, RPMTAG_FILENAMES, m_dataContainer, HEADERGET_EXT))
+            {
+                auto file {m_rpmlib->rpmtdNextString(m_dataContainer)};
+
+                while (file)
+                {
+                    files.emplace_back(file);
+                    file = m_rpmlib->rpmtdNextString(m_dataContainer);
+                }
+
+                m_rpmlib->rpmtdFreeData(m_dataContainer);
+            }
+
+            return true;
         }
 };
 
