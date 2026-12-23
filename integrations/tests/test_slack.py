@@ -5,6 +5,7 @@
 
 """Unit tests for slack.py integration."""
 
+import io
 import json
 import os
 import sys
@@ -157,3 +158,34 @@ def test_send_msg():
     with patch('requests.post', return_value=requests.Response) as request_post:
         slack.send_msg(msg_template, sys_args_template[3])
         request_post.assert_called_once_with(sys_args_template[3], data=msg_template, headers=headers, timeout=10)
+
+
+@pytest.mark.parametrize(
+    'credentials, expected',
+    [
+        ('{"api_key":"KEY","hook_url":"https://hooks.example/HOOK"}\n', ['KEY', 'https://hooks.example/HOOK']),
+        ('{"api_key":"KEY \\"1\\"","hook_url":""}\n', ['KEY "1"', '']),
+        ('', ['', '']),
+    ],
+)
+def test_load_credentials_from_stdin(credentials, expected):
+    """Test that empty API key and hook URL arguments are completed from the standard input."""
+    args = ['slack.py', '/tmp/slack-1-2.alert', '', '', 'debug', '/tmp/slack-1-2.options', '10', '3']
+    with patch('sys.stdin', io.StringIO(credentials)):
+        assert slack.load_credentials(args) == [*args[:2], *expected, *args[4:]]
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['slack.py', '/tmp/slack-1-2.alert', 'KEY', 'https://hooks.example/HOOK', '', '', '10', '3'],
+        ['slack.py', '/tmp/slack-1-2.alert', 'KEY', '', '', '', '10', '3'],
+        ['slack.py', '/tmp/slack-1-2.alert', '', 'https://hooks.example/HOOK', '', '', '10', '3'],
+        ['slack.py', '/tmp/slack-1-2.alert'],
+    ],
+)
+def test_load_credentials_from_arguments(args):
+    """Test that the standard input is not read when the arguments include credentials or are incomplete."""
+    with patch('sys.stdin') as stdin:
+        assert slack.load_credentials(args) == args
+        stdin.readline.assert_not_called()
