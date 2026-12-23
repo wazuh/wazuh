@@ -12,7 +12,6 @@
 #define _REMOTED_HTTP_SERVER_COMPRESSING_RESPONDER_HPP
 
 #include "http_server/IHttpServer.hpp"
-#include "http_server/inFlightBudget.hpp"
 
 #include <cstddef>
 #include <cstdint>

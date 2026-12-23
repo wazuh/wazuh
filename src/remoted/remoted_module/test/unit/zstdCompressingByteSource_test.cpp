@@ -9,7 +9,6 @@
  */
 
 #include "common/zstdDecoder.hpp"
-#include "http_server/inFlightBudget.hpp"
 #include "http_server/zstdCompressingByteSource.hpp"
 
 #include <gtest/gtest.h>
