@@ -31,6 +31,8 @@ constexpr auto DPKG_INFO_PATH {"/var/lib/dpkg/info/"};
 constexpr auto DPKG_STATUS_PATH {"/var/lib/dpkg/status"};
 
 constexpr auto RPM_PATH {"/var/lib/rpm/"};
+constexpr auto RPM_DATABASE {"/var/lib/rpm/Packages"};
+constexpr auto RPM_NDB_DATABASE {"/var/lib/rpm/Packages.db"};
 constexpr auto SNAP_PATH {"/var/lib/snapd"};
 
 constexpr auto UNKNOWN_VALUE {" "};

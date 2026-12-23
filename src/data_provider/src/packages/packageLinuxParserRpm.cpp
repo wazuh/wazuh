@@ -9,13 +9,12 @@
  */
 
 #include "packageLinuxDataRetriever.h"
-#include "iberkeleyDbWrapper.h"
-#include "berkeleyRpmDbHelper.h"
 #include "sharedDefs.h"
 #include "packageLinuxRpmParserHelper.h"
 #include "packageLinuxRpmParserHelperLegacy.h"
 #include "stringHelper.h"
 #include "rpmlib.h"
+#include "rpmDbRowReader.h"
 
 #include <filesystem_wrapper.hpp>
 
@@ -45,9 +44,9 @@ void getRpmInfo(std::function<void(nlohmann::json&)> callback)
         }
     };
 
-    if (!UtilsWrapperLinux::existsRegular(RPM_DATABASE))
+    if (UtilsWrapperLinux::existsRegular(RPM_NDB_DATABASE))
     {
-        // We are probably using RPM >= 4.16 – get the packages from librpm.
+        // NDB database – get the packages from librpm.
         try
         {
             RpmPackageManager rpm{std::make_shared<RpmLib>()};
@@ -71,10 +70,10 @@ void getRpmInfo(std::function<void(nlohmann::json&)> callback)
     {
         try
         {
-            BerkeleyRpmDBReader db {std::make_shared<BerkeleyDbWrapper>(RPM_DATABASE)};
+            RpmDbRowReader db {std::make_shared<RpmLib>(), UtilsWrapperLinux::existsRegular(RPM_DATABASE)};
             auto row = db.getNext();
 
-            // Get the packages from the Berkeley DB.
+            // Berkeley DB or SQLite database – get the packages from librpm, as rows of the legacy parser.
             while (!row.empty())
             {
                 auto package = PackageLinuxHelper::parseRpm(row);
@@ -158,9 +157,9 @@ void getRpmPythonPackages(std::unordered_set<std::string>& pythonPackages)
         }
     };
 
-    if (!UtilsWrapperLinux::existsRegular(RPM_DATABASE))
+    if (UtilsWrapperLinux::existsRegular(RPM_NDB_DATABASE))
     {
-        // We are probably using RPM >= 4.16 – get Python package files from librpm.
+        // NDB database – get Python package files from librpm.
         try
         {
             RpmPackageManager rpm {std::make_shared<RpmLib>()};
@@ -185,9 +184,9 @@ void getRpmPythonPackages(std::unordered_set<std::string>& pythonPackages)
     {
         try
         {
-            BerkeleyRpmDBReader db {std::make_shared<BerkeleyDbWrapper>(RPM_DATABASE)};
+            RpmDbRowReader db {std::make_shared<RpmLib>(), UtilsWrapperLinux::existsRegular(RPM_DATABASE)};
 
-            // Get Python package files from the Berkeley DB.
+            // Berkeley DB or SQLite database – get Python package files from librpm.
             while (db.getNextPythonFiles(pythonFiles));
         }
         catch (...)

@@ -21,6 +21,7 @@
 #include <cstring>
 #include "byteArrayHelper.h"
 #include "berkeleyDbWrapper.h"
+#include "sharedDefs.h"
 
 #define TAG_NAME        1000
 #define TAG_VERSION     1001
@@ -37,7 +38,6 @@
 #define TAG_BASENAMES   1117
 #define TAG_DIRNAMES    1118
 
-constexpr auto RPM_DATABASE {"/var/lib/rpm/Packages"};
 constexpr unsigned int FIRST_ENTRY_OFFSET { 8u };
 constexpr unsigned int ENTRY_SIZE { 16u };
 constexpr int INT32_TYPE { 4 };

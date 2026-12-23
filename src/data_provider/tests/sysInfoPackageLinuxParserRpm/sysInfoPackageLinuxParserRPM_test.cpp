@@ -10,13 +10,17 @@
 
 #include "sysInfoPackageLinuxParserRPM_test.hpp"
 #include "packages/packageLinuxDataRetriever.h"
-#include "packages/berkeleyRpmDbHelper.h"
 #include <rpm/header.h>
 #include <rpm/rpmdb.h>
 #include <rpm/rpmlib.h>
 #include <rpm/rpmts.h>
 #include <rpm/rpmmacro.h>
-#include <db.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <fstream>
+#include <unordered_set>
 
 
 using ::testing::_;
@@ -24,6 +28,10 @@ using ::testing::Return;
 using ::testing::DoAll;
 using ::testing::SetArgPointee;
 using ::testing::AnyNumber;
+using ::testing::HasSubstr;
+using ::testing::StartsWith;
+using ::testing::StrEq;
+using ::testing::UnorderedElementsAre;
 
 class UtilsMock
 {
@@ -172,52 +180,68 @@ rpmfi rpmfiFree(rpmfi fi)
     return gs_rpm_mock->rpmfiFree(fi);
 }
 
-class LibDBMock
+namespace
 {
-    public:
-        MOCK_METHOD(int, db_create, (DB**, DB_ENV*, u_int32_t));
-        MOCK_METHOD(char*, db_strerror, (int));
-        MOCK_METHOD(int, set_lorder, (DB*, int));
-        MOCK_METHOD(int, open, (DB*, DB_TXN*, const char*, const char*, DBTYPE, u_int32_t, int));
-        MOCK_METHOD(int, cursor, (DB*, DB_TXN*, DBC**, u_int32_t));
-        MOCK_METHOD(int, c_get, (DBC*, DBT*, DBT*, u_int32_t));
-        MOCK_METHOD(int, c_close, (DBC* cursor));
-        MOCK_METHOD(int, close, (DB*, u_int32_t));
-};
+    constexpr auto NDB_DATABASE {"/var/lib/rpm/Packages.db"};
+    constexpr auto BERKELEY_DATABASE {"/var/lib/rpm/Packages"};
+    constexpr auto RPM_QUERY {"rpm -qa --qf '%{name}\t%{arch}\t%{summary}\t%{size}\t%{epoch}\t%{release}\t%{version}\t%{vendor}\t%{installtime}\t%{group}\t\n'"};
+    constexpr auto RPM_PYTHON_QUERY {"rpm -qa | grep -E 'python.*' | xargs -I {} rpm -ql {} | grep -E '\\.egg-info$|\\.dist-info$'"};
 
-static LibDBMock* gs_libdb_mock = NULL;
+    const auto TS = reinterpret_cast<rpmts>(0x45);
+    const auto TD = reinterpret_cast<rpmtd>(0x4D);
+    const auto ITERATOR = reinterpret_cast<rpmdbMatchIterator>(0x41);
+    const auto HEADER = reinterpret_cast<Header>(0xFE);
 
-int db_create(DB** dbp, DB_ENV* dbenv, u_int32_t flags)
-{
-    return gs_libdb_mock->db_create(dbp, dbenv, flags);
-}
-char* db_strerror(int error)
-{
-    return gs_libdb_mock->db_strerror(error);
-}
-int db_set_lorder(DB* dbp, int lorder)
-{
-    return gs_libdb_mock->set_lorder(dbp, lorder);
-}
-int db_open(DB* db, DB_TXN* txnid, const char* file, const char* database, DBTYPE type, u_int32_t flags, int mode)
-{
-    return gs_libdb_mock->open(db, txnid, file, database, type, flags, mode);
-}
-int db_cursor(DB* db, DB_TXN* txnid, DBC** cursorp, u_int32_t flags)
-{
-    return gs_libdb_mock->cursor(db, txnid, cursorp, flags);
-}
-int db_c_get(DBC* cursor, DBT* key, DBT* data, u_int32_t flags)
-{
-    return gs_libdb_mock->c_get(cursor, key, data, flags);
-}
-int db_c_close(DBC* cursor)
-{
-    return gs_libdb_mock->c_close(cursor);
-}
-int db_close(DB* db, u_int32_t flags)
-{
-    return gs_libdb_mock->close(db, flags);
+    // What RpmDbRowReader does with librpm to open the database and to close it: the primary database,
+    // read-only, and no transaction run (that is RpmPackageManager's way, kept for NDB).
+    void expectRowReaderSession(RpmLibMock& rpm)
+    {
+        EXPECT_CALL(rpm, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(0));
+        EXPECT_CALL(rpm, rpmtsCreate()).Times(1).WillOnce(Return(TS));
+        EXPECT_CALL(rpm, rpmtsSetVSFlags(TS, RPMVSF_MASK_NOSIGNATURES)).Times(1).WillOnce(Return(0));
+        EXPECT_CALL(rpm, rpmtsOpenDB(TS, O_RDONLY)).Times(1).WillOnce(Return(0));
+        EXPECT_CALL(rpm, rpmtdNew()).Times(1).WillOnce(Return(TD));
+        EXPECT_CALL(rpm, rpmtsInitIterator(TS, RPMDBI_PACKAGES, nullptr, 0)).Times(1).WillOnce(Return(ITERATOR));
+        EXPECT_CALL(rpm, rpmtsRun(_, _, _)).Times(0);
+        EXPECT_CALL(rpm, rpmdbFreeIterator(ITERATOR)).Times(1).WillOnce(Return(nullptr));
+        EXPECT_CALL(rpm, rpmtdFree(TD)).Times(1).WillOnce(Return(nullptr));
+        EXPECT_CALL(rpm, rpmtsCloseDB(TS)).Times(1).WillOnce(Return(0));
+        EXPECT_CALL(rpm, rpmtsFree(TS)).Times(1).WillOnce(Return(nullptr));
+        EXPECT_CALL(rpm, rpmFreeMacros()).Times(1);
+        EXPECT_CALL(rpm, rpmFreeRpmrc()).Times(1);
+    }
+
+    // A directory with the two shapes of Python metadata getRpmPythonPackages() accepts: an .egg-info
+    // file and a .dist-info directory holding METADATA.
+    class PythonMetadataDir final
+    {
+        public:
+            PythonMetadataDir()
+            {
+                char pattern[] {"/tmp/sysinfo_rpm_python_XXXXXX"};
+                m_path = mkdtemp(pattern);
+                std::ofstream {eggInfo()} << "Name: foo\n";
+                mkdir(distInfo().c_str(), 0700);
+                std::ofstream {distInfo() + "/METADATA"} << "Name: bar\n";
+            }
+            ~PythonMetadataDir()
+            {
+                unlink((distInfo() + "/METADATA").c_str());
+                rmdir(distInfo().c_str());
+                unlink(eggInfo().c_str());
+                rmdir(m_path.c_str());
+            }
+            std::string eggInfo() const
+            {
+                return m_path + "/foo-1.0.egg-info";
+            }
+            std::string distInfo() const
+            {
+                return m_path + "/bar-2.0.dist-info";
+            }
+        private:
+            std::string m_path;
+    };
 }
 
 class CallbackMock
@@ -227,164 +251,6 @@ class CallbackMock
         ~CallbackMock() = default;
         MOCK_METHOD(void, callbackMock, (nlohmann::json&), ());
 };
-
-TEST(SysInfoPackageLinuxParserRPM_test, rpmFromBerkleyDB)
-{
-    CallbackMock wrapper;
-
-    auto expectedPackage1 =
-        R"({"architecture":"amd64","description":"The Open Source Security Platform","type":"rpm","category":"test","installed":"1970-01-01T00:00:05.000Z","name":"Wazuh","size":321,"vendor":"The Wazuh Team","version_":"123:4.4-1","path":" ","priority":" ","source":" "})"_json;
-
-    auto utils_mock { std::make_unique<UtilsMock>() };
-    auto libdb_mock { std::make_unique<LibDBMock>() };
-
-    gs_utils_mock = utils_mock.get();
-    gs_libdb_mock = libdb_mock.get();
-
-    DB db {};
-    DBC cursor {};
-
-    db.set_lorder = db_set_lorder;
-    db.open = db_open;
-    db.cursor = db_cursor;
-    db.close = db_close;
-    cursor.c_get = db_c_get;
-    cursor.c_close = db_c_close;
-
-    EXPECT_CALL(*utils_mock, existsRegular(_)).Times(1).WillOnce(Return(true));
-    EXPECT_CALL(*libdb_mock, db_create(_, _, _)).Times(1).WillOnce(DoAll(SetArgPointee<0>(&db), Return(0)));
-    EXPECT_CALL(*libdb_mock, set_lorder(_, _)).Times(1).WillOnce(Return(0));
-    EXPECT_CALL(*libdb_mock, open(_, _, _, _, _, _, _)).Times(1).WillOnce(Return(0));
-    EXPECT_CALL(*libdb_mock, cursor(_, _, _, _)).Times(1).WillOnce(DoAll(SetArgPointee<2>(&cursor), Return(0)));
-
-    // Emulate data stored in database
-
-    std::string name { "Wazuh" };
-    std::string version { "4.4" };
-    std::string release { "1" };
-    int epoch { 123 };
-    std::string summary { "The Open Source Security Platform" };
-    int itime { 5 };
-    int size { 321 };
-    std::string vendor { "The Wazuh Team" };
-    std::string group { "test" };
-    std::string source { "github" };
-    std::string arch { "amd64" };
-
-    const auto total_fields {11};
-    const auto total_fields_len
-    {
-        (name.length() + version.length() + release.length() + summary.length() + vendor.length() + group.length() + source.length() + arch.length() + 9) +
-        (sizeof(epoch) + sizeof(itime) + sizeof(size))
-    };
-
-    const auto total_len {FIRST_ENTRY_OFFSET + ENTRY_SIZE* total_fields + total_fields_len + 1};
-
-    DBT data {}, key {};
-    char bytes[total_len] {};
-    int bytes_count {};
-
-    char* cp;
-    int* ip;
-
-    data.data = bytes;
-    data.size = total_len;
-
-    cp = bytes;
-
-    auto entry
-    {
-        [&cp, &bytes_count](int tag, int type, unsigned int len)
-        {
-            // Name
-            int32_t* tmp = reinterpret_cast<int32_t*>(cp);
-            *tmp = __builtin_bswap32(tag);
-            cp += sizeof(int32_t);
-            // type
-            tmp = reinterpret_cast<int32_t*>(cp);
-            *tmp = __builtin_bswap32(type);
-            cp += sizeof(int32_t);
-            //offset
-            tmp = reinterpret_cast<int32_t*>(cp);
-            *tmp = __builtin_bswap32(bytes_count);
-            bytes_count += len;
-            cp += sizeof(int32_t);
-            // unused data
-            cp += sizeof(int32_t);
-        }
-    };
-
-
-    auto content_string
-    {
-        [&cp](std::string value)
-        {
-            strcpy(cp, value.c_str());
-            cp += value.length() + 1;
-        }
-    };
-    auto content_int
-    {
-        [&cp](int value)
-        {
-            int32_t* tmp = reinterpret_cast<int32_t*>(cp);
-            *tmp = __builtin_bswap32(value);
-            cp += sizeof(int);
-        }
-    };
-
-
-    {
-        // Header
-        ip = reinterpret_cast<int32_t*>(cp);
-        *ip = __builtin_bswap32(total_fields);
-        cp += sizeof(int);
-        ip = reinterpret_cast<int32_t*>(cp);
-        *ip = __builtin_bswap32(total_fields_len);
-        cp += sizeof(int);
-    }
-
-    entry(TAG_NAME, STRING_TYPE, name.length() + 1);
-    entry(TAG_VERSION, STRING_TYPE, version.length() + 1);
-    entry(TAG_RELEASE, STRING_TYPE, release.length() + 1);
-    entry(TAG_EPOCH, INT32_TYPE, sizeof(epoch));
-    entry(TAG_SUMMARY, STRING_TYPE, summary.length() + 1);
-    entry(TAG_ITIME, INT32_TYPE, sizeof(itime));
-    entry(TAG_SIZE, INT32_TYPE, sizeof(size));
-    entry(TAG_VENDOR, STRING_TYPE, vendor.length() + 1);
-    entry(TAG_GROUP, STRING_TYPE, group.length() + 1);
-    entry(TAG_SOURCE, STRING_TYPE, source.length() + 1);
-    entry(TAG_ARCH, STRING_TYPE, arch.length() + 1);
-
-    content_string(name);
-    content_string(version);
-    content_string(release);
-    content_int(epoch);
-    content_string(summary);
-    content_int(itime);
-    content_int(size);
-    content_string(vendor);
-    content_string(group);
-    content_string(source);
-    content_string(arch);
-
-
-    EXPECT_CALL(*libdb_mock, c_get(_, _, _, _)).Times(3)
-    .WillOnce(DoAll(SetArgPointee<1>(key), SetArgPointee<2>(data), Return(0)))
-    .WillOnce(DoAll(SetArgPointee<1>(key), SetArgPointee<2>(data), Return(0)))
-    .WillOnce(Return(1));
-    EXPECT_CALL(*libdb_mock, c_close(_)).Times(1).WillOnce(Return(0));
-    EXPECT_CALL(*libdb_mock, close(_, _)).Times(1).WillOnce(Return(0));
-
-
-    EXPECT_CALL(wrapper, callbackMock(expectedPackage1)).Times(1);
-
-    getRpmInfo([&wrapper](nlohmann::json & packageInfo)
-    {
-        wrapper.callbackMock(packageInfo);
-    });
-
-}
 
 TEST(SysInfoPackageLinuxParserRPM_test, rpmFromLibRPM)
 {
@@ -403,7 +269,7 @@ TEST(SysInfoPackageLinuxParserRPM_test, rpmFromLibRPM)
     rpmdbMatchIterator mi = (rpmdbMatchIterator) 0x123;
     Header header = (Header) 0x123;
 
-    EXPECT_CALL(*utils_mock, existsRegular(_)).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(true));
     EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(0));
     EXPECT_CALL(*rpm_mock, rpmtsCreate()).Times(1).WillOnce(Return(ts));
 
@@ -411,7 +277,7 @@ TEST(SysInfoPackageLinuxParserRPM_test, rpmFromLibRPM)
     EXPECT_CALL(*rpm_mock, rpmtsOpenDB(_, _)).Times(1).WillOnce(Return(0));
     EXPECT_CALL(*rpm_mock, rpmtsRun(_, _, _)).Times(1).WillOnce(Return(0));
     EXPECT_CALL(*rpm_mock, rpmtdNew()).Times(1).WillOnce(Return(td));
-    EXPECT_CALL(*rpm_mock, rpmtsInitIterator(_, _, _, _)).Times(1).WillOnce(Return(mi));
+    EXPECT_CALL(*rpm_mock, rpmtsInitIterator(_, RPMTAG_NAME, _, _)).Times(1).WillOnce(Return(mi));
     EXPECT_CALL(*rpm_mock, rpmdbNextIterator(_)).WillOnce(Return(header)).WillOnce(Return(nullptr));
     EXPECT_CALL(*rpm_mock, rpmtsCloseDB(_)).Times(1).WillOnce(Return(0));
     EXPECT_CALL(*rpm_mock, rpmtsFree(_)).Times(1).WillOnce(Return(nullptr));
@@ -421,6 +287,8 @@ TEST(SysInfoPackageLinuxParserRPM_test, rpmFromLibRPM)
     EXPECT_CALL(*rpm_mock, rpmFreeMacros());
 
     EXPECT_CALL(*rpm_mock, headerGet(_, _, _, _)).Times(AnyNumber()).WillRepeatedly(Return(1));
+    // An NDB system keeps reporting the long description, not the summary.
+    EXPECT_CALL(*rpm_mock, headerGet(_, RPMTAG_DESCRIPTION, _, _)).Times(1).WillOnce(Return(1));
 
     EXPECT_CALL(*rpm_mock, rpmtdGetString(_)) \
     .WillOnce(Return("1")) \
@@ -461,115 +329,8 @@ TEST(SysInfoPackageLinuxParserRPM_test, rpmFallbackFromLibRPM)
     gs_utils_mock = utils_mock.get();
     gs_rpm_mock = rpm_mock.get();
 
-    EXPECT_CALL(*utils_mock, existsRegular(_)).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(true));
     EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(1));
-    EXPECT_CALL(*utils_mock, exec(_, _)).Times(1).WillOnce(Return("1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t\n11\t12\t13\t14\t15\t16\t17\t18\t19\t20\t\n"));
-    EXPECT_CALL(wrapper, callbackMock(expectedPackage1)).Times(1);
-    EXPECT_CALL(wrapper, callbackMock(expectedPackage2)).Times(1);
-
-    getRpmInfo([&wrapper](nlohmann::json & data)
-    {
-        wrapper.callbackMock(data);
-    });
-
-}
-
-TEST(SysInfoPackageLinuxParserRPM_test, rpmFallbackFromBerkleyDBConfigError)
-{
-    CallbackMock wrapper;
-
-    auto expectedPackage1 =
-        R"({"name":"1","architecture":"2","description":"3","size":4,"version_":"5:7-6","vendor":"8","installed":"1970-01-01T00:00:09.000Z","category":"10","type":"rpm","path":" ","priority":" ","source":" "})"_json;
-    auto expectedPackage2 =
-        R"({"name":"11","architecture":"12","description":"13","size":14,"version_":"15:17-16","vendor":"18","installed":"1970-01-01T00:00:19.000Z","category":"20","type":"rpm","path":" ","priority":" ","source":" "})"_json;
-
-    auto utils_mock { std::make_unique<UtilsMock>() };
-    auto libdb_mock { std::make_unique<LibDBMock>() };
-
-    gs_utils_mock = utils_mock.get();
-    gs_libdb_mock = libdb_mock.get();
-
-    EXPECT_CALL(*utils_mock, existsRegular(_)).Times(1).WillOnce(Return(true));
-    EXPECT_CALL(*libdb_mock, db_create(_, _, _)).Times(1).WillOnce(Return(1));
-    EXPECT_CALL(*libdb_mock, db_strerror(_)).Times(1).WillOnce(Return(const_cast<char*>("test")));
-    EXPECT_CALL(*utils_mock, exec(_, _)).Times(1).WillOnce(Return("1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t\n11\t12\t13\t14\t15\t16\t17\t18\t19\t20\t\n"));
-    EXPECT_CALL(wrapper, callbackMock(expectedPackage1)).Times(1);
-    EXPECT_CALL(wrapper, callbackMock(expectedPackage2)).Times(1);
-
-    getRpmInfo([&wrapper](nlohmann::json & data)
-    {
-        wrapper.callbackMock(data);
-    });
-
-}
-
-TEST(SysInfoPackageLinuxParserRPM_test, rpmFallbackFromBerkleyDBOpenError)
-{
-    CallbackMock wrapper;
-
-    auto expectedPackage1 =
-        R"({"name":"1","architecture":"2","description":"3","size":4,"version_":"5:7-6","vendor":"8","installed":"1970-01-01T00:00:09.000Z","category":"10","type":"rpm","path":" ","priority":" ","source":" "})"_json;
-    auto expectedPackage2 =
-        R"({"name":"11","architecture":"12","description":"13","size":14,"version_":"15:17-16","vendor":"18","installed":"1970-01-01T00:00:19.000Z","category":"20","type":"rpm","path":" ","priority":" ","source":" "})"_json;
-
-    auto utils_mock { std::make_unique<UtilsMock>() };
-    auto libdb_mock { std::make_unique<LibDBMock>() };
-
-    gs_utils_mock = utils_mock.get();
-    gs_libdb_mock = libdb_mock.get();
-
-    DB db {};
-
-    db.set_lorder = db_set_lorder;
-    db.open = db_open;
-    db.close = db_close;
-
-    EXPECT_CALL(*utils_mock, existsRegular(_)).Times(1).WillOnce(Return(true));
-    EXPECT_CALL(*libdb_mock, db_create(_, _, _)).Times(1).WillOnce(DoAll(SetArgPointee<0>(&db), Return(0)));
-    EXPECT_CALL(*libdb_mock, set_lorder(_, _)).Times(1).WillOnce(Return(0));
-    EXPECT_CALL(*libdb_mock, open(_, _, _, _, _, _, _)).Times(1).WillOnce(Return(1));
-    EXPECT_CALL(*libdb_mock, db_strerror(_)).Times(1).WillOnce(Return(const_cast<char*>("test")));
-    EXPECT_CALL(*libdb_mock, close(_, _)).Times(1).WillOnce(Return(0));
-    EXPECT_CALL(*utils_mock, exec(_, _)).Times(1).WillOnce(Return("1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t\n11\t12\t13\t14\t15\t16\t17\t18\t19\t20\t\n"));
-    EXPECT_CALL(wrapper, callbackMock(expectedPackage1)).Times(1);
-    EXPECT_CALL(wrapper, callbackMock(expectedPackage2)).Times(1);
-
-    getRpmInfo([&wrapper](nlohmann::json & data)
-    {
-        wrapper.callbackMock(data);
-    });
-
-}
-
-TEST(SysInfoPackageLinuxParserRPM_test, rpmFallbackFromBerkleyDBCursorError)
-{
-    CallbackMock wrapper;
-
-    auto expectedPackage1 =
-        R"({"name":"1","architecture":"2","description":"3","size":4,"version_":"5:7-6","vendor":"8","installed":"1970-01-01T00:00:09.000Z","category":"10","type":"rpm","path":" ","priority":" ","source":" "})"_json;
-    auto expectedPackage2 =
-        R"({"name":"11","architecture":"12","description":"13","size":14,"version_":"15:17-16","vendor":"18","installed":"1970-01-01T00:00:19.000Z","category":"20","type":"rpm","path":" ","priority":" ","source":" "})"_json;
-
-    auto utils_mock { std::make_unique<UtilsMock>() };
-    auto libdb_mock { std::make_unique<LibDBMock>() };
-
-    gs_utils_mock = utils_mock.get();
-    gs_libdb_mock = libdb_mock.get();
-
-    DB db {};
-
-    db.set_lorder = db_set_lorder;
-    db.open = db_open;
-    db.close = db_close;
-    db.cursor = db_cursor;
-
-    EXPECT_CALL(*utils_mock, existsRegular(_)).Times(1).WillOnce(Return(true));
-    EXPECT_CALL(*libdb_mock, db_create(_, _, _)).Times(1).WillOnce(DoAll(SetArgPointee<0>(&db), Return(0)));
-    EXPECT_CALL(*libdb_mock, set_lorder(_, _)).Times(1).WillOnce(Return(0));
-    EXPECT_CALL(*libdb_mock, open(_, _, _, _, _, _, _)).Times(1).WillOnce(Return(0));
-    EXPECT_CALL(*libdb_mock, cursor(_, _, _, _)).Times(1).WillOnce(Return(1));
-    EXPECT_CALL(*libdb_mock, db_strerror(_)).Times(1).WillOnce(Return(const_cast<char*>("test")));
-    EXPECT_CALL(*libdb_mock, close(_, _)).Times(1).WillOnce(Return(0));
     EXPECT_CALL(*utils_mock, exec(_, _)).Times(1).WillOnce(Return("1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t\n11\t12\t13\t14\t15\t16\t17\t18\t19\t20\t\n"));
     EXPECT_CALL(wrapper, callbackMock(expectedPackage1)).Times(1);
     EXPECT_CALL(wrapper, callbackMock(expectedPackage2)).Times(1);
@@ -591,7 +352,7 @@ TEST(SysInfoPackageLinuxParserRPM_test, emptyRpmFallback)
     gs_utils_mock = utils_mock.get();
     gs_rpm_mock = rpm_mock.get();
 
-    EXPECT_CALL(*utils_mock, existsRegular(_)).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(true));
     EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(1));
     EXPECT_CALL(*utils_mock, exec(_, _)).Times(1).WillOnce(Return(""));
     EXPECT_CALL(wrapper, callbackMock(_)).Times(0);
@@ -608,12 +369,11 @@ TEST(SysInfoPackageLinuxParserRPM_test, invalidPackageParsingRpmFallback)
 
     auto utils_mock { std::make_unique<UtilsMock>() };
     auto rpm_mock { std::make_unique<RpmLibMock>() };
-    auto libdb_mock { std::make_unique<LibDBMock>() };
 
     gs_utils_mock = utils_mock.get();
     gs_rpm_mock = rpm_mock.get();
 
-    EXPECT_CALL(*utils_mock, existsRegular(_)).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(true));
     EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(1));
     EXPECT_CALL(*utils_mock, exec(_, _)).Times(1).WillOnce(Return("this is not a valid rpm -qa output"));
     EXPECT_CALL(wrapper, callbackMock(_)).Times(0);
@@ -622,4 +382,264 @@ TEST(SysInfoPackageLinuxParserRPM_test, invalidPackageParsingRpmFallback)
     {
         wrapper.callbackMock(data);
     });
+}
+
+// Without Packages.db (Berkeley DB and SQLite systems) the packages come from RpmDbRowReader: librpm walks the
+// primary database and the summary is the description, as with the reader it replaces and with `rpm -qa`.
+TEST(SysInfoPackageLinuxParserRPM_test, rpmFromRowReaderWithoutNdbDatabase)
+{
+    CallbackMock wrapper;
+
+    auto expectedPackage1 =
+        R"({"name":"1","architecture":"2","description":"3","size":4,"version_":"5:7-6","vendor":"8","installed":"1970-01-01T00:00:09.000Z","category":"10","type":"rpm","path":" ","priority":" ","source":" "})"_json;
+
+    auto utils_mock { std::make_unique<UtilsMock>() };
+    auto rpm_mock { std::make_unique<RpmLibMock>() };
+
+    gs_utils_mock = utils_mock.get();
+    gs_rpm_mock = rpm_mock.get();
+
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(BERKELEY_DATABASE))).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*utils_mock, exec(_, _)).Times(0);
+    expectRowReaderSession(*rpm_mock);
+    EXPECT_CALL(*rpm_mock, rpmdbNextIterator(ITERATOR)).WillOnce(Return(HEADER)).WillOnce(Return(nullptr));
+
+    EXPECT_CALL(*rpm_mock, headerGet(HEADER, _, TD, HEADERGET_DEFAULT)).Times(10).WillRepeatedly(Return(1));
+    EXPECT_CALL(*rpm_mock, headerGet(_, RPMTAG_DESCRIPTION, _, _)).Times(0);
+    EXPECT_CALL(*rpm_mock, rpmtdFreeData(TD)).Times(10);
+    EXPECT_CALL(*rpm_mock, rpmtdGetString(TD)) \
+    .WillOnce(Return("1")) \
+    .WillOnce(Return("2")) \
+    .WillOnce(Return("3")) \
+    .WillOnce(Return("6")) \
+    .WillOnce(Return("7")) \
+    .WillOnce(Return("8")) \
+    .WillOnce(Return("10"));
+    EXPECT_CALL(*rpm_mock, rpmtdGetNumber(TD)).WillOnce(Return(4)).WillOnce(Return(5)).WillOnce(Return(9));
+
+    EXPECT_CALL(wrapper, callbackMock(expectedPackage1)).Times(1);
+
+    getRpmInfo([&wrapper](nlohmann::json & data)
+    {
+        wrapper.callbackMock(data);
+    });
+}
+
+// The database cannot be opened (damaged, unknown format): the packages come from `rpm -qa`.
+TEST(SysInfoPackageLinuxParserRPM_test, rpmFallbackFromRowReaderOpenError)
+{
+    CallbackMock wrapper;
+
+    auto expectedPackage1 =
+        R"({"name":"1","architecture":"2","description":"3","size":4,"version_":"5:7-6","vendor":"8","installed":"1970-01-01T00:00:09.000Z","category":"10","type":"rpm","path":" ","priority":" ","source":" "})"_json;
+    auto expectedPackage2 =
+        R"({"name":"11","architecture":"12","description":"13","size":14,"version_":"15:17-16","vendor":"18","installed":"1970-01-01T00:00:19.000Z","category":"20","type":"rpm","path":" ","priority":" ","source":" "})"_json;
+
+    auto utils_mock { std::make_unique<UtilsMock>() };
+    auto rpm_mock { std::make_unique<RpmLibMock>() };
+
+    gs_utils_mock = utils_mock.get();
+    gs_rpm_mock = rpm_mock.get();
+
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(BERKELEY_DATABASE))).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmtsCreate()).Times(1).WillOnce(Return(TS));
+    EXPECT_CALL(*rpm_mock, rpmtsOpenDB(TS, O_RDONLY)).Times(1).WillOnce(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmtsInitIterator(_, _, _, _)).Times(0);
+    EXPECT_CALL(*rpm_mock, rpmtsFree(TS)).Times(1).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, rpmFreeMacros()).Times(1);
+    EXPECT_CALL(*rpm_mock, rpmFreeRpmrc()).Times(1);
+    EXPECT_CALL(*utils_mock, exec(StrEq(RPM_QUERY), _)).Times(1).WillOnce(Return("1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t\n11\t12\t13\t14\t15\t16\t17\t18\t19\t20\t\n"));
+    EXPECT_CALL(wrapper, callbackMock(expectedPackage1)).Times(1);
+    EXPECT_CALL(wrapper, callbackMock(expectedPackage2)).Times(1);
+
+    getRpmInfo([&wrapper](nlohmann::json & data)
+    {
+        wrapper.callbackMock(data);
+    });
+}
+
+// The database opens but cannot be walked: the packages come from `rpm -qa`.
+TEST(SysInfoPackageLinuxParserRPM_test, rpmFallbackFromRowReaderIteratorError)
+{
+    CallbackMock wrapper;
+
+    auto expectedPackage1 =
+        R"({"name":"1","architecture":"2","description":"3","size":4,"version_":"5:7-6","vendor":"8","installed":"1970-01-01T00:00:09.000Z","category":"10","type":"rpm","path":" ","priority":" ","source":" "})"_json;
+
+    auto utils_mock { std::make_unique<UtilsMock>() };
+    auto rpm_mock { std::make_unique<RpmLibMock>() };
+
+    gs_utils_mock = utils_mock.get();
+    gs_rpm_mock = rpm_mock.get();
+
+    // Neither file: a SQLite system.
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(BERKELEY_DATABASE))).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmtsCreate()).Times(1).WillOnce(Return(TS));
+    EXPECT_CALL(*rpm_mock, rpmtsOpenDB(TS, O_RDONLY)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmtdNew()).Times(1).WillOnce(Return(TD));
+    EXPECT_CALL(*rpm_mock, rpmtsInitIterator(TS, RPMDBI_PACKAGES, nullptr, 0)).Times(1).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, rpmtdFree(TD)).Times(1).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, rpmtsCloseDB(TS)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmtsFree(TS)).Times(1).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, rpmFreeMacros()).Times(1);
+    EXPECT_CALL(*rpm_mock, rpmFreeRpmrc()).Times(1);
+    EXPECT_CALL(*utils_mock, exec(StrEq(RPM_QUERY), _)).Times(1).WillOnce(Return("1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t\n"));
+    EXPECT_CALL(wrapper, callbackMock(expectedPackage1)).Times(1);
+
+    getRpmInfo([&wrapper](nlohmann::json & data)
+    {
+        wrapper.callbackMock(data);
+    });
+}
+
+// Python files owned by an RPM, Berkeley DB system: only packages named python* or platform-python*.
+TEST(SysInfoPackageLinuxParserRPM_test, pythonPackagesFromRowReaderBerkeleyNameRule)
+{
+    const PythonMetadataDir dir;
+    const auto eggInfo { dir.eggInfo() };
+    const auto distInfo { dir.distInfo() };
+
+    auto utils_mock { std::make_unique<UtilsMock>() };
+    auto rpm_mock { std::make_unique<RpmLibMock>() };
+
+    gs_utils_mock = utils_mock.get();
+    gs_rpm_mock = rpm_mock.get();
+
+    const auto otherHeader = reinterpret_cast<Header>(0xFD);
+
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(BERKELEY_DATABASE))).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*utils_mock, exec(_, _)).Times(0);
+    expectRowReaderSession(*rpm_mock);
+    EXPECT_CALL(*rpm_mock, rpmdbNextIterator(ITERATOR)).WillOnce(Return(HEADER)).WillOnce(Return(otherHeader)).WillOnce(Return(nullptr));
+
+    // First package: platform-python-setuptools, with both metadata files. Second: libpython-foo, whose
+    // name does not start with "python", so its files are not even asked for.
+    EXPECT_CALL(*rpm_mock, headerGet(_, RPMTAG_NAME, TD, HEADERGET_DEFAULT)).Times(2).WillRepeatedly(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmtdGetString(TD)).WillOnce(Return("platform-python-setuptools")).WillOnce(Return("libpython-foo"));
+    EXPECT_CALL(*rpm_mock, headerGet(HEADER, RPMTAG_FILENAMES, TD, HEADERGET_EXT)).Times(1).WillOnce(Return(1));
+    EXPECT_CALL(*rpm_mock, headerGet(otherHeader, RPMTAG_FILENAMES, _, _)).Times(0);
+    EXPECT_CALL(*rpm_mock, rpmtdNextString(TD)) \
+    .WillOnce(Return(eggInfo.c_str())) \
+    .WillOnce(Return("/usr/lib/python3.6/site-packages/setuptools/__init__.py")) \
+    .WillOnce(Return(distInfo.c_str())) \
+    .WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, rpmtdFreeData(TD)).Times(3);
+
+    std::unordered_set<std::string> pythonPackages;
+    getRpmPythonPackages(pythonPackages);
+
+    EXPECT_THAT(pythonPackages, UnorderedElementsAre(eggInfo, distInfo + "/METADATA"));
+}
+
+// Python files owned by an RPM, SQLite system: "python" anywhere in name-version-release.architecture, as
+// the `rpm -qa | grep python` query this path replaces.
+TEST(SysInfoPackageLinuxParserRPM_test, pythonPackagesFromRowReaderQueryNameRule)
+{
+    const PythonMetadataDir dir;
+    const auto eggInfo { dir.eggInfo() };
+
+    auto utils_mock { std::make_unique<UtilsMock>() };
+    auto rpm_mock { std::make_unique<RpmLibMock>() };
+
+    gs_utils_mock = utils_mock.get();
+    gs_rpm_mock = rpm_mock.get();
+
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(BERKELEY_DATABASE))).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, exec(_, _)).Times(0);
+    expectRowReaderSession(*rpm_mock);
+    EXPECT_CALL(*rpm_mock, rpmdbNextIterator(ITERATOR)).WillOnce(Return(HEADER)).WillOnce(Return(nullptr));
+
+    EXPECT_CALL(*rpm_mock, headerGet(HEADER, _, TD, HEADERGET_DEFAULT)).Times(4).WillRepeatedly(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmtdGetString(TD)) \
+    .WillOnce(Return("libpython-foo")) \
+    .WillOnce(Return("1.0")) \
+    .WillOnce(Return("1.el9")) \
+    .WillOnce(Return("x86_64"));
+    EXPECT_CALL(*rpm_mock, headerGet(HEADER, RPMTAG_FILENAMES, TD, HEADERGET_EXT)).Times(1).WillOnce(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmtdNextString(TD)).WillOnce(Return(eggInfo.c_str())).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, rpmtdFreeData(TD)).Times(5);
+
+    std::unordered_set<std::string> pythonPackages;
+    getRpmPythonPackages(pythonPackages);
+
+    EXPECT_THAT(pythonPackages, UnorderedElementsAre(eggInfo));
+}
+
+// The database cannot be read: the Python files come from the `rpm -qa | grep python | xargs rpm -ql` query.
+TEST(SysInfoPackageLinuxParserRPM_test, pythonPackagesFallbackFromRowReader)
+{
+    const PythonMetadataDir dir;
+    const auto eggInfo { dir.eggInfo() };
+    const auto distInfo { dir.distInfo() };
+
+    auto utils_mock { std::make_unique<UtilsMock>() };
+    auto rpm_mock { std::make_unique<RpmLibMock>() };
+
+    gs_utils_mock = utils_mock.get();
+    gs_rpm_mock = rpm_mock.get();
+
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(false));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(BERKELEY_DATABASE))).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmtsCreate()).Times(0);
+    EXPECT_CALL(*utils_mock, exec(StrEq(RPM_PYTHON_QUERY), _)).Times(1).WillOnce(Return(eggInfo + "\n" + distInfo + "\n"));
+
+    std::unordered_set<std::string> pythonPackages;
+    getRpmPythonPackages(pythonPackages);
+
+    EXPECT_THAT(pythonPackages, UnorderedElementsAre(eggInfo, distInfo + "/METADATA"));
+}
+
+// With Packages.db (NDB) the Python files keep coming from RpmPackageManager and its file iterator.
+TEST(SysInfoPackageLinuxParserRPM_test, pythonPackagesFromLibRPMWithNdbDatabase)
+{
+    const PythonMetadataDir dir;
+    const auto eggInfo { dir.eggInfo() };
+
+    auto utils_mock { std::make_unique<UtilsMock>() };
+    auto rpm_mock { std::make_unique<RpmLibMock>() };
+
+    gs_utils_mock = utils_mock.get();
+    gs_rpm_mock = rpm_mock.get();
+
+    const auto fi = reinterpret_cast<rpmfi>(0x77);
+
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(BERKELEY_DATABASE))).Times(0);
+    EXPECT_CALL(*utils_mock, exec(_, _)).Times(0);
+    EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmtsCreate()).Times(1).WillOnce(Return(TS));
+    EXPECT_CALL(*rpm_mock, rpmtsOpenDB(TS, O_RDONLY)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmtsSetVSFlags(TS, RPMVSF_MASK_NOSIGNATURES)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmtsRun(TS, _, _)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmtdNew()).Times(1).WillOnce(Return(TD));
+    EXPECT_CALL(*rpm_mock, rpmtsInitIterator(TS, RPMTAG_NAME, _, _)).Times(1).WillOnce(Return(ITERATOR));
+    EXPECT_CALL(*rpm_mock, rpmdbNextIterator(ITERATOR)).WillOnce(Return(HEADER)).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, headerGet(HEADER, _, TD, HEADERGET_DEFAULT)).Times(AnyNumber()).WillRepeatedly(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmtdGetString(TD)).Times(AnyNumber()).WillRepeatedly(Return("python3-foo"));
+    EXPECT_CALL(*rpm_mock, rpmtdGetNumber(TD)).Times(AnyNumber()).WillRepeatedly(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmfiNew(TS, HEADER, RPMTAG_BASENAMES, _)).Times(1).WillOnce(Return(fi));
+    EXPECT_CALL(*rpm_mock, rpmfiFC(fi)).Times(1).WillOnce(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmfiNext(fi)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmfiFN(fi)).Times(1).WillOnce(Return(eggInfo.c_str()));
+    EXPECT_CALL(*rpm_mock, rpmfiFree(fi)).Times(1).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, headerGet(_, RPMTAG_FILENAMES, _, _)).Times(0);
+    EXPECT_CALL(*rpm_mock, rpmtsCloseDB(TS)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmtsFree(TS)).Times(1).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, rpmtdFree(TD)).Times(1).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, rpmdbFreeIterator(ITERATOR)).Times(1).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, rpmFreeMacros()).Times(1);
+    EXPECT_CALL(*rpm_mock, rpmFreeRpmrc()).Times(1);
+
+    std::unordered_set<std::string> pythonPackages;
+    getRpmPythonPackages(pythonPackages);
+
+    EXPECT_THAT(pythonPackages, UnorderedElementsAre(eggInfo));
 }
