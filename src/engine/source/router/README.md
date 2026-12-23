@@ -128,8 +128,8 @@ class IOrchestratorAPI : public IRouterAPI, public ITesterAPI {};
 | `deleteTestEntry(name)` | Remove a test session |
 | `getTestEntry(name)` / `getTestEntries()` | Query test session metadata |
 | `reloadTestEntry(name)` | Rebuild the test environment |
-| `renameTestEntry(from, to)` | Rename a test session |
-| `replaceTestEntry(from, to)` | Atomically replace session `to` with `from`; returns the replaced entry, if any |
+| `renameTestEntry(from, to)` | Rename a test session; `to` must be a valid entry name |
+| `replaceTestEntry(from, to)` | Atomically replace session `to` with `from`; returns the replaced entry, if any. `to` must be a valid entry name |
 | `extractTestEntry(name)` | Atomically remove a test session and return it, if it existed |
 | `ingestTest(event, options)` | Process a test event (async via future) |
 | `ingestTest(event, options, callback)` | Process a test event (callback-based) |
@@ -144,6 +144,7 @@ class IOrchestratorAPI : public IRouterAPI, public ITesterAPI {};
 - **`prod::Entry`**: Runtime state — adds sync status, state, lastUpdate, hash
 - **`test::EntryPost`**: Creation parameters — name, namespace, lifetime, optional description
 - **`test::Entry`**: Runtime state — adds sync status, state, lastUse, hash
+- **Entry names**: a route or a session is named with 1 to 255 letters, digits, `_` and `-` (`validateEntryName`, `MAX_ENTRY_NAME_LENGTH`). Both `EntryPost::validate()` apply the rule, so `postEntry` and `postTestEntry` refuse any other name, and `renameTestEntry` / `replaceTestEntry` apply it to the destination name. Entries restored from the store at start-up are not checked: one saved under another name keeps loading and is still found by its exact name.
 - **`test::Options`**: Test configuration — environment name, trace level (`NONE`/`ASSET_ONLY`/`ALL`; assets cannot be set with `NONE`), asset filter set
 - **`test::Output`**: Test result — processed event + per-asset trace data
 

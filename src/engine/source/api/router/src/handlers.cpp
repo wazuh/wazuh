@@ -137,17 +137,15 @@ adapter::RouteHandler routeDelete(const std::shared_ptr<::router::IRouterAPI>& r
 
         auto [router, protoReq] = adapter::getRes(result);
 
-        // Validate the params request
-        auto name = tryGetProperty<ResponseType, base::Name>(
-            true, [&protoReq]() { return base::Name(protoReq.name()); }, "name", "name");
-        if (adapter::isError(name))
+        // The entry is looked up by the name exactly as sent
+        if (protoReq.name().empty())
         {
-            res = adapter::getErrorResp(name);
+            res = adapter::userErrorResponse<ResponseType>("Invalid name: Name cannot be empty");
             return;
         }
 
         // Delete the route
-        auto error = router->deleteEntry(adapter::getRes(name));
+        auto error = router->deleteEntry(protoReq.name());
         if (base::isError(error))
         {
             res = adapter::userErrorResponse<ResponseType>(error.value().message);
@@ -209,17 +207,15 @@ adapter::RouteHandler routeReload(const std::shared_ptr<::router::IRouterAPI>& r
 
         auto [router, protoReq] = adapter::getRes(result);
 
-        // Validate the params request
-        auto name = tryGetProperty<ResponseType, base::Name>(
-            true, [&protoReq]() { return base::Name(protoReq.name()); }, "name", "name");
-        if (adapter::isError(name))
+        // The entry is looked up by the name exactly as sent
+        if (protoReq.name().empty())
         {
-            res = adapter::getErrorResp(name);
+            res = adapter::userErrorResponse<ResponseType>("Invalid name: Name cannot be empty");
             return;
         }
 
         // Execute the command
-        const auto& getResult = router->reloadEntry(adapter::getRes(name));
+        const auto& getResult = router->reloadEntry(protoReq.name());
         if (base::isError(getResult))
         {
             res = adapter::userErrorResponse<ResponseType>(base::getError(getResult).message);
@@ -248,17 +244,15 @@ adapter::RouteHandler routePatchPriority(const std::shared_ptr<::router::IRouter
 
         auto [router, protoReq] = adapter::getRes(result);
 
-        // Validate the params request
-        auto name = tryGetProperty<ResponseType, base::Name>(
-            true, [&protoReq]() { return base::Name(protoReq.name()); }, "name", "name");
-        if (adapter::isError(name))
+        // The entry is looked up by the name exactly as sent
+        if (protoReq.name().empty())
         {
-            res = adapter::getErrorResp(name);
+            res = adapter::userErrorResponse<ResponseType>("Invalid name: Name cannot be empty");
             return;
         }
 
         // Execute the command
-        const auto& error = router->changeEntryPriority(adapter::getRes(name), protoReq.priority());
+        const auto& error = router->changeEntryPriority(protoReq.name(), protoReq.priority());
         if (base::isError(error))
         {
             res = adapter::userErrorResponse<ResponseType>(base::getError(error).message);
