@@ -6,6 +6,8 @@ set(ENABLE_NLS 0)
 set(ENABLE_OPENMP 0)
 set(ENABLE_PLUGINS 0)
 set(ENABLE_NDB 1)
+set(ENABLE_SQLITE 1)
+set(ENABLE_BDB_RO 1)
 set(ENABLE_ASAN 0)
 
 # Set basic function availability
@@ -37,7 +39,7 @@ configure_file(config.h.in config.h)
 # Generate tagtbl.inc using the shell script
 add_custom_command(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/tagtbl.inc
-    COMMAND /bin/sh ${CMAKE_CURRENT_SOURCE_DIR}/lib/gentagtbl.sh ${CMAKE_CURRENT_SOURCE_DIR}/include/rpm/rpmtag.h > ${CMAKE_CURRENT_BINARY_DIR}/tagtbl.inc
+    COMMAND ${CMAKE_COMMAND} -E env AWK=awk /bin/sh ${CMAKE_CURRENT_SOURCE_DIR}/lib/gentagtbl.sh ${CMAKE_CURRENT_SOURCE_DIR}/include/rpm/rpmtag.h > ${CMAKE_CURRENT_BINARY_DIR}/tagtbl.inc
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/include/rpm/rpmtag.h ${CMAKE_CURRENT_SOURCE_DIR}/lib/gentagtbl.sh
     COMMENT "Generating tagtbl.inc"
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
