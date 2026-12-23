@@ -851,9 +851,8 @@ migrated fleet:
 - **Identity.** The upgraded agent keeps `client.keys` and `ossec.conf`, reads the manager address
   from the legacy `<client>` block and connects over HTTPS on `1517` with the same id and key. No
   enrollment happens.
-- **Unattended package upgrades.** On a Debian-based host where `/etc/init.d/wazuh-agent` was edited
-  locally, `dpkg -i` asks about that conffile and blocks without a terminal; pass `--force-confold`
-  in automation, which changes nothing where there is no such edit. Do not
+- **Unattended package upgrades.** The 5.0 Debian package does not ship `/etc/init.d/wazuh-agent`
+  as a conffile, so `dpkg -i` does not stop at a conffile prompt for it. Do not
   restart the agent while the package is half installed: until the postinst runs, the
   configuration and keys on disk are the package placeholders.
 - **State rebuild.** Within minutes of connecting over HTTPS the agent's inventory, FIM, SCA and

@@ -289,6 +289,10 @@ case "$1" in
         rm -rf ${SCRIPTS_DIR}
     fi
 
+    # The flags were for this run: a directory kept for a copy that could not be restored must not
+    # restart the agent or regenerate ossec.conf in the next upgrade (prerm keeps it then).
+    rm -f ${WAZUH_TMP_DIR}/wazuh.restart ${WAZUH_TMP_DIR}/create_conf
+
     # Delete tmp directory, unless it holds the copy of something that could not be restored
     if [ -d ${WAZUH_TMP_DIR} ] && [ -z "${RESTORE_FAILED}" ]; then
         rm -rf ${WAZUH_TMP_DIR}

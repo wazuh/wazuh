@@ -62,6 +62,8 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#40246](https://github.com/wazuh/wazuh/issues/40246) | Fixed running `dpkg -i` again after an interrupted Debian agent upgrade leaving the agent without its key and configuration. |
+| [#40246](https://github.com/wazuh/wazuh/issues/40246) | Fixed running `dpkg -i` again after an interrupted Debian agent install leaving the package template in `ossec.conf` instead of the generated configuration. |
 | [#39179](https://github.com/wazuh/wazuh/issues/39179) | Reported a network interface type on macOS for tunnel and virtual interfaces (gif, stf, utun, VLAN, bridge, cellular) instead of leaving them blank. |
 | [#39169](https://github.com/wazuh/wazuh/issues/39169) | Reported per-process CPU time (`utime`, `stime`) and process state on macOS instead of leaving them empty or `unknown`. |
 | [#39182](https://github.com/wazuh/wazuh/issues/39182) | Reported launchd `ProgramArguments`, `WatchPaths` and `QueueDirectories` on macOS as one array element per plist entry instead of a single space-joined string. |
