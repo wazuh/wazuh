@@ -33,11 +33,11 @@ Variables shared by every test (ports, the test user and password, endpoints) ar
 The environment is described by `env/docker-compose.yml` and is composed of **12 containers**:
 
 - 3 Wazuh managers forming a cluster: `wazuh-master`, `wazuh-worker1` and `wazuh-worker2`, whose port `55000` is
-  published on host ports `55000`, `55001` and `55002`.
+  published on host ports `25000`, `25001` and `25002`.
 - 4 Wazuh agents (`wazuh-agent1` to `wazuh-agent4`) built from the same branch as the managers.
 - 4 old Wazuh agents (`wazuh-agent5` to `wazuh-agent8`), installed from the 4.x package repository at version
   `4.14.1` (`env/base/agent/old.Dockerfile`).
-- 1 HAProxy load balancer, `haproxy-lb`, that publishes `1514`, `1515` and the API as host port `55010`.
+- 1 HAProxy load balancer, `haproxy-lb`, that publishes `1514`, `1515` and the API as host port `25010`.
 
 The managers and the new agents are built from the GitHub tarball of the **current branch**, or of the branch, tag or
 commit set in the `WAZUH_BRANCH` environment variable (`https://github.com/wazuh/wazuh/tarball/<branch>`), not from
