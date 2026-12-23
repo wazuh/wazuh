@@ -33,7 +33,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <chrono>
 #include <condition_variable>
 #include <ctime>
 #include <filesystem>
@@ -405,12 +404,10 @@ TEST(CrlReport, UnusableFileIsAWarningInBoth)
         const auto path = dir.path() / "crl.pem";
         const FifoWithWatchdog fifo {path};
 
-        const auto started = std::chrono::steady_clock::now();
         const auto inspected = inspect(path);
         const std::string checked = check(path, bundleOf({a.certificate.get()}));
-        const auto elapsed = std::chrono::steady_clock::now() - started;
 
-        EXPECT_LT(elapsed, std::chrono::seconds {8}) << "opening the FIFO blocked";
+        EXPECT_FALSE(fifo.releasedAReader()) << "opening the FIFO blocked";
         EXPECT_EQ(inspected.out, "");
         EXPECT_TRUE(startsWith(inspected.err,
                                std::string {kInspectWarning} + path.string() + " cannot be read as a CRL file ("))

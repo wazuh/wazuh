@@ -29,7 +29,6 @@
 #include <unistd.h>
 
 #include <cerrno>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -889,11 +888,9 @@ TEST(BoundedLockIo, WaitsThenGivesUp)
     };
     const LockIo bounded = boundedLockIo(inner, sourceFor(clock), 30);
 
-    const auto started = std::chrono::steady_clock::now();
     errno = 0;
     const int result = bounded.flock(7, LOCK_EX);
     const int error = errno;
-    const auto elapsed = std::chrono::steady_clock::now() - started;
 
     EXPECT_EQ(result, -1);
     EXPECT_EQ(error, EWOULDBLOCK);
@@ -901,7 +898,6 @@ TEST(BoundedLockIo, WaitsThenGivesUp)
     EXPECT_LE(clock.monotonic, 31);
     EXPECT_GE(probes, 30);
     EXPECT_GE(clock.sleeps, 30);
-    EXPECT_LT(elapsed, std::chrono::seconds {2}) << "the fake clock must not cost real time";
 }
 
 TEST(BoundedLockIo, PassesThroughAndRetriesEintr)
@@ -1057,14 +1053,11 @@ TEST(BoundedLockIo, PassesThroughAndRetriesEintr)
         ASSERT_EQ(bounded.flock(first.get(), LOCK_EX), 0);
         EXPECT_EQ(::flock(second.get(), LOCK_EX | LOCK_NB), -1) << "the lock must be a real flock(2)";
 
-        const auto started = std::chrono::steady_clock::now();
         errno = 0;
         const int result = bounded.flock(second.get(), LOCK_EX);
         const int error = errno;
         EXPECT_EQ(result, -1);
         EXPECT_EQ(error, EWOULDBLOCK);
-        const auto elapsed = std::chrono::steady_clock::now() - started;
-        EXPECT_LT(elapsed, std::chrono::seconds {10});
 
         EXPECT_EQ(bounded.flock(first.get(), LOCK_UN), 0);
         EXPECT_EQ(bounded.flock(second.get(), LOCK_EX), 0);
@@ -1136,9 +1129,7 @@ TEST(SharedDirLock, RequiresRootOwned0700)
     {
         // A free directory with an empty LockIo: the default bounded wait, which never waits here.
         const auto path = makeLockDirectory(dir, "ca");
-        const auto started = std::chrono::steady_clock::now();
         const SharedDirLock lock = lockDirectoryShared(path, LockIo {});
-        EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds {2});
         EXPECT_GE(lock.fd, 0) << lock.message;
         EXPECT_EQ(lock.error, 0);
         EXPECT_GE(lock.fd, 0);

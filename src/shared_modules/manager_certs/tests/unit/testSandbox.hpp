@@ -27,6 +27,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <ctime>
@@ -168,9 +170,11 @@ namespace manager_certs::test_sandbox
                     while (!m_done)
                     {
                         lock.unlock();
+                        // Succeeds only while a reader has the FIFO open (ENXIO otherwise).
                         const int fd = ::open(m_path.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC);
                         if (fd >= 0)
                         {
+                            m_released = true;
                             ::close(fd);
                         }
                         lock.lock();
@@ -188,6 +192,12 @@ namespace manager_certs::test_sandbox
             }
             m_condition.notify_all();
             m_thread.join();
+        }
+
+        /// Whether the watchdog found a reader to release: something was blocked opening the FIFO.
+        bool releasedAReader() const
+        {
+            return m_released;
         }
 
         /// Still a FIFO, with the inode it was created with.
@@ -209,6 +219,7 @@ namespace manager_certs::test_sandbox
         std::mutex m_mutex;
         std::condition_variable m_condition;
         bool m_done {false};
+        std::atomic<bool> m_released {false};
         std::thread m_thread;
     };
 

@@ -53,7 +53,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -1560,11 +1559,9 @@ TEST(FromMasterCrl, HostileLocalFileRefuses)
         fx.bundleIsCurrent(master);
         master.crl = crlAnswer({masterOfA.get()});
 
-        const auto started = std::chrono::steady_clock::now();
         const auto run = fx.pull(master, clock);
-        const auto elapsed = std::chrono::steady_clock::now() - started;
 
-        EXPECT_LT(elapsed, std::chrono::seconds {8}) << "opening the FIFO blocked";
+        EXPECT_FALSE(fifo.releasedAReader()) << "opening the FIFO blocked";
         EXPECT_EQ(run.exitCode, 2) << run.err;
         EXPECT_TRUE(contains(run.err, std::string {kPrefix} + fx.crlPath.string() + " cannot be used (")) << run.err;
         EXPECT_TRUE(contains(run.err, "not a regular file")) << run.err;
