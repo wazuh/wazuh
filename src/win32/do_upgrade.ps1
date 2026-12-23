@@ -57,14 +57,104 @@ function remove_upgrade_files {
 }
 
 
+# When a file last changed, in UTC, or $null when that cannot be read: the later of its last write
+# time and its NTFS change time. The change time also moves when an older file is renamed over it
+# or its last write time is set back. A copy over it (Copy-Item, robocopy, Explorer) takes both
+# times from its source, so such a copy still reads as older than it is.
+function file_changed_utc($path) {
+    $item = Get-Item $path -ErrorAction SilentlyContinue
+    if ($null -eq $item) {
+        return $null
+    }
+    $changed = $null
+    try {
+        if (-not ("WazuhFileTimes" -as [type])) {
+            Add-Type @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class WazuhFileTimes {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_BASIC_INFO {
+        public long CreationTime;
+        public long LastAccessTime;
+        public long LastWriteTime;
+        public long ChangeTime;
+        public uint FileAttributes;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out FILE_BASIC_INFO info, uint size);
+    // FileBasicInfo is class 0. Throws when the file cannot be opened or the call fails.
+    public static DateTime ChangeTimeUtc(string path) {
+        using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+            FILE_BASIC_INFO info;
+            if (!GetFileInformationByHandleEx(stream.SafeFileHandle, 0, out info, (uint)Marshal.SizeOf(typeof(FILE_BASIC_INFO)))) {
+                throw new IOException("GetFileInformationByHandleEx failed: error " + Marshal.GetLastWin32Error());
+            }
+            return DateTime.FromFileTimeUtc(info.ChangeTime);
+        }
+    }
+}
+"@
+        }
+        $changed = [WazuhFileTimes]::ChangeTimeUtc($item.FullName)
+    } catch {
+        write-output "$(Get-Date -format u) - Could not read when $($item.FullName) last changed: $($_.Exception.Message)" >> .\upgrade\upgrade.log
+        return $null
+    }
+    if ($item.LastWriteTimeUtc -gt $changed) {
+        return $item.LastWriteTimeUtc
+    }
+    return $changed
+}
+
+# Whether the running agent runs the <ssl> that ossec.conf holds now. It reads <ssl> only when it
+# starts, so an ossec.conf changed after the process started was changed after the agent read it.
+# Returns "yes", "changed", "not_running" when no wazuh-agent process is found, or "unknown" when
+# the time ossec.conf last changed or a process started cannot be read.
+function agent_runs_current_ssl {
+    $procs = @(Get-Process -Name "wazuh-agent" -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) {
+        return "not_running"
+    }
+    if ([string]::IsNullOrEmpty($wazuhDir)) {
+        return "unknown"
+    }
+    $conf_changed = file_changed_utc (Join-Path $wazuhDir "ossec.conf")
+    if ($null -eq $conf_changed) {
+        return "unknown"
+    }
+    foreach ($proc in $procs) {
+        $started = $null
+        try { $started = $proc.StartTime } catch { }
+        if ($null -eq $started) {
+            return "unknown"
+        }
+        if ($conf_changed -gt $started.ToUniversalTime()) {
+            return "changed"
+        }
+    }
+    return "yes"
+}
+
 # Write the upgrade result, remove upgrade files and restart the service, which reports the result.
-# With $restart set to $false the service is left running, and the result is reported on its next
-# start.
-function abort_upgrade($code, $restart = $true) {
+# The service is restarted only when it runs the ossec.conf on disk, or does not run: otherwise a
+# restart would load an ossec.conf the agent may refuse or not connect with, so it is left running
+# and reports the result on its next start.
+function abort_upgrade($code) {
     write-output "$code" | out-file ".\upgrade\upgrade_result" -encoding ascii
     remove_upgrade_files
-    if ($restart) {
+    $agent_ssl = "unknown"
+    try { $agent_ssl = agent_runs_current_ssl } catch { }
+    if ($agent_ssl -eq "yes" -or $agent_ssl -eq "not_running") {
         Restart-Service -Name "Wazuh" -Force -ErrorAction SilentlyContinue
+    } else {
+        $reason = "the installer could not tell whether ossec.conf changed after it started"
+        if ($agent_ssl -eq "changed") {
+            $reason = "ossec.conf changed after it started"
+        }
+        write-output "$(Get-Date -format u) - The agent is not restarted, since $($reason) and a restart would load it; the result is reported when it next starts." >> .\upgrade\upgrade.log
     }
     exit 1
 }
@@ -748,83 +838,6 @@ function probe_server_verified($server, $port, $endpoint) {
     }
 }
 
-# When a file last changed, in UTC, or $null when that cannot be read: the later of its last write
-# time and its NTFS change time. The change time also moves when an older file is renamed over it
-# or its last write time is set back. A copy over it (Copy-Item, robocopy, Explorer) takes both
-# times from its source, so such a copy still reads as older than it is.
-function file_changed_utc($path) {
-    $item = Get-Item $path -ErrorAction SilentlyContinue
-    if ($null -eq $item) {
-        return $null
-    }
-    $changed = $null
-    try {
-        if (-not ("WazuhFileTimes" -as [type])) {
-            Add-Type @"
-using System;
-using System.IO;
-using System.Runtime.InteropServices;
-using Microsoft.Win32.SafeHandles;
-public static class WazuhFileTimes {
-    [StructLayout(LayoutKind.Sequential)]
-    private struct FILE_BASIC_INFO {
-        public long CreationTime;
-        public long LastAccessTime;
-        public long LastWriteTime;
-        public long ChangeTime;
-        public uint FileAttributes;
-    }
-    [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out FILE_BASIC_INFO info, uint size);
-    // FileBasicInfo is class 0. Throws when the file cannot be opened or the call fails.
-    public static DateTime ChangeTimeUtc(string path) {
-        using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
-            FILE_BASIC_INFO info;
-            if (!GetFileInformationByHandleEx(stream.SafeFileHandle, 0, out info, (uint)Marshal.SizeOf(typeof(FILE_BASIC_INFO)))) {
-                throw new IOException("GetFileInformationByHandleEx failed: error " + Marshal.GetLastWin32Error());
-            }
-            return DateTime.FromFileTimeUtc(info.ChangeTime);
-        }
-    }
-}
-"@
-        }
-        $changed = [WazuhFileTimes]::ChangeTimeUtc($item.FullName)
-    } catch {
-        return $null
-    }
-    if ($item.LastWriteTimeUtc -gt $changed) {
-        return $item.LastWriteTimeUtc
-    }
-    return $changed
-}
-
-# Whether the running agent runs the <ssl> that ossec.conf holds now. It reads <ssl> only when it
-# starts, so an ossec.conf changed after the process started was changed after the agent read it.
-# Returns "yes", "changed", "not_running" when no wazuh-agent process (or its start time) is found,
-# or "unknown" when the time ossec.conf last changed cannot be read.
-function agent_runs_current_ssl {
-    $procs = @(Get-Process -Name "wazuh-agent" -ErrorAction SilentlyContinue)
-    if ($procs.Count -eq 0) {
-        return "not_running"
-    }
-    $conf_changed = file_changed_utc (Join-Path $wazuhDir "ossec.conf")
-    if ($null -eq $conf_changed) {
-        return "unknown"
-    }
-    foreach ($proc in $procs) {
-        $started = $null
-        try { $started = $proc.StartTime } catch { }
-        if ($null -eq $started) {
-            return "not_running"
-        }
-        if ($conf_changed -gt $started.ToUniversalTime()) {
-            return "changed"
-        }
-    }
-    return "yes"
-}
-
 # Defaults for the components an <endpoint> value leaves out, matching the agent's own
 # (DEFAULT_HTTPS_REMOTE_PORT and the manager's default global_prefix, #38491).
 $MEP_DEFAULT_PORT = "1517"
@@ -1112,14 +1125,8 @@ if ($ssl_verification_mode -ceq "full" -or $ssl_verification_mode -ceq "certific
                 } elseif ($agent_ssl -eq "unknown") {
                     $agent_ssl_state = "the installer could not tell whether ossec.conf changed after the running agent started"
                 }
-                # Restarting the service to report the result would load the ossec.conf in doubt.
-                $restart = $agent_ssl -eq "not_running"
-                $restart_note = ""
-                if (-Not $restart) {
-                    $restart_note = " The agent is not restarted, since that would load ossec.conf; the result is reported when it next starts."
-                }
-                write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is explicitly 'system' and the system trust store $($system_store_state) from this host, no trust anchor is present at $($default_ca_file), and $($agent_ssl_state). Restart the agent so it reads ossec.conf, check that it connects, and retry the upgrade, or install the anchor. $($ca_hint_ref) Interrupting upgrade.$($restart_note)" >> .\upgrade\upgrade.log
-                abort_upgrade "2" $restart
+                write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is explicitly 'system' and the system trust store $($system_store_state) from this host, no trust anchor is present at $($default_ca_file), and $($agent_ssl_state). Restart the agent so it reads ossec.conf, check that it connects, and retry the upgrade, or install the anchor. $($ca_hint_ref) Interrupting upgrade." >> .\upgrade\upgrade.log
+                abort_upgrade "2"
             }
         } else {
             write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is explicitly 'system' but the system trust store $($system_store_state), and no trust anchor is present at $($default_ca_file) to fall back to. Import the manager's CA into the OS trust store or install the anchor and retry, or switch to <verification_mode>certificate</verification_mode> with a <certificate_authorities> path. $($ca_hint_ref) Interrupting upgrade." >> .\upgrade\upgrade.log

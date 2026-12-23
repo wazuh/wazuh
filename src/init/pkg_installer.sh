@@ -476,20 +476,25 @@ running_agentd_pid_file() {
 # when it starts ('wazuh-control reload' does not restart it) and writes its pid file after that.
 # The file's ctime moves with every write, copy, rename or restore, and unlike its mtime cannot be
 # set back, so a ctime newer than the pid file means ossec.conf changed after the agent read it.
-# 0 yes, 1 ossec.conf changed since, 2 no running wazuh-agentd, 3 the times could not be compared.
+# When ossec.conf is a symbolic link, both the link (pointed elsewhere) and the file it points to
+# (edited) count. 0 yes, 1 ossec.conf changed since, 2 no running wazuh-agentd, 3 the times could
+# not be compared.
 agentd_runs_current_ssl() {
     AGENTD_PID_FILE=$(running_agentd_pid_file)
     [ -n "${AGENTD_PID_FILE}" ] || return 2
-    if CONF_CHANGED=$(find ./etc/ossec.conf -cnewer "${AGENTD_PID_FILE}" 2>/dev/null); then
-        [ -n "${CONF_CHANGED}" ] && return 1
+    if LINK_CHANGED=$(find ./etc/ossec.conf -cnewer "${AGENTD_PID_FILE}" 2>/dev/null) &&
+        CONF_CHANGED=$(find -H ./etc/ossec.conf -cnewer "${AGENTD_PID_FILE}" 2>/dev/null); then
+        [ -n "${LINK_CHANGED}${CONF_CHANGED}" ] && return 1
         return 0
     fi
-    # BusyBox's find has no -cnewer; its stat gives both times, in seconds.
-    CONF_CTIME=$(stat -c %Z ./etc/ossec.conf 2>/dev/null)
+    # BusyBox's find has no -cnewer; its stat gives the times, in seconds.
+    LINK_CTIME=$(stat -c %Z ./etc/ossec.conf 2>/dev/null)
+    CONF_CTIME=$(stat -L -c %Z ./etc/ossec.conf 2>/dev/null)
     PID_MTIME=$(stat -c %Y "${AGENTD_PID_FILE}" 2>/dev/null)
-    case "${CONF_CTIME}:${PID_MTIME}" in
-        :*|*:|*[!0-9:]*) return 3 ;;
+    case "${LINK_CTIME}:${CONF_CTIME}:${PID_MTIME}" in
+        :*|*::*|*:|*[!0-9:]*) return 3 ;;
     esac
+    [ "${LINK_CTIME}" -gt "${PID_MTIME}" ] && return 1
     [ "${CONF_CTIME}" -gt "${PID_MTIME}" ] && return 1
     return 0
 }
