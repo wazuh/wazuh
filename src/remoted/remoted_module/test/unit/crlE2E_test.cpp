@@ -34,14 +34,12 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
-#include <thread>
 
 using namespace remoted::http;
 namespace crls = remoted::test::crls;
@@ -194,7 +192,6 @@ TEST_F(CrlE2ETest, ServesOverTheRealListenerAndAnnouncesTheSameDigest)
     ASSERT_EQ(statusOf(missing), 404) << missing;
     EXPECT_FALSE(headerOf(remoted::test::splitResponse(missing).first, "Wazuh-CRL-Digest").has_value());
     EXPECT_EQ(remoted::test::splitResponse(missing).second, R"({"error":"not_found"})");
-    EXPECT_FALSE(provider().has_value());
 
     // The file appears: served on the next request, no restart.
     writeInvertedPair();
@@ -209,14 +206,10 @@ TEST_F(CrlE2ETest, ServesOverTheRealListenerAndAnnouncesTheSameDigest)
     EXPECT_EQ(*header, crls::recomputedDigestOfPem(body));
     EXPECT_NE(*header, crls::digestInTextOrder(body));
 
-    // Once descriptor()'s window has passed, the notify announces exactly that digest.
-    std::optional<std::string> announced;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {10};
-    while (!(announced = provider()).has_value() && std::chrono::steady_clock::now() < deadline)
-    {
-        std::this_thread::sleep_for(std::chrono::milliseconds {100});
-    }
-    ASSERT_TRUE(announced.has_value()) << "the provider never announced the served CRL set";
+    // The notify announces exactly that digest: this is the provider's first call, so it reads
+    // the files now instead of answering from an earlier state.
+    const std::optional<std::string> announced = provider();
+    ASSERT_TRUE(announced.has_value()) << "the provider did not announce the served CRL set";
     EXPECT_EQ(*announced, *header);
 
     // The CA side did not move.

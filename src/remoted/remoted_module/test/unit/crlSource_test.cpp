@@ -1179,6 +1179,9 @@ TEST(CrlSource, ConcurrentCallersSeeWholeSnapshots)
 
     std::atomic<bool> stop {false};
     std::atomic<int> failures {0};
+    std::atomic<std::uint64_t> iterations {0};
+    std::atomic<bool> sawX {false};
+    std::atomic<bool> sawY {false};
     std::vector<std::thread> callers;
     for (int i = 0; i < 4; ++i)
     {
@@ -1198,6 +1201,15 @@ TEST(CrlSource, ConcurrentCallersSeeWholeSnapshots)
                     {
                         ++failures;
                     }
+                    if (snapshot.pem == fileX)
+                    {
+                        sawX = true;
+                    }
+                    if (snapshot.pem == fileY)
+                    {
+                        sawY = true;
+                    }
+                    ++iterations;
                 }
             });
     }
@@ -1207,7 +1219,13 @@ TEST(CrlSource, ConcurrentCallersSeeWholeSnapshots)
                             {
                                 replaceFile(crlPath, round % 2 == 0 ? fileY : fileX);
                                 clock.advance(CrlSource::kDescriptorRefresh);
-                                std::this_thread::sleep_for(1ms);
+                                // The next write waits for the callers to have gone round again,
+                                // so every content is read while it is the current one.
+                                const auto seen = iterations.load();
+                                while (iterations.load() < seen + 4)
+                                {
+                                    std::this_thread::yield();
+                                }
                             }
                             stop = true;
                         }};
@@ -1218,5 +1236,7 @@ TEST(CrlSource, ConcurrentCallersSeeWholeSnapshots)
     }
 
     EXPECT_EQ(failures.load(), 0);
+    EXPECT_TRUE(sawX.load()) << "no caller ever saw the first content";
+    EXPECT_TRUE(sawY.load()) << "no caller ever saw the second content";
     EXPECT_TRUE(warnings.lines().empty());
 }

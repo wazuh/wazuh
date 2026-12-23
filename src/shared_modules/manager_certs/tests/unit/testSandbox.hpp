@@ -149,6 +149,12 @@ namespace manager_certs::test_sandbox
         return state;
     }
 
+    /**
+     * @brief A FIFO (root's 0640) at a path, and a watchdog for it: a reader that blocks opening
+     *        it is released after 10 real seconds by a writer that opens and closes it, so a case
+     *        whose code under test opens it without O_NONBLOCK fails in bounded time instead of
+     *        hanging the suite.
+     */
     class FifoWithWatchdog
     {
     public:
@@ -186,17 +192,22 @@ namespace manager_certs::test_sandbox
         FifoWithWatchdog& operator=(const FifoWithWatchdog&) = delete;
         ~FifoWithWatchdog()
         {
+            stop();
+        }
+
+        /// Stops the watchdog; true when it found a reader to release: something was blocked
+        /// opening the FIFO.
+        bool stop()
+        {
             {
                 std::lock_guard<std::mutex> lock {m_mutex};
                 m_done = true;
             }
             m_condition.notify_all();
-            m_thread.join();
-        }
-
-        /// Whether the watchdog found a reader to release: something was blocked opening the FIFO.
-        bool releasedAReader() const
-        {
+            if (m_thread.joinable())
+            {
+                m_thread.join();
+            }
             return m_released;
         }
 

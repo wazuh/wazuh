@@ -38,6 +38,7 @@
 #include <openssl/x509.h>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -262,6 +263,21 @@ namespace
     }
 
     // ----------------------------------------------------------------------- fixture ---
+
+    /// Waits until the child that holds the write end of @p readEnd has written its stderr or
+    /// exited (either makes the pipe readable or hung up); false after 10 s without either.
+    bool childAnswered(int readEnd)
+    {
+        struct pollfd waited {};
+        waited.fd = readEnd;
+        waited.events = POLLIN;
+        int ready = 0;
+        do
+        {
+            ready = ::poll(&waited, 1, 10000);
+        } while (ready < 0 && errno == EINTR);
+        return ready > 0;
+    }
 
     struct RevokeRun
     {
@@ -1129,23 +1145,12 @@ TEST(Revoke, EncryptedKeyNeverPrompts)
 
     // Time guard: a prompt that blocks must fail the case, not hang the suite.
     int status = 0;
-    bool exited = false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {10};
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        const pid_t done = ::waitpid(child, &status, WNOHANG);
-        if (done == child)
-        {
-            exited = true;
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds {20});
-    }
+    const bool exited = childAnswered(errPipe[0]);
     if (!exited)
     {
         ::kill(child, SIGKILL);
-        ::waitpid(child, &status, 0);
     }
+    ::waitpid(child, &status, 0);
 
     std::string err;
     char buffer[4096];
@@ -1229,21 +1234,12 @@ namespace
         ::close(stdinPipe[1]);
         ::close(errPipe[1]);
 
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds {10};
-        while (std::chrono::steady_clock::now() < deadline)
-        {
-            if (::waitpid(child, &result.status, WNOHANG) == child)
-            {
-                result.exited = true;
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds {20});
-        }
+        result.exited = childAnswered(errPipe[0]);
         if (!result.exited)
         {
             ::kill(child, SIGKILL);
-            ::waitpid(child, &result.status, 0);
         }
+        ::waitpid(child, &result.status, 0);
 
         char buffer[4096];
         ssize_t got = 0;
@@ -1882,56 +1878,86 @@ TEST(Revoke, PrunesOnlyDeadIssuers)
 TEST(Revoke, ConcurrentRevokesKeepBothSerials)
 {
     SKIP_UNLESS_ROOT();
+    RevokeFixture fx;
+    const auto first = fx.leaf("4096");
+    const auto second = fx.leaf("4097");
 
-    // Real clock, real flock: two revokes that both read "no crl.pem" would lose one serial (or
-    // fail the second linkat); with the bundle lock both land. Several rounds, each on a fresh
-    // node and with both threads released together, so the two really overlap.
-    for (int round = 0; round < 3; ++round)
+    // Two revokes that both read "no crl.pem" would lose one serial (or fail the second linkat);
+    // with the bundle lock both land. The overlap is made, not hoped for: the first is held inside
+    // its publication, with the lock, until the second has been refused that lock once, and the
+    // second then waits on its own clock until the first is done.
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool firstPublishing = false;
+    bool secondRefused = false;
+    bool firstDone = false;
+    bool secondDone = false;
+    const auto set = [&](bool& flag)
     {
-        SCOPED_TRACE("round " + std::to_string(round));
-        RevokeFixture fx;
-        TestClock unused;
-        const auto first = fx.leaf("4096");
-        const auto second = fx.leaf("4097");
-
-        RevokeRequest firstRequest = fx.request(unused, pki::pemOfCertificate(first.get()));
-        RevokeRequest secondRequest = fx.request(unused, pki::pemOfCertificate(second.get()));
-        firstRequest.time = TimeSource {};
-        secondRequest.time = TimeSource {};
-        firstRequest.lockTimeoutSeconds = 8;
-        secondRequest.lockTimeoutSeconds = 8;
-
-        RevokeRun firstRun;
-        RevokeRun secondRun;
-        std::atomic<int> ready {0};
-        std::atomic<bool> go {false};
-        const auto released = [&](RevokeRun& run, const RevokeRequest& request)
         {
-            ++ready;
-            while (!go.load())
-            {
-                std::this_thread::yield();
-            }
-            run = revoke(request);
-        };
-        std::thread one {[&]() { released(firstRun, firstRequest); }};
-        std::thread two {[&]() { released(secondRun, secondRequest); }};
-        while (ready.load() < 2)
-        {
-            std::this_thread::yield();
+            std::lock_guard<std::mutex> lock {mutex};
+            flag = true;
         }
-        go = true;
-        one.join();
-        two.join();
+        changed.notify_all();
+    };
+    const auto waitFor = [&](const std::function<bool()>& ready)
+    {
+        std::unique_lock<std::mutex> lock {mutex};
+        changed.wait(lock, ready);
+    };
 
-        EXPECT_EQ(firstRun.exitCode, 0) << firstRun.err;
-        EXPECT_EQ(secondRun.exitCode, 0) << secondRun.err;
-        const auto file = fx.readCrls();
-        const X509_CRL* crl = crlOf(file, fx.ca.get());
-        ASSERT_NE(crl, nullptr);
-        EXPECT_TRUE(lists(crl, ca_bundle::serialHexOf(first.get())));
-        EXPECT_TRUE(lists(crl, ca_bundle::serialHexOf(second.get())));
-    }
+    TestClock firstClock = clockAtNow();
+    TestClock secondClock = clockAtNow();
+    RevokeRequest firstRequest = fx.request(firstClock, pki::pemOfCertificate(first.get()));
+    RevokeRequest secondRequest = fx.request(secondClock, pki::pemOfCertificate(second.get()));
+    firstRequest.io.linkat =
+        [&](int oldDirectory, const char* oldName, int newDirectory, const char* newName, int flags)
+    {
+        set(firstPublishing);
+        // Also released if the second finishes without ever being refused: no lock, no deadlock.
+        waitFor([&]() { return secondRefused || secondDone; });
+        return ::linkat(oldDirectory, oldName, newDirectory, newName, flags);
+    };
+    secondRequest.lockIo.flock = [&](int fd, int operation)
+    {
+        const int result = ::flock(fd, operation);
+        if (result != 0 && errno == EWOULDBLOCK)
+        {
+            set(secondRefused);
+            errno = EWOULDBLOCK;
+        }
+        return result;
+    };
+    secondClock.onSleep = [&](TestClock& clock)
+    {
+        waitFor([&]() { return firstDone; });
+        ++clock.wall;
+    };
+
+    RevokeRun firstRun;
+    RevokeRun secondRun;
+    std::thread one {[&]()
+                     {
+                         firstRun = revoke(firstRequest);
+                         set(firstDone);
+                     }};
+    waitFor([&]() { return firstPublishing || firstDone; });
+    std::thread two {[&]()
+                     {
+                         secondRun = revoke(secondRequest);
+                         set(secondDone);
+                     }};
+    one.join();
+    two.join();
+
+    EXPECT_TRUE(secondRefused) << "the second revoke was never refused the bundle lock the first one held";
+    EXPECT_EQ(firstRun.exitCode, 0) << firstRun.err;
+    EXPECT_EQ(secondRun.exitCode, 0) << secondRun.err;
+    const auto file = fx.readCrls();
+    const X509_CRL* crl = crlOf(file, fx.ca.get());
+    ASSERT_NE(crl, nullptr);
+    EXPECT_TRUE(lists(crl, ca_bundle::serialHexOf(first.get())));
+    EXPECT_TRUE(lists(crl, ca_bundle::serialHexOf(second.get())));
 }
 
 TEST(Revoke, WorksOnWorkerWithWarning)

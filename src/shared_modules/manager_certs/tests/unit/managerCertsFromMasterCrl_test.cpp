@@ -562,13 +562,6 @@ namespace
         pki::EvpPkeyPtr key;
         ca_bundle::X509Ptr ca;
     };
-
-    /**
-     * @brief A FIFO (root's 0640) at a path, and a watchdog for it: a reader that blocks opening
-     *        it is released after 10 real seconds by a writer that opens and closes it, so a case
-     *        whose code under test opens it without O_NONBLOCK fails in bounded time instead of
-     *        hanging the suite.
-     */
 } // namespace
 
 // ========================================================================= when it runs ===
@@ -1581,7 +1574,7 @@ TEST(FromMasterCrl, HostileLocalFileRefuses)
         CrlFixture fx;
         TestClock clock = clockAtNow();
         const auto masterOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"17", "18"}, "9");
-        const FifoWithWatchdog fifo {fx.crlPath};
+        FifoWithWatchdog fifo {fx.crlPath};
         const ino_t inode = fifo.inode();
 
         RoutedMaster master;
@@ -1590,7 +1583,7 @@ TEST(FromMasterCrl, HostileLocalFileRefuses)
 
         const auto run = fx.pull(master, clock);
 
-        EXPECT_FALSE(fifo.releasedAReader()) << "opening the FIFO blocked";
+        EXPECT_FALSE(fifo.stop()) << "opening the FIFO blocked";
         EXPECT_EQ(run.exitCode, 2) << run.err;
         EXPECT_TRUE(contains(run.err, std::string {kPrefix} + fx.crlPath.string() + " cannot be used (")) << run.err;
         EXPECT_TRUE(contains(run.err, "not a regular file")) << run.err;

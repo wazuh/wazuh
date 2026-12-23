@@ -242,13 +242,6 @@ namespace
         pki::EvpPkeyPtr key;
         ca_bundle::X509Ptr certificate;
     };
-
-    /**
-     * @brief A FIFO (root's 0640) at a path, and a watchdog for it: a reader that blocks opening
-     *        it is released after 10 real seconds by a writer that opens and closes it, so a case
-     *        whose code under test opens it without O_NONBLOCK fails in bounded time instead of
-     *        hanging the suite.
-     */
 } // namespace
 
 TEST(CrlReport, AbsentFileWritesNothing)
@@ -423,12 +416,12 @@ TEST(CrlReport, UnusableFileIsAWarningInBoth)
         const TempDir dir;
         const Ca a {"crl-report-ca-a"};
         const auto path = dir.path() / "crl.pem";
-        const FifoWithWatchdog fifo {path};
+        FifoWithWatchdog fifo {path};
 
         const auto inspected = inspect(path);
         const std::string checked = check(path, bundleOf({a.certificate.get()}));
 
-        EXPECT_FALSE(fifo.releasedAReader()) << "opening the FIFO blocked";
+        EXPECT_FALSE(fifo.stop()) << "opening the FIFO blocked";
         EXPECT_EQ(inspected.out, "");
         EXPECT_TRUE(startsWith(inspected.err,
                                std::string {kInspectWarning} + path.string() + " cannot be read as a CRL file ("))
