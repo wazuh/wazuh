@@ -381,6 +381,22 @@ TEST(CurlPerformerTest, ACodingCurlCouldNotDecodeIsADecodingFailure)
     EXPECT_TRUE(performer.perform(spec).contentDecodingFailed);
 }
 
+TEST(CurlPerformerTest, AReplyOverTheCapIsReportedAsSuch)
+{
+    auto mock = std::make_unique<NiceMock<MockCurlHandle>>();
+    auto* handle = mock.get();
+    allowOtherOptions(*handle);
+
+    HttpRequestSpec spec;
+    spec.target = "/download";
+
+    EXPECT_CALL(*handle, perform()).WillOnce(Return(TransportStatus::OtherError));
+    EXPECT_CALL(*handle, sizeLimitExceeded()).WillOnce(Return(true));
+
+    auto performer = makePerformer(makeConfig(HC_VERIFY_NONE), std::move(mock));
+    EXPECT_TRUE(performer.perform(spec).sizeLimitExceeded);
+}
+
 // curl sends an offer for any coding, then fails every reply in one it can't decode: a libcurl built
 // without the coding doesn't offer it, so the reply comes plain and there is no coding to hold.
 TEST(CurlPerformerTest, ACodingLibcurlCannotDecodeIsNotOffered)

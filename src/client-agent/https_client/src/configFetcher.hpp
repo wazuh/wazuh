@@ -25,6 +25,20 @@
 #include <memory>
 #include <string>
 
+/// Why a config download brought no file, as far as the caller has to tell failures apart.
+enum class ConfigDownloadFailure
+{
+    None,
+    TooLarge, ///< Over agent.https_config_max_download_bytes: the same bytes would fail again.
+    Other     ///< The next notify downloads it again.
+};
+
+struct ConfigDownload
+{
+    std::shared_ptr<SpoolFile> file; ///< Null on any failure.
+    ConfigDownloadFailure failure {ConfigDownloadFailure::None};
+};
+
 /**
  * @brief Pulls a new merged configuration through POST /download (#37733
  *        5.2): a signed request streamed into a spool file, verified against
@@ -32,7 +46,7 @@
  *
  * Runs blocking on the control thread with few attempts: a failed fetch
  * re-arms itself for free, because the next Notify still reports the
- * mismatch. If config blobs ever grow past that, lift this onto its own
+ * mismatch (ControlStream skips only a config that was too large). If config blobs ever grow past that, lift this onto its own
  * thread with a single-flight latch keyed by the expected hash.
  */
 class ConfigFetcher final
@@ -50,8 +64,8 @@ class ConfigFetcher final
         /// Downloads the config named by `resourceId` -- the manager's own
         /// agent.config_token, used verbatim and never interpreted here --
         /// expecting the given SHA-256. Returns the verified spool file
-        /// (deleted on drop) or nullptr on any failure, already logged.
-        std::shared_ptr<SpoolFile> fetch(const std::string& expectedHash, const std::string& resourceId, Waiter& waiter);
+        /// (deleted on drop), or no file and the kind of failure, already logged.
+        ConfigDownload fetch(const std::string& expectedHash, const std::string& resourceId, Waiter& waiter);
 
     private:
         void logFailedDownload(const std::string& resourceId, const RetrySender::Result& result);

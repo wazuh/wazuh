@@ -161,7 +161,7 @@ namespace
 
             std::shared_ptr<SpoolFile> fetchConfig(const std::string& blob)
             {
-                return m_configFetcher.fetch(sha256Hex(blob.data(), blob.size()), FAKE_MANAGER_CONFIG_TOKEN, m_waiter);
+                return m_configFetcher.fetch(sha256Hex(blob.data(), blob.size()), FAKE_MANAGER_CONFIG_TOKEN, m_waiter).file;
             }
 
             std::shared_ptr<SpoolFile> fetchWpk()
@@ -385,12 +385,9 @@ TEST(ConfigDownloadComponentTest, AFrameThatExpandsPastTheCapIsStoppedThere)
     Downloader downloader {port};
 
     EXPECT_EQ(nullptr, downloader.fetchConfig(blob));
-    ASSERT_EQ(2u, downloader.attempts().size());
-
-    for (const auto& attempt : downloader.attempts())
-    {
-        EXPECT_TRUE(curlErrorIs(attempt, "63")) << attempt.curlError;
-    }
+    ASSERT_EQ(1u, downloader.attempts().size()); // It would be cut at the same byte again.
+    EXPECT_TRUE(curlErrorIs(downloader.attempts().front(), "63")) << downloader.attempts().front().curlError;
+    EXPECT_TRUE(downloader.attempts().front().sizeLimitExceeded);
 
     EXPECT_EQ(0u, downloader.filesLeft());
 }

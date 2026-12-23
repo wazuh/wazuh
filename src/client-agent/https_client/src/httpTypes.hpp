@@ -165,7 +165,8 @@ enum class HttpMethod
 };
 
 /// Caps on the responses read into memory. Each sits far above the largest answer a manager
-/// sends, because a transfer cut at its cap is retried like a network failure.
+/// sends, because a transfer cut at its cap is retried like a network failure, unless the request
+/// says otherwise (HttpRequestSpec::retryOversizedReply).
 /// /control carries the task batch, which remoted's task client reads with an 11 MiB limit, plus
 /// the groups and hashes. 65 MiB also covers remoted.downstream_max_response_body_size (64 MiB at
 /// most), should the task client ever take that option.
@@ -207,6 +208,7 @@ struct HttpRequestSpec
     ///< HttpResponse::body.
     uint64_t maxResponseBytes {0};     ///< Cap on the response body, streamed or in memory (0 = unlimited);
     ///< exceeding it aborts the transfer.
+    bool retryOversizedReply {true};   ///< Whether a reply over maxResponseBytes is worth another attempt.
     uint32_t timeoutMs {0};
     const std::atomic<bool>* abortFlag {nullptr}; ///< Optional cooperative abort.
 };
@@ -256,6 +258,8 @@ struct HttpResponse
     /// failure: a manager short of memory for its encoder answers the retry plain. An error reply
     /// is judged by its status instead (classifyOutcome()).
     bool contentDecodingFailed {false};
+    /// The reply was larger than HttpRequestSpec::maxResponseBytes and the transfer was stopped.
+    bool sizeLimitExceeded {false};
 };
 
 /// Name of a TransportStatus, for the printer below and for logs, on the same reasoning as

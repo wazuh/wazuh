@@ -26,6 +26,13 @@ namespace
         });
         return value;
     }
+
+    ConfigDownloadFailure failureOf(const RetrySender::Result& result)
+    {
+        // An error reply is judged by its status, whatever the size of its body.
+        const bool tooLarge = result.outcome == OutcomeClass::Unreachable && result.response.sizeLimitExceeded;
+        return tooLarge ? ConfigDownloadFailure::TooLarge : ConfigDownloadFailure::Other;
+    }
 } // namespace
 
 ConfigFetcher::ConfigFetcher(const ModuleConfig& config, IHttpPerformer& performer,
@@ -42,15 +49,14 @@ ConfigFetcher::ConfigFetcher(const ModuleConfig& config, IHttpPerformer& perform
 {
 }
 
-std::shared_ptr<SpoolFile> ConfigFetcher::fetch(const std::string& expectedHash,
-                                                const std::string& resourceId, Waiter& waiter)
+ConfigDownload ConfigFetcher::fetch(const std::string& expectedHash, const std::string& resourceId, Waiter& waiter)
 {
     std::shared_ptr<SpoolFile> spool = m_spoolFactory.spool(nullptr, 0); // Empty target file.
 
     if (!spool)
     {
         LOGFN_WARN(m_logFn, "Config download skipped: no spool file available.");
-        return nullptr;
+        return {nullptr, ConfigDownloadFailure::Other};
     }
 
     const std::string body =
@@ -61,6 +67,7 @@ std::shared_ptr<SpoolFile> ConfigFetcher::fetch(const std::string& expectedHash,
     spec.bodyLength = body.size();
     spec.responseFilePath = spool->path();
     spec.maxResponseBytes = m_config.configMaxDownloadBytes;
+    spec.retryOversizedReply = false; // The same configuration would be cut again.
     spec.timeoutMs = m_config.statefulTimeoutMs; // The large-transfer class.
     // Offer zstd (#38514): libcurl decodes the reply, so the cap above and the hash check below
     // both see the plain bytes. A manager that doesn't compress just answers plain.
@@ -79,7 +86,7 @@ std::shared_ptr<SpoolFile> ConfigFetcher::fetch(const std::string& expectedHash,
     if (result.outcome != OutcomeClass::Ok)
     {
         logFailedDownload(resourceId, result);
-        return nullptr;
+        return {nullptr, failureOf(result)};
     }
 
     m_undecodableLimiter.reset(); // A later decoding failure is a new incident, reported at once.
@@ -93,10 +100,10 @@ std::shared_ptr<SpoolFile> ConfigFetcher::fetch(const std::string& expectedHash,
         LOGFN_WARN(m_logFn, "Downloaded config hash %s does not match the advertised %s; "
                    "discarding it.", actualHash ? actualHash->c_str() : "(unreadable)",
                    expectedHash.c_str());
-        return nullptr; // RAII deletes the file.
+        return {nullptr, ConfigDownloadFailure::Other}; // RAII deletes the file.
     }
 
-    return spool;
+    return {spool, ConfigDownloadFailure::None};
 }
 
 void ConfigFetcher::logFailedDownload(const std::string& resourceId, const RetrySender::Result& result)
@@ -109,7 +116,16 @@ void ConfigFetcher::logFailedDownload(const std::string& resourceId, const Retry
         return;
     }
 
-    // A failed download is expected, self-correcting noise, not an operator-actionable
+    if (failureOf(result) == ConfigDownloadFailure::TooLarge)
+    {
+        LOGFN_DEBUG1(m_logFn, "Config download for resource '%s' stopped at %llu bytes "
+                     "(agent.https_config_max_download_bytes); it is not downloaded again until the manager "
+                     "reports another one.", resourceId.c_str(),
+                     static_cast<unsigned long long>(m_config.configMaxDownloadBytes));
+        return;
+    }
+
+    // Any other failed download is expected, self-correcting noise, not an operator-actionable
     // event: it can legitimately happen whenever the manager's config_hash doesn't (yet)
     // resolve to real content -- e.g. its "0" sentinel for "nothing resolved yet for this
     // group set" right after a group membership change (confirmed with the manager team)

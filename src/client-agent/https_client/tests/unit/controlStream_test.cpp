@@ -1002,6 +1002,48 @@ TEST_F(ControlStreamTest, FailedDownloadRetriesOnTheNextNotify)
     EXPECT_EQ("abc", m_configHash.get());
 }
 
+TEST_F(ControlStreamTest, AnOversizedConfigIsDownloadedOnceUntilTheManagerReportsAnotherHash)
+{
+    std::string managerHash = "ffff";
+    int downloads = 0;
+    EXPECT_CALL(m_performer, perform(_))
+    .WillRepeatedly(Invoke(
+                        [&](const HttpRequestSpec & spec)
+    {
+        if (spec.target == "/download")
+        {
+            downloads++;
+            auto oversized = response(TransportStatus::OtherError, 200);
+            oversized.sizeLimitExceeded = true;
+            return oversized;
+        }
+
+        if (bodyOf(spec).find("startup") != std::string::npos)
+        {
+            return response(TransportStatus::Ok, 200, "{}");
+        }
+
+        return response(TransportStatus::Ok, 200, R"({"status":"ok","agent":{"groups":["default"],)"
+                        R"("config_token":"default","config_hash":")" + managerHash + R"("}})");
+    }));
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify -> one attempt, too large.
+    m_stream.step(m_waiter); // Same hash: skipped.
+    EXPECT_EQ(1, downloads);
+
+    managerHash = "eeee";
+    m_stream.step(m_waiter); // Another configuration: tried.
+    EXPECT_EQ(2, downloads);
+
+    managerHash = "abc";     // The local one: nothing to download.
+    m_stream.step(m_waiter);
+    managerHash = "eeee";    // Back after another hash: tried again.
+    m_stream.step(m_waiter);
+    EXPECT_EQ(3, downloads);
+    EXPECT_EQ("abc", m_configHash.get());
+}
+
 TEST_F(ControlStreamTest, DrainStepSendsBareShutdown)
 {
     // Even with a settings refresh armed and a task-bearing response, the

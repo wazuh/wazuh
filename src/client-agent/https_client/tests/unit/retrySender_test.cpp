@@ -104,6 +104,20 @@ namespace
     };
 } // namespace
 
+TEST_F(RetrySenderTest, AnOversizedReplyIsRetriedUnlessTheRequestSaysNot)
+{
+    auto oversized = response(TransportStatus::OtherError, 200);
+    oversized.sizeLimitExceeded = true;
+    EXPECT_CALL(m_performer, perform(_)).Times(3).WillRepeatedly(Return(oversized));
+    m_waiter.script({true});
+
+    auto spec = makeSpec();
+    EXPECT_EQ(OutcomeClass::Unreachable, m_sender.send(spec, m_waiter, 2).outcome); // Two attempts.
+
+    spec.retryOversizedReply = false;
+    EXPECT_EQ(OutcomeClass::Unreachable, m_sender.send(spec, m_waiter, 2).outcome); // One.
+}
+
 TEST_F(RetrySenderTest, SuccessOnFirstAttemptSignsAndResetsBackoff)
 {
     std::vector<std::string> seenHeaders;
