@@ -91,3 +91,25 @@ std::optional<std::wstring> ServicesHelper::readServiceDllFromParameters(const s
 
     return buffer;
 }
+
+bool ServicesHelper::isLocalFile(const std::wstring& path)
+{
+    // Only fixed drives: a network, removable or optical one would be reached on every scan, and an
+    // empty one can raise a "no disk" prompt.
+    if (path.size() < 2 || path[1] != L':' || GetDriveTypeW((path.substr(0, 2) + L"\\").c_str()) != DRIVE_FIXED)
+    {
+        return false;
+    }
+
+    // The agent is a 32-bit process: without this, a System32 path is looked up in SysWOW64.
+    PVOID redirection {nullptr};
+    const BOOL redirectionDisabled = Wow64DisableWow64FsRedirection(&redirection);
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+
+    if (redirectionDisabled)
+    {
+        Wow64RevertWow64FsRedirection(redirection);
+    }
+
+    return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}

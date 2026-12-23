@@ -345,6 +345,130 @@ TEST_F(SyscollectorBaselineTest, ReenabledCollectorRefillsItsTableWithoutReporti
     EXPECT_GT(baseline(SERVICES_TABLE), 0);
 }
 
+// A services row as the previous version stored it: no file_path, so a different key.
+static std::shared_ptr<NiceMock<MockSysInfo>> makeOldShapeServiceSysInfo()
+{
+    auto service = nlohmann::json::parse(SERVICE_JSON);
+    service["file_path"] = " ";
+    service["process_executable"] = "/lib/systemd/system/wazuh-agent.service";
+
+    const auto spInfo {std::make_shared<NiceMock<MockSysInfo>>()};
+    ON_CALL(*spInfo, users()).WillByDefault(Return(usersData(false)));
+    ON_CALL(*spInfo, services()).WillByDefault(Return(nlohmann::json::array({service})));
+    ON_CALL(*spInfo, browserExtensions()).WillByDefault(Return(nlohmann::json::array()));
+    return spInfo;
+}
+
+// An agent upgraded from a version that stored the services rows in another shape: the scan that
+// rewrites them updates the inventory, deleting the old documents and creating the new ones,
+// without reporting every service as deleted and installed. Other tables keep reporting.
+TEST_F(SyscollectorBaselineTest, UpgradeRewritesTheServicesWithoutReporting)
+{
+    initModule({.users = true, .services = true}, makeOldShapeServiceSysInfo());
+    Syscollector::instance().scan();
+    ASSERT_GT(baseline(SERVICES_TABLE), 0);
+    Syscollector::instance().destroy();
+
+    // The database of the previous version, before the services upgrade.
+    execSql("PRAGMA user_version = " + std::to_string(UPGRADE_SQL_STATEMENTS.size()) + ";");
+    clearCaptures();
+
+    scanOnce({.users = true, .services = true}, true);
+
+    EXPECT_TRUE(reportsOf(SERVICES_TABLE).empty());
+    EXPECT_EQ(reportsOf(USERS_TABLE)["created"], 1);
+    // The old document deleted and the new one created.
+    EXPECT_EQ(persistedTo(SYSCOLLECTOR_SYNC_INDEX_SERVICES), 2);
+    EXPECT_GT(baseline(SERVICES_TABLE), 0);
+}
+
+// notify_first_scan asks for the first scan of a table, not for the rewrite of an upgrade.
+TEST_F(SyscollectorBaselineTest, UpgradeRewritesTheServicesWithoutReportingWithNotifyFirstScan)
+{
+    initModule({.users = true, .services = true}, makeOldShapeServiceSysInfo(), true);
+    Syscollector::instance().scan();
+    ASSERT_GT(baseline(SERVICES_TABLE), 0);
+    Syscollector::instance().destroy();
+
+    execSql("PRAGMA user_version = " + std::to_string(UPGRADE_SQL_STATEMENTS.size()) + ";");
+    clearCaptures();
+
+    scanOnce({.users = true, .services = true}, true, true);
+
+    EXPECT_TRUE(reportsOf(SERVICES_TABLE).empty());
+    EXPECT_EQ(reportsOf(USERS_TABLE)["created"], 1);
+    EXPECT_EQ(persistedTo(SYSCOLLECTOR_SYNC_INDEX_SERVICES), 2);
+    EXPECT_GT(baseline(SERVICES_TABLE), 0);
+}
+
+// The upgrade marks only a real baseline: a services table the cleanup emptied before the upgrade
+// still reports its first scan when notify_first_scan asks for it.
+TEST_F(SyscollectorBaselineTest, UpgradeKeepsAServicesTableWithoutBaselineAsAFirstScan)
+{
+    scanOnce({.users = true, .services = true}, false, true);
+    Syscollector::instance().destroy();
+
+    scanOnce({.users = true, .services = false}, false, true);
+    Syscollector::instance().deleteDisableCollectorsData();
+    ASSERT_EQ(baseline(SERVICES_TABLE), 0);
+    Syscollector::instance().destroy();
+
+    execSql("PRAGMA user_version = " + std::to_string(UPGRADE_SQL_STATEMENTS.size()) + ";");
+    clearCaptures();
+
+    scanOnce({.users = true, .services = true}, false, true);
+
+    EXPECT_EQ(reportsOf(SERVICES_TABLE)["created"], 1);
+    EXPECT_GT(baseline(SERVICES_TABLE), 0);
+}
+
+// A services task that fails on the scan after the upgrade keeps the rewrite marker, so the next
+// scan, which rewrites the rows, is still not reported.
+TEST_F(SyscollectorBaselineTest, FailedScanAfterTheUpgradeKeepsTheServicesRewriteQuiet)
+{
+#ifdef WIN32
+    GTEST_SKIP() << "Skipping FailedScanAfterTheUpgradeKeepsTheServicesRewriteQuiet test on Windows due to exception handling issues in Wine environment";
+#endif
+    initModule({.users = true, .services = true}, makeOldShapeServiceSysInfo(), true);
+    Syscollector::instance().scan();
+    ASSERT_GT(baseline(SERVICES_TABLE), 0);
+    Syscollector::instance().destroy();
+
+    execSql("PRAGMA user_version = " + std::to_string(UPGRADE_SQL_STATEMENTS.size()) + ";");
+
+    const auto failing {std::make_shared<NiceMock<MockSysInfo>>()};
+    ON_CALL(*failing, users()).WillByDefault(Return(usersData(false)));
+    ON_CALL(*failing, services()).WillByDefault([]() -> nlohmann::json
+    {
+        throw std::runtime_error {"services collector failed"};
+    });
+    initModule({.users = true, .services = true}, failing, true);
+    Syscollector::instance().scan();
+    EXPECT_EQ(baseline(SERVICES_TABLE), SCAN_BASELINE_REWRITTEN);
+    Syscollector::instance().destroy();
+    clearCaptures();
+
+    scanOnce({.users = true, .services = true}, true, true);
+
+    EXPECT_TRUE(reportsOf(SERVICES_TABLE).empty());
+    EXPECT_EQ(persistedTo(SYSCOLLECTOR_SYNC_INDEX_SERVICES), 2);
+    EXPECT_GT(baseline(SERVICES_TABLE), 0);
+}
+
+// Without the upgrade, the same rewrite reports the service as deleted and installed.
+TEST_F(SyscollectorBaselineTest, ServiceKeyChangeIsReportedOnceUpgraded)
+{
+    initModule({.users = true, .services = true}, makeOldShapeServiceSysInfo());
+    Syscollector::instance().scan();
+    Syscollector::instance().destroy();
+    clearCaptures();
+
+    scanOnce({.users = true, .services = true}, false);
+
+    EXPECT_EQ(reportsOf(SERVICES_TABLE)["deleted"], 1);
+    EXPECT_EQ(reportsOf(SERVICES_TABLE)["created"], 1);
+}
+
 // notify_first_scan asks for first-scan events, and a refill is one.
 TEST_F(SyscollectorBaselineTest, ReenabledCollectorReportsWhenFirstScanEventsAreRequested)
 {

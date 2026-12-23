@@ -9,7 +9,6 @@
  */
 #include "sysInfo.hpp"
 #include <deque>
-#include <optional>
 #include "cmdHelper.h"
 #include "stringHelper.h"
 #include <filesystem_utils.hpp>
@@ -41,6 +40,7 @@
 #include "sudoers_unix.hpp"
 #include "users_darwin.hpp"
 #include "launchd_darwin.hpp"
+#include "services/serviceRecord.h"
 #include "chrome.hpp"
 #include "safari_darwin.hpp"
 #include "firefox.hpp"
@@ -698,109 +698,10 @@ nlohmann::json SysInfo::getServices() const
     nlohmann::json result = nlohmann::json::array();
 
     LaunchdProvider servicesProvider{nullptr};
-    auto collectedServices = servicesProvider.collect();
 
-    for (auto& svc : collectedServices)
+    for (const auto& svc : servicesProvider.collect())
     {
-        nlohmann::json serviceItem{};
-
-        // Convert string fields to int
-        auto stringToInt = [&svc](const std::string & fieldName) -> int
-        {
-            if (svc.contains(fieldName))
-            {
-                try
-                {
-                    auto valueStr = svc[fieldName].get<std::string>();
-                    return valueStr.empty() ? 0 : std::stoi(valueStr);
-                }
-                catch (const std::exception&)
-                {
-                    return 0;
-                }
-            }
-
-            return 0;
-        };
-
-        auto field = [&svc](const std::string & fieldName)
-        {
-            return svc.value(fieldName, std::string{});
-        };
-
-        // The provider renders plist booleans as the words "true"/"false", and as "0"/"1" when the
-        // plist spells them as numbers. std::stoi parses neither vocabulary, so boolean-backed
-        // fields go through this one normalization. An unrecognised spelling has no boolean
-        // meaning, which includes LAUNCHD_UNEVALUATED_VALUE.
-        auto launchdBool = [](const std::string & value) -> std::optional<bool>
-        {
-            if (value == "true" || value == "1")
-            {
-                return true;
-            }
-
-            if (value == "false" || value == "0")
-            {
-                return false;
-            }
-
-            return std::nullopt;
-        };
-
-        // ECS mapping based on the provided table
-        serviceItem["service_id"]           = (svc.contains("label") && !svc["label"].get<std::string>().empty()) ? svc["label"] : UNKNOWN_VALUE;
-        serviceItem["service_name"]         = svc.value("name",         UNKNOWN_VALUE);
-        serviceItem["service_description"]  = UNKNOWN_VALUE;
-        serviceItem["service_type"]         = svc.value("process_type", UNKNOWN_VALUE);
-        serviceItem["service_state"]        = UNKNOWN_VALUE;
-        serviceItem["service_sub_state"]    = UNKNOWN_VALUE;
-
-        // An unset Disabled key means enabled, which is the launchd default. Anything the
-        // normalization above cannot read as a boolean, such as a feature flag conditional, is a
-        // form we cannot evaluate and must not report either way.
-        const auto disabledValue = field("disabled");
-        const auto disabled = launchdBool(disabledValue);
-
-        if (disabled.has_value())
-        {
-            serviceItem["service_enabled"] = disabled.value() ? "0" : "1";
-        }
-        else if (disabledValue.empty())
-        {
-            serviceItem["service_enabled"] = "1";
-        }
-        else
-        {
-            serviceItem["service_enabled"] = UNKNOWN_VALUE;
-        }
-
-        serviceItem["service_start_type"]                    = svc.value("run_at_load",         UNKNOWN_VALUE);
-        serviceItem["service_restart"]                       = svc.value("keep_alive",          UNKNOWN_VALUE);
-        serviceItem["service_frequency"]                     = stringToInt("start_interval");
-        serviceItem["service_starts_on_mount"]               = launchdBool(field("start_on_mount")).value_or(false) ? 1 : 0;
-        serviceItem["service_starts_on_path_modified"]       = svc.value("watch_paths",         UNKNOWN_VALUE);
-        serviceItem["service_starts_on_not_empty_directory"] = svc.value("queue_directories",   UNKNOWN_VALUE);
-        serviceItem["service_inetd_compatibility"]           = launchdBool(field("inetd_compatibility")).value_or(false) ? 1 : 0;
-        serviceItem["process_pid"]                           = 0;
-        serviceItem["process_executable"]                    = svc.value("program",             UNKNOWN_VALUE);
-        serviceItem["process_args"]                          = svc.value("program_arguments",   UNKNOWN_VALUE);
-        serviceItem["process_user_name"]                     = svc.value("username",            UNKNOWN_VALUE);
-        serviceItem["process_group_name"]                    = svc.value("groupname",           UNKNOWN_VALUE);
-        serviceItem["process_working_directory"]             = svc.value("working_directory",   UNKNOWN_VALUE);
-        serviceItem["process_root_directory"]                = svc.value("root_directory",      UNKNOWN_VALUE);
-        serviceItem["file_path"]                             = (svc.contains("path") && !svc["path"].get<std::string>().empty()) ? svc["path"] : UNKNOWN_VALUE;
-        serviceItem["service_address"]                       = UNKNOWN_VALUE;
-        serviceItem["log_file_path"]                         = svc.value("stdout_path",         UNKNOWN_VALUE);
-        serviceItem["error_log_file_path"]                   = svc.value("stderr_path",         UNKNOWN_VALUE);
-        serviceItem["service_exit_code"]                     = 0;
-        serviceItem["service_win32_exit_code"]               = 0;
-        serviceItem["service_following"]                     = UNKNOWN_VALUE;
-        serviceItem["service_object_path"]                   = UNKNOWN_VALUE;
-        serviceItem["service_target_ephemeral_id"]           = 0;
-        serviceItem["service_target_type"]                   = UNKNOWN_VALUE;
-        serviceItem["service_target_address"]                = UNKNOWN_VALUE;
-
-        result.push_back(std::move(serviceItem));
+        result.push_back(ServiceRecord::fromLaunchdJob(svc));
     }
 
     return result;

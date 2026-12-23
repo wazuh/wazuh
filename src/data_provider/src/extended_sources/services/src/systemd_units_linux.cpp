@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <functional>
@@ -24,6 +25,8 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 #include "dbus_wrapper.hpp"
 #include "systemd_units_linux.hpp"
 #include "stringHelper.h"
@@ -87,10 +90,281 @@ namespace
         return Utils::trim(value, " \t\r");
     }
 
+    void appendUtf8(uint32_t codePoint, std::string& out)
+    {
+        if (codePoint < 0x80)
+        {
+            out += static_cast<char>(codePoint);
+        }
+        else if (codePoint < 0x800)
+        {
+            out += static_cast<char>(0xC0 | (codePoint >> 6));
+            out += static_cast<char>(0x80 | (codePoint & 0x3F));
+        }
+        else if (codePoint < 0x10000)
+        {
+            out += static_cast<char>(0xE0 | (codePoint >> 12));
+            out += static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (codePoint & 0x3F));
+        }
+        else
+        {
+            out += static_cast<char>(0xF0 | (codePoint >> 18));
+            out += static_cast<char>(0x80 | ((codePoint >> 12) & 0x3F));
+            out += static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F));
+            out += static_cast<char>(0x80 | (codePoint & 0x3F));
+        }
+    }
+
+    // systemd's cunescape_one(): text[i] is the character after a backslash. On success, i is
+    // left on the last character of the escape. NUL bytes are rejected, as in systemd.
+    bool unescapeOne(const std::string& text, size_t& i, std::string& out)
+    {
+        if (i >= text.size())
+        {
+            return false;
+        }
+
+        const auto hexDigits = [&text](size_t from, size_t count, uint32_t& value)
+        {
+            if (from + count > text.size())
+            {
+                return false;
+            }
+
+            value = 0;
+
+            for (size_t k = from; k < from + count; ++k)
+            {
+                const auto c = static_cast<unsigned char>(text[k]);
+
+                if (!std::isxdigit(c))
+                {
+                    return false;
+                }
+
+                value = value * 16 + static_cast<uint32_t>(std::isdigit(c) ? c - '0' : std::tolower(c) - 'a' + 10);
+            }
+
+            return true;
+        };
+
+        switch (text[i])
+        {
+            case 'a':
+                out += '\a';
+                return true;
+
+            case 'b':
+                out += '\b';
+                return true;
+
+            case 'f':
+                out += '\f';
+                return true;
+
+            case 'n':
+                out += '\n';
+                return true;
+
+            case 'r':
+                out += '\r';
+                return true;
+
+            case 't':
+                out += '\t';
+                return true;
+
+            case 'v':
+                out += '\v';
+                return true;
+
+            case 's':
+                out += ' ';
+                return true;
+
+            case '\\':
+            case '"':
+            case '\'':
+                out += text[i];
+                return true;
+
+            case 'x':
+                {
+                    uint32_t value {0};
+
+                    if (!hexDigits(i + 1, 2, value) || value == 0)
+                    {
+                        return false;
+                    }
+
+                    out += static_cast<char>(value);
+                    i += 2;
+                    return true;
+                }
+
+            case 'u':
+            case 'U':
+                {
+                    const size_t count = text[i] == 'u' ? 4 : 8;
+                    uint32_t value {0};
+
+                    if (!hexDigits(i + 1, count, value) || value == 0 || value > 0x10FFFF ||
+                            (value >= 0xD800 && value <= 0xDFFF))
+                    {
+                        return false;
+                    }
+
+                    appendUtf8(value, out);
+                    i += count;
+                    return true;
+                }
+
+            default:
+                break;
+        }
+
+        // Three octal digits.
+        if (i + 2 < text.size() && text[i] >= '0' && text[i] <= '7' && text[i + 1] >= '0' && text[i + 1] <= '7' &&
+                text[i + 2] >= '0' && text[i + 2] <= '7')
+        {
+            const auto value = (text[i] - '0') * 64 + (text[i + 1] - '0') * 8 + (text[i + 2] - '0');
+
+            if (value == 0 || value > 0xFF)
+            {
+                return false;
+            }
+
+            out += static_cast<char>(value);
+            i += 2;
+            return true;
+        }
+
+        return false;
+    }
+
+    /// @brief A word of an ExecStart value.
+    struct ExecWord
+    {
+        std::string text;
+
+        /// @brief An unquoted, unescaped ";": the end of a command.
+        bool separator {false};
+    };
+
+    // Splits a value into words as systemd's extract_first_word_and_warn() does with EXTRACT_UNQUOTE
+    // and EXTRACT_CUNESCAPE. A quote can start anywhere in a word. An escape systemd does not know
+    // is kept as written, as its EXTRACT_UNESCAPE_RELAX retry does. Nothing on a bad quote.
+    std::optional<std::vector<ExecWord>> splitExecWords(const std::string& value)
+    {
+        constexpr std::string_view SEPARATORS {" \t\n\r"};
+        std::vector<ExecWord> words;
+        size_t i {0};
+
+        while (true)
+        {
+            while (i < value.size() && SEPARATORS.find(value[i]) != std::string_view::npos)
+            {
+                ++i;
+            }
+
+            if (i == value.size())
+            {
+                return words;
+            }
+
+            const auto start = i;
+
+            // A lone "\;" is a literal ";", not an escape.
+            if (value.compare(i, 2, "\\;") == 0 &&
+                    (i + 2 == value.size() || SEPARATORS.find(value[i + 2]) != std::string_view::npos))
+            {
+                words.push_back({";", false});
+                i += 2;
+                continue;
+            }
+
+            std::string word;
+            char quote {'\0'};
+
+            for (; i < value.size(); ++i)
+            {
+                const auto c = value[i];
+
+                if (quote == '\0' && SEPARATORS.find(c) != std::string_view::npos)
+                {
+                    break;
+                }
+
+                if (c == '\\')
+                {
+                    if (++i == value.size())
+                    {
+                        // A trailing backslash is kept, unless it leaves a quote open.
+                        word += '\\';
+                        break;
+                    }
+
+                    if (!unescapeOne(value, i, word))
+                    {
+                        word += '\\';
+                        word += value[i];
+                    }
+                }
+                else if (quote != '\0' && c == quote)
+                {
+                    quote = '\0';
+                }
+                else if (quote == '\0' && (c == '"' || c == '\''))
+                {
+                    quote = c;
+                }
+                else
+                {
+                    word += c;
+                }
+            }
+
+            if (quote != '\0')
+            {
+                return std::nullopt;
+            }
+
+            words.push_back({std::move(word), value.compare(start, i - start, ";") == 0});
+        }
+    }
+
+    // systemd's path_simplify(): no repeated slashes, "." components or trailing slash.
+    std::string simplifyPath(const std::string& path)
+    {
+        const bool absolute = !path.empty() && path[0] == '/';
+        std::string result {absolute ? "/" : ""};
+        std::istringstream components {path};
+        std::string component;
+
+        while (std::getline(components, component, '/'))
+        {
+            if (component.empty() || component == ".")
+            {
+                continue;
+            }
+
+            if (!result.empty() && result.back() != '/')
+            {
+                result += '/';
+            }
+
+            result += component;
+        }
+
+        return result.empty() ? path : result;
+    }
+
     void parseUnitLine(const std::string& line,
                        std::string& section,
                        UnitFileValues& values,
-                       const std::function<bool(std::string&)>& expand)
+                       const std::function<bool(std::string&)>& expand,
+                       const ExecStartRules& rules)
     {
         if (line.empty())
         {
@@ -130,6 +404,22 @@ namespace
             return;
         }
 
+        // Several commands are allowed; only the first is kept. An empty assignment resets them.
+        if (section == "[Service]" && key == "ExecStart")
+        {
+            if (value.empty())
+            {
+                values.execPath.clear();
+                values.execArgv.clear();
+            }
+            else if (values.execPath.empty())
+            {
+                SystemdUnitsProvider::parseExecStart(value, values.execPath, values.execArgv, expand, rules);
+            }
+
+            return;
+        }
+
         const bool relevant = (section == "[Unit]" && (key == "Description" || key == "SourcePath")) ||
                               (section == "[Service]" && key == "User");
 
@@ -160,10 +450,52 @@ namespace
     constexpr unsigned int DYNAMIC_USER_VERSION {232};
     constexpr unsigned int UNKNOWN_SPECIFIER_REJECTED_VERSION {236};
 
+    // ExecStart: a program name without a path is kept as written, and looked up when the
+    // command runs, from 247 (checked on 246 and 247); "|" runs it through a shell from 258.
+    constexpr unsigned int EXEC_NAME_KEPT_VERSION {247};
+    constexpr unsigned int EXEC_SHELL_PREFIX_VERSION {258};
+
     // An unknown version (0) is taken as a current one.
     bool supportedSince(unsigned int systemdVersion, unsigned int since)
     {
         return systemdVersion == 0 || systemdVersion >= since;
+    }
+
+    // Before 247 systemd looks a program name up in its built-in $PATH when it loads the unit,
+    // and stores the path found; a unit whose program is not found is left without the command.
+    bool findInSystemdPath(std::string& name)
+    {
+        static const std::vector<std::string> DIRECTORIES
+        {
+            "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"
+        };
+
+        for (const auto& directory : DIRECTORIES)
+        {
+            const auto candidate = directory + "/" + name;
+            std::error_code ec;
+
+            if (std::filesystem::is_regular_file(candidate, ec) && ::access(candidate.c_str(), X_OK) == 0)
+            {
+                name = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    ExecStartRules execStartRules(unsigned int systemdVersion)
+    {
+        ExecStartRules rules;
+        rules.shellPrefix = supportedSince(systemdVersion, EXEC_SHELL_PREFIX_VERSION);
+
+        if (!supportedSince(systemdVersion, EXEC_NAME_KEPT_VERSION))
+        {
+            rules.resolveName = findInSystemdPath;
+        }
+
+        return rules;
     }
 
     SystemdUnitsSettings defaultSettings()
@@ -823,15 +1155,16 @@ namespace
             return expandSpecifiers(value, unitName, fragmentPath, systemdVersion, facts);
         };
 
+        const auto rules = execStartRules(systemdVersion);
         std::istringstream fragment {content};
-        values = SystemdUnitsProvider::parseUnitFile(fragment, std::move(values), expand);
+        values = SystemdUnitsProvider::parseUnitFile(fragment, std::move(values), expand, rules);
 
         for (const auto& dropInPath : dropInFiles(dropInDirectories))
         {
             if (readRegularFile(dropInPath, content) == ReadResult::Read)
             {
                 std::istringstream dropIn {content};
-                values = SystemdUnitsProvider::parseUnitFile(dropIn, std::move(values), expand);
+                values = SystemdUnitsProvider::parseUnitFile(dropIn, std::move(values), expand, rules);
             }
         }
 
@@ -899,7 +1232,8 @@ namespace
 
 UnitFileValues SystemdUnitsProvider::parseUnitFile(std::istream& input,
                                                    UnitFileValues values,
-                                                   const std::function<bool(std::string&)>& expand)
+                                                   const std::function<bool(std::string&)>& expand,
+                                                   const ExecStartRules& rules)
 {
     std::string section;
     std::string rawLine;
@@ -908,34 +1242,162 @@ UnitFileValues SystemdUnitsProvider::parseUnitFile(std::istream& input,
 
     while (std::getline(input, rawLine))
     {
-        auto part = trim(rawLine);
+        if (!rawLine.empty() && rawLine.back() == '\r')
+        {
+            rawLine.pop_back();
+        }
 
         // Comments are ignored, also between continued lines.
-        if (!part.empty() && (part[0] == '#' || part[0] == ';'))
+        const auto first = rawLine.find_first_not_of(" \t");
+
+        if (first != std::string::npos && (rawLine[first] == '#' || rawLine[first] == ';'))
         {
             continue;
         }
 
-        // A trailing backslash joins the next line, the backslash becoming a space.
-        if (!part.empty() && part.back() == '\\')
+        // As systemd joins them: lines are kept as written, so a continued line keeps its
+        // indentation (it matters inside a quoted argument), and only an unescaped trailing
+        // backslash, which becomes a space, joins the next line.
+        size_t backslashes {0};
+
+        while (backslashes < rawLine.size() && rawLine[rawLine.size() - 1 - backslashes] == '\\')
         {
-            part.back() = ' ';
-            pending += part;
+            ++backslashes;
+        }
+
+        pending += rawLine;
+
+        if (backslashes % 2 == 1)
+        {
+            pending.back() = ' ';
             continued = true;
             continue;
         }
 
-        parseUnitLine(continued ? pending + part : part, section, values, expand);
+        parseUnitLine(trim(pending), section, values, expand, rules);
         pending.clear();
         continued = false;
     }
 
     if (continued)
     {
-        parseUnitLine(pending, section, values, expand);
+        parseUnitLine(trim(pending), section, values, expand, rules);
     }
 
     return values;
+}
+
+bool SystemdUnitsProvider::parseExecStart(const std::string& value,
+                                          std::string& path,
+                                          std::vector<std::string>& argv,
+                                          const std::function<bool(std::string&)>& expand,
+                                          const ExecStartRules& rules)
+{
+    const auto words = splitExecWords(value);
+
+    if (!words)
+    {
+        return false;
+    }
+
+    // A ";" before the first command separates nothing.
+    auto word = words->begin();
+
+    while (word != words->end() && word->text == ";")
+    {
+        ++word;
+    }
+
+    if (word == words->end())
+    {
+        return false;
+    }
+
+    // Prefixes, each at most once; "+" excludes "!", which may be doubled.
+    const auto& first = word->text;
+    bool ignoreFailure {false};
+    bool separateArgv0 {false};
+    bool noEnvironment {false};
+    bool privileged {false};
+    bool viaShell {false};
+    int noSetuid {0};
+    size_t prefixLength {0};
+
+    for (; prefixLength < first.size(); ++prefixLength)
+    {
+        const auto c = first[prefixLength];
+
+        if (c == '-' && !ignoreFailure)
+        {
+            ignoreFailure = true;
+        }
+        else if (c == '@' && !separateArgv0)
+        {
+            separateArgv0 = true;
+        }
+        else if (c == ':' && !noEnvironment)
+        {
+            noEnvironment = true;
+        }
+        else if (c == '+' && !privileged && noSetuid == 0)
+        {
+            privileged = true;
+        }
+        else if (c == '!' && !privileged && noSetuid < 2)
+        {
+            ++noSetuid;
+        }
+        else if (c == '|' && !viaShell && rules.shellPrefix)
+        {
+            viaShell = true;
+        }
+        else
+        {
+            break;
+        }
+    }
+
+    std::string executable {first.substr(prefixLength)};
+
+    // An absolute path, or a file name searched for by systemd; not a directory.
+    if ((expand && !expand(executable)) || executable.empty() || executable.back() == '/' ||
+            (executable.front() != '/' && executable.find('/') != std::string::npos))
+    {
+        return false;
+    }
+
+    if (executable.front() != '/' && rules.resolveName && !rules.resolveName(executable))
+    {
+        return false;
+    }
+
+    std::vector<std::string> arguments;
+
+    if (!separateArgv0)
+    {
+        arguments.push_back(executable);
+    }
+
+    for (++word; word != words->end() && !word->separator; ++word)
+    {
+        auto argument = word->text;
+
+        if (expand && !expand(argument))
+        {
+            return false;
+        }
+
+        arguments.push_back(std::move(argument));
+    }
+
+    if (arguments.empty())
+    {
+        return false;
+    }
+
+    path = simplifyPath(executable);
+    argv = std::move(arguments);
+    return true;
 }
 
 std::string SystemdUnitsProvider::instanceLinkState(const std::string& linkPath)
@@ -1061,6 +1523,9 @@ nlohmann::json SystemdUnitsProvider::collect()
         row["source_path"] = unit.sourcePath;
         row["user"] = unit.user;
         row["unit_file_state"] = unit.unitFileState;
+        row["main_pid"] = unit.mainPid;
+        row["exec_path"] = unit.execPath;
+        row["exec_args"] = unit.execArgv;
 
         result.push_back(std::move(row));
     }
@@ -1205,8 +1670,15 @@ SystemdUnitsProvider::CollectionStatus SystemdUnitsProvider::getSystemdUnits(std
                 {
                     unit.unitFileState = std::move(value);
                 }
+                else if (query.columnName == "main_pid")
+                {
+                    unit.mainPid = static_cast<uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
+                }
             }
         }
+
+        m_dbusWrapper->getExecCommand(conn, "org.freedesktop.systemd1", unit.objectPath,
+                                      "org.freedesktop.systemd1.Service", "ExecStart", unit.execPath, unit.execArgv);
 
         output.emplace_back(std::move(unit));
 
@@ -1305,6 +1777,32 @@ bool SystemdUnitsProvider::appendUnloadedUnitFiles(DBusConnection* conn,
     m_dbusWrapper->message_unref(reply);
     m_dbusWrapper->error_free(&err);
 
+    // A loaded unit takes the path listed for its file (or its template's), as an unloaded one
+    // does: FragmentPath is the link target for a link with the unit's name inside the unit
+    // directories, and on older systemd for a linked or masked unit too.
+    std::unordered_map<std::string, std::string> listedPaths;
+
+    for (const auto& [path, state] : entries)
+    {
+        listedPaths.emplace(std::filesystem::path(path).filename().string(), path);
+    }
+
+    for (auto& unit : output)
+    {
+        const auto name = unit.id + SERVICE_SUFFIX;
+        auto listed = listedPaths.find(name);
+
+        if (listed == listedPaths.end() && !unitInstance(name).empty())
+        {
+            listed = listedPaths.find(unitPrefix(name) + "@" + SERVICE_SUFFIX);
+        }
+
+        if (listed != listedPaths.end())
+        {
+            unit.fragmentPath = listed->second;
+        }
+    }
+
     // Aliases by the unit they point to; systemd also reads drop-ins under an alias's name.
     std::map<std::string, std::vector<std::string>> aliasesByTarget;
     std::unordered_set<std::string> aliasPaths;
@@ -1388,6 +1886,8 @@ bool SystemdUnitsProvider::appendUnloadedUnitFiles(DBusConnection* conn,
         unit.sourcePath = fileValues.sourcePath;
         unit.user = fileValues.user;
         unit.unitFileState = state;
+        unit.execPath = std::move(fileValues.execPath);
+        unit.execArgv = std::move(fileValues.execArgv);
 
         output.emplace_back(std::move(unit));
     }
@@ -1461,6 +1961,8 @@ bool SystemdUnitsProvider::appendUnloadedUnitFiles(DBusConnection* conn,
         unit.sourcePath = fileValues.sourcePath;
         unit.user = fileValues.user;
         unit.unitFileState = instanceLinkState(linkPath);
+        unit.execPath = std::move(fileValues.execPath);
+        unit.execArgv = std::move(fileValues.execArgv);
 
         output.emplace_back(std::move(unit));
     }
