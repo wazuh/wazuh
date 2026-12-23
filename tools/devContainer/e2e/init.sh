@@ -169,7 +169,9 @@ function open_manager_listeners() {
 
     # The installer leaves the legacy channel out; the 4.x containers enroll on 1515 and report on 1514.
     grep -q '<legacy>' "$conf" || sed -i 's|^\( *\)</remote>|    <legacy>\n      <enabled>yes</enabled>\n    </legacy>\n\1</remote>|' "$conf"
-    sed -i "/<legacy>/,/<\/legacy>/s|<enabled>no</enabled>|<enabled>yes</enabled>|" "$conf"
+    # A one-line block must not open the range: it would run to the end of the file.
+    sed -i -e "s|<legacy><enabled>no</enabled>|<legacy><enabled>yes</enabled>|" \
+        -e "/<legacy>.*<\/legacy>/!{/<legacy>/,/<\/legacy>/s|<enabled>no</enabled>|<enabled>yes</enabled>|}" "$conf"
 
     # Editors and package upgrades reset the group; remoted runs as wazuh-manager
     # and reports a permission failure as "Error reading XML file (line 0)".

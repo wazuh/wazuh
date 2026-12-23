@@ -94,7 +94,9 @@ sed -i "s#<host>https://[^<]*</host>#<host>https://${INDEXER_HOST}:${INDEXER_POR
 
 # The installer leaves the legacy channel out; the workers serve 4.x agents on 1514/1515.
 grep -q '<legacy>' "$CONF" || sed -i 's#^\( *\)</remote>#    <legacy>\n      <enabled>yes</enabled>\n    </legacy>\n\1</remote>#' "$CONF"
-sed -i "/<legacy>/,/<\/legacy>/s#<enabled>no</enabled>#<enabled>yes</enabled>#" "$CONF"
+# A one-line block must not open the range: it would run to the end of the file.
+sed -i -e "s#<legacy><enabled>no</enabled>#<legacy><enabled>yes</enabled>#" \
+    -e "/<legacy>.*<\/legacy>/!{/<legacy>/,/<\/legacy>/s#<enabled>no</enabled>#<enabled>yes</enabled>#}" "$CONF"
 
 # Replace the <cluster> block with this node's definition (workers join the
 # master that runs on the host; no load balancer is involved).

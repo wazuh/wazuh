@@ -70,7 +70,9 @@ fi
 # ---------------------------------------------------------------- legacy channel
 # The installer leaves it out; the lab's 4.x agents (lab-agent4) enroll on 1515 and report on 1514.
 grep -q '<legacy>' "$CONF" || sed -i 's|^\( *\)</remote>|    <legacy>\n      <enabled>yes</enabled>\n    </legacy>\n\1</remote>|' "$CONF"
-sed -i "/<legacy>/,/<\/legacy>/s|<enabled>no</enabled>|<enabled>yes</enabled>|" "$CONF"
+# A one-line block must not open the range: it would run to the end of the file.
+sed -i -e "s|<legacy><enabled>no</enabled>|<legacy><enabled>yes</enabled>|" \
+    -e "/<legacy>.*<\/legacy>/!{/<legacy>/,/<\/legacy>/s|<enabled>no</enabled>|<enabled>yes</enabled>|}" "$CONF"
 
 # ---------------------------------------------------------------- remoted HTTPS
 # ca_certificate is NOT in the shipped configuration, so it falls back to the schema
