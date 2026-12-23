@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "deps_version": "4.10.6",
+  "deps_version": "4.10.7",
   "entries": [
     {
       "name": "audit-userspace",
