@@ -122,6 +122,12 @@ static int teardown_test_mode(void ** state) {
 }
 
 
+int __wrap_rem_send_to_queue(const char * message, const char * srcmsg) {
+    check_expected(message);
+    check_expected(srcmsg);
+    return mock();
+}
+
 int __wrap_send_msg(const char *agent_id, const char *msg, ssize_t msg_length) {
     check_expected(agent_id);
     check_expected(msg);
@@ -5257,27 +5263,66 @@ void test_save_controlmsg_shutdown(void **state)
     expect_string(__wrap_wdb_update_agent_connection_status, sync_status, "synced");
     will_return(__wrap_wdb_update_agent_connection_status, OS_SUCCESS);
 
-    expect_string(__wrap_SendMSG, message, "1:wazuh-remoted:ossec: Agent stopped: 'NEW_AGENT->10.2.2.5'.");
-    expect_string(__wrap_SendMSG, locmsg, "[001] (NEW_AGENT) 10.2.2.5");
-    expect_any(__wrap_SendMSG, loc);
-    will_return(__wrap_SendMSG, -1);
+    // The stopped message goes to the analysis queue
+    expect_string(__wrap_rem_send_to_queue, message, "1:wazuh-remoted:ossec: Agent stopped: 'NEW_AGENT->10.2.2.5'.");
+    expect_string(__wrap_rem_send_to_queue, srcmsg, "[001] (NEW_AGENT) 10.2.2.5");
+    will_return(__wrap_rem_send_to_queue, 0);
 
-    will_return(__wrap_strerror, "fail");
-    expect_string(__wrap__merror, formatted_msg, "(1210): Queue 'queue/sockets/queue' not accessible: 'fail'");
+    will_return(__wrap_OSHash_Delete_ex, NULL);
+    expect_string(__wrap_OSHash_Delete_ex, key, "001");
+    expect_value(__wrap_OSHash_Delete_ex, self, agent_data_hash);
 
-    expect_string(__wrap_StartMQ, path, DEFAULTQUEUE);
-    expect_value(__wrap_StartMQ, type, WRITE);
-    will_return(__wrap_StartMQ, -1);
+    save_controlmsg(&key, r_msg, msg_length, wdb_sock);
 
-    expect_string(__wrap__minfo, formatted_msg, "Successfully reconnected to 'queue/sockets/queue'");
+    free_keyentry(&key);
+    os_free(message);
+}
 
-    expect_string(__wrap_SendMSG, message, "1:wazuh-remoted:ossec: Agent stopped: 'NEW_AGENT->10.2.2.5'.");
-    expect_string(__wrap_SendMSG, locmsg, "[001] (NEW_AGENT) 10.2.2.5");
-    expect_any(__wrap_SendMSG, loc);
-    will_return(__wrap_SendMSG, -1);
+void test_save_controlmsg_shutdown_send_fail(void **state)
+{
+    char r_msg[OS_SIZE_128] = {0};
+    strcpy(r_msg, HC_SHUTDOWN);
+    keyentry key;
+    keyentry_init(&key, "NEW_AGENT", "001", "10.2.2.5", NULL);
+    memset(&key.peer_info, 0, sizeof(struct sockaddr_storage));
+    key.peer_info.ss_family = AF_INET;
 
-    will_return(__wrap_strerror, "fail");
-    expect_string(__wrap__merror, formatted_msg, "(1210): Queue 'queue/sockets/queue' not accessible: 'fail'");
+    size_t msg_length = sizeof(r_msg);
+    int *wdb_sock = NULL;
+
+    expect_any(__wrap_get_ipv4_string, address);
+    expect_any(__wrap_get_ipv4_string, address_size);
+    will_return(__wrap_get_ipv4_string, OS_INVALID);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Agent NEW_AGENT sent HC_SHUTDOWN from ''");
+
+    expect_string(__wrap_rem_inc_recv_ctrl_shutdown, agent_id, "001");
+
+    expect_function_call(__wrap_OSHash_Create);
+    will_return(__wrap_OSHash_Create, 1);
+    pending_data = OSHash_Create();
+
+    pending_data_t data;
+    char * message = strdup("shutdown message \n");
+    data.changed = false;
+    data.message = message;
+
+    expect_value(__wrap_OSHash_Get, self, pending_data);
+    expect_string(__wrap_OSHash_Get, key, "001");
+    will_return(__wrap_OSHash_Get, &data);
+
+    expect_function_call(__wrap_pthread_mutex_lock);
+    expect_function_call(__wrap_pthread_mutex_unlock);
+
+    expect_value(__wrap_wdb_update_agent_connection_status, id, 1);
+    expect_string(__wrap_wdb_update_agent_connection_status, connection_status, AGENT_CS_DISCONNECTED);
+    expect_string(__wrap_wdb_update_agent_connection_status, sync_status, "synced");
+    will_return(__wrap_wdb_update_agent_connection_status, OS_SUCCESS);
+
+    // The stopped message cannot be sent: the control message is still processed
+    expect_string(__wrap_rem_send_to_queue, message, "1:wazuh-remoted:ossec: Agent stopped: 'NEW_AGENT->10.2.2.5'.");
+    expect_string(__wrap_rem_send_to_queue, srcmsg, "[001] (NEW_AGENT) 10.2.2.5");
+    will_return(__wrap_rem_send_to_queue, -1);
 
     will_return(__wrap_OSHash_Delete_ex, NULL);
     expect_string(__wrap_OSHash_Delete_ex, key, "001");
@@ -5477,6 +5522,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_save_controlmsg_update_msg_lookfor_agent_group_fail, setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_save_controlmsg_startup, setup_agent_data, teardown_agent_data),
         cmocka_unit_test_setup_teardown(test_save_controlmsg_shutdown, setup_globals, teardown_globals),
+        cmocka_unit_test_setup_teardown(test_save_controlmsg_shutdown_send_fail, setup_globals, teardown_globals),
         cmocka_unit_test_setup_teardown(test_save_controlmsg_shutdown_wdb_fail, setup_globals, teardown_globals),
     };
     return cmocka_run_group_tests(tests, test_setup_group, test_teardown_group);

@@ -137,6 +137,57 @@ int __wrap_close(int __fd) {
     return mock();
 }
 
+/* Helpers for rem_send_to_queue */
+
+// Called while SendMSG() runs: set the errno of a failed send
+static int check_send_errno(const LargestIntegralType value, const LargestIntegralType check_value_data)
+{
+    errno = ECONNREFUSED;
+    return strcmp((const char *)value, (const char *)check_value_data) == 0;
+}
+
+static void expect_send_to_queue(const char * message, const char * locmsg, int ret)
+{
+    expect_check(__wrap_SendMSG, message, check_send_errno, cast_to_largest_integral_type(message));
+    expect_string(__wrap_SendMSG, locmsg, locmsg);
+    expect_value(__wrap_SendMSG, loc, SECURE_MQ);
+    will_return(__wrap_SendMSG, ret);
+}
+
+static void expect_start_queue(int ret)
+{
+    expect_string(__wrap_StartMQ, path, DEFAULTQUEUE);
+    expect_value(__wrap_StartMQ, type, WRITE);
+    will_return(__wrap_StartMQ, ret);
+}
+
+// The tests run in a message handler thread that is already connected to the analysis queue
+#define CONNECTED_QUEUE_FD 3
+
+static int setup_group(void ** state)
+{
+    analysis_queue_fd = CONNECTED_QUEUE_FD;
+    return 0;
+}
+
+// The checks above set errno: do not let it reach other tests
+static int teardown_send_to_queue(void ** state)
+{
+    errno = 0;
+    analysis_queue_fd = CONNECTED_QUEUE_FD;
+    return 0;
+}
+
+// Runs in another thread: it starts without a connection and sets its own
+static void * analysis_queue_fd_thread(void * arg)
+{
+    int * seen = arg;
+    seen[0] = analysis_queue_fd;
+    analysis_queue_fd = 9;
+    seen[1] = analysis_queue_fd;
+    return NULL;
+}
+
 /*****************WRAPS********************/
 int __wrap_w_mutex_lock(pthread_mutex_t *mutex) {
     check_expected_ptr(mutex);
@@ -1690,6 +1741,149 @@ void test_HandleSecureMessage_close_same_sock_2(void **state)
     os_free(keyentries);
 }
 
+void test_HandleSecureMessage_send_fail(void** state)
+{
+    char buffer[OS_MAXSTR + 1] = "!12!AAA";
+    message_t message = {.buffer = buffer, .size = 7, .sock = 1};
+    struct sockaddr_in peer_info;
+    int wdb_sock;
+
+    current_ts = 61;
+
+    logr.connection_overtake_time = 60;
+    analysis_queue_fd = 5;
+
+    keyentry** keyentries;
+    os_calloc(2, sizeof(keyentry*), keyentries);
+    keys.keyentries = keyentries;
+
+    keyentry* key = NULL;
+    os_calloc(1, sizeof(keyentry), key);
+
+    os_calloc(1, sizeof(os_ip), key->ip);
+
+    key->id = strdup("001");
+    key->sock = 1;
+    key->keyid = 1;
+    key->rcvd = 0;
+    key->ip->ip = "127.0.0.1";
+    key->name = strdup("name");
+
+    keys.keyentries[1] = key;
+
+    global_counter = 0;
+
+    peer_info.sin_family = AF_INET;
+    peer_info.sin_addr.s_addr = inet_addr("127.0.0.1");
+    memcpy(&message.addr, &peer_info, sizeof(peer_info));
+
+    expect_function_call(__wrap_key_lock_read);
+
+    // OS_IsAllowedDynamicID
+    expect_string(__wrap_OS_IsAllowedDynamicID, id, "12");
+    expect_string(__wrap_OS_IsAllowedDynamicID, srcip, "127.0.0.1");
+    will_return(__wrap_OS_IsAllowedDynamicID, 1);
+
+    // ReadSecMSG
+    expect_value(__wrap_ReadSecMSG, keys, &keys);
+    expect_string(__wrap_ReadSecMSG, buffer, "AAA");
+    expect_value(__wrap_ReadSecMSG, id, 1);
+    expect_string(__wrap_ReadSecMSG, srcip, "127.0.0.1");
+    will_return(__wrap_ReadSecMSG, message.size);
+    will_return(__wrap_ReadSecMSG, "AAA");
+    will_return(__wrap_ReadSecMSG, KS_VALID);
+
+    expect_function_call(__wrap_key_unlock);
+
+    // The message cannot be sent, not even after reconnecting: it is not counted as an event
+    expect_send_to_queue("AAA", "[001] (name) 127.0.0.1", -1);
+    expect_string(__wrap__merror, formatted_msg, "(1210): Queue 'queue/sockets/queue' not accessible: 'Connection refused'");
+    expect_start_queue(7);
+    expect_string(__wrap__minfo, formatted_msg, "Successfully reconnected to 'queue/sockets/queue'");
+    expect_send_to_queue("AAA", "[001] (name) 127.0.0.1", -1);
+    expect_string(__wrap__merror, formatted_msg, "(1210): Queue 'queue/sockets/queue' not accessible: 'Connection refused'");
+
+    HandleSecureMessage(&message, &wdb_sock);
+
+    assert_int_equal(analysis_queue_fd, OS_INVALID);
+
+    os_free(key->id);
+    os_free(key->ip);
+    os_free(key->name);
+    os_free(key);
+    os_free(keyentries);
+}
+
+/* Tests rem_send_to_queue */
+
+void test_rem_send_to_queue_success(void** state)
+{
+    analysis_queue_fd = 5;
+
+    expect_send_to_queue("1:location:message", "[001] (name) 127.0.0.1", 0);
+
+    assert_int_equal(rem_send_to_queue("1:location:message", "[001] (name) 127.0.0.1"), 0);
+    assert_int_equal(analysis_queue_fd, 5);
+}
+
+void test_rem_send_to_queue_first_message(void** state)
+{
+    // The first message of a thread opens its connection
+    analysis_queue_fd = OS_INVALID;
+
+    expect_start_queue(7);
+    expect_send_to_queue("1:location:message", "[001] (name) 127.0.0.1", 0);
+
+    assert_int_equal(rem_send_to_queue("1:location:message", "[001] (name) 127.0.0.1"), 0);
+    assert_int_equal(analysis_queue_fd, 7);
+}
+
+void test_rem_send_to_queue_reconnect(void** state)
+{
+    analysis_queue_fd = 5;
+
+    expect_send_to_queue("1:location:message", "[001] (name) 127.0.0.1", -1);
+    expect_string(__wrap__merror, formatted_msg, "(1210): Queue 'queue/sockets/queue' not accessible: 'Connection refused'");
+    expect_start_queue(7);
+    expect_string(__wrap__minfo, formatted_msg, "Successfully reconnected to 'queue/sockets/queue'");
+    expect_send_to_queue("1:location:message", "[001] (name) 127.0.0.1", 0);
+
+    assert_int_equal(rem_send_to_queue("1:location:message", "[001] (name) 127.0.0.1"), 0);
+    assert_int_equal(analysis_queue_fd, 7);
+}
+
+void test_rem_send_to_queue_reconnect_send_fail(void** state)
+{
+    analysis_queue_fd = 5;
+
+    expect_send_to_queue("1:location:message", "[001] (name) 127.0.0.1", -1);
+    expect_string(__wrap__merror, formatted_msg, "(1210): Queue 'queue/sockets/queue' not accessible: 'Connection refused'");
+    expect_start_queue(7);
+    expect_string(__wrap__minfo, formatted_msg, "Successfully reconnected to 'queue/sockets/queue'");
+    expect_send_to_queue("1:location:message", "[001] (name) 127.0.0.1", -1);
+    expect_string(__wrap__merror, formatted_msg, "(1210): Queue 'queue/sockets/queue' not accessible: 'Connection refused'");
+
+    assert_int_equal(rem_send_to_queue("1:location:message", "[001] (name) 127.0.0.1"), -1);
+    // SendMSG() closed the descriptor: it must not be used again
+    assert_int_equal(analysis_queue_fd, OS_INVALID);
+}
+
+void test_rem_send_to_queue_descriptor_per_thread(void** state)
+{
+    pthread_t thread;
+    int seen[2] = {0, 0};
+
+    analysis_queue_fd = 5;
+
+    assert_int_equal(pthread_create(&thread, NULL, analysis_queue_fd_thread, seen), 0);
+    assert_int_equal(pthread_join(thread, NULL), 0);
+
+    // The other thread had no connection, and its own does not replace this one
+    assert_int_equal(seen[0], OS_INVALID);
+    assert_int_equal(seen[1], 9);
+    assert_int_equal(analysis_queue_fd, 5);
+}
+
 void test_handle_new_tcp_connection_success(void **state)
 {
     struct sockaddr_in peer_info;
@@ -2520,6 +2714,13 @@ int main(void)
         cmocka_unit_test(test_HandleSecureMessage_close_idle_sock_control_msg_succes),
         cmocka_unit_test(test_HandleSecureMessage_close_same_sock),
         cmocka_unit_test(test_HandleSecureMessage_close_same_sock_2),
+        cmocka_unit_test_teardown(test_HandleSecureMessage_send_fail, teardown_send_to_queue),
+        // Tests rem_send_to_queue
+        cmocka_unit_test_teardown(test_rem_send_to_queue_success, teardown_send_to_queue),
+        cmocka_unit_test_teardown(test_rem_send_to_queue_first_message, teardown_send_to_queue),
+        cmocka_unit_test_teardown(test_rem_send_to_queue_reconnect, teardown_send_to_queue),
+        cmocka_unit_test_teardown(test_rem_send_to_queue_reconnect_send_fail, teardown_send_to_queue),
+        cmocka_unit_test_teardown(test_rem_send_to_queue_descriptor_per_thread, teardown_send_to_queue),
         // Tests handle_new_tcp_connection
         cmocka_unit_test_setup_teardown(test_handle_new_tcp_connection_success, setup_new_tcp, teardown_new_tcp),
         cmocka_unit_test_setup_teardown(test_handle_new_tcp_connection_wnotify_fail, setup_new_tcp, teardown_new_tcp),
@@ -2561,5 +2762,5 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_router_message_forward_legacy_agent_message, setup_remoted_configuration, teardown_remoted_configuration),
         cmocka_unit_test_setup_teardown(test_router_message_forward_legacy_agent_end_message, setup_remoted_configuration, teardown_remoted_configuration),
         };
-    return cmocka_run_group_tests(tests, NULL, NULL);
+    return cmocka_run_group_tests(tests, setup_group, NULL);
 }
