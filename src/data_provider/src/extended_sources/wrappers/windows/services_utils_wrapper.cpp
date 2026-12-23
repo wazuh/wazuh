@@ -101,6 +101,15 @@ bool ServicesHelper::isLocalFile(const std::wstring& path)
         return false;
     }
 
+    // The agent is a 32-bit process: without this, a System32 path is looked up in SysWOW64.
+    PVOID redirection {nullptr};
+    const BOOL redirectionDisabled = Wow64DisableWow64FsRedirection(&redirection);
     const DWORD attributes = GetFileAttributesW(path.c_str());
+
+    if (redirectionDisabled)
+    {
+        Wow64RevertWow64FsRedirection(redirection);
+    }
+
     return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
