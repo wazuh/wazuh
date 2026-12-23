@@ -30,10 +30,11 @@ case "$1" in
         # the agent can report upgrade_result back to the manager.
 
         # When the upgrade was run over a package whose postinst never restored the configuration,
-        # etc/ still holds the package placeholders: the agent cannot start on them, and the restart
-        # flag is kept for the postinst of the next attempt.
+        # etc/ still holds the package placeholders: the agent cannot start on the empty client.keys
+        # or on the ossec.conf template, and the restart flag is kept for the postinst of the next
+        # attempt. The shipped local_internal_options.conf is a working file, so it does not count.
         PLACEHOLDERS=""
-        for CONF_FILE in client.keys local_internal_options.conf ossec.conf; do
+        for CONF_FILE in client.keys ossec.conf; do
             if [ -f ${WAZUH_TMP_DIR}/${CONF_FILE} ] && is_shipped_file ${DIR}/etc/${CONF_FILE}; then
                 PLACEHOLDERS="yes"
             fi
