@@ -477,11 +477,21 @@ running_agentd_pid_file() {
 # The file's ctime moves with every write, copy, rename or restore, and unlike its mtime cannot be
 # set back, so a ctime newer than the pid file means ossec.conf changed after the agent read it.
 # When ossec.conf is a symbolic link, both the link (pointed elsewhere) and the file it points to
-# (edited) count. 0 yes, 1 ossec.conf changed since, 2 no running wazuh-agentd, 3 the times could
-# not be compared.
+# (edited) count. A link to another link cannot be told, since a link between them can be pointed
+# elsewhere unseen. 0 yes, 1 ossec.conf changed since, 2 no running wazuh-agentd, 3 could not
+# tell (such a link, or times that could not be compared).
 agentd_runs_current_ssl() {
     AGENTD_PID_FILE=$(running_agentd_pid_file)
     [ -n "${AGENTD_PID_FILE}" ] || return 2
+    if [ -L ./etc/ossec.conf ]; then
+        CONF_LINK=$(readlink ./etc/ossec.conf 2>/dev/null)
+        [ -n "${CONF_LINK}" ] || return 3
+        case "${CONF_LINK}" in
+            /*) ;;
+            *) CONF_LINK="./etc/${CONF_LINK}" ;;
+        esac
+        [ -L "${CONF_LINK}" ] && return 3
+    fi
     if LINK_CHANGED=$(find ./etc/ossec.conf -cnewer "${AGENTD_PID_FILE}" 2>/dev/null) &&
         CONF_CHANGED=$(find -H ./etc/ossec.conf -cnewer "${AGENTD_PID_FILE}" 2>/dev/null); then
         [ -n "${LINK_CHANGED}${CONF_CHANGED}" ] && return 1
