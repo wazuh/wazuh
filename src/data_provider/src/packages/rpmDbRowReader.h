@@ -26,6 +26,7 @@
 // Reads the installed packages from the RPM database through librpm, whatever its format (Berkeley DB, SQLite
 // or NDB), and returns each one as the tab-separated row that PackageLinuxHelper::parseRpm(const std::string&)
 // parses: the same row the `rpm -qa --qf` fallback of getRpmInfo() produces.
+// With `berkeleyDatabase` it reports what the Berkeley DB reader it replaces did; without it, what `rpm -qa` does.
 class RpmDbRowReader final
 {
     private:
@@ -36,7 +37,7 @@ class RpmDbRowReader final
         rpmtd m_dataContainer {nullptr};
         rpmdbMatchIterator m_matches {nullptr};
         bool m_databaseOpen {false};
-        bool m_berkeleyNameRule;
+        bool m_berkeleyDatabase;
         bool m_end {false};
 
         // The iterator is freed before the database it reads is closed.
@@ -82,12 +83,14 @@ class RpmDbRowReader final
             return header;
         }
 
-        // An absent tag is an empty field.
+        // An absent tag is an empty field. The summary and the group can carry one string per language: the
+        // Berkeley DB reader took the first one, the untranslated one, which is what HEADERGET_RAW leaves at the
+        // front; `rpm -qa` picks the one of the language of the environment, as HEADERGET_DEFAULT does.
         std::string getString(Header header, rpmTagVal tag) const
         {
             std::string retVal;
 
-            if (m_rpmlib->headerGet(header, tag, m_dataContainer, HEADERGET_DEFAULT))
+            if (m_rpmlib->headerGet(header, tag, m_dataContainer, m_berkeleyDatabase ? HEADERGET_RAW : HEADERGET_DEFAULT))
             {
                 const auto value {m_rpmlib->rpmtdGetString(m_dataContainer)};
 
@@ -123,7 +126,7 @@ class RpmDbRowReader final
         {
             const auto name {getString(header, RPMTAG_NAME)};
 
-            if (m_berkeleyNameRule)
+            if (m_berkeleyDatabase)
             {
                 return name.rfind("python", 0) == 0 || name.rfind("platform-python", 0) == 0;
             }
@@ -133,10 +136,10 @@ class RpmDbRowReader final
         }
 
     public:
-        RpmDbRowReader(std::shared_ptr<IRpmLibWrapper> rpmlib, const bool berkeleyNameRule)
+        RpmDbRowReader(std::shared_ptr<IRpmLibWrapper> rpmlib, const bool berkeleyDatabase)
             : m_rpmlib {rpmlib},
               m_session {std::move(rpmlib)},
-              m_berkeleyNameRule {berkeleyNameRule}
+              m_berkeleyDatabase {berkeleyDatabase}
         {
             m_transactionSet = m_rpmlib->rpmtsCreate();
 

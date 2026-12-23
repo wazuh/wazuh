@@ -405,7 +405,9 @@ TEST(SysInfoPackageLinuxParserRPM_test, rpmFromRowReaderWithoutNdbDatabase)
     expectRowReaderSession(*rpm_mock);
     EXPECT_CALL(*rpm_mock, rpmdbNextIterator(ITERATOR)).WillOnce(Return(HEADER)).WillOnce(Return(nullptr));
 
-    EXPECT_CALL(*rpm_mock, headerGet(HEADER, _, TD, HEADERGET_DEFAULT)).Times(10).WillRepeatedly(Return(1));
+    // A Berkeley DB system: the seven strings untranslated (HEADERGET_RAW), as the reader it had read them.
+    EXPECT_CALL(*rpm_mock, headerGet(HEADER, _, TD, HEADERGET_RAW)).Times(7).WillRepeatedly(Return(1));
+    EXPECT_CALL(*rpm_mock, headerGet(HEADER, _, TD, HEADERGET_DEFAULT)).Times(3).WillRepeatedly(Return(1));
     EXPECT_CALL(*rpm_mock, headerGet(_, RPMTAG_DESCRIPTION, _, _)).Times(0);
     EXPECT_CALL(*rpm_mock, rpmtdFreeData(TD)).Times(10);
     EXPECT_CALL(*rpm_mock, rpmtdGetString(TD)) \
@@ -520,7 +522,7 @@ TEST(SysInfoPackageLinuxParserRPM_test, pythonPackagesFromRowReaderBerkeleyNameR
 
     // First package: platform-python-setuptools, with both metadata files. Second: libpython-foo, whose
     // name does not start with "python", so its files are not even asked for.
-    EXPECT_CALL(*rpm_mock, headerGet(_, RPMTAG_NAME, TD, HEADERGET_DEFAULT)).Times(2).WillRepeatedly(Return(1));
+    EXPECT_CALL(*rpm_mock, headerGet(_, RPMTAG_NAME, TD, HEADERGET_RAW)).Times(2).WillRepeatedly(Return(1));
     EXPECT_CALL(*rpm_mock, rpmtdGetString(TD)).WillOnce(Return("platform-python-setuptools")).WillOnce(Return("libpython-foo"));
     EXPECT_CALL(*rpm_mock, headerGet(HEADER, RPMTAG_FILENAMES, TD, HEADERGET_EXT)).Times(1).WillOnce(Return(1));
     EXPECT_CALL(*rpm_mock, headerGet(otherHeader, RPMTAG_FILENAMES, _, _)).Times(0);

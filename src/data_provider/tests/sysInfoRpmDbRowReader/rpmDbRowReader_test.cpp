@@ -90,7 +90,8 @@ namespace
                     EXPECT_EQ(reinterpret_cast<Header>(m_current), h);
                     EXPECT_EQ(0, m_pendingData) << "rpmtdFreeData() was not called before fetching tag " << tag;
                     // The file list is a header extension: librpm builds it only when asked with HEADERGET_EXT.
-                    EXPECT_EQ(RPMTAG_FILENAMES == tag ? HEADERGET_EXT : HEADERGET_DEFAULT, flags) << "tag " << tag;
+                    EXPECT_EQ(RPMTAG_FILENAMES == tag, HEADERGET_EXT == flags) << "tag " << tag;
+                    m_flags[tag] = flags;
                     const auto it {m_current->find(tag)};
                     m_value = it != m_current->end() ? &it->second : nullptr;
                     m_nextString = 0;
@@ -121,6 +122,12 @@ namespace
                 }));
             }
 
+            // The flags the tag was last fetched with.
+            headerGetFlags flagsOf(rpmTagVal tag) const
+            {
+                return m_flags.at(tag);
+            }
+
             // Tag data fetched with headerGet() and not yet released with rpmtdFreeData().
             int pendingData() const
             {
@@ -133,6 +140,7 @@ namespace
             FakeHeader* m_current {nullptr};
             FakeValue* m_value {nullptr};
             size_t m_nextString {0};
+            std::map<rpmTagVal, headerGetFlags> m_flags;
             int m_pendingData {0};
     };
 
@@ -268,6 +276,57 @@ TEST_F(RpmDbRowReaderTest, SizeIsReportedUnsigned)
     EXPECT_EQ(1048576, PackageLinuxHelper::parseRpm(reader.getNext()).at("size"));
 }
 
+TEST_F(RpmDbRowReaderTest, BerkeleyDatabaseStringsAreNotTranslated)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    FakeRpmDb db {*mock, {fullHeader()}};
+    RpmDbRowReader reader {mock, true};
+
+    EXPECT_FALSE(reader.getNext().empty());
+
+    // The summary and the group carry a table of languages. The Berkeley DB reader this class replaces took its
+    // first string, the untranslated one, whatever the language of the environment: HEADERGET_RAW gives the same.
+    const std::vector<rpmTagVal> strings
+    {
+        RPMTAG_NAME, RPMTAG_ARCH, RPMTAG_SUMMARY, RPMTAG_RELEASE, RPMTAG_VERSION, RPMTAG_VENDOR, RPMTAG_GROUP
+    };
+    const std::vector<rpmTagVal> numbers
+    {
+        RPMTAG_SIZE, RPMTAG_EPOCH, RPMTAG_INSTALLTIME
+    };
+
+    for (const auto tag : strings)
+    {
+        EXPECT_EQ(HEADERGET_RAW, db.flagsOf(tag)) << "tag " << tag;
+    }
+
+    for (const auto tag : numbers)
+    {
+        EXPECT_EQ(HEADERGET_DEFAULT, db.flagsOf(tag)) << "tag " << tag;
+    }
+}
+
+TEST_F(RpmDbRowReaderTest, OtherDatabasesTranslateStringsAsRpmDoes)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    FakeRpmDb db {*mock, {fullHeader()}};
+    RpmDbRowReader reader {mock, false};
+
+    EXPECT_FALSE(reader.getNext().empty());
+
+    // Where the baseline is `rpm -qa`, librpm picks the string of the language of the environment, as rpm does.
+    const std::vector<rpmTagVal> tags
+    {
+        RPMTAG_NAME, RPMTAG_ARCH, RPMTAG_SUMMARY, RPMTAG_SIZE, RPMTAG_EPOCH,
+        RPMTAG_RELEASE, RPMTAG_VERSION, RPMTAG_VENDOR, RPMTAG_INSTALLTIME, RPMTAG_GROUP
+    };
+
+    for (const auto tag : tags)
+    {
+        EXPECT_EQ(HEADERGET_DEFAULT, db.flagsOf(tag)) << "tag " << tag;
+    }
+}
+
 TEST_F(RpmDbRowReaderTest, EveryPackageThenEmptyRow)
 {
     auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
@@ -398,7 +457,7 @@ TEST_F(RpmDbRowReaderTest, PythonFilesWithTheBerkeleyNameRule)
             packageWithFiles("bash", "1.python3.el8", {"/usr/bin/bash"}),
         }
     };
-    EXPECT_CALL(*mock, headerGet(_, _, TD, HEADERGET_DEFAULT)).Times(AnyNumber());
+    EXPECT_CALL(*mock, headerGet(_, _, TD, _)).Times(AnyNumber());
     // Only the two packages whose name starts with "python" or "platform-python" have their file list fetched.
     EXPECT_CALL(*mock, headerGet(_, RPMTAG_FILENAMES, TD, HEADERGET_EXT)).Times(2);
     RpmDbRowReader reader {mock, true};
@@ -437,7 +496,7 @@ TEST_F(RpmDbRowReaderTest, PythonFilesWithTheQueryNameRule)
             packageWithFiles("python3-libs", "62.el9", {"/usr/lib64/python3.9/site-packages/libs-3.9.egg-info"}),
         }
     };
-    EXPECT_CALL(*mock, headerGet(_, _, TD, HEADERGET_DEFAULT)).Times(AnyNumber());
+    EXPECT_CALL(*mock, headerGet(_, _, TD, _)).Times(AnyNumber());
     // As `rpm -qa | grep python` does: "python" anywhere in name-version-release.architecture.
     EXPECT_CALL(*mock, headerGet(_, RPMTAG_FILENAMES, TD, HEADERGET_EXT)).Times(3);
     RpmDbRowReader reader {mock, false};
