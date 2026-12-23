@@ -43,7 +43,7 @@ make -C src TARGET=manager DEBUG=1 FSANITIZE=1  # AddressSanitizer, LeakSanitize
 make -C src TARGET=manager -j4                  # Parallel build with 4 jobs
 ```
 
-Boolean flags accept only `YES`, `yes`, `y`, `Y` and `1`; any other value (`TEST=on`, `DEBUG=true`) is silently ignored. Once passed, a flag stays in the CMake cache (`src/build/CMakeCache.txt`): a later plain `make -C src TARGET=manager` still builds with it until the tree is reconfigured with the option set to `OFF` or `make -C src clean-internals` removes the tree. This holds for `TEST`, `ENGINE_TEST`, `DEBUG`, `FSANITIZE`, `TSANITIZE`, `EXTERNAL_SANITIZE` and `DISABLE_JEMALLOC`, and for `USE_INOTIFY`, `USE_AUDIT` and `USE_BIG_ENDIAN` below; only `TARGET`, `CA_NAME`, `IMAGE_TRUST_CHECKS` and, on Linux, inotify support (enabled whatever `USE_INOTIFY` says) are passed on every run.
+Boolean flags accept only `YES`, `yes`, `y`, `Y` and `1`; any other value (`TEST=on`, `DEBUG=true`) is silently ignored. Once passed, a flag stays in the CMake cache (`src/build/CMakeCache.txt`): a later plain `make -C src TARGET=manager` still builds with it until the tree is reconfigured with the option set to `OFF` or `make -C src clean-internals` removes the tree. This holds for `TEST`, `ENGINE_TEST`, `DEBUG`, `FSANITIZE`, `TSANITIZE`, `EXTERNAL_SANITIZE` and `DISABLE_JEMALLOC`, and for `USE_INOTIFY`, `USE_AUDIT` and `USE_BIG_ENDIAN` below; only `TARGET`, `CA_NAME`, `IMAGE_TRUST_CHECKS`, the release symbols (`CMAKE_SYMBOLS_IN_RELEASE`, on Linux, macOS and `winagent`, which make the default build type RelWithDebInfo instead of Release) and, on Linux, inotify support (enabled whatever `USE_INOTIFY` says) and the agent's audit support are passed on every run.
 
 - `TEST` and `ENGINE_TEST` do not combine: with any `TEST` value set, `ENGINE_TEST` is skipped with the warning `TEST is defined; skipping CMake engine test option`. A `TEST=1` build still builds the engine tests, but with AddressSanitizer forced on; use `ENGINE_TEST=1` alone for engine work.
 - `FSANITIZE` and `TSANITIZE` change only the `Debug` C++ flags, so they have no effect without `DEBUG=1`, and C code is never instrumented. They are mutually exclusive.
@@ -53,7 +53,7 @@ Boolean flags accept only `YES`, `yes`, `y`, `Y` and `1`; any other value (`TEST
 
 Less common `src/Makefile` variables:
 
-- `USE_INOTIFY=yes` enables inotify (`INOTIFY_ENABLED`). It is already on for every Linux build, so it only matters elsewhere; ignored for `winagent`.
+- `USE_INOTIFY=yes` (it also accepts `auto`) enables inotify (`INOTIFY_ENABLED`). It is already on for every Linux build, so it only matters elsewhere; ignored for `winagent`.
 - `USE_AUDIT=yes` enables the Linux audit code (`ENABLE_AUDIT`, linking libaudit). The Linux agent turns it on by itself; the manager does not need it. Ignored for `winagent`.
 - `USE_BIG_ENDIAN=yes` builds for a big-endian host (`OS_BIG_ENDIAN`).
 - `USE_SELINUX=yes` builds the agent's SELinux policy module; it is on by default when `checkmodule` and `semodule_package` are installed, and always off for the manager.

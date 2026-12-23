@@ -88,7 +88,7 @@ wazuh-manager-analysisd [-f] [-t] [-d [-d]] [-h] [-V]
 | Option | Effect |
 |--------|--------|
 | `-f` | Run in the foreground instead of daemonizing. |
-| `-t` | Test the configuration and exit. In manager mode it validates `/etc/wazuh-manager/wazuh-manager.conf`, including the files it references, then loads the internal options file as a start does (types and [ranges](#how-values-are-resolved)), then checks the local [output files](ref-output.md) under `analysisd.output_path` (read as the `wazuh-manager` user with the reader a start uses: `default/` present, every file of every folder valid YAML with an `output/<name>/<version>` `name` and a boolean `enabled`, and no folder without an output file; they are not built), and exits `0`, or prints `Error loading configuration: <reason>` or `Error loading the outputs: <reason>` to stderr and exits `1`. In standalone mode it exits `0` without checking anything. |
+| `-t` | Test the configuration and exit. In manager mode it validates `/etc/wazuh-manager/wazuh-manager.conf`, including the files it references, then loads the internal options file as a start does (types and [ranges](#how-values-are-resolved)), then checks the local [output files](ref-output.md#output-files) under `analysisd.output_path` (read as the `wazuh-manager` user with the reader a start uses: `default/` present, every `.yml`/`.yaml` file of every folder valid YAML with an `output/<name>/<version>` `name` and a boolean `enabled`, and no folder without an output file; they are not built), and exits `0`, or prints `Error loading configuration: <reason>` or `Error loading the outputs: <reason>` to stderr and exits `1`. In standalone mode it exits `0` without checking anything. |
 | `-d` | Debug logging for this run: once for debug, twice or more for trace. It takes priority over `analysisd.debug` (`analysisd.logging_level` in standalone mode). |
 | `-h` | Print the usage to stdout and exit `0`. An unknown option prints the error and the usage to stderr and exits `1`. |
 | `-V` | Print the version (`Wazuh v<version> - Wazuh Inc.`) to stderr, as the other manager daemons do, and exit `0`. |
@@ -193,10 +193,23 @@ which it only reads); they must remain owned by `wazuh-manager` (see [Process pr
 
 ### Agent metadata cache
 
+The cache keeps one parsed agent header per agent for the batches of `POST /events/enriched`, so a header repeated
+batch after batch is parsed once. It exists only while `analysisd.server_enable_event_processing` is `true`. A
+header that does not fit the entry or byte limit is still parsed and processed, only not kept (see
+[Agent cache metrics](README.md#agent-cache-metrics) for the bypass counters and the warning).
+
 | Setting | Env var | Description | Default | Mode |
 |:--|:--|:--|:--:|:--:|
-| `analysisd.agent_metadata_cache_ttl` | `WAZUH_AGENT_METADATA_CACHE_TTL` | Time-to-live in seconds for cached agent metadata. Allowed range: `1` to `86400`, else the engine fails to start. | `300` | both |
-| `analysisd.agent_metadata_cache_clean_interval` | `WAZUH_AGENT_METADATA_CACHE_CLEAN_INTERVAL` | Interval in seconds between best-effort evictions of stale agent metadata cache entries. | `60` | both |
+| `analysisd.agent_metadata_cache_max_entries` | `WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES` | Maximum number of agents whose header the cache keeps. `0` means unlimited. Allowed range: `0` to `4294967296`. | `50000` | both |
+| `analysisd.agent_metadata_cache_max_bytes` | `WAZUH_AGENT_METADATA_CACHE_MAX_BYTES` | Maximum accounted bytes the cache keeps (header and agent id lengths, parsed-document memory and a fixed per-entry overhead; not a bound on process memory). `0` means unlimited. Allowed range: `0` to `1099511627776`. | `134217728` (128 MiB) | both |
+| `analysisd.agent_metadata_cache_ttl` | `WAZUH_AGENT_METADATA_CACHE_TTL` | Seconds an entry can go unused before the periodic cleanup evicts it. Allowed range: `1` to `86400`, else the engine fails to start. | `300` | both |
+| `analysisd.agent_metadata_cache_clean_interval` | `WAZUH_AGENT_METADATA_CACHE_CLEAN_INTERVAL` | Interval in seconds between best-effort evictions of stale agent metadata cache entries. Allowed range: `1` to `86400`. | `60` | both |
+
+The ranges of `analysisd.agent_metadata_cache_max_entries`, `analysisd.agent_metadata_cache_max_bytes` and
+`analysisd.agent_metadata_cache_clean_interval` are checked when the cache is built, not when the file is loaded:
+`wazuh-manager-analysisd -t` and `wazuh-manager-control check` accept an out-of-range value, and the start then
+fails with `An error occurred while initializing the modules: analysisd.agent_metadata_cache_<setting> must be between <min> and <max>…`
+in `wazuh-manager.log`. They are not checked while event processing is disabled.
 
 ### Orchestrator
 

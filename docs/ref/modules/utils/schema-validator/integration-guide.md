@@ -333,60 +333,10 @@ void cleanup_failed_fim_files(OSList* failed_paths) {
 
 ### Pattern 1: Validation with Context Logging (Syscollector)
 
-```cpp
-bool Syscollector::validateSchemaAndLog(const std::string& data,
-                                        const std::string& index,
-                                        const std::string& context) const
-{
-    auto& validatorFactory = SchemaValidator::SchemaValidatorFactory::getInstance();
+`Syscollector::validateSchemaAndLog()` (`syscollectorImp.cpp`) is the helper of
+[Step 3](#step-3-create-helper-function-for-validation), with `Syscollector message` in its error text. Its callers
+pass the table as context:
 
-    if (!validatorFactory.isInitialized())
-    {
-        return true;
-    }
-
-    auto validator = validatorFactory.getValidator(index);
-
-    if (!validator)
-    {
-        // No validator for this index: be restrictive and discard the message
-        // instead of queuing it unvalidated, since we cannot guarantee it matches
-        // the schema the indexer expects.
-        if (m_logFunction)
-        {
-            m_logFunction(LOG_WARNING, "No schema validator found for index: " + index + ". Discarding message.");
-        }
-
-        return false;
-    }
-
-    auto validationResult = validator->validate(data);
-
-    if (validationResult.isValid)
-    {
-        return true;
-    }
-
-    // Validation failed - log errors
-    std::string errorMsg = "Schema validation failed for Syscollector message (" + context +
-                           ", index: " + index + "). Errors: ";
-
-    for (const auto& error : validationResult.errors)
-    {
-        errorMsg += "  - " + error;
-    }
-
-    if (m_logFunction)
-    {
-        m_logFunction(LOG_ERROR, errorMsg);
-        m_logFunction(LOG_ERROR, "Raw event that failed validation: " + data);
-    }
-
-    return false;
-}
-```
-
-**Usage:**
 ```cpp
 bool validationPassed = validateSchemaAndLog(statefulToSend, index, "table: " + tableName);
 

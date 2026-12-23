@@ -132,6 +132,12 @@ NET START WazuhSvc
 NET STOP WazuhSvc
 ```
 
+On Linux hosts with systemd, both `systemctl` and `/var/ossec/bin/wazuh-control` stop, restart and reload the agent. While `wazuh-agent.service` runs the agent, `wazuh-control stop`, `restart` and `reload` hand the action to `systemctl` and print `wazuh-agent.service is managed by systemd: running 'systemctl <action> wazuh-agent.service'.`, so systemd keeps tracking the daemons; run outside it, a restart would leave the agent stopped right after `Completed.`. If the unit is still starting or reloading, `wazuh-control` first waits for it to finish, for up to 365 seconds. `wazuh-control restart` still tests the configuration first, and if the test fails it leaves the running agent untouched. `wazuh-control start` and `status` always run in `wazuh-control`, and so does every action of an agent installed in a directory other than the one the unit runs. While the unit is starting, `wazuh-control start` waits for that start to finish, then starts only the daemons that are still down.
+
+An agent started with `wazuh-control start` runs outside the unit. `systemctl start wazuh-agent` or `systemctl restart wazuh-agent`, including the restart a manager sends, stops those daemons first and starts them again under the unit, so that is also how to move such an agent under systemd.
+
+Set `WAZUH_CONTROL_SKIP_SYSTEMD=1` to keep every action in `wazuh-control`.
+
 ### Check Connection Status
 
 ```bash
@@ -274,7 +280,7 @@ sudo grep -E "cacerts|pin_mismatch|verified enrollment|TLS verification|\(41[0-9
 | `verification_mode=system found no OS trust store on this system … and the local fallback anchor ('…') does not verify it either` | There is no OS trust store to consult, and the anchor does not match this manager | The agent keeps retrying. Install the OS CA bundle, add the manager's CA to it, and restart the agent. Alternatively, set the mode to `full`, stop the agent, refresh the anchor with [`wazuh-agent-auth --certs-only`](#enrolling-or-re-pointing-an-agent) and a fresh token, and start it; under `full` the agent follows later CA rotations on its own. If nothing changed on the manager, something between the agent and the manager is presenting its own certificate |
 
 > [!NOTE]
-> If nothing above matches, raise the agent's log level with `agent.debug=1` in `local_internal_options.conf` and restart it. Not every TLS failure is reported at normal level so a connection problem with nothing in the log is a reason to turn debug on rather than to rule TLS out.
+> If nothing above matches, raise the agent's log level with `agent.debug=1` (`windows.debug=1` on Windows) in `local_internal_options.conf` and restart it. Not every TLS failure is reported at normal level so a connection problem with nothing in the log is a reason to turn debug on rather than to rule TLS out.
 
 Confirm what the agent holds:
 

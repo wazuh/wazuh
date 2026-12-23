@@ -45,7 +45,7 @@ it would erase why.
 | RF-11 | Answer the indexer purge synchronously so the caller learns whether the documents are gone | **superseded by D3** — authd's ownership ends at the durable row; the purge's own outcome is the task's status, not this daemon's business |
 | RF-12 | Survive a restart without losing work the system has no other record of | partially met — the deletion journal ([the journal](#the-journal), including `last_id`/`last_seq`) and identity journal (RNF-9) are replayed at startup; the identity recovery gaps are listed in [Enrollment](#enrollment) |
 | RF-13 | Expose the enrollment password to workers as the cluster syncs it down | kept (the authpass watcher; fails closed until the file arrives) |
-| RF-14 | Refuse to auto-assign an id past `INT_MAX`, the largest value `client.keys` and the database can store, reject a caller-supplied id above 9999999 (seven digits, so an insertion can never push the counter out of the eight digits agents accept), and store a caller-supplied one in its canonical spelling (`0042` → `042`) | kept (`OS_IsValidAgentInsertID`, `OS_CanonicalAgentInsertID`, `OS_ADDAGENT_ID_EXHAUSTED`) — D9 |
+| RF-14 | Refuse to auto-assign an id past `INT_MAX`, the largest value `client.keys` and the database can store, reject a caller-supplied id above 9999999 (seven digits, so an insertion can never push the counter out of the eight digits agents accept), and store a caller-supplied one in its canonical spelling (`0042` → `042`) | kept, **narrowed by D19**: the automatic counter now stops at `AGENT_ID_MAX` (`99999999`), well below `INT_MAX` (`OS_IsValidAgentInsertID`, `OS_CanonicalAgentInsertID`, `OS_ADDAGENT_ID_EXHAUSTED`) — D9, D19 |
 | RF-15 | Mint and revoke enrollment tokens on the master, mint only for an address the listener certificate names, and consume one use when an agent enrolls with one; list tokens on either node role | kept ([enrollment](#enrollment); `token_cli.c`, `enrollment_token_mint.c`, `enrollment_token_store.c`) — D11 |
 | RF-16 | Return a re-enrollment secret with local-socket enrollments and let those agents rotate their keys under the same id without a deletion | kept (`local_reenroll`, `add_rotate`, `global set-agent-credentials`) — D12; port 1515 does not deliver this secret to the agent |
 
@@ -255,7 +255,7 @@ Why it is a deadline and not a shorter timeout: a worker's forward can stay insi
 connecting with `WAZUH_IPC_TIMEOUT` = 600 s), so no pair of timeouts can be made to agree. See
 `src/remoted/remoted_module/README.md` for the stamping side.
 
-**The credential is on the record before it is handed out** (issue #39078, H03). `local_add()` and `local_reenroll()` append the agent, the key and the
+**The credential is on the record before it is handed out.** `local_add()` and `local_reenroll()` append the agent, the key and the
 re-enrollment secret to `queue/authd/pending-identities` (0640, one JSON line, appended without rewriting the file) **before** they answer, and the writer
 settles live entries after `global commit`, not merely a successful statement. Startup and failed-rotation
 cleanup can also discard entries that are no longer owed. The rules that follow from that:
@@ -273,8 +273,8 @@ cleanup can also discard entries that are no longer owed. The rules that follow 
   `client.keys` names another key, which is precisely the crash this exists for. Writing it lets the agent re-enroll with the secret it already holds and heal
   itself. Every rotation kept this way takes its reservation back before the listeners start, so the previous secret cannot authorise a second one meanwhile.
   wazuh-db is not consulted there: its socket does not exist yet when authd starts.
-- **The bound is the admission**: 5000 transitions in flight, past which new ones are refused rather than older ones dropped, and a file above 8 MiB is not loaded
-  at all. There is no `fsync`: what this recovers is a crashed process and an unreachable database, not a power cut.
+- **The bound is the admission** (`IDENTITY_JOURNAL_MAX_ENTRIES`, `IDENTITY_JOURNAL_MAX_BYTES` in `auth.h`), with no `fsync` (D13); the operator-facing
+  limits are in the identity-journal reference linked below.
 
 **Current recovery gaps (implementation, not guarantees):**
 
@@ -587,8 +587,8 @@ plain-text `ERROR: No agent ID left` (port 1515), and nothing is written to eith
 agents does not clear it, since ids are not reused; an insertion with an explicit, unused id still
 succeeds. Self-enrollment never sends an id, so no format check can rule this out up front the way an
 out-of-range explicit id is rejected. An inserted id cannot get it there: insertion is capped one digit
-lower, at `9999999` (below), so it can never raise the counter past that. A counter raised by an
-insertion above `9999999` before 5.0.1, or by such an id in a copied `client.keys`, can already be there.
+lower, at `9999999` (below), so it can never raise the counter past that. A copied `client.keys` can: loading
+it raises the counter to the highest id it lists, with no cap (`OS_ReadKeys()`).
 
 `queue/` survives an upgrade and a plain package removal. A full purge of the package, or an install
 into a clean tree, takes the file with it: the counter starts over while the indexer still holds the
@@ -612,12 +612,11 @@ option — see [why an id is never reused](#why-an-id-is-never-reused).
 
 ## Force replacement
 
-The `<force>` sub-block decides whether an enrollment may take over a name or IP that already exists.
-All guards are evaluated together and every one has to allow it. With the defaults (`enabled` yes,
-`key_mismatch` yes, `disconnected_time` 1 h, `after_registration_time` 1 h) the existing agent is
-replaced when it has never connected or the disconnection guard allows it, was registered at least
-an hour ago, and the enrolling agent presents no `key_hash` or a different one. For an agent that has
-connected, the disconnection guard takes the **status** as the verdict and the timestamp only as its
+The `<force>` sub-block decides whether an enrollment may take over a name or IP that already exists;
+every guard has to allow it. The operator-facing guard chain — order, conditions and the reason each
+logs — is the table in
+[the enrollment lifecycle](../../docs/ref/modules/authd/enrollment-lifecycle.md#a-collision-and-what-key_hash-changes).
+In the code, for an agent that has connected, the disconnection guard takes the **status** as the verdict and the timestamp only as its
 measure (`w_auth_check_replace_agent()`): any status other than `disconnected` is refused as *not
 disconnected* — an `active` agent with a stale nonzero `disconnection_time` included — and so is a
 `disconnected` agent whose `disconnection_time` is `0` or younger than the threshold.
@@ -785,4 +784,4 @@ would make "the row is outstanding" and "the query failed" the same case.
   applies the same rule to the answer, so authd never hands out a longer id: the automatic counter stops
   at `99999999` (`9033`). `POST /agents/insert` accepts one digit less, `[1, 9999999]` (`9020` above
   it), so an insertion alone always leaves 90,000,000 automatic ids — D19. An agent holding a longer id
-  (inserted before 5.0.1, or carried in a migrated `client.keys`) still cannot re-enroll.
+  (carried in a copied `client.keys`) cannot re-enroll.

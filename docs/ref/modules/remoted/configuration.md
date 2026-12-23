@@ -91,8 +91,8 @@ before issuing the `upgrade` command. The agent's installer picks it up from the
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
 - **Note:** Disable when a corporate PKI or a configuration-management tool distributes the anchor
-  by its own means. With `no`, the upgrade push is byte-for-byte what it was before this option
-  existed — no file is read and no additional command is sent.
+  by its own means. With `no`, the upgrade push carries only the WPK and the `upgrade` command — no
+  CA file is read and no additional command is sent.
 - **Note:** With `yes` and a `remote.https.ca_certificate` bundle carrying more than one CA (a
   rotation in progress), the bytes pushed are **not** the file as it sits on disk. remoted picks,
   from the bundle, the certificate the HTTPS listener's leaf is currently served under: the first
@@ -219,10 +219,6 @@ Bind remoted to a specific local IP address.
   (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv6 address needs <ipv6>yes</ipv6>: the legacy listener is IPv4.
   (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv4 local_ip requires <ipv6>no</ipv6>; with <ipv6>yes</ipv6>, configure an IPv6 local_ip. Use 0.0.0.0 or omit local_ip only to listen on every interface.
   ```
-
-  Earlier versions accepted such a configuration and listened on **every** interface instead of the
-  configured one. A manager that carries it does not start after the upgrade until `local_ip` or
-  `ipv6` is corrected.
 
 ### legacy.rids_closing_time
 
@@ -572,7 +568,7 @@ a whole.
 - **Allowed values:** Integer from `0` to `100000`. `0` disables the limit.
 - **Note:** Short bursts of up to twice this value are absorbed before the rate paces them.
 - **Effect:** Requests over the limit are answered `429` with `Retry-After` **without reaching
-  authd**, so a peer with no usable credential can no longer turn `/enroll` into an amplifier onto
+  authd**, so a peer with no usable credential cannot turn `/enroll` into an amplifier onto
   the cluster's internal socket.
 - **When it is charged:** after the protocol version, body size and credential checks. A request
   that fails them is answered `400`/`401`/`413` and spends nothing, so a flood of them cannot starve
@@ -1231,8 +1227,7 @@ Maximum in-flight unanswered requests per connection (HTTP pipelining depth).
 
 Maximum concurrent in-progress TCP accepts for the HTTPS agent server.
 
-- **Default value:** `0` (auto: resolves to `cpp_get_nproc()`, floored at `2` so a single-core host or
-  cgroup does not regress below the previous fixed default)
+- **Default value:** `0` (auto: resolves to `cpp_get_nproc()`, at least `2`)
 - **Allowed values:** Integer from `0` to `64`
 
 #### remoted.http_buffer_size
@@ -1555,8 +1550,8 @@ frame is refused as soon as its output would cross the cap. Either way the answe
   [`remoted.auth_max_body_size`](#remotedauth_max_body_size) is raised to it, with a warning, so a
   body accepted on the wire is never refused once decoded.
 - **Note:** Without this cap, one enrolled agent could send a zstd frame of a few kilobytes that
-  decompressed into the whole in-flight budget, and every other agent was answered `503` until it
-  was released. It is larger than `auth_max_body_size` on purpose. The agent sizes its batches
+  decompresses into the whole in-flight budget, and every other agent would be answered `503` until
+  it was released. It is larger than `auth_max_body_size` on purpose. The agent sizes its batches
   before compressing them (`<agent><batch><size>`), so legitimate bodies decode well past 5 MiB.
 - **Note:** Applies to every authenticated route except `POST /stateful`, whose cap is the agent's
   whole byte share, [`remoted.max_inflight_bytes_per_agent`](#remotedmax_inflight_bytes_per_agent):

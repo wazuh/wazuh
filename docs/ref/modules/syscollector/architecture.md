@@ -292,7 +292,7 @@ processVDDataContext() ──────► getDataContextTables() ────
 Generated immediately when changes are detected and written to the agent's local message queue (`queue/sockets/queue`, event type `d`) by the wodle's report callback, rate-limited by `max_eps`:
 
 ```cpp
-if (m_notify && !onlyVolatileFieldsChanged(result, data, table)) {
+if (m_notify && tableHasNotifiableBaseline(table) && !onlyVolatileFieldsChanged(result, data, table)) {
     // build the stateless event
     m_reportDiffFunction(stateless.dump());
 }
@@ -300,7 +300,7 @@ if (m_notify && !onlyVolatileFieldsChanged(result, data, table)) {
 
 **Characteristics:**
 - Sent immediately when changes detected
-- Not sent for the first scan of an agent when `notify_first_scan` is `no`
+- Not sent, when `notify_first_scan` is `no`, for the first scan of an agent or for the first completed scan of a table whose collector was disabled until then (`scan_baseline:<table>` in `table_metadata`)
 - Not sent when only volatile counters changed (memory free/used, process `utime`/`stime`, interface traffic counters)
 - Not subject to document limits
 - Contain essential inventory change information
@@ -830,12 +830,12 @@ if (!validationPassed)
     // Mark for deferred deletion from DBSync to prevent integrity sync loops
     if (result == INSERTED || result == MODIFIED)
     {
-        m_logFunction(LOG_DEBUG, "Marking entry from table " + table + " for deferred deletion");
+        m_logFunction(LOG_DEBUG, "Marking entry from table " + table + " for deferred deletion due to validation failure");
 
         // Store the failed item for deletion after transaction completes
         if (m_failedItems)
         {
-            m_failedItems->push_back({table, aux});
+            m_failedItems->emplace_back(table, aux);
         }
     }
 
@@ -923,7 +923,8 @@ if (!validationPassed)
 
 if (shouldPersist)
 {
-    m_spSyncProtocol->persistDifference(
+    // protocol: the one the DataClean above targeted (VD for system, packages and hotfixes)
+    protocol->persistDifference(
         calculateHashId(item, tableName),
         Operation::CREATE,
         index,

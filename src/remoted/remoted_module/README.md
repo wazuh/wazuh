@@ -1,7 +1,8 @@
 # remoted module (C++ worker bridge)
 
 A self-contained C++17 module that `remoted` launches in its own thread, receiving a
-configuration struct to initialize itself. It mirrors the pattern `modulesd` uses for
+configuration struct to initialize itself. It builds as a shared library,
+`libremoted_module.so` (installed under `lib/`), that `wazuh-manager-remoted` links directly. It mirrors the pattern `modulesd` uses for
 `inventory_sync_server` / `vulnerability_scanner`, but integrates via **direct link**
 instead of `dlopen`, and passes configuration as a **typed C struct** instead of
 a serialized `cJSON`.
@@ -14,6 +15,8 @@ directory is C++, and the only file remoted's C sources include is
 
 ```
 remoted_module/
+├── CMakeLists.txt                  # the module library; test/ only when UNIT_TEST is on
+├── remoted_module.map              # linker version script: keeps the vendored asio's symbols local
 ├── include/                        # public surface (the only C↔C++ contact)
 │   ├── remoted_module.h            # C-ABI: config struct + start/stop + TLS helpers (see Contract)
 │   └── remotedModule.hpp           # public C++ Singleton facade
@@ -57,7 +60,8 @@ remoted_module/
 │   ├── enrollment/                 # ns remoted::enrollment — POST /enroll, bridges to authd (see below)
 │   └── downstream/                 # ns remoted::downstream — async UDS forwarding + limiter (see below);
 │                                   #   forwarderMetrics.hpp = remoted.forwarder.* failure catalog
-├── test/unit/                      # GoogleTest tests (C-ABI black-box + HTTP server + auth + gateway)
+├── test/                           # CMakeLists.txt (remoted_module_utest) + unit/: GoogleTest tests
+│                                   #   (C-ABI black-box + HTTP server + auth + gateway, see Tests)
 └── tools/                          # CLIs for an installed manager; dependencies in requirements.txt
     ├── wire_jwt.py                 # the shared bearer minter every sender imports; --self-test
     │                               #   reproduces the frozen vectors the C++ side is pinned to
@@ -782,7 +786,7 @@ sequenceDiagram
 
 The wire contract of the three messages (request and response bodies, which response members are
 always present, the version rules, every status and `error` code) is operator-facing and lives in
-[HTTPS Agent API: Control endpoint](https://github.com/wazuh/wazuh/blob/5.0.0/docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control).
+[HTTPS Agent API: Control endpoint](../../../docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control).
 What the handler does for each, by code path:
 
 1. **`startup`** (`ControlHandler::handleStartup()`): `isValidVersion()` and, with
@@ -923,7 +927,7 @@ this client never blocks a concurrent caller behind a slow VD module).
 The HTTP endpoint registration. Parses the JSON body (validates it's an object with a `"type"` field),
 extracts the agent ID from the authenticated request, and dispatches to the appropriate
 `ControlHandler` method. Its statuses and `error` codes are listed in
-[HTTPS Agent API: Control endpoint, Error handling](https://github.com/wazuh/wazuh/blob/5.0.0/docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control);
+[HTTPS Agent API: Control endpoint, Error handling](../../../docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control);
 `invalid_host_info` is decided by the parser, which flags `NotifyData::hostMalformed`.
 
 Every version written to wazuh-db goes through `canonicalVersion()` (`controlTypes.hpp`), so
@@ -1072,7 +1076,7 @@ ID, and dispatches to `ScanVdHandler::handleVdScan()`. Maps each `ScanVdOutcome`
 carrying VD's own `error` member verbatim whatever VD's status (or `vd_unreachable` / `vd_error`
 when the relay leg itself failed), `InvalidAgent` → `400`. The codes an operator meets, request-shape
 errors included, are in
-[HTTPS Agent API: Scan endpoint, Error handling](https://github.com/wazuh/wazuh/blob/5.0.0/docs/ref/modules/remoted/https-events-api.md#scan-endpoint-post-scanvd).
+[HTTPS Agent API: Scan endpoint, Error handling](../../../docs/ref/modules/remoted/https-events-api.md#scan-endpoint-post-scanvd).
 
 Body cap is 4 KiB (`kMaxScanVdBodySize`), far tighter than `/control`'s 64 KiB — a scan request only
 ever carries `type` and `feed_offset`.
@@ -1223,7 +1227,8 @@ shared-key verifier (which accepts no `kid` at all) when it is on
 
 - **Client certificate** — purely a property of the HTTPS listener's `ClientVerificationMode`
   (`Certificate` or `Full`). When set, the TLS handshake validates the agent's client certificate
-  against `root-ca.pem` **before the request ever reaches a handler** — `EnrollmentAuthenticator`
+  against the listener's client CA (`<remote><https><ca>`, default
+  `/etc/wazuh-manager/certs/root-ca.pem`) **before the request ever reaches a handler** — `EnrollmentAuthenticator`
   is never even consulted for this; it has no notion of a client certificate at all. Mirrors
   authd's own `agent_ca`/`ssl_verify_host` mode.
 - **Bearer (`Authorization: Bearer <wazuh-enroll+jwt>`)** — a JWT of the closed enroll profile
@@ -1510,7 +1515,7 @@ keeps a worker's authd inside the forward long after this module answered the ag
 why the `add` carries `deadline_ms` instead of relying on the two sides' timeouts agreeing — the
 master discards what can no longer be delivered. The retry loop itself does not re-check the
 deadline between attempts; doing so means changing `w_send_clustered_message`, which three other
-callers share (tracked in issue #41445).
+callers share.
 
 **Fixed: this retry no longer serializes behind authd's local-socket dispatch.** `run_local_server`
 (`os_auth/src/local-server.c`) used to be a plain accept→recv→dispatch→send→close loop with no
@@ -1579,7 +1584,7 @@ mapping is `httpStatusForAuthdError()`; 9026/9027/9028 (a re-enrollment bearer f
 are instead folded by `reenrollmentRejection()` into the uniform `401` of `authErrorResponse()`, never
 authd's code or text. Every status and code an agent can receive, the non-authd ones (`-1`, `-2`,
 `401`, `413`, `415`, `429`, `403`) included, is in
-[HTTPS Agent API: Enrollment endpoint, Error handling](https://github.com/wazuh/wazuh/blob/5.0.0/docs/ref/modules/remoted/https-events-api.md#enrollment-endpoint-post-enroll).
+[HTTPS Agent API: Enrollment endpoint, Error handling](../../../docs/ref/modules/remoted/https-events-api.md#enrollment-endpoint-post-enroll).
 
 `9013`/`9016` map to `503` rather than `429`: both are server-side conditions an operator resolves
 (raise `max_agents`, fix the cluster link), not something the caller can fix by slowing down — `429`
@@ -1750,7 +1755,7 @@ registry, a silent no-op on a null-object instance), the `remoted.enroll.*` cata
   shapes land here, and the request is also in `authd_error`. A discard decided after this node
   stopped waiting is answered to nobody and is not counted; authd's own `INFO` line on the deciding
   node reports it. A sustained count on a worker means the master's clock runs ahead of it).
-- **The enrollment-token subset** (issue #38993), by what happened to the TOKEN —
+- **The enrollment-token subset**, by what happened to the TOKEN —
   `remoted.enroll.token.accepted` (a `200` obtained with a token), `.rejected_unknown`,
   `.rejected_expired`, `.rejected_revoked` (decided by remoted's replica, `countTokenRejection()`, and
   also bumped when authd's 9022/9023 disagreed with a replica that lagged, `countTokenOutcome()`),
@@ -3107,7 +3112,8 @@ which documents the proxy behaviour exercised by the lab.
 
 `docs/ref/modules/remoted/agent-api-reference.html` is a 638-byte ReDoc shell that loads
 `agent-api.yaml` **in the browser** (CDN bundle `redoc@2.5.2`): editing the yaml is the whole change,
-there is no generated artifact to rebuild and no tool to install (`redocly` is not part of the
-environment). From the repository root, validate the yaml (with PyYAML available:
-`python3 -c "import yaml; yaml.safe_load(open('docs/ref/modules/remoted/agent-api.yaml'))"`)
-and run the docs build from `docs/` (`cd docs && sh build.sh`); that is all.
+there is no generated artifact to rebuild (`redocly` is not part of the environment). From the
+repository root, validate the yaml the way the docs lane does (`5_testbuild_docs.yml`, which
+`build.sh` does not repeat): `python3 -m pip install openapi-spec-validator==0.7.1` once, then
+`openapi-spec-validator docs/ref/modules/remoted/agent-api.yaml`; and run the docs build from
+`docs/` (`cd docs && sh build.sh`); that is all.

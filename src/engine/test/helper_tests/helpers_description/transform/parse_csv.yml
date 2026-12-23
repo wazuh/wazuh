@@ -14,6 +14,9 @@ metadata:
     - Each output name is a path relative to the target: a name with `.` or `/` creates nested objects.
       Output names are JSON Pointer tokens: `~0` and `~1` are the only valid escapes after `~`.
     - The resulting object replaces the target field.
+    - When the target is an `object` schema field, what the parser would write is validated against the field
+      first: a member the field does not declare, or a member value that is not valid for its type, fails the
+      operation and leaves the event unchanged.
 
     Build errors:
     - `input` is not a reference, or references a schema field that is not a string.
@@ -28,6 +31,7 @@ metadata:
     - The input field does not exist or is not a string.
     - The number of values differs from the number of output names.
     - The quoting is not balanced.
+    - The target is an `object` schema field and the value to write does not fit it.
 
 helper_type: transform
 

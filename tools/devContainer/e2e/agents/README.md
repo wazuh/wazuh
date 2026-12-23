@@ -3,7 +3,7 @@
 Four containers built from the official agent packages, pointed at the manager installed in the
 devcontainer (`host.docker.internal` = the host). They exist so a change can be proven with a real
 agent enrolling and connecting, not with a simulator. The scripts here are the same ones the
-VS Code tasks `E2E Scripts: [Agent] …` and the Claude skill `agent-env` run.
+VS Code tasks `E2E Scripts: [Agent] …` run.
 
 ## Layout
 
@@ -47,6 +47,14 @@ sudo ./verify_agents.sh --api --expect 2 --wait 120    # PASS/FAIL lines + "# su
 rm -f /tmp/wazuh-e2e-agents.env                         # the containers already hold what they need
 ```
 
+`create_token.sh` (root) also takes `--address HOST` (default `host.docker.internal`; it must be a SAN of
+the listener certificate), `--port N` and `--prefix P` (only when the HTTPS listener is not on 1517 or
+`remote.https.global_prefix` is not `wazuh-manager`), `--ttl` (default `1d`), `--description S`, `--embed-ca`
+(the token carries the CA instead of its pin, so the agent skips `GET /cacerts`), `--no-password` (no
+`AUTHD_PASSWORD`: 4.x agents cannot enroll) and `--home DIR`. `verify_agents.sh` (root) also takes
+`--out DIR`, `--home DIR`, `--compose FILE`, `--services a,b` and `--start-mark FILE`; `--expect` defaults to every
+container of the compose project and `--wait` to 120 s. Both print the rest with `--help`.
+
 VS Code: `[Agent] Init setup (download pkgs)` → `[Agent] Create enrollment token` → `[Agent] Up (start containers)`
 → `[Agent] Verify enrollment`; `[Agent] Reset (down -v)` wipes the volumes (and therefore the enrolled keys);
 `[Agent] Check packages (--check)` / `[Agent] Re-download packages (--force)` manage `pkgs/`.
@@ -57,7 +65,8 @@ so a re-run for another arch overwrites the previous set. The 4.x version is `WA
 `4.14.3-1`); the 5.x manifests are `WAZUH_5X_PRIMARY_MANIFEST_URL` and `WAZUH_5X_FALLBACK_MANIFEST_URL`, the
 same pair `../init.sh` uses. `pkgs/<name>.url` records where each package came from: one fetched from another
 URL is stale and re-downloaded, and a 5.x one is also re-downloaded when its size differs from the remote one.
-`--check` downloads nothing and exits 3 when a package is stale or missing.
+`--check` downloads nothing and exits 3 when a package is stale or missing; `--force` (`-f`) re-downloads every
+package, the 4.x ones included, which are otherwise fetched only when missing or stale.
 
 The 5.x package must be one that carries the token bootstrap (`--show-token` in `wazuh-agentd`): the nightly
 `5.0.0-latest` does; `init.sh --check` tells you whether `pkgs/` is stale. A 5.x package without it cannot enroll

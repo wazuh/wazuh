@@ -38,7 +38,7 @@ flowchart TB
 
     REME -.->|the agent's own HTTP response| CLI
     PIPE -->|bulk / deleteByQuery / updateByQuery / search| IDX[(wazuh-indexer)]
-    LANE -->|"inventory bulk (only if the scan succeeded)"| IDX
+    LANE -->|"inventory bulk (before the scan)"| IDX
     DELR -->|"by-id delete of the two wazuh-agent-* documents,\nqueued on the async connector that writes them"| IDX
     ORCH -->|its own connector| IDX
 ```
@@ -65,7 +65,7 @@ sequenceDiagram
     R->>S: POST /stateful (headers)
     Note over S: admission: in-flight byte budget / connection cap → 503<br/>a session declaring more than the TOTAL budget → 413
     R->>S: body (FlatBuffer)
-    Note over S: Verifier + FullSession type + identity + mode×payload matrix<br/>+ Start list caps + reachable-bytes budget + UTF-8 Start strings<br/>(O(bytes), CPU only — no I/O on the strand)
+    Note over S: Verifier + FullSession type + identity + mode×payload matrix<br/>+ Start string and list caps + reachable-bytes budget + UTF-8 Start strings<br/>+ metadata budget (413) (O(bytes), CPU only — no I/O on the strand)
     alt validation fails
         S-->>R: 400 / 403
     else the agent already has max_sessions_per_agent sessions pending
@@ -297,8 +297,8 @@ that writes it, and this module writes through two, so the scope is split accord
   accepted but not yet pushed is applied before the delete queued behind it; and a by-id delete
   resolves against the live version map, so it is unaffected by the index refresh interval. These two
   are deliberately NOT in the by-query scope: a delete-by-query on the sync connector could neither
-  drain that queue nor see an unrefreshed document, which is how a report accepted moments before a
-  deletion used to land after it and outlive the agent. Both are named exactly (not a `wazuh-agent-*`
+  drain that queue nor see an unrefreshed document, so a report accepted moments before the
+  deletion would land after it and outlive the agent. Both are named exactly (not a `wazuh-agent-*`
   wildcard) so a future index sharing that prefix is not wiped by accident.
 
 **The route answers at completion.** The item carries its responder onto the pipeline, so the `200`
@@ -310,9 +310,8 @@ as retryable.
 The `200` still promises only that the by-id half was **queued**: that connector is a buffering FIFO
 with nothing to wait on, which is precisely the property that orders it behind an accepted report.
 
-Answering at completion is safe because nothing waits on `client.keys` any more: the caller is a
-dispatcher lane built to wait, not authd's key-writing thread (why the earlier admission-answered
-routes were removed is recorded in the developer README's *What replaced what*).
+Answering at completion is safe because nothing waits on `client.keys`: the caller is a
+dispatcher lane built to wait, not authd's key-writing thread.
 
 A deletion has to be complete when it runs: an index that does not exist counts as success (so
 repeating a deletion is harmless), while a per-shard failure or a skipped document (a version
@@ -331,10 +330,10 @@ One window this does NOT cover on its own, which leaves a document behind while 
 success:
 
 - The **index refresh interval**, for `wazuh-states-*`: a delete-by-query is a search, so documents
-  the agent's last session wrote before the index refreshed are invisible to it. Refreshing each index
-  first closed this, but `_refresh` needs the `indices:admin/refresh` privilege that the manager's
-  least-privilege indexer role does not grant — every deletion failed with `403` — so it was removed
-  pending that privilege. **This is why the deletion is delayed**: authd sets the task's first
+  the agent's last session wrote before the index refreshed are invisible to it. The module does not
+  refresh the indices first: `_refresh` needs the `indices:admin/refresh` privilege, which the
+  manager's least-privilege indexer role does not grant, so every deletion would fail with `403`.
+  **This is why the deletion is delayed**: authd sets the task's first
   attempt `authd.purge_delay` seconds out, so the refresh (and, in a cluster, the worker nodes'
   `client.keys` reload) has already happened by the time the query runs. See
   [authd's architecture](../authd/architecture.md). The by-id half is not exposed to this window.
@@ -439,9 +438,9 @@ by stage:
 
 | Stage | Metrics |
 |---|---|
-| Responses | `sync.requests.total.<code>` — one counter per handler-sent status of the `/stateful` and `_internal` routes (`200/400/403/409/500/503` + an `other` catch-all), counted exactly once at the send site (endpoint rejection, pipeline, or scan lane). Transport-level answers — the contract's `413`, `504`, malformed-HTTP rejections, and the byte-budget/connection-cap 503s — are sent before any handler runs and are **not** in this family |
+| Responses | `sync.requests.total.<code>` — one counter per handler-sent status of the `/stateful` and `_internal` routes (`200/400/403/409/500/503` + an `other` catch-all), counted exactly once at the send site (endpoint rejection, pipeline, or scan lane). Transport-level answers — the declared-size `413`, `504`, malformed-HTTP rejections, and the byte-budget/connection-cap/session-cap 503s — are sent by the shared transport, not a handler, and are **not** in this family |
 | Pipeline | `sync.pipeline.shed.total` (byte-cap refusals), `sync.agent_busy.total` (per-agent cap refusals, pipeline and lane alike), `sync.shard.<i>.depth`/`.bytes` (live gauges per worker shard), `sync.session.duration.bulk`/`.immediate` (enqueue-to-response histograms, µs) |
-| Group commit | `sync.bulk.flushes`, `sync.bulk.bytes.total`, `sync.bulk.sessions.total`, `sync.bulk.sessions.failed`, `sync.bulk.flush.failures.{documents,exhausted,other}` |
+| Group commit | `sync.bulk.flushes`, `sync.bulk.bytes.total`, `sync.bulk.sessions.total`, `sync.bulk.sessions.failed`, `sync.bulk.sessions.retried`, `sync.bulk.flush.failures.{documents,exhausted,other}` |
 | Indexer requests | `sync.indexer.bulk.requests`, `sync.indexer.bulk.bytes.total`, `sync.indexer.conflict.retries`, `sync.indexer.conflict.exhausted` |
 | Documents | `sync.docs.indexed`, `sync.docs.skipped`, `sync.bytes.ingested` |
 | VD lane | `vd.lane.depth` (gauge), `vd.lane.time` (enqueue-to-response histogram, all outcomes), `vd.capacity.503.total`, `vd.retry_after.total`, `vd.offset_mismatch.total`, `vd.scan.duration` (histogram), `vd.scans.ok`/`.failed`/`.skipped` |

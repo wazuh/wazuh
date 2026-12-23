@@ -135,22 +135,10 @@ The removal path, its durability journal, the id mark and the reasons for the de
 
 ## Force re-enrollment
 
-The `<force>` sub-block controls when an agent may overwrite an existing registration:
-
-- `enabled` — allow forced overwrite at all
-- `key_mismatch` — refuse the overwrite when the newcomer proves it already holds the existing agent's key
-- `disconnected_time` — overwrite only if the agent has been disconnected for at least this long
-- `after_registration_time` — overwrite only if at least this much time has passed since the last registration
-
-All four guards are evaluated together, and every one of them has to allow the replacement. With the
-defaults (`enabled` on, `key_mismatch` on, `disconnected_time` 1 h, `after_registration_time` 1 h) an
-agent holding the name or IP is replaced when it has never connected or has been `disconnected` for at
-least an hour, was registered at least an hour ago, and the newcomer either omits `key_hash` or
-supplies a nonmatching hash. While enabled, the disconnection guard refuses every existing agent whose
-status is neither `never_connected` nor `disconnected` (an `active` agent is never replaced), and a
-`disconnected` one whose recorded disconnection time is zero or younger than `disconnected_time`. The
-exact order is the [guard chain](enrollment-lifecycle.md#a-collision-and-what-key_hash-changes);
-the message each guard logs is in [Duplicate handling](architecture.md#duplicate-handling-and-force-replacement).
+The [`<force>`](configuration.md#force) block decides when an enrollment may take over a name or IP
+another agent holds: every guard has to allow it. The guards, their order and what each refuses are
+in [the guard chain](enrollment-lifecycle.md#a-collision-and-what-key_hash-changes); the line each
+refusal logs is in [Duplicate handling](architecture.md#duplicate-handling-and-force-replacement).
 
 **A replacement is a deletion.** The agent that loses its name is removed exactly as if it had been
 deleted through the API: it goes through the same removal queue, the same writer thread and the same
@@ -302,8 +290,7 @@ instead of a misleading `400`.
 
 **There is no `GET /agents/enrollment-tokens/{token_id}`.** The listing is the only read path:
 `GET /agents/enrollment-tokens?q=id=<id>` answers the usual `affected_items` envelope, and an
-unknown id comes back as an empty list, not a `404`. `token_get` was folded into `token_list` and
-never implemented as its own verb.
+unknown id comes back as an empty list, not a `404`.
 
 The agent presents the token as a `wazuh-enroll+jwt` bearer whose `kid` is the token id, signed with
 the key HKDF-SHA256 derives from the secret (label `WAZUH-ENROLL-TOKEN-KEY`). remoted verifies it
@@ -323,11 +310,9 @@ gets once the rotation has landed and its secret is the previous generation's. I
 the old secret, so releasing it would let that secret authorise another rotation. The agent cannot re-enroll again on that manager until the transition is written —
 subject to the recovery limitations linked below.
 
-**Local-socket credentials are recorded before the answer.** The identity journal preserves pending
-credentials until a database commit; a failed append refuses the operation with `9031` (`503` at
-`/enroll`). See [the identity journal](architecture.md#the-identity-journal) for its bounds, retry
-behaviour, legacy-worker exception and current recovery limitations. A force replacement is not
-fully rolled back if its final journal append fails.
+**Local-socket credentials are recorded before the answer**, in the
+[identity journal](architecture.md#the-identity-journal); an append that fails refuses the operation
+with `9031` (`503` at `/enroll`).
 
 **A revoke that cannot be written says so.** If the store file cannot be rewritten, the token is refused
 from that moment on this manager, but the answer is `9029` — *Enrollment token store write failed*, the
@@ -390,8 +375,7 @@ When the agent's row cannot be read at all (wazuh-db answers an error or cannot 
 eight characters, and the agent applies the same rule to the answer. Every agent id has at most eight
 digits: authd assigns ids up to `99999999` and then refuses an enrollment with `9033` ("No agent ID
 left"; the log says `No automatic agent ID is left`). `POST /agents/insert` accepts one digit
-less, `[1, 9999999]`, and refuses an id above it with `9020` (the server API refuses it when it validates
-the request, with a `400`). An inserted id raises the automatic id counter to it and the counter never goes
+less, `[1, 9999999]` (see [Force re-enrollment](#force-re-enrollment)). An inserted id raises the automatic id counter to it and the counter never goes
 back, so the seven-digit cap keeps a single insertion from leaving no automatic id: at least 90,000,000
 remain. Widening the range is a change to the agent, the id assigner and the deletion recovery together.
 
@@ -489,6 +473,11 @@ A request is a single-line JSON object:
     the master then issues no `reenroll_secret` and records no identity-journal entry, as for a
     direct port-1515 enrollment (see [the identity journal](architecture.md#the-identity-journal)).
     A non-boolean value answers `9002`
+  - `deadline_ms` (optional) — the instant, in milliseconds since the Unix epoch, after which the
+    caller can no longer receive the answer; set by remoted's `POST /enroll`. An `add` that reaches
+    it is refused with `9032` and changes nothing. An absent, non-numeric, negative or out-of-range
+    value means no deadline (see
+    [the deadline remoted stamps](enrollment-lifecycle.md#the-deadline-remoted-stamps))
 - **`remove`** — delete an agent. Arguments: `id` (required), `purge` (optional boolean; same
   meaning as the [`purge`](configuration.md#purge) configuration option, but scoped to this one
   request)

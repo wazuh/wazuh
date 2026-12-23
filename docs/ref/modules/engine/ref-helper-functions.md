@@ -13658,6 +13658,9 @@ Behavior:
 - When the asset type has an allowed-fields list, the path of every top-level member of an object source
   under the target field must be in that list (checked at runtime, whether or not the target is a schema
   field).
+- When the target is an `object` or `nested` schema field, the source (the object, or every object of the
+  array) must fit the field: a member the field does not declare, or a member value that is not valid for
+  its type, fails the operation and leaves both fields as they were.
 
 Build errors:
 - `source` is not a reference (a literal or definition object is rejected).
@@ -13680,6 +13683,7 @@ Notes:
 - The source and the target field have different types, or are not both objects or both arrays.
 - In deep mode, a nested member is an object or array in the source and has another type in the target.
 - A top-level member of an object source is not in the allowed-fields list of the asset type.
+- The target is an `object` or `nested` schema field and the source does not fit it.
 
 ## Examples
 
@@ -14112,7 +14116,9 @@ Build errors:
 - A number of arguments other than 1.
 
 Notes:
-- The moved value is not validated against the schema type of the target field.
+- A value moved into an `object` or `nested` schema field must fit the field (members it declares, with
+  values valid for their types); otherwise the operation fails and both fields are left as they were.
+  Into any other schema field the value is not validated against the field's type.
 - To overwrite an existing target, map the value and then `delete` the source.
 
 
@@ -14120,6 +14126,7 @@ Notes:
 
 - The target field already exists.
 - The source field does not exist.
+- The target is an `object` or `nested` schema field and the source value does not fit it.
 
 ## Examples
 
@@ -16102,6 +16109,7 @@ Reads a string of hexadecimal digits as a signed 64-bit integer and maps it to t
 Behavior:
 - The digits can be in either case and a `0x` prefix is optional: `0xBC763516` gives `3161863446`
   and `48656C` gives `4744556`.
+- Leading whitespace and a sign before the digits are accepted: `-1A` gives `-26`.
 - The whole string must be consumed: trailing characters, whitespace included, fail.
 
 Build errors:
@@ -26491,6 +26499,9 @@ Behavior:
 - Each output name is a path relative to the target: a name with `.` or `/` creates nested objects.
   Output names are JSON Pointer tokens: `~0` and `~1` are the only valid escapes after `~`.
 - The resulting object replaces the target field.
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
@@ -26507,6 +26518,7 @@ Notes:
 - The input field does not exist or is not a string.
 - The number of values differs from the number of output names.
 - The quoting is not balanced.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -27135,6 +27147,9 @@ Behavior:
 - Each output name is a path relative to the target: a name with `.` or `/` creates nested objects.
   Output names are JSON Pointer tokens: `~0` and `~1` are the only valid escapes after `~`.
 - The resulting object replaces the target field.
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
@@ -27152,6 +27167,7 @@ Notes:
 - The input field does not exist or is not a string.
 - The number of values differs from the number of output names.
 - The quoting is not balanced.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -27452,6 +27468,9 @@ Behavior:
   - `ext`: the lowercased text after the last `.` of the name, or an empty string.
   - `drive_letter`: only in backslash mode, the first character when it is an uppercase letter from `B`
     to `Y` (`A` and `Z` are not recognized, and the `:` is not checked).
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
@@ -27466,6 +27485,7 @@ Notes:
 
 - The input field does not exist or is not a string.
 - The input is empty.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -28783,14 +28803,14 @@ Behavior:
 - Leading whitespace is accepted, but any character after the value, a trailing space or newline
   included, makes the operation fail.
 - The parsed value replaces the target field.
+- When the target is an `object` schema field, the parsed value is validated against the field first: a
+  value that is neither an object nor an array of objects, a member the field does not declare, or a member
+  value that is not valid for its type fails the operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
 - A number of arguments other than 1.
 - The target field is a schema field that is not an object.
-
-Notes:
-- A value that is not an object written into an object schema field is not rejected at runtime.
 
 
 ## Fails when
@@ -28798,6 +28818,7 @@ Notes:
 - The input field does not exist or is not a string.
 - The input is not valid JSON, or is nested deeper than 256 levels.
 - The input has characters after the JSON value.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -29028,6 +29049,9 @@ Behavior:
 - Keys are written as JSON Pointer tokens: `~0` and `~1` are the pointer escapes (the key `a~1b` maps to
   the member `a/b`); a `~` followed by any other character, or at the end of the key, fails the parse.
 - The resulting object replaces the target field.
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
@@ -29047,6 +29071,7 @@ Notes:
 - The input is not entirely made of key-value pairs, or holds no pair.
 - The quoting is not balanced, or a key is nested deeper than 256 levels.
 - A key has a `~` not followed by `0` or `1`.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -30558,6 +30583,9 @@ Behavior:
   `/` path added), `scheme`, `domain`, `port` (a number when the target declares one, see Notes), `path`, `query`, `fragment`,
   `username` and `password`.
 - A target that is not an object becomes one.
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
@@ -30574,6 +30602,7 @@ Notes:
 
 - The input field does not exist or is not a string.
 - The input is not a URL accepted by libcurl, a missing scheme included.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -30799,8 +30828,7 @@ Behavior:
   is a string.
 - An element is indexed only when it repeats: `<r><i><n>1</n></i></r>` gives `r.i.n`, while two `i`
   siblings give `r.i.0.n` and `r.i.1.n`. A decoder that must read both shapes checks the element with
-  `is_array` first. Up to 5.0.0-rc2 the repeated siblings that had child elements were lost but the last
-  one, whose children were at `r.i.n`; they are now at `r.i.<index>.n`.
+  `is_array` first.
 - The result nests at most 256 objects and arrays: the object returned is the first, each element adds
   one and a repeated sibling two (the array and its element). A deeper document fails. Independently of
   that, no element may be nested more than 256 elements deep (a top-level element is level 1),
@@ -30810,6 +30838,9 @@ Behavior:
   placed at its level, `<Data Name="X">v</Data>` becomes the member `X` of its parent, and a `Data`
   element without `Name` is appended to a string array in its parent.
 - The resulting object replaces the target field.
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
@@ -30826,6 +30857,7 @@ Notes:
 - The input is not a well-formed XML document.
 - The resulting object would nest more than 256 objects and arrays.
 - An element is nested more than 256 elements deep (a top-level element is level 1), whether or not it counts as a level of the result; in the `windows` mode `Event` and `Data` count as elements.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 

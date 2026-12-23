@@ -14,7 +14,9 @@ module, configured in the agent's `ossec.conf`, and is not available on Windows 
   to be installed. Execute 'pip3 install docker' to do it.` as an error, followed by the relaunch and
   `attempts` handling of step 4 below (`Docker-listener finished unexpectedly (code 1)…`, then `Maximum
   attempts reached to run the listener. Exiting...`). A directory named `docker` on Python's module
-  path, such as the listener's own `wodles/docker/`, does not count as the package.
+  path, such as the listener's own `wodles/docker/`, does not count as the package. A package that is installed but
+  cannot be imported (for example an SDK incompatible with the installed `urllib3`) is handled the same
+  way, with the error `'docker' module could not be imported: <exception>`.
 - The `docker` integration **enabled** in the manager's standard ruleset. It ships disabled, and
   until it is enabled the events arrive but are never classified or indexed — see
   [Enable the integration's ruleset first](README.md#enable-the-integrations-ruleset-first).

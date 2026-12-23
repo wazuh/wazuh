@@ -197,7 +197,8 @@ Four consequences an operator can observe:
 
 - **A transition that cannot be recorded is refused** (`9031`), and no credential is handed out: the
   new entry is undone in the keystore, and a rotation never starts. A force replacement may already
-  have deleted the previous agent; that deletion is not rolled back. The deletion journal may lose a
+  have deleted the previous agent; that deletion is not rolled back. The journal's room is checked
+  before any agent is removed, but nothing checks beforehand that the file can be written. The deletion journal may lose a
   line and carry on, because its entries can be rebuilt from `client.keys`; a secret exists nowhere
   else, so the same tolerance here would produce an agent that can never re-enroll.
 - **The writer retries on its own clock** while anything is owed. The delay starts at one second,
@@ -258,35 +259,11 @@ eight digits agents accept. The id is first rewritten to its canonical spelling 
 ## Duplicate handling and force replacement
 
 When the name or IP already exists, `w_auth_check_replace_agent()` decides whether the newcomer may take it
-over. **Every guard has to allow it**, and they are evaluated in this order — the first one that
-refuses ends the decision:
+over: every `<force>` guard has to allow it, the first refusal ends the decision, and nothing is removed
+until the whole request is admitted. The guards, their order and the reason each logs are in
+[the guard chain](enrollment-lifecycle.md#a-collision-and-what-key_hash-changes).
 
-```mermaid
-flowchart TB
-    S["duplicate name or IP found"] --> G1{"&lt;force&gt; enabled?"}
-    G1 -->|no| X1["refuse:<br/>force option is disabled"]
-    G1 -->|yes| G2{"agent-info readable<br/>in wazuh-db?"}
-    G2 -->|no| X2["refuse:<br/>Failed to get agent-info"]
-    G2 -->|yes| G3{"disconnected_time<br/>satisfied?"}
-    G3 -->|"status not disconnected,<br/>or no disconnection time"| X3["refuse:<br/>can't be replaced since<br/>it is not disconnected"]
-    G3 -->|"disconnected too recently"| X4["refuse:<br/>has not been disconnected<br/>long enough"]
-    G3 -->|ok| G4{"registered longer ago<br/>than after_registration_time?"}
-    G4 -->|no| X5["refuse:<br/>doesn't comply with the<br/>registration time"]
-    G4 -->|yes| G5{"key_mismatch: does the<br/>presented key_hash match?"}
-    G5 -->|"matches"| X6["refuse:<br/>key already exists<br/>on the manager"]
-    G5 -->|"differs / absent"| G6{"deletion backlog<br/>full?"}
-    G6 -->|yes| X7["refuse:<br/>can't be replaced: too many<br/>deletions are in progress"]
-    G6 -->|no| OK["replaceable<br/>(nothing removed yet)"]
-```
-
-The IP holder and the name holder (when they are two different agents) are judged separately, and
-**nothing is removed until both are allowed and every other check of the request has passed**: a
-request carrying one agent's IP and another, non-replaceable agent's name is refused and removes
-neither. Only then does `w_auth_remove_replaced_agent()` run `add_remove()` and `OS_DeleteKey()` on
-each.
-
-The disconnection guard is skipped when `disconnected_time` is disabled or the existing agent has
-never connected. A refusal is logged as `Duplicate name '<name>', rejecting enrollment. <reason>` (or
+A refusal is logged as `Duplicate name '<name>', rejecting enrollment. <reason>` (or
 `Duplicate IP '<ip>', …`) — at warning level when the agent is not disconnected, info otherwise — and
 answered `ERROR: Duplicate agent name: <name>` / `ERROR: Duplicate IP: <ip>` on port 1515, `9008` /
 `9007` on the local socket. An allowed replacement logs `Duplicate name. Removing old agent '<name>'
@@ -299,10 +276,6 @@ Two consequences worth internalising:
   the queued indexer purge. A fleet re-enrolling under names that already exist generates one deletion
   per agent with nobody touching the API.
 - **A replacement never reuses the id.** The replacing agent is a new registration with a new id.
-
-`key_hash` is the caller's `SHA1(id ‖ name ‖ raw_key)` over its *current* credential — the same value
-the legacy `K:` field carried, computed by `w_get_key_hash()` on both sides. It is a proof of
-possession, not the key itself, and it is the last `<force>` guard consulted rather than the first.
 
 ## Cluster
 
@@ -569,6 +542,7 @@ The re-enrollment secret is retained in `agent.reenroll_secret` in `global.db` a
 | `Could not record the identity transition of agent 'N' in '…'` | the append itself failed (for example an unwritable `queue/authd/`); `9031` |
 | `Recovered N identity transition(s) that the previous run did not finish writing to the database.` | startup found credentials still owed; the writer applies them on its own clock |
 | `Discarded N recorded identity transition(s) whose agent is no longer in client.keys and M superseded by a later one.` | startup reconciliation dropped what is no longer owed |
+| `N identity transition(s) are still owed to the database; the writer applies them as soon as it is reachable. M agent(s) cannot rotate until theirs is written.` | startup kept credentials still owed; the M agents whose rotation is among them are answered `9030` on re-enrollment until it is written |
 | `Enrollment token 'X' minted for '…' (expires …, max_uses …, credential …)…` | a mint; never the secret or the token text |
 | `Agent key generated for agent 'N' (requested by <address>)` / `… (requested locally)` | a new agent on the local socket: the agent's peer address when the request came through remoted's `POST /enroll` (also when a worker forwarded it), `locally` for the server API. A port-1515 enrollment served by this node (the master) logs the same `INFO` line with the agent's peer address; one a worker forwards from port 1515 is logged by the master, the worker keeping only a debug-level `Agent key generated for '<name>' …` |
 | `Enrollment token 'X' used by agent 'N' (U/M).` / `Enrollment token 'X' revoked.` | the token paths; `U/M` is uses spent against `max_uses` (`U/unlimited` when it is `0`, the default). A refused token logs `Local request refused with error 902x: …` at `INFO` |
@@ -584,6 +558,7 @@ The re-enrollment secret is retained in `agent.reenroll_secret` in `global.db` a
 | `Enrollment of 'NAME' discarded by the master node: the deadline had already passed on its clock. If this repeats, check that the clocks of both nodes agree.` / `Re-enrollment of agent 'I' discarded by the master node: …` | `INFO`, throttled the same way: a worker relaying the `9032` of a request it forwarded and the master discarded. One line per 90 s, not one `WARNING` per forwarded request, because when the master's clock runs ahead of the worker's **every** forwarded request gets one (see [Clocks between cluster nodes](enrollment-lifecycle.md#clocks-between-cluster-nodes)); kept apart from the lines above, which on a worker mean the worker itself was the slow one |
 | `Agent 'I' (N) deleted (requested locally)` | a `remove` over the local socket (`DELETE /agents`) was admitted; the writer completes it |
 | `Duplicate ID 'I', rejecting the insertion: delete the agent and let its deletion finish before reusing the ID.` | the `9012` path of an explicit-id insertion |
+| `Duplicate ID 'I', rejecting the insertion: it belongs to an agent registered with an address that is not valid. …` | also `9012`: the id belongs to a `client.keys` line authd left out of the keystore because its address is not valid; fix or remove that line first |
 | `Unable to store the rotated credentials of agent I 'N' in the database. …` / `Could not commit the credentials of N agent(s) to the database. …` | a database write or `global commit` failed; the entries stay in the identity journal and the writer retries on its own clock. The agents keep the credentials they were given |
 | `Recorded credentials of agent 'I' written to the database (enrollment recovered)` / `… (rotation recovered)` | a retried journal entry reached the database |
 

@@ -3976,7 +3976,7 @@ components:
       in: query
       name: use_http
       description: "Use http protocol. Accepted only when the repository the manager is configured to use
-        (`task-manager.wpk_repository`) is already an `http://` URL, where it changes nothing; otherwise the
+        (`task-manager.wpk_repository`) already names its scheme (`http://` or `https://`), where it changes nothing; otherwise the
         agents are reported as failed (error 1829). The scheme is set by the manager configuration. By default
         the value is set to false"
       schema:
@@ -5653,11 +5653,12 @@ paths:
                       - error:
                           code: 1701
                           message: "Agent does not exist"
+                          remediation: "Please, use `GET /agents?select=id,name` to find all available agents"
                         id:
                           - '002'
                       - error:
                           code: 8005
-                          message: "Vulnerability scan queue is full, please retry later"
+                          message: "Vulnerability scan queue is full, please retry later: scan_queue_full"
                         id:
                           - '004'
                       - error:

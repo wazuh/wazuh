@@ -16,9 +16,11 @@ event is enqueued. Unavailable internal services return HTTP `500`. See the
 [events specification](spec-events.yaml) for the complete request and error contract.
 
 A request is answered 200 once its batch is split and queued: the identity, the header line and the batch framing are
-checked synchronously (400 on failure; the engine logs the first rejected batch as the WARNING
-`[API::Event] Failed to parse request {"agent_id":"<id>"}: '<reason>'`, then at most one line per minute that also reports how many
-requests it rejected since its previous report), but each event line is parsed later by a router worker, so a malformed
+checked synchronously (400 on failure). An identity failure is counted in the `agent.cache.rejected.identity`
+metric and logged as the WARNING `[API::Event] Identity rejected {"agent_id":"<id>"}: <reason>` at most once every
+90 seconds. Any other rejected batch is logged as the WARNING
+`[API::Event] Failed to parse request {"agent_id":"<id>"}: '<reason>'` for the first one, then at most one line per
+minute that also reports how many requests it rejected since its previous report. Each event line, though, is parsed later by a router worker, so a malformed
 event is dropped while the request still succeeds. Each dropped line is counted in the `router.events.malformed`
 metric; each router worker logs the first one as the WARNING `Dropped a malformed event: <reason>`, then at most one
 line per minute that also reports how many it dropped since its previous report. A line whose queue byte is

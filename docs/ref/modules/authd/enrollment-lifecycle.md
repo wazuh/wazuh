@@ -453,14 +453,18 @@ If the name or the IP already belongs to another agent, the enrollment is refuse
 unless **every** `<force>` guard allows the takeover. They are evaluated in order and the first
 refusal ends the decision:
 
-| # | Guard | Refuses when |
-|---|---|---|
-| 1 | `force.enabled` | it is off |
-| 2 | agent info readable | wazuh-db cannot supply the existing agent's status, disconnection time and registration date |
-| 3 | `force.disconnected_time` | when enabled and the status is not `never_connected`: the status is anything other than `disconnected` (an `active` agent is never replaced), `disconnection_time` is zero, or the disconnection is younger than the configured interval |
-| 4 | `force.after_registration_time` | the configured threshold is positive and the existing agent is younger than it |
-| 5 | `force.key_mismatch` | when enabled and `key_hash` is supplied: **the supplied hash matches** |
-| 6 | deletion backlog | too many deletions are already in flight; this replacement failure surfaces as `9007`/`9008` (`409`), while an explicit `remove` uses `9021` |
+| # | Guard | Refuses when | Reason logged (`Agent '<id>' …`) |
+|---|---|---|---|
+| 1 | `force.enabled` | it is off | `won't be removed because the force option is disabled.` |
+| 2 | agent info readable | wazuh-db cannot supply the existing agent's status, disconnection time and registration date | the whole reason: `Failed to get agent-info for agent '<id>'` |
+| 3 | `force.disconnected_time` | when enabled and the status is not `never_connected`: the status is anything other than `disconnected` (an `active` agent is never replaced), `disconnection_time` is zero, or the disconnection is younger than the configured interval | `can't be replaced since it is not disconnected.` / `has not been disconnected long enough to be replaced.` |
+| 4 | `force.after_registration_time` | the configured threshold is positive and the existing agent is younger than it | `doesn't comply with the registration time to be removed.` |
+| 5 | `force.key_mismatch` | when enabled and `key_hash` is supplied: **the supplied hash matches** | `key already exists on the manager.` |
+| 6 | deletion backlog | too many deletions are already in flight; this replacement failure surfaces as `9007`/`9008` (`409`), while an explicit `remove` uses `9021` | `can't be replaced: too many deletions are in progress.` |
+
+The reason is the tail of the refusal line in the manager log; see
+[Duplicate handling](architecture.md#duplicate-handling-and-force-replacement) for its level and the
+answer each door gives.
 
 With [`use_source_ip`](configuration.md#use_source_ip) enabled, one more rule runs ahead of the table:
 the agent holding the requested IP can be replaced only when that IP is the address the request comes
@@ -547,17 +551,9 @@ generated and journalled before the in-place rotation can proceed.
 ## Step 9: The credential is written down before it is handed out
 
 Before the answer is built, authd appends the agent, the key and the re-enrollment secret to
-`queue/authd/pending-identities`. If that append fails — the directory is unwritable, or 5000
-transitions are already in flight — the operation is **refused** with `9031` and no credential is
-handed out: the newly added entry is undone in the keystore, and a rotation never starts.
-The pre-check of journal capacity does not reserve a slot or test disk writability. If force
-replacement already deleted a colliding agent before the append fails, that deletion is not undone;
-this is an implementation limitation, not an atomic rollback guarantee.
-
-This is the opposite trade-off from the deletion journal, on purpose. A lost deletion line can be
-rebuilt from `client.keys`; a lost re-enrollment secret exists nowhere else, so performing the
-transition unrecorded would produce an agent that can talk to remoted and can never re-enroll. See
-[the identity journal](architecture.md#the-identity-journal) for the replay rules.
+`queue/authd/pending-identities`; an append that fails refuses the operation with `9031`, and no
+credential is handed out. What the journal records, its bounds, its replay rules and its current
+recovery limitations are in [the identity journal](architecture.md#the-identity-journal).
 
 ## Step 10: The agent gets its answer
 
@@ -653,9 +649,8 @@ it did **not** wait. The writer then, in order:
    rotation's reservation.
 5. **Creates deletion tasks**, gated on the successful `client.keys` write.
 
-**Current implementation limitation:** credential writes, their commit and journal removal are
-not gated on `client.keys` success. A failed key-file write can therefore be followed by a
-committed credential whose journal entry is forgotten, while remoted still reads the old file.
+Steps 3 and 4 settle the identity journal; what happens when they fail, and the gaps that remain,
+are in [the identity journal](architecture.md#the-identity-journal).
 
 ### What actually lands in `global.db`
 
@@ -684,30 +679,17 @@ the existing date.
 
 ### Why the explicit commit
 
-wazuh-db opens a transaction lazily and answers `ok` from **inside** it, closing it later on a
-sweep of its own. So `ok` means *buffered*, not *durable*, and a wazuh-db crash in between would
-lose it. `global commit` ends that transaction now, which is the only thing that licenses authd to
-drop a journal line.
-
-`set-agent-credentials` also has no row-existence check — an `UPDATE` matching zero rows still
-answers `ok`. The retry pass reads the row: a matching `reenroll_secret` means no write is needed
-before commit, a row with another or a NULL secret means update, and no row means insert.
-**This does not protect the first writer pass:** an UPDATE affecting zero rows is treated as
-success there, skipped by the retry pass, and its journal entry can be removed after commit.
-The journal also carries no groups, so retries do not replay a failed group assignment.
+wazuh-db answers `ok` from inside a transaction it commits later on its own clock, so `ok` means
+*buffered*, not *durable*. `global commit` ends that transaction at once, and only then may authd drop
+the identity-journal line ([the identity journal](architecture.md#the-identity-journal)).
 
 > `get-agent-info` answers with `SELECT *`, so the agent's key and re-enrollment secret travel back
 > over the wazuh-db socket in the clear. That socket is manager-local, and the two credential-bearing
 > verbs deliberately log no arguments, but it is worth knowing before pointing a debugging tool at it.
 
-If the database is unreachable, the credential stays owed. The writer then wakes on **its own
-clock** — starting at one second and doubling toward a 60-second cap — rather than waiting for the next enrollment, so an idle
-manager still finishes the job; those retry cycles deliberately do **not** rewrite `client.keys`.
-The current backoff expression briefly reaches 64 seconds after 32, then settles at 60.
-Startup reconciliation runs before the listeners open, using the `client.keys` just read. It drops
-entries for missing ids, including a fresh enrollment whose first key-file write never landed;
-it retains the latest transition for an id still present. See the
-[recovery limitations](architecture.md#the-identity-journal).
+If the database is unreachable, the credential stays owed and the writer retries on its own clock;
+the retry schedule and startup reconciliation are in
+[the identity journal](architecture.md#the-identity-journal).
 
 The full phase ordering of the deletion half is in
 [agent removal](architecture.md#agent-removal).

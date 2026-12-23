@@ -268,7 +268,7 @@ Controls the maximum number of FIM alert events sent to the manager per second. 
 Limits the number of files processed per second during a scheduled scan, reducing CPU impact. `0` means no limit.
 
 - **Default value:** `0`
-- **Allowed values:** Any non-negative integer
+- **Allowed values:** Any non-negative integer (digits only; anything else is a configuration error)
 
 ```xml
 <max_files_per_second>100</max_files_per_second>
@@ -418,7 +418,7 @@ Skips scanning the `/dev` directory. Recommended to leave enabled to avoid high 
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Platforms:** Linux, FreeBSD
+- **Platforms:** Linux
 
 ```xml
 <skip_dev>yes</skip_dev>
@@ -432,7 +432,7 @@ Skips scanning network-mounted filesystems (CIFS and NFS). Avoids performance is
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Platforms:** Linux, FreeBSD
+- **Platforms:** Linux
 
 ```xml
 <skip_nfs>yes</skip_nfs>
@@ -446,7 +446,7 @@ Skips scanning the `/proc` virtual filesystem.
 
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
-- **Platforms:** Linux, FreeBSD
+- **Platforms:** Linux
 
 ```xml
 <skip_proc>yes</skip_proc>
@@ -488,6 +488,8 @@ Controls how the agent synchronizes its local FIM database with the manager to e
 | `interval` | `300` (5 minutes) | Any integer ≥ 1, with optional suffix `s`, `m`, `h`, `d`, `w` | How often the agent initiates a sync with the manager. |
 | `integrity_interval` | `86400` (24h)| Any integer ≥ 1, with optional suffix `s`, `m`, `h`, `d`, `w` | How often the agent performs a full integrity validation by comparing checksums with the manager. |
 
+Unlike the rest of `<syscheck>`, an invalid value here is ignored with warning `(1235)` and the default is kept, and an unknown element inside `<synchronization>` only logs warning `(1230)`; neither fails the configuration.
+
 **Note:** Database files are stored at fixed paths: `queue/fim/db/fim.db` and `queue/fim/db/fim_sync.db`.
 
 ---
@@ -514,7 +516,7 @@ Configures who-data monitoring options. When a directory is monitored with `whod
 | `restart_audit` | `yes` | `yes`, `no` | Linux | Restarts Auditd after FIM writes its audisp plugin configuration. With `no`, the configuration is written but Auditd is not restarted, so who-data cannot start until Auditd is restarted. |
 | `audit_key` | Empty | Comma-separated strings | Linux (Audit) | FIM will also collect events from Audit that use these keys, enabling integration with existing Audit rules. |
 | `startup_healthcheck` | `yes` | `yes`, `no` | Linux (Audit) | Validates at startup that Audit rules can be set and events can be captured. Disabling this may cause silent failures. |
-| `queue_size` | `16384` | Integer `10`–`1048576` | Linux | Maximum number of queued who-data events, for both the `audit` and the `ebpf` provider. If the queue fills up, some events may be dropped (the next scheduled scan will recover them). An out-of-range value is a configuration error. |
+| `queue_size` | `16384` | Integer `10`–`1048576` | Linux | Maximum number of queued who-data events, for both the `audit` and the `ebpf` provider. If the queue fills up, some events may be dropped (the next scheduled scan will recover them). An out-of-range value is a configuration error, and so is the element on Windows. |
 
 **Warning:** Disabling `startup_healthcheck` may result in broken who-data monitoring with no error indication.
 

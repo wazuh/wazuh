@@ -157,8 +157,9 @@ element is rejected as a duplicate.
   `Invalid configuration block for Wazuh-DB.`. The engine prints
   `Error loading configuration: <pointer>: <reason>` on stderr instead.
   `WAZUH_CONF` (a file name under `/etc/wazuh-manager`, default `wazuh-manager.conf`) moves only what
-  the control script itself reads through `wazuh-manager-conf` — its two validations and the
-  `cluster.node_type` and `auth.disabled` lookups that decide whether apid and authd start: the
+  the control script itself reads through `wazuh-manager-conf` — its two validations, the
+  `cluster.node_type` and `auth.disabled` lookups that decide whether apid and authd start, and the
+  `logging.log_format` lookup that picks the format of its own lines in the manager log: the
   credential check and every daemon's `-t` read the live
   `wazuh-manager.conf`, so a copy named by `WAZUH_CONF` that passes `check` may still be refused at a
   real start, and a TLS path outside `certs/` in the copy goes unnoticed.
@@ -179,14 +180,14 @@ element is rejected as a duplicate.
 | Module | Section | Internal Options |
 |--------|---------|------------------|
 | [Server API](../../modules/server-api/configuration.md) | - (`api.yaml`) | - |
-| [Authentication](../../modules/authd/configuration.md) | `auth`, `remote` (`legacy.enabled`, and `https.port`, `global_prefix`, `certificate` and `ca_certificate` for the enrollment tokens it mints; read-only consumer) | `authd.*`, `auth.timeout_seconds`, `auth.timeout_microseconds`; shared with other daemons: `remoted.jwt_max_age`, `remoted.jwt_clock_skew` (also Remoted) and `wazuh_modules.manager_task_max_pending_deletes` (also the Task Manager) |
+| [Authentication](../../modules/authd/configuration.md) | `auth`, `remote` (`legacy.enabled`, and `https.port`, `global_prefix`, `certificate` and `ca_certificate` for the enrollment tokens it mints; read-only consumer) | `authd.*`, `auth.timeout_seconds`, `auth.timeout_microseconds`, `remoted.enroll_deadline_tolerance` (read by authd alone, despite its prefix); shared with other daemons: `remoted.jwt_max_age`, `remoted.jwt_clock_skew` (also Remoted) and `wazuh_modules.manager_task_max_pending_deletes` (also the Task Manager) |
 | [Cluster](../../modules/cluster/configuration.md) | `cluster`, `indexer` (read-only consumer) | `wazuh_clusterd.debug` |
 | [Database Sync](../../modules/database-sync/configuration.md) | - | `wazuh_database.*` |
 | [Engine](../../modules/engine/configuration.md) | `cluster`, `logging`, `indexer` (read-only consumer) | `analysisd.*` |
 | [Indexer Connector](../../modules/indexer_connector/configuration.md) | `indexer` | - |
 | [Inventory Sync Server](../../modules/inventory-sync-server/configuration.md) | `indexer`, `vulnerability-detection` (`enabled`) (read-only consumer) | `wazuh_modules.inventory_sync_server_*` |
 | [Logging](../../modules/logging/configuration.md) | `logging` | - |
-| [Remoted](../../modules/remoted/configuration.md) | `remote` (`legacy`, `https`, `agents`), `global` and `auth` (the HTTPS enrollment policy; read-only consumer) | `remoted.*`, `fim.*_limit`, `sca.checks_limit`, `syscollector.*_limit` |
+| [Remoted](../../modules/remoted/configuration.md) | `remote` (`legacy`, `https`, `agents`), `global` and `auth` (the HTTPS enrollment policy; read-only consumer) | `remoted.*` (except `enroll_deadline_tolerance`, read by authd), `fim.*_limit`, `sca.checks_limit`, `syscollector.*_limit` |
 | [Task Manager](../../modules/task_manager/configuration.md) (incl. [agent upgrades](../../modules/task_manager/agent-upgrades.md)) | `task-manager`, `global` ([`agents_disconnection_time`](../../modules/task_manager/configuration.md#agents_disconnection_time) is documented here), `remote` (delivery gates, read-only consumer) | `wazuh_modules.manager_task_*` (except `manager_task_create_timeout`, read only by the Vulnerability Scanner; `manager_task_max_pending_deletes` is also read by authd), `wazuh_modules.upgrade_*` |
 | [Vulnerability Scanner](../../modules/vulnerability-scanner/configuration.md) | `vulnerability-detection`, `indexer` (read-only consumer) | `vulnerability-detection.*`, `wazuh_modules.indexer_*`, `wazuh_modules.manager_task_create_timeout` |
 | [Wazuh DB](../../modules/wazuh_db/configuration.md) | `wdb` | `wazuh_db.*` |

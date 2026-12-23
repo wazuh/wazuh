@@ -588,7 +588,7 @@ The group names map onto the catalog sections above one-for-one:
 
 Conventions worth knowing before reading a response:
 
-- **Not projected:** `remoted.enroll.token.*`, `remoted.enroll.reenroll.*`,
+- **Not projected:** `remoted.enroll.discarded_late`, `remoted.enroll.token.*`, `remoted.enroll.reenroll.*`,
   `remoted.enroll.token_store.*`, `remoted.enroll.unverified.rate_limit.*`,
   `remoted.server.connections.handshaking`, `remoted.server.handshake.*` and
   `remoted.download.denied` are served by the admin socket only.

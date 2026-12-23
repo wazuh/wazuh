@@ -1520,6 +1520,12 @@ paths:
                         type: counter
                         enabled: true
                         value: 40
+        '400':
+          description: Bad Request - the body does not parse (`Failed to parse protobuff json request`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Response'
         '500':
           $ref: '#/components/responses/InternalServerError_500'
 components:
@@ -1656,22 +1662,24 @@ components:
           description: MD5 hash of the IOC file. Required for change detection and skipping unnecessary syncs.
           example: 5d41402abc4b2a76b9719d911017c592
     GetIocState_Response:
-      allOf:
-      - $ref: '#/components/schemas/Response'
-      - type: object
-        properties:
-          hash:
-            type: string
-            description: MD5 hash of the current IOCs in the manager
-            example: 5d41402abc4b2a76b9719d911017c592
-          updating:
-            type: boolean
-            description: Indicates if an IOC synchronization is currently in progress
-            example: false
-          lastError:
-            type: string
-            description: Error message from last failed synchronization. Empty if last sync succeeded.
-            example: ''
+      type: object
+      description: State of the IOC file loads of `POST /content/ioc/update`. It never carries an `error` field; a
+        failed load is reported in `lastError`.
+      properties:
+        status:
+          $ref: '#/components/schemas/ReturnStatus'
+        hash:
+          type: string
+          description: MD5 hash of the last IOC file loaded successfully. Empty if none was loaded.
+          example: 5d41402abc4b2a76b9719d911017c592
+        updating:
+          type: boolean
+          description: Whether a file load is in progress
+          example: false
+        lastError:
+          type: string
+          description: Error message of the last failed file load. Empty if the last load succeeded.
+          example: ''
     SpaceState:
       type: object
       description: State of a content manager space (has enabled flag)

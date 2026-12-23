@@ -82,8 +82,9 @@ error as `Agent <ID>[, <ID> …] upgrade failed. Status: <error>`. The
 version rules and per-agent errors are in [Agent upgrades](../task_manager/agent-upgrades.md#version-constraints);
 building and signing a custom WPK is described in `tools/agent-upgrade/README.md`.
 
-The command exits `0` only when every requested agent got an upgrade task; it exits `1` when any
-agent got none (each one listed as above) or on an error, so a script can trust a `0`.
+The command exits `1` when any agent cannot be upgraded (the ones listed under `Agents that cannot be
+upgraded:`; with `-s` nothing is printed, but the status is the same), or on an error that stops it;
+otherwise `0`.
 
 To verify the result, check the agent's version (`GET /agents?agents_list=<ID>&select=version`) once
 it reconnects, or the agent's log.

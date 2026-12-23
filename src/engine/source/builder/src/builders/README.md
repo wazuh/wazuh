@@ -452,7 +452,6 @@ Defined in `schemf/src/valueValidators.hpp`, each validator checks the concrete 
 | `getBinaryValidator()` | Is string that is entirely Base64 (padding allowed, nothing after it) |
 | `getObjectValidator()` | `value.isObject()` (`FLAT_OBJECT`, `JOIN`, and `OBJECT`/`NESTED` fields without properties) |
 | subtree validator (`Schema::Validator::runtimeValidator()`) | For an `OBJECT`/`NESTED` field with properties: every member of the value must be a property of the field (at every level of the schema subtree, dotted names read as paths) and pass the validator of its type; the value may be an array of such objects. Errors: `Field '<path>' is not defined in WCS schema`, `Field '<path>' of type '<type>' is not valid: <reason>` |
-
 | `getGeoValidator()` | `{"lat":n,"lon":n}` or GeoJSON Point object; `"lat,lon"`, WKT `POINT(lon lat)` or geohash string; `[lon, lat]` or an array of geo points |
 | `getIncompatibleValidator()` | Always fails (type cannot be used in helpers) |
 
@@ -587,8 +586,11 @@ Every helper name registered in `register.hpp` follows these rules (the engine R
 3. **A check over several values says how many must be present**: `array_contains_all`, `array_contains_any`,
    `array_contains_none`. A map helper that takes several references is strict by default (`array_append`,
    `array_append_unique`, `concat`: a missing reference fails); its `_any` variant (`array_append_any`,
-   `array_append_unique_any`, `concat_any`) uses the references that resolve and fails when none does or when a
-   resolved one has an incompatible type; a literal never counts, and a call without any reference is a build error.
+   `array_append_unique_any`, `concat_any`) skips the references that do not resolve and fails when a resolved one
+   has an incompatible type. `concat_any` also fails when no reference resolves (a literal never counts, and a call
+   without any reference is a build error); the `array_append_*_any` variants fail only when nothing was appended, so
+   their literals count and a call made of literals only builds (`opmap/opBuilderHelperMap.cpp`
+   `opBuilderHelperStringConcat`, `optransform/array.cpp` `getArrayAppendBuilder`).
 4. **Typed comparisons** are `<type>_<op>`, `type ∈ {string, number}`, `op ∈ {eq, ne, gt, gte, lt, lte}`.
    The `!= < <= > >=` operators desugar to the `string_*`/`number_*` forms (`helperParser.hpp`). `number_*` compares
    two integers exactly (signed or unsigned 64-bit) and as doubles when either operand is floating-point; there is no

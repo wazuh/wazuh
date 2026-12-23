@@ -11,7 +11,7 @@ It performs, in order:
 - **Database initialization** (only when `configData.databasePath` is present and non-empty):
   - creates `databasePath` if it does not exist and opens the RocksDB database
     `<databasePath>/updater_<topicName>_metadata`;
-  - creates the `current_offset` and `downloaded_file_hash` columns when missing;
+  - creates the `current_offset`, `downloaded_file_hash` and `initial_load_pending` columns when missing;
   - loads the last `downloaded_file_hash` value (empty on a first run);
   - reads the stored offset from `current_offset`; when there is none it writes `"0"`;
   - reads `configData.offset` (required here, must be non-negative) and, when it is greater than the

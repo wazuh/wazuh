@@ -102,8 +102,8 @@ Each event travels through the following ordered stages inside a policy:
 2. **Decoders**: Normalize and extract fields from the raw event, mapping them to the [Wazuh Common Schema](../../glossary.md).
    This stage is mandatory — every event must traverse the decoder tree.
 3. **Enrichment** *(optional)*: Plugins that augment the normalized event with additional context after decoding.
-   Built-in plugins include GeoIP geolocation and Indicator of Compromise (IOC) matching. Enrichment can be
-   fully disabled at the policy level; when disabled, the normalized event is passed directly to the next stage.
+   Built-in plugins include GeoIP geolocation and Indicator of Compromise (IOC) matching, applied in the order of
+   the policy's `enrichments` list; with an empty list the normalized event is passed directly to the next stage.
 4. **Post-filter** *(optional)*: Evaluated after enrichment (or after decoding if enrichment is disabled).
    If configured, events that do not satisfy the filter conditions are discarded before reaching the outputs.
    If no post-filter is configured, all events are forwarded unconditionally.
@@ -278,9 +278,9 @@ carries, and the same id is written to the raw-event copy when raw indexing is e
         "class": "IN"
       },
       {
-        "Rdata": "2a02:cf40:add:4444:9191:a9a9:aaaa:cccc",
-        "Type": "AAAA",
-        "Class": "IN"
+        "data": "2a02:cf40:add:4444:9191:a9a9:aaaa:cccc",
+        "type": "AAAA",
+        "class": "IN"
       }
     ]
   },
@@ -851,12 +851,13 @@ Outputs are stored under `/etc/wazuh-manager/outputs/` and organized by space na
 
 `default/` is required. An optional folder, once created, must hold at least one valid output file: every folder
 under `outputs/` is checked before a start, and an empty one refuses it (see
-[the rules for output files](ref-output.md)).
+[the rules for output files](ref-output.md#output-files)).
 
 When building the output stage for a given security policy, the engine looks for a folder whose name matches the
-policy's space (e.g., `standard` or `custom`). If that folder exists, only its outputs are loaded for that policy.
+policy's origin space (e.g., `standard` or `custom`). If that folder exists, only its outputs are loaded for that policy.
 If no space-specific folder is found, the engine falls back to `default/`, ensuring every policy has a working
-set of outputs from the start.
+set of outputs from the start. Tester sessions never load these files
+([Where the outputs come from](ref-output.md#where-the-outputs-come-from)).
 
 #### Default outputs
 
@@ -1521,7 +1522,7 @@ The complete list of helpers, grouped by topic, is in the [helper functions refe
 - Names are `snake_case` English words; the only abbreviations are `ip`, `ipv4`, `ipv6`, `cidr`, `json`, `xml`, `csv`, `dsv`, `kv`, `kvdb`, `regex`, `uri`, `fqdn`, `sha1`, `hex`, `iana`, `asn`, `epoch`, `int`, `bool` and the comparison operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`.
 - A check helper reads as a sentence about the target field: `exists($f)`, `contains($f, 'x')`, `one_of($f, [...])`, `is_key_of($f, $table)`, `in_kvdb($f, 'db')`, `in_cidr($f, '10.0.0.0/8')`, `is_string($f)`. A negated check puts `not` right before the verb: `not_exists`, `is_not_string`, `not_in_kvdb`, `regex_not_match`.
 - Typed comparisons are `string_` or `number_` followed by `eq`, `ne`, `gt`, `gte`, `lt` or `lte`. `number_*` compares two integers exactly and switches to double only when a floating-point number is involved. `==` and `one_of` compare JSON values instead: `2` equals `2.0` there as well, but an unsigned 64-bit integer and the negative integer with the same bit pattern compare equal, so use `number_eq` for exact integers. For a literal value prefer the operators (`$f >= 5`), the helpers are for comparing two fields.
-- A check over several values says how many must be present: `array_contains_all`, `array_contains_any`, `array_contains_none`. A map helper that takes several references fails when one is missing (`array_append`, `array_append_unique`, `concat`); its `_any` variant (`array_append_any`, `array_append_unique_any`, `concat_any`) uses the references that resolve and fails when none does; a literal never counts, and a call without any reference is rejected when the asset is built.
+- A check over several values says how many must be present: `array_contains_all`, `array_contains_any`, `array_contains_none`. A map helper that takes several references fails when one is missing (`array_append`, `array_append_unique`, `concat`); its `_any` variant (`array_append_any`, `array_append_unique_any`, `concat_any`) uses the references that resolve and fails when a resolved one has an incompatible type. `concat_any` also fails when no reference resolves (a literal never counts, and a call without any reference is rejected when the asset is built); `array_append_any` and `array_append_unique_any` fail only when nothing was appended, so their literals count and a call made of literals only builds.
 - A helper that produces a value is named after what it produces: `to_int`, `parse_json`, `hex_to_int`, `epoch_to_date`, `now`, `geoip`, `asn`, `sha1`, `community_id`, `syslog_facility`, `iana_protocol_number`. A helper that modifies the event is a verb: `delete`, `rename`, `merge`, `replace`, `split`, `trim`, `lookup`, `snake_case_keys`, `discard_event`.
 - An option is a trailing quoted word, not a separate helper: `merge($src, 'deep')`, `lookup_merge($table, $key, 'deep')`, `kvdb_lookup_merge('db', $key, 'deep')`, `to_int($n, 'round')`, `parse_xml($s, 'windows')`, `array_to_object($arr, 'Name', 'Value', 'raw_keys')`.
 
@@ -1812,7 +1813,8 @@ In this example:
 `id`, `metadata.title`, `enabled` and `content` are required, and `content` must be an object. Additional descriptive
 metadata can be included when useful, but the important part for helper resolution is the KVDB name and its `content`
 entries. A decoder can only use a KVDB that is listed, and enabled, in the `kvdbs` of its own
-[integration](#integrations); otherwise the decoder fails to build (`KVDB '<name>' is not declared in the integration`).
+[integration](#integrations); otherwise the decoder fails to build (`KVDB '<name>' is not declared in the integration`,
+or `KVDB '<name>' is disabled in the integration`).
 
 #### Example: merge defaults into an event
 
@@ -1877,7 +1879,7 @@ kanban
 
 - **Metadata**: Provides descriptive information about the decoder; the Engine does not use it. The content store
   does not keep it either: a decoder read back from the store (a `GET`) comes without `metadata` (see
-  [Asset Adaptation](https://github.com/wazuh/wazuh/blob/5.0.0/src/engine/source/cmstore/README.md#asset-adaptation)
+  [Asset Adaptation](https://github.com/wazuh/wazuh/blob/5.0.1/src/engine/source/cmstore/README.md#asset-adaptation)
   in the content store README; whether it should be kept is unresolved). The decoder schema
   (`src/engine/ruleset/schemas/wazuh-decoders.json`, `metadata`) accepts only these fields; `title`, `author` and
   `description` are required:
@@ -2845,7 +2847,7 @@ missing, ambiguous, non-string or mismatched H-line identity. Each rejected batc
 including when the cache is warm. Malformed JSON, other framing errors and hook failures are not
 identity rejections. Capacity is unrelated to this counter.
 
-Warnings are emitted immediately and then at most once per 90 seconds across the ingress handler's
+Warnings (`[API::Event] Identity rejected …`) are emitted immediately and then at most once per 90 seconds across the ingress handler's
 threads; suppression does not suppress the counter. Query it with `POST /metrics/dump` on the API
 socket. A successful batch leaves this counter unchanged.
 
@@ -3011,7 +3013,7 @@ There are three levels of detail:
 Request them through the tester API: `POST /logtest` takes `trace_level` (`NONE`,
 `ASSET_ONLY` for the graph history, `ALL` for full traces; see the
 [Public API Reference](public-api-reference.md)), and `POST /_internal/tester/run/post`
-also takes `asset_trace`, the list of assets to keep. The API returns the traces as
+([Private API Reference](private-api-reference.md)) also takes `asset_trace`, the list of assets to keep. The API returns the traces as
 JSON; the listings below are how the `engine-test run` tool of the
 [internal tools](internal-tools.md) prints them (`-d` graph history, `-dd` full
 traces, `-t <asset>...` asset filtering).
@@ -3022,9 +3024,11 @@ After decoding, the Engine runs internal cleanup and enrichment logic. Post-filt
 assets are evaluated before outputs; if a post-filter fails, the event does not
 continue to output delivery.
 
-In traces, filters appear with their asset names, such as `filter/DiscardedEvents`.
-Some policies do not print a separate `pre-filter` or `post-filter` wrapper; the
-filter asset itself shows the decision that was made.
+In traces, pre- and post-filters appear with their own asset names; no separate
+`pre-filter` or `post-filter` wrapper is printed, the filter asset itself shows the
+decision. The pre-enrichment steps appear under fixed names:
+`filter/DiscardedEvents` (the [discarded events filter](#discarded-events-filter))
+and `cleanup/DecoderTemporaryVariables`; the space mapping step is not traced.
 
 **Generic trace structure** — a trace follows the event through the policy. Not
 every policy prints every phase, but the usual order is:
@@ -3035,6 +3039,8 @@ traces:
   ↳ [check: <condition>] -> Success
 [🟢] decoder/<decoder-name>/0 -> success
   ↳ <field>: <operation> -> Success
+[🟢] filter/DiscardedEvents -> success
+  ↳ Discard_event() -> Success: <reason>
 [🟢] cleanup/DecoderTemporaryVariables -> success
   ↳ cleanupDecoderTemporaryVariables() -> Success
 [🟢] enrichment/<enrichment-name> -> success

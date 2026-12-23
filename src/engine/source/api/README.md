@@ -81,6 +81,7 @@ api/
 ├── event/                                      # Event ingestion handler (pushEvent) + NDJson parser (stamps each event with its reception time)
 │   ├── include/api/event/
 │   │   ├── handlers.hpp
+│   │   ├── identityWarningGate.hpp             # One identity-rejection warning per 90 s
 │   │   └── ndJsonParser.hpp
 │   ├── src/handlers.cpp
 │   └── test/src/unit/                          # handlers_test.cpp, ndJsonParser_test.cpp
@@ -430,7 +431,7 @@ The engine API is split into three OpenAPI 3.0.3 contracts, published in the [AP
 | `ReturnStatus` enum | `ReturnStatus` schema enum |
 | `google.protobuf.Struct` | `type: object` |
 | `optional string` | `nullable: true` / `type: string` |
-| Message-specific `_Response` | `allOf` composition with `Response` base |
+| Message-specific `_Response` | `allOf` composition with `Response` base, when the message has an `error` field (`GetIocState_Response` has none: its schema lists `status` and its own fields) |
 
 ---
 

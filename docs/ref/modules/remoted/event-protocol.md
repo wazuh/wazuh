@@ -158,7 +158,8 @@ The whole payload comes from the sender and neither channel rewrites it: the 5.x
 event line from its local message queue, which already carries this format, and remoted forwards the
 `/stateless` body to the engine byte for byte; the legacy dispatcher posts each 4.x message as it was
 decrypted. What remoted adds is the header line on the legacy channel only — on `/stateless` the agent
-writes the header too, and remoted only checks its `wazuh.agent.id` against the authenticated agent.
+writes the header too; remoted checks only its `H ` prefix and size and sends the authenticated id as
+`X-Wazuh-Agent-Id`, and the engine compares the header's `wazuh.agent.id` against it.
 
 The engine checks only the header and the batch framing when it accepts a request: it answers `200`
 (remoted then answers the agent `202`) before it parses the event lines. A line that is not a valid

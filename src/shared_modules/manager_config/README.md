@@ -219,8 +219,8 @@ $WAZUH_REPO/src/build/shared_modules/manager_config/tests/unit/manager_config_ut
 $TMP_PY_VENV/bin/python3 tests/parity.py schema/wazuh-manager.schema.json tests/vectors
 ```
 
-CI runs all three on every PR touching `src/shared_modules/manager_config/**` (except this README),
-`src/shared_modules/utils/managerConfDir.hpp`, the installer files the CLI suite executes (`gen_wazuh.sh`, `shared.sh`,
+CI runs all three on every PR touching `src/shared_modules/manager_config/**` (except this README and `COPYING`),
+`src/shared_modules/utils/managerConfDir.hpp`, `src/shared_modules/utils/systemCaBundle.hpp`, the installer files the CLI suite executes (`gen_wazuh.sh`, `shared.sh`,
 `inst-functions.sh`, `template-select.sh` and the seven generic templates `WriteManager()` reads — it
 validates the configuration the installer generates), the files the installer text-handling suite covers
 (`dist-detect.sh`, `src/init/tests/test_installer_text_tools.sh`, both `generic_wrapper.sh`) or the configure and

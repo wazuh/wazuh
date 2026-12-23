@@ -92,8 +92,9 @@ using ParserBuilder = std::function<parser::Parser(const Params&)>;
 ```
 
 The `logpar` module maintains a registry of `ParserBuilder` functions, one per type name (e.g., `"ip"` → `getIPParser`).
-`hlp::registerParsers()` (`logpar/include/logpar/registerParsers.hpp`) registers 28 of the 29 builders below;
-`getEofParser` is not a parser type: `logpar` and the builder's HLP transform append it to a whole expression.
+`hlp::registerParsers()` (`logpar/include/logpar/registerParsers.hpp`) registers 28 of the 30 builders below;
+`getEofParser` is not a parser type: `logpar` and the builder's HLP transform append it to a whole expression, and
+`getUriNumericPortParser` is selected only by the builder's `parse_uri` transform.
 
 ### Syntax Combinators
 
@@ -283,7 +284,7 @@ Example flow for `getIPParser`:
 
 The JSON, XML and KV parsers (`getJSONParser`, `getXMLParser`, `getKVParser`) build JSON structure from event text, so they share one nesting cap: `json::Json::MAX_DEPTH = 256`, declared in `src/engine/source/base/include/base/json.hpp` next to `json::Json::parseBounded`, which the `json::Json` constructors from text use as well. It is a compile-time constant: it is not configurable, and it is not a size limit (the size of the input is capped by remoted, before the engine).
 
-Input nested deeper than 256 levels (json::Json::MAX_DEPTH) is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; the nesting depth exceeds the limit (256) message names the cap in test traces.
+Input nested deeper than 256 levels (`json::Json::MAX_DEPTH`) is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; only a test-mode trace (`enableTrace`) carries the `nesting depth exceeds the limit (256)` message (`json::Json::DEPTH_ERROR_MSG`).
 
 The root container is level 1: 256 nested containers (objects and arrays) parse, the 257th fails. What is counted and what each parser returns:
 

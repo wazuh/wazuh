@@ -6,6 +6,42 @@ that output's configuration. Every output of the list receives the event, whatev
 
 The output types are `file`, `wazuh-indexer` and `first_of`, which chooses among outputs.
 
+## Where the outputs come from
+
+The route of a space builds two sets of output assets:
+
+- the outputs its policy lists (the policy's optional `outputs`, by UUID, in the space's content);
+- on a production route only, never in a tester session, the output files of the space's folder under
+  `analysisd.output_path` ([Paths](configuration.md#paths), `/etc/wazuh-manager/outputs/` by default): the folder
+  named after the policy's origin space when it exists, `outputs/default/` otherwise. The manager installs
+  `outputs/default/indexer.yml` (enabled) and `outputs/default/file-output-integrations.yml` (disabled), shown in the
+  asset examples below.
+
+### Output files
+
+Each `.yml` or `.yaml` file of a folder holds one output asset; files with another extension are ignored. The
+`name` and `enabled` keys are required: `name` has the form `output/<name>/<version>` and is unique in its folder,
+`enabled` is a boolean, the only other top-level keys are `metadata`, `id`, `parents`, `definitions`, `check` and
+`outputs`, and the keys can be written in any order. `outputs/default/` must exist. `wazuh-manager-control check`,
+and therefore every start, restart and reload, reads the files of **every** folder under `outputs/` as the
+`wazuh-manager` user, whether a space is named after the folder or not, and refuses, naming it, a file that cannot
+be read, is empty, is not valid YAML or breaks one of those rules, and a folder that holds no output file:
+`Error loading the outputs: Invalid output file '<path>': Output document /enabled is not a boolean or does not exist`,
+or `… unknown key 'output'` for a misspelt key.
+Keep backups and files not in use outside `outputs/`.
+
+The checks do not build the outputs, though: a file they accept can still fail to build (an unknown helper, a wrong
+stage). The policy of every space that reads the file then fails as a whole, as it does for any other asset: the
+engine logs `[CM::Sync] Failed to sync namespace in route for space '<space>': … Error building Output <name>: …`
+in `logs/wazuh-manager.log` and the engine status reports the space as `failed`. A space with no route yet is not
+`available`, the engine's `ready` flag is `false`, and its events are discarded;
+the engine retries the build at every content synchronization (every `analysisd.cm_sync_retry_interval` seconds
+while a space has no route), so a fixed file is picked up without a restart. A route that is already running does not
+read the output files again until it is rebuilt (a restart, a reload, or a change of the space's content). A space
+whose outputs are all `enabled: false` is not an error; the engine logs
+`Space '<space>' has no enabled output: its events are processed and sent nowhere` as a WARNING. After adding or
+changing an output file, look for those lines.
+
 ## First of
 
 To choose between the different output methods the `first_of` stage can be used.
@@ -219,25 +255,7 @@ role is reserved and cannot be edited).
 
 An output that writes to a data stream of its own; `wazuh-events-v5-${wazuh.integration.category}-custom` must be
 prepared on the indexer for every category first (see [Data streams the manager can write to](#data-streams-the-manager-can-write-to)).
-The `name` and `enabled` keys are required in every output file: `name` has the form `output/<name>/<version>` and
-is unique in its folder, `enabled` is a boolean, the only other top-level keys are `metadata`, `id`, `parents`,
-`definitions`, `check` and `outputs`, and the keys can be written in any order. `outputs/default/` must
-exist: every space with no folder of its own reads it. `wazuh-manager-control check`, and therefore every start,
-restart and reload, reads the files of **every** folder under `outputs/` as the `wazuh-manager` user, whether a space
-is named after the folder or not, and refuses, naming it, a file that cannot be read, is empty, is not valid YAML or
-breaks one of those rules, and a folder that holds no output file:
-`Error loading the outputs: Invalid output file '<path>': Output document /enabled is not a boolean or does not exist`,
-or `… unknown key 'output'` for a misspelt key.
-Keep backups and files not in use outside `outputs/`.
-
-The checks do not build the outputs, though: a file they accept can still fail to build (an unknown helper, a wrong
-stage). The policy of every space that reads the file then fails as a whole, as it does for any other asset: the
-engine logs `[CM::Sync] Failed to sync namespace in route for space '<space>': … Error building Output <name>: …`
-in `logs/wazuh-manager.log`, the space is reported as `failed` and not `available`, the engine's `ready` flag is
-`false`, and the events of that space are discarded until the file is fixed and the manager restarted. A space
-whose outputs are all `enabled: false` is not an error; the engine logs
-`Space '<space>' has no enabled output: its events are processed and sent nowhere` as a WARNING. After adding or
-changing an output file, look for those lines:
+As a local file it follows the [Output files](#output-files) rules:
 
 ```yaml
 name: output/custom-indexer/0

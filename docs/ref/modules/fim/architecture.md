@@ -637,21 +637,25 @@ When some (but not all) paths are removed, the DBSync transaction mechanism hand
 
 ### Periodic Synchronization Thread
 
-FIM runs a dedicated thread for inventory synchronization:
+FIM runs a dedicated thread for inventory synchronization (simplified; the pause, flush and recovery branches are described in [Integrity Scanning Thread](#integrity-scanning-thread) and [Recovery Architecture](#recovery-architecture)):
 
 ```c
 // Function: fim_run_integrity()
 void * fim_run_integrity(__attribute__((unused)) void * args) {
-    while (FOREVER()) {
-        mdebug1("Running inventory synchronization.");
+    while (fim_sync_module_running) {
+        // Wait sync_interval seconds, one second at a time, leaving early on a flush request.
+        // Skipped once when no synchronization has ever reached the manager.
+
+        minfo("Starting FIM synchronization.");
 
         // Trigger synchronization of all pending FIM changes
         SyncModuleResult_t sync_result = asp_sync_module(syscheck.sync_handle, MODE_DELTA);
-        if (!sync_result.success) {
+        if (sync_result.success) {
+            // "FIM synchronization finished successfully." or
+            // "FIM synchronization finished: nothing to send."
+        } else {
             // Logged by severity; see the asp_sync_module() example in api-reference.md
         }
-
-        sleep(syscheck.sync_interval);
     }
 }
 ```

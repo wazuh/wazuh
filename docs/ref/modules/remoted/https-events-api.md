@@ -38,7 +38,9 @@ The listener is built on RESTinio + OpenSSL and authenticates every request with
   verifies that the key matches the certificate.
 - **TLS file paths:** `/etc/wazuh-manager/certs/remoted.pem`,
   `/etc/wazuh-manager/certs/remoted-key.pem`, and `/etc/wazuh-manager/certs/root-ca.pem` by default
-  (absolute; a relative path written in the configuration resolves against `/var/wazuh-manager`). These paths are opened by the module itself,
+  (absolute; a relative path written in the configuration resolves against `/var/wazuh-manager`, so
+  the credential check of layer 1 below refuses it for the certificate, the key and `ca_certificate`,
+  which must sit directly in `/etc/wazuh-manager/certs`). These paths are opened by the module itself,
   **after** `remoted` has already dropped root privileges (`Privsep_SetUser()`), so the private
   key (and the CA bundle, when `verification_mode` requires one) must be readable by the
   `wazuh-manager` user `remoted` runs as. The pair is provisioned by the operator (see

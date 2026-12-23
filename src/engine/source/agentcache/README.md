@@ -57,8 +57,10 @@ The producer authenticates or otherwise establishes the trusted ID. The cache ch
 spelling, a unique string at `/wazuh/agent/id`, and exact equality before admission. It also rejects
 literal `wazuh.agent` and `wazuh.agent.id` members at the root, and `agent.id` under `wazuh`,
 regardless of their values. These decoded names would resolve to the same indexed identity path;
-trailing-dot forms along this path are rejected as well. Dots elsewhere remain ordinary JSON
-member-name bytes. Rejection happens before capacity admission and leaves any previously retained
+trailing-dot forms along this path are rejected as well. Any other dotted member name that the
+indexer would expand into `wazuh.*` is rejected too: a root member whose first dot segment is
+`wazuh`, and a dotted name at any depth inside the root `wazuh` object. Dots elsewhere remain
+ordinary JSON member-name bytes. Rejection happens before capacity admission and leaves any previously retained
 header unchanged. Capacity bypass never skips identity validation. Admission occurs before event-body validation, so a
 header-only or later-invalid batch can retain its valid header.
 

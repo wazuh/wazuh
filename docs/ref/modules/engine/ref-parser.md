@@ -1998,7 +1998,7 @@ strings, numbers, and booleans.
 - Parses one JSON value at the start of the input and stops where that value ends.
 - Supports nested JSON structures up to the nesting limit below.
 - Accepts no parameters.
-- Input nested deeper than 256 levels (json::Json::MAX_DEPTH) is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; the nesting depth exceeds the limit (256) message names the cap in test traces.
+- Input nested deeper than 256 levels is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; only the trace of a test session names the cap (`nesting depth exceeds the limit (256)`).
   The root container is level 1: 256 nested containers (objects and arrays) parse, the 257th fails. The limit is
   fixed (not configurable) and is not an input-size limit; the event size is capped by remoted.
 - No end token is required.
@@ -2101,7 +2101,7 @@ Windows event logs which often contain complex and repetitive tag structures.
   written into its parent), and each `Data` element with a `Name` attribute is stored as a string member named after
   that attribute, instead of a `Data` object. A `Data` element without `Name` turns its parent into an array of the
   texts of those elements; a named `Data` after it replaces that array with an object.
-- Input nested deeper than 256 levels (json::Json::MAX_DEPTH) is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; the nesting depth exceeds the limit (256) message names the cap in test traces.
+- Input nested deeper than 256 levels is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; only the trace of a test session names the cap (`nesting depth exceeds the limit (256)`).
   Depth is counted in objects and arrays of the result: the result itself is level 1, each element adds one and a
   repeated sibling two (the array and its element), so 255 nested elements parse and the 256th fails; text and CDATA
   are leaves (`#text`) and add no level. In `windows` mode the omitted `Event` and the `Data` elements add no level.
@@ -2305,7 +2305,7 @@ nested delimiters or escape sequences.
   must be non-empty and different, the quote and the escape must be single characters, the separator must not start
   or end with the escape character and the delimiter must not start with it; otherwise the asset fails to build.
 - Values are stored as strings with the outer quotes removed; a key with an empty value is stored as `null`.
-- Input nested deeper than 256 levels (json::Json::MAX_DEPTH) is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; the nesting depth exceeds the limit (256) message names the cap in test traces.
+- Input nested deeper than 256 levels is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; only the trace of a test session names the cap (`nesting depth exceeds the limit (256)`).
   For every key, with or without a value, each `.` in the key creates one nested level in the output (`a.b=` maps to
   `{"a":{"b":null}}`), so the destination path has one level per `.` plus one and the limit counts those levels: a key
   with 255 dots is mapped, a key with 256 dots fails. The limit is fixed (not configurable) and is not an input-size limit; the event size is capped by remoted.

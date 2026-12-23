@@ -33,8 +33,8 @@ indexer.
 - **Manager address.** Every 4.x agent connects to the address in its `<client><server><address>`.
   Give the 5.0 manager the same IP or resolvable name, or plan to edit that value on every agent.
 - **Operating system.** The 5.0 manager supports fewer distributions than 4.x (see
-  [Requirements](../../ref/getting-started/requirements.md); the installation assistant checks the
-  host and warns). A same-host migration may require an OS upgrade first.
+  [Requirements](../../ref/getting-started/requirements.md)). A same-host migration may require an
+  OS upgrade first.
 - **Agent versions.** 4.x agents keep working against a 5.0 manager over the legacy channel, with
   the limitations listed in [Step 6](#6-reconnect-the-4x-agents). Upgrading an agent to 5.0
   requires it to be on 4.14.0 or later first.
@@ -62,7 +62,7 @@ indexer.
 ## 1. Back up the 4.x manager
 
 Steps 1, 3 and 5 are what
-[`tools/migration/wazuh-migrate-identity.py`](https://github.com/wazuh/wazuh/blob/5.0.0/tools/migration/wazuh-migrate-identity.py)
+[`tools/migration/wazuh-migrate-identity.py`](https://github.com/wazuh/wazuh/blob/5.0.1/tools/migration/wazuh-migrate-identity.py)
 automates. It reads the same data out of the 4.x files, and recreates it on the 5.0 manager through
 the manager's own API rather than by writing its files, so the manager validates every agent and
 group and writes `client.keys` and the registry itself. It warns, before writing anything, about the
@@ -116,7 +116,7 @@ sudo /var/wazuh-manager/framework/python/bin/python3 wazuh-migrate-identity.py c
 to copy. `import` replaces the commands of [Step 3](#3-restore-the-identity-data): leave the manager
 running and run none of them, except the copy of the rootcheck files into the `default` group, which
 the tool leaves to you while 4.x agents remain. On the 5.0 host the tool runs as root with the Python the manager
-bundles, which no other user can reach. The bundle holds the agent keys, so move it as carefully as
+bundles, under `/var/wazuh-manager/framework/` (`root:wazuh-manager`, `0750`). The bundle holds the agent keys, so move it as carefully as
 `client.keys`.
 
 The `import` and `check` commands address the 5.0 manager through two directories:
@@ -400,11 +400,16 @@ agent:   WARNING: https_client: credential rejected (401); re-enrolling.
 manager: INFO: Agent key generated for agent 'agent-ubuntu24' (requested by 192.0.2.15)
 ```
 
-And an agent that was refused an enrollment, because its per-agent secret is not something this
-procedure carries, keeps retrying that enrollment once a minute and does not go back to its key on
-its own when the registry reappears:
+An agent whose re-enrollment is refused fares no better. Its per-agent re-enrollment secret is not
+something this procedure carries, so the manager answers that it does not know the agent, and the
+agent discards the secret. With no other credential configured it then retries without one, which a
+manager that requires the enrollment password refuses, every attempt, at most a minute apart
+(`agent.enrollment_retry_max`); it does not go back to its key on its own when the registry
+reappears:
 
 ```console
+wazuh-agentd: ERROR: The manager does not know the agent this re-enrollment was signed for: Invalid client authentication. The stored re-enrollment secret is no longer usable.
+wazuh-agentd: INFO: No enrollment credential is configured; retrying enrollment without one. This succeeds only where the manager accepts credential-less enrollment.
 wazuh-agentd: INFO: Enrollment rejected by the manager: invalid_request: Invalid client authentication. Retrying.
 ```
 
@@ -512,9 +517,11 @@ INSERT OR REPLACE INTO agent
    version, date_add, last_keepalive, `group`, group_hash, group_sync_status, sync_status, connection_status,
    disconnection_time, status_code)
 SELECT id, name, ip, register_ip, internal_key, os_name, os_version, os_major, os_minor,
-       CASE WHEN lower(os_platform) = 'windows' THEN 'windows'
-            WHEN lower(os_platform) = 'darwin' THEN 'macos'
-            WHEN os_platform IS NULL THEN NULL ELSE 'linux' END,
+       CASE WHEN os_platform IS NULL THEN NULL
+            WHEN os_platform = 'windows' THEN 'windows'
+            WHEN os_platform = 'darwin' THEN 'macos'
+            WHEN os_platform IN ('bsd', 'unix', 'Unix') THEN 'unix'
+            ELSE 'linux' END,
        os_platform, os_arch, version, date_add, last_keepalive, `group`, group_hash, group_sync_status, sync_status,
        'disconnected', 0, status_code
 FROM old.agent WHERE id > 0;
@@ -528,7 +535,9 @@ chown wazuh-manager:wazuh-manager /var/wazuh-manager/queue/db/global.db
 ```
 
 Row `0` is the manager itself and is skipped; 5.0 has no agent `000`. Agents are inserted as `disconnected`; the first
-keepalive marks them `active` and refreshes version and OS. The 4.x `labels` and `info` tables
+keepalive marks them `active` and refreshes version and OS. `os_type`, new in 5.0, is derived from
+`os_platform` the way `wazuh-manager-remoted` derives it; `reenroll_secret`, also new, stays empty, since
+it is only issued when an agent enrolls. The 4.x `labels` and `info` tables
 have no counterpart in 5.0 (agent labels were removed). Columns dropped in 5.0 (`os_codename`,
 `os_build`, `os_uname`, `config_sum`, `merged_sum`, `manager_host`, `node_name`,
 `group_config_status`) are not needed.
@@ -541,7 +550,7 @@ tar -xzf /root/wazuh-4x-backup/groups.tar.gz -C /etc/wazuh-manager
 cat /root/wazuh-4x-backup/default-agent.conf >> /etc/wazuh-manager/shared/default/agent.conf
 # Only if you saved the 4.x rootcheck files in step 1
 install -m 0660 -o wazuh-manager -g wazuh-manager /root/wazuh-4x-backup/rootcheck/*.txt /etc/wazuh-manager/shared/default/
-chown -R wazuh-manager:wazuh-manager /etc/wazuh-manager/shared/
+chown -R wazuh-manager:wazuh-manager /etc/wazuh-manager/shared/*/
 ```
 
 An `agent.conf` is a sequence of `<agent_config>` elements, so appending the 4.x file keeps both: the

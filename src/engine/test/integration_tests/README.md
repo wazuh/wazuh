@@ -14,13 +14,8 @@ that starts and stops the engine with `engine-test-utils`. They run with the `en
 
 - **The sandbox requirements** ([described here](../README.md#prerequisites)), including the manager tree
   built (`src/build/engine/wazuh-engine` and `src/build/bin/wazuh-manager-keystore`).
-- **engine-it**, which installs **behave** as a dependency. From `src/engine/`:
-  ```bash
-  pip3 install tools/api-communication
-  pip3 install tools/engine-suite
-  pip3 install test/engine-test-utils
-  pip3 install test/integration_tests/engine-it
-  ```
+- **engine-it**, which installs **behave** as a dependency, with the packages it depends on, in the order of
+  the [test installation](../README.md#installation).
 
 ## Running the Tests
 

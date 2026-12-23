@@ -169,7 +169,9 @@ names in both modes (in agent mode the manager assigns the real ids). The agent-
 uds entries, `session_storm` and `real_first_connect_uds`, share 46000 (see below for what that
 means). The rest of the library does **not** keep them disjoint either. Several pairs share a block: `cacerts` and
 `contract_oversized_413` (27000), `enroll_https` and `contract_invalid_bodies` (28000),
-`control_notify_storm_with_sessions` and `contract_vd_version_mismatch` (26000), `session_storm` and
+`control_notify_storm` and `engine_header_shapes` (25000),
+`control_notify_storm_with_sessions` and `contract_vd_version_mismatch` (26000),
+`contract_feed_not_ready_retry` and `engine_cache_fleet` (30000), `session_storm` and
 `real_first_connect_uds` (46000), `storm_160` and `real_vd_rescan_storm` (48000 / 48100), and the
 four `mixed_fleet_windows_linux*` files (1000 / 2000). Where both scenarios of a pair run in agent
 mode with the same fleet names (`storm_160` / `real_vd_rescan_storm`, and the three agent-mode

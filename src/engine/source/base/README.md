@@ -53,8 +53,8 @@ Tests: `ManagerConfigTest.*` in [managerConfig_test.cpp](test/src/unit/managerCo
 `Json::anyMemberName(predicate, path)` checks decoded, length-aware names of the selected object's
 immediate members without copying values or descending into them. It preserves repeated names and
 stops at the first match. Missing paths and non-objects return false. Predicate views borrow the
-immutable document; predicate exceptions propagate. Ingestion uses this to reject dotted aliases
-of its identity path while leaving generic JSON Pointer and merge semantics unchanged.
+immutable document; predicate exceptions propagate. The agent metadata cache
+([agentcache](../agentcache/README.md)) uses it to reject dotted aliases of its identity path while leaving generic JSON Pointer and merge semantics unchanged.
 
 ## Manager Log Sink
 
@@ -66,7 +66,7 @@ Behaviour:
 
 - **One `write()` per destination.** Each line is composed in memory and written with a single `write()` per destination, under one process-wide mutex. A short write drops the rest of that line; it is not retried.
 - **Files opened per line with `O_APPEND`.** A rotation (rename) of the file is picked up by the next line.
-- **Only a lone regular file is written.** `logs/` is writable by the `wazuh-manager` account and the engine logs as root until it drops privileges, so the name is opened with `O_NOFOLLOW | O_NONBLOCK` and the descriptor must be a regular file with one link, the rule the C logger applies through `w_openat_nofollow_vetted()`. A symlink, hard link, FIFO or device at the name drops the line for that destination.
+- **Only a lone regular file is written.** `logs/` is writable by the `wazuh-manager` account and the engine logs as root until it drops privileges, so the name is opened with `O_NOFOLLOW | O_NONBLOCK` and the descriptor must be a regular file with one link, the rule the C logger applies through `w_openat_nofollow_vetted()`. A symlink, hard link, FIFO or device at the name drops the line for that destination; the first hard link, FIFO or device refused after it opened prints one warning to stderr per process (a symlink, or a FIFO without a reader, fails the open itself and prints none).
 - **New files.** Created with mode 0660. The group is set to `wazuh-manager` (via `base::process::lookupGid`) only when running as root; if the lookup fails, the file keeps the group of its creator. A failing `fchmod` or `fchown` does not prevent the line from being written.
 - **Never throws, preserves `errno`.** The caller's `errno` is restored after every call.
 - **No-op before `initManager()`.** Unit tests and `main()` before the call write nothing and touch no file.

@@ -202,7 +202,7 @@ To publish by hand: extract the `pool-new` artifact, run `deps.py verify --lock 
 
 ### Orphan refs
 
-A ref no branch uses stays in the pool. Every week the manager scan of internal-devel-requests runs `deps.py orphans`, which lists the refs that no maintained branch (`main` and `X.Y.Z` with a commit in the last 120 days), `v*` tag or open pull request has referenced for at least 30 days, with the `aws s3 rm` commands to remove them. It deletes nothing; an admin runs the commands by hand. Never delete `deps/pool/_published/`.
+A ref no branch uses stays in the pool. `deps.py orphans`, run weekly outside this repository, lists the refs that no maintained branch (`main` and `X.Y.Z` with a commit in the last 120 days), `v*` tag or open pull request has referenced for at least 30 days, with the `aws s3 rm` commands to remove them. It deletes nothing; an admin runs the commands by hand. Never delete `deps/pool/_published/`.
 
 ## Reference
 
@@ -218,7 +218,7 @@ A ref no branch uses stays in the pool. Every week the manager scan of internal-
 
 ### Daily vulnerability scan
 
-`5_codeanalysis_externals-vulns.yml` runs every day at 08:00 UTC from the default branch. For every versioned branch with commits in the last 120 days it builds an SBOM of all its dependencies, agent and manager, plus the wheels of `framework/requirements.txt`, from `dependencies.json` (or, on 4.x, from the `manifest.json` of its set), scans it with Grype and uploads the results to code scanning as `externals-vulns-<branch>`. A branch with neither file is reported as not supported yet, without failing. internal-devel-requests posts the new alerts in a daily issue at 09:00 UTC and the weekly report reads them; verdicts on false positives live there, in `core_dependencies/cve_verdicts.json`. A CVE fixed in a later version is not a verdict: bump the dependency.
+`5_codeanalysis_externals-vulns.yml` runs every day at 08:00 UTC from the default branch. For every versioned branch with commits in the last 120 days it builds an SBOM of all its dependencies, agent and manager, plus the wheels of `framework/requirements.txt`, from `dependencies.json` (or, on 4.x, from the `manifest.json` of its set), scans it with Grype and uploads the results to code scanning as `externals-vulns-<branch>`. A branch with neither file is reported as not supported yet, without failing. The alerts are triaged, and false positives recorded, outside this repository. A CVE fixed in a later version is not a verdict: bump the dependency.
 
 ### Inventory fields
 

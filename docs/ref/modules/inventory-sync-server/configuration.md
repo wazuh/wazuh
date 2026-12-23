@@ -44,7 +44,9 @@ These options and the `<indexer>` block are read once, when `wazuh-manager-modul
 takes effect at the next restart (or `reload`, which restarts modulesd). The module also reads
 [`vulnerability-detection.enabled`](../vulnerability-scanner/configuration.md#enabled) at start, to
 know whether this node's scanner will serve the vulnerability-detection lane before the scanner
-itself has started.
+itself has started. On a worker node that value is the master's, as last received
+(`queue/vd/master_enabled`), whenever the two differ: the module reads the same section the scanner
+does, after the master's value has been applied to it.
 
 The shipped `wazuh-manager-internal-options.conf` carries only a comment header: every default below
 is compiled into the module. Add a line only to override one. The file is never overwritten during
@@ -370,6 +372,9 @@ wazuh_modules.inventory_sync_server_max_sessions_per_agent=2
   module keeps applying the first copy. The default of 2 is the session being applied plus one such
   re-send. Further copies are refused rather than queued behind work that is already in progress,
   so one agent cannot fill `sync_queue_bytes` or the scan lane for the rest of the fleet.
+- **Note:** A rising count usually means a slow indexer or vulnerability scanner, not a broken
+  agent: the agents re-send faster than their sessions are applied. Raising the value only queues
+  more duplicates.
 
 ---
 
@@ -394,9 +399,6 @@ wazuh_modules.inventory_sync_server_session_metadata_budget_mb=1024
   the indexer store. The charge is the metadata's text: the field names and the JSON encoding
   around it are not counted, so read the value as the order of magnitude of what is sent, not as
   an exact byte limit.
-- **Note:** A rising count usually means a slow indexer or vulnerability scanner, not a broken
-  agent: the agents re-send faster than their sessions are applied. Raising the value only queues
-  more duplicates.
 
 ---
 
@@ -729,8 +731,8 @@ descriptor-limit note on `max_parallel_connections`, and prefer raising `sync_wo
 Enable `wazuh_modules.debug=1` and restart: the module logs, at debug level, the value read for every
 option above except `session_query_batch_size` (`0` meaning "the module default"). `getconfig wmodules` on the
 modulesd socket (`/var/wazuh-manager/queue/sockets/wmodules.sock`) reports the same values, except `reserved_control_connections`,
-`control_max_body_bytes`, `control_max_sessions`, `max_sessions_per_agent` and
-`session_query_batch_size`. Both report the value as read, not as resolved: `max_inflight_bytes`
+`control_max_body_bytes`, `control_max_sessions`, `max_sessions_per_agent`,
+`session_metadata_budget_mb` and `session_query_batch_size`. Both report the value as read, not as resolved: `max_inflight_bytes`
 reads `0` when the option is absent (the 256 MiB default) and `-1` when it is explicitly `0`
 (unlimited).
 

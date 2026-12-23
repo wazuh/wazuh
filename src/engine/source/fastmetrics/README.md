@@ -218,7 +218,7 @@ api::metrics::handlers::registerHandlers(metricsManager, apiServer, "wazuh-manag
 | Module | What it does |
 |--------|-------------|
 | **router** | Creates counters for processed/dropped events, registers queue and EPS pull metrics via `SlidingWindowRate`, increments counters in the worker event loop |
-| **agentcache** | Creates hit/insertion/update/eviction counters and the `agent.cache.entries` pull metric |
+| **agentcache** | Creates the hit, insertion, update, eviction and two capacity-bypass counters, and (`registerCacheMetrics()`) the entries, bytes and configured-limit pull metrics |
 | **builder** | Creates per-space counters for unclassified/discarded events in production policy pipelines (none for a test-mode policy) |
 | **api/event** | Creates counters for bytes/events received on the ingest endpoint |
 | **api/metrics** | Exposes metrics via HTTP API (get, list, enable/disable, dump) |

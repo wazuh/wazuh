@@ -133,7 +133,7 @@ prints `Invalid options: Missing action: -l, -c, -a, -s or -r.` and exits `1` ra
 group; `-h` prints argparse's help. Every
 error, an unknown agent or group included, is printed as `Error <code>: <message>` (for example
 `Error 1701: Agent does not exist`) and exits `1`; an unexpected failure prints `Internal error: <message>`
-and exits `1` too. Answering anything but `y` to a confirmation prints `Cancelled.` and exits `0`.
+and exits `1` too. Answering anything but `y` (or `Y`) to a confirmation prints `Cancelled.` and exits `0`.
 
 ## Verifying assignments
 

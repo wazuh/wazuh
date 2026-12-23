@@ -169,7 +169,7 @@ Wazuh packages are available in different repositories depending on the release 
 
 The paths below apply to the nightly, pre-release and production repositories. The nightly backup keeps every
 file directly under its timestamp directory, with no `apt/`, `yum/`, `macos/` or `windows/` subpath, under the
-same file names (for example `.../nightly-backup/<TIMESTAMP>/wazuh-manager_5.0.0-latest_amd64.deb`).
+same file names (for example `.../nightly-backup/<TIMESTAMP>/wazuh-manager_5.0.1-latest_amd64.deb`).
 
 **DEB packages:**
 ```
@@ -195,10 +195,10 @@ windows/wazuh-agent-<version>[-<revision>].msi
 
 **Nightly:**
 ```bash
-curl -O https://packages-staging.xdrsiem.wazuh.info/nightly/5.0.0/apt/pool/main/w/wazuh-manager/wazuh-manager_5.0.0-latest_amd64.deb
-curl -O https://packages-staging.xdrsiem.wazuh.info/nightly/5.0.0/yum/wazuh-agent-5.0.0-latest.x86_64.rpm
-curl -O https://packages-staging.xdrsiem.wazuh.info/nightly/5.0.0/macos/wazuh-agent-5.0.0-latest.arm64.pkg
-curl -O https://packages-staging.xdrsiem.wazuh.info/nightly/5.0.0/windows/wazuh-agent-5.0.0-latest.msi
+curl -O https://packages-staging.xdrsiem.wazuh.info/nightly/5.0.1/apt/pool/main/w/wazuh-manager/wazuh-manager_5.0.1-latest_amd64.deb
+curl -O https://packages-staging.xdrsiem.wazuh.info/nightly/5.0.1/yum/wazuh-agent-5.0.1-latest.x86_64.rpm
+curl -O https://packages-staging.xdrsiem.wazuh.info/nightly/5.0.1/macos/wazuh-agent-5.0.1-latest.arm64.pkg
+curl -O https://packages-staging.xdrsiem.wazuh.info/nightly/5.0.1/windows/wazuh-agent-5.0.1-latest.msi
 ```
 
 **Pre-release:**
@@ -216,7 +216,7 @@ curl -O https://packages.wazuh.com/production/5.x/yum/wazuh-agent-5.0.0.x86_64.r
 ---
 
 **General Notes**:
-- Replace `<version>` with the target version (e.g., `5.0.0`).
+- Replace `<version>` with the target version (e.g., `5.0.1`).
 - Replace `<revision>` with the package revision (e.g., `1`, `test`).
 - Replace `<stage>` with the pre-release stage (e.g., `beta1`, `rc1`).
 - Replace `<arch>` with your architecture:

@@ -61,7 +61,7 @@ Maximum events per second that the SCA module can generate.
 Configuration section containing individual policy file definitions.
 
 - **Default value:** Every `.yml` and `.yaml` file in the `ruleset/sca/` directory of the installation
-- **Allowed values:** Contains one or more `<policy>` elements
+- **Allowed values:** Contains one or more `<policy>` elements. An empty `<policies>` element, or a child other than `<policy>`, is a configuration error
 - **Note:** The files present in `ruleset/sca/` are decided by the installed package, so the default policies depend on the operating system the agent was installed on. A `<policy>` element for a file already loaded by default only changes its `enabled` attribute. A `<policy>` element whose value is a prefix of one of the obsolete 4.x policy file names (for example `cis_debian_linux_rcl.yml`) is silently skipped; the match is on the raw configured text, so a path such as `ruleset/sca/cis_debian_linux_rcl.yml` is not skipped
 
 ### policy
@@ -70,7 +70,7 @@ Path to an individual SCA policy file.
 
 - **Default value:** None (must be explicitly specified)
 - **Allowed values:** Absolute path (e.g., `/opt/wazuh-sca/custom_linux.yml`) or a path relative to the agent's installation directory (e.g., `etc/shared/sca/custom_linux.yml`)
-- **Note:** Supports optional `enabled` attribute: `<policy enabled="no">path/to/policy.yml</policy>` to disable specific policies. A policy declared in the shared `agent.conf` whose file is not under `ruleset/sca/` is a remote policy: its command (`c:`) rules run only when [`sca.remote_commands`](#scaremote_commands) is `1`; otherwise they are not run, and a check that no other rule settles is reported as `Not applicable` with the reason `Remote commands are disabled for this policy`
+- **Note:** Supports optional `enabled` attribute: `<policy enabled="no">path/to/policy.yml</policy>` to disable specific policies (any other value leaves the policy enabled). On Windows, a network path (UNC or mapped network drive) is skipped with the warning `(9801): Network path not allowed in configuration. 'policy': <path>.` A policy declared in the shared `agent.conf` whose file is not under `ruleset/sca/` is a remote policy: its command (`c:`) rules run only when [`sca.remote_commands`](#scaremote_commands) is `1`; otherwise they are not run, and a check that no other rule settles is reported as `Not applicable` with the reason `Remote commands are disabled for this policy`
 
 ---
 
@@ -295,7 +295,7 @@ The module does not detect the operating system. When no policies are configured
 **macOS Systems:**
 - **macOS:** `cis_apple_macOS_<version>.yml`, from macOS 10.11 to macOS 26
 
-The application policies of the repository's `ruleset/sca/` (Apache, MySQL, nginx, PostgreSQL, MongoDB, IIS, SQL Server, Oracle Database) are not installed by the packages.
+The application policies of the repository's `ruleset/sca/` (Apache, MySQL, nginx, PostgreSQL, MongoDB, IIS, SQL Server, Oracle Database, and the generic `web_vulnerabilities.yml`) are not installed by the packages.
 
 ---
 
@@ -335,7 +335,7 @@ The SCA module validates configuration at agent startup:
 
 Invalid configuration results in:
 
-- **Configuration error (the module configuration is rejected):** an invalid `enabled` or `scan_on_start` value, an invalid `interval`, an unknown tag, an empty or over-long `<policy>` value
+- **Configuration error (the module configuration is rejected):** an invalid `enabled` or `scan_on_start` value (both reported as `Invalid content for tag 'enabled'`), an invalid `interval`, an unknown tag, an empty `<policies>` element or a child of it other than `<policy>`, an empty or over-long `<policy>` value
 - **Warning messages and the value is ignored:** an invalid `max_eps`, an invalid `<synchronization>` value or unknown tag inside `<synchronization>`, a policy file that is not found
 - **Deprecated options:** `skip_nfs`, `day`, `wday` and `time` are reported and ignored
 
