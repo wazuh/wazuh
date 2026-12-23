@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 
 #### Fixed
 
+- Fixed the vulnerability scanner replacing the variables found in the OS values of an agent when it builds the OS CPE. ([#42972](https://github.com/wazuh/wazuh/pull/42972))
 - Fixed the `ossec-alert` decoder in `wazuh-analysisd` keeping a copy of every `srcip` and `user` field of a forwarded alert line that repeats them, instead of only the last one. ([#42698](https://github.com/wazuh/wazuh/pull/42698))
 - Fixed how `wazuh-integratord` passes the API key and the hook URL to the included integrations, and the mode of its temporary files. ([#42979](https://github.com/wazuh/wazuh/pull/42979))
 - Fixed the `ossec-alert` decoders of `wazuh-analysisd` keeping the predecoded program name and timestamp of an event after replacing its log. Alerts from these events no longer include the `predecoder` fields. ([#42690](https://github.com/wazuh/wazuh/pull/42690))
