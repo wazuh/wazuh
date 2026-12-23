@@ -148,6 +148,9 @@ class PersistentQueueStorage : public IPersistentQueueStorage
 
         /// @brief Applies coalescing logic for a single item within an already-open transaction.
         /// Must be called inside a BEGIN/COMMIT block.
+        /// An upsert coalesced over the queued DELETE of the same id is stored with version 0,
+        /// which the manager writes without comparing versions. Later upserts of that id keep 0
+        /// while it stays queued. An upsert over a context row keeps its own version.
         /// @param newData The message to insert or coalesce.
         void applyCoalesceLogic(const PersistedData& newData);
 

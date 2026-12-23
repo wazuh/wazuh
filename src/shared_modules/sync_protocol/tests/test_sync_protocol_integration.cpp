@@ -8,6 +8,7 @@
  */
 
 #include "gtest/gtest.h"
+#include "mock_sync_transport.hpp"
 
 #include "agent_sync_protocol.hpp"
 #include "persistent_queue.hpp"
@@ -402,4 +403,37 @@ TEST_F(SyncProtocolIntegrationTest, AgentSyncProtocol_DataPersistenceAcrossInsta
         EXPECT_EQ(items[0].id, "persistent_item");
         EXPECT_EQ(items[0].data, R"({"name":"persistent_package"})");
     }
+}
+
+TEST_F(SyncProtocolIntegrationTest, AgentSyncProtocol_RecreatedItemIsSentWithVersionZero)
+{
+    auto transport = std::make_shared<MockSyncTransport>();
+    AgentSyncProtocol protocol("fim", testDbPath, logger, nullptr, transport);
+
+    protocol.persistDifference("recreated", Operation::DELETE_, "wazuh-states-fim-files", "{}", 5, false);
+    protocol.persistDifference("recreated", Operation::CREATE, "wazuh-states-fim-files", "{}", 1, false);
+    protocol.persistDifference("modified", Operation::MODIFY, "wazuh-states-fim-files", "{}", 3, false);
+
+    SyncModuleResult result;
+    std::thread syncThread([&protocol, &result]()
+    {
+        result = protocol.synchronizeModule(Mode::DELTA);
+    });
+
+    answerSession(transport, [&protocol](const uint8_t* data, size_t size)
+    {
+        protocol.parseResponseBuffer(data, size);
+    });
+    syncThread.join();
+    EXPECT_TRUE(result.success);
+
+    std::vector<uint8_t> raw;
+    const auto* data = syncData(capturedSession(transport, raw));
+    ASSERT_NE(data, nullptr);
+    ASSERT_NE(data->values(), nullptr);
+    ASSERT_EQ(data->values()->size(), 2u);
+    EXPECT_EQ(data->values()->Get(0)->id()->str(), "recreated");
+    EXPECT_EQ(data->values()->Get(0)->version(), 0u);
+    EXPECT_EQ(data->values()->Get(1)->id()->str(), "modified");
+    EXPECT_EQ(data->values()->Get(1)->version(), 3u);
 }

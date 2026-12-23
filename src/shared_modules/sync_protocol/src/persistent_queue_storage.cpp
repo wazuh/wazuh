@@ -112,8 +112,10 @@ void PersistentQueueStorage::applyCoalesceLogic(const PersistedData& newData)
     Operation oldOperationSyncing = Operation::NO_OP;
     Operation newOperationSyncing = Operation::NO_OP;
     int oldOperation = -1;
+    int64_t oldVersion = 0;
+    bool oldIsDataContext = false;
 
-    const std::string findQuery = "SELECT operation, sync_status, create_status, operation_syncing FROM persistent_queue WHERE id = ?;";
+    const std::string findQuery = "SELECT operation, sync_status, create_status, operation_syncing, version, is_data_context FROM persistent_queue WHERE id = ?;";
     SQLite3Wrapper::Statement findStmt(m_connection, findQuery);
     findStmt.bind(1, newData.id);
 
@@ -123,6 +125,8 @@ void PersistentQueueStorage::applyCoalesceLogic(const PersistedData& newData)
         oldSyncStatus = static_cast<SyncStatus>(findStmt.value<int>(1));
         oldCreateStatus = static_cast<CreateStatus>(findStmt.value<int>(2));
         oldOperationSyncing = static_cast<Operation>(findStmt.value<int>(3));
+        oldVersion = findStmt.value<int64_t>(4);
+        oldIsDataContext = findStmt.value<int>(5) != 0;
         oldDataFound = true;
     }
 
@@ -190,13 +194,18 @@ void PersistentQueueStorage::applyCoalesceLogic(const PersistedData& newData)
                               ? CreateStatus::NEW
                               : oldCreateStatus;
 
+            // A re-created item restarts at version 1, which the manager would skip as stale.
+            // On a context row, version 0 does not mean re-created.
+            const bool overwrite = oldOperation == static_cast<int>(Operation::DELETE_) ||
+                                   (oldVersion == 0 && !oldIsDataContext);
+
             const std::string updateQuery =
                 "UPDATE persistent_queue SET idx = ?, data = ?, operation = ?, version = ?, sync_status = ?, create_status = ?, operation_syncing = ?, is_data_context = ? WHERE id = ?;";
             SQLite3Wrapper::Statement updateStmt(m_connection, updateQuery);
             updateStmt.bind(1, newData.index);
             updateStmt.bind(2, newData.data);
             updateStmt.bind(3, static_cast<int>(newData.operation));
-            updateStmt.bind(4, static_cast<int64_t>(newData.version));
+            updateStmt.bind(4, static_cast<int64_t>(overwrite ? 0 : newData.version));
             updateStmt.bind(5, static_cast<int>(newSyncStatus));
             updateStmt.bind(6, static_cast<int>(newCreateStatus));
             updateStmt.bind(7, static_cast<int>(newOperationSyncing));

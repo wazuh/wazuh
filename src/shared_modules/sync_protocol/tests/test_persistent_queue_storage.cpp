@@ -617,6 +617,91 @@ TEST_F(PersistentQueueStorageTest, FetchAndMarkForSyncWithoutByteBudgetReturnsAl
     EXPECT_EQ(rows[2].id, "id3");
 }
 
+TEST_F(PersistentQueueStorageTest, RecreatedItemIsSentWithVersionZero)
+{
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::DELETE_, 5});
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::CREATE, 1});
+
+    const auto rows = storage->fetchAndMarkForSync();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].operation, Operation::CREATE);
+    EXPECT_EQ(rows[0].version, 0u);
+}
+
+TEST_F(PersistentQueueStorageTest, RecreatedItemKeepsVersionZeroWhenModifiedBeforeSync)
+{
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::DELETE_, 5});
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::CREATE, 1});
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::MODIFY, 2});
+
+    const auto rows = storage->fetchAndMarkForSync();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].operation, Operation::MODIFY);
+    EXPECT_EQ(rows[0].version, 0u);
+}
+
+TEST_F(PersistentQueueStorageTest, ItemRecreatedWhileDeleteIsInFlightIsSentWithVersionZero)
+{
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::DELETE_, 5});
+    ASSERT_EQ(storage->fetchAndMarkForSync().size(), 1u);
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::CREATE, 1});
+    storage->removeAllSynced();
+
+    auto rows = storage->fetchAndMarkForSync();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].operation, Operation::CREATE);
+    EXPECT_EQ(rows[0].version, 0u);
+
+    // Once the re-creation is synchronized, versions apply again.
+    storage->removeAllSynced();
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::MODIFY, 2});
+
+    rows = storage->fetchAndMarkForSync();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].version, 2u);
+}
+
+TEST_F(PersistentQueueStorageTest, ItemRecreatedDuringFailedDeleteSessionIsSentWithVersionZero)
+{
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::DELETE_, 5});
+    ASSERT_EQ(storage->fetchAndMarkForSync().size(), 1u);
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::CREATE, 1});
+    storage->resetAllSyncing();
+
+    const auto rows = storage->fetchAndMarkForSync();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].operation, Operation::CREATE);
+    EXPECT_EQ(rows[0].version, 0u);
+}
+
+TEST_F(PersistentQueueStorageTest, UpsertOverContextRowKeepsTheNewVersion)
+{
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::MODIFY, 0, true});
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::MODIFY, 4});
+
+    const auto rows = storage->fetchAndMarkForSync();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_FALSE(rows[0].is_data_context);
+    EXPECT_EQ(rows[0].version, 4u);
+}
+
+TEST_F(PersistentQueueStorageTest, CoalescedUpsertsKeepTheNewVersion)
+{
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::CREATE, 1});
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::MODIFY, 2});
+
+    auto rows = storage->fetchAndMarkForSync();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].version, 2u);
+
+    storage->submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::MODIFY, 3});
+    storage->removeAllSynced();
+
+    rows = storage->fetchAndMarkForSync();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].version, 3u);
+}
+
 // Test class for testing deleteDatabase method with mock filesystem wrapper
 class PersistentQueueStorageDeleteDatabaseTest : public ::testing::Test
 {
@@ -794,8 +879,8 @@ TEST_F(PersistentQueueStorageBusyLockTest, ResetAllSyncingWaitsOutTransientLockI
     lockReleaser.join();
 }
 
-/// @brief The integrity progress must survive a restart, including on a database created before it existed.
-class PersistentQueueStorageIntegrityProgressFileTest : public ::testing::Test
+/// @brief File-backed queue, for state that must survive a restart.
+class PersistentQueueStorageFileTest : public ::testing::Test
 {
     protected:
         std::string dbPath;
@@ -803,7 +888,7 @@ class PersistentQueueStorageIntegrityProgressFileTest : public ::testing::Test
 
         void SetUp() override
         {
-            dbPath = (std::filesystem::temp_directory_path() / "wazuh_persistent_queue_integrity_progress_test.db").string();
+            dbPath = (std::filesystem::temp_directory_path() / "wazuh_persistent_queue_storage_test.db").string();
             removeDatabase();
         }
 
@@ -820,7 +905,7 @@ class PersistentQueueStorageIntegrityProgressFileTest : public ::testing::Test
         }
 };
 
-TEST_F(PersistentQueueStorageIntegrityProgressFileTest, IntegrityProgressSurvivesReopen)
+TEST_F(PersistentQueueStorageFileTest, IntegrityProgressSurvivesReopen)
 {
     {
         PersistentQueueStorage storage(dbPath, testLogger);
@@ -834,7 +919,7 @@ TEST_F(PersistentQueueStorageIntegrityProgressFileTest, IntegrityProgressSurvive
     EXPECT_EQ(progress->lastMismatchMs, 1000);
 }
 
-TEST_F(PersistentQueueStorageIntegrityProgressFileTest, IntegrityProgressWorksOnADatabaseWithoutItsTable)
+TEST_F(PersistentQueueStorageFileTest, IntegrityProgressWorksOnADatabaseWithoutItsTable)
 {
     // A queue database written before the integrity_progress table existed.
     {
@@ -859,4 +944,21 @@ TEST_F(PersistentQueueStorageIntegrityProgressFileTest, IntegrityProgressWorksOn
     storage.setIntegrityProgress("idx", {.mismatches = 1, .lastMismatchMs = 1000});
     EXPECT_TRUE(storage.getIntegrityProgress("idx").has_value());
     EXPECT_EQ(storage.fetchPending().size(), 1u);
+}
+
+TEST_F(PersistentQueueStorageFileTest, RecreatedItemKeepsVersionZeroAfterRestartMidSession)
+{
+    {
+        PersistentQueueStorage storage(dbPath, testLogger);
+        storage.submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::DELETE_, 5});
+        storage.submitOrCoalesce(PersistedData{0, "id1", "idx", "{}", Operation::CREATE, 1});
+        ASSERT_EQ(storage.fetchAndMarkForSync().size(), 1u);
+    }
+
+    PersistentQueueStorage storage(dbPath, testLogger);
+    storage.resetAllSyncing();
+
+    const auto rows = storage.fetchAndMarkForSync();
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].version, 0u);
 }

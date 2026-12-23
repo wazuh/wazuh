@@ -56,6 +56,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42528](https://github.com/wazuh/wazuh/issues/42528) | Fixed the states indices keeping the old data of an item, such as a file or a user, that was deleted and created again before the agent synchronized the deletion. |
 | [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
 
 ## Prior versions

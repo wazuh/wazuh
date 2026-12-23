@@ -63,7 +63,7 @@ Persists a data item to the internal SQLite-backed queue for later synchronizati
 - `operation`: Type of operation (`Operation::CREATE`, `Operation::MODIFY`, `Operation::DELETE_`)
 - `index`: Target index or destination for the data
 - `data`: JSON string containing the difference data
-- `version`: Version of the data
+- `version`: Version of the data. The queue replaces it with `0`, which the manager writes without comparing versions, when an upsert lands on a queued `DELETE` of the same `id`; later upserts keep `0` while that `id` stays queued, unless a `DataContext` item replaced it in between
 - `isDataContext`: `true` marks the item as a `DataContext` item (vulnerability-detection data, no operation/version semantics on the wire) instead of a regular `DataValue` item. Regular `DataValue` and `DataContext` items can be mixed in the same queue and end up in the same `SyncData` payload of one session.
 
 **Example:**
