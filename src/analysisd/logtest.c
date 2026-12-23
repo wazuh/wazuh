@@ -483,7 +483,7 @@ w_logtest_session_t * w_logtest_initialize_session(OSList * list_msg) {
         goto cleanup;
     }
 
-    AddHash_Rule(session->rule_list);
+    AddHash_Rule(session->rule_list, session->g_rules_hash);
 
     /* Initiate the FTS list */
     if (!w_logtest_fts_init(&session->fts_list, &session->fts_store)) {

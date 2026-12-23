@@ -775,7 +775,7 @@ int main_analysisd(int argc, char **argv)
         if (!Config.g_rules_hash) {
             merror_exit(MEM_ERROR, errno, strerror(errno));
         }
-        AddHash_Rule(tmp_node);
+        AddHash_Rule(tmp_node, Config.g_rules_hash);
     }
 
     /* Check if log_fw is enabled */

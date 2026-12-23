@@ -396,7 +396,7 @@ void Rules_OP_CreateRules(void);
 int Rules_OP_ReadRules(const char *rulefile, RuleNode **r_node, ListNode **l_node,
                        EventList **last_event_list, OSStore **decoder_list, OSList* log_msg);
 
-int AddHash_Rule(RuleNode *node);
+int AddHash_Rule(RuleNode *node, OSHash *rules_hash);
 
 int _setlevels(RuleNode *node, int nnode);
 
