@@ -384,7 +384,8 @@ Agents do not enforce the CRL yet: the manager publishes it, and revoking a leaf
 
 On success it prints `revoked serial <hex> of <CN>; CRL number <N>; CRL digest <hex>`. Run again for the
 same leaf, it prints `serial <hex> is already revoked by <CN>; nothing written` and changes nothing; both
-exit 0.
+exit 0. The CRL number is the Unix time of the revocation, or the stored number plus one when that is higher, and
+the CRL's `nextUpdate` is the CA's `notAfter`: a CRL written by `revoke` does not have to be reissued to stay current.
 
 ### Where it runs
 
@@ -393,6 +394,10 @@ It takes the shared lock on `<config dir>/ca` and then the exclusive `<bundle>.l
 and writes `crl.pem` next to the bundle, `root:<the bundle's group> 0640`. A leaf is accepted only if this
 node's CA issued it; one that is a CA certificate, has a negative serial, or comes from another CA is
 refused, and so is a CA whose `keyUsage` does not allow signing CRLs or that has expired.
+
+`revoke` signs with the CA in `<config dir>/ca`. Once a rotation has staged the new CA there (step 4 of the rotation),
+a leaf of the old CA is refused as not issued by this node's CA: revoke it before that step, or sign a CRL with the
+old CA's key and bring it in with `import-crl` while the old CA is still in the bundle.
 
 | Exit | Meaning |
 |---|---|
@@ -544,7 +549,8 @@ revoked afterwards. Two more rules follow from how the file is kept:
   import it; a CA of another node or outside this host is the case of `import-crl`.
 - The enrollment port (1515) and the Server API port (55000) do not consult the CRL.
 - The HTTPS listener itself does not consult the CRL: a client certificate revoked here is still accepted by this manager.
-- An agent that has not connected since the revocation has not received it.
+- No agent downloads or enforces the CRL yet. Once they do, an agent that has not connected since the revocation
+  will not have received it.
 - `import-crl` takes a file: it does not download a CRL from a URL, and it does not accept delta, partitioned or
   indirect CRLs.
 - The file holds at most 65536 bytes; past that `revoke`, `import-crl` and `--from-master` refuse with exit 1.
@@ -560,8 +566,8 @@ what it read fine but would not accept is exit 1.**
 | Code | Meaning |
 |---|---|
 | 0 | Success, including `--version`/`--help`, `check` on a bundle it vouches for, `prune-expired` with nothing to prune, `--from-master` already at the master's generation, `revoke` of an already revoked serial, `import-crl` of a CRL that adds nothing, and a master that serves no CRL |
-| 1 | The bundle or a certificate was rejected (cause on stderr), the identity `remove` was given is not in the bundle, `revoke` was given a leaf, key or CA it refuses or a CRL that would pass 65536 bytes, `import-crl` was given a file it refuses whole (no PEM CRL, a CRL outside the profile, none signed by a CA of the bundle) or CRLs that are not cumulative, the CRL half of `--from-master` met a status other than `200`/`404`/`429`, a missing or wrong `Wazuh-CRL-Digest` or a conflict, or a usage error (unknown option or command, missing argument, `--master`/`--port` without `--from-master`, `--from-master` combined with a command) |
-| 2 | Environment: configuration file not found or invalid; CA bundle, leaf or input not found or not readable (not a regular file, or over the 1 MiB cap; the writing commands and `--from-master` also refuse a bundle that is a symlink); a bundle or input that is not well formed; not running as root (`import-crl` included, on a master or a worker); an `import-crl` input that is absent, unreadable, not a regular file or over 1 MiB; `add`, `remove`, `prune-expired` or `stamp` on a cluster worker; a write that failed (errno on stderr, destination untouched). For `--from-master` also: this node is not a worker, the local bundle is empty, the master address or port is unusable, the master is unreachable or its certificate is not verified by the local bundle, the answer is not a complete `200`, the generation header is missing or unreadable, or the downloaded body does not parse. For `revoke`, `import-crl` and the CRL half of `--from-master`: a lock busy, a `crl.pem` that cannot be used, an unusable CA key or certificate, a `429` or a network failure from the master, a write that failed or raced |
+| 1 | The bundle or a certificate was rejected (cause on stderr), the identity `remove` was given is not in the bundle, `revoke` was given a leaf, key or CA it refuses or a CRL that would pass 65536 bytes, `import-crl` was given a file it refuses whole (no PEM CRL, a CRL outside the profile, none signed by a CA of the bundle) or CRLs that are not cumulative, the CRL half of `--from-master` met a status other than `200`, `404`, `429` or a `5xx`, a missing or wrong `Wazuh-CRL-Digest`, a served CRL outside the profile or a conflict, or a usage error (unknown option or command, missing argument, `--master`/`--port` without `--from-master`, `--from-master` combined with a command) |
+| 2 | Environment: configuration file not found or invalid; CA bundle, leaf or input not found or not readable (not a regular file, or over the 1 MiB cap; the writing commands and `--from-master` also refuse a bundle that is a symlink); a bundle or input that is not well formed; not running as root (`import-crl` included, on a master or a worker); an `import-crl` input that is absent, unreadable, not a regular file or over 1 MiB; `add`, `remove`, `prune-expired` or `stamp` on a cluster worker; a write that failed (errno on stderr, destination untouched). For `--from-master` also: this node is not a worker, the local bundle is empty, the master address or port is unusable, the master is unreachable or its certificate is not verified by the local bundle, the answer is not a complete `200`, the generation header is missing or unreadable, or the downloaded body does not parse. For `revoke`, `import-crl` and the CRL half of `--from-master`: a lock busy, a `crl.pem` that cannot be used, an unusable CA key or certificate, a `429`, a `5xx` or a network failure from the master, a write that failed or raced |
 
 Which guard applies to which command, in evaluation order, and the exit code of each, is in the
 [Guards](https://github.com/wazuh/wazuh/blob/5.0.1/src/shared_modules/manager_certs/README.md#guards)

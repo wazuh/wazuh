@@ -141,7 +141,7 @@ the bundle.
 
 Besides the bundle, the library defines the file that carries revocations. It is `crl.pem`, in the
 same directory as the bundle (`crlPathFor(bundlePath)`; just `crl.pem` when the bundle path has no
-directory). `wazuh-manager-certs revoke` and `wazuh-manager-certs --from-master` write it; remoted
+directory). `wazuh-manager-certs revoke`, `--from-master` and `import-crl` write it; remoted
 reads it and serves it on `GET /crl`. Like the bundle functions, everything here is pure
 over bytes and OpenSSL objects: no file reads, no logging, and a null pointer never crashes (each
 function says what it returns for one).

@@ -525,7 +525,8 @@ namespace manager_certs
      *  - No failure writes crl.pem or leaves a crl.pem.tmp.*; the bundle the bundle half published
      *    stays published.
      *  - Serial sets are compared with revokedSerialsOf() and std::includes ordered by
-     *    ca_bundle::serialLess; CRL number and dates are never compared.
+     *    ca_bundle::serialLess. CRL number and thisUpdate never decide between different sets; they
+     *    only tell which of two CRLs that revoke the same serials is the later issue.
      *  - "Live" = crlSignedBy(crl, c) for some certificate c of the bundle read in C1.
      * Steps, in order (exit class):
      *  - C1 re-read the bundle under the lock (openat of the bundle in the transaction's directory,
@@ -547,8 +548,10 @@ namespace manager_certs
      *  - C5 a local CRL that is not live is dead: it leaves the result and is not compared; it
      *    warns only if something is written.
      *  - C6 a master CRL that is not live is ignored, with a warning always. Per issuer, live master
-     *    against live local: no local -- taken; master's serials a subset of the local ones (equal
-     *    included) -- the local one is kept, the same object, byte for byte; local ones a proper
+     *    against live local: no local -- taken; master's serials a proper subset of the local ones --
+     *    the local one is kept, the same object, byte for byte; the same serials -- the master's is
+     *    taken when it is a later issue (a higher CRL number, or the same number with a later
+     *    thisUpdate), otherwise the local one is kept, byte for byte; local ones a proper
      *    subset of the master's -- taken, whatever its CRL number: one lower than the local CRL's is
      *    warned about when the file is written; issuer only local -- kept. Each side with serials
      *    the other lacks -- 1, one line per issuer, nothing written.
