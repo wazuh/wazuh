@@ -171,3 +171,23 @@ with two exceptions: hidden files (names starting with `.`) are skipped, and a f
 left out with the error `Invalid shared file '<file>'. Ignoring it.` in the manager log until it is
 modified into a valid one. `merged.mg` itself is generated and must not be edited:
 `wazuh-manager-remoted` rewrites it.
+
+### Size limits
+
+An agent does not apply a `merged.mg` that is too large or takes too long to download. Both limits are
+[internal options of the agent](../client/configuration.md). To change one, set it in the agent's
+`local_internal_options.conf` and restart the agent:
+
+| Option | Default | When it is exceeded |
+|---|---|---|
+| `agent.https_config_max_download_bytes` | `1073741824` (1 GiB) | The agent does not download that configuration again until the group's files change or the agent restarts. |
+| `agent.https_stateful_timeout` | `90000` (90 seconds) | The agent tries the download again on its next keepalive. |
+
+The size is that of the whole `merged.mg` once decompressed: the files of all the agent's groups, plus a
+short header for each one. A single 1 GiB file is therefore slightly over the default limit. The time
+limit depends on the network: 1 GiB in 90 seconds needs about 95 Mbit/s if the files do not compress.
+
+In both cases the agent logs a warning that names the option, and repeats it about every 10 minutes while the
+problem lasts. An agent that is already running keeps its current configuration. One that has just
+started keeps its modules on hold, because they wait for the manager's configuration: file integrity
+monitoring, log collection and the rest do not run until the configuration is applied.

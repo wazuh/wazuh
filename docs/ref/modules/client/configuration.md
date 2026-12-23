@@ -676,6 +676,11 @@ agent.https_compression_enabled=1
 # (default: 209715200 = 200 MiB)
 agent.https_wpk_max_download_bytes=209715200
 
+# Largest shared configuration (merged.mg) accepted from the manager, in bytes,
+# once decompressed (default: 1073741824 = 1 GiB, range 1048576-2147483647).
+# A larger one is not applied: see "Size limits" in the agent groups page.
+agent.https_config_max_download_bytes=1073741824
+
 # Per-stream retry budgets, total tries (range 1-64)
 agent.https_control_attempts=4
 agent.https_stateless_attempts=5
