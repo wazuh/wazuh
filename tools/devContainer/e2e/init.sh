@@ -167,7 +167,8 @@ function open_manager_listeners() {
         s|<bind_addr>127\.0\.0\.1</bind_addr>|<bind_addr>0.0.0.0</bind_addr>|
     }" "$conf"
 
-    # The installer writes the legacy channel disabled; the 4.x containers enroll on 1515 and report on 1514.
+    # The installer leaves the legacy channel out; the 4.x containers enroll on 1515 and report on 1514.
+    grep -q '<legacy>' "$conf" || sed -i 's|^\( *\)</remote>|    <legacy>\n      <enabled>yes</enabled>\n    </legacy>\n\1</remote>|' "$conf"
     sed -i "/<legacy>/,/<\/legacy>/s|<enabled>no</enabled>|<enabled>yes</enabled>|" "$conf"
 
     # Editors and package upgrades reset the group; remoted runs as wazuh-manager

@@ -195,6 +195,7 @@ if gen "$TMP/w.conf" \
     && "$CLI" --skip-file-checks validate -f "$TMP/w.conf" 2> "$TMP/err" \
     && key=$(effective "$TMP/w.conf" cluster.key) && [ "$(printf '%s' "$key" | wc -c)" = 32 ] \
     && [ "$(effective "$TMP/w.conf" remote.legacy.enabled)" = "false" ] \
+    && ! grep -q '<legacy>' "$TMP/w.conf" \
     && [ ! -e "$MIRROR/wazuh.conf.temp" ]; then
     pass gen_conf_validates_strict
 else

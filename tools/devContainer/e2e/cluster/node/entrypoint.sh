@@ -92,7 +92,8 @@ chown -R wazuh-manager:wazuh-manager queue/keystore
 # Point the indexer connection at the indexer container.
 sed -i "s#<host>https://[^<]*</host>#<host>https://${INDEXER_HOST}:${INDEXER_PORT}</host>#" "$CONF"
 
-# The installer writes the legacy channel disabled; the workers serve 4.x agents on 1514/1515.
+# The installer leaves the legacy channel out; the workers serve 4.x agents on 1514/1515.
+grep -q '<legacy>' "$CONF" || sed -i 's#^\( *\)</remote>#    <legacy>\n      <enabled>yes</enabled>\n    </legacy>\n\1</remote>#' "$CONF"
 sed -i "/<legacy>/,/<\/legacy>/s#<enabled>no</enabled>#<enabled>yes</enabled>#" "$CONF"
 
 # Replace the <cluster> block with this node's definition (workers join the

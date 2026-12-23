@@ -68,7 +68,8 @@ if [[ "$NODE_TYPE" != "master" ]]; then
 fi
 
 # ---------------------------------------------------------------- legacy channel
-# The installer writes it disabled; the lab's 4.x agents (lab-agent4) enroll on 1515 and report on 1514.
+# The installer leaves it out; the lab's 4.x agents (lab-agent4) enroll on 1515 and report on 1514.
+grep -q '<legacy>' "$CONF" || sed -i 's|^\( *\)</remote>|    <legacy>\n      <enabled>yes</enabled>\n    </legacy>\n\1</remote>|' "$CONF"
 sed -i "/<legacy>/,/<\/legacy>/s|<enabled>no</enabled>|<enabled>yes</enabled>|" "$CONF"
 
 # ---------------------------------------------------------------- remoted HTTPS

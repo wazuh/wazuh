@@ -681,6 +681,15 @@ CheckRemotePrefix()
 }
 
 ##########
+# LegacyRemoteVarsSet()
+# True when any WAZUH_REMOTE_LEGACY_* option other than ENABLED is set.
+##########
+LegacyRemoteVarsSet()
+{
+    [ -n "${WAZUH_REMOTE_LEGACY_PORT}${WAZUH_REMOTE_LEGACY_PROTOCOL}${WAZUH_REMOTE_LEGACY_IPV6}${WAZUH_REMOTE_LEGACY_LOCAL_IP}${WAZUH_REMOTE_LEGACY_QUEUE_SIZE}${WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME}${WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME}" ]
+}
+
+##########
 # ValidateRemoteVars()
 # Idempotent: install.sh validates up front, before any side effect, while the
 # package flows reach it through WriteRemote().
@@ -763,7 +772,7 @@ ValidateRemoteVars()
         fi
     fi
 
-    if [ -z "${WAZUH_REMOTE_LEGACY_ENABLED}" ] && [ -n "${WAZUH_REMOTE_LEGACY_PORT}${WAZUH_REMOTE_LEGACY_PROTOCOL}${WAZUH_REMOTE_LEGACY_IPV6}${WAZUH_REMOTE_LEGACY_LOCAL_IP}${WAZUH_REMOTE_LEGACY_QUEUE_SIZE}${WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME}${WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME}" ]; then
+    if [ -z "${WAZUH_REMOTE_LEGACY_ENABLED}" ] && LegacyRemoteVarsSet; then
         echo "WARNING: WAZUH_REMOTE_LEGACY_* options are set but the generated configuration leaves the legacy listener disabled; set WAZUH_REMOTE_LEGACY_ENABLED=yes to serve 4.x agents." >&2
     fi
 
@@ -808,27 +817,30 @@ WriteRemote()
     fi
     echo "    </https>" >> $NEWCONFIG
     echo "" >> $NEWCONFIG
-    echo "    <legacy>" >> $NEWCONFIG
-    echo "      <enabled>${WAZUH_REMOTE_LEGACY_ENABLED:-no}</enabled>" >> $NEWCONFIG
-    echo "      <port>${WAZUH_REMOTE_LEGACY_PORT:-1514}</port>" >> $NEWCONFIG
-    echo "      <protocol>${WAZUH_REMOTE_LEGACY_PROTOCOL:-tcp}</protocol>" >> $NEWCONFIG
-    if [ -n "${WAZUH_REMOTE_LEGACY_IPV6}" ]; then
-        echo "      <ipv6>${WAZUH_REMOTE_LEGACY_IPV6}</ipv6>" >> $NEWCONFIG
+    # An absent <legacy> block is the disabled listener, so it is written only when asked for.
+    if [ "X${WAZUH_REMOTE_LEGACY_ENABLED}" = "Xyes" ] || LegacyRemoteVarsSet; then
+        echo "    <legacy>" >> $NEWCONFIG
+        echo "      <enabled>${WAZUH_REMOTE_LEGACY_ENABLED:-no}</enabled>" >> $NEWCONFIG
+        echo "      <port>${WAZUH_REMOTE_LEGACY_PORT:-1514}</port>" >> $NEWCONFIG
+        echo "      <protocol>${WAZUH_REMOTE_LEGACY_PROTOCOL:-tcp}</protocol>" >> $NEWCONFIG
+        if [ -n "${WAZUH_REMOTE_LEGACY_IPV6}" ]; then
+            echo "      <ipv6>${WAZUH_REMOTE_LEGACY_IPV6}</ipv6>" >> $NEWCONFIG
+        fi
+        # With an IPv6 listener and no explicit address, local_ip is left out so
+        # that remoted applies its own IPv6 default instead of 0.0.0.0.
+        if [ -n "${WAZUH_REMOTE_LEGACY_LOCAL_IP}" ] || [ "X${WAZUH_REMOTE_LEGACY_IPV6}" != "Xyes" ]; then
+            echo "      <local_ip>${WAZUH_REMOTE_LEGACY_LOCAL_IP:-0.0.0.0}</local_ip>" >> $NEWCONFIG
+        fi
+        echo "      <queue_size>${WAZUH_REMOTE_LEGACY_QUEUE_SIZE:-131072}</queue_size>" >> $NEWCONFIG
+        if [ -n "${WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME}" ]; then
+            echo "      <rids_closing_time>${WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME}</rids_closing_time>" >> $NEWCONFIG
+        fi
+        if [ -n "${WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME}" ]; then
+            echo "      <connection_overtake_time>${WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME}</connection_overtake_time>" >> $NEWCONFIG
+        fi
+        echo "    </legacy>" >> $NEWCONFIG
+        echo "" >> $NEWCONFIG
     fi
-    # With an IPv6 listener and no explicit address, local_ip is left out so
-    # that remoted applies its own IPv6 default instead of 0.0.0.0.
-    if [ -n "${WAZUH_REMOTE_LEGACY_LOCAL_IP}" ] || [ "X${WAZUH_REMOTE_LEGACY_IPV6}" != "Xyes" ]; then
-        echo "      <local_ip>${WAZUH_REMOTE_LEGACY_LOCAL_IP:-0.0.0.0}</local_ip>" >> $NEWCONFIG
-    fi
-    echo "      <queue_size>${WAZUH_REMOTE_LEGACY_QUEUE_SIZE:-131072}</queue_size>" >> $NEWCONFIG
-    if [ -n "${WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME}" ]; then
-        echo "      <rids_closing_time>${WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME}</rids_closing_time>" >> $NEWCONFIG
-    fi
-    if [ -n "${WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME}" ]; then
-        echo "      <connection_overtake_time>${WAZUH_REMOTE_LEGACY_CONNECTION_OVERTAKE_TIME}</connection_overtake_time>" >> $NEWCONFIG
-    fi
-    echo "    </legacy>" >> $NEWCONFIG
-    echo "" >> $NEWCONFIG
     echo "    <agents>" >> $NEWCONFIG
     echo "      <allow_higher_versions>${WAZUH_REMOTE_AGENTS_ALLOW_HIGHER_VERSIONS:-no}</allow_higher_versions>" >> $NEWCONFIG
     echo "    </agents>" >> $NEWCONFIG

@@ -431,7 +431,8 @@ static void expect_valid_ip(const char *ip) {
 
 static void test_Read_Remote_JSON_effective_defaults(void **state) {
     test_state *ts = *state;
-    /* What the loader returns for tests/vectors/valid/generated-manager.conf (E1a) */
+    /* What the loader returns for tests/vectors/valid/generated-manager.conf (E1a) generated with
+     * WAZUH_REMOTE_LEGACY_ENABLED=yes */
     cJSON *remote = json_or_fail(
         "{\"legacy\":{\"enabled\":true,\"ca_delivery\":true,\"port\":1514,\"protocol\":[\"tcp\"],\"ipv6\":false,"
         "\"local_ip\":\"0.0.0.0\",\"queue_size\":131072,\"rids_closing_time\":\"5m\",\"connection_overtake_time\":60},"
