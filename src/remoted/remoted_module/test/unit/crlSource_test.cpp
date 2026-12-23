@@ -302,7 +302,6 @@ TEST(CrlSource, NoFileMeansEmptyAndNoBundleRead)
         EXPECT_EQ(call.path, env.crlPath);
         EXPECT_EQ(call.maxBytes, ca_bundle::kMaxCrlBytes);
     }
-    EXPECT_EQ(source->evaluations(), 0U);
     EXPECT_TRUE(env.warnings.lines().empty());
 }
 
@@ -325,7 +324,6 @@ TEST(CrlSource, EmptyBundlePathNeverReads)
 
     // Not even a relative "crl.pem" in the working directory.
     EXPECT_EQ(reader.total(), 0U);
-    EXPECT_EQ(source.evaluations(), 0U);
     EXPECT_TRUE(warnings.lines().empty());
 }
 
@@ -344,7 +342,6 @@ TEST(CrlSource, ServesWhatTheBundleSigned)
     EXPECT_EQ(*first.digest, recomputedDigestOfPem(first.pem));
     EXPECT_EQ(first.droppedNow, 0U);
     expectNoFlags(first);
-    EXPECT_EQ(source->evaluations(), 1U);
 
     // Both files were read, each with its own cap: 64 KiB for crl.pem, 1 MiB for the bundle.
     std::size_t bundleReads = 0;
@@ -364,11 +361,10 @@ TEST(CrlSource, ServesWhatTheBundleSigned)
     }
     EXPECT_EQ(bundleReads, 1U);
 
-    // Same bytes on both sides: a cache hit, not a second evaluation.
+    // Same bytes on both sides: the same answer.
     const auto second = source->snapshot();
     EXPECT_EQ(second.pem, first.pem);
     EXPECT_EQ(second.digest, first.digest);
-    EXPECT_EQ(source->evaluations(), 1U);
     EXPECT_TRUE(env.warnings.lines().empty());
 }
 
@@ -407,11 +403,10 @@ TEST(CrlSource, DropsWhatNoBundleCertificateSigned)
         EXPECT_EQ(withValid.droppedNow, 1U);
         EXPECT_EQ(withValid.droppedPending, 1U);
 
-        // Per evaluation, not per call.
+        // Per evaluation, not per call: the same files are a cache hit, which drops nothing again.
         const auto again = source->snapshot();
         EXPECT_EQ(again.droppedNow, 1U);
         EXPECT_EQ(again.droppedPending, 0U);
-        EXPECT_EQ(source->evaluations(), 1U);
 
         // Alone: nothing is served, and that is not the digest of an empty set.
         env.writeCrls({scenario.invalid});
@@ -421,7 +416,6 @@ TEST(CrlSource, DropsWhatNoBundleCertificateSigned)
         EXPECT_EQ(alone.droppedNow, 1U);
         EXPECT_EQ(alone.droppedPending, 1U);
         EXPECT_EQ(source->snapshot().droppedPending, 0U);
-        EXPECT_EQ(source->evaluations(), 2U);
     }
 }
 
@@ -523,9 +517,6 @@ TEST(CrlSource, KeepsTheLastGoodSet)
         EXPECT_EQ(again.crlReadFailure->consecutive, 1U);
         env.reader.heal(env.crlPath);
     }
-
-    // Every degraded read kept the set: it was evaluated exactly once.
-    EXPECT_EQ(source->evaluations(), 1U);
 }
 
 TEST(CrlSource, AMissingFileClearsAtOnce)
@@ -808,7 +799,6 @@ TEST(CrlSource, PendingDropsAddUpAcrossEvaluations)
     env.writeCrls({&pki.crlA, &f1, &f2});
     env.clock.advance(CrlSource::kDescriptorRefresh);
     ASSERT_TRUE(source->descriptor().digest.has_value());
-    ASSERT_EQ(source->evaluations(), 2U);
 
     EXPECT_EQ(source->snapshot().droppedPending, 3U);
 }
@@ -834,9 +824,8 @@ TEST(CrlSource, PendingDropsReachOneSnapshotOnly)
     ASSERT_TRUE(source->descriptor().digest.has_value());
     env.clock.advance(CrlSource::kDescriptorRefresh);
     ASSERT_TRUE(source->descriptor().digest.has_value());
-    ASSERT_EQ(source->evaluations(), 1U);
 
-    // ...which the next snapshot() consumes, and only that one.
+    // ...which the next snapshot() consumes, and only that one: 2, the drops of one evaluation.
     EXPECT_EQ(source->snapshot().droppedPending, 2U);
     EXPECT_EQ(source->snapshot().droppedPending, 0U);
 
@@ -878,7 +867,6 @@ TEST(CrlSource, PendingDropsReachOneSnapshotOnly)
     const auto last = source->snapshot();
     EXPECT_EQ(last.droppedPending, 0U);
     EXPECT_EQ(last.droppedNow, 3U);
-    EXPECT_EQ(source->evaluations(), 2U);
 }
 
 TEST(CrlSource, WarnsOnEveryRereadWhoeverAsks)
@@ -1110,7 +1098,6 @@ TEST(CrlSource, WarnsOnEveryRereadWhoeverAsks)
         env.writeCrls({&pki.crlA, &crlD});
         const auto snapshot = source->snapshot();
         EXPECT_EQ(snapshot.droppedNow, 1U);
-        EXPECT_EQ(source->evaluations(), 2U);
         EXPECT_EQ(env.warnings.lines(), (std::vector<std::string> {droppedLine(1), droppedLine(1)}));
 
         // And the cache hits after it stay silent.

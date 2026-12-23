@@ -88,8 +88,6 @@ namespace remoted::http
         bool hasDescriptor {false};
         std::chrono::steady_clock::time_point lastDescriptorRead {};
 
-        std::uint64_t evaluations {0};
-
         /// The last evaluation dropped CRLs and its warning has not been handed out yet. Per
         /// evaluation, not per reread: the drop lasts until crl.pem or the bundle is rewritten,
         /// and a cache hit has nothing new to say about it.
@@ -118,8 +116,6 @@ namespace remoted::http
         /// Recomputes the served set from @p crls (consumed) and the parsed bundle.
         void evaluateLocked(std::vector<ca_bundle::X509CrlPtr> crls, const ca_bundle::ParsedBundle& bundle)
         {
-            ++evaluations;
-
             std::vector<ca_bundle::X509CrlPtr> valid;
             valid.reserve(crls.size());
             std::uint64_t dropped {0};
@@ -372,11 +368,5 @@ namespace remoted::http
         }
         m_state->emit(lines);
         return result;
-    }
-
-    std::uint64_t CrlSource::evaluations() const
-    {
-        std::lock_guard<std::mutex> lock {m_state->mutex};
-        return m_state->evaluations;
     }
 } // namespace remoted::http

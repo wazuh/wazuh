@@ -37,7 +37,7 @@
  *   - The bundle is read ONLY when `crl.pem` was read Ok, is `wellFormed` and carries >= 1 CRL.
  *   - Evaluation key: the pair (SHA-256 of the `crl.pem` bytes, SHA-256 of the bundle bytes) of the
  *     last evaluation actually DONE. The served set is recomputed if and only if the current pair
- *     differs; only then does evaluations() grow. The two hashes are not independent caches: a new
+ *     differs. The two hashes are not independent caches: a new
  *     `crl.pem` seen while the bundle was unreadable is evaluated as soon as the bundle comes back,
  *     even when the bundle brings back the very same bytes as before.
  *   - Evaluation: a CRL is valid when `ca_bundle::crlSignedBy(crl, cert)` holds for SOME certificate
@@ -69,7 +69,7 @@
  *   6. Same `crl.pem`; bundle Ok, not wellFormed -> keep; `bundleMalformed = true`. 1 bundle read.
  *   7. Same `crl.pem`; bundle Ok, wellFormed (with 0 certificates too), pair != key -> EVALUATE.
  *      1 bundle read.
- *   8. Same `crl.pem`; bundle Ok, pair == key -> cache hit: same state, evaluations() unchanged.
+ *   8. Same `crl.pem`; bundle Ok, pair == key -> cache hit: same state, nothing evaluated.
  *      1 bundle read.
  *
  * Warnings (emitted by this source, never by the `GET /crl` handler):
@@ -194,9 +194,6 @@ namespace remoted::http
          * drops but never consumes them.
          */
         CrlDescriptor descriptor();
-
-        /// Tests only: how many times the served set was recomputed (row 7 and failed evaluations).
-        std::uint64_t evaluations() const;
 
     private:
         struct State;
