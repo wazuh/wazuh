@@ -44,6 +44,11 @@ class RpmLib final : public IRpmLibWrapper
             return ::rpmlogSetMask(mask);
         }
 
+        int rpmlogGetNrecsByMask(unsigned mask) override
+        {
+            return ::rpmlogGetNrecsByMask(mask);
+        }
+
         rpmtd rpmtdNew() override
         {
             return ::rpmtdNew();

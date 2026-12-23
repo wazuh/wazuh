@@ -37,6 +37,7 @@ class RpmLibMock : public IRpmLibWrapper
         MOCK_METHOD(void, rpmFreeRpmrc, (), (override));
         MOCK_METHOD(void, rpmFreeMacros, (), (override));
         MOCK_METHOD(int, rpmlogSetMask, (int mask), (override));
+        MOCK_METHOD(int, rpmlogGetNrecsByMask, (unsigned mask), (override));
         MOCK_METHOD(rpmtd, rpmtdNew, (), (override));
         MOCK_METHOD(void, rpmtdFree, (rpmtd td), (override));
         MOCK_METHOD(rpmts, rpmtsCreate, (), (override));
@@ -328,6 +329,57 @@ TEST_F(RpmDbRowReaderTest, OtherDatabasesTranslateStringsAsRpmDoes)
     }
 }
 
+// librpm ends the iteration the same way when there are no more packages and when its backend fails to read:
+// the difference is whether it logged an error meanwhile. A failed read must not pass for a complete list.
+TEST_F(RpmDbRowReaderTest, ReadErrorIsNotTheEndOfTheList)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    FakeRpmDb db {*mock, {fullHeader()}};
+    // 3 errors logged before this reader existed, a 4th one while it walked the database.
+    EXPECT_CALL(*mock, rpmlogGetNrecsByMask(RPMLOG_UPTO(RPMLOG_ERR))).WillOnce(Return(3)).WillOnce(Return(4));
+    EXPECT_CALL(*mock, rpmdbFreeIterator(ITERATOR));
+    EXPECT_CALL(*mock, rpmtsCloseDB(TS));
+    RpmDbRowReader reader {mock, true};
+
+    EXPECT_FALSE(reader.getNext().empty());
+    EXPECT_THROW(
+    {
+        try
+        {
+            reader.getNext();
+        }
+        catch (const std::runtime_error& e)
+        {
+            EXPECT_STREQ("librpm reported an error while reading the database", e.what());
+            throw;
+        }
+    }, std::runtime_error);
+}
+
+TEST_F(RpmDbRowReaderTest, ReadErrorWhileListingPythonFiles)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    FakeRpmDb db {*mock, {}};
+    EXPECT_CALL(*mock, rpmlogGetNrecsByMask(RPMLOG_UPTO(RPMLOG_ERR))).WillOnce(Return(0)).WillOnce(Return(2));
+    RpmDbRowReader reader {mock, false};
+
+    std::vector<std::string> files;
+    EXPECT_THROW(reader.getNextPythonFiles(files), std::runtime_error);
+}
+
+TEST_F(RpmDbRowReaderTest, ErrorsLoggedBeforeTheReaderAreNotItsOwn)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    FakeRpmDb db {*mock, {fullHeader()}};
+    // The same count before and after: nothing failed while this reader was reading.
+    EXPECT_CALL(*mock, rpmlogGetNrecsByMask(RPMLOG_UPTO(RPMLOG_ERR))).WillOnce(Return(7)).WillOnce(Return(7));
+    RpmDbRowReader reader {mock, true};
+
+    EXPECT_FALSE(reader.getNext().empty());
+    EXPECT_TRUE(reader.getNext().empty());
+    EXPECT_TRUE(reader.getNext().empty());
+}
+
 TEST_F(RpmDbRowReaderTest, EveryPackageThenEmptyRow)
 {
     auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
@@ -375,7 +427,29 @@ TEST_F(RpmDbRowReaderTest, WalksThePrimaryDatabaseReadOnly)
     }
 
     RpmDbRowReader reader {mock, true};
-    EXPECT_TRUE(reader.getNext().empty());
+    // A system with an RPM database has packages in it: an empty read means librpm looked at the wrong file.
+    EXPECT_THROW(reader.getNext(), std::runtime_error);
+}
+
+TEST_F(RpmDbRowReaderTest, EmptyDatabaseIsAnError)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    FakeRpmDb db {*mock, {}};
+    RpmDbRowReader reader {mock, false};
+
+    std::vector<std::string> files;
+    EXPECT_THROW(
+    {
+        try
+        {
+            reader.getNextPythonFiles(files);
+        }
+        catch (const std::runtime_error& e)
+        {
+            EXPECT_STREQ("librpm found no packages in the database", e.what());
+            throw;
+        }
+    }, std::runtime_error);
 }
 
 TEST_F(RpmDbRowReaderTest, LogMaskIsRestoredWhenTheDatabaseCannotBeOpened)

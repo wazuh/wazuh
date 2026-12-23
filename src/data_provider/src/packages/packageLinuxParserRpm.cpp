@@ -18,8 +18,8 @@
 
 #include <filesystem_wrapper.hpp>
 
-// The packages file of each database format. The SQLite one (rpmdb.sqlite) needs no check: it is what is
-// left when neither of these exists.
+// The packages file of each database format. The Berkeley DB one decides first, as it always has; the SQLite one
+// (rpmdb.sqlite) needs no check: it is what is left when neither of these exists.
 constexpr auto RPM_DATABASE {"/var/lib/rpm/Packages"};
 constexpr auto RPM_NDB_DATABASE {"/var/lib/rpm/Packages.db"};
 
@@ -49,7 +49,9 @@ void getRpmInfo(std::function<void(nlohmann::json&)> callback)
         }
     };
 
-    if (UtilsWrapperLinux::existsRegular(RPM_NDB_DATABASE))
+    const auto berkeleyDatabase { UtilsWrapperLinux::existsRegular(RPM_DATABASE) };
+
+    if (!berkeleyDatabase && UtilsWrapperLinux::existsRegular(RPM_NDB_DATABASE))
     {
         // NDB database – get the packages from librpm.
         try
@@ -75,11 +77,19 @@ void getRpmInfo(std::function<void(nlohmann::json&)> callback)
     {
         try
         {
-            RpmDbRowReader db {std::make_shared<RpmLib>(), UtilsWrapperLinux::existsRegular(RPM_DATABASE)};
-            auto row = db.getNext();
+            // Berkeley DB or SQLite database – get the packages from librpm, as rows of the legacy parser. They are
+            // delivered once the whole database has been read: if the read fails halfway, none of them is.
+            std::vector<std::string> rows;
+            {
+                RpmDbRowReader db {std::make_shared<RpmLib>(), berkeleyDatabase};
 
-            // Berkeley DB or SQLite database – get the packages from librpm, as rows of the legacy parser.
-            while (!row.empty())
+                for (auto row = db.getNext(); !row.empty(); row = db.getNext())
+                {
+                    rows.push_back(std::move(row));
+                }
+            }
+
+            for (const auto& row : rows)
             {
                 auto package = PackageLinuxHelper::parseRpm(row);
 
@@ -87,8 +97,6 @@ void getRpmInfo(std::function<void(nlohmann::json&)> callback)
                 {
                     callback(package);
                 }
-
-                row = db.getNext();
             }
         }
         catch (...)
@@ -162,7 +170,9 @@ void getRpmPythonPackages(std::unordered_set<std::string>& pythonPackages)
         }
     };
 
-    if (UtilsWrapperLinux::existsRegular(RPM_NDB_DATABASE))
+    const auto berkeleyDatabase { UtilsWrapperLinux::existsRegular(RPM_DATABASE) };
+
+    if (!berkeleyDatabase && UtilsWrapperLinux::existsRegular(RPM_NDB_DATABASE))
     {
         // NDB database – get Python package files from librpm.
         try
@@ -189,13 +199,15 @@ void getRpmPythonPackages(std::unordered_set<std::string>& pythonPackages)
     {
         try
         {
-            RpmDbRowReader db {std::make_shared<RpmLib>(), UtilsWrapperLinux::existsRegular(RPM_DATABASE)};
+            RpmDbRowReader db {std::make_shared<RpmLib>(), berkeleyDatabase};
 
             // Berkeley DB or SQLite database – get Python package files from librpm.
             while (db.getNextPythonFiles(pythonFiles));
         }
         catch (...)
         {
+            // What a failed read listed is not kept.
+            pythonFiles.clear();
             rpmPythonDefaultQuery(pythonFiles);
         }
     }

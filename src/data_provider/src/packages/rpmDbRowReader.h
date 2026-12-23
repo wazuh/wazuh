@@ -38,6 +38,8 @@ class RpmDbRowReader final
         rpmdbMatchIterator m_matches {nullptr};
         bool m_databaseOpen {false};
         int m_logMask {0};
+        int m_loggedErrors {0};
+        size_t m_packages {0};
         bool m_berkeleyDatabase;
         bool m_end {false};
 
@@ -73,14 +75,36 @@ class RpmDbRowReader final
             throw std::runtime_error {message};
         }
 
-        // The iterator is not asked again once it is exhausted.
+        // The iterator is not asked again once it is exhausted. librpm ends the iteration the same way when there
+        // are no more packages and when its backend fails to read (a damaged database): the difference is whether it
+        // logged an error meanwhile, and then what was read is not the list of installed packages. Neither is an
+        // empty read: a system with an RPM database has packages in it, so librpm looked at the wrong file.
         Header nextHeader()
         {
-            const auto header {m_end ? nullptr : m_rpmlib->rpmdbNextIterator(m_matches)};
+            if (m_end)
+            {
+                return nullptr;
+            }
+
+            const auto header {m_rpmlib->rpmdbNextIterator(m_matches)};
 
             if (!header)
             {
                 m_end = true;
+
+                if (m_rpmlib->rpmlogGetNrecsByMask(RPMLOG_UPTO(RPMLOG_ERR)) != m_loggedErrors)
+                {
+                    throw std::runtime_error {"librpm reported an error while reading the database"};
+                }
+
+                if (0 == m_packages)
+                {
+                    throw std::runtime_error {"librpm found no packages in the database"};
+                }
+            }
+            else
+            {
+                ++m_packages;
             }
 
             return header;
@@ -148,6 +172,7 @@ class RpmDbRowReader final
             // name, or the indexes an old database lacks. Only its errors are let through while the database is in
             // use; the previous threshold is restored when it is released.
             m_logMask = m_rpmlib->rpmlogSetMask(RPMLOG_UPTO(RPMLOG_ERR));
+            m_loggedErrors = m_rpmlib->rpmlogGetNrecsByMask(RPMLOG_UPTO(RPMLOG_ERR));
             m_transactionSet = m_rpmlib->rpmtsCreate();
 
             if (!m_transactionSet)
