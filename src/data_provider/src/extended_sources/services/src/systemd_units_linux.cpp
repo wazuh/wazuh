@@ -478,7 +478,7 @@ namespace
                 value = value.substr(1, value.size() - 2);
             }
 
-            values[trim(line.substr(0, separator))] = value;
+            values[trim(line.substr(0, separator))] = std::move(value);
         }
 
         return values;
