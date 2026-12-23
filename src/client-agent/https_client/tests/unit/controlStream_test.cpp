@@ -1027,6 +1027,9 @@ TEST_F(ControlStreamTest, AnOversizedConfigIsDownloadedOnceUntilTheManagerReport
                         R"("config_token":"default","config_hash":")" + managerHash + R"("}})");
     }));
 
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(1);
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("eeee", HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(2);
+
     m_stream.step(m_waiter); // Startup.
     m_stream.step(m_waiter); // Notify -> one attempt, too large.
     m_stream.step(m_waiter); // Same hash: skipped.
@@ -1042,6 +1045,30 @@ TEST_F(ControlStreamTest, AnOversizedConfigIsDownloadedOnceUntilTheManagerReport
     m_stream.step(m_waiter);
     EXPECT_EQ(3, downloads);
     EXPECT_EQ("abc", m_configHash.get());
+}
+
+TEST_F(ControlStreamTest, ATimedOutConfigDownloadIsReportedAndTriedOnEveryNotify)
+{
+    EXPECT_CALL(m_performer, perform(_))
+    .WillRepeatedly(Invoke(
+                        [&](const HttpRequestSpec & spec)
+    {
+        if (spec.target == "/download")
+        {
+            auto timedOut = response(TransportStatus::Timeout, 200);
+            timedOut.requestSent = true;
+            return timedOut;
+        }
+
+        return response(TransportStatus::Ok, 200, bodyOf(spec).find("startup") != std::string::npos ? "{}" :
+                        R"({"status":"ok","agent":{"config_token":"default","config_hash":"ffff"}})");
+    }));
+    m_waiter.script({true, true});
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TIMED_OUT)).Times(2);
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify -> both attempts time out.
+    m_stream.step(m_waiter); // Same hash: tried again.
 }
 
 TEST_F(ControlStreamTest, DrainStepSendsBareShutdown)

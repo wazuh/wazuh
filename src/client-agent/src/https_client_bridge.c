@@ -1108,6 +1108,18 @@ static void bridge_on_manager_config_hash(const char *config_hash, void *user_da
     shared_config_warning_on_manager_hash(config_hash, now);
 }
 
+/* The module has already logged the attempt at debug level; this is what tells
+ * the administrator which limit stopped it. */
+static void bridge_on_config_download_failed(const char *config_hash, int failure, void *user_data)
+{
+    (void)user_data;
+
+    const shared_config_problem_t problem =
+        failure == HC_CONFIG_DOWNLOAD_TOO_LARGE ? SHARED_CONFIG_TOO_LARGE : SHARED_CONFIG_TIMED_OUT;
+
+    shared_config_warning_raise(problem, config_hash, time(NULL));
+}
+
 /* Notify-driven groups refresh: a group-only change never re-triggers a Startup
  * (settings_hash deliberately excludes groups; config_hash covers the group's own
  * config content, not the manager-side membership list), so without this
@@ -1428,7 +1440,7 @@ static void bridge_on_config_downloaded(const char *config_hash, const char *fil
         /* Invalid remote configuration: verifyRemoteConf() already reported it
          * to the manager (AG_IN_RCON). */
         bridge_shared_restore(handle);
-        shared_config_warning_raise(config_hash, time(NULL));
+        shared_config_warning_raise(SHARED_CONFIG_INVALID, config_hash, time(NULL));
         return;
     }
 
@@ -2376,13 +2388,13 @@ bool w_https_client_start(void)
     g_https_client_fatal = false;
     w_mutex_unlock(&g_https_client_fatal_lock);
 
-    // A fresh client downloads and validates the configuration on its own.
-    shared_config_warning_reset();
-
     hc_config_t config;
     if (!bridge_build_config(&config)) {
         return false; /* bridge_build_config already logged the reason. */
     }
+
+    // A fresh client downloads and validates the configuration on its own.
+    shared_config_warning_reset(config.config_max_download_bytes, config.stateful_timeout_ms);
 
     hc_callbacks_t callbacks;
     memset(&callbacks, 0, sizeof(callbacks));
@@ -2396,6 +2408,7 @@ bool w_https_client_start(void)
     callbacks.vd_offset_clear_pending = bridge_vd_offset_clear_pending;
     callbacks.on_remote_upgrade_ready = bridge_on_remote_upgrade_ready;
     callbacks.on_task_failed = bridge_on_task_failed;
+    callbacks.on_config_download_failed = bridge_on_config_download_failed;
     callbacks.on_manager_config_hash = bridge_on_manager_config_hash;
     callbacks.on_agent_groups = bridge_on_agent_groups;
     callbacks.on_ca_bundle = bridge_on_ca_bundle;

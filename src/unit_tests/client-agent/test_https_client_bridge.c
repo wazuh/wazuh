@@ -2218,6 +2218,89 @@ static void test_rejected_config_warning_repeats_after_interval_and_clears_on_ne
     w_https_client_stop();
 }
 
+static void expect_oversized_config_warning(const char *hash, bool gate_open)
+{
+    static char expected[2][400];
+    char *buf = expected[gate_open ? 1 : 0];
+
+    snprintf(buf, sizeof(expected[0]),
+             "The shared configuration the manager provides (hash=%s) is larger than "
+             "agent.https_config_max_download_bytes (1073741824 bytes); %s until the manager provides a "
+             "smaller one or the limit is raised.",
+             hash, gate_open ? "the agent keeps its current configuration" : "the modules stay on hold");
+    will_return(__wrap_startup_gate_is_ready, gate_open);
+    expect_string(__wrap__mwarn, formatted_msg, buf);
+}
+
+static void expect_timed_out_config_warning(const char *hash, bool gate_open)
+{
+    static char expected[2][400];
+    char *buf = expected[gate_open ? 1 : 0];
+
+    snprintf(buf, sizeof(expected[0]),
+             "The shared configuration the manager provides (hash=%s) could not be downloaded within "
+             "agent.https_stateful_timeout (90000 ms); %s and the download will be tried again.",
+             hash, gate_open ? "the agent keeps its current configuration" : "the modules stay on hold");
+    will_return(__wrap_startup_gate_is_ready, gate_open);
+    expect_string(__wrap__mwarn, formatted_msg, buf);
+}
+
+static void fail_download(const char *hash, int failure, time_t now)
+{
+    will_return(__wrap_time, now);
+    g_captured_callbacks.on_config_download_failed(hash, failure, g_captured_callbacks.user_data);
+}
+
+static void notify_hash(const char *hash, time_t now)
+{
+    expect_keepalive(now);
+    g_captured_callbacks.on_manager_config_hash(hash, g_captured_callbacks.user_data);
+}
+
+/* It is not downloaded again, so the Notify is what repeats the warning. */
+static void test_oversized_config_warning_repeats_and_clears_on_new_hash(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_oversized_config_warning(DOWNLOAD_HASH, false);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TOO_LARGE, 1000);
+
+    notify_hash(DOWNLOAD_HASH, 1599);
+
+    expect_oversized_config_warning(DOWNLOAD_HASH, true); /* The gate opened meanwhile. */
+    notify_hash(DOWNLOAD_HASH, 1600);
+
+    notify_hash(OTHER_DOWNLOAD_HASH, 1700);
+    notify_hash(DOWNLOAD_HASH, 5000);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* It is downloaded again on every Notify, so its failures repeat the warning, at the same pace. */
+static void test_timed_out_config_warning_repeats_only_with_a_new_failure(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_timed_out_config_warning(DOWNLOAD_HASH, false);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TIMED_OUT, 1000);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TIMED_OUT, 1190);
+
+    notify_hash(DOWNLOAD_HASH, 1700);
+
+    expect_timed_out_config_warning(DOWNLOAD_HASH, true);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TIMED_OUT, 1890);
+
+    /* Another problem with the same configuration is reported at once. */
+    expect_oversized_config_warning(DOWNLOAD_HASH, true);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TOO_LARGE, 1900);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
 static void test_config_downloaded_remote_conf_disabled_applies_without_validating(void **state)
 {
     (void)state;
@@ -3748,6 +3831,8 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_config_downloaded_invalid_config_on_fresh_agent_empties_shared_dir, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_rollback_failure_discards_merged_file, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_rejected_config_warning_repeats_after_interval_and_clears_on_new_hash, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_oversized_config_warning_repeats_and_clears_on_new_hash, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_timed_out_config_warning_repeats_only_with_a_new_failure, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_remote_conf_disabled_applies_without_validating, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_copy_failure_clears_mark_and_rolls_back, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_rename_failure_clears_mark_and_rolls_back, setup_test, teardown_test),

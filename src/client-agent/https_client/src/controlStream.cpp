@@ -645,6 +645,11 @@ void ControlStream::maybeDownloadConfig(const std::string& managerHash, const st
     if (download.failure == ConfigDownloadFailure::TooLarge)
     {
         m_oversizedConfigHash = managerHash;
+        m_sink.onConfigDownloadFailed(managerHash, HC_CONFIG_DOWNLOAD_TOO_LARGE);
+    }
+    else if (download.failure == ConfigDownloadFailure::TimedOut)
+    {
+        m_sink.onConfigDownloadFailed(managerHash, HC_CONFIG_DOWNLOAD_TIMED_OUT);
     }
 
     if (!download.file)

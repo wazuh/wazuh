@@ -29,9 +29,19 @@ namespace
 
     ConfigDownloadFailure failureOf(const RetrySender::Result& result)
     {
-        // An error reply is judged by its status, whatever the size of its body.
-        const bool tooLarge = result.outcome == OutcomeClass::Unreachable && result.response.sizeLimitExceeded;
-        return tooLarge ? ConfigDownloadFailure::TooLarge : ConfigDownloadFailure::Other;
+        if (result.outcome != OutcomeClass::Unreachable)
+        {
+            return ConfigDownloadFailure::Other; // An error reply is judged by its status.
+        }
+
+        if (result.response.sizeLimitExceeded)
+        {
+            return ConfigDownloadFailure::TooLarge;
+        }
+
+        // Without a request sent, it was the connection that timed out.
+        const bool timedOut = result.response.status == TransportStatus::Timeout && result.response.requestSent;
+        return timedOut ? ConfigDownloadFailure::TimedOut : ConfigDownloadFailure::Other;
     }
 } // namespace
 
