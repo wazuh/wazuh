@@ -17,10 +17,6 @@
 
 namespace
 {
-    /// Safety bound for a config download: merged.mg is normally KB-scale, so
-    /// this only exists to stop a hostile or faulty manager exhausting the disk.
-    constexpr uint64_t CONFIG_MAX_DOWNLOAD_BYTES = 64ULL * 1024 * 1024;
-
     std::string lowered(std::string value)
     {
         std::transform(value.begin(), value.end(), value.begin(),
@@ -64,7 +60,7 @@ std::shared_ptr<SpoolFile> ConfigFetcher::fetch(const std::string& expectedHash,
     spec.body = reinterpret_cast<const uint8_t*>(body.data());
     spec.bodyLength = body.size();
     spec.responseFilePath = spool->path();
-    spec.maxResponseBytes = CONFIG_MAX_DOWNLOAD_BYTES;
+    spec.maxResponseBytes = m_config.configMaxDownloadBytes;
     spec.timeoutMs = m_config.statefulTimeoutMs; // The large-transfer class.
     // Offer zstd (#38514): libcurl decodes the reply, so the cap above and the hash check below
     // both see the plain bytes. A manager that doesn't compress just answers plain.
