@@ -28,6 +28,8 @@ INSTANTIATE_TEST_SUITE_P(
         FilterT(R"({"target": 1.23})", opfilter::opBuilderHelperIsIpv4, "target", {}, FAILURE()),
         FilterT(R"({"target": [1,2,3]})", opfilter::opBuilderHelperIsIpv4, "target", {}, FAILURE()),
         FilterT(R"({"target": "False"})", opfilter::opBuilderHelperIsIpv4, "target", {}, FAILURE()),
+        // An address followed by an embedded NUL is not an IPv4 address
+        FilterT(R"({"target": "10.1.2.3\u0000junk"})", opfilter::opBuilderHelperIsIpv4, "target", {}, FAILURE()),
         // IPv6
         FilterT(R"({"target": "2001:4860:4860::8888"})", opfilter::opBuilderHelperIsIpv4, "target", {}, FAILURE()),
         FilterT(R"({"target": "2001:0db8:0000:0000:0000:8a2e:0370:7334"})",

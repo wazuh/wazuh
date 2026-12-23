@@ -15,7 +15,8 @@ namespace utils::ip
 /**
  * @brief Convert a ipv4 string to a uint32_t
  *
- * @param ip String to be converted (format x.x.x.x)
+ * @param ip String to be converted: a strict dotted quad, four decimal octets from 0 to 255 with no leading zeros,
+ * sign or whitespace
  * @return uint32_t ipv4
  * @throws std::invalid_argument if the ip is not valid
  */
@@ -41,7 +42,7 @@ uint32_t IPv4MaskUInt(const std::string& mask);
 /**
  * @brief Check if a string is a valid IPv4 address
  *
- * @param ip String to be checked
+ * @param ip String to be checked; one with an embedded NUL is not an address
  * @return true if the string is a valid IPv4 address
  * @return false if the string is not a valid IPv4 address
  */
