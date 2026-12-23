@@ -1,3 +1,13 @@
+## [v5.0.1]
+
+### Manager
+
+#### Fixed
+
+| Issue | Comment |
+|-------|---------|
+| [#42625](https://github.com/wazuh/wazuh/issues/42625) | Fixed a `wazuh-manager-remoted` thread using a full CPU core after `client.keys`, the enrollment token store or `authd.pass` was replaced: renewing the watch on the file queued an event that renewed it again, and the loop lasted until the manager restarted or the file was replaced again. |
+
 ## [v5.0.0]
 
 ### Manager
