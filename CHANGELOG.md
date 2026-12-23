@@ -18,6 +18,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the validation of the configuration uploaded through `PUT /manager/configuration` and `PUT /cluster/{node_id}/configuration` so that it matches the configuration the daemons read in more cases. Processing instructions are now rejected. ([#42762](https://github.com/wazuh/wazuh/pull/42762))
 - Fixed `wazuh-analysisd` logtest sessions and ruleset reloads adding their rules to the rule index of the running ruleset, which left `ossec-alert` events without a rule after a reload. ([#42765](https://github.com/wazuh/wazuh/pull/42765))
 - Fixed OS_Regex matching time not being bounded. A pattern now gives up after 10 million matching steps and does not match. A warning is logged the first time. ([#42773](https://github.com/wazuh/wazuh/pull/42773))
+- Fixed `wazuh-remoted` message handler threads using an analysis queue descriptor that another thread had closed after a failed send. ([#42922](https://github.com/wazuh/wazuh/pull/42922))
 
 ### Agent
 

@@ -123,6 +123,12 @@ static int teardown_test_mode(void ** state) {
 }
 
 
+int __wrap_rem_send_to_queue(const char * message, const char * srcmsg) {
+    check_expected(message);
+    check_expected(srcmsg);
+    return mock();
+}
+
 int __wrap_send_msg(const char *agent_id, const char *msg, ssize_t msg_length) {
     check_expected(agent_id);
     check_expected(msg);
@@ -5399,28 +5405,51 @@ void test_validate_control_msg_shutdown_success(void** state)
     expect_string(__wrap_OSHash_Delete_ex, key, "001");
     expect_value(__wrap_OSHash_Delete_ex, self, agent_data_hash);
 
-    // Now expect SendMSG calls in validate_control_msg
-    expect_string(__wrap_SendMSG, message, "1:wazuh-remoted:ossec: Agent stopped: 'agent1->192.168.1.1'.");
-    expect_string(__wrap_SendMSG, locmsg, "[001] (agent1) 192.168.1.1");
-    expect_any(__wrap_SendMSG, loc);
-    will_return(__wrap_SendMSG, -1);
+    // The stopped message goes to the analysis queue
+    expect_string(__wrap_rem_send_to_queue, message, "1:wazuh-remoted:ossec: Agent stopped: 'agent1->192.168.1.1'.");
+    expect_string(__wrap_rem_send_to_queue, srcmsg, "[001] (agent1) 192.168.1.1");
+    will_return(__wrap_rem_send_to_queue, 0);
 
-    will_return(__wrap_strerror, "fail");
-    expect_string(__wrap__merror, formatted_msg, "(1210): Queue 'queue/sockets/queue' not accessible: 'fail'");
+    int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
 
-    expect_string(__wrap_StartMQ, path, DEFAULTQUEUE);
-    expect_value(__wrap_StartMQ, type, WRITE);
-    will_return(__wrap_StartMQ, -1);
+    assert_int_equal(result, 1); // Should be queued
+    assert_int_equal(is_startup, 0);
+    assert_int_equal(is_shutdown, 1);
+    assert_non_null(cleaned_msg);
 
-    expect_string(__wrap__minfo, formatted_msg, "Successfully reconnected to 'queue/sockets/queue'");
+    os_free(cleaned_msg);
+    free_keyentry(&key);
+    free(r_msg);
+}
 
-    expect_string(__wrap_SendMSG, message, "1:wazuh-remoted:ossec: Agent stopped: 'agent1->192.168.1.1'.");
-    expect_string(__wrap_SendMSG, locmsg, "[001] (agent1) 192.168.1.1");
-    expect_any(__wrap_SendMSG, loc);
-    will_return(__wrap_SendMSG, -1);
+void test_validate_control_msg_shutdown_send_fail(void** state)
+{
+    keyentry key;
+    char* r_msg = strdup(HC_SHUTDOWN);
+    size_t msg_length = strlen(r_msg);
+    char* cleaned_msg = NULL;
+    int is_startup = 99, is_shutdown = 99;
 
-    will_return(__wrap_strerror, "fail");
-    expect_string(__wrap__merror, formatted_msg, "(1210): Queue 'queue/sockets/queue' not accessible: 'fail'");
+    keyentry_init(&key, "agent1", "001", "192.168.1.1", "test_key");
+    key.peer_info.ss_family = AF_INET;
+    ((struct sockaddr_in*)&key.peer_info)->sin_addr.s_addr = inet_addr("192.168.1.1");
+
+    expect_any(__wrap_get_ipv4_string, address_size);
+    will_return(__wrap_get_ipv4_string, OS_SUCCESS);
+    will_return(__wrap_get_ipv4_string, "192.168.1.1");
+
+    expect_string(__wrap__mdebug1, formatted_msg, "Agent agent1 sent HC_SHUTDOWN from '192.168.1.1'");
+    expect_string(__wrap_rem_inc_recv_ctrl_shutdown, agent_id, "001");
+
+    // Mock OSHash for agent_data_hash deletion
+    will_return(__wrap_OSHash_Delete_ex, NULL);
+    expect_string(__wrap_OSHash_Delete_ex, key, "001");
+    expect_value(__wrap_OSHash_Delete_ex, self, agent_data_hash);
+
+    // The stopped message cannot be sent: the control message is still processed
+    expect_string(__wrap_rem_send_to_queue, message, "1:wazuh-remoted:ossec: Agent stopped: 'agent1->192.168.1.1'.");
+    expect_string(__wrap_rem_send_to_queue, srcmsg, "[001] (agent1) 192.168.1.1");
+    will_return(__wrap_rem_send_to_queue, -1);
 
     int result = validate_control_msg(&key, r_msg, msg_length, &cleaned_msg, &is_startup, &is_shutdown);
 
@@ -6390,6 +6419,7 @@ int main(void)
         cmocka_unit_test(test_validate_control_msg_hc_request_success),
         cmocka_unit_test(test_validate_control_msg_hc_request_error),
         cmocka_unit_test_setup_teardown(test_validate_control_msg_shutdown_success, setup_globals, teardown_globals),
+        cmocka_unit_test_setup_teardown(test_validate_control_msg_shutdown_send_fail, setup_globals, teardown_globals),
         cmocka_unit_test_setup_teardown(test_validate_control_msg_startup_success, setup_agent_data, teardown_agent_data),
         cmocka_unit_test(test_validate_control_msg_keepalive_success),
         cmocka_unit_test(test_validate_control_msg_invalid_msg),

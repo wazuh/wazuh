@@ -40,6 +40,9 @@ _Atomic (time_t) current_ts;
 
 OSHash *remoted_agents_state;
 
+// Connection of each message handler thread to the analysis queue: a thread only closes and replaces its own
+static __thread int analysis_queue_fd = OS_INVALID;
+
 extern remoted_state_t remoted_state;
 ROUTER_PROVIDER_HANDLE router_rsync_handle = NULL;
 ROUTER_PROVIDER_HANDLE router_syscollector_handle = NULL;
@@ -279,12 +282,15 @@ void HandleSecure()
         }
     }
 
-    /* Connect to the message queue
-     * Exit if it fails.
+    /* Wait until the message queue is available
+     * Exit if it fails. Each message handler thread opens its own connection.
      */
     if ((logr.m_queue = StartMQ(DEFAULTQUEUE, WRITE, INFINITE_OPENQ_ATTEMPTS)) < 0) {
         merror_exit(QUEUE_FATAL, DEFAULTQUEUE);
     }
+
+    close(logr.m_queue);
+    logr.m_queue = OS_INVALID;
 
     /* Start up message - emitted after queue connection so the service is truly operational */
     {
@@ -996,24 +1002,7 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
         _close_sock(&keys, sock_idle, NB_CLOSE_ANY);
     }
 
-    /* If we can't send the message, try to connect to the
-     * socket again. If it not exit.
-     */
-    if (SendMSG(logr.m_queue, tmp_msg, srcmsg, SECURE_MQ) < 0) {
-        merror(QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
-
-        // Try to reconnect infinitely
-        logr.m_queue = StartMQ(DEFAULTQUEUE, WRITE, INFINITE_OPENQ_ATTEMPTS);
-
-        minfo("Successfully reconnected to '%s'", DEFAULTQUEUE);
-
-        if (SendMSG(logr.m_queue, tmp_msg, srcmsg, SECURE_MQ) < 0) {
-            // Something went wrong sending a message after an immediate reconnection...
-            merror(QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
-        } else {
-            rem_inc_recv_evt(agentid_str);
-        }
-    } else {
+    if (rem_send_to_queue(tmp_msg, srcmsg) == 0) {
         rem_inc_recv_evt(agentid_str);
     }
 
@@ -1032,6 +1021,32 @@ STATIC void HandleSecureMessage(const message_t *message, w_indexed_queue_t * co
     os_free(agentid_str);
     os_free(agent_ip);
     os_free(agent_name);
+}
+
+int rem_send_to_queue(const char * message, const char * srcmsg) {
+    int retval;
+
+    if (analysis_queue_fd < 0) {
+        analysis_queue_fd = StartMQ(DEFAULTQUEUE, WRITE, INFINITE_OPENQ_ATTEMPTS);
+    }
+
+    if (retval = SendMSG(analysis_queue_fd, message, srcmsg, SECURE_MQ), retval < 0) {
+        merror(QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
+
+        // SendMSG() has closed the descriptor. Try to reconnect infinitely
+        analysis_queue_fd = StartMQ(DEFAULTQUEUE, WRITE, INFINITE_OPENQ_ATTEMPTS);
+
+        minfo("Successfully reconnected to '%s'", DEFAULTQUEUE);
+
+        if (retval = SendMSG(analysis_queue_fd, message, srcmsg, SECURE_MQ), retval < 0) {
+            // Something went wrong sending a message after an immediate reconnection...
+            merror(QUEUE_ERROR, DEFAULTQUEUE, strerror(errno));
+            // The descriptor is closed: the next message reconnects
+            analysis_queue_fd = OS_INVALID;
+        }
+    }
+
+    return retval;
 }
 
 // OSHash_Get_ex_dup() calls the duplicator even when the key is not found
