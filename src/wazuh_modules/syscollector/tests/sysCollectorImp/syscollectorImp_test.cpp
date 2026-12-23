@@ -6647,6 +6647,13 @@ TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChange
                 });
             }
 
+            // The scan thread keeps the scan mutex until it waits on the interval, so this stop cannot be missed.
+            if (bothEnded)
+            {
+                Syscollector::instance().lockScanMutex();
+                Syscollector::instance().unlockScanMutex();
+            }
+
             Syscollector::instance().destroy();
 
             if (t.joinable())
