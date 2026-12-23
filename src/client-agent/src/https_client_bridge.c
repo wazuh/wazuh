@@ -44,6 +44,7 @@
 #include "https_client.h"
 #include "enrollment.h" /* w_enrollment_timeout_ms() */
 #include "ca_publication.h"
+#include "shared_config_warning.h"
 #include "sha256_op.h" /* OS_SHA256_File(): config_checksum seed, matching the module's own hash space */
 #include "syscheck_op.h" /* ag_send_syscheck: the FIM leg of the sync answer */
 #include "wmodules.h"    /* wmcom_send: the leg for every other module */
@@ -1083,33 +1084,6 @@ static void bridge_on_remote_upgrade_ready(const char *task_id, const char *wpk_
 #endif
 }
 
-/* A downloaded configuration that failed validation is not downloaded again
- * while the manager keeps advertising the same hash: the same bytes would fail
- * the same way. That leaves the agent waiting on the manager, with the modules
- * on hold if the startup gate is still closed, so it is announced at WARNING
- * level when it happens and again every BRIDGE_REJECTED_CONFIG_WARN_INTERVAL
- * seconds for as long as the manager keeps advertising it. Both callbacks that
- * touch this state run on the module's single dispatcher thread. */
-#define BRIDGE_REJECTED_CONFIG_WARN_INTERVAL 600
-
-static os_sha256 bridge_rejected_config_hash;
-static time_t bridge_rejected_config_warned_at;
-
-static void bridge_warn_rejected_config(time_t now)
-{
-    if (startup_gate_is_ready()) {
-        mwarn("The shared configuration the manager provides (hash=%s) is invalid; the agent keeps "
-              "its current configuration until the manager provides a valid one.",
-              bridge_rejected_config_hash);
-    } else {
-        mwarn("The shared configuration the manager provides (hash=%s) is invalid; the modules stay "
-              "on hold until the manager provides a valid one.",
-              bridge_rejected_config_hash);
-    }
-
-    bridge_rejected_config_warned_at = now;
-}
-
 /* The startup hash gate (client-agent/src/startup_gate.c) holds syscheckd and
  * the other modules until the manager-validated configuration is in place.
  * Fired on every accepted Notify (whether or not it triggers a download), so
@@ -1131,17 +1105,7 @@ static void bridge_on_manager_config_hash(const char *config_hash, void *user_da
 
     startup_gate_check_manager_config_hash(config_hash);
 
-    if (bridge_rejected_config_hash[0]) {
-        if (config_hash && strcmp(config_hash, bridge_rejected_config_hash) == 0) {
-            if (now - bridge_rejected_config_warned_at >= BRIDGE_REJECTED_CONFIG_WARN_INTERVAL) {
-                bridge_warn_rejected_config(now);
-            }
-        } else {
-            // The manager moved on; whatever it advertises now is downloaded
-            // and validated on its own.
-            bridge_rejected_config_hash[0] = '\0';
-        }
-    }
+    shared_config_warning_on_manager_hash(config_hash, now);
 }
 
 /* Notify-driven groups refresh: a group-only change never re-triggers a Startup
@@ -1402,7 +1366,7 @@ void w_https_client_reconcile_shared_config(void)
  * A bundle that fails validation leaves the gate as it was: the module keeps
  * the hash it adopted, so it is not downloaded again until the manager
  * advertises a different one (announced meanwhile, see
- * bridge_warn_rejected_config()) or the agent restarts.
+ * shared_config_warning.h) or the agent restarts.
  *
  * Whether reloadAgent() runs depends on two things: a blocked startup gate
  * (modules are waiting for this very configuration to start, so they must be
@@ -1464,9 +1428,7 @@ static void bridge_on_config_downloaded(const char *config_hash, const char *fil
         /* Invalid remote configuration: verifyRemoteConf() already reported it
          * to the manager (AG_IN_RCON). */
         bridge_shared_restore(handle);
-        snprintf(bridge_rejected_config_hash, sizeof(bridge_rejected_config_hash), "%s",
-                 config_hash ? config_hash : "?");
-        bridge_warn_rejected_config(time(NULL));
+        shared_config_warning_raise(config_hash, time(NULL));
         return;
     }
 
@@ -2415,8 +2377,7 @@ bool w_https_client_start(void)
     w_mutex_unlock(&g_https_client_fatal_lock);
 
     // A fresh client downloads and validates the configuration on its own.
-    bridge_rejected_config_hash[0] = '\0';
-    bridge_rejected_config_warned_at = 0;
+    shared_config_warning_reset();
 
     hc_config_t config;
     if (!bridge_build_config(&config)) {

@@ -2175,7 +2175,7 @@ static void test_config_downloaded_rollback_failure_discards_merged_file(void **
 
 /* Not downloaded again while the manager advertises the same rejected hash, so
  * the WARNING is what keeps it from going unnoticed: issued with the failure,
- * repeated once BRIDGE_REJECTED_CONFIG_WARN_INTERVAL has elapsed while the
+ * repeated once SHARED_CONFIG_WARN_INTERVAL has elapsed while the
  * manager keeps advertising that hash, and dropped as soon as it advertises
  * another. */
 static void test_rejected_config_warning_repeats_after_interval_and_clears_on_new_hash(void **state)
