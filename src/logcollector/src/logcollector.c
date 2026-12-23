@@ -47,6 +47,13 @@ static void check_pattern_expand_excluded();
 static void set_can_read(int value);
 #ifndef WIN32
 static int remove_expanded_file_if_gone(int i, int j);
+#else
+/**
+ * @brief Checks if a file that could not be opened no longer exists
+ * @param path Path of the file
+ * @return true if its path was not found, false if the file is there or its path could not be checked
+ */
+STATIC bool w_file_is_gone(const char * path);
 #endif
 
 /**
@@ -91,9 +98,9 @@ STATIC char * w_save_files_status_to_cJSON();
 /**
  * @brief Set file on the last line read or on the end in case the status hasn't been saved.
  * @param lf logreader to set
- * @return 0 on success, otherwise -1
+ * @return position set on success, otherwise -1
  */
-STATIC int w_set_to_last_line_read(logreader *lf);
+STATIC int64_t w_set_to_last_line_read(logreader *lf);
 
 /**
  * @brief Set file on the end
@@ -813,12 +820,19 @@ void LogCollectorStart()
                     }
 
                     if (!current->fp) {
-                        w_lc_warn_unread(current, W_LC_UNREAD_REMOVED, -1, -1);
+                        // A file that is still there keeps its position, to resume from it when it can be opened again
+                        bool gone = w_file_is_gone(current->file);
+
+                        if (gone) {
+                            w_lc_warn_unread(current, W_LC_UNREAD_REMOVED, -1, -1);
+                        }
 
                         if(current->exists==1){
-                            minfo(FORGET_FILE, current->file);
-                            os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
-                            free_files_status_data(old_file_status);
+                            if (gone) {
+                                minfo(FORGET_FILE, current->file);
+                                os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
+                                free_files_status_data(old_file_status);
+                            }
                             w_logcollector_state_delete_file(current->file);
                             current->exists = 0;
                         }
@@ -952,6 +966,17 @@ void LogCollectorStart()
                         }
 
                         CloseHandle(h1);
+
+                        // A file that kept its position when it could not be opened may have been removed since then
+                        if (!file_exists && w_file_is_gone(current->file)) {
+                            os_file_status_t * old_file_status = OSHash_Delete_ex(files_status, current->file);
+
+                            if (old_file_status) {
+                                w_lc_warn_unread(current, W_LC_UNREAD_REMOVED, -1, -1);
+                                minfo(FORGET_FILE, current->file);
+                                free_files_status_data(old_file_status);
+                            }
+                        }
 
                         // Only expanded files that have been deleted will be forgotten
                         if (j >= 0) {
@@ -1176,10 +1201,20 @@ static int remove_expanded_file_if_gone(int i, int j) {
     mdebug1(CURRENT_FILES, current_files, maximum_files);
     return 1;
 }
+#else
+STATIC bool w_file_is_gone(const char * path) {
+    if (utf8_GetFileAttributes(path) != INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+
+    DWORD error = GetLastError();
+
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+}
 #endif
 
 /* Open, get the fileno, seek to the end and update mtime */
-int handle_file(int i, int j, __attribute__((unused)) int do_fseek, int do_log)
+int handle_file(int i, int j, int do_fseek, int do_log)
 {
     logreader *lf;
 
@@ -1252,7 +1287,6 @@ int handle_file(int i, int j, __attribute__((unused)) int do_fseek, int do_log)
         return 0;
     }
 
-/* Windows and fseek causes some weird issues */
 #ifndef WIN32
     if (do_fseek == 1 && S_ISREG(stat_fd.st_mode)) {
         if (w_start_from_bookmark(lf)) {
@@ -1266,6 +1300,32 @@ int handle_file(int i, int j, __attribute__((unused)) int do_fseek, int do_log)
             }
             w_update_hash_node(lf->file, offset);
         }
+    }
+#else
+    /* The reader threads close a file older than age without reading it. While it stays that old, keep its position
+     * without checking it, which reads the file up to there. */
+    if (do_fseek == 1 && lf->age && atomic_int_get(&_startup_completed)) {
+        os_file_status_t * data = OSHash_Get_ex(files_status, lf->file);
+
+        if (data && !data->delayed &&
+            get_windows_time_epoch() - lf->age >= get_windows_file_time_epoch(lpFileInformation.ftLastWriteTime)) {
+            mdebug1("Ignoring file '%s' due to modification time", lf->file);
+            fclose(lf->fp);
+            lf->fp = NULL;
+            lf->ign = 0;
+            lf->exists = 1;
+            return 0;
+        }
+    }
+
+    /* The files opened at startup are positioned by LogCollectorStart */
+    if (do_fseek == 1 && atomic_int_get(&_startup_completed) && w_set_to_last_line_read(lf) < 0) {
+        /* Left open, it would be read from its start: close it and try again in the next check */
+        if (lf->fp) {
+            fclose(lf->fp);
+            lf->fp = NULL;
+        }
+        goto error;
     }
 #endif
 
@@ -3535,7 +3595,7 @@ STATIC char * w_save_files_status_to_cJSON() {
     return global_json_str;
 }
 
-STATIC int w_set_to_last_line_read(logreader * lf) {
+STATIC int64_t w_set_to_last_line_read(logreader * lf) {
 
     os_file_status_t * data;
 
@@ -3566,12 +3626,27 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
         return 0;
     }
 
+    int64_t size;
+#ifndef WIN32
     struct stat stat_fd;
 
     if (fstat(fileno(lf->fp), &stat_fd) == -1) {
         merror(FSTAT_ERROR, lf->file, errno, strerror(errno));
         return -1;
     }
+
+    size = stat_fd.st_size;
+#else
+    /* The size in struct stat has 32 bits on Windows */
+    BY_HANDLE_FILE_INFORMATION info;
+
+    if (!get_fp_file_information(lf->fp, &info)) {
+        merror("Unable to get file information by handle.");
+        return -1;
+    }
+
+    size = ((int64_t) info.nFileSizeHigh << 32) | info.nFileSizeLow;
+#endif
 
     int64_t result = 0;
     EVP_MD_CTX *context = EVP_MD_CTX_new();
@@ -3595,8 +3670,8 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
 
         if (lf->future && data->from_last_run && !data->delayed) {
             /* With only future events, what was written while the agent was stopped is skipped, as at startup */
-            start = data->startup_size < 0 ? stat_fd.st_size : data->startup_size;
-            start = start < data->offset ? data->offset : start > stat_fd.st_size ? stat_fd.st_size : start;
+            start = data->startup_size < 0 ? size : data->startup_size;
+            start = start < data->offset ? data->offset : start > size ? size : start;
 
             if (start > data->offset) {
                 mwarn("File '%s' was first opened after startup: " FTELL_TT " byte(s) written to it while the agent "
@@ -3604,17 +3679,17 @@ STATIC int w_set_to_last_line_read(logreader * lf) {
             }
         }
 
-        if (stat_fd.st_size - start > lf->diff_max_size) {
+        if (size - start > lf->diff_max_size) {
             const char * limit = lf->diff_max_size == DIFF_DEFAULT_SIZE ? "default limit" : "only-future-events max-size";
 
             if (data->delayed) {
                 mwarn("File '%s' still had " FTELL_TT " byte(s) waiting from the last run, more than the %s "
                       "(" FTELL_TT " byte(s)). They will not be collected.",
-                      lf->file, FTELL_INT64 (stat_fd.st_size - start), limit, FTELL_INT64 lf->diff_max_size);
+                      lf->file, FTELL_INT64 (size - start), limit, FTELL_INT64 lf->diff_max_size);
             } else {
                 mwarn("File '%s' grew " FTELL_TT " byte(s) since it was last read, more than the %s "
                       "(" FTELL_TT " byte(s)). They will not be collected.",
-                      lf->file, FTELL_INT64 (stat_fd.st_size - start), limit, FTELL_INT64 lf->diff_max_size);
+                      lf->file, FTELL_INT64 (size - start), limit, FTELL_INT64 lf->diff_max_size);
             }
 
             result = w_set_to_pos(lf, 0, SEEK_END);

@@ -40,6 +40,10 @@ if(${TARGET} STREQUAL "winagent")
     list(APPEND logcollector_flags "-Wl,--wrap,can_read -Wl,--wrap,w_get_hash_context -Wl,--wrap,w_update_file_status \
                                     -Wl,--wrap,w_msg_hash_queues_push -Wl,--wrap,w_msg_hash_queues_push_slot -Wl,--wrap=syscom_dispatch \
                                     -Wl,--wrap=Start_win32_Syscheck -Wl,--wrap=is_fim_shutdown -Wl,--wrap,_merror")
+
+    list(APPEND logcollector_names "test_logcollector_win")
+    list(APPEND logcollector_flags "-Wl,--wrap,w_fopen_vetted_follow -Wl,--wrap=syscom_dispatch -Wl,--wrap=Start_win32_Syscheck \
+                                    -Wl,--wrap=is_fim_shutdown -Wl,--wrap,_merror -Wl,--wrap,_mdebug1")
 else()
     list(APPEND logcollector_names "test_logcollector")
     list(APPEND logcollector_flags "-Wl,--wrap,OS_SHA1_Stream -Wl,--wrap,merror_exit \
