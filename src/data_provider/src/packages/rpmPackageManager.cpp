@@ -21,7 +21,7 @@
 
 bool RpmPackageManager::ms_instantiated = false;
 
-RpmPackageManager::RpmPackageManager(std::shared_ptr<IRpmLibWrapper>&& wrapper)
+RpmPackageManager::RpmPackageManager(std::shared_ptr<IRpmLibWrapper>&& wrapper, const char* defaultDbPath)
     : m_rpmlib{wrapper}
 {
     if (ms_instantiated)
@@ -31,7 +31,13 @@ RpmPackageManager::RpmPackageManager(std::shared_ptr<IRpmLibWrapper>&& wrapper)
 
     if (m_rpmlib->rpmReadConfigFiles(nullptr, nullptr))
     {
-        throw std::runtime_error("rpmReadConfigFiles failed");
+        if (!defaultDbPath)
+        {
+            throw std::runtime_error("rpmReadConfigFiles failed");
+        }
+
+        // The path of the database is all librpm needs from its configuration to read it; the format is detected.
+        m_rpmlib->rpmPushMacro("_dbpath", defaultDbPath);
     }
 
     ms_instantiated = true;

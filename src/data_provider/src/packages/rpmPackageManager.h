@@ -26,7 +26,9 @@
 class RpmPackageManager final
 {
     public:
-        explicit RpmPackageManager(std::shared_ptr<IRpmLibWrapper>&& wrapper);
+        // defaultDbPath: where the database is when the system has no rpm configuration files to say it (an image
+        // that ships the database but not rpm). Without it, a system without those files is an error.
+        explicit RpmPackageManager(std::shared_ptr<IRpmLibWrapper>&& wrapper, const char* defaultDbPath = nullptr);
         // LCOV_EXCL_START
         ~RpmPackageManager();
         // LCOV_EXCL_STOP

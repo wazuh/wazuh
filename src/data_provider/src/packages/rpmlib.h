@@ -39,6 +39,11 @@ class RpmLib final : public IRpmLibWrapper
             ::rpmFreeMacros(nullptr);
         }
 
+        int rpmPushMacro(const char* name, const char* body) override
+        {
+            return ::rpmPushMacro(nullptr, name, nullptr, body, RMIL_DEFAULT);
+        }
+
         int rpmlogSetMask(int mask) override
         {
             return ::rpmlogSetMask(mask);

@@ -30,6 +30,10 @@
 class RpmDbRowReader final
 {
     private:
+        // Where every distribution keeps the database, or a link to it. Used on a system that has the database but
+        // not rpm's configuration files, which is where librpm would otherwise learn it.
+        static constexpr auto DEFAULT_DATABASE_PATH {"/var/lib/rpm"};
+
         std::shared_ptr<IRpmLibWrapper> m_rpmlib;
         // Owns the process-wide librpm state (configuration and macros) and rejects a second librpm session.
         RpmPackageManager m_session;
@@ -165,7 +169,7 @@ class RpmDbRowReader final
     public:
         RpmDbRowReader(std::shared_ptr<IRpmLibWrapper> rpmlib, const bool berkeleyDatabase)
             : m_rpmlib {rpmlib},
-              m_session {std::move(rpmlib)},
+              m_session {std::move(rpmlib), DEFAULT_DATABASE_PATH},
               m_berkeleyDatabase {berkeleyDatabase}
         {
             // librpm warns on stderr about what is normal here: a database in a format its configuration does not

@@ -34,6 +34,7 @@ class RpmLibMock : public IRpmLibWrapper
         MOCK_METHOD(int, rpmReadConfigFiles, (const char* file, const char* target), (override));
         MOCK_METHOD(void, rpmFreeRpmrc, (), (override));
         MOCK_METHOD(void, rpmFreeMacros, (), (override));
+        MOCK_METHOD(int, rpmPushMacro, (const char* name, const char* body), (override));
         MOCK_METHOD(int, rpmlogSetMask, (int mask), (override));
         MOCK_METHOD(int, rpmlogGetNrecsByMask, (unsigned mask), (override));
         MOCK_METHOD(rpmtd, rpmtdNew, (), (override));
@@ -76,6 +77,31 @@ TEST(RpmLibTest, MissingConfFiles)
             throw;
         }
     }, std::runtime_error);
+}
+
+// A system that ships the RPM database but not rpm has no configuration files: with a default path librpm is told
+// where the database is, which is all it needs from them to read it.
+TEST(RpmLibTest, MissingConfFilesWithDefaultDbPath)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    EXPECT_CALL(*mock, rpmReadConfigFiles(_, _)).WillOnce(Return(-1));
+    EXPECT_CALL(*mock, rpmPushMacro(::testing::StrEq("_dbpath"), ::testing::StrEq("/var/lib/rpm"))).Times(1);
+    EXPECT_CALL(*mock, rpmFreeMacros());
+    EXPECT_CALL(*mock, rpmFreeRpmrc());
+
+    EXPECT_NO_THROW(
+    {
+        RpmPackageManager rpm(mock, "/var/lib/rpm");
+    });
+}
+
+TEST(RpmLibTest, DefaultDbPathIsNotUsedWhenTheConfigurationIsRead)
+{
+    auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    EXPECT_CALL(*mock, rpmReadConfigFiles(_, _)).WillOnce(Return(0));
+    EXPECT_CALL(*mock, rpmPushMacro(_, _)).Times(0);
+
+    RpmPackageManager rpm(mock, "/var/lib/rpm");
 }
 
 TEST(RpmLibTest, MultipleInstances)

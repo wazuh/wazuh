@@ -58,6 +58,7 @@ class RpmLibMock
         MOCK_METHOD(int, rpmReadConfigFiles, (const char* file, const char* target));
         MOCK_METHOD(void, rpmFreeRpmrc, ());
         MOCK_METHOD(void, rpmFreeMacros, ());
+        MOCK_METHOD(int, rpmPushMacro, (const char* name, const char* body));
         MOCK_METHOD(int, rpmlogSetMask, (int mask));
         MOCK_METHOD(int, rpmlogGetNrecsByMask, (unsigned mask));
         MOCK_METHOD(rpmtd, rpmtdNew, ());
@@ -97,6 +98,13 @@ void rpmFreeMacros(rpmMacroContext mc)
 {
     (void)mc;
     gs_rpm_mock->rpmFreeMacros();
+}
+int rpmPushMacro(rpmMacroContext mc, const char* n, const char* o, const char* b, int level)
+{
+    (void)mc;
+    (void)o;
+    (void)level;
+    return gs_rpm_mock->rpmPushMacro(n, b);
 }
 int rpmlogSetMask(int mask)
 {
@@ -206,9 +214,9 @@ namespace
 
     // What RpmDbRowReader does with librpm to open the database and to close it: the primary database,
     // read-only, and no transaction run (that is RpmPackageManager's way, kept for NDB).
-    void expectRowReaderSession(RpmLibMock& rpm)
+    void expectRowReaderSession(RpmLibMock& rpm, const int configFilesResult = 0)
     {
-        EXPECT_CALL(rpm, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(0));
+        EXPECT_CALL(rpm, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(configFilesResult));
         EXPECT_CALL(rpm, rpmlogSetMask(RPMLOG_UPTO(RPMLOG_ERR))).Times(1).WillOnce(Return(PREVIOUS_LOG_MASK));
         EXPECT_CALL(rpm, rpmlogSetMask(PREVIOUS_LOG_MASK)).Times(1);
         EXPECT_CALL(rpm, rpmtsCreate()).Times(1).WillOnce(Return(TS));
@@ -609,8 +617,8 @@ TEST(SysInfoPackageLinuxParserRPM_test, pythonPackagesFallbackFromRowReader)
 
     EXPECT_CALL(*utils_mock, existsRegular(StrEq(BERKELEY_DATABASE))).Times(1).WillOnce(Return(true));
     EXPECT_CALL(*utils_mock, existsRegular(StrEq(NDB_DATABASE))).Times(0);
-    EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(1));
-    EXPECT_CALL(*rpm_mock, rpmtsCreate()).Times(0);
+    EXPECT_CALL(*rpm_mock, rpmReadConfigFiles(_, _)).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmtsCreate()).Times(1).WillOnce(Return(nullptr));
     EXPECT_CALL(*utils_mock, exec(StrEq(RPM_PYTHON_QUERY), _)).Times(1).WillOnce(Return(eggInfo + "\n" + distInfo + "\n"));
 
     std::unordered_set<std::string> pythonPackages;
@@ -760,6 +768,44 @@ TEST(SysInfoPackageLinuxParserRPM_test, rpmFallbackFromRowReaderEmptyRead)
     EXPECT_CALL(*rpm_mock, rpmdbNextIterator(ITERATOR)).WillOnce(Return(nullptr));
     EXPECT_CALL(*utils_mock, exec(StrEq(RPM_QUERY), _)).Times(1).WillOnce(Return("1\t2\t3\t4\t5\t6\t7\t8\t9\t10\t\n"));
     EXPECT_CALL(wrapper, callbackMock(fallbackPackage1)).Times(1);
+
+    getRpmInfo([&wrapper](nlohmann::json & data)
+    {
+        wrapper.callbackMock(data);
+    });
+}
+
+// No rpm configuration files (an image with the database but without rpm): the reader still reads the database,
+// from its usual path, instead of ending in a `rpm -qa` that such a system cannot run.
+TEST(SysInfoPackageLinuxParserRPM_test, rpmFromRowReaderWithoutRpmConfiguration)
+{
+    CallbackMock wrapper;
+
+    auto expectedPackage1 =
+        R"({"name":"1","architecture":"2","description":"3","size":4,"version_":"5:7-6","vendor":"8","installed":"1970-01-01T00:00:09.000Z","category":"10","type":"rpm","path":" ","priority":" ","source":" "})"_json;
+
+    auto utils_mock { std::make_unique<UtilsMock>() };
+    auto rpm_mock { std::make_unique<RpmLibMock>() };
+
+    gs_utils_mock = utils_mock.get();
+    gs_rpm_mock = rpm_mock.get();
+
+    EXPECT_CALL(*utils_mock, existsRegular(StrEq(BERKELEY_DATABASE))).Times(1).WillOnce(Return(true));
+    EXPECT_CALL(*utils_mock, exec(_, _)).Times(0);
+    expectRowReaderSession(*rpm_mock, -1);
+    EXPECT_CALL(*rpm_mock, rpmPushMacro(StrEq("_dbpath"), StrEq("/var/lib/rpm"))).Times(1).WillOnce(Return(0));
+    EXPECT_CALL(*rpm_mock, rpmdbNextIterator(ITERATOR)).WillOnce(Return(HEADER)).WillOnce(Return(nullptr));
+    EXPECT_CALL(*rpm_mock, headerGet(HEADER, _, TD, _)).Times(10).WillRepeatedly(Return(1));
+    EXPECT_CALL(*rpm_mock, rpmtdGetString(TD)) \
+    .WillOnce(Return("1")) \
+    .WillOnce(Return("2")) \
+    .WillOnce(Return("3")) \
+    .WillOnce(Return("6")) \
+    .WillOnce(Return("7")) \
+    .WillOnce(Return("8")) \
+    .WillOnce(Return("10"));
+    EXPECT_CALL(*rpm_mock, rpmtdGetNumber(TD)).WillOnce(Return(4)).WillOnce(Return(5)).WillOnce(Return(9));
+    EXPECT_CALL(wrapper, callbackMock(expectedPackage1)).Times(1);
 
     getRpmInfo([&wrapper](nlohmann::json & data)
     {

@@ -36,6 +36,7 @@ class RpmLibMock : public IRpmLibWrapper
         MOCK_METHOD(int, rpmReadConfigFiles, (const char* file, const char* target), (override));
         MOCK_METHOD(void, rpmFreeRpmrc, (), (override));
         MOCK_METHOD(void, rpmFreeMacros, (), (override));
+        MOCK_METHOD(int, rpmPushMacro, (const char* name, const char* body), (override));
         MOCK_METHOD(int, rpmlogSetMask, (int mask), (override));
         MOCK_METHOD(int, rpmlogGetNrecsByMask, (unsigned mask), (override));
         MOCK_METHOD(rpmtd, rpmtdNew, (), (override));
@@ -466,13 +467,17 @@ TEST_F(RpmDbRowReaderTest, LogMaskIsRestoredWhenTheDatabaseCannotBeOpened)
     EXPECT_EQ("rpmtsOpenDB failed", constructionError(mock));
 }
 
-TEST_F(RpmDbRowReaderTest, ConfigFilesFailure)
+// The Berkeley DB reader this class replaces needed nothing but the database file. Neither does this one: on a
+// system without rpm's configuration files it reads the database where every distribution keeps it or links it.
+TEST_F(RpmDbRowReaderTest, WithoutRpmConfigurationTheDatabaseIsReadFromItsUsualPath)
 {
     auto mock {std::make_shared<NiceMock<RpmLibMock>>()};
+    FakeRpmDb db {*mock, {fullHeader()}};
     EXPECT_CALL(*mock, rpmReadConfigFiles(_, _)).WillOnce(Return(-1));
-    EXPECT_CALL(*mock, rpmtsCreate()).Times(0);
+    EXPECT_CALL(*mock, rpmPushMacro(::testing::StrEq("_dbpath"), ::testing::StrEq("/var/lib/rpm"))).Times(1);
+    RpmDbRowReader reader {mock, true};
 
-    EXPECT_EQ("rpmReadConfigFiles failed", constructionError(mock));
+    EXPECT_EQ(0u, reader.getNext().rfind("bash\t", 0));
 }
 
 TEST_F(RpmDbRowReaderTest, TransactionSetCreateFailure)
