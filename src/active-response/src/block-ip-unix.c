@@ -32,6 +32,7 @@
 // Forward declarations for platform-specific methods
 #ifdef PLATFORM_LINUX
 firewall_result_t try_firewalld(const char *srcip, int action, int ip_version, const char *argv0);
+firewall_result_t try_nftables(const char *srcip, int action, int ip_version, const char *argv0);
 firewall_result_t try_iptables(const char *srcip, int action, int ip_version, const char *argv0);
 #endif
 
@@ -106,6 +107,7 @@ int main(int argc, char **argv) {
     const firewall_method_t methods[] = {
 #ifdef PLATFORM_LINUX
         {"firewalld", try_firewalld, true},
+        {"nftables", try_nftables, false},
         {"iptables", try_iptables, true},
         {"hostsdeny", try_hostsdeny, false},
         {"route", try_route, false},
@@ -208,6 +210,107 @@ firewall_result_t try_firewalld(const char *srcip, int action, int ip_version, c
     os_free(fw_cmd_path);
 
     return result;
+}
+
+// ============================================================================
+// LINUX: nftables implementation
+// ============================================================================
+
+// Wazuh owns this table, so the rules do not depend on (or alter) the user's own nftables tables.
+// The drop rules sit in their own base chains and run alongside the chains of any other table.
+#define NFT_TABLE_NAME   "wazuh"
+#define NFT_SET_V4       "blocklist_v4"
+#define NFT_SET_V6       "blocklist_v6"
+
+// Applied by nft as a single transaction: either the whole table is created or nothing is.
+#define NFT_TABLE_SETUP \
+    "add table inet " NFT_TABLE_NAME "; " \
+    "add set inet " NFT_TABLE_NAME " " NFT_SET_V4 " { type ipv4_addr; }; " \
+    "add set inet " NFT_TABLE_NAME " " NFT_SET_V6 " { type ipv6_addr; }; " \
+    "add chain inet " NFT_TABLE_NAME " input " \
+        "{ type filter hook input priority -10; policy accept; }; " \
+    "add chain inet " NFT_TABLE_NAME " forward " \
+        "{ type filter hook forward priority -10; policy accept; }; " \
+    "flush chain inet " NFT_TABLE_NAME " input; " \
+    "flush chain inet " NFT_TABLE_NAME " forward; " \
+    "add rule inet " NFT_TABLE_NAME " input ip saddr @" NFT_SET_V4 " drop; " \
+    "add rule inet " NFT_TABLE_NAME " input ip6 saddr @" NFT_SET_V6 " drop; " \
+    "add rule inet " NFT_TABLE_NAME " forward ip saddr @" NFT_SET_V4 " drop; " \
+    "add rule inet " NFT_TABLE_NAME " forward ip6 saddr @" NFT_SET_V6 " drop"
+
+// Runs nft and reports only whether it exited with 0. Used for checks.
+static bool nft_probe(const char *nft_path, char **cmd) {
+    wfd_t *wfd = wpopenv(nft_path, cmd, 0);
+    if (!wfd) {
+        return false;
+    }
+
+    int status = wpclose(wfd);
+    return status != -1 && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+firewall_result_t try_nftables(const char *srcip, int action, int ip_version, const char *argv0) {
+    // No lock: each nft call is an atomic kernel transaction, element changes never rewrite the
+    // table, and the table setup is idempotent.
+    char *nft_path = NULL;
+
+    if (check_binary_available("nft", &nft_path, argv0) != FIREWALL_SUCCESS) {
+        return FIREWALL_NOT_AVAILABLE;
+    }
+
+    // Check if we have access to nftables
+    char *probe_cmd[] = {nft_path, "list", "tables", NULL};
+    if (!nft_probe(nft_path, probe_cmd)) {
+        log_firewall_action(argv0, LOG_LEVEL_WARNING, "nftables", "check",
+                          "nf_tables is not usable (kernel support or privileges missing)");
+        os_free(nft_path);
+        return FIREWALL_INVALID_STATE;
+    }
+
+    // The address goes into an nft expression: use the strictly parsed form
+    char canonical_ip[INET6_ADDRSTRLEN];
+    if (!canonicalize_ip(srcip, canonical_ip, sizeof(canonical_ip))) {
+        log_firewall_action(argv0, LOG_LEVEL_WARNING, "nftables", "check",
+                          "Cannot canonicalize source IP");
+        os_free(nft_path);
+        return FIREWALL_EXECUTION_FAILED;
+    }
+
+    char *list_cmd[] = {nft_path, "list", "table", "inet", NFT_TABLE_NAME, NULL};
+    bool table_exists = nft_probe(nft_path, list_cmd);
+
+    if (!table_exists) {
+        if (action != ENABLE_COMMAND) {
+            // Nothing was blocked through nftables: let the next method try
+            log_firewall_action(argv0, LOG_LEVEL_INFO, "nftables", "delete",
+                              "Table inet " NFT_TABLE_NAME " does not exist");
+            os_free(nft_path);
+            return FIREWALL_EXECUTION_FAILED;
+        }
+
+        char *setup_cmd[] = {nft_path, NFT_TABLE_SETUP, NULL};
+        if (execute_command_with_retry(argv0, nft_path, setup_cmd) != OS_SUCCESS) {
+            log_firewall_action(argv0, LOG_LEVEL_WARNING, "nftables", "setup",
+                              "Cannot create table inet " NFT_TABLE_NAME);
+            os_free(nft_path);
+            return FIREWALL_INVALID_STATE;
+        }
+    }
+
+    // Adding a set element is idempotent. Deleting one fails when it is missing, which sends the
+    // chain on to the next method (the IP may have been blocked by another one).
+    char element_cmd[COMMANDSIZE_4096];
+    snprintf(element_cmd, sizeof(element_cmd), "%s element inet %s %s { %s }",
+             (action == ENABLE_COMMAND) ? "add" : "delete",
+             NFT_TABLE_NAME,
+             (ip_version == 4) ? NFT_SET_V4 : NFT_SET_V6,
+             canonical_ip);
+
+    char *exec_cmd[] = {nft_path, element_cmd, NULL};
+    int ret = execute_command_with_retry(argv0, nft_path, exec_cmd);
+    os_free(nft_path);
+
+    return ret == OS_SUCCESS ? FIREWALL_SUCCESS : FIREWALL_EXECUTION_FAILED;
 }
 
 // ============================================================================

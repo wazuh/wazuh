@@ -486,7 +486,7 @@ and a key is forgotten once its last block ended longer ago than the largest val
 
 ### Timeout example
 
-`block-ip`, stateful, `stateful_timeout: 600`, on a Linux host without firewalld:
+`block-ip`, stateful, `stateful_timeout: 600`, on a Linux host without firewalld or nftables:
 
 ```
 T=0s    : enable received; block-ip sends check_keys ["192.168.1.100"]
