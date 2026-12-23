@@ -1081,7 +1081,8 @@ TEST(SystemdUnitsProviderTest, SkipsLoadedTemplateAliasAndNonServiceUnitFiles)
     ASSERT_EQ(unitsJson.size(), 2u);
     EXPECT_EQ(unitsJson[0]["id"],            "cron");
     EXPECT_EQ(unitsJson[0]["active_state"],  "active");
-    EXPECT_EQ(unitsJson[0]["fragment_path"], "loaded-value");
+    // A loaded unit takes the listed path, not its FragmentPath.
+    EXPECT_EQ(unitsJson[0]["fragment_path"], "/nonexistent/lib/cron.service");
     // systemd lists each name once; if one repeats, the first entry is kept.
     EXPECT_EQ(unitsJson[1]["id"],            "packagekit");
     EXPECT_EQ(unitsJson[1]["fragment_path"], etcUnit.string());
@@ -1231,8 +1232,29 @@ TEST(SystemdUnitsProviderTest, ParseUnitFileJoinsContinuedLines)
 
     const auto values = SystemdUnitsProvider::parseUnitFile(input);
 
-    EXPECT_EQ(values.description, "First part  second part");
+    // The continued line keeps its indentation, as systemd 252 reports it.
+    EXPECT_EQ(values.description, "First part    second part");
     EXPECT_EQ(values.user,        "svc");
+}
+
+// Checked against systemd 239, 252 and 257 (systemctl show -p ExecStart): the blanks of a
+// continued line are part of a quoted argument, and an escaped backslash does not continue.
+TEST(SystemdUnitsProviderTest, ParseUnitFileKeepsContinuedLinesInsideQuotes)
+{
+    std::istringstream input
+    {
+        "[Service]\n"
+        "ExecStart=/bin/sh -c 'echo a; \\\n"
+        "    echo b'\n"
+        "User=a\\\\\n"
+        "Description=not joined\n"
+    };
+
+    const auto values = SystemdUnitsProvider::parseUnitFile(input);
+
+    EXPECT_EQ(values.execPath, "/bin/sh");
+    EXPECT_EQ(values.execArgv, (std::vector<std::string> {"/bin/sh", "-c", "echo a;      echo b"}));
+    EXPECT_EQ(values.user, "a\\\\");
 }
 
 TEST(SystemdUnitsProviderTest, ParseUnitFileKeepsPreviousValues)
@@ -1332,6 +1354,63 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple("259.1-1ubuntu1", "toplevel", "prefix"),
         // Unknown version: taken as a current one.
         std::make_tuple("", "toplevel", "prefix")));
+
+// Checked with systemctl show -p ExecStart: systemd 239, 245 and 246 store the path found for a
+// program name, and leave a unit whose program is not found without the command; 247 and later
+// keep the name. "|" is rejected before 258.
+class SystemdExecStartVersionTest : public ::testing::TestWithParam<std::tuple<std::string, std::string, std::string>>
+{
+};
+
+TEST_P(SystemdExecStartVersionTest, ReadsExecStartAsThatVersionLoadsIt)
+{
+    const auto& [version, execStart, expectedPath] = GetParam();
+    TempDir dir;
+    const auto unitPath = dir.path() / "app.service";
+    std::ofstream(unitPath) << "[Service]\nExecStart=" << execStart << "\n";
+
+    auto mockDbusWrapper = std::make_shared<MockDBusWrapper>();
+    SetUpUnitFilesMock(mockDbusWrapper, {}, {{unitPath.string(), "static"}}, UnitFilesOutcome::Reply, version);
+
+    SystemdUnitsProvider provider(mockDbusWrapper, TestSettings({dir.path().string()}));
+    const auto unitsJson = provider.collect();
+
+    ASSERT_EQ(unitsJson.size(), 1u);
+    EXPECT_EQ(unitsJson[0]["exec_path"], expectedPath);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SystemdUnitsProviderTest,
+    SystemdExecStartVersionTest,
+    ::testing::Values(
+        std::make_tuple("239", "t41804-no-such-program x", ""),
+        std::make_tuple("246", "t41804-no-such-program x", ""),
+        std::make_tuple("247", "t41804-no-such-program x", "t41804-no-such-program"),
+        std::make_tuple("257", "|/bin/true", ""),
+        std::make_tuple("258", "|/bin/true", "/bin/true"),
+        // Unknown version: taken as a current one.
+        std::make_tuple("", "t41804-no-such-program x", "t41804-no-such-program"),
+        std::make_tuple("", "|/bin/true", "/bin/true")));
+
+TEST(SystemdUnitsProviderTest, OldSystemdResolvesAProgramNameInItsPath)
+{
+    TempDir dir;
+    const auto unitPath = dir.path() / "app.service";
+    std::ofstream(unitPath) << "[Service]\nExecStart=sh -c true\n";
+
+    auto mockDbusWrapper = std::make_shared<MockDBusWrapper>();
+    SetUpUnitFilesMock(mockDbusWrapper, {}, {{unitPath.string(), "static"}}, UnitFilesOutcome::Reply, "239");
+
+    SystemdUnitsProvider provider(mockDbusWrapper, TestSettings({dir.path().string()}));
+    const auto unitsJson = provider.collect();
+
+    ASSERT_EQ(unitsJson.size(), 1u);
+    const auto path = unitsJson[0]["exec_path"].get<std::string>();
+    EXPECT_TRUE(path == "/usr/bin/sh" || path == "/bin/sh" || path == "/usr/sbin/sh" ||
+                path == "/usr/local/bin/sh" || path == "/usr/local/sbin/sh" || path == "/sbin/sh") << path;
+    ASSERT_FALSE(unitsJson[0]["exec_args"].empty());
+    EXPECT_EQ(unitsJson[0]["exec_args"][0], path);
+}
 
 TEST(SystemdUnitsProviderTest, DoesNotBlockOnFifoUnitFile)
 {
@@ -1965,6 +2044,84 @@ TEST(SystemdUnitsProviderTest, LoadedStoppedAndUnloadedUnitGiveSameRow)
     EXPECT_EQ(loadedRows[0], unloadedRows[0]);
 }
 
+// Where FragmentPath is not the listed path (systemd 239 reports the target of a linked unit
+// and /dev/null for a masked one; every version reports the target of a link with the unit's
+// name inside the unit directories), the row keeps the listed path loaded or not.
+TEST(SystemdUnitsProviderTest, LinkedAndMaskedUnitsGiveSameRowLoadedOrNot)
+{
+    TempDir dir;
+    std::filesystem::create_directories(dir.path() / "etc");
+    std::filesystem::create_directories(dir.path() / "lib");
+    std::filesystem::create_directories(dir.path() / "opt");
+
+    const auto external = dir.path() / "opt" / "linked.service";
+    std::ofstream(external) << "[Unit]\nDescription=Linked\n[Service]\nExecStart=/bin/true\n";
+    const auto linkedPath = dir.path() / "etc" / "linked.service";
+    std::filesystem::create_symlink(external, linkedPath);
+
+    const auto vendor = dir.path() / "lib" / "same.service";
+    std::ofstream(vendor) << "[Unit]\nDescription=Same\n[Service]\nExecStart=/bin/true\n";
+    const auto samePath = dir.path() / "etc" / "same.service";
+    std::filesystem::create_symlink(vendor, samePath);
+
+    const auto maskedPath = dir.path() / "etc" / "masked.service";
+    std::filesystem::create_symlink("/dev/null", maskedPath);
+
+    struct Case
+    {
+        std::string name;
+        std::string fragmentPath;
+        std::string listedPath;
+        std::string state;
+        std::string description;
+        std::string execPath;
+    };
+
+    const std::vector<Case> cases
+    {
+        {"linked.service", external.string(), linkedPath.string(), "linked", "Linked", "/bin/true"},
+        {"same.service", vendor.string(), samePath.string(), "static", "Same", "/bin/true"},
+        {"masked.service", "/dev/null", maskedPath.string(), "masked", "masked.service", ""}
+    };
+
+    for (const auto& unitCase : cases)
+    {
+        LoadedUnit loaded {unitCase.name};
+        loaded.description = unitCase.description;
+        loaded.loadState = unitCase.state == "masked" ? "masked" : "loaded";
+        loaded.activeState = "inactive";
+        loaded.subState = "dead";
+        loaded.fragmentPath = unitCase.fragmentPath;
+        loaded.sourcePath = "";
+        loaded.user = "";
+        loaded.unitFileState = unitCase.state;
+        loaded.execPath = unitCase.execPath;
+
+        if (!unitCase.execPath.empty())
+        {
+            loaded.execArgv = {unitCase.execPath};
+        }
+
+        const std::vector<UnitFileEntry> files {{unitCase.listedPath, unitCase.state}};
+
+        auto loadedMock = std::make_shared<MockDBusWrapper>();
+        SetUpUnitFilesMock(loadedMock, {loaded}, files);
+        auto loadedRows = SystemdUnitsProvider(loadedMock, TestSettings({(dir.path() / "etc").string(), (dir.path() / "lib").string()})).collect();
+
+        auto unloadedMock = std::make_shared<MockDBusWrapper>();
+        SetUpUnitFilesMock(unloadedMock, {}, files);
+        auto unloadedRows = SystemdUnitsProvider(unloadedMock, TestSettings({(dir.path() / "etc").string(), (dir.path() / "lib").string()})).collect();
+
+        ASSERT_EQ(loadedRows.size(), 1u) << unitCase.name;
+        ASSERT_EQ(unloadedRows.size(), 1u) << unitCase.name;
+        EXPECT_EQ(loadedRows[0]["fragment_path"], unitCase.listedPath) << unitCase.name;
+
+        loadedRows[0].erase("load_state");
+        unloadedRows[0].erase("load_state");
+        EXPECT_EQ(loadedRows[0], unloadedRows[0]) << unitCase.name;
+    }
+}
+
 // A service still running after its unit file was removed is loaded, not-found, with an empty
 // FragmentPath. It stays in the inventory, read from D-Bus, though no unit file lists it.
 TEST(SystemdUnitsProviderTest, RunningUnitWithoutUnitFileIsStillReported)
@@ -2011,6 +2168,47 @@ TEST(SystemdUnitsProviderTest, ParseExecStartStripsPrefixes)
         EXPECT_EQ(path, expectedPath) << value;
         EXPECT_EQ(argv, expectedArgv) << value;
     }
+}
+
+TEST(SystemdUnitsProviderTest, ParseExecStartFollowsTheRulesOfTheRunningSystemd)
+{
+    std::string path;
+    std::vector<std::string> argv;
+
+    // Before systemd 258 "|" is not a prefix, and "|/usr/bin/a" is not a valid program.
+    ExecStartRules noShell;
+    noShell.shellPrefix = false;
+    EXPECT_FALSE(SystemdUnitsProvider::parseExecStart("|/usr/bin/a", path, argv, {}, noShell));
+
+    // Before 247 a program name is resolved, argv[0] included unless "@" sets it.
+    std::vector<std::string> looked;
+    ExecStartRules resolving;
+    resolving.resolveName = [&looked](std::string & name)
+    {
+        looked.push_back(name);
+
+        if (name != "sleep")
+        {
+            return false;
+        }
+
+        name = "/usr/bin/sleep";
+        return true;
+    };
+
+    ASSERT_TRUE(SystemdUnitsProvider::parseExecStart("sleep infinity", path, argv, {}, resolving));
+    EXPECT_EQ(path, "/usr/bin/sleep");
+    EXPECT_EQ(argv, (std::vector<std::string> {"/usr/bin/sleep", "infinity"}));
+
+    ASSERT_TRUE(SystemdUnitsProvider::parseExecStart("@sleep nap infinity", path, argv, {}, resolving));
+    EXPECT_EQ(path, "/usr/bin/sleep");
+    EXPECT_EQ(argv, (std::vector<std::string> {"nap", "infinity"}));
+
+    EXPECT_FALSE(SystemdUnitsProvider::parseExecStart("missing x", path, argv, {}, resolving));
+
+    // An absolute path is not looked up.
+    ASSERT_TRUE(SystemdUnitsProvider::parseExecStart("/bin/true", path, argv, {}, resolving));
+    EXPECT_EQ(looked, (std::vector<std::string> {"sleep", "sleep", "missing"}));
 }
 
 TEST(SystemdUnitsProviderTest, ParseExecStartUnquotesAndUnescapes)

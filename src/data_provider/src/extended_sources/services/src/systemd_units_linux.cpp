@@ -26,6 +26,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
 #include "dbus_wrapper.hpp"
 #include "systemd_units_linux.hpp"
 #include "stringHelper.h"
@@ -362,7 +363,8 @@ namespace
     void parseUnitLine(const std::string& line,
                        std::string& section,
                        UnitFileValues& values,
-                       const std::function<bool(std::string&)>& expand)
+                       const std::function<bool(std::string&)>& expand,
+                       const ExecStartRules& rules)
     {
         if (line.empty())
         {
@@ -412,7 +414,7 @@ namespace
             }
             else if (values.execPath.empty())
             {
-                SystemdUnitsProvider::parseExecStart(value, values.execPath, values.execArgv, expand);
+                SystemdUnitsProvider::parseExecStart(value, values.execPath, values.execArgv, expand, rules);
             }
 
             return;
@@ -448,10 +450,52 @@ namespace
     constexpr unsigned int DYNAMIC_USER_VERSION {232};
     constexpr unsigned int UNKNOWN_SPECIFIER_REJECTED_VERSION {236};
 
+    // ExecStart: a program name without a path is kept as written, and looked up when the
+    // command runs, from 247 (checked on 246 and 247); "|" runs it through a shell from 258.
+    constexpr unsigned int EXEC_NAME_KEPT_VERSION {247};
+    constexpr unsigned int EXEC_SHELL_PREFIX_VERSION {258};
+
     // An unknown version (0) is taken as a current one.
     bool supportedSince(unsigned int systemdVersion, unsigned int since)
     {
         return systemdVersion == 0 || systemdVersion >= since;
+    }
+
+    // Before 247 systemd looks a program name up in its built-in $PATH when it loads the unit,
+    // and stores the path found; a unit whose program is not found is left without the command.
+    bool findInSystemdPath(std::string& name)
+    {
+        static const std::vector<std::string> DIRECTORIES
+        {
+            "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"
+        };
+
+        for (const auto& directory : DIRECTORIES)
+        {
+            const auto candidate = directory + "/" + name;
+            std::error_code ec;
+
+            if (std::filesystem::is_regular_file(candidate, ec) && ::access(candidate.c_str(), X_OK) == 0)
+            {
+                name = candidate;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    ExecStartRules execStartRules(unsigned int systemdVersion)
+    {
+        ExecStartRules rules;
+        rules.shellPrefix = supportedSince(systemdVersion, EXEC_SHELL_PREFIX_VERSION);
+
+        if (!supportedSince(systemdVersion, EXEC_NAME_KEPT_VERSION))
+        {
+            rules.resolveName = findInSystemdPath;
+        }
+
+        return rules;
     }
 
     SystemdUnitsSettings defaultSettings()
@@ -1111,15 +1155,16 @@ namespace
             return expandSpecifiers(value, unitName, fragmentPath, systemdVersion, facts);
         };
 
+        const auto rules = execStartRules(systemdVersion);
         std::istringstream fragment {content};
-        values = SystemdUnitsProvider::parseUnitFile(fragment, std::move(values), expand);
+        values = SystemdUnitsProvider::parseUnitFile(fragment, std::move(values), expand, rules);
 
         for (const auto& dropInPath : dropInFiles(dropInDirectories))
         {
             if (readRegularFile(dropInPath, content) == ReadResult::Read)
             {
                 std::istringstream dropIn {content};
-                values = SystemdUnitsProvider::parseUnitFile(dropIn, std::move(values), expand);
+                values = SystemdUnitsProvider::parseUnitFile(dropIn, std::move(values), expand, rules);
             }
         }
 
@@ -1187,7 +1232,8 @@ namespace
 
 UnitFileValues SystemdUnitsProvider::parseUnitFile(std::istream& input,
                                                    UnitFileValues values,
-                                                   const std::function<bool(std::string&)>& expand)
+                                                   const std::function<bool(std::string&)>& expand,
+                                                   const ExecStartRules& rules)
 {
     std::string section;
     std::string rawLine;
@@ -1196,31 +1242,46 @@ UnitFileValues SystemdUnitsProvider::parseUnitFile(std::istream& input,
 
     while (std::getline(input, rawLine))
     {
-        auto part = trim(rawLine);
+        if (!rawLine.empty() && rawLine.back() == '\r')
+        {
+            rawLine.pop_back();
+        }
 
         // Comments are ignored, also between continued lines.
-        if (!part.empty() && (part[0] == '#' || part[0] == ';'))
+        const auto first = rawLine.find_first_not_of(" \t");
+
+        if (first != std::string::npos && (rawLine[first] == '#' || rawLine[first] == ';'))
         {
             continue;
         }
 
-        // A trailing backslash joins the next line, the backslash becoming a space.
-        if (!part.empty() && part.back() == '\\')
+        // As systemd joins them: lines are kept as written, so a continued line keeps its
+        // indentation (it matters inside a quoted argument), and only an unescaped trailing
+        // backslash, which becomes a space, joins the next line.
+        size_t backslashes {0};
+
+        while (backslashes < rawLine.size() && rawLine[rawLine.size() - 1 - backslashes] == '\\')
         {
-            part.back() = ' ';
-            pending += part;
+            ++backslashes;
+        }
+
+        pending += rawLine;
+
+        if (backslashes % 2 == 1)
+        {
+            pending.back() = ' ';
             continued = true;
             continue;
         }
 
-        parseUnitLine(continued ? pending + part : part, section, values, expand);
+        parseUnitLine(trim(pending), section, values, expand, rules);
         pending.clear();
         continued = false;
     }
 
     if (continued)
     {
-        parseUnitLine(pending, section, values, expand);
+        parseUnitLine(trim(pending), section, values, expand, rules);
     }
 
     return values;
@@ -1229,7 +1290,8 @@ UnitFileValues SystemdUnitsProvider::parseUnitFile(std::istream& input,
 bool SystemdUnitsProvider::parseExecStart(const std::string& value,
                                           std::string& path,
                                           std::vector<std::string>& argv,
-                                          const std::function<bool(std::string&)>& expand)
+                                          const std::function<bool(std::string&)>& expand,
+                                          const ExecStartRules& rules)
 {
     const auto words = splitExecWords(value);
 
@@ -1285,7 +1347,7 @@ bool SystemdUnitsProvider::parseExecStart(const std::string& value,
         {
             ++noSetuid;
         }
-        else if (c == '|' && !viaShell)
+        else if (c == '|' && !viaShell && rules.shellPrefix)
         {
             viaShell = true;
         }
@@ -1300,6 +1362,11 @@ bool SystemdUnitsProvider::parseExecStart(const std::string& value,
     // An absolute path, or a file name searched for by systemd; not a directory.
     if ((expand && !expand(executable)) || executable.empty() || executable.back() == '/' ||
             (executable.front() != '/' && executable.find('/') != std::string::npos))
+    {
+        return false;
+    }
+
+    if (executable.front() != '/' && rules.resolveName && !rules.resolveName(executable))
     {
         return false;
     }
@@ -1709,6 +1776,32 @@ bool SystemdUnitsProvider::appendUnloadedUnitFiles(DBusConnection* conn,
 
     m_dbusWrapper->message_unref(reply);
     m_dbusWrapper->error_free(&err);
+
+    // A loaded unit takes the path listed for its file (or its template's), as an unloaded one
+    // does: FragmentPath is the link target for a link with the unit's name inside the unit
+    // directories, and on older systemd for a linked or masked unit too.
+    std::unordered_map<std::string, std::string> listedPaths;
+
+    for (const auto& [path, state] : entries)
+    {
+        listedPaths.emplace(std::filesystem::path(path).filename().string(), path);
+    }
+
+    for (auto& unit : output)
+    {
+        const auto name = unit.id + SERVICE_SUFFIX;
+        auto listed = listedPaths.find(name);
+
+        if (listed == listedPaths.end() && !unitInstance(name).empty())
+        {
+            listed = listedPaths.find(unitPrefix(name) + "@" + SERVICE_SUFFIX);
+        }
+
+        if (listed != listedPaths.end())
+        {
+            unit.fragmentPath = listed->second;
+        }
+    }
 
     // Aliases by the unit they point to; systemd also reads drop-ins under an alias's name.
     std::map<std::string, std::vector<std::string>> aliasesByTarget;
