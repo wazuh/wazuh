@@ -2825,15 +2825,19 @@ TEST(ImportCrl, SameSerialsInALaterIssueReplace)
     SKIP_UNLESS_ROOT();
 
     // The same serials as the stored CRL: a higher number, or the same number with a later
-    // thisUpdate, replaces it; the same number and thisUpdate in other bytes does not.
+    // thisUpdate, replaces it; the same number with the same or an earlier thisUpdate, in other
+    // bytes, does not.
     enum class Incoming
     {
         higherNumber,
         sameNumberLaterThisUpdate,
-        sameNumberSameThisUpdate
+        sameNumberSameThisUpdate,
+        sameNumberEarlierThisUpdate
     };
-    for (const Incoming incoming :
-         {Incoming::higherNumber, Incoming::sameNumberLaterThisUpdate, Incoming::sameNumberSameThisUpdate})
+    for (const Incoming incoming : {Incoming::higherNumber,
+                                    Incoming::sameNumberLaterThisUpdate,
+                                    Incoming::sameNumberSameThisUpdate,
+                                    Incoming::sameNumberEarlierThisUpdate})
     {
         CrlFixture fx;
         TestClock clock = clockAtNow();
@@ -2851,6 +2855,7 @@ TEST(ImportCrl, SameSerialsInALaterIssueReplace)
             case Incoming::higherNumber: shape.number = "60"; break;
             case Incoming::sameNumberLaterThisUpdate: shape.lastUpdate = localShape.lastUpdate + 60; break;
             case Incoming::sameNumberSameThisUpdate: break;
+            case Incoming::sameNumberEarlierThisUpdate: shape.lastUpdate = localShape.lastUpdate - 60; break;
         }
         const auto reissued = buildCrl(shape);
         ASSERT_NE(pemOfCrl(reissued.get()), pemOfCrl(local.get())) << label;
@@ -2858,7 +2863,7 @@ TEST(ImportCrl, SameSerialsInALaterIssueReplace)
         const auto run = importCrl(fx, clock, pemOfCrl(reissued.get()));
 
         EXPECT_EQ(run.exitCode, 0) << label << ": " << run.err;
-        if (incoming == Incoming::sameNumberSameThisUpdate)
+        if (incoming == Incoming::sameNumberSameThisUpdate || incoming == Incoming::sameNumberEarlierThisUpdate)
         {
             EXPECT_EQ(lastLineOf(run.out), kUpToDateLine) << label << ": " << run.out;
             EXPECT_TRUE(stateOf(fx.crlPath) == before) << label;

@@ -63,7 +63,9 @@ namespace manager_certs
             {
                 return theirs > mine;
             }
-            return ASN1_TIME_compare(X509_CRL_get0_lastUpdate(local), X509_CRL_get0_lastUpdate(incoming)) < 0;
+            // -1 and nothing else: ASN1_TIME_compare() answers -2 for a time it cannot read, and
+            // that is not "later".
+            return ASN1_TIME_compare(X509_CRL_get0_lastUpdate(local), X509_CRL_get0_lastUpdate(incoming)) == -1;
         }
     } // namespace
 
