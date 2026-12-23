@@ -185,8 +185,10 @@ before it replaces `agent.conf`, and refuses an invalid one with error `1113` (n
 API can parse or does not finish within the API's `intervals.request_timeout` less one second (it is then
 killed), without touching the file. A document type declaration (`<!DOCTYPE …>`, and with it any
 entity definition) is not allowed in the body: it is refused with `1113` too, as `not well-formed (invalid
-token)`, and the line and column in that message count from the API's own wrapper around the body, not
-from the body itself. The `1114` detail is the reason `verify-agent-conf` gives
+token)`. The line and column of a `1113` syntax error are those of the body as sent, counted the way the
+XML parser counts them (line from 1, column from 0): an escape such as `\<` or `&lt;` earlier on the line and a dropped
+XML declaration do not shift them, and a body that ends before its elements are closed is reported at the end of its
+last line. The `1114` detail is the reason `verify-agent-conf` gives
 (for an unknown section, `Invalid element in the configuration: '<section>'.`) and names the file as
 `<GROUP_NAME>/agent.conf`. A leading XML declaration (`<?xml version="1.0"?>`) in the body is accepted and
 dropped, so the file written has none. On disk it is the other way round: `verify-agent-conf` refuses an `agent.conf` that starts with an XML

@@ -11,8 +11,9 @@ metadata:
       non-contiguous ones included).
     - The networks are tested in order and the check is true as soon as the target is inside one of them.
     - Only IPv4 targets are supported: an IPv6 address gives false.
-    - The address parser is lenient: leading whitespace and leading zeros (read as decimal) are accepted,
-      trailing characters are not.
+    - The target, each network address and a dotted-decimal mask must be strict dotted quads: four decimal
+      octets from 0 to 255, with no leading zeros, no sign and no whitespace. Anything else is not an IPv4
+      address.
 
     Build errors:
     - No argument is given, or more than 150.
@@ -22,7 +23,7 @@ metadata:
       wildcard and the like); date, binary, numeric and object fields are rejected.
 
     Notes:
-    - `is_ipv4` uses a strict parser, so this helper can accept strings that `is_ipv4` rejects.
+    - The target is validated with the same parser as `is_ipv4`.
     - `is_public_ip` is the fixed-range check that also handles IPv6.
   group: network
   fails_when:
@@ -85,6 +86,26 @@ test:
     target_field: 2001:db8::1
     should_pass: false
     description: An IPv6 address never matches.
+  - arguments:
+      cidr: 10.0.0.0/8
+    target_field: 4294967306.0.0.1
+    should_pass: false
+    description: An octet above 255 does not wrap into the network.
+  - arguments:
+      cidr: 10.0.0.0/8
+    target_field: +10.1.2.3
+    should_pass: false
+    description: A signed octet is not an IPv4 address.
+  - arguments:
+      cidr: 10.0.0.0/8
+    target_field: 010.1.2.3
+    should_pass: false
+    description: Leading zeros are not accepted.
+  - arguments:
+      cidr: 10.0.0.0/8
+    target_field: " 10.1.2.3"
+    should_pass: false
+    description: Leading whitespace is not accepted.
   - arguments:
       cidr: 192.168.0.0/16
     target_field: 3232235781
