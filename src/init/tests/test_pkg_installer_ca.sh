@@ -353,6 +353,19 @@ check "unset, marker but no anchor: the no-anchor line does not promise an unver
 check "unset, marker but no anchor: the no-anchor line says the agent would refuse to start" "1" \
       "$(log_count unset_marker "No trust anchor is present at ./etc/certs/root-ca.pem; ./etc/certs/.anchor-committed shows this agent held one, so with no <ssl><verification_mode> the upgraded agent refuses to start instead of running unverified")"
 
+# A <certificate_authorities> makes the unset mode 'certificate', so the agent starts and the line
+# says nothing about refusing.
+with_marker_and_ca() {
+    with_marker "$1"
+    cp "${WORK}/ca.pem" "$1/etc/configured-ca.pem"
+}
+CASE_SETUP=with_marker_and_ca run_case unset_marker_ca \
+    "$(ssl_conf '      <certificate_authorities>etc/configured-ca.pem</certificate_authorities>')" yes 5.0.0 no
+check "unset with a CA, marker but no anchor: the no-anchor line does not say the agent refuses to start" "0" \
+      "$(log_count unset_marker_ca "refuses to start")"
+check "unset with a CA, marker but no anchor: the no-anchor line is the usual one" "1" \
+      "$(log_count unset_marker_ca "No trust anchor is present at ./etc/certs/root-ca.pem; the upgraded agent will run unverified unless")"
+
 CASE_SETUP=with_marker run_case unset_marker_anchor "${LEGACY_CONF}" yes 5.0.0 yes
 check "unset, marker and anchor: no abort" "0" "$(log_count unset_marker_anchor "Upgrade failed. <ssl>")"
 check "unset, anchor: the system trust store is not probed" "0" \

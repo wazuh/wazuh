@@ -417,17 +417,17 @@ probe_server_verified() {
         fi
         return ${VERDICT}
     elif command -v wget > /dev/null 2>&1; then
-        WGET_ERR=$(wget -q --timeout=${PROBE_TIMEOUT} --tries=1 -O /dev/null "https://${PROBE_HOST}:${2}${PROBE_PATH}" 2>&1)
-        RC=$?
-        # BusyBox's wget exits 1 on any failure and says why only on stderr, even with -q. Built
-        # with its own TLS it checks no certificate at all, and still exits 0.
-        case "${WGET_ERR}" in
-            *"validation not implemented"*)
-                echo "$(date +"%Y/%m/%d %H:%M:%S") - This host's wget (BusyBox) does not validate certificates, so the manager's certificate could not be checked against the system trust store." >> ./logs/upgrade.log
+        # BusyBox's wget cannot be relied on: built with its own TLS, or with the openssl s_client
+        # helper of 1.30 and 1.31, it validates no certificate and still exits 0, and the other
+        # builds exit 1 on any failure.
+        case "$(wget --help 2>&1)" in
+            *BusyBox*)
+                echo "$(date +"%Y/%m/%d %H:%M:%S") - This host's wget is BusyBox's, which does not reliably validate certificates, so the manager's certificate could not be checked against the system trust store." >> ./logs/upgrade.log
                 return 2
                 ;;
-            *verif*fail*) return 1 ;;
         esac
+        wget -q --timeout=${PROBE_TIMEOUT} --tries=1 -O /dev/null "https://${PROBE_HOST}:${2}${PROBE_PATH}"
+        RC=$?
         # 8 is an HTTP error status, after a verified handshake; 5 a failed verification.
         case ${RC} in
             0|8) return 0 ;;
@@ -473,13 +473,24 @@ running_agentd_pid_file() {
 }
 
 # Whether the running wazuh-agentd runs the <ssl> that ossec.conf holds now. It reads <ssl> only
-# when it starts ('wazuh-control reload' does not restart it) and writes its pid file after that,
-# so an ossec.conf newer than the pid file was edited after the agent read it. 0 yes, 1 ossec.conf
-# changed since, 2 no running wazuh-agentd.
+# when it starts ('wazuh-control reload' does not restart it) and writes its pid file after that.
+# The file's ctime moves with every write, copy, rename or restore, and unlike its mtime cannot be
+# set back, so a ctime newer than the pid file means ossec.conf changed after the agent read it.
+# 0 yes, 1 ossec.conf changed since, 2 no running wazuh-agentd, 3 the times could not be compared.
 agentd_runs_current_ssl() {
     AGENTD_PID_FILE=$(running_agentd_pid_file)
     [ -n "${AGENTD_PID_FILE}" ] || return 2
-    [ ./etc/ossec.conf -nt "${AGENTD_PID_FILE}" ] && return 1
+    if CONF_CHANGED=$(find ./etc/ossec.conf -cnewer "${AGENTD_PID_FILE}" 2>/dev/null); then
+        [ -n "${CONF_CHANGED}" ] && return 1
+        return 0
+    fi
+    # BusyBox's find has no -cnewer; its stat gives both times, in seconds.
+    CONF_CTIME=$(stat -c %Z ./etc/ossec.conf 2>/dev/null)
+    PID_MTIME=$(stat -c %Y "${AGENTD_PID_FILE}" 2>/dev/null)
+    case "${CONF_CTIME}:${PID_MTIME}" in
+        :*|*:|*[!0-9:]*) return 3 ;;
+    esac
+    [ "${CONF_CTIME}" -gt "${PID_MTIME}" ] && return 1
     return 0
 }
 
@@ -978,7 +989,7 @@ else
         NO_ANCHOR_ADVICE="To enable verification, mint a token on the master (${CA_TOKEN_CMD} --no-credential), then stop the agent, run ./bin/wazuh-agent-auth --token-file <file> --certs-only and start the agent."
     fi
     NO_ANCHOR_OUTCOME="the upgraded agent will run unverified unless <ssl><verification_mode> and <certificate_authorities> are configured explicitly"
-    if [ -f "${ANCHOR_MARKER_FILE}" ]; then
+    if [ -f "${ANCHOR_MARKER_FILE}" ] && [ -z "${SSL_VERIFICATION_MODE}" ]; then
         NO_ANCHOR_OUTCOME="${ANCHOR_MARKER_FILE} shows this agent held one, so with no <ssl><verification_mode> the upgraded agent refuses to start instead of running unverified"
     fi
     echo "$(date +"%Y/%m/%d %H:%M:%S") - No trust anchor is present at ${DEFAULT_CA_FILE}; ${NO_ANCHOR_OUTCOME}. ${NO_ANCHOR_ADVICE}" >> ./logs/upgrade.log
@@ -998,7 +1009,7 @@ if [ -z "${SSL_VERIFICATION_MODE}" ]; then
         abort_upgrade "2"
     else
         SSL_VERIFICATION_MODE="none"
-        echo "$(date +"%Y/%m/%d %H:%M:%S") - <ssl><verification_mode> is unset and no trust anchor is present, so the upgraded agent resolves to 'none' and runs unverified, as the running agent does; proceeding. ${CA_HINT_REF}" >> ./logs/upgrade.log
+        echo "$(date +"%Y/%m/%d %H:%M:%S") - <ssl><verification_mode> is unset and no trust anchor is present, so the upgraded agent resolves to 'none' and runs unverified; proceeding. ${CA_HINT_REF}" >> ./logs/upgrade.log
     fi
 fi
 
@@ -1050,7 +1061,8 @@ case "${SSL_VERIFICATION_MODE}" in
                 case $? in
                     0) AGENTD_SSL_STATE="" ;;
                     1) AGENTD_SSL_STATE="ossec.conf changed after the running wazuh-agentd started, so the upgraded agent may not verify the manager as the running one does" ;;
-                    *) AGENTD_SSL_STATE="no running wazuh-agentd was found to show that this <ssl> already connects" ;;
+                    2) AGENTD_SSL_STATE="no running wazuh-agentd was found to show that this <ssl> already connects" ;;
+                    *) AGENTD_SSL_STATE="the installer could not tell whether ossec.conf changed after the running wazuh-agentd started" ;;
                 esac
                 if [ -z "${AGENTD_SSL_STATE}" ]; then
                     echo "$(date +"%Y/%m/%d %H:%M:%S") - <ssl><verification_mode> is explicitly 'system' and the system trust store ${SYSTEM_STORE_STATE} from this host, and no trust anchor is present at ${DEFAULT_CA_FILE}. The running agent started after ossec.conf last changed, and the upgrade changes neither <ssl> nor the OS trust store, so the upgraded agent verifies the manager as the running agent does; proceeding." >> ./logs/upgrade.log
