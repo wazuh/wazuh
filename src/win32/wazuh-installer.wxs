@@ -124,6 +124,8 @@
         <CustomAction Id="CustomAction_InstallerScripts" BinaryKey="WazuhInstallerCA" DllEntry="InstallerConfig" Return="check" Execute="commit" Impersonate="no" HideTarget="yes"/>
         <CustomAction Id="SetWazuhPermissions" BinaryKey="WazuhInstallerCA" DllEntry="SetWazuhPermissions" Return="check" Execute="commit" Impersonate="no"/>
 
+        <CustomAction Id="RejectDriveRoot" Error="The Wazuh agent cannot be installed in the root of a drive ([APPLICATIONFOLDER]). Please choose a folder." />
+
         <!-- Explicitely stopping and deleting the OSSEC service to install new Wazuh service -->
         <CustomAction Id="StopOssecService" Directory="APPLICATIONFOLDER" ExeCommand="NET STOP OssecSvc" Execute="deferred" Impersonate="no" Return="ignore" />
         <CustomAction Id="DeleteOssecService" Directory="APPLICATIONFOLDER" ExeCommand="SC DELETE OssecSvc" Execute="deferred" Impersonate="no" Return="ignore" />
@@ -146,6 +148,9 @@
         </InstallUISequence>
         <InstallExecuteSequence>
             <Custom Action="CheckPendingConflict" Before="LaunchConditions">NOT Installed</Custom>
+
+            <!-- Upgrades keep the folder they already use. -->
+            <Custom Action="RejectDriveRoot" After="CostFinalize"><![CDATA[(NOT Installed) AND (NOT WIX_UPGRADE_DETECTED) AND (APPLICATIONFOLDER >> ":\")]]></Custom>
 
             <!-- Set OS VERSION -->
             <Custom Action="SetOSVersion0" Before="SetCustomActionDataValue">( VersionNT = 501 OR VersionNT64 = 501 )</Custom>
@@ -210,6 +215,12 @@
                 <Directory Id="APPLICATIONFOLDER" Name="ossec-agent">
                     <Component Id="REGISTRY_INSTALL_DIR" Guid="63E18998-4DBB-4C34-A1AD-09AA809A1C15" KeyPath="yes">
                         <RegistryValue Root="HKLM" Key="SOFTWARE\[Manufacturer]\[ProductName]" Id="WazuhInstallDirProperty" Name="WazuhInstallDir" Type="string" Value="[APPLICATIONFOLDER]" />
+                        <!-- Same ACL as INSTALLER_FOLDER_SDDL. Never on a drive root: it would change the whole drive. -->
+                        <CreateFolder>
+                            <PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;AU)">
+                                <Condition><![CDATA[NOT (APPLICATIONFOLDER >> ":\")]]></Condition>
+                            </PermissionEx>
+                        </CreateFolder>
                     </Component>
                     <Component Id="AGENT_AUTH.EXE" DiskId="1" Guid="F99FEE7C-A021-4D43-9119-98A8D72EAB65">
                         <File Id="AGENT_AUTH.EXE" Name="agent-auth.exe" Source="agent-auth.exe" />
@@ -242,9 +253,7 @@
                         <File Id="LOCAL_INTERNAL_OPTIONS.CONF" Name="local_internal_options.conf" Source="default-local_internal_options.conf" KeyPath="yes" />
                     </Component>
                     <Component Id="OSSEC.CONF" DiskId="1" Guid="26C3265E-EFC8-488D-8D19-397A0C44C071" NeverOverwrite="yes" Permanent="yes">
-                        <File Id="OSSEC.CONF" Name="ossec.conf" Source="default-ossec.conf" KeyPath="yes">
-                            <util:PermissionEx User="Everyone" GenericRead="yes" GenericWrite="yes" />
-                        </File>
+                        <File Id="OSSEC.CONF" Name="ossec.conf" Source="default-ossec.conf" KeyPath="yes" />
                     </Component>
                     <Component Id="INTERNAL_OPTIONS.CONF" DiskId="1" Guid="D2F2A5B9-1A98-4BB8-8AC4-D948CA97DD0E">
                         <File Id="INTERNAL_OPTIONS.CONF" Name="internal_options.conf" Source="internal_options.conf"/>
