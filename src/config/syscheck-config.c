@@ -659,11 +659,10 @@ int read_reg(syscheck_config *syscheck, const char *entries, char **attributes, 
             continue;
         }
 
-        /* Remove spaces at the end */
-        tmp_entry = entry[i] + strlen(entry[i]) - 1;
-        while(*tmp_entry == ' ') {
-            *tmp_entry = '\0';
-            tmp_entry--;
+        /* Remove spaces at the end, stopping at the start of the entry */
+        size_t len = strlen(entry[i]);
+        while (len > 0 && entry[i][len - 1] == ' ') {
+            entry[i][--len] = '\0';
         }
 
         /* Remove spaces at the beginning */
