@@ -160,6 +160,8 @@ class ControlStream final
         ConfigFetcher m_fetcher;
         WpkFetcher m_wpkFetcher;
         ConfigHashState& m_configHash;
+        /// Hash of a configuration too large to download, skipped while the manager keeps reporting it.
+        std::string m_oversizedConfigHash;
         CaPublicationState& m_caPublication;
         ClusterIdentity& m_cluster;
         AuthGate& m_authGate;

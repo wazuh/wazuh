@@ -98,7 +98,9 @@ RetrySender::Result RetrySender::send(const HttpRequestSpec& spec, Waiter& waite
             break;
         }
 
-        if (!isRetryable(result.outcome) || attempt == maxAttempts)
+        const bool oversized = result.response.sizeLimitExceeded && !base.retryOversizedReply;
+
+        if (!isRetryable(result.outcome) || oversized || attempt == maxAttempts)
         {
             break;
         }

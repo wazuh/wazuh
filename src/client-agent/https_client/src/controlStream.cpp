@@ -615,6 +615,11 @@ void ControlStream::maybeRequestVdRescan(uint64_t offset, Waiter& waiter)
 void ControlStream::maybeDownloadConfig(const std::string& managerHash, const std::string& resourceId,
                                         Waiter& waiter)
 {
+    if (managerHash != m_oversizedConfigHash)
+    {
+        m_oversizedConfigHash.clear(); // Even for a hash that needs no download: a return is a new incident.
+    }
+
     const std::string localHash = m_configHash.get();
 
     if (managerHash.empty() || managerHash == "0" || managerHash == localHash)
@@ -626,21 +631,32 @@ void ControlStream::maybeDownloadConfig(const std::string& managerHash, const st
         return; // Nothing reported, not resolved yet, or already in sync.
     }
 
+    if (managerHash == m_oversizedConfigHash)
+    {
+        LOGFN_DEBUG2(m_logFn, "Manager config %s is too large to download; skipping it.", managerHash.c_str());
+        return;
+    }
+
     LOGFN_DEBUG1(m_logFn, "Manager config hash %s differs from the local one (%s); downloading "
                  "the new configuration (resource '%s').", managerHash.c_str(), localHash.c_str(),
                  resourceId.c_str());
-    auto file = m_fetcher.fetch(managerHash, resourceId, waiter);
+    auto download = m_fetcher.fetch(managerHash, resourceId, waiter);
 
-    if (!file)
+    if (download.failure == ConfigDownloadFailure::TooLarge)
     {
-        return; // Logged by the fetcher; the next notify re-triggers it.
+        m_oversizedConfigHash = managerHash;
+    }
+
+    if (!download.file)
+    {
+        return; // Logged by the fetcher; the next notify re-triggers it unless it was too large.
     }
 
     // Optimistic: the module verified the bytes, so it adopts the hash before
     // delivery. A consumer whose apply fails corrects it via
     // hc_set_config_hash and the next mismatch re-downloads.
     m_configHash.set(managerHash);
-    m_sink.onConfigDownloaded(managerHash, std::move(file));
+    m_sink.onConfigDownloaded(managerHash, std::move(download.file));
 }
 
 /* agent.groups is otherwise a Startup-only fact on the C side (see

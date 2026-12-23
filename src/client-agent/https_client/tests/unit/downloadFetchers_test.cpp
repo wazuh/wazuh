@@ -109,7 +109,7 @@ TEST_F(DownloadFetchersTest, TheConfigDownloadOffersZstd)
 {
     const auto sent = sentBy([this]
     {
-        return m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter);
+        return m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).file;
     });
 
     EXPECT_EQ("/download", sent.target);
@@ -122,7 +122,7 @@ TEST_F(DownloadFetchersTest, TheConfigDownloadIsCappedByItsOwnOption)
 
     const auto sent = sentBy([this]
     {
-        return m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter);
+        return m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).file;
     });
 
     EXPECT_EQ(12345u, sent.maxResponseBytes);
@@ -197,7 +197,7 @@ namespace
             std::shared_ptr<SpoolFile> fetch(const std::string& expectedHash = "0123abcd")
             {
                 m_waiter.script({true});
-                return m_configFetcher.fetch(expectedHash, "cfg-token", m_waiter);
+                return m_configFetcher.fetch(expectedHash, "cfg-token", m_waiter).file;
             }
 
             std::function<HttpResponse(const HttpRequestSpec&)> m_reply;
@@ -282,6 +282,28 @@ TEST_F(ConfigDownloadLogTest, AnUndecodable503StillDefersTheRetryByItsRetryAfter
 
     ASSERT_FALSE(m_waiter.requestedDelays().empty());
     EXPECT_EQ(std::chrono::milliseconds {120000}, m_waiter.requestedDelays().front());
+}
+
+TEST_F(ConfigDownloadLogTest, AnOversizedDownloadIsNotRetriedAndSaysSo)
+{
+    auto oversized = failedAttempt(TransportStatus::OtherError, "(63) Maximum file size exceeded", false);
+    oversized.sizeLimitExceeded = true;
+    answer(oversized);
+
+    EXPECT_EQ(ConfigDownloadFailure::TooLarge, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
+
+    EXPECT_TRUE(m_waiter.requestedDelays().empty()); // No wait: no second attempt.
+    EXPECT_FALSE(loggedAt(DEBUG_LEVEL, "stopped at 1073741824 bytes").empty());
+}
+
+// An error page over the cap says nothing about the size of the configuration.
+TEST_F(ConfigDownloadLogTest, AnOversizedErrorReplyIsNotAnOversizedConfiguration)
+{
+    HttpResponse oversized = notFound();
+    oversized.sizeLimitExceeded = true;
+    answer(oversized);
+
+    EXPECT_EQ(ConfigDownloadFailure::Other, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
 }
 
 // The next notify usually fixes these, so they stay out of the default log level.
