@@ -218,38 +218,42 @@ check "verified, no curl or wget: could not be checked" "2" \
 check "verified, no curl or wget: says so" "1" \
     "$(grep -c 'Neither curl nor wget found, so the manager' "${WORK}/logs/upgrade.log")"
 
-# wget without curl. The stub prints STUB_WGET_ERR on stderr, as BusyBox does even with -q, and
+# wget without curl. The stub answers --help as STUB_WGET_HELP says (BusyBox or GNU) and otherwise
 # exits STUB_WGET_RC.
 mkdir -p "${WORK}/wgetonly"
 ln -sf "$(command -v date)" "${WORK}/wgetonly/date"
 cat > "${WORK}/wgetonly/wget" <<'STUB'
 #!/bin/bash
-[ -n "${STUB_WGET_ERR}" ] && echo "${STUB_WGET_ERR}" >&2
+if [ "$1" = "--help" ]; then
+    echo "${STUB_WGET_HELP:-GNU Wget 1.21.4, a non-interactive network retriever.}"
+    exit 0
+fi
+[ -n "${STUB_WGET_CALLS}" ] && echo "$*" >> "${STUB_WGET_CALLS}"
 exit "${STUB_WGET_RC:-0}"
 STUB
 chmod +x "${WORK}/wgetonly/wget"
-# $1 = exit code, $2 = stderr, $3 = log pattern. Prints the verdict and how many log lines match.
+# $1 = exit code, $2 = --help banner (empty: GNU), $3 = log pattern. Prints the verdict, how many
+# log lines match and how many requests wget was asked for.
 wget_case() {
     : > "${WORK}/logs/upgrade.log"
+    : > "${WORK}/wget_calls"
     local rc
-    rc=$( cd "${WORK}" && PATH="${WORK}/wgetonly" STUB_WGET_RC="$1" STUB_WGET_ERR="$2" "$(command -v bash)" \
-        -c ". ./probe.sh; probe_server_verified 127.0.0.1 1 wazuh-manager; echo \$?" 2>/dev/null )
-    echo "${rc} $(grep -c -e "$3" "${WORK}/logs/upgrade.log")"
+    rc=$( cd "${WORK}" && PATH="${WORK}/wgetonly" STUB_WGET_RC="$1" STUB_WGET_HELP="$2" STUB_WGET_CALLS="${WORK}/wget_calls" \
+        "$(command -v bash)" -c ". ./probe.sh; probe_server_verified 127.0.0.1 1 wazuh-manager; echo \$?" 2>/dev/null )
+    echo "${rc} $(grep -c -e "$3" "${WORK}/logs/upgrade.log") $(wc -l < "${WORK}/wget_calls" | tr -d ' ')"
 }
-BUSYBOX_NOTE='wget: note: TLS certificate validation not implemented'
-check "wget: an answer is verified" "0 0" "$(wget_case 0 '' "${NOT_CHECKED}")"
-check "wget: an HTTP error status (8) is verified" "0 0" "$(wget_case 8 '' "${NOT_CHECKED}")"
-check "wget: a failed verification (5) is not verified" "1 0" "$(wget_case 5 '' "${NOT_CHECKED}")"
-check "wget: no answer (4) could not be checked" "2 1" "$(wget_case 4 '' "HTTPS check failed (wget exit 4), ${NOT_CHECKED}")"
-check "BusyBox wget with its own TLS: an answer that checked no certificate could not be checked" "2 1" \
-    "$(wget_case 0 "${BUSYBOX_NOTE}" "does not validate certificates, ${NOT_CHECKED}")"
-check "BusyBox wget with its own TLS: a refusal could not be checked either" "2 1" \
-    "$(wget_case 1 "${BUSYBOX_NOTE}
-wget: can't connect to remote host (127.0.0.1): Connection refused" "does not validate certificates")"
-check "BusyBox wget over OpenSSL: a certificate that does not verify is not verified" "1 0" \
-    "$(wget_case 1 '40A7:error:0A000086:SSL routines:tls_post_process_server_certificate:certificate verify failed:ssl/statem/statem_clnt.c:2104:' "${NOT_CHECKED}")"
-check "BusyBox wget over OpenSSL: a refusal could not be checked" "2 1" \
-    "$(wget_case 1 "wget: can't connect to remote host (127.0.0.1): Connection refused" "HTTPS check failed (wget exit 1), ${NOT_CHECKED}")"
+check "GNU wget: an answer is verified" "0 0 1" "$(wget_case 0 '' "${NOT_CHECKED}")"
+check "GNU wget: an HTTP error status (8) is verified" "0 0 1" "$(wget_case 8 '' "${NOT_CHECKED}")"
+check "GNU wget: a failed verification (5) is not verified" "1 0 1" "$(wget_case 5 '' "${NOT_CHECKED}")"
+check "GNU wget: no answer (4) could not be checked" "2 1 1" "$(wget_case 4 '' "HTTPS check failed (wget exit 4), ${NOT_CHECKED}")"
+# Built with its own TLS or the s_client helper of 1.30/1.31, BusyBox's wget exits 0 on any
+# certificate, so its answer is never asked for.
+for banner in 'BusyBox v1.31.1 (2020-06-02 02:36:36 UTC) multi-call binary.' 'BusyBox v1.38.0 (2026-05-13 02:21:49 UTC) multi-call binary.'; do
+    check "BusyBox wget (${banner%% (*}) answering 0: could not be checked, without a request" "2 1 0" \
+        "$(wget_case 0 "${banner}" "wget is BusyBox's, which does not reliably validate certificates, ${NOT_CHECKED}")"
+    check "BusyBox wget (${banner%% (*}) answering 1: could not be checked" "2 1 0" \
+        "$(wget_case 1 "${banner}" "wget is BusyBox's")"
+done
 
 NO_CHECK='HTTPS check without'
 check "with CA, macOS: the CA verifies (0 on the retry)" "0 0" \
@@ -312,15 +316,25 @@ mkdir -p "${WORK}/etc" "${WORK}/var/run"
 bash -c 'exec -a "$0" sleep 300' "${WORK}/bin/wazuh-agentd" > /dev/null 2>&1 &
 AGENTD_PID=$!
 # The running agent and its ossec.conf: "current" (default) when the agent started after the
-# file last changed, "stale" when the file changed after, "none" when no wazuh-agentd runs.
+# file last changed, even with an old mtime; "stale" when the file was edited after; "copied" when
+# a copy that keeps an older mtime (cp -p, rsync -a, a restored backup) replaced it after;
+# "none" when no wazuh-agentd runs. Every ossec.conf written here gets a 2020 mtime, so only its
+# ctime tells these apart.
 set_agentd() {
-    rm -f "${WORK}"/var/run/wazuh-agentd-*.pid
-    : > "${WORK}/etc/ossec.conf"
+    rm -f "${WORK}"/var/run/wazuh-agentd-*.pid "${WORK}/etc/ossec.conf"
+    : > "${WORK}/etc/ossec.conf.bak"
+    touch -t 202001010000 "${WORK}/etc/ossec.conf.bak"
     case "$1" in
-        none) return ;;
+        none) cp -p "${WORK}/etc/ossec.conf.bak" "${WORK}/etc/ossec.conf" ;;
         stale) : > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid"
-               touch -t 202001010000 "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid" ;;
-        *) touch -t 202001010000 "${WORK}/etc/ossec.conf"
+               sleep 1
+               cp -p "${WORK}/etc/ossec.conf.bak" "${WORK}/etc/ossec.conf"
+               echo '<ossec_config/>' >> "${WORK}/etc/ossec.conf" ;;
+        copied) : > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid"
+                sleep 1
+                cp -p "${WORK}/etc/ossec.conf.bak" "${WORK}/etc/ossec.conf" ;;
+        *) cp -p "${WORK}/etc/ossec.conf.bak" "${WORK}/etc/ossec.conf"
+           sleep 1
            : > "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid" ;;
     esac
 }
@@ -384,6 +398,37 @@ set_agentd current
 mv "${WORK}/var/run/wazuh-agentd-${AGENTD_PID}.pid" "${WORK}/var/run/wazuh-agentd-$$.pid"
 check "a pid file whose pid is not wazuh-agentd is not the running agent" "2" \
     "$( cd "${WORK}" && bash -c '. ./probe.sh; agentd_runs_current_ssl; echo $?' )"
+# $1 = the running agent, as set_agentd() takes it; $2 = what replaces find and stat: "" (the
+# host's), "busybox" (a find without -cnewer, so stat decides) or "neither" (no stat either).
+# Prints what agentd_runs_current_ssl() returns.
+runs_current_ssl() {
+    set_agentd "$1"
+    rm -rf "${WORK}/shim"
+    mkdir -p "${WORK}/shim"
+    case "$2" in
+        busybox|neither)
+            printf '#!/bin/sh\necho "find: unrecognized: -cnewer" >&2\nexit 1\n' > "${WORK}/shim/find" ;;
+    esac
+    [ "$2" = "neither" ] && printf '#!/bin/sh\nexit 1\n' > "${WORK}/shim/stat"
+    chmod +x "${WORK}"/shim/* 2>/dev/null
+    ( cd "${WORK}" && PATH="${WORK}/shim:${PATH}" bash -c '. ./probe.sh; agentd_runs_current_ssl; echo $?' )
+}
+check "an ossec.conf with an old mtime, there before the agent started: current" "0" "$(runs_current_ssl current)"
+check "an ossec.conf edited after the agent started: changed" "1" "$(runs_current_ssl stale)"
+check "a copy with an older mtime put in place after the agent started (cp -p): changed" "1" "$(runs_current_ssl copied)"
+check "BusyBox (stat, no -cnewer): an ossec.conf there before the agent started: current" "0" "$(runs_current_ssl current busybox)"
+check "BusyBox (stat, no -cnewer): a copy put in place after the agent started: changed" "1" "$(runs_current_ssl copied busybox)"
+check "neither find -cnewer nor stat: could not be compared" "3" "$(runs_current_ssl current neither)"
+gate_case Linux 0 7 copied
+check "gate, Linux, could not be checked, a copy replaced ossec.conf since the agent started: aborts" "1" "$(gate_log 'ABORT 2')"
+printf '#!/bin/sh\nexit 1\n' > "${WORK}/bin/find"
+printf '#!/bin/sh\nexit 1\n' > "${WORK}/bin/stat"
+chmod +x "${WORK}/bin/find" "${WORK}/bin/stat"
+gate_case Linux 0 7
+rm -f "${WORK}/bin/find" "${WORK}/bin/stat"
+check "gate, Linux, could not be checked, times that cannot be compared: aborts" "1" "$(gate_log 'ABORT 2')"
+check "gate, Linux, times that cannot be compared: the abort says so" "1" \
+    "$(gate_log "the installer could not tell whether ossec.conf changed after the running wazuh-agentd started")"
 
 # Whether --tlsv1.3 is detected once per run, not once per call.
 count_calls() {

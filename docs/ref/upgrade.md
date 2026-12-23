@@ -527,7 +527,7 @@ An agent with no `<verification_mode>` and no trust anchor runs unverified and l
 
 ```console
 No trust anchor is present at ./etc/certs/root-ca.pem; the upgraded agent will run unverified unless <ssl><verification_mode> and <certificate_authorities> are configured explicitly. To enable verification, mint a token on the master (wazuh-manager-authd --create-enrollment-token --address <address> --port 1517 --prefix wazuh-manager --no-credential), then stop the agent, run ./bin/wazuh-agent-auth --token-file <file> --certs-only and start the agent.
-<ssl><verification_mode> is unset and no trust anchor is present, so the upgraded agent resolves to 'none' and runs unverified, as the running agent does; proceeding. See the 'No trust anchor' line above for how to install the anchor.
+<ssl><verification_mode> is unset and no trust anchor is present, so the upgraded agent resolves to 'none' and runs unverified; proceeding. See the 'No trust anchor' line above for how to install the anchor.
 ```
 
 Upgrading again does not change this: the manager delivers its CA only when upgrading a 4.x agent. The one exception is an agent left with `(4126)`: the copy of the CA waiting in `var/incoming` is installed by a later upgrade once `openssl` is found on the host. To have the agent verify the manager, install the anchor with [`wazuh-agent-auth --certs-only`](modules/client/README.md#enrolling-or-re-pointing-an-agent), which keeps the agent's id:
@@ -547,7 +547,9 @@ Upgrading again does not change this: the manager delivers its CA only when upgr
 
 With the anchor in place, the agent comes up verifying with `full`, and later remote upgrades keep it that way. If running unverified is intended, set `<verification_mode>none</verification_mode>` in the agent's `<ssl>` block instead.
 
-The upgrade still aborts in one case: no anchor, but `etc/certs/.anchor-committed` (`certs\.anchor-committed` on Windows) shows the agent held one. The upgraded agent would refuse to start that way with `(4125)`, so the installer stops before installing anything. It reports `upgrade_result` `2`, the agent keeps running its current version, and `upgrade.log` has this line (`Upgrade failed:` and the Windows paths on Windows):
+On Linux and macOS, a CA left in `var/incoming` by an earlier upgrade is checked against the manager before it is installed. If it no longer verifies the manager's certificate, for example after the manager's CA was rotated, the upgrade aborts with `upgrade_result` `2` and `upgrade.log` says that the delivered CA does not verify the manager. Install the anchor with the steps above, which also removes that copy, then retry the upgrade.
+
+The upgrade also aborts when there is no anchor but `etc/certs/.anchor-committed` (`certs\.anchor-committed` on Windows) shows the agent held one. The upgraded agent would refuse to start that way with `(4125)`, so the installer stops before installing anything. It reports `upgrade_result` `2`, the agent keeps running its current version, and `upgrade.log` has this line (`Upgrade failed:` and the Windows paths on Windows):
 
 ```console
 Upgrade failed. <ssl><verification_mode> is unset and no trust anchor is present at ./etc/certs/root-ca.pem, but ./etc/certs/.anchor-committed shows this agent held one: the upgraded agent refuses to start this way, so as not to fall back to 'none' silently. Reinstall the anchor and retry, or set <ssl><verification_mode> explicitly. See the 'No trust anchor' line above for how to install the anchor. Interrupting upgrade.

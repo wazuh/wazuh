@@ -12,7 +12,9 @@
 # Windows host is needed. The trust store probe itself, probe_server_verified(), is cut out the
 # same way and driven with a stubbed Invoke-WebRequest, together with probe_server(), which tells it
 # whether a handshake without verification works on this host. agent_runs_current_ssl() is driven
-# with a stubbed Get-Process. Runs on any PowerShell 7 (pwsh), Linux included.
+# with a stubbed Get-Process and file_changed_utc(); the compiled type file_changed_utc() reads the
+# NTFS change time with is only compiled here, since it needs Windows. Runs on any PowerShell 7
+# (pwsh), Linux included.
 #
 #   pwsh -NoProfile -File test_do_upgrade_gate.ps1
 
@@ -51,8 +53,8 @@ function get_conf_value(`$block, `$sub, `$tag) {
     if (`$tag -eq 'verification_mode') { return `$global:stub_mode }
     return `$global:stub_ca
 }
-function abort_upgrade(`$code) {
-    write-output "ABORT `$code" >> .\upgrade\upgrade.log
+function abort_upgrade(`$code, `$restart = `$true) {
+    write-output "ABORT `$code restart=`$restart" >> .\upgrade\upgrade.log
     throw 'gate-aborted'
 }
 function probe_server_verified {
@@ -99,12 +101,13 @@ $gate
 
 # An unset <verification_mode> resolves as the agent resolves it: 'full' with an anchor, 'none'
 # without one, and a refusal to start (4125) when the marker says the agent held an anchor.
-Test-Gate "unset, no anchor: proceeds under 'none'" $null $null $false $false "not_verified" $false "resolves to 'none' and runs unverified, as the running agent does; proceeding" $true
+Test-Gate "unset, no anchor: proceeds under 'none'" $null $null $false $false "not_verified" $false "resolves to 'none' and runs unverified; proceeding" $true
 Test-Gate "unset, no anchor: the hint names --certs-only" $null $null $false $false "not_verified" $false "mint a token on the master \(wazuh-manager-authd --create-enrollment-token --address 192\.0\.2\.10 --port 1517 --prefix wazuh-manager --no-credential\).*wazuh-agent-auth\.exe --token-file <file> --certs-only from [^ ]*[^\\] and start the agent" $true
 Test-Gate "unset, no anchor, unprefixed endpoint: the token keeps it unprefixed" $null $null $false $false "not_verified" $false "--address 192\.0\.2\.10 --port 1517 --prefix / --no-credential" $true ""
 Test-Gate "unset, marker but no anchor: aborts" $null $null $false $true "verified" $true "is unset and no trust anchor is present .* shows this agent held one" $true
 Test-Gate "unset, marker but no anchor: the no-anchor line says the agent would refuse to start" $null $null $false $true "verified" $true "No trust anchor is present at [^;]*; [^ ]*\.anchor-committed shows this agent held one, so with no <ssl><verification_mode> the upgraded agent refuses to start instead of running unverified" $true
 Test-Gate "unset, marker but no anchor: no line promises an unverified agent" $null $null $false $true "verified" $true "^(?![\s\S]*will run unverified)" $true
+Test-Gate "unset with a CA, marker but no anchor: the no-anchor line does not say the agent refuses to start" $null "C:\missing\ca.pem" $false $true "verified" $true "No trust anchor is present at [^;]*; the upgraded agent will run unverified unless" $true
 Test-Gate "unset, anchor: 'full', the store is not probed" $null $null $true $false "not_verified" $false "A trust anchor will be in place" $true
 Test-Gate "unset, marker and anchor: no abort" $null $null $true $true "not_verified" $false "A trust anchor will be in place" $true
 Test-Gate "unset, <certificate_authorities> missing: 'certificate', aborts" $null "C:\missing\ca.pem" $false $false "verified" $true "'certificate' but <certificate_authorities> \('C:\\missing\\ca\.pem'\) is missing or unreadable" $true
@@ -122,7 +125,10 @@ Test-Gate "explicit system, not verified, no anchor: aborts" "system" $null $fal
 # <ssl> the upgraded one will read.
 Test-Gate "explicit system, could not be checked, no anchor: proceeds" "system" $null $false $false "unknown" $false "explicitly 'system' and the system trust store could not be checked against the manager's certificate at 192\.0\.2\.10:1517 from this host.*The running agent started after ossec\.conf last changed.*proceeding" $false
 Test-Gate "explicit system, could not be checked, no anchor, ossec.conf changed since the agent started: aborts" "system" $null $false $false "unknown" $true "no trust anchor is present at [^,]*, and ossec\.conf changed after the running agent started.*Restart the agent so it reads ossec\.conf.*See the 'No trust anchor' line above" $false 'wazuh-manager' 'changed'
-Test-Gate "explicit system, could not be checked, no anchor, no running agent: aborts" "system" $null $false $false "unknown" $true "and no running wazuh-agent process was found" $false 'wazuh-manager' 'not_running'
+Test-Gate "explicit system, ossec.conf changed since the agent started: the agent is not restarted" "system" $null $false $false "unknown" $true "The agent is not restarted, since that would load ossec\.conf; the result is reported when it next starts\.\s+ABORT 2 restart=False" $false 'wazuh-manager' 'changed'
+Test-Gate "explicit system, could not be checked, no anchor, change time unreadable: aborts without a restart" "system" $null $false $false "unknown" $true "could not tell whether ossec\.conf changed after the running agent started.*not restarted[\s\S]*ABORT 2 restart=False" $false 'wazuh-manager' 'unknown'
+Test-Gate "explicit system, could not be checked, no anchor, no running agent: aborts" "system" $null $false $false "unknown" $true "and no running wazuh-agent process was found[^\r\n]*Interrupting upgrade\.\s+ABORT 2 restart=True" $false 'wazuh-manager' 'not_running'
+Test-Gate "every other abort restarts the agent to report the result" "system" $null $false $false "not_verified" $true "ABORT 2 restart=True" $false
 Test-Gate "explicit system, could not be checked, anchor, ossec.conf changed: the anchor decides" "system" $null $true $false "unknown" $false "could not be checked against the manager's certificate at 192\.0\.2\.10:1517, but a trust anchor is present" $false 'wazuh-manager' 'changed'
 Test-Gate "explicit system, verified, ossec.conf changed: the store decides" "system" $null $false $false "verified" $false "already verifies the manager's certificate" $false 'wazuh-manager' 'changed'
 Test-Gate "explicit system, not verified, anchor: proceeds on the anchor" "system" $null $true $false "not_verified" $false "does not verify the manager's certificate at 192\.0\.2\.10:1517, but a trust anchor is present" $false
@@ -136,7 +142,7 @@ Test-Gate "unknown mode: aborts" "Full" $null $true $false "verified" $true "'Fu
 
 # probe_server_verified(): how each failure of the verifying request is classified.
 $start = $source.IndexOf('function probe_server_verified(')
-$end = $source.IndexOf('# Whether the running agent runs the <ssl> that ossec.conf holds now.')
+$end = $source.IndexOf('# When a file last changed, in UTC')
 if ($start -lt 0 -or $end -le $start) {
     Write-Output "FAIL - probe_server_verified() was not found in $target"
     exit 1
@@ -267,28 +273,24 @@ if ($start -lt 0 -or $end -le $start) {
 $agent_fn = $source.Substring($start, $end - $start)
 
 # $starts holds the start time of each wazuh-agent process the stubbed Get-Process returns, in
-# minutes from the time ossec.conf was written ("none": a process whose start time cannot be
-# read); $conf creates ossec.conf.
-function Test-Agent($name, $starts, $conf, $expected) {
-    $root = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
-    New-Item -ItemType Directory -Path $root | Out-Null
-    $written = [datetime]::new(2026, 1, 1, 12, 0, 0, [DateTimeKind]::Utc)
-    if ($conf) {
-        Set-Content -Path (Join-Path $root "ossec.conf") -Value "<ossec_config/>"
-        (Get-Item (Join-Path $root "ossec.conf")).LastWriteTimeUtc = $written
-    }
+# minutes from the time ossec.conf last changed ("none": a process whose start time cannot be
+# read); $readable says whether file_changed_utc() can tell that time.
+function Test-Agent($name, $starts, $readable, $expected) {
+    $changed = [datetime]::new(2026, 1, 1, 12, 0, 0, [DateTimeKind]::Utc)
+    $global:stub_changed = $null
+    if ($readable) { $global:stub_changed = $changed }
     $global:stub_procs = @(foreach ($start in $starts) {
         if ($start -eq 'none') { [pscustomobject]@{ StartTime = $null } }
-        else { [pscustomobject]@{ StartTime = $written.AddMinutes($start).ToLocalTime() } }
+        else { [pscustomobject]@{ StartTime = $changed.AddMinutes($start).ToLocalTime() } }
     })
     $block = [ScriptBlock]::Create(@"
 function Get-Process(`$Name, `$ErrorAction) { return `$global:stub_procs }
-`$wazuhDir = '$root'
+function file_changed_utc(`$path) { return `$global:stub_changed }
+`$wazuhDir = '$([IO.Path]::GetTempPath())'
 $agent_fn
 agent_runs_current_ssl
 "@)
     $answer = & $block
-    Remove-Item -Recurse -Force $root
 
     $script:checks++
     if ($answer -eq $expected) {
@@ -300,12 +302,48 @@ agent_runs_current_ssl
     }
 }
 
-Test-Agent "agent started after ossec.conf was written: yes" @(5) $true "yes"
-Test-Agent "ossec.conf written after the agent started: changed" @(-5) $true "changed"
-Test-Agent "one of two processes started before the write: changed" @(5, -5) $true "changed"
+Test-Agent "agent started after ossec.conf last changed: yes" @(5) $true "yes"
+Test-Agent "ossec.conf changed after the agent started: changed" @(-5) $true "changed"
+Test-Agent "one of two processes started before the change: changed" @(5, -5) $true "changed"
 Test-Agent "no wazuh-agent process: not_running" @() $true "not_running"
 Test-Agent "a start time that cannot be read: not_running" @('none') $true "not_running"
-Test-Agent "no ossec.conf: not_running" @(5) $false "not_running"
+Test-Agent "the time ossec.conf changed cannot be read: unknown" @(5) $false "unknown"
+
+# file_changed_utc(): the later of the last write time and the NTFS change time, which only Windows
+# can read. Here the compiled type must build, and a host without the call gives $null.
+$start = $source.IndexOf('function file_changed_utc(')
+$end = $source.IndexOf('# Whether the running agent runs the <ssl> that ossec.conf holds now.', $start)
+$changed_fn = $source.Substring($start, $end - $start)
+$type_start = $changed_fn.IndexOf('Add-Type @"') + 'Add-Type @"'.Length
+$type_end = $changed_fn.IndexOf('"@', $type_start)
+$script:checks++
+try {
+    Add-Type -TypeDefinition $changed_fn.Substring($type_start, $type_end - $type_start)
+    Write-Output "ok   - the change time reader compiles"
+} catch {
+    $script:failures++
+    Write-Output "FAIL - the change time reader compiles"
+    Write-Output $_.Exception.Message
+}
+$file = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
+Set-Content -Path $file -Value "<ossec_config/>"
+$block = [ScriptBlock]::Create(@"
+$changed_fn
+file_changed_utc '$file'
+file_changed_utc '$file.missing'
+"@)
+$answers = @(& $block)
+Remove-Item -Force $file
+$script:checks++
+$on_windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+$first_ok = if ($on_windows) { $answers[0] -is [datetime] } else { $null -eq $answers[0] }
+if ($answers.Count -eq 2 -and $first_ok -and $null -eq $answers[1]) {
+    Write-Output "ok   - file_changed_utc: a time on Windows, `$null without the call or the file"
+} else {
+    $script:failures++
+    Write-Output "FAIL - file_changed_utc: a time on Windows, `$null without the call or the file"
+    Write-Output "--- returned: $($answers -join ', ') ---"
+}
 
 Write-Output ""
 Write-Output "$($script:checks) checks, $($script:failures) failed"
