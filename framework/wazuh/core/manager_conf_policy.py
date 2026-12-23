@@ -2,7 +2,7 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
-"""Options of etc/wazuh-manager.conf the API refuses to change unless api.yaml `upload_configuration` allows it.
+"""Options of etc/wazuh-manager.yml the API refuses to change unless api.yaml `upload_configuration` allows it.
 
 Declarative replacement of the XML checks (check_indexer, check_agents_allow_higher_versions): each protected subtree
 is a JSON pointer into the effective document, compared between the new and the current configuration.

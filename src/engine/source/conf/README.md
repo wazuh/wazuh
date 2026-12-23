@@ -104,7 +104,7 @@ Parsing rules:
 
 If the engine is running in standalone mode (`WAZUH_ENGINE_STANDALONE=true`, case-insensitive; any other value or unset means manager mode), the file loader is **skipped entirely** — only environment variables and default values are used. This simplifies testing and development scenarios.
 
-The indexer host and TLS units (`analysisd.indexer_hosts`, `analysisd.indexer_ssl_*`) are read only in standalone mode, hence only from their environment variables: in manager mode `main.cpp` takes the indexer settings from the `indexer` section of `wazuh-manager.conf` (`base::managerConfig::sectionJson("indexer")`).
+The indexer host and TLS units (`analysisd.indexer_hosts`, `analysisd.indexer_ssl_*`) are read only in standalone mode, hence only from their environment variables: in manager mode `main.cpp` takes the indexer settings from the `indexer` section of `wazuh-manager.yml` (`base::managerConfig::sectionJson("indexer")`).
 
 ### Registration Phase
 

@@ -34,7 +34,9 @@
         },
 
         "excluded_files": [
-            "wazuh-manager.conf"
+            "wazuh-manager.yml",
+            "wazuh-manager.conf",
+            "wazuh-manager.conf.deprecated_backup"
         ],
 
         "excluded_extensions": [

@@ -147,9 +147,9 @@ long w_mconf_json_size(const struct cJSON *item) {
     return -1;
 }
 
-void w_mconf_json_invalid(const char *element, const struct cJSON *item) {
+void w_mconf_json_invalid(const char *option, const struct cJSON *item) {
     char *text = item != NULL ? cJSON_PrintUnformatted(item) : NULL;
-    merror(XML_VALUEERR, element, text != NULL ? text : "(null)");
+    merror(MCONF_VALUEERR, option, text != NULL ? text : "(null)");
     free(text);
 }
 

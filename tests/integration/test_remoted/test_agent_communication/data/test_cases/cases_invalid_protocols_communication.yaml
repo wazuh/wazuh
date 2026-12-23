@@ -1,8 +1,8 @@
 - name: test invalid protocols communication
   description: test invalid protocols communication
   configuration_parameters:
-    PROTOCOL: 'TCP'
-    PORT: '1514'
+    PROTOCOL: [tcp]
+    PORT: 1514
   metadata:
     protocol: 'UDP'
     port: '1514'
@@ -11,8 +11,8 @@
 - name: test invalid protocols communication
   description: test invalid protocols communication
   configuration_parameters:
-    PROTOCOL: 'UDP'
-    PORT: '1514'
+    PROTOCOL: [udp]
+    PORT: 1514
   metadata:
     protocol: 'TCP'
     port: '1514'
@@ -21,8 +21,8 @@
 - name: test invalid protocols communication
   description: test invalid protocols communication
   configuration_parameters:
-    PROTOCOL: 'TCP'
-    PORT: '56000'
+    PROTOCOL: [tcp]
+    PORT: 56000
   metadata:
     protocol: 'UDP'
     port: '56000'
@@ -31,8 +31,8 @@
 - name: test invalid protocols communication
   description: test invalid protocols communication
   configuration_parameters:
-    PROTOCOL: 'UDP'
-    PORT: '56000'
+    PROTOCOL: [udp]
+    PORT: 56000
   metadata:
     protocol: 'TCP'
     port: '56000'

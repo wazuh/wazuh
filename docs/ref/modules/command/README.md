@@ -4,7 +4,7 @@ For the full per-option reference (all options, defaults and allowed values veri
 
 ## Introduction
 
-The Wazuh command module executes configured operating system commands at scheduled intervals and can forward their output for analysis. It runs as the `<wodle name="command">` module inside `wazuh-modulesd` on agents. The manager does not run it: `wazuh-manager.conf` has no `<wodle>` section.
+The Wazuh command module executes configured operating system commands at scheduled intervals and can forward their output for analysis. It runs as the `<wodle name="command">` module inside `wazuh-modulesd` on agents. The manager does not run it: `wazuh-manager.yml` has no `wodle` section.
 
 Use this module for periodic command-based telemetry when a native collector is not available. The module executes the configured command locally on the agent where the configuration is applied. The configuration lives in `ossec.conf` (root tag `<ossec_config>`) or in the shared `agent.conf`, and the module logs to `/var/ossec/logs/ossec.log`.
 

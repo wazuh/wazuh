@@ -209,7 +209,7 @@ int Read_Authd_JSON(const struct cJSON *auth, void *d1) {
         config->port = (unsigned short) item->valueint;
 
         if (!config->port) {
-            w_mconf_json_invalid("port", item);
+            w_mconf_json_invalid("auth.port", item);
             return OS_INVALID;
         }
     }

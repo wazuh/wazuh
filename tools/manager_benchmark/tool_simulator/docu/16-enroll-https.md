@@ -41,8 +41,8 @@ Source of truth: [remoted's `agent-api.yaml`](../../../../docs/ref/modules/remot
 This route is how the fleet itself comes into being. `--bootstrap enroll-token` (the DEFAULT)
 enrolls every simulated agent here before the run starts and **adopts** the `200` record —
 `id`, `key` and `reenroll_secret` — as that agent's identity for the rest of the scenario. That is
-what lets the harness run against a manager whose `<use_password>` is the installed default: the
-token bearer is verified in every mode, so no `<auth>` flip is needed and `prepare_manager.sh`
+what lets the harness run against a manager whose `use_password` is the installed default: the
+token bearer is verified in every mode, so no `auth` flip is needed and `prepare_manager.sh`
 changes no policy. `--bootstrap 1515` selects the legacy authd listener instead (`wire.Enroll`,
 [04](04-wire-protocol.md#enrollment-agent-mode-only)), which carries no credential and therefore needs `prepare_manager.sh --open-1515`; it is
 kept for comparing the two first-contact paths on one manager, and each run records which it used in
@@ -119,7 +119,7 @@ time. The step takes **only** the timing fields; anything describing a payload i
 |---|---|---|---|
 | Agent created | `200 {"id","name","ip","key","reenroll_secret"}` | `enroll_https_200` | no |
 | The manager refused the bearer: unknown, expired or revoked token; wrong key; clock outside the window | `401` (generic body, `WWW-Authenticate: Bearer`) | `enroll_https_401` | no |
-| `authd` refused the use of a bearer remoted had verified: no uses left (`9024`), or revoked/expired between remoted's check and `authd`'s (`9022`/`9023`). Also enrollment disabled on the manager (`<auth><disabled>` or `remote_enrollment` off), `code` `0` | `403 {"error":{"code":…,…}}` | `enroll_https_403` | no |
+| `authd` refused the use of a bearer remoted had verified: no uses left (`9024`), or revoked/expired between remoted's check and `authd`'s (`9022`/`9023`). Also enrollment disabled on the manager (`auth.disabled` or `remote_enrollment` off), `code` `0` | `403 {"error":{"code":…,…}}` | `enroll_https_403` | no |
 | Duplicate name (`9008`) | `409` | `enroll_https_409` | no |
 | The route's rate limit refused it before `authd` was contacted (`remote.https.enroll_rate_limit`, `100` req/s per node by default, kept as two buckets: verified enrollments, and re-enrollments plus requests without a usable credential) | `429 {"error":{"code":0,…}}` + `Retry-After` | `enroll_https_429` | no |
 | A `200` without the agent record (no `id` or `key`, or another `name`) | `200` | `enroll_https_200` | **yes** |

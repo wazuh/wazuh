@@ -140,7 +140,7 @@ authoritative and replaces whatever the agent sent:
 | JSON pointer | Source |
 |---|---|
 | `/wazuh/agent/id` | The authenticated `X-Wazuh-Agent-Id` header |
-| `/wazuh/cluster/name` | `<cluster><name>` in the manager configuration |
+| `/wazuh/cluster/name` | `cluster.name` in the manager configuration |
 | `/state/modified_at` | The manager's clock, ISO 8601 with milliseconds, UTC |
 | `/state/document_version` | Constant (`1`). Versions the stored layout, not the report |
 | `/wazuh/schema/version` | Constant, and a **string** (`"1.0"`, a keyword), the same value on both indices |
@@ -199,7 +199,7 @@ previous one for that agent in full, there is no delete step:
                "groups": [...], "host": {...},
                "configuration": { "modules": ["fim", "logcollector", ...],
                                   "content": { "fim": {...}, "logcollector": {...}, ... } } },
-    "cluster": { "name": "<cluster><name>" }
+    "cluster": { "name": "<cluster.name>" }
   }
 }
 ```

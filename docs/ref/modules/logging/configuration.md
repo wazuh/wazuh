@@ -8,7 +8,7 @@ on the manager and on agents. For what it covers, see the [Logging module](READM
 ## Configuration
 
 **Configuration file:**
-- Manager: `/etc/wazuh-manager/wazuh-manager.conf`, section `<logging>` under `<wazuh_config>`
+- Manager: `/etc/wazuh-manager/wazuh-manager.yml`, section `logging`
 - Agent: `/var/ossec/etc/ossec.conf`, section `<logging>` under `<ossec_config>`
 
 **Internal Options:** None
@@ -20,59 +20,54 @@ Format of the daemon log.
 | | Manager | Agent |
 |---|---|---|
 | Values | `plain`, `json`, or both | `plain`, `json`, or both |
-| Default | `plain` | `plain` (also when the element is missing or empty) |
-| How to give both | `plain,json` (comma-separated, tokens trimmed), or one `<log_format>` element per format | `plain,json` only: an agent reads the first `<log_format>` element and ignores any other |
+| Default | `["plain"]` | `plain` (also when the element is missing or empty) |
+| How to give both | a YAML list with both entries, `["plain", "json"]`; a single format is still a list (`["json"]`) | `plain,json` only: an agent reads the first `<log_format>` element and ignores any other |
 | Invalid value | The configuration is rejected: `(1244): Invalid configuration at '/logging/log_format/<n>': …` (keyword `enum`), and `wazuh-manager-control start` refuses to start anything | `(1235): Invalid value for element 'log_format': <value>.` and the daemon exits |
 
-On the manager the option is a list (schema: `minItems` 1, `maxItems` 2, unique items), so an empty
-element or a repeated format (`plain,plain`) is rejected as well. Its generated entry is in the
+On the manager the option is a list (schema: `minItems` 1, `maxItems` 2, unique items), so an empty list (`[]`)
+or a repeated format (`["plain", "plain"]`) is rejected as well. Its generated entry is in the
 [manager configuration reference](../../configuration/manager/reference.md#logging).
 
 | Value | Writes |
 |---|---|
 | `plain` | `logs/wazuh-manager.log` (manager), `logs/ossec.log` (agent) |
 | `json` | `logs/wazuh-manager.json` (manager), `logs/ossec.json` (agent) |
-| `plain,json` | both files, each line to both |
+| `["plain", "json"]` (manager), `plain,json` (agent) | both files, each line to both |
 
-Both default configuration files already contain a `<logging>` block with `plain`; change its
-`<log_format>` rather than adding another block. The manager refuses a second `<logging>` element
-(`duplicate element <logging>`); an agent reads only the first.
+Both default configuration files already set `plain` (the `logging` section of `wazuh-manager.yml`, `<logging>` in `ossec.conf`); change
+that setting rather than adding another block. The manager refuses a second `logging` key
+(`duplicate key 'logging' (lines L1 and L2)`); an agent reads only the first.
 
 ---
 
 ## Configuration Examples
 
-The examples use the manager root; on an agent the same block goes inside `<ossec_config>`. They are
+The examples are for the manager's `wazuh-manager.yml`; on an agent the setting is `<log_format>` in the `<logging>` block inside `<ossec_config>`, with `plain,json` for both. They are
 fragments: a manager configuration also needs its `cluster` and `indexer` sections.
 
 ### Plain text (default)
 
-```xml,fragment
-<wazuh_config>
-  <logging>
-    <log_format>plain</log_format>
-  </logging>
-</wazuh_config>
+```yaml,fragment
+logging:
+  log_format:
+    - "plain"
 ```
 
 ### JSON only
 
-```xml,fragment
-<wazuh_config>
-  <logging>
-    <log_format>json</log_format>
-  </logging>
-</wazuh_config>
+```yaml,fragment
+logging:
+  log_format:
+    - "json"
 ```
 
 ### Both formats
 
-```xml,fragment
-<wazuh_config>
-  <logging>
-    <log_format>plain,json</log_format>
-  </logging>
-</wazuh_config>
+```yaml,fragment
+logging:
+  log_format:
+    - "plain"
+    - "json"
 ```
 
 ---

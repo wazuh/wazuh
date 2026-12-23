@@ -233,7 +233,7 @@ def find_conf_path(wazuh_path: str) -> str:
 
 CONF_PATH = find_conf_path(WAZUH_PATH)
 
-MANAGER_CONF = os.path.join(CONF_PATH, 'wazuh-manager.conf')
+MANAGER_CONF = os.path.join(CONF_PATH, 'wazuh-manager.yml')
 MANAGER_CONF_SCHEMA = os.path.join(CONF_PATH, 'wazuh-manager.schema.json')
 INTERNAL_OPTIONS_CONF = os.path.join(CONF_PATH, 'wazuh-manager-internal-options.conf')
 CLIENT_KEYS = os.path.join(CONF_PATH, 'client.keys')

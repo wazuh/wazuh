@@ -245,7 +245,7 @@ class _IndexerCircuitBreaker:
             If circuit breaker is open (indexer recently failed)
         """
         async with cls._lock:
-            # A changed wazuh-manager.conf may have fixed what made the attempts fail (a wrong
+            # A changed wazuh-manager.yml may have fixed what made the attempts fail (a wrong
             # host, for example): it closes the breaker instead of waiting out the backoff.
             if cls._open_until and cls._conf_mtime() != cls._opened_at_conf_mtime:
                 logger.info("Circuit breaker closed - the manager configuration changed")

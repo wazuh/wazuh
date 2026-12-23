@@ -1,7 +1,4 @@
 - sections:
-    - section: remote
-      elements:
-        - https:
-            elements:
-              - port:
-                  value: 'PORT'
+    remote:
+      https:
+        port: PORT

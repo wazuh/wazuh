@@ -10,25 +10,25 @@ Filebeat is its own package, so removing the 4.x manager does not remove it. Rem
 
 | `filebeat.yml` (4.x) | Wazuh 5.x | Where |
 |---|---|---|
-| `output.elasticsearch.hosts` | `<indexer><hosts><host>` (include `https://` and port) | `wazuh-manager.conf` |
+| `output.elasticsearch.hosts` | An entry of `indexer.hosts` (include `https://` and port) | `wazuh-manager.yml` |
 | `output.elasticsearch.username` | `username` in the `indexer` family of the keystore (default `wazuh-manager`) | Keystore |
 | `output.elasticsearch.password` | `password` in the `indexer` family of the keystore, filled from `WAZUH_INDEXER_MANAGER_PASSWORD` | Keystore |
-| `output.elasticsearch.ssl.certificate_authorities` | `<indexer><ssl><certificate_authorities><ca>` | `wazuh-manager.conf` |
-| `output.elasticsearch.ssl.certificate` | `<indexer><ssl><certificate>`, only for an indexer that requires client certificates | `wazuh-manager.conf` |
-| `output.elasticsearch.ssl.key` | `<indexer><ssl><key>`, with `certificate` | `wazuh-manager.conf` |
-| `output.elasticsearch.ssl.verification_mode: none` | `<indexer><ssl><verify_certificates>no</verify_certificates>` | `wazuh-manager.conf` |
+| `output.elasticsearch.ssl.certificate_authorities` | An entry of `indexer.ssl.certificate_authorities` | `wazuh-manager.yml` |
+| `output.elasticsearch.ssl.certificate` | `indexer.ssl.certificate`, only for an indexer that requires client certificates | `wazuh-manager.yml` |
+| `output.elasticsearch.ssl.key` | `indexer.ssl.key`, with `certificate` | `wazuh-manager.yml` |
+| `output.elasticsearch.ssl.verification_mode: none` | `indexer.ssl.verify_certificates: false` | `wazuh-manager.yml` |
 
 Every other `filebeat.yml` setting is gone:
 
 - **Output tuning** (`bulk_max_size`, `worker`, `timeout`, `compression_level`) and **queue/buffering** (`queue.mem.*`): the engine's connector is tuned with the `analysisd.indexer_*` internal options (bulk size in bytes, flush interval, queue size, request timeout, retry delay). See [Indexer Connector Settings](../../ref/modules/engine/configuration.md#indexer-connector-settings).
-- **TLS options** (`ssl.verification_mode`, `ssl.supported_protocols`, `ssl.cipher_suites`): the `<indexer><ssl>` section has `certificate_authorities`, `certificate`, `key` and [`verify_certificates`](../../ref/modules/indexer_client/configuration.md#verify_certificates). `verification_mode: none` becomes `<verify_certificates>no</verify_certificates>` (certificate and host name are not checked and a warning is logged at every start); any other mode keeps the default `yes`. Note that `yes` also checks the host name, so it is stricter than `verification_mode: certificate`: a certificate issued for a different name stops connecting. Without `certificate_authorities` the first system CA bundle that is a regular file is used. When there is none either, the configuration check rejects the configuration (`wazuh-manager-control check`, every start and a configuration upload through the Server API) with an error at `/indexer/ssl/certificate_authorities` (the Wazuh 5.0 connector connected without verifying the server certificate in that case): set `certificate_authorities`. With `verify_certificates` set to `no` no bundle is needed.
+- **TLS options** (`ssl.verification_mode`, `ssl.supported_protocols`, `ssl.cipher_suites`): the `indexer.ssl` section has `certificate_authorities`, `certificate`, `key` and [`verify_certificates`](../../ref/modules/indexer_client/configuration.md#verify_certificates). `verification_mode: none` becomes `verify_certificates: false` (certificate and host name are not checked and a warning is logged at every start); any other mode keeps the default `true`. Note that `true` also checks the host name, so it is stricter than `verification_mode: certificate`: a certificate issued for a different name stops connecting. Without `certificate_authorities` the first system CA bundle that is a regular file is used. When there is none either, the configuration check rejects the configuration (`wazuh-manager-control check`, every start and a configuration upload through the Server API) with an error at `/indexer/ssl/certificate_authorities` (the Wazuh 5.0 connector connected without verifying the server certificate in that case): set `certificate_authorities`. With `verify_certificates` set to `false` no bundle is needed.
 - **Processors** (`add_host_metadata`, `add_fields`, `drop_fields`, etc.): not supported. If you relied on them to enrich events, move that logic to the Engine decoders/integrations.
 - **Templates and ILM** (`setup.template.*`, `setup.ilm.*`): the manager does not install index templates; they are managed on the Wazuh Indexer.
 - **Logging** (`logging.*`): connector messages go to the manager log, `/var/wazuh-manager/logs/wazuh-manager.log`.
 
 ## Migration steps
 
-The 5.x installation already configures the connector: the installer writes an `<indexer>` section pointing at `https://127.0.0.1:9200` with `certs/indexer-ca.pem` and no client certificate, imports that file from a 5.x indexer on the same host, and stores in the keystore the indexer password supplied as `WAZUH_INDEXER_MANAGER_PASSWORD` in `/etc/wazuh-manager/local.env` or published by that indexer (see [Indexer trust](../../ref/getting-started/credentials.md#indexer-trust)). The steps below carry over what differs in your 4.x deployment.
+The 5.x installation already configures the connector: the installer writes an `indexer` section pointing at `https://127.0.0.1:9200` with `certs/indexer-ca.pem` and no client certificate, imports that file from a 5.x indexer on the same host, and stores in the keystore the indexer password supplied as `WAZUH_INDEXER_MANAGER_PASSWORD` in `/etc/wazuh-manager/local.env` or published by that indexer (see [Indexer trust](../../ref/getting-started/credentials.md#indexer-trust)). The steps below carry over what differs in your 4.x deployment.
 
 ### 1. Record your current Filebeat settings
 
@@ -63,7 +63,7 @@ and never replaced: a file that holds anything but CA certificates stops the sta
 it, while an expired or not-yet-valid CA only logs a `WARNING` (the indexer connection fails until it is renewed).
 
 The certificate and key Filebeat used are not needed. Only an indexer that requires client certificates needs a
-client pair, named in `<certificate>` and `<key>`; it must carry `extendedKeyUsage` `clientAuth`, which a
+client pair, named in `indexer.ssl.certificate` and `indexer.ssl.key`; it must carry `extendedKeyUsage` `clientAuth`, which a
 `wazuh-certs-tool` node certificate lacks (see [Configured file names](../../ref/getting-started/credentials.md#configured-file-names)).
 
 ### 3. Store the credentials in the keystore
@@ -77,31 +77,26 @@ printf '%s' '<your_password>' | sudo /var/wazuh-manager/bin/wazuh-manager-keysto
 
 A value already in the keystore is kept on every later start, whatever `local.env` or the environment says; only a different password published by an indexer on the same host (`/etc/wazuh-indexer/export/credentials.env`) replaces it. Each daemon reads the credentials once, so restart the manager after changing them (step 5).
 
-### 4. Configure the `<indexer>` block
+### 4. Configure the `indexer` section
 
-Edit the `<indexer>` section of `/etc/wazuh-manager/wazuh-manager.conf` with your hosts and CA path:
+Edit the `indexer` section of `/etc/wazuh-manager/wazuh-manager.yml` with your hosts and CA path:
 
-```xml
-<indexer>
-  <hosts>
-    <host>https://127.0.0.1:9200</host>
-  </hosts>
-  <ssl>
-    <certificate_authorities>
-      <ca>/etc/wazuh-manager/certs/indexer-ca.pem</ca>
-    </certificate_authorities>
-  </ssl>
-</indexer>
+```yaml
+indexer:
+  hosts:
+    - "https://127.0.0.1:9200"
+  ssl:
+    certificate_authorities:
+      - "/etc/wazuh-manager/certs/indexer-ca.pem"
 ```
 
-Give every file as an absolute path directly inside `/etc/wazuh-manager/certs`. The schema also accepts a relative path, resolved from the installation directory, `/var/wazuh-manager`, but the start then refuses it, as it refuses any file outside that directory (see [Configured file names](../../ref/getting-started/credentials.md#configured-file-names)). For a multi-node indexer cluster, list each node as a separate `<host>`:
+Give every file as an absolute path directly inside `/etc/wazuh-manager/certs`. The schema also accepts a relative path, resolved from the installation directory, `/var/wazuh-manager`, but the start then refuses it, as it refuses any file outside that directory (see [Configured file names](../../ref/getting-started/credentials.md#configured-file-names)). For a multi-node indexer cluster, list each node as a separate entry of `indexer.hosts`:
 
-```xml
-<hosts>
-  <host>https://10.0.0.1:9200</host>
-  <host>https://10.0.0.2:9200</host>
-  <host>https://10.0.0.3:9200</host>
-</hosts>
+```yaml,fragment
+hosts:
+  - "https://10.0.0.1:9200"
+  - "https://10.0.0.2:9200"
+  - "https://10.0.0.3:9200"
 ```
 
 Credentials are not set here; they come from the keystore (step 3). Validate the file:

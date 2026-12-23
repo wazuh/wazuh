@@ -32,7 +32,7 @@ typedef struct {
 /**
  * @brief Validate a mint request against the running listener and build what the store needs.
  *
- * Reads the `remote` section of etc/wazuh-manager.conf (w_mconf_section(), already loaded by
+ * Reads the `remote` section of etc/wazuh-manager.yml (w_mconf_section(), already loaded by
  * authd_read_config()) for `https.port`, `https.global_prefix`, `https.certificate` and
  * `https.ca_certificate`; loads the listener certificate and refuses when @p address is not in its
  * subject alternative names, when those names are loopback only, when the CA file cannot be read or

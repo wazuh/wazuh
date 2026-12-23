@@ -1,7 +1,7 @@
 - name: test request agent info
   description: test request agent info
   configuration_parameters:
-    PROTOCOL: 'UDP,TCP'
+    PROTOCOL: [udp, tcp]
   metadata:
     protocol: 'UDP'
     command_request: 'agent getconfig disconnected'
@@ -10,7 +10,7 @@
 - name: test request agent info
   description: test request agent info
   configuration_parameters:
-    PROTOCOL: 'UDP,TCP'
+    PROTOCOL: [udp, tcp]
   metadata:
     protocol: 'TCP'
     command_request: 'agent getconfig disconnected'
@@ -19,7 +19,7 @@
 - name: test request agent info
   description: test request agent info
   configuration_parameters:
-    PROTOCOL: 'UDP,TCP'
+    PROTOCOL: [udp, tcp]
   metadata:
     protocol: 'TCP'
     command_request: 'agent getconfig client'
@@ -28,7 +28,7 @@
 - name: test request agent info
   description: test request agent info
   configuration_parameters:
-    PROTOCOL: 'UDP,TCP'
+    PROTOCOL: [udp, tcp]
   metadata:
     protocol: 'UDP'
     command_request: 'agent getconfig client'
@@ -37,7 +37,7 @@
 - name: test request agent info
   description: test request agent info
   configuration_parameters:
-    PROTOCOL: 'UDP,TCP'
+    PROTOCOL: [udp, tcp]
   metadata:
     protocol: 'TCP'
     command_request: 'logcollector getstate'
@@ -46,7 +46,7 @@
 - name: test request agent info
   description: test request agent info
   configuration_parameters:
-    PROTOCOL: 'UDP,TCP'
+    PROTOCOL: [udp, tcp]
   metadata:
     protocol: 'UDP'
     command_request: 'logcollector getstate'

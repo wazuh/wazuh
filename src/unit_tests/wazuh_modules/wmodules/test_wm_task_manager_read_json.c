@@ -63,7 +63,7 @@ static void test_read_json_refuses_integer_above_int_max(void **state) {
     expect_string(__wrap__mwarn, formatted_msg,
                   "Cannot read the remote configuration; the agent upgrade delivery checks will be skipped.");
     expect_string(__wrap__merror, formatted_msg,
-                  "Invalid value for element 'task_ttl': 3000000000 is out of range (0 to 2147483647); "
+                  "Invalid value for option 'task-manager.task_ttl': 3000000000 is out of range (0 to 2147483647); "
                   "the value is refused.");
 
     assert_int_equal(wm_task_manager_read_json(section, &module), 1);

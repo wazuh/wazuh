@@ -72,8 +72,8 @@ This layer contains **all real logic**. It is **API-agnostic** and can be reused
 | `wdb_http.py` | HTTP client for `wazuh-manager-db`'s `wdb-http.sock` (via `httpx`) |
 | `engine_http.py` | HTTP clients for the engine, vulnerability scanner, remoted admin and wazuh-db status sockets |
 | `task_http.py` | HTTP client for the task manager (`task-http.sock`): agent restart, reload and upgrade tasks |
-| `manager_conf.py` | Reads, validates and writes `wazuh-manager.conf` by running `bin/wazuh-manager-conf` |
-| `manager_conf_policy.py` | Options of `wazuh-manager.conf` the API refuses to change (`upload_configuration`, the cluster key) |
+| `manager_conf.py` | Reads, validates and writes `wazuh-manager.yml` by running `bin/wazuh-manager-conf` |
+| `manager_conf_policy.py` | Options of `wazuh-manager.yml` the API refuses to change (`upload_configuration`, the cluster key) |
 | `configuration.py` | Agent group configuration (`agent.conf`), internal options, and the active configuration read from the daemons |
 | `enrollment_token.py` | Enrollment tokens, managed through `wazuh-manager-authd` |
 | `exception.py` | Custom exception hierarchy and error code catalog |

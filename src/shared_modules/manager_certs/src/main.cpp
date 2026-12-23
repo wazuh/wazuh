@@ -51,7 +51,7 @@ namespace
 
     /// Same variable w_homedir() honours for the manager (defs.h WAZUH_HOME_ENV).
     constexpr const char* HOME_ENV = "WAZUH_MANAGER_HOME";
-    constexpr const char* DEFAULT_FILE_NAME = "wazuh-manager.conf";
+    constexpr std::string_view DEFAULT_FILE_NAME = manager_config::CONFIG_FILE_NAME;
 
     void usage(std::FILE* out)
     {
@@ -75,7 +75,7 @@ namespace
                    "                      takes no argument of its own.\n"
                    "\n"
                    "Options:\n"
-                   "  -f <file>           Configuration file (default: /etc/wazuh-manager/wazuh-manager.conf,\n"
+                   "  -f <file>           Configuration file (default: /etc/wazuh-manager/wazuh-manager.yml,\n"
                    "                      whatever the home).\n"
                    "  -H <home>           Manager home used to resolve relative paths (default: $WAZUH_MANAGER_HOME,\n"
                    "                      else the parent of the bin/ directory holding this program).\n"
@@ -536,7 +536,9 @@ namespace
         std::error_code ec;
         if (!std::filesystem::is_regular_file(filePath, ec))
         {
-            return environmentError("configuration file not found: " + filePath.string());
+            // A 5.0 installation that was never converted has only the XML file: say how to convert it.
+            const auto hint = manager_config::legacyConfigHint(filePath);
+            return environmentError("configuration file not found: " + filePath.string() + (hint ? "; " + *hint : ""));
         }
 
         // File-existence checks are ours to do (bundle/leaf get their own, distinct messages below):

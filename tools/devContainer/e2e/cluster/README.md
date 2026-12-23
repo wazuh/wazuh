@@ -49,12 +49,11 @@ sudo ./cluster/setup-master.sh         # turn the host manager into the cluster 
 ./cluster/cluster.sh down              # remove the workers
 ```
 
-`setup-master.sh` (root) writes a `<cluster>` block into `/etc/wazuh-manager/wazuh-manager.conf`
+`setup-master.sh` (root) replaces the `cluster` section of `/etc/wazuh-manager/wazuh-manager.yml`
 (`node_type` `master`, node name `MASTER_NODE_NAME`, default `master`; port 1516, `bind_addr`
-`0.0.0.0`, the key and name of `cluster/.env`), replacing the first existing one or inserting it
-before `</wazuh_config>`. The first run keeps the original as `wazuh-manager.conf.bak`. The new file
-is validated with `wazuh-manager-conf -f <file> validate` before it replaces the configuration (an
-invalid one leaves it untouched); then the script restarts the manager (`systemctl` when systemd is
+`0.0.0.0`, the key and name of `cluster/.env`). The first run keeps the original as
+`wazuh-manager.yml.bak`. The edited file is validated with `wazuh-manager-conf -f <file> validate` before it
+replaces the configuration (an invalid one leaves it untouched; comments in the file are not kept); then the script restarts the manager (`systemctl` when systemd is
 PID 1, `wazuh-manager-control restart` otherwise) and fails unless `wazuh-manager-clusterd` is running.
 
 `cluster.sh up` refuses to start unless the base stack's network exists, the `wazuh-indexer` container
@@ -64,9 +63,8 @@ its node name (the container's hostname) and the host ports that reach it.
 
 Each worker installs the e2e certificates of the first manager node, `wazuh-1` (the same files and
 CA replacement as `../wazuh_copy_certs.sh`), stores the indexer user (`wazuh-manager`) and password
-in its keystore, rewrites every `<host>https://…</host>` of its configuration (the indexer hosts) to `https://wazuh-indexer:9200`, writes its own
-`<cluster>` block (`node_type` `worker`, `<node>host.docker.internal</node>`), validates the file and
-starts the manager.
+in its keystore, sets `indexer.hosts` to `https://wazuh-indexer:9200`, replaces its `cluster` section
+(`node_type` `worker`, `nodes` `[host.docker.internal]`), validates the file and starts the manager.
 
 ## Credentials and secrets
 
@@ -76,7 +74,7 @@ The worker needs two secrets, and both reach it as files mounted by compose
 
 | Secret | Source | Use in the worker |
 |---|---|---|
-| `cluster_key` | `WAZUH_CLUSTER_KEY` in `cluster/.env` (the value the master was configured with) | `<cluster><key>` of the worker's configuration |
+| `cluster_key` | `WAZUH_CLUSTER_KEY` in `cluster/.env` (the value the master was configured with) | `cluster.key` of the worker's configuration |
 | `indexer_password` | `WAZUH_INDEXER_MANAGER_PASSWORD` in `../.credentials.env` | piped into the worker's keystore (`indexer`/`password`) |
 
 `cluster.sh up` writes them to `cluster/.secrets/` (directory 0700, files 0600,
@@ -151,7 +149,7 @@ docker run -d --name wazuh-agent-4x-pinned --hostname wazuh-agent-4x-pinned \
 | `WAZUH_MANAGER_DEB` | — | Package of the `local` source (`init.sh`). |
 | `WAZUH_ARCH` | autodetected | Package architecture (`init.sh`). |
 | `MASTER_NODE_NAME` | `master` | Node name of the host manager (`setup-master.sh`). |
-| `WAZUH_MANAGER_HOME` | `/var/wazuh-manager` | Host manager whose `bin/` `setup-master.sh` runs; the configuration stays `/etc/wazuh-manager/wazuh-manager.conf` (`WAZUH_MANAGER_CONF` overrides the file). |
+| `WAZUH_MANAGER_HOME` | `/var/wazuh-manager` | Host manager whose `bin/` `setup-master.sh` runs; the configuration stays `/etc/wazuh-manager/wazuh-manager.yml` (`WAZUH_MANAGER_CONF` overrides the file). |
 | `WAZUH_CLUSTER_KEY` | generated | Shared cluster key, kept in `cluster/.env`. An exported value replaces the stored one in `init.sh` and `setup-master.sh`, which rewrite `cluster/.env`; `cluster.sh` uses the same precedence but never writes `.env`, so a key exported only at `cluster.sh up` time will not match the master's: export it when running `setup-master.sh` too. |
 | `WAZUH_CLUSTER_NAME` | `wazuh` | Cluster name of the master and the workers, kept in `cluster/.env` like the key. |
 | `WAZUH_E2E_CREDENTIALS` | `../.credentials.env` | Credentials file `cluster.sh` takes the indexer password from. |

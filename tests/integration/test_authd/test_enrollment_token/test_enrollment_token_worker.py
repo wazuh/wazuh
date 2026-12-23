@@ -219,7 +219,7 @@ def test_enrollment_token_worker(test_configuration, test_metadata, clean_enroll
             brief: Remove the enrollment token store before and after the test.
         - set_wazuh_configuration:
             type: fixture
-            brief: Apply changes to the wazuh-manager.conf configuration.
+            brief: Apply changes to the wazuh-manager.yml configuration.
         - truncate_monitored_files:
             type: fixture
             brief: Truncate all the log files and json alerts files before and after the test execution.

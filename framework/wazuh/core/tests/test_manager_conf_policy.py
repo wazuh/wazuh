@@ -2,7 +2,7 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
-"""wazuh.core.manager_conf_policy: protected sections of etc/wazuh-manager.conf (api.yaml upload_configuration)."""
+"""wazuh.core.manager_conf_policy: protected sections of etc/wazuh-manager.yml (api.yaml upload_configuration)."""
 
 from copy import deepcopy
 

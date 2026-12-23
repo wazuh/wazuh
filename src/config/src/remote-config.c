@@ -208,7 +208,9 @@ static int w_remoted_json_https_rate(const cJSON *https, const char *key, int ma
     }
 
     if (!cJSON_IsNumber(item) || item->valuedouble < 0 || item->valuedouble > max_value) {
-        w_mconf_json_invalid(key, item);
+        char option[64];
+        snprintf(option, sizeof(option), "remote.https.%s", key);
+        w_mconf_json_invalid(option, item);
         return (OS_INVALID);
     }
 
@@ -330,8 +332,8 @@ int Read_Remote_JSON(const struct cJSON *remote, void *d1)
 
         if (item = cJSON_GetObjectItem(legacy, "connection_overtake_time"), cJSON_IsNumber(item)) {
             if (item->valueint < 0 || item->valueint > 3600) {
-                mwarn("Invalid value for element '%s':'%d'. Setting to default value: '%d'.",
-                      "connection_overtake_time", item->valueint, logr->connection_overtake_time);
+                mwarn("Invalid value for option '%s':'%d'. Setting to default value: '%d'.",
+                      "remote.legacy.connection_overtake_time", item->valueint, logr->connection_overtake_time);
             } else {
                 logr->connection_overtake_time = item->valueint;
             }
@@ -367,7 +369,7 @@ int Read_Remote_JSON(const struct cJSON *remote, void *d1)
                 logr->https.verification_mode = REMOTED_HTTPS_VERIFY_FULL;
             } else {
                 // Reject, don't fall back: a typo must not silently disable certificate verification.
-                w_mconf_json_invalid("verification_mode", item);
+                w_mconf_json_invalid("remote.https.verification_mode", item);
                 return (OS_INVALID);
             }
         }
@@ -385,7 +387,7 @@ int Read_Remote_JSON(const struct cJSON *remote, void *d1)
             long max_body_size = w_mconf_json_size(item);
 
             if (max_body_size <= 0) {
-                w_mconf_json_invalid("max_body_size", item);
+                w_mconf_json_invalid("remote.https.max_body_size", item);
                 return (OS_INVALID);
             }
             logr->https.max_body_size = max_body_size;

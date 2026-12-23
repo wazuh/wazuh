@@ -123,7 +123,7 @@ extern const wm_context WM_TASK_MANAGER_CONTEXT;
 int wm_task_manager_read(const OS_XML *xml, xml_node **nodes, wmodule *module);
 
 /**
- * @brief Reader of the `task-manager` section of the effective document (etc/wazuh-manager.conf).
+ * @brief Reader of the `task-manager` section of the effective document (etc/wazuh-manager.yml).
  *
  * `module` must already be initialised by wm_task_manager_read(NULL, NULL, module). A NULL section
  * keeps the defaults, but `agents_disconnection_time` is still read from `global` -- the sweep

@@ -1,7 +1,7 @@
 - name: Command config wazuh manager  for RIDS
   description: Command config wazuh manager for RIDS
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
   metadata:
     remoted.verify_msg_id: 1
     remoted.worker_pool: 4
@@ -11,7 +11,7 @@
 - name: Command config wazuh manager  for RIDS
   description: Command config wazuh manager for RIDS
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
   metadata:
     remoted.verify_msg_id: 1
     remoted.worker_pool: 1
@@ -20,7 +20,7 @@
 - name: Command config wazuh manager  for RIDS
   description: Command config wazuh manager for RIDS
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
   metadata:
     remoted.verify_msg_id: 0
     remoted.worker_pool: 4
