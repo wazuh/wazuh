@@ -551,7 +551,7 @@ TEST_F(CMStoreComponentTest, UpdateResourceByUUID)
 
     auto uuid = ns->createResource("decoder/upd/0", cm::store::ResourceType::DECODER, makeDecoderJson("decoder/upd/0"));
 
-    EXPECT_NO_THROW(ns->updateResourceByUUID(uuid, makeDecoderJson("decoder/upd/0", uuid, false)));
+    EXPECT_NO_THROW(ns->updateResourceByUUID(uuid, "decoder/upd/0", makeDecoderJson("decoder/upd/0", uuid, false)));
 
     auto asset = ns->getAssetByUUID(uuid);
     auto enabledOpt = asset.getBool("/enabled");
@@ -574,7 +574,7 @@ TEST_F(CMStoreComponentTest, UpdateWithMismatchedUUIDAThrows)
     auto badJson = makeDecoderJson("decoder/m/0", "00000000-0000-4000-a000-000000000000");
     EXPECT_THROW(ns->updateResourceByName("decoder/m/0", cm::store::ResourceType::DECODER, badJson),
                  std::runtime_error);
-    EXPECT_THROW(ns->updateResourceByUUID(uuid, badJson), std::runtime_error);
+    EXPECT_THROW(ns->updateResourceByUUID(uuid, "decoder/m/0", badJson), std::runtime_error);
 }
 
 TEST_F(CMStoreComponentTest, CreateDuplicateResourceThrows)

@@ -29,7 +29,7 @@ make -C src TARGET=manager build-external
 make -C src TARGET=manager
 ```
 
-This route may be required on RHEL 9, where the default route does not link (see [Installation on RHEL 9](setup.md#installation-on-rhel-9) for the reason and the packages it needs). `install.sh` works after it; `cpython` still comes prebuilt, and on RHEL 9 `install.sh` needs `libxcrypt-compat` for it (see [Build External Dependencies](build-external-dependencies.md)).
+The default route also builds on RHEL 9, where `make deps` delivers the C++ runtime the precompiled dependencies need (see [Installation on RHEL 9](setup.md#installation-on-rhel-9)). Use this route to build every dependency with the compiler of the system; that section lists the packages it needs. `install.sh` works after it; `cpython` still comes prebuilt, and on RHEL 9 `install.sh` needs `libxcrypt-compat` for it (see [Build External Dependencies](build-external-dependencies.md)).
 
 ### Build Options
 

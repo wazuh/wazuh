@@ -634,7 +634,7 @@ void CrudService::upsertResource(const cm::store::NamespaceId& nsId,
 
                 if (existsByUUIDWithType(nsReader, uuid, type))
                 {
-                    ns->updateResourceByUUID(uuid, integ.toJson());
+                    ns->updateResourceByUUID(uuid, name, integ.toJson());
                 }
                 else
                 {
@@ -653,7 +653,7 @@ void CrudService::upsertResource(const cm::store::NamespaceId& nsId,
 
                 if (existsByUUIDWithType(nsReader, uuid, type))
                 {
-                    ns->updateResourceByUUID(uuid, kvdbJson);
+                    ns->updateResourceByUUID(uuid, name, kvdbJson);
                 }
                 else
                 {
