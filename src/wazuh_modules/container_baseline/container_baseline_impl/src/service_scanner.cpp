@@ -1,8 +1,8 @@
 #include "service_scanner.hpp"
 
-#include <dirent.h>
+#include "container_file.hpp"
 
-#include <fstream>
+#include <algorithm>
 #include <set>
 #include <sstream>
 
@@ -30,32 +30,24 @@ bool EndsWith(const std::string& s, const std::string& suffix)
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-// Units symlinked under any <rootfs>/etc/systemd/system/*.wants directory are the
+// Units symlinked under any /etc/systemd/system/*.wants directory are the
 // enabled ones — `systemctl enable` creates exactly those links.
-std::set<std::string> EnabledUnits(const std::string& rootfs)
+std::set<std::string> EnabledUnits(const std::string& rootfs, bool& failed)
 {
     std::set<std::string> enabled;
-    const std::string base = rootfs + "/etc/systemd/system";
+    const std::string base = "/etc/systemd/system";
 
-    DIR* d = ::opendir(base.c_str());
-    if (!d) return enabled;
+    std::vector<std::string> names;
+    if (ListContainerDirectory(rootfs, base, names) == FileState::Error) failed = true;
 
-    while (auto* ent = ::readdir(d))
+    for (const auto& name : names)
     {
-        const std::string name = ent->d_name;
         if (!EndsWith(name, ".wants")) continue;
 
-        DIR* wd = ::opendir((base + "/" + name).c_str());
-        if (!wd) continue;
-        while (auto* went = ::readdir(wd))
-        {
-            const std::string unit = went->d_name;
-            if (unit == "." || unit == "..") continue;
-            enabled.insert(unit);
-        }
-        ::closedir(wd);
+        std::vector<std::string> units;
+        if (ListContainerDirectory(rootfs, base + "/" + name, units) == FileState::Error) failed = true;
+        enabled.insert(units.begin(), units.end());
     }
-    ::closedir(d);
     return enabled;
 }
 
@@ -88,41 +80,41 @@ void ParseUnitFile(const std::string& contents, std::string& description, std::s
     }
 }
 
-std::vector<ServiceBaselineRow> ScanContainerServices(pid_t pid)
+std::vector<ServiceBaselineRow> ScanContainerServices(const std::string& rootfs, bool& failed)
 {
     std::vector<ServiceBaselineRow> out;
-    const std::string rootfs = "/proc/" + std::to_string(pid) + "/root";
-    const auto enabled = EnabledUnits(rootfs);
+    const auto enabled = EnabledUnits(rootfs, failed);
 
     std::set<std::string> seen; // a unit may appear in several dirs — highest precedence wins.
+    std::uint64_t remaining = MAX_DIRECTORY_FILES_BYTES;
 
     for (const char* dir : kUnitDirs)
     {
-        const std::string path = rootfs + dir;
-        DIR* d = ::opendir(path.c_str());
-        if (!d) continue;
+        std::vector<std::string> names;
+        if (ListContainerDirectory(rootfs, dir, names) == FileState::Error) failed = true;
 
-        while (auto* ent = ::readdir(d))
+        for (const auto& fname : names)
         {
-            const std::string fname = ent->d_name;
             if (!EndsWith(fname, ".service") || fname.size() <= 8) continue;
             if (!seen.insert(fname).second) continue;
 
-            std::ifstream f{path + "/" + fname};
-            if (!f) continue;
-            std::stringstream buf;
-            buf << f.rdbuf();
+            const std::string path = std::string(dir) + "/" + fname;
+            std::string content;
+            const auto state = ReadContainerFile(rootfs, path, std::min(MAX_SMALL_FILE_BYTES, remaining), content);
+
+            if (state == FileState::Error) failed = true;
+            if (state == FileState::Error || state == FileState::Absent) continue;
+            remaining -= content.size();
 
             ServiceBaselineRow row;
             row.name = fname.substr(0, fname.size() - 8);
-            ParseUnitFile(buf.str(), row.description, row.executable);
+            ParseUnitFile(content, row.description, row.executable);
             row.state     = "unknown";
             row.enabled   = enabled.count(fname) ? "enabled" : "disabled";
             row.type      = "systemd";
-            row.file_path = std::string(dir) + "/" + fname;
+            row.file_path = path;
             out.push_back(std::move(row));
         }
-        ::closedir(d);
     }
     return out;
 }

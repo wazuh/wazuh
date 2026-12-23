@@ -561,14 +561,22 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         // one of them in its writable layer re-reads that part only.
         const auto imageDigest = identity.context ? identity.context->image_digest : std::string {};
         const auto rootfs = "/proc/" + std::to_string(pid) + "/root";
+        unsigned   failedClasses = 0;
 
         if (reads(SCAN_ACCOUNTS)) {
             const auto accounts = FindOrScanImagePart(imageContent, imageDigest, ImagePart::accounts, rootfs,
-                                                      [pid](ImageContentCache::Entry& entry) {
-                                                          entry.users  = ScanContainerUsers(pid);
-                                                          entry.groups = ScanContainerGroups(pid);
+                                                      [&rootfs](ImageContentCache::Entry& entry) {
+                                                          entry.users  = ScanContainerUsers(rootfs, entry.failed);
+                                                          entry.groups = ScanContainerGroups(rootfs, entry.failed);
+
+                                                          // Either file alone would give wrong memberships.
+                                                          if (entry.failed) {
+                                                              entry.users.clear();
+                                                              entry.groups.clear();
+                                                          }
                                                           ResolveAccountMemberships(entry.users, entry.groups);
                                                       });
+            if (accounts->failed) failedClasses |= SCAN_ACCOUNTS;
 
             for (auto row : accounts->users) {
                 ApplyIdentity(row, identity);
@@ -583,9 +591,10 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
 
         if (reads(SCAN_PACKAGES)) {
             const auto packages = FindOrScanImagePart(imageContent, imageDigest, ImagePart::packages, rootfs,
-                                                      [pid](ImageContentCache::Entry& entry) {
-                                                          entry.packages = ScanContainerPackages(pid);
+                                                      [&rootfs](ImageContentCache::Entry& entry) {
+                                                          entry.packages = ScanContainerPackages(rootfs, entry.failed);
                                                       });
+            if (packages->failed) failedClasses |= SCAN_PACKAGES;
 
             for (auto row : packages->packages) {
                 ApplyIdentity(row, identity);
@@ -595,9 +604,10 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
 
         if (reads(SCAN_OS)) {
             const auto os = FindOrScanImagePart(imageContent, imageDigest, ImagePart::os, rootfs,
-                                                [pid](ImageContentCache::Entry& entry) {
-                                                    entry.os = ScanContainerOs(pid);
+                                                [&rootfs](ImageContentCache::Entry& entry) {
+                                                    entry.os = ScanContainerOs(rootfs, entry.failed);
                                                 });
+            if (os->failed) failedClasses |= SCAN_OS;
 
             for (auto row : os->os) {
                 ApplyIdentity(row, identity);
@@ -632,7 +642,11 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
         }
 
         if (reads(SCAN_SERVICES)) {
-            for (auto row : ScanContainerServices(pid)) {
+            bool failed = false;
+            const auto services = ScanContainerServices(rootfs, failed);
+            if (failed) failedClasses |= SCAN_SERVICES;
+
+            for (auto row : services) {
                 ApplyIdentity(row, identity);
                 emit("dbsync_services", BuildServiceDbsyncRow(row));
             }
@@ -663,6 +677,7 @@ int RunSyscollectorDbsyncBaselineFrom(const ContainerDiscoverer& discover,
             // stale rows accumulating forever.
             status.netns_host_scoped = scope.netCollapsedToHost();
             status.netns_unreadable  = setnsFailed;
+            status.unreadable_tables = failedClasses;
             status_sink(status);
         }
     }

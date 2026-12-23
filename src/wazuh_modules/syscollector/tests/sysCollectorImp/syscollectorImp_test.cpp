@@ -8858,6 +8858,7 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
     std::map<std::string, bool> scanned = {{"a", true}, {"b", true}};
     bool available = true;
     bool partial = false;
+    unsigned unreadableTables = 0;
     containerListHook = [&](cb_container_id_sink_t sink, void* ctx)
     {
         if (!available)
@@ -8882,6 +8883,7 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
             outcome.partial = partial;
             outcome.netns_host_scoped = partial;
             outcome.netns_unreadable = partial;
+            outcome.unreadable_tables = unreadableTables;
             status(&outcome, ctx);
         }
 
@@ -8928,6 +8930,12 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
     module.runContainerBaselinePass();
     EXPECT_EQ(flags().count("b"), 1u) << "a partial scan keeps the rows it did not read";
     EXPECT_TRUE(events.empty());
+    partial = false;
+    unreadableTables = CB_CLASS_PROCESSES;
+    module.runContainerBaselinePass();
+    EXPECT_EQ(flags().count("b"), 1u) << "a table that could not be read keeps its rows";
+    EXPECT_TRUE(events.empty());
+    unreadableTables = 0;
     scanned["b"] = true;
     module.m_paused = true;
     module.runContainerBaselinePass();

@@ -49,6 +49,10 @@ class ImageContentCache
             std::vector<GroupBaselineRow>   groups;
             std::vector<PackageBaselineRow> packages;
             std::vector<OsBaselineRow>      os;
+
+            /// Set by the scan when a source could not be read. Such an entry
+            /// is returned to its own container and never retained.
+            bool failed {false};
         };
 
         /// @brief Cached rows for `key` (an image digest and part, see

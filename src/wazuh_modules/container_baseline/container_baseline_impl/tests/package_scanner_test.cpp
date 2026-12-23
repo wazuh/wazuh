@@ -1,5 +1,8 @@
+#include "container_file.hpp"
 #include "package_scanner.hpp"
 
+#include <sqlite3.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdlib>
@@ -14,6 +17,7 @@ using wazuh::container_baseline::DetectPackageDbs;
 using wazuh::container_baseline::PackageBaselineRow;
 using wazuh::container_baseline::PackageDbFormat;
 using wazuh::container_baseline::ParseApkBlock;
+using wazuh::container_baseline::ScanContainerPackages;
 
 TEST(ParseApkBlock, ParsesTypicalAlpineEntry)
 {
@@ -164,7 +168,79 @@ TEST_F(DetectPackageDbsTest, DetectsSysimageRpmLocation)
     EXPECT_EQ(found[0], PackageDbFormat::RpmSqlite);
 }
 
+TEST_F(DetectPackageDbsTest, AnUnusableDatabaseHidesTheOlderOne)
+{
+    Touch("/var/lib/rpm/Packages");
+    ASSERT_EQ(0, ::mkfifo((root_ + "/var/lib/rpm/rpmdb.sqlite").c_str(), 0600));
+    const auto found = DetectPackageDbs(root_);
+    ASSERT_EQ(found.size(), 1u);
+    EXPECT_EQ(found[0], PackageDbFormat::RpmSqlite);
+
+    bool failed = false;
+    EXPECT_TRUE(ScanContainerPackages(root_, failed).empty());
+    EXPECT_FALSE(failed);
+}
+
+TEST_F(DetectPackageDbsTest, ReadsDpkgAndStatusD)
+{
+    const std::string block = "Package: base-files\nVersion: 12\nArchitecture: amd64\n";
+    bool failed = false;
+
+    Touch("/var/lib/dpkg/status.d/base-files");
+    std::ofstream{root_ + "/var/lib/dpkg/status.d/base-files"} << block;
+    Touch("/var/lib/dpkg/status.d/base-files.md5sums");
+    auto rows = ScanContainerPackages(root_, failed);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].name, "base-files");
+
+    std::ofstream{root_ + "/var/lib/dpkg/status"} << block << "Status: install ok installed\n\n";
+    rows = ScanContainerPackages(root_, failed);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].version, "12");
+    EXPECT_FALSE(failed);
+}
+
+TEST_F(DetectPackageDbsTest, ReadsRpmSqliteWithItsWal)
+{
+    // The row is only in the write-ahead log until the last connection closes.
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    sqlite3* db = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_open((root_ + "/var/lib/rpm/rpmdb.sqlite").c_str(), &db));
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(db, "PRAGMA journal_mode=WAL; CREATE TABLE Packages(hnum INTEGER PRIMARY KEY, blob BLOB);",
+                                      nullptr, nullptr, nullptr));
+
+    // An RPM header blob: one tag (name), then its value.
+    const std::string blob("\0\0\0\1\0\0\0\5\0\0\3\xe8\0\0\0\6\0\0\0\0\0\0\0\1bash\0", 29);
+    sqlite3_stmt* insert = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_prepare_v2(db, "INSERT INTO Packages(blob) VALUES (?);", -1, &insert, nullptr));
+    sqlite3_bind_blob(insert, 1, blob.data(), static_cast<int>(blob.size()), SQLITE_STATIC);
+    ASSERT_EQ(SQLITE_DONE, sqlite3_step(insert));
+    sqlite3_finalize(insert);
+
+    bool failed = false;
+    const auto rows = ScanContainerPackages(root_, failed);
+    sqlite3_close(db);
+
+    EXPECT_FALSE(failed);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].name, "bash");
+}
+
+TEST_F(DetectPackageDbsTest, MorePackagesThanTheLimitAreReportedAsNone)
+{
+    Touch("/lib/apk/db/installed");
+    {
+        std::ofstream installed{root_ + "/lib/apk/db/installed"};
+        for (std::size_t i = 0; i <= wazuh::container_baseline::MAX_TABLE_ROWS; ++i) installed << "P:a\n\n";
+    }
+    bool failed = false;
+    EXPECT_TRUE(ScanContainerPackages(root_, failed).empty());
+    EXPECT_FALSE(failed);
+}
+
 TEST(ScanContainerPackages, MissingRootfsYieldsEmpty)
 {
-    EXPECT_TRUE(wazuh::container_baseline::ScanContainerPackages(-1).empty());
+    bool failed = false;
+    EXPECT_TRUE(ScanContainerPackages("/proc/-1/root", failed).empty());
+    EXPECT_FALSE(failed);
 }

@@ -1,21 +1,16 @@
 #include "image_content_cache.hpp"
 
+#include "container_file.hpp"
 #include "image_source_files.hpp"
 
-#include <dirent.h>
 #include <sys/stat.h>
 
-#include <algorithm>
 #include <string>
 #include <vector>
 
 namespace wazuh::container_baseline {
 
 namespace {
-
-// Bounds a source directory that is not what it claims to be; a distroless
-// status.d holds tens of files.
-constexpr std::size_t kMaxDirectoryEntries = 4096;
 
 // Nanoseconds: an in-place write keeps size and inode, and a trigger re-scans
 // in the same second as the write.
@@ -28,61 +23,42 @@ void AppendSizeAndMtime(std::string& out, const struct stat& st)
     out += std::to_string(static_cast<int64_t>(st.st_mtim.tv_nsec));
 }
 
-// stat(), not lstat(): the scanners read through links.
-void AppendStat(std::string& out, const std::string& path)
+// The scanners read through links, resolved the same way.
+void AppendStat(std::string& out, const std::string& rootfs, const std::string& path)
 {
-    struct stat st {};
+    const auto found = FindContainerPath(rootfs, path);
 
-    if (::stat(path.c_str(), &st) != 0)
+    if (found.state != FileState::Ok)
     {
-        out += "-;"; // absent, and distinct from any present state
+        out += found.state == FileState::Absent ? "-;" : "!;"; // distinct from any present state
         return;
     }
 
-    AppendSizeAndMtime(out, st);
+    AppendSizeAndMtime(out, found.st);
     out += ':';
-    out += std::to_string(static_cast<uint64_t>(st.st_ino));
+    out += std::to_string(static_cast<uint64_t>(found.st.st_ino));
     out += ';';
 }
 
 // The directory itself, then every entry in name order, so a rewritten file
 // is a change even when the directory is not.
-void AppendDirectory(std::string& out, const std::string& path)
+void AppendDirectory(std::string& out, const std::string& rootfs, const std::string& path)
 {
-    AppendStat(out, path);
-
-    DIR* dir = ::opendir(path.c_str());
-
-    if (dir == nullptr)
-    {
-        return;
-    }
+    AppendStat(out, rootfs, path);
 
     std::vector<std::string> names;
 
-    while (const dirent* entry = ::readdir(dir))
+    // One that is not listed is not read by the scanner either.
+    if (ListContainerDirectory(rootfs, path, names) != FileState::Ok)
     {
-        const std::string name = entry->d_name;
-
-        if (name == "." || name == "..")
-        {
-            continue;
-        }
-        if (names.size() == kMaxDirectoryEntries)
-        {
-            break;
-        }
-        names.push_back(name);
+        return;
     }
-    ::closedir(dir);
-
-    std::sort(names.begin(), names.end());
 
     for (const auto& name : names)
     {
         out += name;
         out += '=';
-        AppendStat(out, path + "/" + name);
+        AppendStat(out, rootfs, path + "/" + name);
     }
 }
 
@@ -90,17 +66,17 @@ void AppendDirectory(std::string& out, const std::string& path)
 // copy it up, separately in each container. So missing and empty read the
 // same, and a non-empty one contributes no inode: replicas of one image must
 // keep agreeing on their fingerprint.
-void AppendWal(std::string& out, const std::string& path)
+void AppendWal(std::string& out, const std::string& rootfs, const std::string& path)
 {
-    struct stat st {};
+    const auto found = FindContainerPath(rootfs, path);
 
-    if (::stat(path.c_str(), &st) != 0 || st.st_size == 0)
+    if (found.state != FileState::Ok || found.st.st_size == 0)
     {
         out += "-;";
         return;
     }
 
-    AppendSizeAndMtime(out, st);
+    AppendSizeAndMtime(out, found.st);
     out += ';';
 }
 
@@ -124,16 +100,16 @@ std::string FingerprintImageSourcesAt(const std::string& rootfs, unsigned source
         switch (files[i].kind)
         {
             case ImageSourceKind::Directory:
-                AppendDirectory(fingerprint, rootfs + files[i].path);
+                AppendDirectory(fingerprint, rootfs, files[i].path);
                 break;
 
             case ImageSourceKind::Wal:
-                AppendWal(fingerprint, rootfs + files[i].path);
+                AppendWal(fingerprint, rootfs, files[i].path);
                 break;
 
             case ImageSourceKind::File:
             default:
-                AppendStat(fingerprint, rootfs + files[i].path);
+                AppendStat(fingerprint, rootfs, files[i].path);
                 break;
         }
     }
@@ -273,7 +249,10 @@ FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, I
     ImageContentCache::Entry fresh;
     fresh.fingerprint = fingerprint;
     scan(fresh);
-    return cache.store(key, std::move(fresh));
+
+    // An empty key is not retained.
+    const bool failed = fresh.failed;
+    return cache.store(failed ? std::string {} : key, std::move(fresh));
 }
 
 } // namespace wazuh::container_baseline

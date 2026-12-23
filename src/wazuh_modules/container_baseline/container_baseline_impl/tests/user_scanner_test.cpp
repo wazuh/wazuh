@@ -137,12 +137,16 @@ TEST(ParseGroupLine, RejectsNonNumericGid)
 
 TEST(ScanContainerUsers, MissingRootfsYieldsEmpty)
 {
-    EXPECT_TRUE(wazuh::container_baseline::ScanContainerUsers(-1).empty());
+    bool failed = false;
+    EXPECT_TRUE(wazuh::container_baseline::ScanContainerUsers("/proc/-1/root", failed).empty());
+    EXPECT_FALSE(failed);
 }
 
 TEST(ScanContainerGroups, MissingRootfsYieldsEmpty)
 {
-    EXPECT_TRUE(wazuh::container_baseline::ScanContainerGroups(-1).empty());
+    bool failed = false;
+    EXPECT_TRUE(wazuh::container_baseline::ScanContainerGroups("/proc/-1/root", failed).empty());
+    EXPECT_FALSE(failed);
 }
 
 // Groups out of gid order and a duplicated gid, as the host's syscollector reports them.

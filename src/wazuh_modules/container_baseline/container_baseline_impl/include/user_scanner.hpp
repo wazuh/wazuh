@@ -2,8 +2,6 @@
 
 #include "container_context.hpp"
 
-#include <sys/types.h>
-
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -58,13 +56,15 @@ struct GroupBaselineRow : ContainerScoped
 /// @brief Parse one group(5) line ("name:passwd:gid:member1,member2").
 [[nodiscard]] bool ParseGroupLine(std::string_view line, GroupBaselineRow& row);
 
-/// @brief Read /proc/<pid>/root/etc/passwd for a live PID inside the target
-/// container. A distroless/scratch image simply has no such file — that is an
-/// empty result, not an error (spike edge-case decision).
-[[nodiscard]] std::vector<UserBaselineRow> ScanContainerUsers(pid_t pid);
+/// @brief Read /etc/passwd from the container whose root is `rootfs`
+/// ("/proc/<pid>/root"). A distroless/scratch image simply has no such file —
+/// that is an empty result, not an error (spike edge-case decision).
+/// @param failed Set when the file could not be read, so an empty result says
+///               nothing about the container. Never cleared.
+[[nodiscard]] std::vector<UserBaselineRow> ScanContainerUsers(const std::string& rootfs, bool& failed);
 
-/// @brief Read /proc/<pid>/root/etc/group. Same absent-file semantics.
-[[nodiscard]] std::vector<GroupBaselineRow> ScanContainerGroups(pid_t pid);
+/// @brief Read /etc/group. Same absent-file and `failed` semantics.
+[[nodiscard]] std::vector<GroupBaselineRow> ScanContainerGroups(const std::string& rootfs, bool& failed);
 
 /// @brief Give the rows the membership syscollector reports for the host,
 /// which reads it through NSS and cannot be pointed at a container's files:

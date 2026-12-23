@@ -65,12 +65,14 @@ int main(int argc, char** argv)
     }
 
     if (what == "all" || what == "services") {
-        for (auto row : ScanContainerServices(pid)) {
+        bool failed = false;
+        for (auto row : ScanContainerServices("/proc/" + std::to_string(pid) + "/root", failed)) {
             ApplyIdentity(row, identity);
             const auto [id, json] = BuildServiceJson(row);
             std::printf("%s | wazuh-states-inventory-services | %s\n", id.c_str(), json.c_str());
             ++svcs;
         }
+        if (failed) std::fprintf(stderr, "some files could not be read: rows are missing\n");
     }
 
     if (what == "all" || what == "hardware") {

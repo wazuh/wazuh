@@ -84,11 +84,13 @@ struct AccountNames
     static AccountNames ForPid(pid_t pid)
     {
         AccountNames names;
-        for (const auto& user : ScanContainerUsers(pid))
+        const std::string rootfs = "/proc/" + std::to_string(pid) + "/root";
+        bool failed = false; // a file that cannot be read leaves its names empty.
+        for (const auto& user : ScanContainerUsers(rootfs, failed))
         {
             names.users.emplace(user.uid, user.name);
         }
-        for (const auto& group : ScanContainerGroups(pid))
+        for (const auto& group : ScanContainerGroups(rootfs, failed))
         {
             names.groups.emplace(group.gid, group.name);
         }

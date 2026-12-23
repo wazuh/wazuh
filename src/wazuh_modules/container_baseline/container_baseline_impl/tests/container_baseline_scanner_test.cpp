@@ -2,6 +2,7 @@
 #include "container_baseline_scanner.hpp"
 #include "pid_resolver.hpp"
 
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -970,4 +971,26 @@ TEST(SingleContainerBaseline, ARefusedContextSkipsTheContainerEntirely)
     EXPECT_TRUE(rec.rows.empty()) << "rows were emitted for a container with no stored context";
     EXPECT_TRUE(rec.statuses.empty());
     EXPECT_EQ(1u, rec.contexts.size()) << "the sink should be asked exactly once before giving up";
+}
+
+TEST(BaselineOrchestrator, FilesThatCannotBeReadAreReportedAndGiveNoRows)
+{
+    const auto discover = []() { return std::vector<ContainerIdentity>{MakeIdentity("unreadable")}; };
+    const auto pids = PidIndex::FromMap({{"unreadable", {::getpid()}}});
+    Recorder rec;
+
+    // No descriptor can be opened, as when the agent runs out of them.
+    struct rlimit saved {};
+    ASSERT_EQ(0, ::getrlimit(RLIMIT_NOFILE, &saved));
+    const struct rlimit none {0, saved.rlim_max};
+    ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &none));
+
+    const auto wanted = wazuh::container_baseline::SCAN_ACCOUNTS | wazuh::container_baseline::SCAN_PACKAGES;
+    RunSyscollectorDbsyncBaselineFrom(discover, pids, rec.rowSink(), rec.statusSink(), {},
+                                      [wanted](const std::string&) { return wanted; });
+    ASSERT_EQ(0, ::setrlimit(RLIMIT_NOFILE, &saved));
+
+    EXPECT_TRUE(rec.rows.empty());
+    ASSERT_NE(nullptr, rec.statusFor("unreadable"));
+    EXPECT_EQ(rec.statusFor("unreadable")->unreadable_tables, wanted);
 }

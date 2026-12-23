@@ -3879,6 +3879,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             bool partial{false};          // scan truncated / path missing
             bool netnsHostScoped{false};  // shares the host netns; rows are the node's, not the container's
             bool netnsUnreadable{false};  // could not enter the netns (CAP_SYS_ADMIN)
+            unsigned unreadableTables{0}; // CB_CLASS_* whose files the agent failed to read
         };
 
         // Delete detection must be suppressed for exactly the tables whose rows
@@ -3888,7 +3889,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
         // accumulate indefinitely.
         static bool detectDeletionsFor(const std::string& table, const Absence& absence)
         {
-            if (absence.partial)
+            if (absence.partial || (absence.unreadableTables & containerTableClass(table)) != 0)
             {
                 return false;
             }
@@ -4009,7 +4010,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             ++rowCount;
         }
 
-        void onStatus(const char* containerId, bool partial, bool hostNetns, bool unreadableNetns)
+        void onStatus(const char* containerId, bool partial, bool hostNetns, bool unreadableNetns, unsigned unreadableTables)
         {
             if (!containerId)
             {
@@ -4028,6 +4029,14 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             absence.partial = partial;
             absence.netnsHostScoped = hostNetns;
             absence.netnsUnreadable = unreadableNetns;
+            absence.unreadableTables = unreadableTables;
+
+            if (unreadableTables != 0)
+            {
+                self->m_logFunction(LOG_WARNING, "Container inventory: could not read the files behind " +
+                                    containerTablesLabel(unreadableTables) + " of container " + current +
+                                    "; its stored rows are kept.");
+            }
 
             if (partial)
             {
@@ -4097,7 +4106,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             a->onStatus(status->container_id,
                         status->partial != 0,
                         status->netns_host_scoped != 0,
-                        status->netns_unreadable != 0);
+                        status->netns_unreadable != 0,
+                        status->unreadable_tables);
         }
     };
 

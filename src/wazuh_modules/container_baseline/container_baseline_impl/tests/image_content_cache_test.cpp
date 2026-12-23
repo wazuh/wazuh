@@ -447,3 +447,18 @@ TEST(FindOrScanImagePart, AnEmptyDigestScansEveryTime)
     EXPECT_EQ(scans, 2);
     EXPECT_EQ(cache.size(), 0U);
 }
+
+TEST(FindOrScanImagePart, AFailedScanIsNotRetained)
+{
+    TempRootfs root;
+    root.write("etc/passwd", "root:x:0:0::/:/bin/sh\n");
+    ImageContentCache cache;
+
+    const auto rows = FindOrScanImagePart(cache, "sha256:a", ImagePart::accounts, root.at(""),
+                                          [](ImageContentCache::Entry & entry)
+    {
+        entry.failed = true;
+    });
+    EXPECT_TRUE(rows->failed);
+    EXPECT_EQ(cache.size(), 0u);
+}

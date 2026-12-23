@@ -1,9 +1,11 @@
 #include "user_scanner.hpp"
 
+#include "container_file.hpp"
+
 #include <charconv>
-#include <fstream>
 #include <map>
 #include <set>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -86,34 +88,36 @@ bool ParseGroupLine(std::string_view line, GroupBaselineRow& row)
 namespace {
 
 template <typename Row, typename Parser>
-std::vector<Row> ScanRootfsAccountFile(pid_t pid, const char* rel_path, Parser parse)
+std::vector<Row> ScanRootfsAccountFile(const std::string& rootfs, const char* path, Parser parse, bool& failed)
 {
     std::vector<Row> out;
+    std::string content;
 
-    // ENOENT here is the distroless case; EACCES/ESRCH means the PID died or
-    // the rootfs is unreadable — all yield the same empty (not error) result,
-    // and the caller decides whether to retry with another PID.
-    std::ifstream file{"/proc/" + std::to_string(pid) + "/root" + rel_path};
-    if (!file) return out;
+    const auto state = ReadContainerFile(rootfs, path, MAX_ACCOUNTS_FILE_BYTES, content);
+    if (state == FileState::Error) failed = true;
+    if (state != FileState::Ok) return out;
 
+    std::istringstream file{content};
     std::string line;
     while (std::getline(file, line)) {
         Row row;
-        if (parse(line, row)) out.push_back(std::move(row));
+        if (!parse(line, row)) continue;
+        if (out.size() == MAX_TABLE_ROWS) return {};
+        out.push_back(std::move(row));
     }
     return out;
 }
 
 } // namespace
 
-std::vector<UserBaselineRow> ScanContainerUsers(pid_t pid)
+std::vector<UserBaselineRow> ScanContainerUsers(const std::string& rootfs, bool& failed)
 {
-    return ScanRootfsAccountFile<UserBaselineRow>(pid, "/etc/passwd", ParsePasswdLine);
+    return ScanRootfsAccountFile<UserBaselineRow>(rootfs, "/etc/passwd", ParsePasswdLine, failed);
 }
 
-std::vector<GroupBaselineRow> ScanContainerGroups(pid_t pid)
+std::vector<GroupBaselineRow> ScanContainerGroups(const std::string& rootfs, bool& failed)
 {
-    return ScanRootfsAccountFile<GroupBaselineRow>(pid, "/etc/group", ParseGroupLine);
+    return ScanRootfsAccountFile<GroupBaselineRow>(rootfs, "/etc/group", ParseGroupLine, failed);
 }
 
 void ResolveAccountMemberships(std::vector<UserBaselineRow>& users, std::vector<GroupBaselineRow>& groups)

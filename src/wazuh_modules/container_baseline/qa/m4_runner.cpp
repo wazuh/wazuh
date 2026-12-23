@@ -58,8 +58,11 @@ int main(int argc, char** argv)
 
     size_t users = 0, groups = 0, packages = 0;
 
-    auto userRows = ScanContainerUsers(pid);
-    auto groupRows = ScanContainerGroups(pid);
+    const auto rootfs = "/proc/" + std::to_string(pid) + "/root";
+    bool failed = false;
+
+    auto userRows = ScanContainerUsers(rootfs, failed);
+    auto groupRows = ScanContainerGroups(rootfs, failed);
     ResolveAccountMemberships(userRows, groupRows);
 
     if (what == "all" || what == "users") {
@@ -79,7 +82,7 @@ int main(int argc, char** argv)
         }
     }
     if (what == "all" || what == "packages") {
-        for (auto row : ScanContainerPackages(pid)) {
+        for (auto row : ScanContainerPackages(rootfs, failed)) {
             ApplyIdentity(row, identity);
             const auto [id, json] = BuildPackageJson(row);
             std::printf("%s | wazuh-states-inventory-packages | %s\n", id.c_str(), json.c_str());
@@ -87,6 +90,7 @@ int main(int argc, char** argv)
         }
     }
 
+    if (failed) std::fprintf(stderr, "some files could not be read: rows are missing\n");
     std::fprintf(stderr, "summary: %zu users, %zu groups, %zu packages\n", users, groups, packages);
     return 0;
 }

@@ -1,5 +1,7 @@
 #include "package_scanner.hpp"
 
+#include "container_file.hpp"
+
 // Reused verbatim from sysinfo (data_provider) — parse helpers are header-only,
 // so including them costs no sysinfo link (see package_scanner.hpp rationale):
 //   - PackageLinuxHelper::parseDpkg()  (packageLinuxParserHelper.h)
@@ -13,10 +15,11 @@
 #include <sqlite3.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -29,24 +32,36 @@ constexpr auto kDpkgStatusDDir   = "/var/lib/dpkg/status.d";
 constexpr auto kApkInstalledPath = "/lib/apk/db/installed";
 
 // rpm keeps its db under /var/lib/rpm classically; newer Fedora moved it to
-// /usr/lib/sysimage/rpm with /var/lib/rpm a symlink there. The symlink case is
-// already covered by the first probe — /proc/<pid>/root is a chroot-like view,
-// so absolute symlinks inside it resolve against the *container's* root — but
-// probe both in case an image ships only the sysimage location. First hit wins
-// so a symlinked layout is never scanned twice.
+// /usr/lib/sysimage/rpm with /var/lib/rpm a symlink there. The first probe
+// follows that link; the second covers an image that ships only the sysimage
+// location. First hit wins so a symlinked layout is never scanned twice.
 constexpr const char* kRpmSqliteProbes[] = {"/var/lib/rpm/rpmdb.sqlite", "/usr/lib/sysimage/rpm/rpmdb.sqlite"};
 constexpr const char* kRpmBdbProbes[]    = {"/var/lib/rpm/Packages", "/usr/lib/sysimage/rpm/Packages"};
 
-[[nodiscard]] bool RegularFileExists(const std::string& path)
+/// The agent failed to read a database, as opposed to the database being unusable.
+struct ReadFailure : std::runtime_error
 {
-    std::error_code ec;
-    return std::filesystem::is_regular_file(path, ec);
+    using std::runtime_error::runtime_error;
+};
+
+/// @return false when there is nothing to use: absent, or refused.
+bool Usable(FileState state, const std::string& path)
+{
+    if (state == FileState::Error) throw ReadFailure{"Failed to read '" + path + "'"};
+    return state == FileState::Ok;
+}
+
+/// Counts what exists even when it cannot be used, so a refused database never
+/// falls through to another location or format.
+[[nodiscard]] bool Exists(const std::string& rootfs, const std::string& path)
+{
+    return FindContainerPath(rootfs, path).state != FileState::Absent;
 }
 
 [[nodiscard]] std::string FirstExisting(const std::string& rootfs, const char* const (&probes)[2])
 {
     for (const auto* probe : probes) {
-        if (auto path = rootfs + probe; RegularFileExists(path)) return path;
+        if (Exists(rootfs, probe)) return probe;
     }
     return {};
 }
@@ -63,24 +78,28 @@ constexpr const char* kRpmBdbProbes[]    = {"/var/lib/rpm/Packages", "/usr/lib/s
 class TempDbCopy final
 {
     public:
-        explicit TempDbCopy(const std::string& db_path)
+        TempDbCopy(const std::string& rootfs, const std::string& db_path)
         {
             char tmpl[] = "/tmp/wazuh_cbaseline_rpmdb_XXXXXX";
             if (::mkdtemp(tmpl) == nullptr) {
-                throw std::runtime_error{"Failed to create temp dir for rpmdb copy"};
+                throw ReadFailure{"Failed to create temp dir for rpmdb copy"};
             }
-            m_dir  = tmpl;
-            m_copy = m_dir + "/rpmdb.sqlite";
+            m_dir.path = tmpl;
+            m_copy     = m_dir.path + "/rpmdb.sqlite";
 
-            std::filesystem::copy_file(db_path, m_copy);
-            std::error_code ec;
-            std::filesystem::copy_file(db_path + "-wal", m_copy + "-wal", ec); // optional sidecar.
-        }
+            std::uint64_t db_size  = 0;
+            std::uint64_t wal_size = 0;
+            const auto    wal_path = db_path + "-wal"; // optional sidecar.
 
-        ~TempDbCopy()
-        {
-            std::error_code ec;
-            std::filesystem::remove_all(m_dir, ec);
+            if (!Usable(CopyContainerFile(rootfs, db_path, MAX_RPM_DB_BYTES, m_copy, db_size), db_path)) {
+                throw std::runtime_error{"Unusable rpmdb '" + db_path + "'"};
+            }
+
+            const auto wal = CopyContainerFile(rootfs, wal_path, MAX_RPM_DB_BYTES - db_size, m_copy + "-wal", wal_size);
+
+            if (wal != FileState::Absent && !Usable(wal, wal_path)) {
+                throw std::runtime_error{"Unusable rpmdb '" + wal_path + "'"};
+            }
         }
 
         TempDbCopy(const TempDbCopy&) = delete;
@@ -89,7 +108,19 @@ class TempDbCopy final
         [[nodiscard]] const std::string& path() const noexcept { return m_copy; }
 
     private:
-        std::string m_dir;
+        // Its own object, so a constructor that throws still removes the copy.
+        struct TempDir
+        {
+            std::string path;
+
+            ~TempDir()
+            {
+                std::error_code ec;
+                if (!path.empty()) std::filesystem::remove_all(path, ec);
+            }
+        };
+
+        TempDir     m_dir;
         std::string m_copy;
 };
 
@@ -99,8 +130,8 @@ class TempDbCopy final
 class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
 {
     public:
-        explicit SqliteRpmDbWrapper(const std::string& db_path)
-            : m_temp_copy{db_path}
+        SqliteRpmDbWrapper(const std::string& rootfs, const std::string& db_path)
+            : m_temp_copy{rootfs, db_path}
         {
             sqlite3* db = nullptr;
 
@@ -185,10 +216,11 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
     return row;
 }
 
-void ScanDpkg(const std::string& status_path, std::vector<PackageBaselineRow>& out)
+void ScanDpkg(const std::string& rootfs, std::vector<PackageBaselineRow>& out)
 {
-    std::ifstream file{status_path};
-    if (!file) return;
+    std::string content;
+    if (!Usable(ReadContainerFile(rootfs, kDpkgStatusPath, MAX_PACKAGE_LIST_BYTES, content), kDpkgStatusPath)) return;
+    std::istringstream file{content};
 
     // Same block-splitting shape as sysinfo's getDpkgInfo() — that function is
     // directly reusable (it takes the status-file path), but compiling its TU
@@ -210,7 +242,7 @@ void ScanDpkg(const std::string& status_path, std::vector<PackageBaselineRow>& o
         block.clear();
     };
 
-    while (std::getline(file, line)) {
+    while (out.size() <= MAX_TABLE_ROWS && std::getline(file, line)) {
         if (line.empty()) {
             flush();
         } else if (!block.empty() && line.front() == ' ') {
@@ -222,21 +254,27 @@ void ScanDpkg(const std::string& status_path, std::vector<PackageBaselineRow>& o
     flush();
 }
 
-void ScanDpkgStatusD(const std::string& status_d_dir, std::vector<PackageBaselineRow>& out)
+void ScanDpkgStatusD(const std::string& rootfs, std::vector<PackageBaselineRow>& out)
 {
     // Distroless images ship no /var/lib/dpkg/status; each package instead has
     // its own status-format file under status.d/ (usually without a Status
     // line, since dpkg itself never ran). parseDpkg() requires an installed Status,
     // so a synthetic Status line is appended when the block lacks one — every
     // file present in status.d/ is an installed package by construction.
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator{status_d_dir, ec}) {
-        if (!entry.is_regular_file(ec)) continue;
-        if (entry.path().extension() == ".md5sums") continue; // checksum sidecars, not package blocks.
+    std::vector<std::string> names;
+    if (!Usable(ListContainerDirectory(rootfs, kDpkgStatusDDir, names), kDpkgStatusDDir)) return;
 
-        std::ifstream file{entry.path()};
-        if (!file) continue;
+    std::uint64_t remaining = MAX_DIRECTORY_FILES_BYTES;
 
+    for (const auto& name : names) {
+        if (std::filesystem::path{name}.extension() == ".md5sums") continue; // checksum sidecars, not package blocks.
+
+        const auto path = std::string{kDpkgStatusDDir} + "/" + name;
+        std::string content;
+        if (!Usable(ReadContainerFile(rootfs, path, std::min(MAX_SMALL_FILE_BYTES, remaining), content), path)) continue;
+        remaining -= content.size();
+
+        std::istringstream file{content};
         std::string line;
         std::vector<std::string> block;
         bool has_status = false;
@@ -268,7 +306,7 @@ void ScanRpm(std::shared_ptr<IBerkeleyDbWrapper> wrapper, std::vector<PackageBas
 {
     BerkeleyRpmDBReader reader{std::move(wrapper)};
 
-    for (auto row_str = reader.getNext(); !row_str.empty(); row_str = reader.getNext()) {
+    for (auto row_str = reader.getNext(); !row_str.empty() && out.size() <= MAX_TABLE_ROWS; row_str = reader.getNext()) {
         try {
             if (auto pkg = PackageLinuxHelper::parseRpm(row_str); !pkg.empty()) {
                 out.push_back(RowFromHelperJson(pkg, "rpm"));
@@ -279,10 +317,25 @@ void ScanRpm(std::shared_ptr<IBerkeleyDbWrapper> wrapper, std::vector<PackageBas
     }
 }
 
-void ScanApk(const std::string& installed_path, std::vector<PackageBaselineRow>& out)
+void ScanRpmBdb(const std::string& rootfs, std::vector<PackageBaselineRow>& out)
 {
-    std::ifstream file{installed_path};
-    if (!file) return;
+    const auto path  = FirstExisting(rootfs, kRpmBdbProbes);
+    const auto found = FindContainerPath(rootfs, path);
+    if (!Usable(found.state, path)) return;
+
+    // Berkeley DB opens it by name, so it is checked here. A procfs file
+    // reports size 0.
+    const auto size = static_cast<std::uint64_t>(found.st.st_size);
+    if (!S_ISREG(found.st.st_mode) || size == 0 || size > MAX_RPM_DB_BYTES) return;
+
+    ScanRpm(std::make_shared<BerkeleyDbWrapper>("/proc/self/fd/" + std::to_string(found.fd.get())), out);
+}
+
+void ScanApk(const std::string& rootfs, std::vector<PackageBaselineRow>& out)
+{
+    std::string content;
+    if (!Usable(ReadContainerFile(rootfs, kApkInstalledPath, MAX_PACKAGE_LIST_BYTES, content), kApkInstalledPath)) return;
+    std::istringstream file{content};
 
     std::string line;
     std::vector<std::string> block;
@@ -294,7 +347,7 @@ void ScanApk(const std::string& installed_path, std::vector<PackageBaselineRow>&
         block.clear();
     };
 
-    while (std::getline(file, line)) {
+    while (out.size() <= MAX_TABLE_ROWS && std::getline(file, line)) {
         if (line.empty()) {
             flush();
         } else {
@@ -340,15 +393,12 @@ std::vector<PackageDbFormat> DetectPackageDbs(const std::string& rootfs)
 {
     std::vector<PackageDbFormat> found;
 
-    if (RegularFileExists(rootfs + kDpkgStatusPath)) {
+    if (Exists(rootfs, kDpkgStatusPath)) {
         found.push_back(PackageDbFormat::Dpkg);
-    } else {
-        std::error_code ec;
-        if (std::filesystem::is_directory(rootfs + kDpkgStatusDDir, ec)) {
-            found.push_back(PackageDbFormat::DpkgStatusD);
-        }
+    } else if (Exists(rootfs, kDpkgStatusDDir)) {
+        found.push_back(PackageDbFormat::DpkgStatusD);
     }
-    if (RegularFileExists(rootfs + kApkInstalledPath)) found.push_back(PackageDbFormat::Apk);
+    if (Exists(rootfs, kApkInstalledPath)) found.push_back(PackageDbFormat::Apk);
 
     if (!FirstExisting(rootfs, kRpmSqliteProbes).empty()) {
         found.push_back(PackageDbFormat::RpmSqlite);
@@ -361,36 +411,38 @@ std::vector<PackageDbFormat> DetectPackageDbs(const std::string& rootfs)
     return found;
 }
 
-std::vector<PackageBaselineRow> ScanContainerPackages(pid_t pid)
+std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs, bool& failed)
 {
     std::vector<PackageBaselineRow> out;
-    const std::string rootfs = "/proc/" + std::to_string(pid) + "/root";
 
     for (const auto format : DetectPackageDbs(rootfs)) {
         try {
             switch (format) {
                 case PackageDbFormat::Dpkg:
-                    ScanDpkg(rootfs + kDpkgStatusPath, out);
+                    ScanDpkg(rootfs, out);
                     break;
                 case PackageDbFormat::DpkgStatusD:
-                    ScanDpkgStatusD(rootfs + kDpkgStatusDDir, out);
+                    ScanDpkgStatusD(rootfs, out);
                     break;
                 case PackageDbFormat::Apk:
-                    ScanApk(rootfs + kApkInstalledPath, out);
+                    ScanApk(rootfs, out);
                     break;
                 case PackageDbFormat::RpmSqlite:
-                    ScanRpm(std::make_shared<SqliteRpmDbWrapper>(FirstExisting(rootfs, kRpmSqliteProbes)), out);
+                    ScanRpm(std::make_shared<SqliteRpmDbWrapper>(rootfs, FirstExisting(rootfs, kRpmSqliteProbes)), out);
                     break;
                 case PackageDbFormat::RpmBdb:
-                    ScanRpm(std::make_shared<BerkeleyDbWrapper>(FirstExisting(rootfs, kRpmBdbProbes)), out);
+                    ScanRpmBdb(rootfs, out);
                     break;
             }
+        } catch (const ReadFailure&) {
+            failed = true;
         } catch (...) {
-            // An unreadable/corrupt database yields whatever was parsed before
-            // the failure; other databases (and the rest of the baseline) go on.
+            // A corrupt database yields whatever was parsed before the
+            // failure; other databases (and the rest of the baseline) go on.
         }
     }
 
+    if (out.size() > MAX_TABLE_ROWS) out.clear();
     return out;
 }
 

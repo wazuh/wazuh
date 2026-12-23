@@ -317,6 +317,26 @@ starts in a cgroup of its own, such as a systemd unit, is watched once the
 Container Instances module reports that cgroup; what it changes before then is
 read at the `interval`.
 
+A container's files are read up to a size: 4 MiB for `/etc/passwd` and
+`/etc/group`, 64 KiB for `os-release`, 1 MiB for a systemd unit or a file under
+`/var/lib/dpkg/status.d`, 32 MiB for the dpkg and apk databases and 512 MiB for
+an rpm database with its write-ahead log. Up to 100,000 users, groups or
+packages are read per container. A file over its limit, or one that is not a
+regular file, such as a named pipe or a device, is treated as if the container
+did not have it, and a systemd unit in that case, such as a masked one, is
+reported without its description and executable. When the agent itself cannot
+read a file, for example because the disk is full, the rows already stored are
+kept and this is logged:
+
+```
+WARNING: Container inventory: could not read the files behind <tables> of container <id>; its stored rows are kept.
+```
+
+Symbolic links inside a container are followed within its own file system. This
+needs the `openat2` system call, available since Linux 5.6. On a kernel without
+it, an absolute symbolic link is followed on the host instead, so the content of
+the host's file can be reported for the container.
+
 Images without a package manager, which list their packages under
 `/var/lib/dpkg/status.d`, are inventoried but not watched: nothing inside such a
 container can change that list. Debian 9 and older images, whose apt and dpkg
