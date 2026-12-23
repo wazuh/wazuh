@@ -19,6 +19,48 @@
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
 #include "../wrappers/libc/stdio_wrappers.h"
 
+#define FILE_FD 42
+#define SCRIPT_STDIN ((FILE *)2)
+
+char *integrator_take_credentials(char **cmd);
+
+extern int __real_open(const char *path, int flags, ...);
+int __wrap_open(const char *path, int flags, ...) {
+    va_list args;
+    int mode;
+
+    va_start(args, flags);
+    mode = (flags & O_CREAT) ? va_arg(args, int) : 0;
+    va_end(args);
+
+    if (!test_mode) {
+        return __real_open(path, flags, mode);
+    }
+
+    check_expected(path);
+    check_expected(flags);
+    check_expected(mode);
+    return mock();
+}
+
+static void expect_open(const char *path, int fd) {
+    expect_string(__wrap_open, path, path);
+    expect_value(__wrap_open, flags, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC);
+    expect_value(__wrap_open, mode, 0600);
+    will_return(__wrap_open, fd);
+}
+
+static void expect_create_file(const char *path) {
+    expect_open(path, FILE_FD);
+    expect_fdopen(FILE_FD, "w", (FILE *)1);
+}
+
+/* The scripts of Wazuh receive the credentials through the standard input, which is closed before reading their output */
+static void expect_send_credentials(const char *credentials) {
+    expect_fprintf(SCRIPT_STDIN, credentials, 0);
+    expect_fclose(SCRIPT_STDIN, 0);
+}
+
 static int test_setup(void **state) {
     test_mode = 1;
 
@@ -68,9 +110,8 @@ void test_OS_IntegratorD(void **state) {
     integrator_config[1] = state[1];
     integrator_config[2] = NULL;
 
-    wfd_t *wfd = NULL;
-    os_calloc(1, sizeof(wfd_t), wfd);
-    wfd->file_out = (FILE *)1;
+    wfd_t virustotal_wfd = { .file_in = SCRIPT_STDIN, .file_out = (FILE *)1 };
+    wfd_t pagerduty_wfd = { .file_in = SCRIPT_STDIN, .file_out = (FILE *)1 };
 
     const char *al_string = "{\"timestamp\":\"2022-09-09T23:43:15.168+0200\",\"rule\":{\"level\":7,\"description\":\"Integrity checksum changed.\",\"id\":\"550\",\"mitre\":{\"id\":[\"T1565.001\"],\"tactic\":[\"Impact\"],\"technique\":[\"Stored Data Manipulation\"]},\"firedtimes\":2,\"mail\":false,\"groups\":[\"ossec\",\"syscheck\",\"syscheck_entry_modified\",\"syscheck_file\"],\"pci_dss\":[\"11.5\"],\"gpg13\":[\"4.11\"],\"gdpr\":[\"II_5.1.f\"],\"hipaa\":[\"164.312.c.1\",\"164.312.c.2\"],\"nist_800_53\":[\"SI.7\"],\"tsc\":[\"PI1.4\",\"PI1.5\",\"CC6.1\",\"CC6.8\",\"CC7.2\",\"CC7.3\"]},\"agent\":{\"id\":\"000\",\"name\":\"jellyfish\"},\"manager\":{\"name\":\"jellyfish\"},\"id\":\"1662759795.647670\",\"cluster\":{\"name\":\"wazuh\",\"node\":\"node01\"},\"full_log\":\"File '/tmp/test/test.txt' modified\nMode: realtime\nChanged attributes: size,mtime,md5,sha1,sha256\nSize changed from '54' to '57'\nOld modification time was: '1662759745', now it is '1662759795'\nOld md5sum was: '1e6f0765ec3e57572afde86319d460bf'\nNew md5sum is : '5192496b8adc2f0d705ca01bf3b4adba'\nOld sha1sum was: '652c1e4a301df0d1e7236689cb1e0bd071f2ea14'\nNew sha1sum is : 'dc090d4e165df77333ccf6adaf0d4f96541fb22b'\nOld sha256sum was: '1b32b746fe70a01ddd274f6b71bfaffd8a7fcd8023e18516078f31184da1135c'\nNew sha256sum is : '5583bbc9f63d24e44bbe34298d2f8421da25cdaada00e6c9ac765a16ded4204b'\n\",\"syscheck\":{\"path\":\"/tmp/test/test.txt\",\"mode\":\"realtime\",\"size_before\":\"54\",\"size_after\":\"57\",\"perm_after\":\"rw-r--r--\",\"uid_after\":\"0\",\"gid_after\":\"0\",\"md5_before\":\"1e6f0765ec3e57572afde86319d460bf\",\"md5_after\":\"5192496b8adc2f0d705ca01bf3b4adba\",\"sha1_before\":\"652c1e4a301df0d1e7236689cb1e0bd071f2ea14\",\"sha1_after\":\"dc090d4e165df77333ccf6adaf0d4f96541fb22b\",\"sha256_before\":\"1b32b746fe70a01ddd274f6b71bfaffd8a7fcd8023e18516078f31184da1135c\",\"sha256_after\":\"5583bbc9f63d24e44bbe34298d2f8421da25cdaada00e6c9ac765a16ded4204b\",\"uname_after\":\"root\",\"gname_after\":\"root\",\"mtime_before\":\"2022-09-09T23:42:25\",\"mtime_after\":\"2022-09-09T23:43:15\",\"inode_after\":2362547,\"changed_attributes\":[\"size\",\"mtime\",\"md5\",\"sha1\",\"sha256\"],\"event\":\"modified\"},\"decoder\":{\"name\":\"syscheck_integrity_changed\"},\"location\":\"syscheck\"}";
     const char *op_string = "{\"location\":\"syscheck-X\"}";
@@ -119,9 +160,7 @@ void test_OS_IntegratorD(void **state) {
 
     will_return(__wrap_os_random, 2222);
 
-    expect_string(__wrap_wfopen, path, virustotal_file);
-    expect_string(__wrap_wfopen, mode, "w");
-    will_return(__wrap_wfopen, (FILE *)1);
+    expect_create_file(virustotal_file);
 
     expect_fprintf((FILE *)1, alert_to_virustotal, 0);
 
@@ -132,7 +171,8 @@ void test_OS_IntegratorD(void **state) {
     will_return(__wrap_time, 1111);
     will_return(__wrap_os_random, 2222);
 
-    will_return(__wrap_wpopenv, wfd);
+    will_return(__wrap_wpopenv, &virustotal_wfd);
+    expect_send_credentials("{\"api_key\":\"123456\",\"hook_url\":\"\"}\n");
 
     will_return(__wrap_getline, strdup("test"));
 
@@ -150,9 +190,7 @@ void test_OS_IntegratorD(void **state) {
     will_return(__wrap_time, 1111);
     will_return(__wrap_os_random, 2222);
 
-    expect_string(__wrap_wfopen, path, pagerduty_file);
-    expect_string(__wrap_wfopen, mode, "w");
-    will_return(__wrap_wfopen, (FILE *)1);
+    expect_create_file(pagerduty_file);
 
     expect_fprintf((FILE *)1, alert_to_pagerduty, 0);
 
@@ -160,9 +198,7 @@ void test_OS_IntegratorD(void **state) {
 
     expect_fclose((FILE *)1, 0);
 
-    expect_string(__wrap_wfopen, path, pd_options);
-    expect_string(__wrap_wfopen, mode, "w");
-    will_return(__wrap_wfopen, (FILE *)1);
+    expect_create_file(pd_options);
 
     expect_fprintf((FILE *)1, options_to_pd, 0);
 
@@ -170,7 +206,8 @@ void test_OS_IntegratorD(void **state) {
 
     expect_fclose((FILE *)1, 0);
 
-    will_return(__wrap_wpopenv, wfd);
+    will_return(__wrap_wpopenv, &pagerduty_wfd);
+    expect_send_credentials("{\"api_key\":\"123456\",\"hook_url\":\"\"}\n");
 
     will_return(__wrap_getline, strdup("test"));
 
@@ -191,7 +228,9 @@ void test_OS_IntegratorD(void **state) {
 
     OS_IntegratorD(integrator_config);
 
-    os_free(wfd);
+    assert_null(virustotal_wfd.file_in);
+    assert_null(pagerduty_wfd.file_in);
+
     os_free(unformatted);
     os_free(op_unformatted);
     cJSON_Delete(op_json);
@@ -237,9 +276,7 @@ void test_OS_IntegratorD_shell_format_sanitized(__attribute__((unused)) void **s
     will_return(__wrap_time, 1111);
     will_return(__wrap_os_random, 2222);
 
-    expect_string(__wrap_wfopen, path, shell_file);
-    expect_string(__wrap_wfopen, mode, "w");
-    will_return(__wrap_wfopen, (FILE *)1);
+    expect_create_file(shell_file);
 
     expect_fprintf((FILE *)1, alert_to_shell, 0);
     expect_string(__wrap__mdebug2, formatted_msg, "File /tmp/custom-shell-1111-2222.alert was written.");
@@ -306,9 +343,7 @@ void test_OS_IntegratorD_shell_format_keeps_alert(void **state) {
     will_return(__wrap_time, 1111);
     will_return(__wrap_os_random, 2222);
 
-    expect_string(__wrap_wfopen, path, shell_file);
-    expect_string(__wrap_wfopen, mode, "w");
-    will_return(__wrap_wfopen, (FILE *)1);
+    expect_create_file(shell_file);
 
     expect_fprintf((FILE *)1, alert_to_shell, 0);
     expect_string(__wrap__mdebug2, formatted_msg, "File /tmp/custom-shell-1111-2222.alert was written.");
@@ -325,15 +360,15 @@ void test_OS_IntegratorD_shell_format_keeps_alert(void **state) {
     will_return(__wrap_time, 3333);
     will_return(__wrap_os_random, 4444);
 
-    expect_string(__wrap_wfopen, path, virustotal_file);
-    expect_string(__wrap_wfopen, mode, "w");
-    will_return(__wrap_wfopen, (FILE *)1);
+    expect_create_file(virustotal_file);
 
     expect_fprintf((FILE *)1, alert_to_virustotal, 0);
     expect_string(__wrap__mdebug2, formatted_msg, "File /tmp/virustotal-3333-4444.alert was written.");
     expect_fclose((FILE *)1, 0);
 
-    will_return(__wrap_wpopenv, wfd);
+    wfd_t virustotal_wfd = { .file_in = SCRIPT_STDIN, .file_out = (FILE *)1 };
+    will_return(__wrap_wpopenv, &virustotal_wfd);
+    expect_send_credentials("{\"api_key\":\"123456\",\"hook_url\":\"\"}\n");
     will_return(__wrap_getline, NULL);
     will_return(__wrap_wpclose, 0);
     expect_string(__wrap__mdebug1, formatted_msg, "Command ran successfully.");
@@ -380,9 +415,7 @@ static void expect_read_alert(void) {
 static void expect_alert_file(const char *file, const char *written_msg) {
     will_return(__wrap_time, 1111);
     will_return(__wrap_os_random, 2222);
-    expect_string(__wrap_wfopen, path, file);
-    expect_string(__wrap_wfopen, mode, "w");
-    will_return(__wrap_wfopen, (FILE *)1);
+    expect_create_file(file);
     expect_fprintf((FILE *)1, SHORT_ALERT "\n", 0);
     expect_string(__wrap__mdebug2, formatted_msg, written_msg);
     expect_fclose((FILE *)1, 0);
@@ -558,6 +591,55 @@ void test_OS_IntegratorD_exec_errors_hide_arguments(void **state) {
     os_free(killed.path);
 }
 
+void test_OS_IntegratorD_file_not_created(void **state) {
+    (void) state;
+    IntegratorConfig custom = { .name = "custom-file", .alert_format = "json", .options = "{}" };
+    IntegratorConfig *integrator_config[] = { &custom, NULL };
+    wfd_t wfd = { .file_out = (FILE *)1 };
+
+    will_return(__wrap_jqueue_open, 0);
+    expect_string(__wrap__mdebug1, formatted_msg, "JSON file queue connected.");
+    expect_enable_integration("integrations/custom-file", "Enabling integration for: 'custom-file'.");
+
+    expect_read_alert();
+    will_return_count(__wrap_time, 1111, 2);
+    will_return_count(__wrap_os_random, 2222, 2);
+    expect_open("/tmp/custom-file-1111-2222.alert", -1);
+    expect_string(__wrap__mdebug2, formatted_msg, "File /tmp/custom-file-1111-2222.alert couldn't be created.");
+    expect_open("/tmp/custom-file-1111-2222.options", -1);
+    expect_string(__wrap__mdebug2, formatted_msg, "File /tmp/custom-file-1111-2222.options couldn't be created.");
+
+    /* A file that was not created is not removed either */
+    will_return(__wrap_wpopenv, &wfd);
+    will_return(__wrap_getline, NULL);
+    will_return(__wrap_wpclose, 0);
+    expect_string(__wrap__mdebug1, formatted_msg, "Command ran successfully.");
+
+    will_return(__wrap_FOREVER, 0);
+
+    OS_IntegratorD(integrator_config);
+
+    os_free(custom.path);
+}
+
+void test_integrator_take_credentials(void **state) {
+    (void) state;
+    char **cmd = OS_StrBreak(' ', "integrations /tmp/slack.alert KEY\"1 https://hooks.example/HOOK  /tmp/slack.options 10 3", 9);
+    const char *expected[] = { "integrations", "/tmp/slack.alert", "", "", "", "/tmp/slack.options", "10", "3" };
+    char *credentials = integrator_take_credentials(cmd);
+    int i;
+
+    assert_string_equal(credentials, "{\"api_key\":\"KEY\\\"1\",\"hook_url\":\"https://hooks.example/HOOK\"}");
+
+    for (i = 0; i < 8; i++) {
+        assert_string_equal(cmd[i], expected[i]);
+    }
+    assert_null(cmd[8]);
+
+    os_free(credentials);
+    free_strarray(cmd);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_OS_IntegratorD, test_setup, test_teardown),
@@ -567,6 +649,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_OS_IntegratorD_output_masked_query, setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_OS_IntegratorD_output_not_carried_over, setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_OS_IntegratorD_exec_errors_hide_arguments, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_OS_IntegratorD_file_not_created, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test(test_integrator_take_credentials),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

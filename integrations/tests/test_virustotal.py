@@ -5,6 +5,7 @@
 
 """Unit tests for virustotal.py integration."""
 
+import io
 import json
 import os
 import sys
@@ -304,3 +305,34 @@ def test_request_info_from_api_timeout_and_retries_not_expired():
             ]
         )
     assert response == alert_output
+
+
+@pytest.mark.parametrize(
+    'credentials, expected',
+    [
+        ('{"api_key":"KEY","hook_url":"https://hooks.example/HOOK"}\n', ['KEY', 'https://hooks.example/HOOK']),
+        ('{"api_key":"KEY \\"1\\"","hook_url":""}\n', ['KEY "1"', '']),
+        ('', ['', '']),
+    ],
+)
+def test_load_credentials_from_stdin(credentials, expected):
+    """Test that empty API key and hook URL arguments are completed from the standard input."""
+    args = ['virustotal.py', '/tmp/virustotal-1-2.alert', '', '', 'debug', '/tmp/virustotal-1-2.options', '10', '3']
+    with patch('sys.stdin', io.StringIO(credentials)):
+        assert virustotal.load_credentials(args) == [*args[:2], *expected, *args[4:]]
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['virustotal.py', '/tmp/virustotal-1-2.alert', 'KEY', 'https://hooks.example/HOOK', '', '', '10', '3'],
+        ['virustotal.py', '/tmp/virustotal-1-2.alert', 'KEY', '', '', '', '10', '3'],
+        ['virustotal.py', '/tmp/virustotal-1-2.alert', '', 'https://hooks.example/HOOK', '', '', '10', '3'],
+        ['virustotal.py', '/tmp/virustotal-1-2.alert'],
+    ],
+)
+def test_load_credentials_from_arguments(args):
+    """Test that the standard input is not read when the arguments include credentials or are incomplete."""
+    with patch('sys.stdin') as stdin:
+        assert virustotal.load_credentials(args) == args
+        stdin.readline.assert_not_called()
