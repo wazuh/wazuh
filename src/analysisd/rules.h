@@ -456,7 +456,7 @@ size_t w_rule_tree_node_size(void);
  */
 void w_rule_tree_build_init(w_rule_tree_build_t *build, OSList *log_msg);
 
-int AddHash_Rule(RuleNode *node);
+int AddHash_Rule(RuleNode *node, OSHash *rules_hash);
 
 int _setlevels(RuleNode *node, int nnode);
 
