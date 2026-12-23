@@ -69,6 +69,10 @@
             <RegistrySearch Id="WazuhInstallDirProperty" Type="raw" Root="HKLM" Key="Software\[Manufacturer]\[ProductName]" Name="WazuhInstallDir" />
         </Property>
 
+        <Property Id="CURRENTFOLDER" Secure="yes">
+            <RegistrySearch Id="CurrentInstallDir" Type="raw" Root="HKLM" Key="Software\[Manufacturer]\[ProductName]" Name="WazuhInstallDir" />
+        </Property>
+
         <Property Id="WixShellExecTarget" Value="[APPLICATIONFOLDER]win32ui.exe" />
         <CustomAction Id="LaunchUI" BinaryKey="WixCA" DllEntry="WixShellExec" Impersonate="yes" />
         <CustomAction Id="GenerateDumpAction" BinaryKey="WixCA" DllEntry="WixShellExec" Impersonate="yes" />
@@ -149,8 +153,8 @@
         <InstallExecuteSequence>
             <Custom Action="CheckPendingConflict" Before="LaunchConditions">NOT Installed</Custom>
 
-            <!-- Upgrades keep the folder they already use. -->
-            <Custom Action="RejectDriveRoot" After="CostFinalize"><![CDATA[(NOT Installed) AND (NOT WIX_UPGRADE_DETECTED) AND (APPLICATIONFOLDER >> ":\")]]></Custom>
+            <!-- An agent that is already in a drive root can still be upgraded there. -->
+            <Custom Action="RejectDriveRoot" After="CostFinalize"><![CDATA[(NOT Installed) AND (APPLICATIONFOLDER >> ":\") AND (APPLICATIONFOLDER ~<> CURRENTFOLDER)]]></Custom>
 
             <!-- Set OS VERSION -->
             <Custom Action="SetOSVersion0" Before="SetCustomActionDataValue">( VersionNT = 501 OR VersionNT64 = 501 )</Custom>
