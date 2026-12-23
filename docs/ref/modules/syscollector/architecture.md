@@ -303,6 +303,7 @@ if (m_notify && tableHasNotifiableBaseline(table) && !onlyUntrackedFieldsChanged
 - Not sent for the first scan of an agent when `notify_first_scan` is `no`
 - Not sent when only volatile counters changed (memory free/used, process `utime`/`stime`, interface traffic counters, package `size`)
 - Not sent when only the row checksum changed, as after an upgrade that computes it differently; the stateful document is still refreshed
+- Not sent when only a package install time changed from unknown to a date, or from epoch seconds stored by an older agent to the same date in ISO 8601
 - Not subject to document limits
 - Contain essential inventory change information
 - No persistence or retry mechanism

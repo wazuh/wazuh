@@ -287,8 +287,29 @@ static void eraseVolatileFields(nlohmann::json& item, const std::string& table)
     }
 }
 
-// True when no column a user sees moved: only volatile counters or the checksum (a checksum alone
-// differs when its formula changed across an upgrade). "version", "sync" and the keys never count.
+// An install time going from unknown to a date, or from epoch seconds kept by an older agent to the
+// same date in ISO 8601, is not a change.
+static bool installTimeOnlyCollected(const nlohmann::json& oldValue, const nlohmann::json& newValue)
+{
+    if (!oldValue.is_string() || !newValue.is_string())
+    {
+        return false;
+    }
+
+    const auto& oldTime {oldValue.get_ref<const std::string&>()};
+
+    if (UNKNOWN_VALUE == oldTime || oldTime.empty())
+    {
+        return true;
+    }
+
+    return oldTime.size() <= 10 && Utils::isNumber(oldTime) &&
+           Utils::rawTimestampToISO8601(std::string_view {oldTime}) == newValue.get_ref<const std::string&>();
+}
+
+// True when no column DBSync compared moved, other than volatile counters or the checksum (a checksum
+// alone differs when its formula changed across an upgrade). "version", "sync" and the keys never count.
+// A column the scan stopped sending is not compared, so losing its value is muted too.
 static bool onlyUntrackedFieldsChanged(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table)
 {
     if (MODIFIED != result || !data.contains("old") || !data.contains("new"))
@@ -305,6 +326,11 @@ static bool onlyUntrackedFieldsChanged(ReturnTypeCallback result, const nlohmann
     for (const auto& [key, oldValue] : oldData.items())
     {
         if ("version" == key || "sync" == key || "checksum" == key || !newData.contains(key) || newData.at(key) == oldValue)
+        {
+            continue;
+        }
+
+        if (PACKAGES_TABLE == table && "installed" == key && installTimeOnlyCollected(oldValue, newData.at(key)))
         {
             continue;
         }
