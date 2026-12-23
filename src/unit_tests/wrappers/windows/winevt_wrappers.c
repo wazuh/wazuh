@@ -42,6 +42,17 @@ EVT_HANDLE wrap_EvtCreateRenderContext(DWORD   ValuePathsCount,
     return mock_type(EVT_HANDLE);
 }
 
+EVT_HANDLE wrap_EvtCreateBookmark(__UNUSED_PARAM(LPCWSTR BookmarkXml)) {
+    return mock_type(EVT_HANDLE);
+}
+
+BOOL wrap_EvtUpdateBookmark(EVT_HANDLE Bookmark,
+                            EVT_HANDLE Event) {
+    check_expected_ptr(Bookmark);
+    check_expected_ptr(Event);
+    return mock_type(BOOL);
+}
+
 EVT_HANDLE wrap_EvtSubscribe(EVT_HANDLE             Session,
                              HANDLE                 SignalEvent,
                              LPCWSTR                ChannelPath,

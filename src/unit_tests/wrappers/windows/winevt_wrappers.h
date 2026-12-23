@@ -18,6 +18,10 @@
 #define EvtRender wrap_EvtRender
 #undef EvtCreateRenderContext
 #define EvtCreateRenderContext wrap_EvtCreateRenderContext
+#undef EvtCreateBookmark
+#define EvtCreateBookmark wrap_EvtCreateBookmark
+#undef EvtUpdateBookmark
+#define EvtUpdateBookmark wrap_EvtUpdateBookmark
 #undef EvtSubscribe
 #define EvtSubscribe wrap_EvtSubscribe
 #undef EvtClose
@@ -38,6 +42,11 @@ BOOL wrap_EvtRender(EVT_HANDLE Context,
 EVT_HANDLE wrap_EvtCreateRenderContext(DWORD   ValuePathsCount,
                                        LPCWSTR *ValuePaths,
                                        DWORD   Flags);
+
+EVT_HANDLE wrap_EvtCreateBookmark(LPCWSTR BookmarkXml);
+
+BOOL wrap_EvtUpdateBookmark(EVT_HANDLE Bookmark,
+                            EVT_HANDLE Event);
 
 EVT_HANDLE wrap_EvtSubscribe(EVT_HANDLE             Session,
                              HANDLE                 SignalEvent,

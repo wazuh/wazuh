@@ -23,6 +23,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the Windows Syscollector browser extensions inventory not applying the profile file checks that Linux and macOS apply. It now opens profile files without following a link in the last path component, skips extension directories that are links or junctions, and only reads files owned by the account the profile is registered to (or by the Administrators group, for an administrator). ([#42803](https://github.com/wazuh/wazuh/pull/42803))
 - Fixed the Linux packages inventory dropping every package read after a malformed `/var/lib/dpkg/status` entry or snap. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
+- Fixed the Windows `eventchannel` reader losing the events written while the agent was stopped, with `only-future-events` set to `no`, when the stop left the bookmark file of the channel empty. The bookmark is now replaced in one step, so a stop keeps the last complete one, and the agent warns about a bookmark that is empty or that Windows refuses. ([#42784](https://github.com/wazuh/wazuh/issues/42784))
 
 ### Manager
 
