@@ -18,6 +18,7 @@ from os import path as os_path
 from os import remove
 from types import MappingProxyType
 from typing import List, Union
+from xml.parsers.expat import ExpatError
 
 from defusedxml.ElementTree import tostring
 from defusedxml.expatreader import DefusedExpatParser
@@ -829,6 +830,18 @@ SAX_LEXICAL_HANDLER = 'http://xml.org/sax/properties/lexical-handler'
 # A leading XML declaration (`<?xml version="1.0" encoding="UTF-8"?>`), optionally after a byte order mark and
 # whitespace.
 XML_DECLARATION_REGEX = re.compile(r'\A\ufeff?\s*<\?xml(?:\s[^<>]*)?\?>')
+# The word each escape of an uploaded agent.conf is replaced by while it is parsed, and put back afterwards. No escape
+# overlaps another and no word holds an escape, so replacing them one after the other equals one left-to-right pass.
+AGENT_CONF_PLACEHOLDERS = MappingProxyType({
+    '_custom_open_tag_': '\\<',
+    '_custom_close_tag_': '\\>',
+    '_custom_amp_lt_': '&lt;',
+    '_custom_amp_gt_': '&gt;'
+})
+_AGENT_CONF_PLACEHOLDER_OF = MappingProxyType({escape: word for word, escape in AGENT_CONF_PLACEHOLDERS.items()})
+AGENT_CONF_ESCAPE_REGEX = re.compile('|'.join(re.escape(escape) for escape in AGENT_CONF_PLACEHOLDERS.values()))
+# What expat counts as a line break, and nothing else (not the Unicode separators str.splitlines() also splits on).
+EXPAT_LINE_BREAK_REGEX = re.compile(r'\r\n|\r|\n')
 # verify-agent-conf's "Configuration error at '<file>'." (CONFIG_ERROR) and "<reader> remote configuration in '<file>'
 # is corrupted." (RCONFIG_ERROR): they follow any failure and never name its cause.
 CONFIG_ERROR_CODE = '1202'
@@ -1134,6 +1147,70 @@ def _check_agent_conf_shape(content: str):
         return
 
 
+def _upload_error_position(error: ExpatError, original: str, content: str, prefix_len: int) -> str:
+    """Rewrite the parser's message about an uploaded agent.conf with the line and column of the text as uploaded.
+
+    `upload_group_configuration` parses `<root>\n{content}\n</root>`, where content is the upload with every escape
+    replaced by its placeholder (AGENT_CONF_PLACEHOLDERS) and a leading XML declaration removed. The parser's position
+    (line from 1, column from 0, both counted the way expat counts them) is taken back through those three changes. An
+    error the parser finds in the closing wrapper, because the upload ends before its elements are closed, is reported
+    at the end of the upload's last line, its trailing line breaks left out: never at a line the upload does not have.
+
+    Parameters
+    ----------
+    error : ExpatError
+        The parser's error.
+    original : str
+        The uploaded text, before any change.
+    content : str
+        The text the parser read inside the wrapper: the upload escaped, its declaration removed.
+    prefix_len : int
+        Length of the declaration prefix removed from the escaped text (escaped coordinates, not the upload's).
+
+    Returns
+    -------
+    str
+        The parser's message with the upload's line and column, or as it was when the error lies in the wrapper's
+        opening line, which holds nothing of the upload.
+    """
+    if error.lineno < 2:
+        return str(error)
+    reason = str(error).rsplit(': line ', 1)[0]
+
+    # A body may hold millions of line breaks: they are walked, never collected.
+    content_line = error.lineno - 2
+    line_start = 0
+    if content_line > 0:
+        line_start = None
+        for number, match in enumerate(EXPAT_LINE_BREAK_REGEX.finditer(content), 1):
+            if number == content_line:
+                line_start = match.end()
+                break
+    if line_start is not None and line_start + error.offset < len(content):
+        # Walk the escapes before the error, each of which made the text longer by its placeholder's extra length; a
+        # position inside a placeholder is the position of its escape.
+        escaped_index = prefix_len + line_start + error.offset
+        index, shift = None, 0
+        for match in AGENT_CONF_ESCAPE_REGEX.finditer(original):
+            placeholder_start = match.start() + shift
+            if escaped_index < placeholder_start:
+                break
+            placeholder_len = len(_AGENT_CONF_PLACEHOLDER_OF[match.group()])
+            if escaped_index < placeholder_start + placeholder_len:
+                index = match.start()
+                break
+            shift += placeholder_len - len(match.group())
+        if index is None:
+            index = escaped_index - shift
+    else:
+        index = len(original.rstrip('\r\n'))
+
+    head = original[:index]
+    line = head.count('\n') + head.count('\r') - head.count('\r\n') + 1
+    column = index - (max(head.rfind('\n'), head.rfind('\r')) + 1)
+    return f'{reason}: line {line}, column {column}'
+
+
 def upload_group_configuration(group_id: str, file_content: str, sensitive_names: tuple = (),
                                mask_text: str = None) -> str:
     """Update group configuration.
@@ -1186,22 +1263,18 @@ def upload_group_configuration(group_id: str, file_content: str, sensitive_names
     # path of temporary files for parsing xml input
     handle, tmp_file_path = tempfile.mkstemp(prefix='api_tmp_file_', suffix='.xml', dir=common.OSSEC_TMP_PATH)
     # create temporary file for parsing xml input and validate XML format
+    original, prefix_len = file_content, 0
     try:
         with open(handle, 'w') as tmp_file:
-            custom_entities = {
-                '_custom_open_tag_': '\\<',
-                '_custom_close_tag_': '\\>',
-                '_custom_amp_lt_': '&lt;',
-                '_custom_amp_gt_': '&gt;'
-            }
-
             # Replace every custom entity
-            for character, replacement in custom_entities.items():
+            for character, replacement in AGENT_CONF_PLACEHOLDERS.items():
                 file_content = re.sub(replacement.replace('\\', '\\\\'), character, file_content)
 
             # A standard XML declaration is only valid at the very start of a document, and the content is wrapped
             # below, so drop a leading one. Nothing else is stripped: a DTD or an entity is still refused.
+            escaped_length = len(file_content)
             file_content = XML_DECLARATION_REGEX.sub('', file_content, count=1)
+            prefix_len = escaped_length - len(file_content)
 
             # The document tree and its indented copy are built in memory: bound what they are built from first.
             wrapped_content = f'<root>\n{file_content}\n</root>'
@@ -1222,7 +1295,7 @@ def upload_group_configuration(group_id: str, file_content: str, sensitive_names
                                 .replace("&quot;", "\"", ).replace("&gt;", ">").replace("\\\n", "\\"))
 
             # Restore the replaced custom entities
-            for replacement, character in custom_entities.items():
+            for replacement, character in AGENT_CONF_PLACEHOLDERS.items():
                 pretty_xml = re.sub(replacement, character.replace('\\', '\\\\'), pretty_xml)
 
             tmp_file.write(pretty_xml)
@@ -1231,6 +1304,17 @@ def upload_group_configuration(group_id: str, file_content: str, sensitive_names
         if os.path.exists(tmp_file_path):
             remove(tmp_file_path)
         raise
+    except ExpatError as e:
+        # remove created temporary file
+        if os.path.exists(tmp_file_path):
+            remove(tmp_file_path)
+        # The parser's line and column are those of the wrapped, escaped text: tell the caller where the error is in
+        # the text it sent, or, should that fail, what the parser said.
+        try:
+            message = _upload_error_position(e, original, file_content, prefix_len)
+        except Exception:
+            message = str(e)
+        raise WazuhError(1113, message)
     except Exception as e:
         # remove created temporary file
         if os.path.exists(tmp_file_path):
