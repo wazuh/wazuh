@@ -10,6 +10,7 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42887](https://github.com/wazuh/wazuh/pull/42887))
 - Fixed `wazuh-remoted` message workers waiting to send `#ping` replies. ([#42943](https://github.com/wazuh/wazuh/pull/42943))
 - Fixed `wazuh-analysisd` parsing the alert agent IP from event locations that do not follow the `(name) ip->location` format. ([#42723](https://github.com/wazuh/wazuh/pull/42723))
+- Fixed `wazuh-authd` accepting enrollment requests without a password when `use_password` is enabled and the first line of `authd.pass`, counting its newline, is 2 characters or fewer, such as a blank line. The manager now fails to start with that file, and a restart or a configuration check reports the error without stopping it. ([#42974](https://github.com/wazuh/wazuh/pull/42974))
 
 ### Agent
 
@@ -17,6 +18,7 @@ All notable changes to this project will be documented in this file.
 
 - Fixed the Windows FIM warning for a directory that could not be checked for junctions or symbolic links reporting `(0): 'No error'` instead of the error that stopped the check. ([#42892](https://github.com/wazuh/wazuh/pull/42892))
 - Fixed the Windows rootcheck scan reporting garbled paths for NTFS alternate data streams with names longer than 123 characters. ([#42889](https://github.com/wazuh/wazuh/pull/42889))
+- Fixed the agent logging that it uses the enrollment password file when the file does not provide a password. It now logs a warning instead. ([#42974](https://github.com/wazuh/wazuh/pull/42974))
 
 ## [v4.10.6]
 
