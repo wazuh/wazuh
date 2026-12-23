@@ -174,9 +174,9 @@ def canonical_id(resource_type: str, value):
     Returns
     -------
     Any
-        `str(int(value))` for the integer resources, `str(int(value)).zfill(3)` for agents, or the
-        value unchanged when `int()` does not read it as a non-negative integer (wildcards, names,
-        None) or it belongs to any other resource type.
+        The integer value as a string without leading zeros for the integer resources, zero-padded to
+        three digits for agents, or the value unchanged when it is not a non-negative integer
+        (wildcards, names, None) or it belongs to any other resource type.
 
     Notes
     -----
@@ -186,13 +186,18 @@ def canonical_id(resource_type: str, value):
     """
     if not isinstance(value, str) or (resource_type != AGENT_RESOURCE and resource_type not in INTEGER_RESOURCES):
         return value
-    try:
-        number = int(value)
-    except ValueError:
-        return value
-    if number < 0:
-        return value
-    return str(number).zfill(3) if resource_type == AGENT_RESOURCE else str(number)
+    if value.isascii() and value.isdigit():
+        # Not int(): it refuses more than 4300 digits, and SQLite still reads such a zero-padded id as the one it pads.
+        number = value.lstrip('0') or '0'
+    else:
+        try:
+            number = int(value)
+        except ValueError:
+            return value
+        if number < 0:
+            return value
+        number = str(number)
+    return number.zfill(3) if resource_type == AGENT_RESOURCE else number
 
 
 def canonical_resource(resource: str) -> str:
