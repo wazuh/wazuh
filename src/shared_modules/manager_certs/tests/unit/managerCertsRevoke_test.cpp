@@ -33,6 +33,8 @@
 #include <gtest/gtest.h>
 
 #include <openssl/asn1.h>
+#include <openssl/objects.h>
+#include <openssl/rsa.h>
 #include <openssl/x509.h>
 
 #include <fcntl.h>
@@ -603,6 +605,45 @@ TEST(Revoke, RestrictedPssCaSignsWithItsOwnDigest)
     const X509_CRL* crl = crlOf(file, fx.ca.get());
     ASSERT_NE(crl, nullptr);
     EXPECT_EQ(X509_CRL_get_signature_nid(crl), NID_rsassaPss);
+
+    // The hash is in the signature's PSS parameters.
+    const X509_ALGOR* algorithm = nullptr;
+    X509_CRL_get0_signature(crl, nullptr, &algorithm);
+    ASSERT_NE(algorithm, nullptr);
+    const std::unique_ptr<RSA_PSS_PARAMS, decltype(&RSA_PSS_PARAMS_free)> parameters {
+        static_cast<RSA_PSS_PARAMS*>(ASN1_TYPE_unpack_sequence(ASN1_ITEM_rptr(RSA_PSS_PARAMS), algorithm->parameter)),
+        &RSA_PSS_PARAMS_free};
+    ASSERT_TRUE(parameters);
+    ASSERT_NE(parameters->hashAlgorithm, nullptr);
+    EXPECT_EQ(OBJ_obj2nid(parameters->hashAlgorithm->algorithm), NID_sha384);
+}
+
+TEST(Revoke, SignsWithSha256WhereTheKeyLeavesTheChoice)
+{
+    SKIP_UNLESS_ROOT();
+
+    struct Row
+    {
+        const char* label;
+        pki::KeyType type;
+        int signatureNid;
+    };
+    for (const Row& row : {Row {"EC CA", pki::KeyType::ec, NID_ecdsa_with_SHA256},
+                           Row {"RSA CA", pki::KeyType::rsa, NID_sha256WithRSAEncryption},
+                           Row {"Ed25519 CA", pki::KeyType::ed25519, NID_ED25519}})
+    {
+        RevokeFixture fx {row.type};
+        TestClock clock = clockAtNow();
+        const auto leaf = fx.leaf("4096");
+
+        const auto run = revoke(fx.request(clock, pki::pemOfCertificate(leaf.get())));
+
+        expectRevokedAt(fx, run, leaf.get(), clock, 0, row.label);
+        const auto file = fx.readCrls();
+        const X509_CRL* crl = crlOf(file, fx.ca.get());
+        ASSERT_NE(crl, nullptr) << row.label;
+        EXPECT_EQ(X509_CRL_get_signature_nid(crl), row.signatureNid) << row.label;
+    }
 }
 
 TEST(Revoke, CaWithoutSkiLeafWithoutAki)

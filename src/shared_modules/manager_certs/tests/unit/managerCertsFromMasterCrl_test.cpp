@@ -790,9 +790,9 @@ TEST(FromMasterCrl, LocalSubsetTakesTheMasters)
     SKIP_UNLESS_ROOT();
 
     // Local {0100}, master {FF, 0100}: the short serial only on the larger side, so a set test that
-    // orders hex strings as plain strings sees a conflict instead. The master's CRL number is both
-    // higher and lower than the local one: between different sets it never decides.
-    for (const std::string& masterNumber : {std::string {"60"}, std::string {"40"}})
+    // orders hex strings as plain strings sees a conflict instead. The master's CRL number is
+    // higher than, equal to and lower than the local one: between different sets it never decides.
+    for (const std::string& masterNumber : {std::string {"60"}, std::string {"50"}, std::string {"40"}})
     {
         CrlFixture fx;
         TestClock clock = clockAtNow();
@@ -816,6 +816,35 @@ TEST(FromMasterCrl, LocalSubsetTakesTheMasters)
                                            "serials, and the serials decide\n";
         EXPECT_EQ(run.err, masterNumber == "40" ? loweredWarning : std::string {}) << masterNumber;
     }
+}
+
+TEST(FromMasterCrl, ALoweredNumberIsOnlySaidWhenWritten)
+{
+    SKIP_UNLESS_ROOT();
+    CrlFixture fx;
+    TestClock clock = clockAtNow();
+    const OtherCa b {"from-master-crl-ca-b"};
+    fx.writeBundle({fx.ca.get(), b.ca.get()});
+
+    // A's CRL would be replaced by a superset with a lower number, but B's diverges: nothing is
+    // written, so nothing was replaced and the lowered number is not announced.
+    const auto localOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"256"}, "50");
+    const auto localOfB = CrlFixture::crlBy(b.ca.get(), b.key.get(), {"10", "256"}, "50");
+    const auto masterOfA = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"255", "256"}, "40");
+    const auto masterOfB = CrlFixture::crlBy(b.ca.get(), b.key.get(), {"255", "256"}, "60");
+    fx.writeCrls({localOfA.get(), localOfB.get()});
+    const FileState before = stateOf(fx.crlPath);
+
+    RoutedMaster master;
+    fx.bundleIsCurrent(master);
+    master.crl = crlAnswer({masterOfA.get(), masterOfB.get()});
+
+    const auto run = fx.pull(master, clock);
+
+    EXPECT_EQ(run.exitCode, 1) << run.err;
+    EXPECT_TRUE(contains(run.err, "the CRLs of " + issuerTag(b.ca.get()) + " diverge")) << run.err;
+    EXPECT_FALSE(contains(run.err, "now has CRL number")) << run.err;
+    EXPECT_TRUE(stateOf(fx.crlPath) == before);
 }
 
 TEST(FromMasterCrl, SameSerialsInALaterIssueReplaceTheLocal)
@@ -2302,11 +2331,17 @@ TEST(FromMasterCrl, ServedCrlOutsideTheProfileRefuses)
 {
     SKIP_UNLESS_ROOT();
 
+    enum class Served
+    {
+        alone,
+        afterAConformingCrl, ///< Second in the answer, after a good CRL of another CA of the bundle.
+        byAForeignCa         ///< Signed by a CA that is not in this node's bundle.
+    };
     struct Row
     {
         std::string label;
         std::function<void(CrlShape&)> shape;
-        bool second; ///< Served with a good CRL of another CA.
+        Served served;
         std::string tail;
     };
     const std::string unsupportedTail = "; critical extensions and delta, partitioned and indirect CRLs are not "
@@ -2319,12 +2354,16 @@ TEST(FromMasterCrl, ServedCrlOutsideTheProfileRefuses)
     const std::vector<Row> rows {
         {"crlNumber INT64_MAX",
          [](CrlShape& s) { s.number = "9223372036854775807"; },
-         false,
+         Served::alone,
          "has the largest CRL number there is; revoke could never write a later one"},
-        {"serial -01 alone", [](CrlShape& s) { s.serials = {"10", "-1", "255"}; }, false, negativeSerial},
+        {"serial -01 alone", [](CrlShape& s) { s.serials = {"10", "-1", "255"}; }, Served::alone, negativeSerial},
         {"serial -01 with another CA's CRL",
          [](CrlShape& s) { s.serials = {"10", "-1", "255"}; },
-         true,
+         Served::afterAConformingCrl,
+         negativeSerial},
+        {"serial -01 from a CA outside the bundle",
+         [](CrlShape& s) { s.serials = {"10", "-1", "255"}; },
+         Served::byAForeignCa,
          negativeSerial},
         {"critical deltaCRLIndicator",
          [](CrlShape& s)
@@ -2334,7 +2373,7 @@ TEST(FromMasterCrl, ServedCrlOutsideTheProfileRefuses)
                  addToCrl(crl, deltaExtension(true));
              };
          },
-         false,
+         Served::alone,
          extension(extensionNameOf(NID_delta_crl))},
         {"deltaCRLIndicator not marked critical",
          [](CrlShape& s)
@@ -2344,7 +2383,7 @@ TEST(FromMasterCrl, ServedCrlOutsideTheProfileRefuses)
                  addToCrl(crl, deltaExtension(false));
              };
          },
-         false,
+         Served::alone,
          extension(extensionNameOf(NID_delta_crl))},
         {"issuingDistributionPoint not marked critical",
          [](CrlShape& s)
@@ -2354,7 +2393,7 @@ TEST(FromMasterCrl, ServedCrlOutsideTheProfileRefuses)
                  addToCrl(crl, configuredExtension(NID_issuing_distribution_point, "onlyuser:TRUE"));
              };
          },
-         false,
+         Served::alone,
          extension(extensionNameOf(NID_issuing_distribution_point))},
         {"entry with certificateIssuer not marked critical",
          [](CrlShape& s)
@@ -2364,7 +2403,7 @@ TEST(FromMasterCrl, ServedCrlOutsideTheProfileRefuses)
                  addToFirstEntry(crl, certificateIssuerExtension(false));
              };
          },
-         false,
+         Served::alone,
          extension(extensionNameOf(NID_certificate_issuer))},
         {"unknown critical extension in the CRL",
          [](CrlShape& s)
@@ -2374,7 +2413,7 @@ TEST(FromMasterCrl, ServedCrlOutsideTheProfileRefuses)
                  addToCrl(crl, unknownExtension(true));
              };
          },
-         false,
+         Served::alone,
          extension(unknownExtensionName())},
     };
     for (const auto& row : rows)
@@ -2383,30 +2422,37 @@ TEST(FromMasterCrl, ServedCrlOutsideTheProfileRefuses)
         // number, so the merge would take it.
         CrlFixture fx;
         TestClock clock = clockAtNow();
+        // Same length as the fixture CA's name and before it byte for byte: its CRL is served first.
+        const OtherCa b {"aaaa-master-crl-ca"};
+        const OtherCa foreign {"from-master-crl-ca-foreign"};
+        fx.writeBundle({fx.ca.get(), b.ca.get()});
         const auto local = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10", "255"}, "50");
         fx.writeCrls({local.get()});
         const FileState before = stateOf(fx.crlPath);
-        CrlShape shape = shapeOf(fx.ca.get(), fx.caKey.get(), {"10", "255"}, clock.wall);
+        const bool byForeign = row.served == Served::byAForeignCa;
+        const X509* issuer = byForeign ? foreign.ca.get() : fx.ca.get();
+        CrlShape shape = shapeOf(issuer, byForeign ? foreign.key.get() : fx.caKey.get(), {"10", "255"}, clock.wall);
         shape.number = "60";
         row.shape(shape);
         const auto bad = buildCrl(shape);
-        const OtherCa b {"from-master-crl-ca-b"};
         const auto crlOfB = CrlFixture::crlBy(b.ca.get(), b.key.get(), {"300"});
 
         RoutedMaster master;
         fx.bundleIsCurrent(master);
-        master.crl = row.second ? crlAnswer({bad.get(), crlOfB.get()}) : crlAnswer({bad.get()});
+        const bool second = row.served == Served::afterAConformingCrl;
+        master.crl = second ? crlAnswer({bad.get(), crlOfB.get()}) : crlAnswer({bad.get()});
         // The refusal counts the CRLs in the order the master serves them.
         const auto served = ca_bundle::parseCrlFile(master.crl.body);
         ASSERT_TRUE(served.wellFormed) << row.label;
         std::size_t position = 0;
         for (std::size_t i = 0; i < served.crls.size(); ++i)
         {
-            if (X509_NAME_cmp(X509_CRL_get_issuer(served.crls[i].get()), X509_get_subject_name(fx.ca.get())) == 0)
+            if (X509_NAME_cmp(X509_CRL_get_issuer(served.crls[i].get()), X509_get_subject_name(issuer)) == 0)
             {
                 position = i + 1;
             }
         }
+        ASSERT_EQ(position, second ? 2u : 1u) << row.label;
         LockRecorder locks;
         PullOptions options;
         options.crlLockIo = recordingLockIo(locks);
@@ -2416,7 +2462,7 @@ TEST(FromMasterCrl, ServedCrlOutsideTheProfileRefuses)
         EXPECT_EQ(run.exitCode, 1) << row.label << ": " << run.err;
         EXPECT_TRUE(contains(run.err,
                              std::string {kPrefix} + "CRL #" + std::to_string(position) + " served by " + kCrlUrl +
-                                 " (issuer " + onelineOf(X509_get_subject_name(fx.ca.get())) + ") " + row.tail))
+                                 " (issuer " + onelineOf(X509_get_subject_name(issuer)) + ") " + row.tail))
             << row.label << ": " << run.err;
         EXPECT_TRUE(locks.operations.empty()) << row.label;
         EXPECT_TRUE(stateOf(fx.crlPath) == before) << row.label;
@@ -2751,21 +2797,31 @@ TEST(ImportCrl, CreatesWhenThereIsNoLocalFile)
 TEST(ImportCrl, SupersetReplaces)
 {
     SKIP_UNLESS_ROOT();
-    CrlFixture fx;
-    TestClock clock = clockAtNow();
-    const auto local = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10"}, "50");
-    const auto incoming = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10", "255"}, "60");
-    fx.writeCrls({local.get()});
 
-    const auto run = importCrl(fx, clock, pemOfCrl(incoming.get()));
+    // A CRL number above the stored one, and one below it: the serials decide either way, and only
+    // the lowered number is warned about.
+    for (const std::string& number : {std::string {"60"}, std::string {"40"}})
+    {
+        CrlFixture fx;
+        TestClock clock = clockAtNow();
+        const auto local = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10"}, "50");
+        const auto incoming = CrlFixture::crlBy(fx.ca.get(), fx.caKey.get(), {"10", "255"}, number);
+        fx.writeCrls({local.get()});
 
-    EXPECT_EQ(run.exitCode, 0) << run.err;
-    EXPECT_EQ(run.err, "");
-    const auto file = fx.readCrls();
-    ASSERT_TRUE(file.wellFormed);
-    ASSERT_EQ(file.crls.size(), 1u);
-    EXPECT_EQ(derOf(file.crls.front().get()), derOf(incoming.get()));
-    EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({incoming.get()}))) << run.out;
+        const auto run = importCrl(fx, clock, pemOfCrl(incoming.get()));
+
+        EXPECT_EQ(run.exitCode, 0) << number << ": " << run.err;
+        const std::string loweredWarning = std::string {kImportWarningPrefix} + "the CRL of " + issuerTag(fx.ca.get()) +
+                                           " now has CRL number 40, lower than the 50 it replaces: it revokes more "
+                                           "serials, and the serials decide\n";
+        EXPECT_EQ(run.err, number == "40" ? loweredWarning : std::string {}) << number;
+        const auto file = fx.readCrls();
+        ASSERT_TRUE(file.wellFormed) << number;
+        ASSERT_EQ(file.crls.size(), 1u) << number;
+        EXPECT_EQ(derOf(file.crls.front().get()), derOf(incoming.get())) << number;
+        EXPECT_EQ(lastLineOf(run.out), importedFileLine(fx, 1, digestOf({incoming.get()})))
+            << number << ": " << run.out;
+    }
 }
 
 TEST(ImportCrl, SubsetOrEqualIsANoOp)
