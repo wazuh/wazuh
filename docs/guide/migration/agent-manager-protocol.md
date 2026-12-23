@@ -10,7 +10,8 @@ exclusively; it has no legacy code path at all.
 The manager keeps serving 4.x agents on the old channel while `<remote><legacy>` is enabled. An
 absent `<legacy>` block leaves it off, and the installer does not write one, so a freshly installed
 manager serves only 5.x agents. To serve 4.x agents, install with `WAZUH_REMOTE_LEGACY_ENABLED=yes`, or add
-`<legacy><enabled>yes</enabled></legacy>` inside `<remote>` afterwards and restart the manager, before you connect or upgrade them;
+`<legacy><enabled>yes</enabled></legacy>` inside `<remote>` afterwards on every manager node the 4.x agents reach (in a cluster
+behind a load balancer, every node: see [Migrating a 4.x fleet](../../ref/modules/cluster/lb.md#9-migrating-a-4x-fleet)) and restart the manager, before you connect or upgrade them;
 [retire the legacy channel](#retiring-the-legacy-channel) once none is left.
 
 This guide covers the **channel**: which listeners exist, what moved where on the wire, and what an
