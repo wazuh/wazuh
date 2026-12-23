@@ -19,6 +19,8 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <future>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
@@ -259,6 +261,492 @@ TEST_F(BulkTest, ConflictRetryExhausts)
     EXPECT_EQ(results->count(0), 1);
     EXPECT_EQ(wr::senderStats().exhausted, 1u);
     expectInvariants(stats("b"));
+}
+
+// ConflictPolicy::maxConflictRequeues against a node that always answers 409, with no RetryPolicy limit: cap 0 ⇒
+// Failed(RetryExhausted) carrying the 409 after one send; cap 2 ⇒ after three sends (two 409-caused requeues).
+// Mutant: the cap ignored (the op is requeued until the test's wait expires).
+TEST_F(BulkTest, ConflictRequeueCapFires)
+{
+    const auto a = startNode(BulkScript::all(BulkItem::conflict()));
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto c = client("c", {fastBucket("b", 1, std::nullopt)});
+    auto results = Results::create();
+    const std::uint32_t caps[] = {0, 2};
+    std::uint64_t sends = 0;
+    for (std::uint64_t k = 0; k < 2; ++k)
+    {
+        SCOPED_TRACE(k);
+        auto op = versionedOp(id(k));
+        op.onConflict = retryPolicy(1);
+        op.onConflict->maxConflictRequeues = caps[k];
+        ASSERT_TRUE(c->writer("b")->submit(op, results->callback(k)).accepted);
+        ASSERT_TRUE(results->waitTotal(k + 1)) << "requests so far: " << a.bulk->answered();
+        sends += caps[k] + 1;
+
+        const auto result = results->result(k);
+        EXPECT_EQ(result->status, ic::Status::Failed) << describe(result);
+        EXPECT_EQ(result->cause, ic::Cause::RetryExhausted);
+        EXPECT_EQ(result->httpStatus, 409);
+        EXPECT_EQ(result->itemErrorType, "version_conflict_engine_exception");
+        EXPECT_THAT(result->reason, HasSubstr(ic::toString(ic::Cause::VersionConflict))) << describe(result);
+        EXPECT_EQ(receivedWithId(a, id(k)), caps[k] + 1u) << "cap " << caps[k] << ": the first send and its requeues";
+        EXPECT_EQ(results->count(k), 1);
+    }
+    EXPECT_FALSE(eventually([&] { return a.bulk->answered() > sends; }, 200ms)) << "nothing after the cap";
+    EXPECT_EQ(wr::senderStats().exhausted, 2u);
+    expectInvariants(stats("b"));
+}
+
+namespace
+{
+    /// Index / IndexVersionedScript (version 3) + ReplacePreserving{wazuh.case}.
+    ic::Op caseOp(std::string docId, bool versioned)
+    {
+        ic::Op op;
+        op.kind = versioned ? ic::Op::Kind::IndexVersionedScript : ic::Op::Kind::Index;
+        op.index = "wazuh-states-test";
+        op.id = std::move(docId);
+        op.body = R"({"agent":{"id":"001"},"state":{"document_version":3}})";
+        op.version = versioned ? "3" : "";
+        op.mode.kind = ic::WriteMode::Kind::ReplacePreserving;
+        op.mode.preservedPaths = {"wazuh.case"};
+        return op;
+    }
+
+    ic::ConflictPolicy capped(std::uint32_t retryOnConflict, std::optional<std::uint32_t> cap)
+    {
+        auto policy = retryPolicy(retryOnConflict);
+        policy.maxConflictRequeues = cap;
+        return policy;
+    }
+} // namespace
+
+// A preserving `wazuh.case` op of each kind with Retry{3}: the node answers 409 then 200 ⇒ two sends, both carrying
+// retry_on_conflict 3 on the update line with the script, result Ok (200, updated). Mutant: the 409 of a preserving op
+// treated as Success.
+TEST_F(BulkTest, PreservingConflictThenSuccess)
+{
+    const auto a = startNode(BulkScript::items(), "green", recording());
+    a.bulk->push(BulkScript::all(BulkItem::conflict()));
+    a.bulk->push(BulkScript::items());
+    a.bulk->push(BulkScript::all(BulkItem::conflict()));
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto c = client("c", {fastBucket("b", 1, std::nullopt)});
+    auto results = Results::create();
+    for (std::uint64_t k = 0; k < 2; ++k)
+    {
+        const bool versioned = k == 1;
+        SCOPED_TRACE(versioned ? "versioned" : "index");
+        auto op = caseOp(id(k), versioned);
+        op.onConflict = retryPolicy(3);
+        ASSERT_TRUE(c->writer("b")->submit(op, results->callback(k)).accepted);
+        ASSERT_TRUE(results->waitTotal(k + 1)) << "requests so far: " << a.bulk->answered();
+
+        const auto result = results->result(k);
+        EXPECT_EQ(result->status, ic::Status::Ok) << describe(result);
+        EXPECT_EQ(result->cause, ic::Cause::None);
+        EXPECT_EQ(result->httpStatus, 200) << describe(result);
+        EXPECT_EQ(result->outcome, ic::ItemOutcome::Updated) << describe(result);
+        EXPECT_EQ(receivedWithId(a, id(k)), 2u) << "the 409, then the 200";
+        EXPECT_EQ(results->count(k), 1);
+    }
+    const auto bodies = bulkBodies(a);
+    ASSERT_EQ(bodies.size(), 4u);
+    for (std::size_t i = 0; i < bodies.size(); ++i)
+    {
+        SCOPED_TRACE(i);
+        const std::string line = R"({"update":{"_index":"wazuh-states-test","_id":")" + id(i / 2) +
+                                 R"(","retry_on_conflict":3}})" + "\n" + R"({"script":{"source":")";
+        EXPECT_EQ(bodies[i].substr(0, line.size()), line) << bodies[i].substr(0, 160);
+        EXPECT_NE(bodies[i].find(R"("paths":[["wazuh","case"]])"), std::string::npos);
+        EXPECT_NE(bodies[i].find(R"("upsert":{},"scripted_upsert":true})"), std::string::npos);
+    }
+    EXPECT_EQ(bodies[0], bodies[1]) << "the resend carries the same bytes";
+    EXPECT_EQ(bodies[2], bodies[3]);
+    EXPECT_FALSE(eventually([&] { return a.bulk->answered() > 4; }, 200ms)) << "nothing sent again";
+    expectInvariants(stats("b"));
+}
+
+// A preserving `wazuh.case` op of each kind with Retry{2} and maxConflictRequeues 3, the bucket's RetryPolicy without
+// maxAttempts nor maxDuration, against a node that always answers 409 ⇒ exactly 4 sends (the first and three
+// 409-caused requeues), then Failed(RetryExhausted) carrying the last 409 and its type, never Ok. Mutant: the cap
+// ignored (the op loops until the wait expires) or counted one short.
+TEST_F(BulkTest, PreservingConflictPersists)
+{
+    const auto a = startNode(BulkScript::all(BulkItem::conflict()));
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto c = client("c", {fastBucket("b", 1, std::nullopt)});
+    auto results = Results::create();
+    for (std::uint64_t k = 0; k < 2; ++k)
+    {
+        const bool versioned = k == 1;
+        SCOPED_TRACE(versioned ? "versioned" : "index");
+        auto op = caseOp(id(k), versioned);
+        op.onConflict = capped(2, 3);
+        ASSERT_TRUE(c->writer("b")->submit(op, results->callback(k)).accepted);
+        ASSERT_TRUE(results->waitTotal(k + 1)) << "requests so far: " << a.bulk->answered();
+
+        const auto result = results->result(k);
+        EXPECT_EQ(result->status, ic::Status::Failed) << describe(result);
+        EXPECT_EQ(result->cause, ic::Cause::RetryExhausted) << describe(result);
+        EXPECT_EQ(result->httpStatus, 409);
+        EXPECT_EQ(result->itemErrorType, "version_conflict_engine_exception");
+        EXPECT_THAT(result->reason, HasSubstr(ic::toString(ic::Cause::VersionConflict))) << describe(result);
+        EXPECT_EQ(receivedWithId(a, id(k)), 4u);
+        EXPECT_EQ(results->count(k), 1);
+    }
+    EXPECT_FALSE(eventually([&] { return a.bulk->answered() > 8; }, 200ms)) << "nothing after the cap";
+    EXPECT_EQ(wr::senderStats().exhausted, 2u);
+    EXPECT_EQ(stats("b").retries[static_cast<std::size_t>(ic::RetryCause::VersionConflict)], 6u)
+        << "three 409-caused requeues per op";
+    expectInvariants(stats("b"));
+}
+
+// maxConflictRequeues 0, N and unset against an always-409 node (a bucket with maxAttempts 4 for the unset case, no
+// limit otherwise): 0 ⇒ one send; 2 ⇒ three; unset ⇒ the bucket's RetryPolicy alone, four sends (today's behaviour);
+// a cap above maxAttempts ⇒ maxAttempts wins. Every one Failed(RetryExhausted) with the 409. Mutant: unset read as 0.
+TEST_F(BulkTest, ConflictRequeueCap)
+{
+    const auto a = startNode(BulkScript::all(BulkItem::conflict()));
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto c = client("c", {fastBucket("free", 1, std::nullopt), fastBucket("four", 1, 4)});
+    auto results = Results::create();
+    struct Case final
+    {
+        const char* what;
+        const char* bucket;
+        std::optional<std::uint32_t> cap;
+        std::size_t sends;
+    };
+    const std::vector<Case> cases {
+        {"cap 0", "free", 0, 1},
+        {"cap 2", "free", 2, 3},
+        {"unset, maxAttempts 4", "four", std::nullopt, 4},
+        {"cap 9, maxAttempts 4", "four", 9, 4},
+        {"cap 1, maxAttempts 4", "four", 1, 2},
+    };
+    std::size_t sends = 0;
+    for (std::uint64_t k = 0; k < cases.size(); ++k)
+    {
+        const auto& t = cases[k];
+        SCOPED_TRACE(t.what);
+        auto op = caseOp(id(k), k % 2 == 1);
+        op.onConflict = capped(1, t.cap);
+        ASSERT_TRUE(c->writer(t.bucket)->submit(op, results->callback(k)).accepted);
+        ASSERT_TRUE(results->waitTotal(k + 1)) << "requests so far: " << a.bulk->answered();
+        sends += t.sends;
+        const auto result = results->result(k);
+        EXPECT_EQ(result->status, ic::Status::Failed) << describe(result);
+        EXPECT_EQ(result->cause, ic::Cause::RetryExhausted) << describe(result);
+        EXPECT_EQ(result->httpStatus, 409) << describe(result);
+        EXPECT_EQ(receivedWithId(a, id(k)), t.sends);
+        EXPECT_EQ(results->count(k), 1);
+    }
+    EXPECT_FALSE(eventually([&] { return a.bulk->answered() > sends; }, 200ms)) << "nothing after the caps";
+    expectInvariants(stats("free"));
+    expectInvariants(stats("four"));
+}
+
+// 429 requeues are not counted against the cap. One op with cap 1, answered 429, 409, 429, 429, 409 ⇒ five sends,
+// Failed(RetryExhausted) with the last 409. Then a mixed chunk of two ops in one bulk: A (cap 0) gets 409, B gets 429
+// then 200 ⇒ A fails after one send, B ends Ok after two. Mutant: every requeue counted.
+TEST_F(BulkTest, ConflictRequeueCapMixed409And429)
+{
+    const auto a = startNode(BulkScript::items(), "green", recording());
+    for (const bool conflict : {false, true, false, false, true})
+    {
+        a.bulk->push(BulkScript::all(conflict ? BulkItem::conflict() : BulkItem::rejected()));
+    }
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto c = client("c", {fastBucket("one", 1, std::nullopt), fastBucket("two", 2, std::nullopt)});
+    auto results = Results::create();
+
+    auto op = caseOp(id(0), false);
+    op.onConflict = capped(1, 1);
+    ASSERT_TRUE(c->writer("one")->submit(op, results->callback(0)).accepted);
+    ASSERT_TRUE(results->waitTotal(1, scaled(10s))) << "requests so far: " << a.bulk->answered();
+    auto result = results->result(0);
+    EXPECT_EQ(result->status, ic::Status::Failed) << describe(result);
+    EXPECT_EQ(result->cause, ic::Cause::RetryExhausted) << describe(result);
+    EXPECT_EQ(result->httpStatus, 409) << describe(result);
+    EXPECT_EQ(receivedWithId(a, id(0)), 5u) << "two 409s and three 429s";
+    const auto one = stats("one");
+    EXPECT_EQ(one.retries[static_cast<std::size_t>(ic::RetryCause::VersionConflict)], 1u) << describe(one);
+
+    a.bulk->push(BulkScript::items({{0, BulkItem::conflict()}, {1, BulkItem::rejected()}}));
+    auto first = caseOp(id(1), true);
+    first.onConflict = capped(1, 0);
+    auto second = caseOp(id(2), false);
+    second.onConflict = capped(1, 0);
+    auto two = c->writer("two");
+    ASSERT_TRUE(two->submit(first, results->callback(1)).accepted);
+    ASSERT_TRUE(two->submit(second, results->callback(2)).accepted);
+    ASSERT_TRUE(results->waitTotal(3, scaled(10s))) << "requests so far: " << a.bulk->answered();
+    const auto received = a.bulk->received();
+    ASSERT_EQ(received.size(), 7u);
+    ASSERT_EQ(received[5].size(), 2u) << "one bulk of both";
+    EXPECT_EQ(received[5][0].id, std::optional<std::string>(id(1)));
+    EXPECT_EQ(received[5][1].id, std::optional<std::string>(id(2)));
+    result = results->result(1);
+    EXPECT_EQ(result->status, ic::Status::Failed) << describe(result);
+    EXPECT_EQ(result->cause, ic::Cause::RetryExhausted) << describe(result);
+    EXPECT_EQ(result->httpStatus, 409) << describe(result);
+    result = results->result(2);
+    EXPECT_EQ(result->status, ic::Status::Ok) << "a 429 of a cap-0 op is requeued" << describe(result);
+    EXPECT_EQ(receivedWithId(a, id(1)), 1u);
+    EXPECT_EQ(receivedWithId(a, id(2)), 2u);
+    expectInvariants(stats("one"));
+    expectInvariants(stats("two"));
+}
+
+// The cap is the effective policy's: a bucket with Retry{2} and maxConflictRequeues 1 (no maxAttempts) ⇒ an op without
+// onConflict inherits it (two sends); an op with its own Retry and cap 0 overrides it (one send); an op with its own
+// Retry and cap 3 (four sends); an op with its own Success ends Ok keeping the 409 after one send. Mutant: the bucket's
+// cap ignored, or the op's cap ignored.
+TEST_F(BulkTest, ConflictRequeueCapInheritedVsExplicit)
+{
+    const auto a = startNode(BulkScript::all(BulkItem::conflict()));
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto c = client("c", {fastBucket("b", 1, std::nullopt, capped(2, 1))});
+    auto results = Results::create();
+    struct Case final
+    {
+        const char* what;
+        std::optional<ic::ConflictPolicy> onConflict;
+        std::size_t sends;
+        ic::Status status;
+    };
+    const std::vector<Case> cases {
+        {"inherited cap 1", std::nullopt, 2, ic::Status::Failed},
+        {"explicit cap 0", capped(2, 0), 1, ic::Status::Failed},
+        {"explicit cap 3", capped(2, 3), 4, ic::Status::Failed},
+        {"explicit Success", ic::ConflictPolicy {}, 1, ic::Status::Ok},
+    };
+    std::size_t sends = 0;
+    for (std::uint64_t k = 0; k < cases.size(); ++k)
+    {
+        const auto& t = cases[k];
+        SCOPED_TRACE(t.what);
+        auto op = caseOp(id(k), k % 2 == 0);
+        op.onConflict = t.onConflict;
+        ASSERT_TRUE(c->writer("b")->submit(op, results->callback(k)).accepted);
+        ASSERT_TRUE(results->waitTotal(k + 1)) << "requests so far: " << a.bulk->answered();
+        sends += t.sends;
+        const auto result = results->result(k);
+        EXPECT_EQ(result->status, t.status) << describe(result);
+        EXPECT_EQ(result->cause, t.status == ic::Status::Ok ? ic::Cause::None : ic::Cause::RetryExhausted)
+            << describe(result);
+        EXPECT_EQ(result->httpStatus, 409) << describe(result);
+        EXPECT_EQ(receivedWithId(a, id(k)), t.sends);
+    }
+    EXPECT_FALSE(eventually([&] { return a.bulk->answered() > sends; }, 200ms)) << "nothing after the caps";
+    expectInvariants(stats("b"));
+}
+
+// A plain fallback item (an Index + ReplacePreserving{wazuh.case} too large as a script, admitted as a plain `index`)
+// with Retry{2} and cap 1 against an always-409 node ⇒ two sends of the plain line, without retry_on_conflict, then
+// Failed(RetryExhausted) with the 409: the fallback keeps the op's client-side conflict policy. Mutant: the policy
+// dropped with the script.
+TEST_F(BulkTest, ConflictRequeueCapFallbackItem)
+{
+    const auto a = startNode(BulkScript::all(BulkItem::conflict()), "green", recording());
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto op = caseOp(id(0), false);
+    op.body = R"({"agent":{"id":"001"},"p":")" + std::string(4000, 'x') + R"("})";
+    op.onConflict = capped(2, 1);
+    auto copy = op;
+    const auto encoded = wr::encode(std::move(copy), *op.onConflict);
+    ASSERT_TRUE(encoded.ok()) << encoded.reason;
+    auto spec = fastBucket("b", 1, std::nullopt);
+    spec.bulk.maxBytes = encoded.value.wire() - 1;
+    auto c = client("c", {spec});
+    auto results = Results::create();
+    ASSERT_TRUE(c->writer("b")->submit(op, results->callback(0)).accepted);
+    ASSERT_TRUE(results->waitTotal(1)) << "requests so far: " << a.bulk->answered();
+    const auto result = results->result(0);
+    EXPECT_EQ(result->status, ic::Status::Failed) << describe(result);
+    EXPECT_EQ(result->cause, ic::Cause::RetryExhausted) << describe(result);
+    EXPECT_EQ(result->httpStatus, 409) << describe(result);
+    EXPECT_EQ(stats("b").preservingFallbacks, 1u);
+    const auto bodies = bulkBodies(a);
+    ASSERT_EQ(bodies.size(), 2u) << "the first send and one 409-caused requeue";
+    const std::string plain = R"({"index":{"_index":"wazuh-states-test","_id":")" + id(0) + "\"}}\n" + op.body + "\n";
+    for (const auto& body : bodies)
+    {
+        EXPECT_EQ(body, plain);
+    }
+    EXPECT_FALSE(eventually([&] { return a.bulk->answered() > 2; }, 200ms)) << "nothing after the cap";
+    expectInvariants(stats("b"));
+}
+
+// Cancellation wins over exhaustion. (a) A capped op waiting in the retry lane (cap 2, a 2 s backoff after its first
+// 409) is cancelled by tag ⇒ Dropped(Cancelled), one send. (b) A cap-0 op whose 409 is held in flight is cancelled,
+// then the 409 released ⇒ Dropped(Cancelled), not Failed(RetryExhausted). Mutant: the cap checked before the
+// cancellation.
+TEST_F(BulkTest, ConflictRequeueCapCancelled)
+{
+    const auto a = startNode(BulkScript::all(BulkItem::conflict()));
+    a.bulk->push(BulkScript::all(BulkItem::conflict()));
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto slow = fastBucket("slow", 1, std::nullopt);
+    slow.retry.base = ic::Duration {2000};
+    slow.retry.cap = ic::Duration {2000};
+    auto c = client("c", {slow});
+    auto writer = c->writer("slow");
+    auto results = Results::create();
+
+    auto lane = caseOp(id(0), true);
+    lane.onConflict = capped(1, 2);
+    lane.tag = "agent-lane";
+    ASSERT_TRUE(writer->submit(lane, results->callback(0)).accepted);
+    ASSERT_TRUE(eventually(
+        [&] { return stats("slow").retries[static_cast<std::size_t>(ic::RetryCause::VersionConflict)] == 1; }, 5s))
+        << describe(stats("slow"));
+    EXPECT_EQ(results->total(), 0u) << "waiting in the lane";
+    const auto cancelled = writer->cancel("agent-lane");
+    ASSERT_TRUE(cancelled.wait(now() + 5s).ok());
+    ASSERT_TRUE(results->waitTotal(1, 1s));
+    auto result = results->result(0);
+    EXPECT_EQ(result->status, ic::Status::Dropped) << describe(result);
+    EXPECT_EQ(result->cause, ic::Cause::Cancelled) << describe(result);
+    EXPECT_EQ(receivedWithId(a, id(0)), 1u);
+
+    a.bulk->push(BulkScript::all(BulkItem::conflict()).held());
+    auto flight = caseOp(id(1), false);
+    flight.onConflict = capped(1, 0);
+    flight.tag = "agent-flight";
+    ASSERT_TRUE(writer->submit(flight, results->callback(1)).accepted);
+    ASSERT_TRUE(a.fake->waitHeld(1, 5s)) << "the 409 held in flight";
+    const auto marked = writer->cancel("agent-flight");
+    EXPECT_FALSE(marked.ready()) << "one op of the tag is in flight";
+    a.fake->releaseHeld();
+    ASSERT_TRUE(marked.wait(now() + 5s).ok());
+    ASSERT_TRUE(results->waitTotal(2, 5s));
+    result = results->result(1);
+    EXPECT_EQ(result->status, ic::Status::Dropped) << describe(result);
+    EXPECT_EQ(result->cause, ic::Cause::Cancelled) << "the cancellation wins over the exhaustion" << describe(result);
+    EXPECT_EQ(receivedWithId(a, id(1)), 1u);
+    EXPECT_EQ(stats("slow").cancelled, 2u);
+    expectInvariants(stats("slow"));
+}
+
+// The cap on the Group path (the consumers' path): one group of one op per case against an always-409 node, buckets
+// without maxAttempts: cap 0 ⇒ one send; cap 2 ⇒ three; inherited from the bucket's Retry{2} with cap 1 ⇒ two. The
+// GroupTicket's item ends Failed(RetryExhausted) with the 409. Mutant: Group::add not applying the cap.
+TEST_F(BulkTest, ConflictRequeueCapGroup)
+{
+    const auto a = startNode(BulkScript::all(BulkItem::conflict()));
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto c = client("c", {fastBucket("free", 1, std::nullopt), fastBucket("inherits", 1, std::nullopt, capped(2, 1))});
+    struct Case final
+    {
+        const char* what;
+        const char* bucket;
+        std::optional<ic::ConflictPolicy> onConflict;
+        std::size_t sends;
+    };
+    const std::vector<Case> cases {
+        {"cap 0", "free", capped(1, 0), 1},
+        {"cap 2", "free", capped(1, 2), 3},
+        {"inherited cap 1", "inherits", std::nullopt, 2},
+    };
+    std::size_t sends = 0;
+    for (std::uint64_t k = 0; k < cases.size(); ++k)
+    {
+        const auto& t = cases[k];
+        SCOPED_TRACE(t.what);
+        auto op = caseOp(id(k), k % 2 == 1);
+        op.onConflict = t.onConflict;
+        auto group = c->writer(t.bucket)->group();
+        ASSERT_EQ(group.add(std::move(op)), ic::Cause::None) << group.lastAddReason();
+        const auto outcome = group.commit().wait(now() + scaled(10s));
+        ASSERT_TRUE(outcome.ok()) << ic::toString(outcome.cause) << "; requests so far: " << a.bulk->answered();
+        ASSERT_EQ(outcome.value.size(), 1u);
+        const auto& result = outcome.value[0];
+        EXPECT_EQ(result.status, ic::Status::Failed) << describe(result);
+        EXPECT_EQ(result.cause, ic::Cause::RetryExhausted) << describe(result);
+        EXPECT_EQ(result.httpStatus, 409) << describe(result);
+        EXPECT_EQ(result.itemErrorType, "version_conflict_engine_exception");
+        EXPECT_EQ(receivedWithId(a, id(k)), t.sends);
+        sends += t.sends;
+    }
+    EXPECT_FALSE(eventually([&] { return a.bulk->answered() > sends; }, 200ms)) << "nothing after the caps";
+    expectInvariants(stats("free"));
+    expectInvariants(stats("inherits"));
+}
+
+// The close wins over the cap. Each op's next 409 would exhaust it, and its client is destroyed on a pool thread
+// (requestClose plus the immediate sweep, which closes the bucket): (a) an op with cap 1 waiting in the retry lane
+// after its first 409 (a 2 s backoff) ⇒ Dropped(ClientClosed), one send; (b) a cap-0 op whose 409 is held in flight,
+// released after the sweep ⇒ Dropped(ClientClosed), one send. Neither ends Failed(RetryExhausted), nothing is sent
+// again. Mutant: the cap checked before the closed bucket.
+TEST_F(BulkTest, ConflictRequeueCapClientClosed)
+{
+    const auto a = startNode(BulkScript::all(BulkItem::conflict()));
+    ASSERT_NO_FATAL_FAILURE(startOn({a.url()}));
+    auto slow = fastBucket("slow", 1, std::nullopt);
+    slow.retry.base = ic::Duration {2000};
+    slow.retry.cap = ic::Duration {2000};
+    auto results = Results::create();
+    const auto destroyOnPool = [&](std::shared_ptr<std::shared_ptr<ic::Client>> owned)
+    {
+        auto destroyed = std::make_shared<std::promise<void>>();
+        auto future = destroyed->get_future();
+        ASSERT_TRUE(m_path->postToPool(
+            [owned, destroyed]
+            {
+                owned->reset(); // ~Client on a pool thread: requestClose() plus the immediate sweep.
+                destroyed->set_value();
+            }));
+        ASSERT_EQ(future.wait_for(scaled(3s)), std::future_status::ready);
+    };
+    const auto exhaustedBefore = wr::senderStats().exhausted;
+
+    {
+        SCOPED_TRACE("(a) in the retry lane");
+        auto owned = std::make_shared<std::shared_ptr<ic::Client>>(client("lane", {slow}));
+        auto writer = (*owned)->writer("slow"); // Keeps the bucket (and its counters) alive after the Client.
+        auto op = caseOp(id(0), true);
+        op.onConflict = capped(1, 1);
+        ASSERT_TRUE(writer->submit(op, results->callback(0)).accepted);
+        ASSERT_TRUE(eventually(
+            [&]
+            { return stats("slow", "lane").retries[static_cast<std::size_t>(ic::RetryCause::VersionConflict)] == 1; },
+            5s))
+            << describe(stats("slow", "lane"));
+        EXPECT_EQ(results->total(), 0u) << "waiting in the lane, its one requeue spent";
+        ASSERT_NO_FATAL_FAILURE(destroyOnPool(owned));
+        ASSERT_TRUE(results->waitTotal(1, scaled(3s)));
+        const auto result = results->result(0);
+        EXPECT_EQ(result->status, ic::Status::Dropped) << describe(result);
+        EXPECT_EQ(result->cause, ic::Cause::ClientClosed) << describe(result);
+        EXPECT_EQ(receivedWithId(a, id(0)), 1u);
+        expectInvariants(stats("slow", "lane"));
+    }
+    {
+        SCOPED_TRACE("(b) the 409 in flight");
+        a.bulk->push(BulkScript::all(BulkItem::conflict()).held());
+        auto owned = std::make_shared<std::shared_ptr<ic::Client>>(client("flight", {slow}));
+        auto writer = (*owned)->writer("slow");
+        auto op = caseOp(id(1), false);
+        op.onConflict = capped(1, 0);
+        ASSERT_TRUE(writer->submit(op, results->callback(1)).accepted);
+        ASSERT_TRUE(a.fake->waitHeld(1, 5s)) << "the 409 held in flight";
+        ASSERT_NO_FATAL_FAILURE(destroyOnPool(owned));
+        EXPECT_FALSE(eventually([&] { return results->total() > 1; }, 200ms)) << "resolved before its answer";
+        a.fake->releaseHeld();
+        ASSERT_TRUE(results->waitTotal(2, scaled(3s)));
+        const auto result = results->result(1);
+        EXPECT_EQ(result->status, ic::Status::Dropped) << describe(result);
+        EXPECT_EQ(result->cause, ic::Cause::ClientClosed) << "the close wins over the exhaustion" << describe(result);
+        EXPECT_EQ(receivedWithId(a, id(1)), 1u);
+        expectInvariants(stats("slow", "flight"));
+    }
+    EXPECT_FALSE(eventually([&] { return a.bulk->answered() > 2; }, 200ms)) << "nothing sent again";
+    EXPECT_EQ(wr::senderStats().exhausted, exhaustedBefore);
+    EXPECT_EQ(results->count(0), 1);
+    EXPECT_EQ(results->count(1), 1);
 }
 
 // A bucket with Retry{4} and an IndexVersionedScript without onConflict: the line carries retry_on_conflict 4;

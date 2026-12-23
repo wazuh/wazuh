@@ -33,6 +33,20 @@
 
 namespace indexer_client::detail::logging
 {
+    std::string printable(std::string_view text)
+    {
+        std::string out(text);
+        for (auto& c : out)
+        {
+            const auto byte = static_cast<unsigned char>(c);
+            if (byte < 0x20U || byte == 0x7FU)
+            {
+                c = '?';
+            }
+        }
+        return out;
+    }
+
     namespace
     {
         constexpr const char* TAG = "indexer-client";
@@ -43,21 +57,6 @@ namespace indexer_client::detail::logging
         unsigned long long ull(std::uint64_t value) noexcept
         {
             return static_cast<unsigned long long>(value);
-        }
-
-        /// Control bytes of a server-supplied token (itemErrorType) shown as '?': one log line stays one line.
-        std::string printable(std::string_view text)
-        {
-            std::string out(text);
-            for (auto& c : out)
-            {
-                const auto byte = static_cast<unsigned char>(c);
-                if (byte < 0x20U || byte == 0x7FU)
-                {
-                    c = '?';
-                }
-            }
-            return out;
         }
 
         std::string keyName(Cause cause, std::string_view itemErrorType)

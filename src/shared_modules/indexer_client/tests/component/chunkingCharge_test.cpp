@@ -16,6 +16,7 @@
 // versioned document counted once.
 
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "indexer_client/chunking.hpp"
@@ -81,5 +82,153 @@ TEST_F(ChunkingCharge, EstimateCoversRealCharge)
         } // Abandoned: its reservation goes back.
         EXPECT_EQ(stats("b").charge, 0u);
     }
+    closeNow(*c);
+}
+
+namespace
+{
+    enum class Paths
+    {
+        Replace,   ///< No preservation: the versioned Replace write (and the plain Index).
+        OneMax,    ///< One path of 8 segments of 64 characters.
+        SixteenMax ///< Sixteen such paths.
+    };
+
+    enum class RetryOn
+    {
+        None,      ///< ConflictPolicy::Success.
+        Inherited, ///< The bucket's Retry{MAX_RETRY_ON_CONFLICT}, no onConflict on the op.
+        Explicit   ///< The op's own Retry{MAX_RETRY_ON_CONFLICT}.
+    };
+
+    using ChargeCase = std::tuple<ic::Op::Kind, Paths, RetryOn>;
+
+    ic::ConflictPolicy maxRetry()
+    {
+        ic::ConflictPolicy policy;
+        policy.kind = ic::ConflictPolicy::Kind::Retry;
+        policy.retryOnConflict = wr::MAX_RETRY_ON_CONFLICT;
+        return policy;
+    }
+
+    /// The longest valid path: 8 segments of 64 characters, the first one starting with `lead` (distinct paths are
+    /// never a prefix of one another).
+    std::string maxPath(char lead)
+    {
+        std::string path;
+        for (int segment = 0; segment < 8; ++segment)
+        {
+            path += (segment == 0 ? "" : ".") + std::string(1, lead) + std::string(63, 'z');
+        }
+        return path;
+    }
+} // namespace
+
+class ChunkingChargeScripted
+    : public ChunkingCharge
+    , public ::testing::WithParamInterface<ChargeCase>
+{
+};
+
+// estimateCharge(op) >= the charge the group really takes for the scripted writes: Index and IndexVersionedScript ×
+// (Replace, one and sixteen paths of maximum size) × (no retry, the bucket's Retry{100}, the op's Retry{100}) × bodies
+// of 16 B, 4 KiB and 256 KiB, with an `_id` that needs escaping and the widest version. Mutants: the paths left out of
+// the preserving bound; the document counted once for the versioned Replace.
+TEST_P(ChunkingChargeScripted, ScriptedChargeNeverBelowActual)
+{
+    const auto [kind, paths, retry] = GetParam();
+    ASSERT_NO_FATAL_FAILURE(start());
+    installSink();
+    auto spec = bucketSpec("b", 8u << 20, ic::Overflow::Kind::Reject);
+    if (retry == RetryOn::Inherited)
+    {
+        spec.onConflict = maxRetry();
+    }
+    auto c = client("c", {spec});
+    auto writer = c->writer("b");
+    ASSERT_NE(writer, nullptr);
+
+    for (const std::size_t bodyBytes : {std::size_t {16}, std::size_t {4096}, std::size_t {256 * 1024}})
+    {
+        SCOPED_TRACE("body " + std::to_string(bodyBytes));
+        auto op = makeOp(kind, std::string("001\"x\\") + '\x01', bodyBytes, "wazuh-states-inventory-packages");
+        if (kind == ic::Op::Kind::IndexVersionedScript)
+        {
+            op.version = "9223372036854775807";
+        }
+        if (paths != Paths::Replace)
+        {
+            op.mode.kind = ic::WriteMode::Kind::ReplacePreserving;
+            for (int i = 0; i < (paths == Paths::OneMax ? 1 : 16); ++i)
+            {
+                op.mode.preservedPaths.push_back(maxPath(static_cast<char>('a' + i)));
+            }
+        }
+        if (retry == RetryOn::Explicit)
+        {
+            op.onConflict = maxRetry();
+        }
+        const auto estimate = ic::estimateCharge(op, wr::RESULT_RESERVE);
+        {
+            ic::Group group(writer->group());
+            ASSERT_EQ(group.add(std::move(op)), ic::Cause::None) << group.lastAddReason();
+            const auto charged = stats("b").charge;
+            EXPECT_GT(charged, wr::RESULT_RESERVE);
+            EXPECT_LE(charged, estimate) << "the estimate is below the charge";
+        } // Abandoned: its reservation goes back.
+        EXPECT_EQ(stats("b").charge, 0u);
+    }
+    EXPECT_EQ(stats("b").preservingFallbacks, 0u) << "every op went as a script";
+    closeNow(*c);
+}
+
+INSTANTIATE_TEST_SUITE_P(Kinds,
+                         ChunkingChargeScripted,
+                         ::testing::Combine(::testing::Values(ic::Op::Kind::Index, ic::Op::Kind::IndexVersionedScript),
+                                            ::testing::Values(Paths::Replace, Paths::OneMax, Paths::SixteenMax),
+                                            ::testing::Values(RetryOn::None, RetryOn::Inherited, RetryOn::Explicit)),
+                         [](const ::testing::TestParamInfo<ChargeCase>& info)
+                         {
+                             const auto kind = std::get<0>(info.param);
+                             const auto paths = std::get<1>(info.param);
+                             const auto retry = std::get<2>(info.param);
+                             std::string name = kind == ic::Op::Kind::Index ? "Index" : "Versioned";
+                             name += paths == Paths::Replace  ? "_Replace"
+                                     : paths == Paths::OneMax ? "_OneMaxPath"
+                                                              : "_SixteenMaxPaths";
+                             name += retry == RetryOn::None        ? "_NoRetry"
+                                     : retry == RetryOn::Inherited ? "_InheritedRetry"
+                                                                   : "_ExplicitRetry";
+                             return name;
+                         });
+
+// An Index + ReplacePreserving{wazuh.case} too large as a script for bulk.maxBytes, whose body has 64 KiB of spare
+// capacity, is admitted by the real group in its plain form, charged by the body's capacity: the estimate covers that
+// charge. Mutant: the estimate taking only the scripted form.
+TEST_F(ChunkingCharge, FallbackForcedWithSpareCapacity)
+{
+    auto op = makeOp(ic::Op::Kind::Index, "001_x", 4000, "wazuh-states-a");
+    op.mode.kind = ic::WriteMode::Kind::ReplacePreserving;
+    op.mode.preservedPaths = {"wazuh.case"};
+    const auto scripted = wireSize(op);
+    op.body.reserve(64 * 1024);
+    const auto capacity = op.body.capacity();
+    ASSERT_GE(capacity, 64u * 1024u);
+
+    ASSERT_NO_FATAL_FAILURE(start());
+    installSink();
+    auto c = client("c", {bucketSpec("b", 1u << 20, ic::Overflow::Kind::Reject, scripted - 1)});
+    auto writer = c->writer("b");
+    ASSERT_NE(writer, nullptr);
+    const auto estimate = ic::estimateCharge(op, wr::RESULT_RESERVE);
+    {
+        ic::Group group(writer->group());
+        ASSERT_EQ(group.add(std::move(op)), ic::Cause::None) << group.lastAddReason();
+        EXPECT_EQ(stats("b").preservingFallbacks, 1u) << "admitted in its plain form";
+        const auto charged = stats("b").charge;
+        EXPECT_GE(charged, capacity + wr::RESULT_RESERVE) << "charged by the body's capacity";
+        EXPECT_LE(charged, estimate) << "the estimate is below the fallback's charge";
+    }
+    EXPECT_EQ(stats("b").charge, 0u);
     closeNow(*c);
 }

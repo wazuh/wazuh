@@ -92,7 +92,7 @@ table DataValue {
     operation: Operation;            // Upsert | Delete
     id: string;                      // document id within the agent's scope
     index: string;                   // target index (allowlisted per document)
-    version: ulong;                  // > 0 -> versioned upsert
+    version: ulong;                  // > 0 -> versioned upsert; 0 -> unversioned upsert
     data: [byte];                    // the document, as JSON bytes
 }
 
