@@ -422,7 +422,8 @@ void CMStoreNS::updateResourceByName(const std::string& name, ResourceType type,
     flushCacheToDisk();
 }
 
-void CMStoreNS::updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content)
+std::tuple<std::string, ResourceType>
+CMStoreNS::updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content)
 {
     // Get the UUID from content (Throws if missing/invalid)
     std::string contentUUID;
@@ -459,7 +460,7 @@ void CMStoreNS::updateResourceByUUID(const std::string& uuid, const std::string&
     {
         writeResource(oldPath);
         flushCacheToDisk();
-        return;
+        return {oldName, type};
     }
 
     // The name of an asset is part of its identity and of the references to it
@@ -554,6 +555,7 @@ void CMStoreNS::updateResourceByUUID(const std::string& uuid, const std::string&
 
     LOG_DEBUG(
         "[{}] Renamed resource '{}' of type '{}' to '{}'", LOG_MODULE_NAME, oldName, resourceTypeToString(type), name);
+    return {oldName, type};
 }
 
 void CMStoreNS::deleteResourceByName(const std::string& name, ResourceType type)
@@ -602,7 +604,7 @@ std::tuple<std::string, ResourceType> CMStoreNS::resolveNameFromUUIDUnlocked(con
     return *opt;
 }
 
-void CMStoreNS::deleteResourceByUUID(const std::string& uuid)
+std::tuple<std::string, ResourceType> CMStoreNS::deleteResourceByUUID(const std::string& uuid)
 {
     std::unique_lock lock(m_mutex); // Acquire write cache and file lock
 
@@ -625,6 +627,7 @@ void CMStoreNS::deleteResourceByUUID(const std::string& uuid)
     // Update cache
     m_cache.removeEntryByUUID(uuid);
     flushCacheToDisk();
+    return {name, type};
 }
 
 /**************************************** Policy ****************************************/

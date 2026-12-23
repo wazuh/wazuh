@@ -95,6 +95,43 @@ TEST_F(KVDB_Component, BuildOnceThenCache_NoRefetch_SamePointer)
     EXPECT_EQ(std::addressof(v1), std::addressof(v2)); // same underlying pointer (same cached map)
 }
 
+// A KVDB updated in the store and invalidated is served with its new content while the old handler is in use.
+TEST_F(KVDB_Component, UpdateThenInvalidate_NewContentWhileOldHandlerLives)
+{
+    kvdbstore::KVDBManager mgr;
+    cm::store::NamespaceId nsId {"ns"};
+    ::testing::NiceMock<cm::store::MockICMStoreNSReader> reader;
+
+    ON_CALL(reader, getNamespaceId()).WillByDefault(::testing::ReturnRef(nsId));
+    EXPECT_CALL(reader, getKVDBByName("kv"))
+        .WillOnce(::testing::Return(cm::store::dataType::KVDB::fromJson(
+            json::Json {
+                R"({"id":"82e215c4-988a-4f64-8d15-b98b2fc03a4f","metadata":{"title":"kv"},"content":{"k":"v1"},"enabled":true})"},
+            /*requireUUID:*/ true)))
+        .WillOnce(::testing::Return(cm::store::dataType::KVDB::fromJson(
+            json::Json {
+                R"({"id":"82e215c4-988a-4f64-8d15-b98b2fc03a4f","metadata":{"title":"kv"},"content":{"k":"v2","added":true},"enabled":true})"},
+            /*requireUUID:*/ true)));
+
+    // An environment built before the update
+    auto oldEnvironment = mgr.getKVDBHandler(reader, "kv");
+    ASSERT_NE(oldEnvironment, nullptr);
+
+    // The KVDB is replaced in the store and the manager is told
+    mgr.invalidate(nsId, "kv");
+
+    // A rebuild made while the old environment still runs
+    auto newEnvironment = mgr.getKVDBHandler(reader, "kv");
+    ASSERT_NE(newEnvironment, nullptr);
+
+    EXPECT_EQ(newEnvironment->get("k"), json::Json {"\"v2\""});
+    EXPECT_TRUE(newEnvironment->contains("added"));
+
+    // The old environment keeps a consistent view until it is replaced
+    EXPECT_EQ(oldEnvironment->get("k"), json::Json {"\"v1\""});
+    EXPECT_FALSE(oldEnvironment->contains("added"));
+}
+
 // After all handlers are released, a subsequent request rebuilds with new content.
 TEST_F(KVDB_Component, ExpireAllHandlers_RebuildWithNewContent)
 {

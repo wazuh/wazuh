@@ -132,3 +132,16 @@ Feature: Tester API Management
     Then the output field "event.sequence" should be the integer 9007199254740993
     When I request logtest cleanup
     Then the "test" session should not exist
+
+  Scenario: A reloaded session uses the new content of an upserted KVDB
+    # The session being replaced still holds the KVDB while the new one is built
+    Given I have no tester sessions
+    And a namespace "kvreload" with a KVDB "codes" that maps "id" to "first" and a decoder that copies it to "event.code"
+    And I create a "kvreload" session that points to policy "kvreload"
+    When I send a request to send the event "any text" from "kvreload" session with "NONE" debug and no agent metadata
+    Then the output field "event.code" should be "first"
+    When I upsert the KVDB "codes" of namespace "kvreload" mapping "id" to "second"
+    Then I send a request to the tester to reload the "kvreload"
+    And I should receive a success response
+    When I send a request to send the event "any text" from "kvreload" session with "NONE" debug and no agent metadata
+    Then the output field "event.code" should be "second"
