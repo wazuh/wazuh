@@ -743,7 +743,7 @@ if(IS_LINUX AND IS_AGENT)
       libdb_external
       SOURCE_DIR ${EXTERNAL_DIR}/libdb/build_unix
       CONFIGURE_COMMAND
-        ${CMAKE_COMMAND} -E env ${DEPS_CFLAGS_ENV} CPPFLAGS=-fPIC
+        ${CMAKE_COMMAND} -E env ${DEPS_CFLAGS_ENV} "CPPFLAGS=-fPIC -std=gnu99"
         ${EXTERNAL_DIR}/libdb/dist/configure --with-cryptography=no
         --disable-queue --disable-heap --disable-partition
         --disable-mutexsupport --disable-replication --disable-verify
