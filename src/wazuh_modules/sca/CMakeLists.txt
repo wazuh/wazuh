@@ -42,7 +42,6 @@ link_directories(${SRC_FOLDER}/build/lib)
 link_directories(${SRC_FOLDER}/external/cJSON/)
 link_directories(${SRC_FOLDER}/external/flatbuffers/build/)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  link_directories(${SRC_FOLDER}/external/libdb/build_unix/)
   link_directories(${SRC_FOLDER}/external/dbus/lib/)
 endif()
 

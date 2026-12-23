@@ -152,7 +152,6 @@ Here you can find all the automation tools maintained by the Wazuh team.
 | [jemalloc](https://github.com/jemalloc/jemalloc)                        | 5.2.1      | Jason Evans                     | 2-Clause "Simplified" BSD License                                            |
 | [jwt-cpp](https://github.com/Thalhammer/jwt-cpp)                        | 0.7.2      | Dominik Thalhammer              | MIT License                                                                  |
 | [libbpf](https://github.com/libbpf/libbpf)                              | 1.7.0      | libbpf                          | GNU Lesser General Public License version 2.1                                |
-| [libdb](https://github.com/yasuhirokimura/db18)                         | 18.1.40    | Oracle Corporation              | Affero GPL v3                                                                |
 | [libffi](https://github.com/libffi/libffi)                              | 3.2.1      | Anthony Green                   | MIT License                                                                  |
 | [libgcc_s](https://gcc.gnu.org/)                                        | GCC 14     | Free Software Foundation, Inc.  | GNU Public License version 3 or later with the GCC Runtime Library Exception |
 | [libmaxminddb](https://github.com/maxmind/libmaxminddb)                 | 1.9.1      | MaxMind, Inc.                   | Apache 2.0 License                                                           |

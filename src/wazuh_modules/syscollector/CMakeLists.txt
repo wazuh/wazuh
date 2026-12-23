@@ -55,7 +55,6 @@ link_directories(${SRC_FOLDER}/external/procps/)
 link_directories(${SRC_FOLDER}/external/bzip2/)
 link_directories(${SRC_FOLDER}/external/flatbuffers/build/)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  link_directories(${SRC_FOLDER}/external/libdb/build_unix/)
   link_directories(${SRC_FOLDER}/external/dbus/lib/)
 endif()
 

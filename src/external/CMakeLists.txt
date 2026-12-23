@@ -580,38 +580,6 @@ if(NOT IS_WINDOWS)
 endif()
 # deps-entry bzip2: end
 
-# deps-entry libdb: begin
-# ------------------------------------------------------------------------------
-# Berkeley DB (Linux agent only)
-# ------------------------------------------------------------------------------
-
-if(IS_LINUX AND IS_AGENT)
-  if(EXISTS ${EXTERNAL_DIR}/libdb/build_unix/.libs/libdb-18.1.a)
-    message(STATUS "Using precompiled Berkeley DB library")
-    add_custom_target(libdb_external)
-  else()
-    ExternalProject_Add(
-      libdb_external
-      SOURCE_DIR ${EXTERNAL_DIR}/libdb/build_unix
-      CONFIGURE_COMMAND
-        ${CMAKE_COMMAND} -E env ${DEPS_CFLAGS_ENV} CPPFLAGS=-fPIC
-        ${EXTERNAL_DIR}/libdb/dist/configure --with-cryptography=no
-        --disable-queue --disable-heap --disable-partition
-        --disable-mutexsupport --disable-replication --disable-verify
-        --disable-statistics ac_cv_func_pthread_yield=no
-      BUILD_COMMAND ${CMAKE_MAKE_PROGRAM} libdb.a
-      BUILD_IN_SOURCE TRUE
-      INSTALL_COMMAND ""
-      BUILD_BYPRODUCTS ${EXTERNAL_DIR}/libdb/build_unix/.libs/libdb-18.1.a)
-  endif()
-
-  add_library(ext_libdb STATIC IMPORTED GLOBAL)
-  set_target_properties(
-    ext_libdb PROPERTIES IMPORTED_LOCATION
-                         ${EXTERNAL_DIR}/libdb/build_unix/.libs/libdb-18.1.a)
-  add_dependencies(ext_libdb libdb_external)
-endif()
-# deps-entry libdb: end
 
 # deps-entry lua: begin
 # ------------------------------------------------------------------------------

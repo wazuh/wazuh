@@ -19,7 +19,6 @@ include_directories(
 
 link_directories(${SRC_FOLDER}/external/googletest/lib/)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-  link_directories(${SRC_FOLDER}/external/libdb/build_unix/)
   link_directories(${SRC_FOLDER}/external/dbus/lib/)
 endif()
 link_libraries(

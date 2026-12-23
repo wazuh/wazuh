@@ -575,28 +575,6 @@
       "notes": "Built by packages/externals/ebpf/build_ebpf.sh (LIBBPF_TAG v1.7.0 = f5dcbae7, VMLINUX_H_COMMIT c32912840154a82205530cd6d498b346ac73a6d1). Its pool ref carries only the linux/<arch>/ tarballs, no sources/."
     },
     {
-      "name": "libdb",
-      "version": "18.1.40",
-      "revision": "18.1.40",
-      "source": "upstream",
-      "url": "https://github.com/yasuhirokimura/db18/archive/refs/tags/{version}.tar.gz",
-      "upstream_sha256": "f237a63b63c260bcc5fc7ba854c5ba898b5fa2806952da18d9262335de8fb1ae",
-      "format": "tar.gz",
-      "strip": 1,
-      "patches": [],
-      "targets": [
-        "agent"
-      ],
-      "platforms": [
-        "linux"
-      ],
-      "cpe": "cpe:2.3:a:oracle:berkeley_db:*:*:*:*:*:*:*:*",
-      "purl": "pkg:github/yasuhirokimura/db18@18.1.40",
-      "license": "AGPL-3.0-only",
-      "author": "Oracle Corporation",
-      "homepage": "https://github.com/yasuhirokimura/db18"
-    },
-    {
       "name": "libffi",
       "version": "3.2.1",
       "revision": "v3.2.1",

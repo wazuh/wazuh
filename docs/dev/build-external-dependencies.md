@@ -270,7 +270,7 @@ A ref no branch uses stays in the pool. Every week the manager scan of internal-
 | nlohmann, jwt-cpp, rapidjson | x | x | x | x | src (header-only) |
 | googletest, benchmark | x | x | x | x | src (built only for tests) |
 | audit-userspace, procps | x | x | - | - | bin; the manager uses only the headers |
-| libdb, popt, lua, rpm, dbus | x | - | - | - | bin |
+| popt, lua, rpm, dbus | x | - | - | - | bin |
 | libbpf-bootstrap | x | - | - | - | linux bin only |
 | libplist | - | - | x | - | bin |
 | cpython | - | x | - | - | bin |

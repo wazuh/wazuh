@@ -71,7 +71,6 @@ EXTERNAL_SIMDJSON=external/simdjson/
 EXTERNAL_LUA=external/lua/
 EXTERNAL_LIBPCRE2=external/libpcre2/
 EXTERNAL_PROCPS=external/procps/
-EXTERNAL_LIBDB=external/libdb/build_unix/
 EXTERNAL_JEMALLOC=external/jemalloc/
 EXTERNAL_RPM=external/rpm/
 EXTERNAL_POPT=external/popt/
@@ -511,7 +510,7 @@ endif
 ifeq (${TARGET},agent)
 # Linux agent-specific dependencies
 ifeq (${uname_S}, Linux)
-	EXTERNAL_RES += libdb popt lua rpm dbus libbpf-bootstrap
+	EXTERNAL_RES += popt lua rpm dbus libbpf-bootstrap
 endif
 # macOS agent-specific dependencies
 ifeq (${uname_S}, Darwin)
@@ -883,7 +882,6 @@ ifneq ($(wildcard external/*/*),)
 	-cd ${EXTERNAL_LUA} && ${MAKE} clean 2>/dev/null || true
 	rm -rf ${EXTERNAL_LUA}install/*
 	-cd ${EXTERNAL_DBUS} && test -f configure && ${MAKE} distclean 2>/dev/null || true
-	-cd ${EXTERNAL_LIBDB} && ${MAKE} realclean 2>/dev/null || true
 	-cd ${EXTERNAL_JEMALLOC} && ${MAKE} clean 2>/dev/null || true
 # CMake-based dependencies - remove build directories only
 	rm -rf $(EXTERNAL_GOOGLE_TEST)lib $(EXTERNAL_GOOGLE_TEST)build

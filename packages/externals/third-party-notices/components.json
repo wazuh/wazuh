@@ -229,14 +229,6 @@
       "readme_license": "GNU Lesser General Public License version 2.1"
     },
     {
-      "name": "libdb",
-      "dependency": "libdb",
-      "artefacts": [
-        "agent"
-      ],
-      "readme_license": "Affero GPL v3"
-    },
-    {
       "name": "libffi",
       "dependency": "libffi",
       "artefacts": [

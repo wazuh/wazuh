@@ -18,6 +18,11 @@
 
 #include <filesystem_wrapper.hpp>
 
+// The packages file of each database format. The SQLite one (rpmdb.sqlite) needs no check: it is what is
+// left when neither of these exists.
+constexpr auto RPM_DATABASE {"/var/lib/rpm/Packages"};
+constexpr auto RPM_NDB_DATABASE {"/var/lib/rpm/Packages.db"};
+
 void getRpmInfo(std::function<void(nlohmann::json&)> callback)
 {
 
