@@ -534,8 +534,8 @@ namespace manager_certs
      *    unreadable, too large, not well formed or without certificates -- 2.
      *  - C2 GET <prefix>/crl with MasterFetch {url, trustBundle = the bytes of C1, headerName
      *    "Wazuh-CRL-Digest", maxBodyBytes ca_bundle::kMaxCrlBytes}, judged before ca/ or crl.pem is
-     *    touched: request preparation failure -- 2; 404 -- 0, crl.pem left as it is; 429 -- 2; any
-     *    other status but 0 and 200 -- 1; transfer failure with status 0 or 200, or no failure with
+     *    touched: request preparation failure -- 2; 404 -- 0, crl.pem left as it is; 429 or a 5xx --
+     *    2; any other status but 0 and 200 -- 1; transfer failure with status 0 or 200, or no failure with
      *    status 0 -- 2; 200 without the header, with a body that is not a canonical CRL file, or
      *    with a header different from crlContentSha256 of the body's CRLs -- 1; a served CRL
      *    outside the profile import-crl asks of a file (CRL number INT64_MAX, a negative serial,

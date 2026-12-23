@@ -33,7 +33,9 @@ namespace manager_certs
         std::string origin;         // "imported N CRL(s) from <origin>"
     };
 
-    /// Steps C3-C7 of runFromMaster()'s contract over @p incoming, whatever brought them.
+    /// Steps C3-C7 of runFromMaster()'s contract over @p incoming, whatever brought them. The caller
+    /// has already refused every incoming CRL with a non-empty crlProfileRefusal(): the merge does
+    /// not repeat that check, and compares serial sets on the assumption that it passed.
     int mergeCrls(const WriteContext& context,
                   const FromMasterCrlRequest& request,
                   const BundleNow& bundle,
