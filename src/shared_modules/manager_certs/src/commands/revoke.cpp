@@ -460,9 +460,10 @@ namespace manager_certs
             {
                 digest = nullptr;
             }
-            else if (EVP_PKEY_get_default_digest_nid(key.get(), &mandatoryNid) == 2 && mandatoryNid != NID_undef)
+            else if (EVP_PKEY_get_default_digest_nid(key.get(), &mandatoryNid) == 2)
             {
-                digest = EVP_get_digestbynid(mandatoryNid);
+                // A mandatory "no digest" is any other key that signs the message itself.
+                digest = mandatoryNid == NID_undef ? nullptr : EVP_get_digestbynid(mandatoryNid);
             }
             const int signedBytes = X509_CRL_sign(newCrl.get(), key.get(), digest);
 
