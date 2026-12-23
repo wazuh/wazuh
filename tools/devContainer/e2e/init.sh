@@ -63,8 +63,9 @@ the nightly backup manifest.
 
 Unless --no-listeners is given, the script also edits <remote> in
 /etc/wazuh-manager/wazuh-manager.conf so both agent listeners bind to
-0.0.0.0 (containerised agents reach the manager over the docker bridge) and
-resets the file's owner/group to root:wazuh-manager 660.
+0.0.0.0 (containerised agents reach the manager over the docker bridge), turns
+<remote><legacy> on for the 4.x agent containers (adding the block when it is
+missing), and resets the file's owner/group to root:wazuh-manager 660.
 
 Options:
   --from-wf, --from-workflow, --from-workflows
