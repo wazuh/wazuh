@@ -226,7 +226,7 @@ void ScanDpkgStatusD(const std::string& status_d_dir, std::vector<PackageBaselin
 {
     // Distroless images ship no /var/lib/dpkg/status; each package instead has
     // its own status-format file under status.d/ (usually without a Status
-    // line, since dpkg itself never ran). parseDpkg() requires "ok installed",
+    // line, since dpkg itself never ran). parseDpkg() requires an installed Status,
     // so a synthetic Status line is appended when the block lacks one — every
     // file present in status.d/ is an installed package by construction.
     std::error_code ec;

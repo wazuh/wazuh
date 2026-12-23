@@ -55,9 +55,29 @@ namespace PackageLinuxHelper
                           'config-files', 'half-installed', 'unpacked', 'half-configured', 'triggers-awaited',
                           'triggers-pending', or 'installed'.
 
-           We'll collect packages in any selection state, with 'ok' FLAG and 'installed' PACKAGE_STATE.
+           We'll collect packages in any selection state, with 'ok' FLAG and 'installed', 'triggers-pending' or
+           'triggers-awaited' PACKAGE_STATE: in the last two the package is configured and only trigger processing
+           is outstanding (dpkg's doc/triggers.txt), e.g. libc-bin's ldconfig during an apt transaction.
          */
-        if (!info.empty() && info.at("Status").find("ok installed") != std::string::npos)
+        const auto isInstalled
+        {
+            [](const std::string & status)
+            {
+                constexpr const char* INSTALLED_STATES[] {"ok installed", "ok triggers-pending", "ok triggers-awaited"};
+
+                for (const auto* state : INSTALLED_STATES)
+                {
+                    if (status.find(state) != std::string::npos)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        };
+
+        if (!info.empty() && isInstalled(info.at("Status")))
         {
             const auto value
             {
