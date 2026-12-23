@@ -470,6 +470,12 @@ void Syscollector::processEvent(ReturnTypeCallback result, const nlohmann::json&
 
         auto changedFields = addPreviousFields(newData, oldData);
 
+        // Both rows give the same document, as when an older agent stored a value in another format.
+        if (MODIFIED == result && changedFields.empty())
+        {
+            return;
+        }
+
         stateless["data"] = newData;
         stateless["data"]["event"]["changed_fields"] = changedFields;
         stateless["data"]["event"]["created"] = Utils::getCurrentISO8601();

@@ -5838,6 +5838,156 @@ TEST_F(SyscollectorImpTest, browserExtensionEpochInstallTimeIsReportedAsISO8601)
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
 }
 
+// An older agent stored the extension install time as epoch seconds. The same date collected now in
+// ISO 8601 refreshes the state document without a stateless event; a real change is still reported.
+TEST_F(SyscollectorImpTest, extensionInstallTimeStoredAsEpochRaisesNoChangeEventAfterUpgrade)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // Only read from the scan thread, and only switched while no instance is running.
+    bool upgraded{false};
+
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(testing::Invoke(
+                                                                        [&upgraded]()
+    {
+        auto unchanged = nlohmann::json::parse(EXPECT_CALL_BROWSER_EXTENSIONS_JSON)[0];
+        unchanged["package_installed"] = upgraded ? "2024-03-15T08:03:41.000Z" : "1710489821";
+
+        // Also disabled while the agent was down.
+        auto disabled = unchanged;
+        disabled["package_name"] = "Disabled extension";
+        disabled["package_enabled"] = upgraded ? 0 : 1;
+
+        return nlohmann::json::array({unchanged, disabled});
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, users()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, services()).Times(0);
+
+    std::mutex eventsMutex;
+    std::map<std::string, std::vector<nlohmann::json>> stateful;
+    std::map<std::string, std::vector<nlohmann::json>> stateless;
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&eventsMutex, &stateful](const std::string&, Operation_t, const std::string & index, const std::string & data, uint64_t)
+        {
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateful[index].push_back(nlohmann::json::parse(data));
+        }
+    };
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&eventsMutex, &stateless](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateless[parsed.at("collector").get<std::string>()].push_back(parsed);
+        }
+    };
+
+    // One agent run on the on-disk database: a single scan, then stop once it has ended.
+    const auto runAgent
+    {
+        [&]()
+        {
+            std::mutex endedMutex;
+            std::condition_variable endedCv;
+            bool ended {false};
+            std::function<void(const modules_log_level_t, const std::string&)> logCallback
+            {
+                [&endedMutex, &endedCv, &ended](const modules_log_level_t, const std::string & log)
+                {
+                    if (log == "Ending browser extensions scan")
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock{endedMutex};
+                            ended = true;
+                        }
+                        endedCv.notify_all();
+                    }
+                }
+            };
+
+            std::thread t
+            {
+                [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &logCallback]()
+                {
+                    Syscollector::instance().init(spInfoWrapper,
+                                                  callbackDataDelta,
+                                                  callbackDataPersist,
+                                                  logCallback,
+                                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                                  "",
+                                                  "",
+                                                  3600, true, false, false, false, false, false, false, false, false, false, false, false, true, false);
+
+                    Syscollector::instance().start();
+                }
+            };
+
+            bool scanEnded {false};
+            {
+                std::unique_lock<std::mutex> lock{endedMutex};
+                scanEnded = endedCv.wait_for(lock, std::chrono::seconds(30), [&ended]()
+                {
+                    return ended;
+                });
+            }
+
+            // The scan thread keeps the scan mutex until it waits on the interval, so this stop cannot be missed.
+            if (scanEnded)
+            {
+                Syscollector::instance().lockScanMutex();
+                Syscollector::instance().unlockScanMutex();
+            }
+
+            Syscollector::instance().destroy();
+
+            if (t.joinable())
+            {
+                t.join();
+            }
+
+            // The first destroy() can skip closing the database while a scan holds its mutex.
+            Syscollector::instance().destroy();
+
+            EXPECT_TRUE(scanEnded);
+        }
+    };
+
+    runAgent();
+    upgraded = true;
+    runAgent();
+
+    // Both rows are refreshed in the state document, now with the ISO 8601 value stored.
+    const auto& docs = stateful["wazuh-states-inventory-browser-extensions"];
+    ASSERT_EQ(docs.size(), 4u);
+
+    for (const auto& doc : docs)
+    {
+        EXPECT_EQ(doc["package"]["installed"], "2024-03-15T08:03:41.000Z");
+    }
+
+    // notifyOnFirstScan is disabled, so the first run reports nothing. After the restart only the
+    // disabled extension is reported, and its install time is not among the changes.
+    const auto& events = stateless["dbsync_browser_extensions"];
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0]["data"]["package"]["name"], "Disabled extension");
+    EXPECT_EQ(events[0]["data"]["event"]["type"], "modified");
+    EXPECT_EQ(events[0]["data"]["event"]["changed_fields"], R"(["package.enabled"])"_json);
+}
+
 TEST_F(SyscollectorImpTest, serviceArrayFieldsDecodeJsonArrayStrings)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
