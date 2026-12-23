@@ -168,6 +168,8 @@ def test_token_cache_not_master(reset_generation):
     ('role:id', ' 01 ', '1'),
     ('policy:id', '+7', '7'),
     ('rule:id', '1_0', '10'),
+    pytest.param('policy:id', '0' * 4300 + '7', '7', id='policy-4300-zeros'),
+    pytest.param('agent:id', '0' * 4300 + '5', '005', id='agent-4300-zeros'),
     ('role:id', '-1', '-1'),
     ('role:id', '5a', '5a'),
     ('agent:group', '\u0665', '\u0665'),
