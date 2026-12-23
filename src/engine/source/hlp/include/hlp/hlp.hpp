@@ -220,6 +220,9 @@ Parser getFQDNParser(const Params& params);
  * in
  *   https://learn.microsoft.com/en-us/dotnet/standard/io/file-path-formats
  *
+ * It writes `path` (the text before the last separator), `name`, `ext` and, for a Windows path that starts with a
+ * drive, `drive_letter`.
+ *
  * @param params.name name of the parser
  * @param params.targetField: field to store the parsed value, if not present, the value is ignored
  * @param params.stop List of end tokens
@@ -227,6 +230,18 @@ Parser getFQDNParser(const Params& params);
  * @return
  */
 Parser getFilePathParser(const Params& params);
+
+/**
+ * Returns the file path parser that writes the members the schema declares for a file: `path` (the whole path),
+ * `directory`, `name`, `extension` and `drive_letter`. A part the path does not have is not written.
+ *
+ * @param params.name name of the parser
+ * @param params.targetField: field to store the parsed value, if not present, the value is ignored
+ * @param params.stop List of end tokens
+ * @param params.options list of field names
+ * @return
+ */
+Parser getFileFieldParser(const Params& params);
 
 /**
  * Returns a parser that consumes the input while

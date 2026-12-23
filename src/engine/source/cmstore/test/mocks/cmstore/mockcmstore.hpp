@@ -68,7 +68,10 @@ public:
                 updateResourceByName,
                 (const std::string& name, ResourceType type, const json::Json& content),
                 (override));
-    MOCK_METHOD(void, updateResourceByUUID, (const std::string& uuid, const json::Json& content), (override));
+    MOCK_METHOD(void,
+                updateResourceByUUID,
+                (const std::string& uuid, const std::string& name, const json::Json& content),
+                (override));
     MOCK_METHOD(void, deleteResourceByName, (const std::string& name, ResourceType type), (override));
     MOCK_METHOD(void, deleteResourceByUUID, (const std::string& uuid), (override));
     MOCK_METHOD(void, upsertPolicy, (const dataType::Policy& policy), (override));

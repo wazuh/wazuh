@@ -461,12 +461,22 @@ A whole value reaches a schema object field through a map by reference or a map 
 target itself. The transform helpers that can write one, `rename`, `merge` and the `parse_*` family, ask for the
 runtime validator of an `OBJECT`/`NESTED` target with `utils::objectTargetValidator()` and fail the operation with
 a `schema validation failed` trace (`rename`: `Source field '<ref>' is not valid`) when the value does not fit,
-leaving the event as it was: `merge` checks the object or the array it is about to merge, and `parse_*` runs its
-parser on a document of its own, validates what it would write and only then parses into the event (the text is
-parsed twice for such a target). What is validated is what the parser writes: a parser that writes its target
-member by member (`parse_file`, `parse_uri`) leaves the members it does not write as they were. `parse_uri` writes
-`port` as a number when the target declares a numeric `port` (`url`), so that a URL with a port fits the field, and
-as a string into any other target. For a target without properties the check is only that the value is an
+leaving the event as it was: `merge` checks the object or the array it is about to merge, and `parse_*` parses the
+text once (`hlp::parser::parse()`), applies the mappers it gets to a document of its own, validates what they wrote
+and only then applies the same mappers to the event. What is validated is what the parser writes: a parser that
+writes its target member by member (`parse_file`, `parse_uri`) leaves the members it does not write as they were.
+Two parsers pick what they write from the schema field of the target (`schemaFieldOf()`: the target, or the field
+it is an item of when it is written by its index), so that the result fits the field; any other target keeps the
+output the assets that parse into a temporary field read. `parse_uri` writes `port` as a number when the target
+declares a numeric `port` (`url`) and as a string elsewhere. `parse_file` writes `path` (the whole path),
+`directory`, `name`, `extension` and `drive_letter` when the target declares all five as strings (`file`,
+`threat.indicator.file`), leaving out a part the path does not have, and `path` (the text before the last
+separator, the separator itself when it is the first character, the whole input without one), `name`, `ext` and
+`drive_letter` elsewhere: a field that shares only some
+of the names (`url` declares `path` and `extension`) is not a file, and the validation refuses what it lacks. The
+schema resolves an index only at the end of a path, so a target with one in the middle (`a.0.file`) is not a
+schema field for any operation: the build refuses it unless it is a temporary field. For a target without
+properties the check is only that the value is an
 object or an array of objects. A transform helper added later that writes a whole value into its target must do
 the same.
 
