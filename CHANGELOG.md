@@ -25,6 +25,7 @@ All notable changes to this project will be documented in this file.
 
 #### Fixed
 
+- Fixed the Office 365 module sending duplicate events, and not collecting the remaining subscriptions of the tenant, when the access token expired during a scan. If one day of pending content could not be collected before the token expired, this repeated at every scan without moving forward. The module now renews the access token before it expires or after the API rejects it, saves the bookmark after each hour of content instead of each day, and no longer follows a next page URL left over from an interrupted collection. ([#42992](https://github.com/wazuh/wazuh/pull/42992))
 - Fixed the Windows rootcheck scan reporting garbled paths for NTFS alternate data streams with names longer than 123 characters. ([#42873](https://github.com/wazuh/wazuh/pull/42873))
 - Fixed the FIM warning for a `recursion_level` above 320 naming 320 as the depth set, while the agent applies `syscheck.default_max_depth` (256 by default). The warning now names the depth applied, also when `wazuh-agentd` or `verify-agent-conf` check a shared configuration. ([#42623](https://github.com/wazuh/wazuh/pull/42623))
 - Fixed agent and manager daemons crashing on a `<wodle>` without a `name` attribute. ([#42632](https://github.com/wazuh/wazuh/pull/42632))
