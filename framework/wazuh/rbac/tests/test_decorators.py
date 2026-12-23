@@ -1025,7 +1025,8 @@ def test_mask_xml_by_path_three_level_path_missing_middle_tag_is_fast(db_setup):
     assert result == payload
 
 
-@pytest.mark.parametrize('spelling', ['5', '05', '5\n', ' 5 ', '\u0665', '\uff15', '+5', '0_5'])
+@pytest.mark.parametrize('spelling', ['5', '05', '5\n', ' 5 ', '\u0665', '\uff15', '+5', '0_5',
+                                      pytest.param('0' * 4300 + '5', id='4300-zeros')])
 def test_canonicalize_dynamic_ids_maps_every_int_spelling_to_the_same_id(db_setup, spelling):
     """Every spelling int() reads as 5 must reach the matcher as '5', so a policy on user:id:5 applies to it."""
     kwargs = {'user_ids': [spelling, '6'], 'user_id': spelling}
