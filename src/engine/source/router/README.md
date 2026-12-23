@@ -175,10 +175,10 @@ During a shutdown a production route mutation (`postEntry`, `deleteEntry`, `relo
 
 - `requestShutdown()` sets the shutdown flag, stops the workers and then, under the write lock (`m_syncMutex`), releases the workers and the Store.
 - A mutation reads the flag once it holds the write lock. If it is set, it returns `Orchestrator has been shutdown` without touching a worker or the Store (`hotSwapNamespace` returns `Router is not available` when its entry lookup already sees the flag).
-- A mutation admitted before the flag was set runs to the end and persists the configuration, also when the shutdown starts meanwhile: the workers and the Store are released only under the lock it holds. A success therefore always means "applied to every worker and written to the Store".
+- A mutation admitted before the flag was set runs to the end and persists the configuration, also when the shutdown starts meanwhile: the workers and the Store are released only under the lock it holds. A success therefore means the mutation was applied to every worker and its Store write was issued: a shutdown never skips it. The result of that write is not checked, so a Store failure is not reported to the caller.
 - A hot swap checks the flag again before each worker, because every swap builds an environment. When it stops there it returns `Hot swap aborted: orchestrator shutting down` and does not write the Store: the workers already swapped keep the new namespace in memory, the stored table keeps the old one.
 
-Callers that commit their own state after a route mutation (for example `cmsync`, which deletes the previous namespace) can rely on the returned error to roll back.
+Callers that commit their own state after a route mutation (for example `cmsync`, which deletes the previous namespace) can rely on the returned error to roll back when the router refuses or aborts a mutation; they are not told about a failed Store write.
 
 ### Event Queue Contention Monitoring
 
