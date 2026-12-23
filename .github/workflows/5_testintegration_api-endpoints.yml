@@ -121,6 +121,10 @@ env:
   # run artifact instead
   IT_STORE: ${{ github.repository == 'wazuh/wazuh' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'ghcr' || 'artifact' }}
   IT_REGISTRY: ghcr.io/wazuh/api-its-
+  # git has no transfer timeout of its own: abort a fetch that stays below 1000 B/s for 60 s, so that
+  # actions/checkout retries it instead of waiting for the TCP timeout (about 15 minutes)
+  GIT_HTTP_LOW_SPEED_LIMIT: 1000
+  GIT_HTTP_LOW_SPEED_TIME: 60
 
 jobs:
   api_endpoints_integration_tests_setup:
