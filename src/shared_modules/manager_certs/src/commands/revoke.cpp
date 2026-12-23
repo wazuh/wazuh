@@ -451,9 +451,19 @@ namespace manager_certs
                 return cannotBuild("cannot sort its entries");
             }
 
-            // Ed25519/Ed448 sign the message itself and refuse a digest; RSA and EC sign SHA-256.
+            // SHA-256, unless the key leaves no choice: Ed25519/Ed448 sign the message itself and
+            // refuse a digest, and a restricted key (RSA-PSS bound to one hash) signs with its own.
             const int keyType = EVP_PKEY_get_base_id(key.get());
-            const EVP_MD* digest = (keyType == EVP_PKEY_ED25519 || keyType == EVP_PKEY_ED448) ? nullptr : EVP_sha256();
+            const EVP_MD* digest = EVP_sha256();
+            int mandatoryNid = NID_undef;
+            if (keyType == EVP_PKEY_ED25519 || keyType == EVP_PKEY_ED448)
+            {
+                digest = nullptr;
+            }
+            else if (EVP_PKEY_get_default_digest_nid(key.get(), &mandatoryNid) == 2 && mandatoryNid != NID_undef)
+            {
+                digest = EVP_get_digestbynid(mandatoryNid);
+            }
             const int signedBytes = X509_CRL_sign(newCrl.get(), key.get(), digest);
 
             // The key is not needed past this point: freed and its buffer wiped now, before pruning

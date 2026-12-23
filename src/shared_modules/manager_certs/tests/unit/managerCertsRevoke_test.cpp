@@ -589,6 +589,22 @@ TEST(Revoke, Ed25519CaSignsWithoutDigest)
     expectRevokedAt(fx, run, leaf.get(), clock, 0, "Ed25519 CA");
 }
 
+TEST(Revoke, RestrictedPssCaSignsWithItsOwnDigest)
+{
+    SKIP_UNLESS_ROOT();
+    RevokeFixture fx {pki::KeyType::rsaPssSha384};
+    TestClock clock = clockAtNow();
+    const auto leaf = fx.leaf("4096");
+
+    const auto run = revoke(fx.request(clock, pki::pemOfCertificate(leaf.get())));
+
+    expectRevokedAt(fx, run, leaf.get(), clock, 0, "RSA-PSS CA bound to SHA-384");
+    const auto file = fx.readCrls();
+    const X509_CRL* crl = crlOf(file, fx.ca.get());
+    ASSERT_NE(crl, nullptr);
+    EXPECT_EQ(X509_CRL_get_signature_nid(crl), NID_rsassaPss);
+}
+
 TEST(Revoke, CaWithoutSkiLeafWithoutAki)
 {
     SKIP_UNLESS_ROOT();

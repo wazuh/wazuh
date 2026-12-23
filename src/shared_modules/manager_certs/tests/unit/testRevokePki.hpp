@@ -49,8 +49,23 @@ namespace manager_certs::test::revoke
     {
         ec,
         rsa,
-        ed25519
+        ed25519,
+        rsaPssSha384 ///< RSA-PSS restricted to SHA-384: the key refuses any other digest.
     };
+
+    /// An RSA-PSS key whose parameters fix SHA-384 as its only digest.
+    inline EVP_PKEY* makeRestrictedPssKey()
+    {
+        EVP_PKEY* raw = nullptr;
+        std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx {
+            EVP_PKEY_CTX_new_from_name(nullptr, "RSA-PSS", nullptr), &EVP_PKEY_CTX_free};
+        if (!ctx || EVP_PKEY_keygen_init(ctx.get()) <= 0 || EVP_PKEY_CTX_set_rsa_keygen_bits(ctx.get(), 2048) <= 0 ||
+            EVP_PKEY_CTX_set_rsa_pss_keygen_md(ctx.get(), EVP_sha384()) <= 0 || EVP_PKEY_keygen(ctx.get(), &raw) <= 0)
+        {
+            return nullptr;
+        }
+        return raw;
+    }
 
     inline EvpPkeyPtr makeKey(KeyType type = KeyType::ec)
     {
@@ -60,6 +75,7 @@ namespace manager_certs::test::revoke
             case KeyType::ec: raw = EVP_PKEY_Q_keygen(nullptr, nullptr, "EC", "prime256v1"); break;
             case KeyType::rsa: raw = EVP_PKEY_Q_keygen(nullptr, nullptr, "RSA", static_cast<size_t>(2048)); break;
             case KeyType::ed25519: raw = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"); break;
+            case KeyType::rsaPssSha384: raw = makeRestrictedPssKey(); break;
         }
         EvpPkeyPtr key {raw, &EVP_PKEY_free};
         if (!key)
@@ -69,10 +85,15 @@ namespace manager_certs::test::revoke
         return key;
     }
 
-    /// The digest a certificate or CRL is signed with: none for Ed25519/Ed448, SHA-256 otherwise.
+    /// The digest a certificate or CRL is signed with: none for Ed25519/Ed448, SHA-384 for the
+    /// restricted RSA-PSS key of makeKey(), SHA-256 otherwise.
     inline const EVP_MD* digestFor(EVP_PKEY* key)
     {
         const int type = EVP_PKEY_get_base_id(key);
+        if (type == EVP_PKEY_RSA_PSS)
+        {
+            return EVP_sha384();
+        }
         return (type == EVP_PKEY_ED25519 || type == EVP_PKEY_ED448) ? nullptr : EVP_sha256();
     }
 
