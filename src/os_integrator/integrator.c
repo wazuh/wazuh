@@ -13,6 +13,11 @@
 #include <external/cJSON/cJSON.h>
 #include "os_net/os_net.h"
 
+#ifdef WAZUH_UNIT_TESTING
+#define STATIC
+#else
+#define STATIC static
+#endif
 
 /* Returns a copy of str that cannot leave the single quotes of the shell-format alert file,
  * truncated to max_len ending in "..." when max_len is not 0. The caller frees it. */
@@ -102,6 +107,41 @@ static char *mask_secrets(const char *line, const IntegratorConfig *config)
     }
 
     return masked;
+}
+
+/* Create a file that only the Wazuh user can access. It fails if the path already exists */
+static FILE *integrator_create_file(const char *path)
+{
+    FILE *fp;
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+
+    if (fd < 0) {
+        return NULL;
+    }
+
+    if (fp = fdopen(fd, "w"), !fp) {
+        close(fd);
+        unlink(path);
+    }
+
+    return fp;
+}
+
+/* Take the API key and the hook URL out of the arguments of a script, which keep their positions, and return them as a JSON object. The caller frees it */
+STATIC char *integrator_take_credentials(char **cmd)
+{
+    cJSON *root = cJSON_CreateObject();
+    char *credentials;
+
+    cJSON_AddStringToObject(root, "api_key", cmd[2]);
+    cJSON_AddStringToObject(root, "hook_url", cmd[3]);
+    credentials = cJSON_PrintUnformatted(root);
+    cJSON_Delete(root);
+
+    *cmd[2] = '\0';
+    *cmd[3] = '\0';
+
+    return credentials;
 }
 
 void OS_IntegratorD(IntegratorConfig **integrator_config)
@@ -368,7 +408,7 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
             snprintf(exec_tmp_file, 2048, "/tmp/%s-%d-%ld.alert",
                         integrator_config[s]->name, (int)time(0), (long int)os_random());
 
-            fp = wfopen(exec_tmp_file, "w");
+            fp = integrator_create_file(exec_tmp_file);
             if(!fp)
             {
                 mdebug2("File %s couldn't be created.", exec_tmp_file);
@@ -462,7 +502,7 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
                 snprintf(opt_tmp_file, 2048, "/tmp/%s-%d-%ld.options",
                             integrator_config[s]->name, (int)time(0), (long int) os_random());
 
-                fp = wfopen(opt_tmp_file, "w");
+                fp = integrator_create_file(opt_tmp_file);
                 if (!fp) {
                     mdebug2("File %s couldn't be created.", opt_tmp_file);
                     opt_tmp_file[0] = '\0';
@@ -491,8 +531,23 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
             char **cmd = OS_StrBreak(' ', exec_full_cmd, 9);
 
             if (cmd) {
-                wfd_t * wfd = wpopenv(integrator_config[s]->path, cmd, W_BIND_STDOUT | W_BIND_STDERR | W_CHECK_WRITE);
+                int flags = W_BIND_STDOUT | W_BIND_STDERR | W_CHECK_WRITE;
+                char *credentials = NULL;
+
+                /* The integrations of Wazuh read the credentials from the standard input. Custom scripts expect them as arguments */
+                if (strncmp(integrator_config[s]->name, "custom-", 7) != 0) {
+                    credentials = integrator_take_credentials(cmd);
+                    flags |= W_BIND_STDIN;
+                }
+
+                wfd_t * wfd = wpopenv(integrator_config[s]->path, cmd, flags);
                 if (wfd) {
+                    if (credentials) {
+                        fprintf(wfd->file_in, "%s\n", credentials);
+                        fclose(wfd->file_in);
+                        wfd->file_in = NULL;
+                    }
+
                     char *line = NULL;
                     char *output = NULL;
                     size_t line_size = 0;
@@ -524,6 +579,7 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
                 } else {
                     merror("Could not launch command %s (%d)", strerror(errno), errno);
                 }
+                os_free(credentials);
                 free_strarray(cmd);
             }
             s++;

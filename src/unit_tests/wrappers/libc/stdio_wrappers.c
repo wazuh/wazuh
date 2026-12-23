@@ -89,7 +89,16 @@ void expect_fopen(const char* path, const char* mode, FILE *fp) {
     will_return(__wrap_fopen, fp);
 }
 
+#ifndef WIN32
+/* Weak, since most of the tests that link this file do not wrap fdopen() */
+extern FILE* __real_fdopen(int fd, const char* mode) __attribute__((weak));
+#endif
 FILE* __wrap_fdopen(int fd, const char* mode) {
+#ifndef WIN32
+    if (!test_mode && __real_fdopen) {
+        return __real_fdopen(fd, mode);
+    }
+#endif
     check_expected(fd);
     check_expected(mode);
     return mock_ptr_type(FILE*);

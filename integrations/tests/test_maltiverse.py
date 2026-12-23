@@ -5,6 +5,7 @@
 
 
 import hashlib
+import io
 import json
 import socket
 from unittest.mock import mock_open, patch
@@ -653,3 +654,34 @@ def test_debug():
         maltiverse.debug(example_msg)
         open_mock.assert_called_with(log_file, 'a')
         open_mock().write.assert_called_with(f'{example_msg}\n')
+
+
+@pytest.mark.parametrize(
+    'credentials, expected',
+    [
+        ('{"api_key":"KEY","hook_url":"https://hooks.example/HOOK"}\n', ['KEY', 'https://hooks.example/HOOK']),
+        ('{"api_key":"KEY \\"1\\"","hook_url":""}\n', ['KEY "1"', '']),
+        ('', ['', '']),
+    ],
+)
+def test_load_credentials_from_stdin(credentials, expected):
+    """Test that empty API key and hook URL arguments are completed from the standard input."""
+    args = ['maltiverse.py', '/tmp/maltiverse-1-2.alert', '', '', 'debug', '/tmp/maltiverse-1-2.options', '10', '3']
+    with patch('sys.stdin', io.StringIO(credentials)):
+        assert maltiverse.load_credentials(args) == [*args[:2], *expected, *args[4:]]
+
+
+@pytest.mark.parametrize(
+    'args',
+    [
+        ['maltiverse.py', '/tmp/maltiverse-1-2.alert', 'KEY', 'https://hooks.example/HOOK', '', '', '10', '3'],
+        ['maltiverse.py', '/tmp/maltiverse-1-2.alert', 'KEY', '', '', '', '10', '3'],
+        ['maltiverse.py', '/tmp/maltiverse-1-2.alert', '', 'https://hooks.example/HOOK', '', '', '10', '3'],
+        ['maltiverse.py', '/tmp/maltiverse-1-2.alert'],
+    ],
+)
+def test_load_credentials_from_arguments(args):
+    """Test that the standard input is not read when the arguments include credentials or are incomplete."""
+    with patch('sys.stdin') as stdin:
+        assert maltiverse.load_credentials(args) == args
+        stdin.readline.assert_not_called()
