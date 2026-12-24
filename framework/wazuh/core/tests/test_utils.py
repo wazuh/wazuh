@@ -1787,6 +1787,7 @@ def test_WazuhDBQuery_oversized_run(mock_socket_conn, execute_value, rbac_ids, n
         assert 'NOT IN' not in second_query
         assert second_request['rbac_id'] == expected_ids
         assert query.rbac_negate == negate
+        assert query.count is True
 
 
 @pytest.mark.parametrize('data, expected_result', [
@@ -1795,9 +1796,9 @@ def test_WazuhDBQuery_oversized_run(mock_socket_conn, execute_value, rbac_ids, n
 ])
 @patch('socket.socket.connect')
 def test_WazuhDBQuery_oversized_run_nothing_allowed(mock_socket_conn, data, expected_result):
-    """Test utils.WazuhDBQuery.oversized_run returns nothing when every resource is denied.
+    """Test utils.WazuhDBQuery.oversized_run returns an empty result when no resource is allowed.
 
-    An empty RBAC filter is dropped from the query, so running the second pass would return every agent.
+    An empty RBAC filter is dropped from the query, so the second pass must not run.
     """
     with patch('wazuh.core.utils.WazuhDBBackend.execute', side_effect=[[{'id': 1}, {'id': 2}]]) as execute:
         query = WazuhDBQueryAgents(offset=0, limit=None, sort=None, search=None, select={'id'},
@@ -1815,7 +1816,7 @@ def test_WazuhDBQuery_oversized_run_nothing_allowed(mock_socket_conn, data, expe
 ])
 @patch('socket.socket.connect')
 def test_WazuhDBQuery_oversized_run_offset(mock_socket_conn, negate, rbac_ids):
-    """Test utils.WazuhDBQuery.oversized_run keeps every allowed id up to the end of the requested page."""
+    """Test utils.WazuhDBQuery.oversized_run sends only the allowed ids of the requested page, with offset 0."""
     with patch('wazuh.core.utils.WazuhDBBackend.execute',
                side_effect=[[{'id': i} for i in range(10)], [{'id': 5}, {'id': 6}]]) as execute:
         query = WazuhDBQueryAgents(offset=3, limit=2, sort=None, search=None, select={'id'},
@@ -1825,11 +1826,47 @@ def test_WazuhDBQuery_oversized_run_offset(mock_socket_conn, negate, rbac_ids):
 
         assert query.oversized_run() == {'items': [{'id': '005'}, {'id': '006'}], 'totalItems': 8}
 
-        _, second_request = execute.call_args_list[1].args
-        # Agent ids are sent to wazuh-db as integers, not as zero-padded strings
-        assert second_request['rbac_id'] == [2, 3, 4, 5, 6]
-        assert second_request['offset'] == 3
+        second_query, second_request = execute.call_args_list[1].args
+        assert 'id IN (:rbac_id)' in second_query
+        assert second_request['rbac_id'] == [5, 6]
+        assert second_request['offset'] == 0
         assert second_request['limit'] == 2
+        assert query.offset == 3
+
+
+@pytest.mark.parametrize('data, expected_result', [
+    (True, {'items': [], 'totalItems': 8}),
+    (False, {'totalItems': 8}),
+])
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_oversized_run_offset_past_end(mock_socket_conn, data, expected_result):
+    """Test utils.WazuhDBQuery.oversized_run returns no items and the total count for a page past the last one."""
+    with patch('wazuh.core.utils.WazuhDBBackend.execute', side_effect=[[{'id': i} for i in range(10)]]) as execute:
+        query = WazuhDBQueryAgents(offset=8, limit=2, sort=None, search=None, select={'id'},
+                                   query=None, count=True, get_data=data, remove_extra_fields=False)
+        query.legacy_filters['rbac_ids'] = ['000', '001']
+        query.rbac_negate = True
+
+        assert query.oversized_run() == expected_result
+        execute.assert_called_once()
+
+
+@patch('socket.socket.connect')
+def test_WazuhDBQuery_oversized_run_restores_negate_on_error(mock_socket_conn):
+    """Test utils.WazuhDBQuery.oversized_run restores rbac_negate, count and offset when the second pass fails."""
+    with patch('wazuh.core.utils.WazuhDBBackend.execute',
+               side_effect=[[{'id': 1}, {'id': 2}, {'id': 3}], exception.WazuhInternalError(2007)]):
+        query = WazuhDBQueryAgents(offset=1, limit=1, sort=None, search=None, select={'id'},
+                                   query=None, count=True, get_data=True, remove_extra_fields=False)
+        query.legacy_filters['rbac_ids'] = ['001']
+        query.rbac_negate = True
+
+        with pytest.raises(exception.WazuhInternalError, match='.* 2007 .*'):
+            query.oversized_run()
+
+        assert query.rbac_negate is True
+        assert query.count is True
+        assert query.offset == 1
 
 
 @pytest.mark.parametrize('negate, rbac_ids', [

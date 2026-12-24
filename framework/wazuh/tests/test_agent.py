@@ -1489,6 +1489,8 @@ async def test_agent_remove_agents_from_group_exceptions(group_mock, agents_info
         assert error == expected_error
 
 
+# The fixture agents are compared with this manager version, whatever the release under test is.
+@patch('wazuh.agent.Wazuh.to_dict', new=lambda self: {'version': 'v5.0.0'})
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
 @patch('socket.socket.connect')
 def test_agent_get_outdated_agents(socket_mock, send_mock):
@@ -1523,6 +1525,8 @@ def test_agent_get_outdated_agents(socket_mock, send_mock):
     ('v5.0.0-alpha1', ['001', '002', '005']),
     ('Wazuh v4.14.5', ['001', '002', '005', '010']),
 ])
+# The fixture agents are compared with this manager version, whatever the release under test is.
+@patch('wazuh.agent.Wazuh.to_dict', new=lambda self: {'version': 'v5.0.0'})
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
 @patch('socket.socket.connect')
 def test_agent_get_outdated_agents_compares_versions(socket_mock, send_mock, version_10, expected):
@@ -1540,6 +1544,8 @@ def test_agent_get_outdated_agents_compares_versions(socket_mock, send_mock, ver
         test_data.cur.execute("UPDATE agent SET version = 'v5.0.0' WHERE id = 10")
 
 
+# The fixture agents are compared with this manager version, whatever the release under test is.
+@patch('wazuh.agent.Wazuh.to_dict', new=lambda self: {'version': 'v5.0.0'})
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
 @patch('socket.socket.connect')
 def test_agent_get_outdated_agents_none(socket_mock, send_mock):

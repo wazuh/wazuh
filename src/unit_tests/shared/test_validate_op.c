@@ -1573,6 +1573,42 @@ void getDefine_Int_default_empty_value_exits(void **state)
     expect_assert_failure(getDefine_Int_default("agent", "blank_value", 0, 10, 5));
 }
 
+/* getDefine_Int_noexit() reads like getDefine_Int_default(), but an invalid value returns the default. */
+void getDefine_Int_noexit_absent_key_returns_default(void **state)
+{
+    (void)state;
+
+    assert_int_equal(getDefine_Int_noexit("agent", "never_written", 0, 10, 5), 5);
+}
+
+void getDefine_Int_noexit_present_value_is_read(void **state)
+{
+    (void)state;
+
+    assert_int_equal(getDefine_Int_noexit("agent", "good_value", 0, 10, 5), 7);
+}
+
+void getDefine_Int_noexit_out_of_range_returns_default(void **state)
+{
+    (void)state;
+
+    assert_int_equal(getDefine_Int_noexit("agent", "good_value", 0, 6, 5), 5);
+}
+
+void getDefine_Int_noexit_not_numeric_returns_default(void **state)
+{
+    (void)state;
+
+    assert_int_equal(getDefine_Int_noexit("agent", "inner_minus", -20, 19, 5), 5);
+}
+
+void getDefine_Int_noexit_empty_value_returns_default(void **state)
+{
+    (void)state;
+
+    assert_int_equal(getDefine_Int_noexit("agent", "blank_value", 0, 10, 5), 5);
+}
+
 void getDefine_Int_default_absent_key_returns_default(void **state)
 {
     (void)state;
@@ -1828,6 +1864,17 @@ int main(void) {
         cmocka_unit_test_teardown(read_file_counts_a_line_that_fills_the_buffer, teardown_local_defines),
         cmocka_unit_test_teardown(read_file_counts_a_line_with_a_nul_byte, teardown_local_defines),
         cmocka_unit_test_teardown(read_file_reports_last_line_without_newline, teardown_local_defines),
+        // Test getDefine_Int_noexit
+        cmocka_unit_test_setup_teardown(getDefine_Int_noexit_absent_key_returns_default, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_noexit_present_value_is_read, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_noexit_out_of_range_returns_default, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_noexit_not_numeric_returns_default, setup_local_defines,
+                                        teardown_local_defines),
+        cmocka_unit_test_setup_teardown(getDefine_Int_noexit_empty_value_returns_default, setup_local_defines,
+                                        teardown_local_defines),
         // Test getDefine_Int_default
         cmocka_unit_test_setup_teardown(getDefine_Int_default_empty_value_exits, setup_local_defines,
                                         teardown_local_defines),

@@ -236,10 +236,11 @@ namespace Utils
 
             std::string string(const std::string& valueName) const
             {
+                DWORD type{REG_NONE};
                 DWORD size{0};
                 auto result
                 {
-                    RegQueryValueEx(m_registryKey, valueName.c_str(), nullptr, nullptr, nullptr, &size)
+                    RegQueryValueEx(m_registryKey, valueName.c_str(), nullptr, &type, nullptr, &size)
                 };
 
                 if (result != ERROR_SUCCESS)
@@ -252,7 +253,21 @@ namespace Utils
                     };
                 }
 
-                const auto spBuff{std::make_unique<BYTE[]>(size)};
+                if (!isStringType(type))
+                {
+                    throw std::runtime_error
+                    {
+                        "Registry value is not a string: " + valueName
+                    };
+                }
+
+                if (0 == size)
+                {
+                    return {};
+                }
+
+                // Stored data may lack a terminator (odd byte count, malformed value): never read past size.
+                const auto spBuff{std::make_unique<BYTE[]>(static_cast<size_t>(size) + 1)};
 
                 if (!spBuff)
                 {
@@ -262,7 +277,7 @@ namespace Utils
                     };
                 }
 
-                result = RegQueryValueEx(m_registryKey, valueName.c_str(), nullptr, nullptr, spBuff.get(), &size);
+                result = RegQueryValueEx(m_registryKey, valueName.c_str(), nullptr, &type, spBuff.get(), &size);
 
                 if (result != ERROR_SUCCESS)
                 {
@@ -274,15 +289,24 @@ namespace Utils
                     };
                 }
 
-                return std::string{reinterpret_cast<const char*>(spBuff.get())};
+                if (!isStringType(type))
+                {
+                    throw std::runtime_error
+                    {
+                        "Registry value is not a string: " + valueName
+                    };
+                }
+
+                const auto data{reinterpret_cast<const char*>(spBuff.get())};
+                return std::string{data, strnlen(data, size)};
             }
 
 
             bool qword(const std::string& valueName, ULONGLONG& value) const
             {
-                ULONGLONG valueRegistry;
+                ULONGLONG valueRegistry {};
                 DWORD size {sizeof(ULONGLONG)};
-                DWORD type;
+                DWORD type {REG_NONE};
                 auto ret {false};
 
                 const auto result { RegQueryValueEx(m_registryKey, valueName.c_str(), nullptr, &type, reinterpret_cast<LPBYTE>(&valueRegistry), &size) };
@@ -297,7 +321,8 @@ namespace Utils
                     };
                 }
 
-                if (REG_QWORD == type)
+                // A shorter value only fills part of valueRegistry: refuse it.
+                if (REG_QWORD == type && sizeof(ULONGLONG) == size)
                 {
                     value = valueRegistry;
                     ret = true;
@@ -361,7 +386,8 @@ namespace Utils
                     throw std::system_error {result, std::system_category(), "Error reading the size of: " + valueName};
                 }
 
-                auto spBuff = std::make_unique<BYTE[]>(size);
+                // Stored data may lack a terminator (odd byte count, malformed value): never read past size.
+                auto spBuff = std::make_unique<BYTE[]>(static_cast<size_t>(size) + 1);
                 result = RegQueryValueExA(m_registryKey, valueName.c_str(), nullptr, &type, spBuff.get(), &size);
 
                 if (result != ERROR_SUCCESS)
@@ -373,15 +399,30 @@ namespace Utils
                 switch (type)
                 {
                     case REG_SZ:
-                    case REG_EXPAND_SZ: return std::string(reinterpret_cast<char*>(spBuff.get()));
+                    case REG_EXPAND_SZ:
+                    {
+                        const auto data {reinterpret_cast<const char*>(spBuff.get())};
+                        return std::string {data, strnlen(data, size)};
+                    }
                     case REG_DWORD:
                     {
+                        // A shorter value only fills part of the number: refuse it.
+                        if (size != sizeof(DWORD))
+                        {
+                            throw std::runtime_error("Malformed registry value: " + valueName);
+                        }
+
                         DWORD dwValue;
                         std::memcpy(&dwValue, spBuff.get(), sizeof(DWORD));
                         return std::to_string(dwValue);
                     }
                     case REG_QWORD:
                     {
+                        if (size != sizeof(ULONGLONG))
+                        {
+                            throw std::runtime_error("Malformed registry value: " + valueName);
+                        }
+
                         ULONGLONG qwValue;
                         std::memcpy(&qwValue, spBuff.get(), sizeof(ULONGLONG));
                         return std::to_string(qwValue);
@@ -463,6 +504,13 @@ namespace Utils
             }
 
         private:
+            // Other types (REG_BINARY, REG_DWORD, ...) have no terminator to stop at: they are refused, so a value
+            // stored with a wrong type reads as missing.
+            static bool isStringType(const DWORD type)
+            {
+                return REG_SZ == type || REG_EXPAND_SZ == type || REG_MULTI_SZ == type;
+            }
+
             HKEY m_registryKey {nullptr};
     };
 

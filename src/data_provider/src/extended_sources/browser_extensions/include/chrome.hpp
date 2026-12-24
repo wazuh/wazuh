@@ -14,6 +14,7 @@
 #include <tuple>
 #include "json.hpp"
 #include "browser_extensions_wrapper.hpp"
+#include "safe_file_reader.hpp"
 
 #include <ifilesystem_wrapper.hpp>
 
@@ -266,7 +267,7 @@ namespace chrome
             std::string m_currentBrowserType;
             std::string m_currentUid;
             // Owner required for the files read from the current user's profiles
-            std::string m_currentOwnerUid;
+            browser_extensions::ProfileOwner m_currentOwner;
 
             /**
              * @brief Pointer to the file system wrapper implementation.

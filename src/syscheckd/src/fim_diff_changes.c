@@ -313,6 +313,7 @@ char *fim_registry_value_diff(const char *key_name,
         if (ret == -2){
             os_strdup("Unable to calculate diff due to 'disk_quota' limit has been reached.", diff_changes);
         } else if (ret == -3) {
+            mwarn(FIM_WARN_DIFF_SOURCE_REFUSED, full_value_name);
             fim_diff_delete_compress_folder(diff->compress_folder);
         }
         goto cleanup;

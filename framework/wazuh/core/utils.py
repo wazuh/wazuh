@@ -1880,8 +1880,8 @@ class WazuhDBQuery(object):
         self._execute_data_query()
         resources = [normalize(d[resource]) for d in self._data]
 
-        # Resolve the RBAC filter here, keeping only the allowed resources in the query's order. The second pass pages
-        # over this list with its own LIMIT/OFFSET, so it must hold every allowed resource up to the end of the page.
+        # Resolve the RBAC filter here, keeping only the allowed resources in the query's order. The second pass receives
+        # only the requested page, so its IN list stays bounded by the limit and fits in one wazuh-db message.
         maximum_value = len(resources) if self.limit is None else min(self.offset + self.limit, len(resources))
         final_ids = list()
         for item in resources:
@@ -1889,6 +1889,8 @@ class WazuhDBQuery(object):
                 break
             if (item not in rbac_ids) if self.rbac_negate else (item in rbac_ids):
                 final_ids.append(item)
+        if self.limit is not None:
+            final_ids = final_ids[self.offset:]
 
         count = len(resources) - len(rbac_ids.intersection(resources)) if self.rbac_negate else \
             len(rbac_ids.intersection(resources))
@@ -1896,21 +1898,24 @@ class WazuhDBQuery(object):
         self.select = original_select
         self.reset()
 
-        # Nothing is allowed. An empty filter would be dropped rather than match nothing, so do not run the query.
+        # Nothing to return. An empty filter would be dropped rather than match nothing, so do not run the query.
         if not final_ids:
-            return {'items': [], 'totalItems': 0} if self.data else {'totalItems': 0}
+            return {'items': [], 'totalItems': count} if self.data else {'totalItems': count}
 
         # final_ids holds the allowed resources whatever the original filter was, so the second pass must use IN.
         original_negate = self.rbac_negate
         original_count = self.count
+        original_offset = self.offset
         self.legacy_filters['rbac_ids'] = final_ids
         self.rbac_negate = False
         self.count = False
+        self.offset = 0
         try:
             result = self.general_run()
         finally:
             self.rbac_negate = original_negate
             self.count = original_count
+            self.offset = original_offset
         if original_count:
             result['totalItems'] = count
 
