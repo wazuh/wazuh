@@ -9,7 +9,9 @@
 #include <optional>
 #include <fstream>
 #include <string>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/stat.h>
 #endif
@@ -213,6 +215,45 @@ TEST_F(FileSystemWrapperTest, LastWriteTimeFollowsTheModificationTime)
     std::filesystem::last_write_time(filePath, std::filesystem::last_write_time(filePath) - std::chrono::hours(24));
 
     EXPECT_EQ(m_fs.last_write_time(filePath), *before - 86400);
+}
+
+// Sets the modification time of path to seconds since the epoch, in UTC.
+static bool setModificationTime(const std::filesystem::path& path, int64_t seconds)
+{
+#ifdef _WIN32
+    const auto handle {CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+
+    const auto intervals {static_cast<uint64_t>(seconds + 11644473600LL) * 10000000ULL};
+    FILETIME modified {static_cast<DWORD>(intervals & 0xFFFFFFFF), static_cast<DWORD>(intervals >> 32)};
+    const auto set {SetFileTime(handle, nullptr, nullptr, &modified) != 0};
+    CloseHandle(handle);
+    return set;
+#else
+    struct timespec times[2] {};
+    times[0].tv_sec = times[1].tv_sec = seconds;
+    return ::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0;
+#endif
+}
+
+// A time set in winter and one set in summer read back exactly whatever season it is now: a reader
+// that applies today's daylight saving offset would be an hour off for one of them.
+TEST_F(FileSystemWrapperTest, LastWriteTimeIsExactInBothDaylightSavingSeasons)
+{
+    std::filesystem::create_directories(m_root / "pkg");
+
+    // 2026-01-15 and 2026-07-15, 12:00:00Z
+    const int64_t seasons[] {1768478400LL, 1784116800LL};
+
+    for (const auto seconds : seasons)
+    {
+        ASSERT_TRUE(setModificationTime(m_root / "pkg", seconds));
+        EXPECT_EQ(m_fs.last_write_time(m_root / "pkg"), seconds);
+    }
 }
 
 #ifndef _WIN32
