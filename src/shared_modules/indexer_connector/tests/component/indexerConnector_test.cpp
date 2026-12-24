@@ -26,8 +26,10 @@
 #include <functional>
 #include <future>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <rocksdb/convenience.h>
 #include <rocksdb/db.h>
 #include <rocksdb/utilities/options_util.h>
@@ -2452,3 +2454,540 @@ TEST_F(IndexerConnectorTest, TemplatePriorityConflictNotWarnedWhenNotExclusive)
     EXPECT_TRUE(
         hasCapturedLog(Log::LOGLEVEL_DEBUG_VERBOSE, "Index template 'indexer_connector_test_template' was rejected"));
 }
+
+namespace
+{
+    using namespace std::chrono_literals;
+
+    constexpr auto MONITORING_INTERVAL_SECONDS {1U};
+    // Longer than that interval, and between the limits of an ordinary request and of a step of a migration when the
+    // first one is 2 seconds.
+    constexpr auto SLOW_ANSWER {3s};
+    // Enough for a request that reaches the longest limit, and for the initialization to be retried.
+    constexpr auto MAX_LIMIT_TIME_MS {30000};
+    constexpr auto NO_ANSWER {0};
+    constexpr auto OK {200};
+    // The clock of the indexer, far from the one of the test.
+    constexpr auto CLOCK {1000000000s};
+    const auto UPDATE_MAPPINGS_PATH {std::filesystem::temp_directory_path() / "update_mappings.json"};
+
+    // Requests are named after their method and path, with the name of the index replaced by "index".
+    using Requests = std::vector<std::string>;
+    const std::string TEMPLATE {"PUT /_index_template/index_template"};
+    const std::string BLOCK {"PUT /index/_block/write"};
+    const std::string CLONE {"PUT /index/_clone/index-backup"};
+    const std::string PROTECT {"PUT /index-backup/_block/read_only"};
+    const std::string DROP {"DELETE /index"};
+    const std::string CREATE {"PUT /index"};
+    const std::string REINDEX {"POST /_reindex"};
+    const std::string RELEASE {"PUT /index-backup/_settings"};
+    const std::string CLEAN {"DELETE /index-backup"};
+    const std::string UNBLOCK {"PUT /index/_settings"};
+    const std::string ADD_FIELDS {"PUT /index/_mapping"};
+    const std::string BULK {"POST /_bulk"};
+    const std::string MAPPINGS {"GET /index/_mapping"};
+    const std::string SETTINGS {"GET /index/_settings"};
+    const std::string BACKUP {"GET /index-backup/_settings"};
+    const std::string BACKUP_COUNT {"GET /index-backup/_count"};
+    const Requests MIGRATION {BLOCK, CLONE, PROTECT, DROP, CREATE, REINDEX, RELEASE, CLEAN};
+    const Requests TAKEOVER {RELEASE, CLEAN, BLOCK, CLONE, PROTECT, DROP, CREATE, REINDEX, RELEASE, CLEAN};
+    const Requests DISCARD {RELEASE, CLEAN, UNBLOCK, ADD_FIELDS};
+
+    // The requests of a migration until one of them, and the ones that follow it: by default, those of the fallback.
+    Requests until(const std::string& last, const Requests& next = {UNBLOCK, ADD_FIELDS})
+    {
+        Requests requests(MIGRATION.begin(), std::find(MIGRATION.begin(), MIGRATION.end(), last) + 1);
+        requests.insert(requests.end(), next.begin(), next.end());
+        return requests;
+    }
+
+    // State of an index and how its indexer answers.
+    struct State
+    {
+        std::map<std::string, std::vector<int>> answers {}; // Status codes of the first answers to a request, in order.
+        std::string error {"injected"};                     // Type of the error of those answers.
+        std::string unacknowledged {};                      // Request that is accepted, but not completed.
+        std::string slow {};                                // Request answered after SLOW_ANSWER.
+        int requestTimeout {1};                             // Limit of an ordinary request, in seconds.
+        std::optional<std::chrono::minutes> backupAge {};   // None if there is no backup.
+        int backupDocuments {5};                            // The index has five.
+        int outdated {1000};    // Times that its mappings are found outdated, until another manager updates it.
+        bool blocked {false};   // Whether a manager that stopped left it blocked.
+        bool red {false};       // Whether the cluster is red while the backup exists.
+        int agentDocuments {1}; // Documents of an agent in the index.
+    };
+
+    // An index with its indexer and its connector.
+    class Index
+    {
+        const State m_state;
+        std::mutex m_mutex;
+        std::vector<std::pair<std::string, std::string>> m_requests;
+        std::atomic<bool> m_ended {false};
+        std::atomic<bool> m_red {false};
+        httplib::Server m_server;
+        std::thread m_thread;
+
+        // Waits before an answer, unless the test ends.
+        void hold(const std::chrono::milliseconds time) const
+        {
+            const auto end = std::chrono::steady_clock::now() + time;
+            while (!m_ended && std::chrono::steady_clock::now() < end)
+            {
+                std::this_thread::sleep_for(10ms);
+            }
+        }
+
+        void handle(const httplib::Request& req, httplib::Response& res)
+        {
+            auto request = req.method + " " + req.path;
+            Utils::replaceAll(request, name, "index");
+            const auto answer = [&res](const nlohmann::json& body, const int code = OK)
+            {
+                res.status = code;
+                res.set_content(body.dump(), "application/json");
+            };
+            if (request == "GET /_cat/health" && !req.has_param("h")) // The monitoring of the server.
+            {
+                return answer({{{"status", m_red ? "red" : "green"}}});
+            }
+            if (request == CLONE || request == CLEAN)
+            {
+                m_red = m_state.red && request == CLONE;
+            }
+
+            const auto previous = static_cast<int>(bodies(request).size());
+            {
+                std::lock_guard lock {m_mutex};
+                m_requests.emplace_back(request, req.body);
+            }
+            const auto codes = m_state.answers.find(request);
+            if (codes != m_state.answers.end() && previous < static_cast<int>(codes->second.size()) &&
+                codes->second.at(previous) != OK)
+            {
+                const auto code = codes->second.at(previous);
+                hold(std::chrono::milliseconds(code == NO_ANSWER ? 2 * MAX_LIMIT_TIME_MS : 0));
+                return answer({{"error", {{"type", m_state.error}}}}, code == NO_ANSWER ? OK : code);
+            }
+            hold(m_state.slow == request ? SLOW_ANSWER : 0s);
+
+            auto mappings = TEMPLATE_DATA.at("template").at("mappings");
+            if (previous < m_state.outdated)
+            {
+                mappings["properties"]["outdated"] = {{"type", "keyword"}};
+            }
+            nlohmann::json settings {{"number_of_shards", "1"}, {"number_of_replicas", "0"}};
+            if (m_state.blocked)
+            {
+                settings["blocks"]["write"] = "true";
+            }
+            const std::chrono::milliseconds created {CLOCK - m_state.backupAge.value_or(0min)};
+            const nlohmann::json backup {{"creation_date", std::to_string(created.count())}};
+            const nlohmann::json hits {{"total", {{"value", m_state.agentDocuments}}}, {"hits", {{{"_id", "stale"}}}}};
+            const std::map<std::string, nlohmann::json> answers {
+                {MAPPINGS, {{name, {{"mappings", mappings}}}}},
+                {SETTINGS, {{name, {{"settings", {{"index", settings}}}}}}},
+                {"GET /_cat/health", {{{"epoch", std::to_string(CLOCK.count())}}}},
+                {BACKUP, {{name + "-backup", {{"settings", {{"index", backup}}}}}}},
+                {"GET /index/_count", {{"count", 5}}},
+                {BACKUP_COUNT, {{"count", m_state.backupDocuments}}},
+                {"POST /index/_search", {{"_scroll_id", "scroll"}, {"hits", hits}}},
+                {m_state.unacknowledged, {{"shards_acknowledged", false}, {"canceled", "by user request"}}}};
+            // The rest only needs to be accepted.
+            const auto it = answers.find(request);
+            answer(it != answers.end() ? it->second : nlohmann::json {{"shards_acknowledged", true}},
+                   request == BACKUP && !m_state.backupAge ? 404 : OK);
+        }
+
+    public:
+        const std::string name;
+        const int port;
+        std::unique_ptr<IndexerConnector> connector;
+
+        Index(const int position, State state)
+            : m_state {std::move(state)}
+            , name {"states_" + std::to_string(100 + position)} // Of a fixed length: no name is part of another one.
+            , port {10100 + position}
+        {
+            const auto handler = [this](const httplib::Request& req, httplib::Response& res)
+            {
+                handle(req, res);
+            };
+            m_server.Get(".*", handler).Put(".*", handler).Post(".*", handler).Delete(".*", handler);
+            m_server.set_keep_alive_max_count(1);
+            m_thread = std::thread([this]() { m_server.listen(INDEXER_HOSTNAME, port); });
+            m_server.wait_until_ready();
+        }
+
+        ~Index()
+        {
+            m_ended = true;
+            connector.reset();
+            m_server.stop();
+            m_thread.join();
+        }
+
+        void start()
+        {
+            const nlohmann::json config {{"name", name},
+                                         {"hosts", {INDEXER_HOSTNAME + ":" + std::to_string(port)}},
+                                         {"request_timeout_seconds", m_state.requestTimeout}};
+            connector = std::make_unique<IndexerConnector>(config,
+                                                           TEMPLATE_FILE_PATH,
+                                                           UPDATE_MAPPINGS_PATH,
+                                                           true,
+                                                           sharedTestLogFunction,
+                                                           MONITORING_INTERVAL_SECONDS);
+        }
+
+        // Bodies of a request, in order.
+        std::vector<std::string> bodies(const std::string& request)
+        {
+            std::lock_guard lock {m_mutex};
+            std::vector<std::string> found;
+            for (const auto& [other, body] : m_requests)
+            {
+                if (other == request)
+                {
+                    found.push_back(body);
+                }
+            }
+            return found;
+        }
+
+        // Requests that change the index or its backup, in order. Every start creates the index and its template.
+        Requests changes()
+        {
+            std::lock_guard lock {m_mutex};
+            Requests requests;
+            for (const auto& [request, body] : m_requests)
+            {
+                if (request.rfind("GET ", 0) != 0 && request != TEMPLATE &&
+                    (request != CREATE || (!requests.empty() && requests.back() == DROP)))
+                {
+                    requests.push_back(request);
+                }
+            }
+            return requests;
+        }
+    };
+
+    // Runs connectors against indices in a given state, all of them at once.
+    class IndexerConnectorStatesTest : public IndexerConnectorTest
+    {
+    protected:
+        std::vector<std::unique_ptr<Index>> m_indices;
+
+        Index& addIndex(State state = {})
+        {
+            return *m_indices.emplace_back(std::make_unique<Index>(m_indices.size(), std::move(state)));
+        }
+
+        void initialize()
+        {
+            std::ofstream(UPDATE_MAPPINGS_PATH) << R"({"properties":{}})";
+            for (const auto& index : m_indices)
+            {
+                index->start();
+            }
+            for (const auto& index : m_indices)
+            {
+                const auto log = std::string(CONNECTOR_INITIALIZED_LOG) + " for index: " + index->name + ".";
+                EXPECT_NO_THROW(
+                    waitUntil([&log]() { return hasCapturedLog(Log::LOGLEVEL_INFO, log); }, MAX_LIMIT_TIME_MS))
+                    << log;
+            }
+        }
+
+        void TearDown() override
+        {
+            m_indices.clear();
+            // An unanswered request is always explained.
+            EXPECT_FALSE(hasCapturedLog(Log::LOGLEVEL_WARNING, "Timeout was reached"));
+            EXPECT_FALSE(hasCapturedLog(Log::LOGLEVEL_ERROR, "Timeout was reached"));
+            IndexerConnectorTest::TearDown();
+        }
+    };
+
+    struct Case
+    {
+        std::string name;
+        State state;
+        Requests changes;
+        std::string warning {}; // None about the index if empty.
+    };
+
+    // The documents of an index are never left without a copy, whatever the indexer or another manager do.
+    class IndexerConnectorMigrationTest
+        : public IndexerConnectorStatesTest
+        , public ::testing::WithParamInterface<Case>
+    {
+    };
+
+    TEST_P(IndexerConnectorMigrationTest, KeepsACopyOfTheDocuments)
+    {
+        const auto& [name, state, changes, warning] = GetParam();
+        auto& index = addIndex(state);
+
+        const auto start = std::chrono::steady_clock::now();
+        initialize();
+
+        // The wait for another manager counts on the limit of a step, shorter than the one of a reindex.
+        EXPECT_TRUE(warning.find("in 2 seconds") == std::string::npos ||
+                    std::chrono::steady_clock::now() - start < 10s);
+        EXPECT_EQ(index.changes(), changes);
+        EXPECT_EQ(hasCapturedLog(Log::LOGLEVEL_WARNING, warning.empty() ? index.name : warning), !warning.empty());
+    }
+
+    const std::string FAILED {"Failed to reindex for"};
+    const std::string LATE {
+        "The indexer did not answer in 2 seconds. It is tried again later, unless the index is already deleted."};
+    const std::string WAITING {"Reason: Another manager may be migrating the index."};
+    const std::string BEATEN {"Reason: Another manager has just made the backup index."};
+    const std::string EXISTS {"resource_already_exists_exception"};
+    const std::string KEPT {"a migration may not have finished"};
+    const std::string RUNNING {"its reindex may be running"};
+
+    INSTANTIATE_TEST_SUITE_P(
+        Migration,
+        IndexerConnectorMigrationTest,
+        ::testing::Values(
+            Case {"SameMappings", {.outdated = 0}, {}},
+            Case {"OtherMappings", {}, MIGRATION},
+            Case {"NoOtherServer", {.slow = CLONE, .requestTimeout = 2, .red = true}, MIGRATION},
+            Case {"NoRoomForTheBackup",
+                  {.unacknowledged = CLONE, .slow = CLONE, .requestTimeout = 2, .red = true},
+                  until(CLONE, DISCARD),
+                  "did not complete the backup index"},
+            Case {"OldBackup", {.backupAge = 25h, .outdated = 0}, {RELEASE, CLEAN}},
+            Case {"RecentBackup", {.backupAge = 23h, .outdated = 0}, {}},
+            Case {"OldFullerBackup", {.backupAge = 25h, .backupDocuments = 6, .outdated = 0}, {}, KEPT},
+            Case {"RecentFullerBackup", {.backupAge = 23h, .backupDocuments = 6, .outdated = 0}, {}, KEPT},
+            Case {"MigrationOfAnotherManager", {.backupAge = 9min, .outdated = 1}, {}, WAITING},
+            Case {"MigrationThatDidNotFinish", {.backupAge = 11min}, TAKEOVER},
+            Case {"IndexBeingCopied", {.backupAge = 23h, .backupDocuments = 6}, {ADD_FIELDS}, RUNNING},
+            Case {"IndexThatWasNotCopied", {.backupAge = 25h, .backupDocuments = 6}, TAKEOVER},
+            // The backup may be the one that another manager is using.
+            Case {"BackupRefused", {.answers = {{CLONE, {400}}}}, until(CLONE), FAILED},
+            Case {"BackupForbidden", {.answers = {{CLONE, {403}}}}, until(CLONE), FAILED},
+            Case {"BackupWithoutAnswer", {.answers = {{CLONE, {NO_ANSWER}}}}, until(CLONE), LATE},
+            Case {
+                "BackupNotProtected", {.unacknowledged = PROTECT}, until(PROTECT), "did not protect the backup index"},
+            Case {"ProtectionWithoutAnswer", {.answers = {{PROTECT, {NO_ANSWER}}}}, until(PROTECT), LATE},
+            Case {"BackupDeletedByAnotherManager", {.answers = {{PROTECT, {404}}}}, until(PROTECT), FAILED},
+            // The other manager needs the index blocked. Once it is updated, it may still have the block of this one.
+            Case {"BackupOfAnotherManager",
+                  {.answers = {{CLONE, {400}}}, .error = EXISTS, .outdated = 1},
+                  until(CLONE, {UNBLOCK}),
+                  BEATEN},
+            Case {"ProtectedBackup",
+                  {.answers = {{CLONE, {403}}}, .error = "cluster_block_exception", .outdated = 1},
+                  until(CLONE, {UNBLOCK}),
+                  BEATEN},
+            Case {"DeletionRefused", {.answers = {{DROP, {400}}}}, until(DROP, DISCARD), FAILED},
+            // The backup may be the only copy.
+            Case {"DeletionWithoutAnswer", {.answers = {{DROP, {NO_ANSWER}}}}, until(DROP), LATE},
+            Case {"DeletionWithServerError", {.answers = {{DROP, {503}}}}, until(DROP), FAILED},
+            Case {"DeletionOfAMissingIndex", {.answers = {{DROP, {404}}}}, until(DROP), FAILED},
+            Case {"IndexCreatedByAnotherManager", {.answers = {{CREATE, {OK, 400}}}, .error = EXISTS}, MIGRATION},
+            Case {"BackupRemoved", {.answers = {{RELEASE, {404}}, {CLEAN, {404}}}}, MIGRATION},
+            Case {"BackupDeletionWithoutAnswer",
+                  {.answers = {{CLEAN, {NO_ANSWER}}}},
+                  MIGRATION,
+                  "-backup': The indexer did not answer in 2 seconds."},
+            Case {"FailedReindex", {.answers = {{REINDEX, {500}}}}, until(REINDEX, {ADD_FIELDS}), FAILED},
+            Case {"ReindexWithoutAnswer",
+                  {.answers = {{REINDEX, {NO_ANSWER}}}},
+                  until(REINDEX, {}),
+                  "is not known to have finished after 10 seconds: it may go on in the indexer"},
+            // A proxy that waits less than the reindex.
+            Case {"ReindexCut504", {.answers = {{REINDEX, {504}}}}, until(REINDEX, {}), " seconds: Server error. "},
+            Case {"ReindexCut502", {.answers = {{REINDEX, {502}}}}, until(REINDEX, {}), " seconds: Server error. "},
+            Case {"CancelledReindex", {.unacknowledged = REINDEX}, until(REINDEX, {}), " seconds: {\"canceled\""},
+            // Nothing is decided without an answer: another manager may be migrating the index, and need it blocked.
+            Case {"UnknownSettings",
+                  {.answers = {{SETTINGS, {NO_ANSWER}}}},
+                  MIGRATION,
+                  "Reason: The indexer did not answer in 1 seconds. Check the status and the load of the indexer."},
+            Case {"UnknownBackup",
+                  {.answers = {{BACKUP, {408, 429, 503}}}, .blocked = true},
+                  MIGRATION,
+                  "Reason: Client error, status code: 408, response body: {"},
+            Case {"UnknownCount",
+                  {.answers = {{BACKUP_COUNT, {503}}}, .backupAge = 11min, .backupDocuments = 6},
+                  {ADD_FIELDS},
+                  RUNNING},
+            Case {"IndexDeletedByAnotherManager",
+                  {.answers = {{SETTINGS, {404}}}},
+                  MIGRATION,
+                  "Reason: Client error, status code: 404"},
+            // A manager that stopped left the index blocked, and this one cannot take over.
+            Case {"BlockedWithForbiddenBackup",
+                  {.answers = {{BACKUP, {403}}}, .blocked = true},
+                  {UNBLOCK, ADD_FIELDS},
+                  FAILED},
+            Case {"BlockedWithBackupThatStays",
+                  {.answers = {{CLEAN, {400}}}, .backupAge = 11min, .blocked = true},
+                  DISCARD,
+                  FAILED},
+            Case {"BlockedAndNotBlockedAgain", {.answers = {{BLOCK, {429}}}, .blocked = true}, until(BLOCK), FAILED},
+            // The block may be in place unless the indexer refused it.
+            Case {"BlockWithoutAnswer", {.answers = {{BLOCK, {NO_ANSWER}}}}, until(BLOCK), LATE},
+            Case {"BlockWithServerError", {.answers = {{BLOCK, {504}}}}, until(BLOCK), FAILED},
+            Case {"BlockRefused", {.answers = {{BLOCK, {403}}}}, until(BLOCK, {ADD_FIELDS}), FAILED},
+            Case {"RollbackOfAnEarlierAttempt",
+                  {.answers = {{CLONE, {503}}, {UNBLOCK, {NO_ANSWER}}}},
+                  {BLOCK, CLONE, UNBLOCK, UNBLOCK, BLOCK, CLONE, PROTECT, DROP, CREATE, REINDEX, RELEASE, CLEAN},
+                  "Reason: The indexer did not answer in 2 seconds."}),
+        [](const ::testing::TestParamInfo<Case>& info) { return info.param.name; });
+
+    // The backup is out of the searches on a pattern, the new index has the mappings of the template, and the reindex
+    // does not overwrite what the managers write to it meanwhile.
+    TEST_F(IndexerConnectorStatesTest, MigrationCreatesTheIndexAndItsMissingDocuments)
+    {
+        auto& index = addIndex();
+        initialize();
+
+        const auto& definition = TEMPLATE_DATA.at("template");
+        const nlohmann::json backup {{"number_of_shards", 1}, {"number_of_replicas", 0}, {"hidden", true}};
+        const std::map<std::string, std::vector<nlohmann::json>> expected {
+            {CLONE, {{{"settings", {{"index", backup}}}}}},
+            // At the start, in the migration and at the end. The settings of the second one are left to the templates.
+            {CREATE, {definition, {{"mappings", definition.at("mappings")}}, definition}},
+            {REINDEX,
+             {{{"conflicts", "proceed"},
+               {"source", {{"index", index.name + "-backup"}, {"size", 5000}}},
+               {"dest", {{"op_type", "create"}, {"index", index.name}}}}}},
+            {RELEASE, {{{"index", {{"blocks", {{"read_only", false}}}}}}}}};
+        for (const auto& [request, bodies] : expected)
+        {
+            const auto sent = index.bodies(request);
+            ASSERT_EQ(sent.size(), bodies.size()) << request;
+            for (std::size_t i = 0; i < sent.size(); ++i)
+            {
+                EXPECT_EQ(nlohmann::json::parse(sent[i]), bodies[i]) << request;
+            }
+        }
+    }
+
+    // Every request of the initialization that gets no answer fails, and the connector ends up initialized.
+    TEST_F(IndexerConnectorStatesTest, EveryRequestOfTheInitializationHasALimit)
+    {
+        for (const auto& request : until(CLEAN, {TEMPLATE, MAPPINGS, BACKUP, SETTINGS}))
+        {
+            addIndex({.answers = {{request, {NO_ANSWER}}}});
+        }
+        for (const auto& request : Requests {"GET /_cat/health", BACKUP_COUNT, "GET /index/_count"})
+        {
+            addIndex({.answers = {{request, {NO_ANSWER}}}, .backupAge = 25h, .outdated = 0});
+        }
+        // The index is also created at the end of the start, in a migration, and after a failed one.
+        addIndex({.answers = {{CREATE, {OK, NO_ANSWER}}}, .outdated = 0});
+        addIndex({.answers = {{CREATE, {OK, NO_ANSWER}}}});
+        addIndex({.answers = {{CREATE, {OK, OK, NO_ANSWER}}, {REINDEX, {503}}}});
+        addIndex({.answers = {{BLOCK, {403}}, {ADD_FIELDS, {NO_ANSWER}}}});
+
+        initialize();
+        EXPECT_TRUE(hasCapturedLog(Log::LOGLEVEL_ERROR, "status code: 503"));
+    }
+
+    // The steps of a migration may take longer than an ordinary request, and what moves documents longer than a step.
+    TEST_F(IndexerConnectorStatesTest, SlowerRequestsHaveALongerLimit)
+    {
+        for (const auto& request : {BLOCK, CLONE, PROTECT, DROP, RELEASE, CLEAN})
+        {
+            addIndex({.slow = request, .requestTimeout = 2});
+        }
+        addIndex({.slow = REINDEX});
+        addIndex({.answers = {{CLONE, {503}}}, .slow = UNBLOCK, .requestTimeout = 2});
+        auto& queue = addIndex({.slow = BULK, .outdated = 0});
+        initialize();
+        queue.connector->publish(R"({"id":"A","operation":"INSERT","data":"content"})");
+
+        EXPECT_NO_THROW(waitUntil([&]() { return queue.connector->appliedMirrorWrites() == 1; }, MAX_LIMIT_TIME_MS));
+        EXPECT_EQ(queue.changes(), Requests {BULK});
+        EXPECT_FALSE(hasCapturedLog(Log::LOGLEVEL_WARNING, "did not answer"));
+        EXPECT_FALSE(hasCapturedLog(Log::LOGLEVEL_WARNING, "is not known to have finished"));
+        EXPECT_FALSE(hasCapturedLog(Log::LOGLEVEL_DEBUG_VERBOSE, "Timeout was reached"));
+    }
+
+    // The requests of the synchronization of an agent have a limit, longer for the bulk.
+    TEST_F(IndexerConnectorStatesTest, SynchronizationRequestsHaveALimit)
+    {
+        const std::vector<std::pair<State, std::string>> cases {
+            {{.answers = {{"POST /index/_search", {NO_ANSWER}}}}, "1"},
+            {{.answers = {{"POST /_search/scroll", {NO_ANSWER}}}, .agentDocuments = 10001}, "1"},
+            {{.answers = {{BULK, {NO_ANSWER}}}}, "10"},
+            {{.answers = {{"DELETE /_search/scroll/scroll", {NO_ANSWER}}}}, ""},
+            {{.slow = BULK}, ""}};
+        for (const auto& [state, seconds] : cases)
+        {
+            addIndex(state);
+        }
+        initialize();
+        for (const auto& index : m_indices)
+        {
+            index->connector->sync(index->name);
+        }
+
+        for (std::size_t i = 0; i < cases.size(); ++i)
+        {
+            const auto& seconds = cases[i].second;
+            const auto level = seconds.empty() ? Log::LOGLEVEL_DEBUG_VERBOSE : Log::LOGLEVEL_WARNING;
+            const auto log = "gent '" + m_indices[i]->name + "'" +
+                             (seconds.empty() ? " sync succeeded."
+                                              : ": The indexer did not answer in " + seconds +
+                                                    " seconds. The agent is synchronized again later.");
+            EXPECT_NO_THROW(waitUntil([&]() { return hasCapturedLog(level, log); }, MAX_LIMIT_TIME_MS)) << log;
+        }
+    }
+
+    // A bulk without an answer is sent again with half of the elements, in case the indexer needs longer than the limit
+    // for it. One that the indexer answers with an error, or that is too small, is sent again as it was.
+    TEST_F(IndexerConnectorStatesTest, BulkWithoutAnswerIsSentAgainWithFewerElements)
+    {
+        // Answer to the first bulk, its elements, and the most and the least that the second one may have.
+        const std::vector<std::tuple<int, int, int, int>> cases {
+            {NO_ANSWER, 1000, 500, 1}, {503, 1000, 1000, 1000}, {NO_ANSWER, 1, 1, 1}};
+        for (const auto& test : cases)
+        {
+            addIndex({.answers = {{BULK, {std::get<0>(test)}}}, .outdated = 0});
+        }
+        initialize();
+        for (std::size_t i = 0; i < cases.size(); ++i)
+        {
+            for (auto id = 0; id < std::get<1>(cases[i]); ++id)
+            {
+                m_indices[i]->connector->publish(R"({"id":")" + std::to_string(id) +
+                                                 R"(","operation":"INSERT","data":"content"})");
+            }
+        }
+
+        for (std::size_t i = 0; i < cases.size(); ++i)
+        {
+            const auto [answer, sent, most, least] = cases[i];
+            auto& index = *m_indices[i];
+            ASSERT_NO_THROW(waitUntil([&index]() { return index.bodies(BULK).size() > 1; }, MAX_LIMIT_TIME_MS)) << i;
+            const auto second = index.bodies(BULK).at(1);
+            const auto elements = std::count(second.begin(), second.end(), '\n') / 2; // Two lines per element.
+            EXPECT_LE(elements, most) << i;
+            EXPECT_GE(elements, least) << i;
+            EXPECT_EQ(hasCapturedLog(Log::LOGLEVEL_WARNING,
+                                     "The indexer did not answer in 10 seconds. The documents of index '" + index.name +
+                                         "' stay in the queue and will be sent again."),
+                      answer == NO_ANSWER);
+        }
+        EXPECT_FALSE(hasCapturedLog(Log::LOGLEVEL_WARNING, "dispatch handler error, The indexer did not answer"));
+    }
+
+    // The failures of the initialization are reported with the name of the index, and not each time.
+    TEST_F(IndexerConnectorStatesTest, FailedInitializationIsReportedOnceInAWhile)
+    {
+        const auto& index = addIndex({.answers = {{TEMPLATE, {NO_ANSWER, 503}}}});
+        initialize();
+
+        const auto warning = "IndexerConnector initialization failed for index '" + index.name + "'";
+        EXPECT_EQ(countCapturedLogs(Log::LOGLEVEL_WARNING, warning), 1);
+        EXPECT_TRUE(hasCapturedLog(Log::LOGLEVEL_WARNING, "Reason: The indexer did not answer in 1 seconds. "));
+    }
+} // namespace

@@ -20,6 +20,8 @@ All notable changes to this project will be documented in this file.
 - Fixed OS_Regex matching time not being bounded. A pattern now gives up after 10 million matching steps and does not match. A warning is logged the first time. ([#42773](https://github.com/wazuh/wazuh/pull/42773))
 - Fixed `wazuh-remoted` message handler threads using an analysis queue descriptor that another thread had closed after a failed send. ([#42922](https://github.com/wazuh/wazuh/pull/42922))
 - Aligned the reserved API user rules of `PUT /security/users/{user_id}` and `PUT /security/users/{user_id}/run_as` with 5.0. ([#42941](https://github.com/wazuh/wazuh/pull/42941))
+- Fixed the indexer connector of `wazuh-modulesd` waiting forever for a request that the indexer does not answer, which stopped the vulnerability detector queue from draining and let it fill the disk without a log line. Every request now has a time limit, and the log warns when it expires. ([#42932](https://github.com/wazuh/wazuh/pull/42932))
+- Fixed the migration of a `wazuh-states-*` index to new mappings losing its documents when several managers of a cluster start at the same time or when the indexer does not complete the backup or the reindex. ([#42932](https://github.com/wazuh/wazuh/pull/42932))
 
 ### Agent
 
