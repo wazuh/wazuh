@@ -187,12 +187,19 @@ The size is that of the whole `merged.mg` once decompressed: the files of all th
 short header for each one. A single 1 GiB file is therefore slightly over the default limit. The time
 limit depends on the network: 1 GiB in 90 seconds needs about 95 Mbit/s if the files do not compress.
 
-`agent.https_stateful_timeout` also applies to the inventory synchronization and to the packages of a
-remote upgrade. The agent sends no keepalives while it downloads a configuration, so keep this timeout
-well below the manager's
-[`agents_disconnection_time`](../task_manager/configuration.md#agents_disconnection_time), or the agent
-can be marked as disconnected during the download. See
-[Connection Timing Tuning](../remoted/timing-tuning.md).
+While it downloads a configuration, the agent sends no keepalives and receives no tasks, active responses
+included. Before raising `agent.https_stateful_timeout`, check these two limits:
+
+- **Disconnection.** Keep the timeout well below the manager's
+  [`agents_disconnection_time`](../task_manager/configuration.md#agents_disconnection_time), or the agent
+  can be marked as disconnected during the download.
+- **Synchronization sessions.** The same timeout applies to each attempt of an inventory synchronization.
+  `agent.https_stateful_attempts` (5 by default) multiplied by the timeout, plus the waits between
+  attempts, must stay under a fixed limit of 15 minutes. With 5 attempts, a timeout of 3 minutes
+  already reaches it, so lower the attempts if you raise the timeout that far. See
+  [Connection Timing Tuning](../remoted/timing-tuning.md).
+
+The timeout also applies to the packages of a remote upgrade.
 
 The agent also needs free disk space: the size of `merged.mg` in the system's temporary directory, and up
 to twice that size where the agent is installed. Without it, the agent keeps trying, with the same waits
