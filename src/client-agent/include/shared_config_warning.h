@@ -15,12 +15,15 @@
 #include <time.h>
 
 /* A configuration that failed validation, or is over the download limit, is not
- * downloaded again while the manager keeps advertising the same hash: the same
- * bytes would fail the same way. That leaves the agent waiting on the manager, with the modules on hold if
- * the startup gate is still closed, so it is announced at WARNING level when it
- * happens and again every SHARED_CONFIG_WARN_INTERVAL seconds for as long as the
- * manager keeps advertising it. One that timed out is downloaded again on the
- * next Notify, so it is announced by its own failures, at the same pace.
+ * downloaded again, or only hours later, while the manager keeps advertising the
+ * same hash. That leaves the agent waiting on the manager, with the modules on
+ * hold if the startup gate is still closed, so it is announced at WARNING level
+ * when it happens and again every SHARED_CONFIG_WARN_INTERVAL seconds for as
+ * long as the manager keeps advertising it. One that timed out is downloaded
+ * again within minutes, so it is announced by its own failures, at the same pace.
+ *
+ * Times are monotonic seconds (w_get_monotonic_time()), so a clock change can't
+ * silence a warning.
  *
  * No locking: every call comes from the https_client module's dispatcher thread,
  * or from before that thread starts. */
@@ -39,8 +42,11 @@ void shared_config_warning_reset(uint64_t max_download_bytes, uint32_t download_
 /// was announced less than SHARED_CONFIG_WARN_INTERVAL seconds ago.
 void shared_config_warning_raise(shared_config_problem_t problem, const char *hash, time_t now);
 
-/// Take the hash the manager advertises: warn again if the interval has passed and it is still
-/// the remembered one, or forget that one if the manager moved on.
+/// Take the hash the manager advertises: warn again if it is the remembered one and the interval has
+/// passed. Another hash doesn't forget it: two nodes of a cluster can advertise different ones in turn.
 void shared_config_warning_on_manager_hash(const char *manager_hash, time_t now);
+
+/// Forget the problem with this hash: the configuration is in place now.
+void shared_config_warning_on_applied(const char *hash);
 
 #endif /* _SHARED_CONFIG_WARNING_H */
