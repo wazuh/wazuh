@@ -130,6 +130,8 @@ Collects events from the macOS Unified Logging System (ULS) using the `log` CLI.
 
 The `<query>` attribute `type` accepts a comma-separated list of `activity`, `log`, and `trace`. The `level` attribute sets the minimum log level (`default`, `info`, `debug`). See [Configuration](configuration.md#macos-unified-logging-system) for predicate syntax and filtering examples.
 
+If the `log stream` process stops while the agent runs, Logcollector starts it again after 5 seconds. The wait doubles up to 60 seconds while the process keeps stopping within 60 seconds of its start. Events logged while the process is down are not collected. If `log` reports an error and stops, for example because it rejects the `<query>`, it is started once more; if it stops the same way again, Logcollector logs the warning `(8024)` and does not restart it until the agent restarts.
+
 ---
 
 ## journald — systemd journal

@@ -27,8 +27,9 @@
 
 bool w_macos_is_log_predicate_valid(char * predicate);
 char ** w_macos_create_log_stream_array(char * predicate, char * level, int type);
-wfd_t * w_macos_log_exec(char ** log_cmd_array, u_int32_t flags);
+wfd_t * w_macos_log_exec(char ** log_cmd_array, u_int32_t flags, bool quiet);
 void w_macos_create_log_env(logreader * lf, w_sysinfo_helpers_t * global_sysinfo);
+void w_macos_restart_log_env(logreader * lf);
 bool w_macos_is_log_executable(void);
 void w_macos_create_log_stream_env(logreader * lf);
 void w_macos_log_show_array_add_level(char ** log_cmd_array, size_t * log_cmd_array_idx, char * level);
@@ -1927,7 +1928,24 @@ void test_w_macos_log_exec_wpopenv_error(void ** state) {
 
     expect_string(__wrap__merror, formatted_msg, "(1974): An error ocurred while calling wpopenv(): Success (0).");
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
+
+    assert_null(ret);
+    os_free(log_cmd_array);
+
+}
+
+void test_w_macos_log_exec_wpopenv_error_quiet(void ** state) {
+
+    char * log_cmd_array = NULL;
+    os_strdup("log stream", log_cmd_array);
+    u_int32_t flags = 0;
+
+    will_return(__wrap_wpopenv, NULL);
+
+    expect_string(__wrap__mdebug1, formatted_msg, "(1974): An error ocurred while calling wpopenv(): Success (0).");
+
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, true);
 
     assert_null(ret);
     os_free(log_cmd_array);
@@ -1953,7 +1971,7 @@ void test_w_macos_log_exec_fileno_error(void ** state) {
 
     will_return(__wrap_wpclose, 0);
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
 
     assert_ptr_equal(ret, 0);
     os_free(log_cmd_array);
@@ -1978,7 +1996,7 @@ void test_w_macos_log_exec_fp_to_fd_error(void ** state) {
 
     will_return(__wrap_wpclose, 0);
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
 
     assert_ptr_equal(ret, 0);
     os_free(log_cmd_array);
@@ -2005,7 +2023,7 @@ void test_w_macos_log_exec_get_flags_error(void ** state) {
 
     will_return(__wrap_wpclose, 0);
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
 
     assert_ptr_equal(ret, 0);
     os_free(log_cmd_array);
@@ -2034,7 +2052,7 @@ void test_w_macos_log_exec_set_flags_error(void ** state) {
 
     will_return(__wrap_wpclose, 0);
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
 
     assert_ptr_equal(ret, 0);
 
@@ -2059,7 +2077,7 @@ void test_w_macos_log_exec_success(void ** state) {
 
     will_return(__wrap_fcntl, 0);
 
-    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags);
+    wfd_t * ret = w_macos_log_exec(&log_cmd_array, flags, false);
 
     assert_ptr_equal(ret->file_out,  wfd->file_out);
     assert_int_equal(ret->pid, 0);
@@ -3106,9 +3124,77 @@ void test_w_macos_create_log_env_codename_null_only_future (void ** state) {
 
     w_macos_create_log_env(lf, NULL);
 
+    assert_false(lf->macos_log->restartable);
+
     os_free(lf->macos_log->current_settings);
     os_free(lf->query_level);
     os_free(lf->query);
+    os_free(lf->macos_log);
+    os_free(lf);
+}
+
+void test_w_macos_create_log_env_stream_started_is_restartable(void ** state) {
+
+    wfd_t * wfd = *state;
+    wfd->file_out = (FILE*) 1234;
+
+    logreader *lf = NULL;
+    os_calloc(1, sizeof(logreader), lf);
+    os_calloc(1, sizeof(w_macos_log_config_t), lf->macos_log);
+
+    os_strdup("processImagePath CONTAINS[c] 'com.apple.geod'", lf->query);
+    os_strdup(MACOS_LOG_LEVEL_DEBUG_STR, lf->query_level);
+    lf->query_type = 0;
+    lf->future = 1; // No past events
+
+    will_return(__wrap_w_get_os_codename, NULL);
+
+    // test_w_macos_is_log_executable_success
+    expect_string(__wrap_access, __name, "/usr/bin/log");
+    expect_value(__wrap_access, __type, 1);
+    will_return(__wrap_access, 0);
+
+    // test_w_macos_log_exec_success
+    will_return(__wrap_wpopenv, wfd);
+    expect_value(__wrap_fileno, __stream, wfd->file_out);
+    will_return(__wrap_fileno, 1);
+    will_return(__wrap_fcntl, 0);
+    will_return(__wrap_fcntl, 0);
+
+    expect_any(__wrap__minfo, formatted_msg);
+
+    w_macos_create_log_env(lf, NULL);
+
+    assert_int_equal(lf->macos_log->state, LOG_RUNNING_STREAM);
+    assert_true(lf->macos_log->restartable);
+    assert_true(lf->macos_log->started_at > 0);
+
+    os_free(lf->macos_log->current_settings);
+    os_free(lf->query_level);
+    os_free(lf->query);
+    os_free(lf->macos_log);
+    os_free(lf);
+}
+
+void test_w_macos_create_log_env_not_executable_is_not_restartable(void ** state) {
+
+    logreader *lf = NULL;
+    os_calloc(1, sizeof(logreader), lf);
+    os_calloc(1, sizeof(w_macos_log_config_t), lf->macos_log);
+
+    will_return(__wrap_w_get_os_codename, NULL);
+
+    expect_string(__wrap_access, __name, "/usr/bin/log");
+    expect_value(__wrap_access, __type, 1);
+    will_return(__wrap_access, 1);
+
+    expect_string(__wrap__merror, formatted_msg, "(1250): Error trying to execute \"/usr/bin/log\": Success (0).");
+
+    w_macos_create_log_env(lf, NULL);
+
+    assert_int_equal(lf->macos_log->state, LOG_NOT_RUNNING);
+    assert_false(lf->macos_log->restartable);
+
     os_free(lf->macos_log);
     os_free(lf);
 }
@@ -3267,6 +3353,137 @@ void test_w_macos_create_log_env_codename_null_settings_match (void ** state) {
     os_free(lf->query);
     os_free(lf->macos_log);
     os_free(lf);
+}
+
+/* w_macos_restart_log_env */
+
+static logreader * setup_restart_reader(int future) {
+    logreader * lf = NULL;
+
+    os_calloc(1, sizeof(logreader), lf);
+    os_calloc(1, sizeof(w_macos_log_config_t), lf->macos_log);
+    os_strdup("processImagePath CONTAINS[c] 'com.apple.geod'", lf->query);
+    os_strdup(MACOS_LOG_LEVEL_DEBUG_STR, lf->query_level);
+    lf->query_type = 0;
+    lf->future = future;
+    os_strdup("/usr/bin/log stream --style syslog --level debug "
+              "--predicate processImagePath CONTAINS[c] 'com.apple.geod'", lf->macos_log->current_settings);
+
+    /* State left by a dead `log` */
+    lf->macos_log->state = LOG_NOT_RUNNING;
+    lf->macos_log->is_header_processed = true;
+    strcpy(lf->macos_log->ctxt.buffer, "unfinished log");
+    lf->macos_log->ctxt.timestamp = 123;
+    lf->macos_log->ctxt.force_send = true;
+    lf->macos_log->processes.stream.child = 12;
+    lf->macos_log->log_error = true;
+
+    return lf;
+}
+
+static void expect_restart_exec(wfd_t * wfd) {
+    will_return(__wrap_wpopenv, wfd);
+    expect_value(__wrap_fileno, __stream, wfd->file_out);
+    will_return(__wrap_fileno, 1);
+    will_return(__wrap_fcntl, 0);
+    will_return(__wrap_fcntl, 0);
+}
+
+static void free_restart_reader(logreader * lf) {
+    os_free(lf->macos_log->current_settings);
+    os_free(lf->macos_log->processes.stream.wfd);
+    os_free(lf->macos_log->processes.show.wfd);
+    os_free(lf->query_level);
+    os_free(lf->query);
+    os_free(lf->macos_log);
+    os_free(lf);
+}
+
+/* Past events are never retrieved on a restart, so `log show` is not started and the vault is not read */
+static void check_restart_starts_only_stream(int future) {
+    wfd_t * stream_wfd = calloc(1, sizeof(wfd_t));
+    stream_wfd->file_out = (FILE *) 1234;
+    logreader * lf = setup_restart_reader(future);
+
+    expect_restart_exec(stream_wfd);
+    expect_string(__wrap__minfo, formatted_msg, "(1604): Monitoring macOS logs with: " \
+                                                "/usr/bin/log stream --style syslog --level debug " \
+                                                "--predicate processImagePath CONTAINS[c] 'com.apple.geod'.");
+
+    w_macos_restart_log_env(lf);
+
+    assert_int_equal(lf->macos_log->state, LOG_RUNNING_STREAM);
+    assert_ptr_equal(lf->macos_log->processes.stream.wfd, stream_wfd);
+    assert_null(lf->macos_log->processes.show.wfd);
+    assert_false(lf->macos_log->is_header_processed);
+    /* The pending log is kept and forced to be sent by the next read */
+    assert_string_equal(lf->macos_log->ctxt.buffer, "unfinished log");
+    assert_true(lf->macos_log->ctxt.force_send);
+    assert_int_equal(lf->macos_log->processes.stream.child, 0);
+    assert_false(lf->macos_log->log_error);
+
+    free_restart_reader(lf);
+}
+
+void test_w_macos_restart_log_env_only_future_events(void ** state) {
+    check_restart_starts_only_stream(1);
+}
+
+void test_w_macos_restart_log_env_does_not_backfill_with_past_events(void ** state) {
+    check_restart_starts_only_stream(0);
+}
+
+void test_w_macos_restart_log_env_streak_logs_monitoring_at_debug(void ** state) {
+    wfd_t * stream_wfd = calloc(1, sizeof(wfd_t));
+    stream_wfd->file_out = (FILE *) 1234;
+    logreader * lf = setup_restart_reader(1);
+
+    lf->macos_log->restart_streak = true;
+    expect_restart_exec(stream_wfd);
+    expect_string(__wrap__mdebug1, formatted_msg, "(1604): Monitoring macOS logs with: " \
+                                                  "/usr/bin/log stream --style syslog --level debug " \
+                                                  "--predicate processImagePath CONTAINS[c] 'com.apple.geod'.");
+
+    w_macos_restart_log_env(lf);
+
+    assert_int_equal(lf->macos_log->state, LOG_RUNNING_STREAM);
+
+    free_restart_reader(lf);
+}
+
+void test_w_macos_restart_log_env_stream_exec_error(void ** state) {
+    logreader * lf = setup_restart_reader(1);
+
+    will_return(__wrap_wpopenv, NULL);
+    expect_string(__wrap__merror, formatted_msg, "(1974): An error ocurred while calling wpopenv(): Success (0).");
+    expect_string(__wrap__merror, formatted_msg, "(1606): Error while trying to execute `log stream` as follows: " \
+                                                 "/usr/bin/log stream --style syslog --level debug " \
+                                                 "--predicate processImagePath CONTAINS[c] 'com.apple.geod'.");
+
+    w_macos_restart_log_env(lf);
+
+    assert_int_equal(lf->macos_log->state, LOG_NOT_RUNNING);
+    assert_null(lf->macos_log->processes.stream.wfd);
+
+    free_restart_reader(lf);
+}
+
+void test_w_macos_restart_log_env_stream_exec_error_in_streak_logs_debug(void ** state) {
+    logreader * lf = setup_restart_reader(1);
+
+    lf->macos_log->restart_streak = true;
+    will_return(__wrap_wpopenv, NULL);
+    expect_string(__wrap__mdebug1, formatted_msg, "(1974): An error ocurred while calling wpopenv(): Success (0).");
+    expect_string(__wrap__mdebug1, formatted_msg, "(1606): Error while trying to execute `log stream` as follows: " \
+                                                  "/usr/bin/log stream --style syslog --level debug " \
+                                                  "--predicate processImagePath CONTAINS[c] 'com.apple.geod'.");
+
+    w_macos_restart_log_env(lf);
+
+    assert_int_equal(lf->macos_log->state, LOG_NOT_RUNNING);
+    assert_null(lf->macos_log->processes.stream.wfd);
+
+    free_restart_reader(lf);
 }
 
 void test_w_macos_add_sierra_support(void ** state) {
@@ -3529,6 +3746,7 @@ int main(void) {
         cmocka_unit_test(test_w_macos_create_log_stream_array_on_sierra),
         // Test w_macos_log_exec
         cmocka_unit_test(test_w_macos_log_exec_wpopenv_error),
+        cmocka_unit_test(test_w_macos_log_exec_wpopenv_error_quiet),
         cmocka_unit_test_setup_teardown(test_w_macos_log_exec_fileno_error, setup_file, teardown_file),
         cmocka_unit_test_setup_teardown(test_w_macos_log_exec_fp_to_fd_error, setup_file, teardown_file),
         cmocka_unit_test_setup_teardown(test_w_macos_log_exec_get_flags_error, setup_file, teardown_file),
@@ -3579,10 +3797,17 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_macos_create_log_stream_env_success, setup_file, teardown_file),
         // Test w_macos_create_log_env
         cmocka_unit_test(test_w_macos_create_log_env_codename_null_only_future),
+        cmocka_unit_test_setup_teardown(test_w_macos_create_log_env_stream_started_is_restartable, setup_file, teardown_file),
+        cmocka_unit_test(test_w_macos_create_log_env_not_executable_is_not_restartable),
         cmocka_unit_test(test_w_macos_create_log_env_codename_not_null_only_future),
         cmocka_unit_test(test_w_macos_create_log_env_codename_null_previous_settings_null),
         cmocka_unit_test(test_w_macos_create_log_env_codename_null_current_and_previous_settings_missmatch),
         cmocka_unit_test(test_w_macos_create_log_env_codename_null_settings_match),
+        cmocka_unit_test(test_w_macos_restart_log_env_only_future_events),
+        cmocka_unit_test(test_w_macos_restart_log_env_does_not_backfill_with_past_events),
+        cmocka_unit_test(test_w_macos_restart_log_env_streak_logs_monitoring_at_debug),
+        cmocka_unit_test(test_w_macos_restart_log_env_stream_exec_error),
+        cmocka_unit_test(test_w_macos_restart_log_env_stream_exec_error_in_streak_logs_debug),
         // Test w_macos_add_sierra_support
         cmocka_unit_test(test_w_macos_add_sierra_support),
         // Test w_get_first_child
