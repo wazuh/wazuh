@@ -278,11 +278,13 @@ Limits the number of files processed per second during a scheduled scan, reducin
 
 ### notify_first_scan
 
-Controls whether FIM generates stateless events for every file found during the very first scan after agent startup.
+Controls whether the first scan after each agent start sends stateless events for the differences it finds against the FIM database the agent already holds.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** When set to `yes`, every file in the monitored directories produces an alert on the initial baseline scan. This is useful for immediately populating a dashboard or confirming coverage, but can generate high alert volume on first run
+- **Note:** With `yes`, the first scan after a start reports only the differences between what it collects and the stored baseline (`added`, `modified`, `deleted`). A file collected with the same attributes as stored produces no event
+- **Note:** With `yes`, a configuration change applied by the restart can also report files that did not change on disk: `deleted` for entries that are no longer monitored (for example a removed directory or a new `ignore` rule), `added` for newly covered ones, and `modified` when a setting changes what is collected (for example enabling a `check_*` attribute)
+- **Note:** With `yes` and no baseline yet (for example, a first start or a newly added directory), each file the scan adds to the database is reported as `added`, which can produce a high event volume. Windows registry keys and values are compared the same way
 - **Note:** With `no`, the first scan after every start sends no stateless event at all, including for files that changed while the agent was stopped. Those changes still reach the indexer through synchronization
 
 ```xml
@@ -977,21 +979,23 @@ The following use cases describe concrete end-to-end test scenarios for verifyin
 
 **Expected result:** The changes stay queued in `queue/fim/db/fim_sync.db` while the agent is disconnected; the first synchronization cycle after reconnection sends them, and `wazuh-states-fim-files` then holds the files' current state. The agent log shows `FIM synchronization finished successfully.` At the next `integrity_interval`, the checksum comparison with the manager matches, or triggers a [recovery](architecture.md#recovery-architecture) if it does not.
 
-### UC-11: notify_first_scan - baseline event generation
+### UC-11: notify_first_scan - events on the first scan after a start
 
-**Objective:** Verify that enabling `notify_first_scan` causes FIM to generate an event for every file on the first scan after restart.
+**Objective:** Verify that, with `notify_first_scan` enabled, the first scan after a start reports every file when there is no stored baseline, and only the changes against the baseline when there is one.
 
 **Configuration:**
 ```xml
 <notify_first_scan>yes</notify_first_scan>
-<directories>/etc</directories>
+<directories>/tmp/fim-first-scan</directories>
 ```
 
 **Steps:**
-1. Restart the Wazuh agent.
+1. Create 10 files in `/tmp/fim-first-scan`, a directory FIM has not monitored before, apply the configuration and restart the Wazuh agent.
 2. Wait for the first FIM scan to complete.
+3. Stop the agent, append a line to one of the files, and start the agent again.
+4. Wait for the first FIM scan to complete.
 
-**Expected result:** Stateless events are generated for all files in `/etc`, visible in the manager as initial scan events.
+**Expected result:** For `/tmp/fim-first-scan`, the scan of step 2 sends one `added` event per file, because the directory has no stored baseline. For the same directory, the scan of step 4 sends a single `modified` event, for the changed file; the 9 unchanged files produce no event.
 
 ### UC-12: report_changes - diff content in alerts
 
@@ -1048,6 +1052,13 @@ The following use cases describe concrete end-to-end test scenarios for verifyin
 - Confirm `realtime="yes"` is set on a **directory**, not an individual file.
 - On Linux, check that `inotify` watches are not exhausted: `cat /proc/sys/fs/inotify/max_user_watches`. Increase with `sysctl -w fs.inotify.max_user_watches=524288`.
 - If using NFS or virtual filesystems, note that `realtime` does not work on those. Use scheduled scans instead.
+
+### Real-time changes missed during a recovery
+
+- While an integrity check or a recovery runs, realtime monitoring waits for it, including every round trip to the manager (see [Realtime monitoring during a recovery](architecture.md#realtime-monitoring-during-a-recovery)). Changes made in the meantime are reported when it ends.
+- On Linux, `Real-time inotify kernel queue is full. Some events may be lost.` in the agent log means the kernel dropped changes while realtime was waiting. On Windows the message is `(6906): Real time process: no data. Probably buffer overflow.` The next scheduled scan reports those changes.
+- On Linux, raise the kernel's inotify queue so it holds more changes: `sysctl -w fs.inotify.max_queued_events=65536`, then restart the agent: the kernel applies the limit when FIM opens its inotify descriptor. Add the setting to a file under `/etc/sysctl.d/` to keep it after a reboot.
+- Lower `<frequency>` if dropped changes must be found sooner, at the cost of more scans.
 
 ### Who-data showing no user information
 
