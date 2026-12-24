@@ -18,6 +18,10 @@ All notable changes to this project will be documented in this file.
 - Fixed the `ossec-alert` decoders of `wazuh-analysisd` keeping the predecoded program name and timestamp of an event after replacing its log. Alerts from these events no longer include the `predecoder` fields. ([#42691](https://github.com/wazuh/wazuh/pull/42691))
 - Fixed `wazuh-remoted` message handler threads using an analysis queue descriptor that another thread had closed after a failed send. ([#42993](https://github.com/wazuh/wazuh/pull/42993))
 
+#### Removed
+
+- Removed the unused `docutils` package from the embedded Python. ([#42988](https://github.com/wazuh/wazuh/pull/42988))
+
 ### Agent
 
 #### Fixed
