@@ -181,12 +181,12 @@ def get_manager_status(cache=False) -> typing.Dict:
         elif os.path.exists(os.path.join(run_dir, f"{process}.start")):
             data[process] = 'starting'
         elif pidfile:
-            # Iterate on pidfiles looking for the pidfile which has his pid in /proc,
+            # Signal 0 also detects processes hidden from the API user by hidepid.
             # if the loop finishes, all pidfiles exist but their processes are not running,
             # it means each process crashed and was not able to remove its own pidfile.
             data[process] = 'failed'
             for pid in pidfile:
-                if os.path.exists(os.path.join(proc_path, pidfile_regex.match(pid).group(1))):
+                if process_exists(int(pidfile_regex.match(pid).group(1))):
                     data[process] = 'running'
                     break
 
