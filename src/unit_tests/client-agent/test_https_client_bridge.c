@@ -2179,6 +2179,28 @@ static void test_config_downloaded_rollback_failure_discards_merged_file(void **
     w_https_client_stop();
 }
 
+/* The agent is going away: the files are stored for its next start, and nothing reloads
+ * (no __wrap_reloadAgent expectation). */
+static void test_config_downloaded_while_stopping_does_not_reload(void **state)
+{
+    (void)state;
+    agt->flags.remote_conf = 1;
+    start_client_successfully();
+
+    expect_config_downloaded_log(DOWNLOAD_HASH, DOWNLOAD_FILE);
+    expect_apply_ok();
+    expect_applying_config_log();
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "The agent is stopping; the new configuration is used on its next start.");
+
+    g_https_client_stopping = true;
+    deliver_download(DOWNLOAD_FILE);
+    g_https_client_stopping = false;
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
 /* Not downloaded again while the manager advertises the same rejected hash, so
  * the WARNING is what keeps it from going unnoticed: issued with the failure,
  * repeated once SHARED_CONFIG_WARN_INTERVAL has elapsed while the
@@ -3886,6 +3908,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_config_downloaded_invalid_config_on_fresh_agent_empties_shared_dir, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_rollback_failure_discards_merged_file, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_rejected_config_warning_repeats_after_interval, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_config_downloaded_while_stopping_does_not_reload, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_that_cannot_be_written_warns_with_the_reason, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_oversized_config_warning_repeats_until_applied, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_oversized_config_warning_is_not_restarted_by_another_hash, setup_test, teardown_test),
