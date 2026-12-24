@@ -652,10 +652,17 @@ void ControlStream::maybeDownloadConfig(const std::string& managerHash, const st
     }
 
     // Optimistic: the module verified the bytes, so it adopts the hash before
-    // delivery. A consumer whose apply fails corrects it via
-    // hc_set_config_hash and the next mismatch re-downloads.
+    // delivery. A consumer whose apply fails says so with
+    // hc_config_apply_failed() and it is downloaded again after a wait.
     m_configHash.set(managerHash);
     m_sink.onConfigDownloaded(managerHash, std::move(download.file));
+}
+
+void ControlStream::configApplyFailed(const std::string& hash)
+{
+    // The wait first: once the hash is cleared, the next notify may download it.
+    m_configRetry.recordFailure(hash, FAILED_CONFIG_WAITS);
+    m_configHash.clearIf(hash);
 }
 
 void ControlStream::handleFailedConfigDownload(const std::string& hash, ConfigDownloadFailure failure)

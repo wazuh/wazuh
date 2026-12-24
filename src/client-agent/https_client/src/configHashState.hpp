@@ -19,8 +19,8 @@
  *
  * Compared against the manager-reported agent.config_hash on every Notify.
  * Updated optimistically after a verified download is delivered; corrected by
- * the consumer through hc_set_config_hash() when applying fails or lands on a
- * different result. Guarded: written from the control thread and from the C
+ * the consumer through hc_config_apply_failed() when applying fails, or
+ * hc_set_config_hash() when it lands on a different result. Guarded: written from the control thread and from the C
  * ABI (any thread, including inside callbacks).
  */
 class ConfigHashState final
@@ -41,6 +41,18 @@ class ConfigHashState final
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_hash = hash;
+        }
+
+        /// Clears the hash only while it is still this one: a newer configuration may have been
+        /// adopted since.
+        void clearIf(const std::string& hash)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+
+            if (m_hash == hash)
+            {
+                m_hash.clear();
+            }
         }
 
     private:

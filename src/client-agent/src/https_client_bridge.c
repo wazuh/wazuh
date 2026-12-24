@@ -1269,10 +1269,10 @@ static bool bridge_shared_rollback(void)
 
 /* A rollback that fails leaves SHAREDCFG_DIR matching no bundle. Dropping
  * SHAREDCFG_FILE keeps the startup gate from opening on a hash match against
- * it, and resetting the module's hash downloads the manager's configuration
- * again, as on a freshly enrolled agent. BRIDGE_SHAREDCFG_APPLYING stays, so a
+ * it, and reporting the failed apply makes the module download the manager's
+ * configuration again, as on a freshly enrolled agent. BRIDGE_SHAREDCFG_APPLYING stays, so a
  * restart discards the directory before anything reads it. */
-static void bridge_shared_restore(hc_handle *handle)
+static void bridge_shared_restore(hc_handle *handle, const char *config_hash)
 {
     if (bridge_shared_rollback()) {
         return;
@@ -1283,13 +1283,13 @@ static void bridge_shared_restore(hc_handle *handle)
     unlink(SHAREDCFG_FILE);
 
     if (handle) {
-        hc_set_config_hash(handle, "");
+        hc_config_apply_failed(handle, config_hash);
     }
 }
 
 /* Unmerge failure: report it to the manager and make the module forget the hash
- * it optimistically adopted, so the next Notify mismatch downloads it again. */
-static void bridge_handle_unmerge_failure(hc_handle *handle)
+ * it optimistically adopted, so that it is downloaded again after a wait. */
+static void bridge_handle_unmerge_failure(hc_handle *handle, const char *config_hash)
 {
     merror("Failed to unmerge the downloaded configuration into '%s'; "
            "restoring the previously applied configuration.", SHAREDCFG_DIR);
@@ -1300,7 +1300,7 @@ static void bridge_handle_unmerge_failure(hc_handle *handle)
     w_https_client_submit_event(unmerge_fail_msg, strlen(unmerge_fail_msg));
 
     if (handle) {
-        hc_set_config_hash(handle, "");
+        hc_config_apply_failed(handle, config_hash);
     }
 }
 
@@ -1423,7 +1423,7 @@ static void bridge_on_config_downloaded(const char *config_hash, const char *fil
     if (!applying) {
         merror("Could not create '%s'; not applying the downloaded configuration.", BRIDGE_SHAREDCFG_APPLYING);
         if (handle) {
-            hc_set_config_hash(handle, "");
+            hc_config_apply_failed(handle, config_hash);
         }
         return;
     }
@@ -1431,15 +1431,15 @@ static void bridge_on_config_downloaded(const char *config_hash, const char *fil
     fclose(applying);
 
     if (!bridge_shared_unmerge(file_path)) {
-        bridge_handle_unmerge_failure(handle);
-        bridge_shared_restore(handle);
+        bridge_handle_unmerge_failure(handle, config_hash);
+        bridge_shared_restore(handle, config_hash);
         return;
     }
 
     if (agt->flags.remote_conf && verifyRemoteConf()) {
         /* Invalid remote configuration: verifyRemoteConf() already reported it
          * to the manager (AG_IN_RCON). */
-        bridge_shared_restore(handle);
+        bridge_shared_restore(handle, config_hash);
         shared_config_warning_raise(SHARED_CONFIG_INVALID, config_hash, w_get_monotonic_time());
         return;
     }
@@ -1458,12 +1458,12 @@ static void bridge_on_config_downloaded(const char *config_hash, const char *fil
         /* No reload follows, so nothing else would clear it: a stale pending
          * flag would let a later, unrelated SIGUSR1 open the gate. */
         startup_gate_clear_download_pending();
-        bridge_shared_restore(handle);
+        bridge_shared_restore(handle, config_hash);
         if (handle) {
             /* What's actually on disk is not config_hash: correct the module's
-             * optimistic view so the next Notify mismatch re-triggers the
-             * download instead of assuming we are in sync. */
-            hc_set_config_hash(handle, "");
+             * optimistic view so that it downloads it again instead of assuming
+             * we are in sync. */
+            hc_config_apply_failed(handle, config_hash);
         }
         return;
     }

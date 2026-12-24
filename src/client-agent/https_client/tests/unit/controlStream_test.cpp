@@ -1105,6 +1105,26 @@ TEST_F(ConfigRetryTest, AGoodConfigMarkedOversizedByAnotherNodeEndsUpApplied)
     EXPECT_EQ(hash, m_configHash.get());
 }
 
+TEST_F(ConfigRetryTest, AConfigThatCouldNotBeAppliedIsDownloadedAgainAfterAWait)
+{
+    m_configHash.set("ffff"); // Adopted on download, before the apply failed.
+    m_stream.configApplyFailed("ffff");
+
+    EXPECT_EQ("", m_configHash.get());
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    m_clock.advance(std::chrono::seconds {30});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+}
+
+TEST_F(ConfigRetryTest, AFailedApplyLeavesANewerConfigAlone)
+{
+    m_configHash.set("eeee");
+    m_stream.configApplyFailed("ffff");
+
+    EXPECT_EQ("eeee", m_configHash.get());
+    EXPECT_EQ(0, downloadsOnNotify("eeee"));
+}
+
 TEST_F(ConfigRetryTest, ATimedOutConfigIsTriedOnceAndAgainAfterAShortWait)
 {
     m_download = timedOut;

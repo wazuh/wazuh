@@ -309,6 +309,24 @@ extern "C"
         }
     }
 
+    bool hc_config_apply_failed(hc_handle* handle, const char* config_hash)
+    {
+        if (handle == nullptr || config_hash == nullptr)
+        {
+            return false;
+        }
+
+        try
+        {
+            handle->impl.configApplyFailed(config_hash);
+            return true;
+        }
+        catch (...)
+        {
+            return false; // LCOV_EXCL_LINE: nothing throws into C.
+        }
+    }
+
     bool hc_set_agent_identity(hc_handle* handle, const char* agent_id, const char* key_hex)
     {
         if (handle == nullptr)
