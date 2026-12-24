@@ -2006,10 +2006,18 @@ class WazuhDBQuery(object):
 
         self.select = original_select
         self.reset()
-        self.legacy_filters['rbac_ids'] = final_ids
+
+        # final_ids holds the allowed resources whatever the original filter was, so the second pass must use IN.
+        original_negate = self.rbac_negate
         original_count = self.count
+        self.legacy_filters['rbac_ids'] = final_ids
+        self.rbac_negate = False
         self.count = False
-        result = self.general_run()
+        try:
+            result = self.general_run()
+        finally:
+            self.rbac_negate = original_negate
+            self.count = original_count
         if original_count:
             result['totalItems'] = count
 
