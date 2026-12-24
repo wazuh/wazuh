@@ -6,6 +6,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#40775](https://github.com/wazuh/wazuh/issues/40775) | Added `package.installed_version` to the event the Vulnerability Scanner sends to the Engine for a resolved finding (`vulnerability-resolved`) when another version of the package, higher or lower, replaced the vulnerable one and does not have the CVE. `package.version` is still the vulnerable version. |
 
 #### Changed
 
