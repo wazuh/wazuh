@@ -57,9 +57,20 @@ void expect_fim_configuration_directory_call(const char *path, directory_t *ret)
     will_return(__wrap_fim_configuration_directory, ret);
 }
 
+const char *mock_deleted_rows_max_rows_path = NULL;
+
 void __wrap_fim_db_transaction_deleted_rows(__attribute__((unused))TXN_HANDLE txn_handler,
-                                            __attribute__((unused))result_callback_t callback,
-                                            __attribute__((unused))void* txn_ctx) {
+                                            result_callback_t callback,
+                                            void* txn_ctx) {
+    // DBSync drains the pending row callbacks here, so a refused row is reported at this point
+    if (mock_deleted_rows_max_rows_path != NULL && callback != NULL) {
+        cJSON *row = cJSON_CreateObject();
+        cJSON_AddStringToObject(row, "path", mock_deleted_rows_max_rows_path);
+        mock_deleted_rows_max_rows_path = NULL;
+        callback(MAX_ROWS, row, txn_ctx);
+        cJSON_Delete(row);
+    }
+
     function_called();
 }
 

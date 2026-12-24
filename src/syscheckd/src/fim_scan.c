@@ -45,7 +45,6 @@ time_t fim_scan() {
     struct timespec end;
     time_t end_of_scan;
     clock_t cputime_start;
-    int nodes_count = 0;
 
     static fim_state_db _files_db_state = FIM_STATE_DB_EMPTY;
 #ifdef WIN32
@@ -71,15 +70,12 @@ time_t fim_scan() {
 #endif
 
     // First file scan
-    fim_file_scan();
+    bool files_refused = fim_file_scan();
 
-    // Check if a second file scan is needed
-    if (syscheck.file_limit_enabled && !fim_shutdown_process_on()) {
-        nodes_count = fim_db_get_count_file_entry();
-
-        if (nodes_count >= syscheck.file_entry_limit) {
-            fim_file_scan();
-        }
+    // Files refused while the DB was full may fit now that stale entries are gone
+    if (files_refused && !fim_shutdown_process_on()
+        && fim_db_get_count_file_entry() < syscheck.file_entry_limit) {
+        fim_file_scan();
     }
 
 #ifdef WIN32

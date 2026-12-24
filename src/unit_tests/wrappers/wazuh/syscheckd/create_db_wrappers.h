@@ -38,6 +38,12 @@ TXN_HANDLE __wrap_fim_db_transaction_start(const char*, result_callback_t, void*
 
 int __wrap_fim_db_transaction_sync_row(TXN_HANDLE, const fim_entry*);
 
+/**
+ * @brief When set, the next __wrap_fim_db_transaction_deleted_rows() call reports a row with this path as
+ * refused (MAX_ROWS) through its callback, then clears it.
+ */
+extern const char *mock_deleted_rows_max_rows_path;
+
 void __wrap_fim_db_transaction_deleted_rows(TXN_HANDLE txn_handler, result_callback_t callback, void* txn_ctx);
 int __wrap_Start_win32_Syscheck();
 
