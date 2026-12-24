@@ -10,6 +10,7 @@
 #pragma once
 
 #include "file_entry_reader.hpp"
+#include "musl_compat.hpp"
 #include "igroup_wrapper.hpp"
 
 #include <grp.h>
@@ -63,6 +64,9 @@ class GroupWrapperLinux : public IGroupWrapperLinux
         /// @brief Rewind the group-file stream.
         void setgrent() const override
         {
+#ifndef __GLIBC__
+            musl_compat::pendingGroup = nullptr;
+#endif
             ::setgrent();
         }
 

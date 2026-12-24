@@ -36,7 +36,13 @@ class PreadWrapper : public IPreadWrapper
         ssize_t pread(int fd, void* buffer, size_t count, uint64_t offset) override
         {
             // pread64 because the build does not set _FILE_OFFSET_BITS, so pread takes a 32-bit offset on 32-bit targets.
+#ifdef __GLIBC__
             return ::pread64(fd, buffer, count, static_cast<off64_t>(offset));
+#else
+            // musl has no LFS64 names: its off_t is 64-bit on every target.
+            static_assert(sizeof(off_t) == 8, "off_t must be 64-bit");
+            return ::pread(fd, buffer, count, static_cast<off_t>(offset));
+#endif
         }
 
         /// @brief Closes a file descriptor.

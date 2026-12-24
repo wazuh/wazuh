@@ -14,6 +14,10 @@
 
 #include <utility>
 
+#ifndef _WIN32
+#include <sys/time.h>
+#endif
+
 SyncIntake::SyncIntake(std::string socketPath, std::string spoolDir, SessionSink sink)
     : m_socketPath(std::move(socketPath))
     , m_spoolDir(std::move(spoolDir))

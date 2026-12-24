@@ -19,6 +19,11 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 
+// musl's <utmpx.h> does not define it, and its utmpx functions are stubs, so no user is reported.
+#ifndef _PATH_UTMPX
+#define _PATH_UTMPX "/var/run/utmp"
+#endif
+
 std::mutex LoggedInUsersProvider::utmpxMutex;
 
 const std::map<size_t, std::string> LoggedInUsersProvider::loginTypes =
