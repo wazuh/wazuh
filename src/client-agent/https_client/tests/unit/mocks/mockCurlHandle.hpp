@@ -68,6 +68,7 @@ class MockCurlHandle : public ICurlHandle
         MOCK_METHOD(bool, caFileLoadFailed, (), (override));
         MOCK_METHOD(bool, contentDecodingFailed, (), (override));
         MOCK_METHOD(bool, sizeLimitExceeded, (), (override));
+        MOCK_METHOD(int, fileWriteError, (), (override));
         MOCK_METHOD(bool, decodes, (const std::string& coding), (override));
 };
 

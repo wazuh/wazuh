@@ -647,7 +647,7 @@ void ControlStream::maybeDownloadConfig(const std::string& managerHash, const st
 
     if (!download.file)
     {
-        handleFailedConfigDownload(managerHash, download.failure);
+        handleFailedConfigDownload(managerHash, download);
         return;
     }
 
@@ -665,20 +665,29 @@ void ControlStream::configApplyFailed(const std::string& hash)
     m_configHash.clearIf(hash);
 }
 
-void ControlStream::handleFailedConfigDownload(const std::string& hash, ConfigDownloadFailure failure)
+void ControlStream::handleFailedConfigDownload(const std::string& hash, const ConfigDownload& download)
 {
-    if (failure == ConfigDownloadFailure::TooLarge)
+    switch (download.failure)
     {
-        m_configRetry.recordFailure(hash, OVERSIZED_CONFIG_WAITS);
-        m_sink.onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TOO_LARGE);
-    }
-    else if (failure == ConfigDownloadFailure::TimedOut)
-    {
-        m_configRetry.recordFailure(hash, FAILED_CONFIG_WAITS);
-        m_sink.onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TIMED_OUT);
-    }
+        case ConfigDownloadFailure::TooLarge:
+            m_configRetry.recordFailure(hash, OVERSIZED_CONFIG_WAITS);
+            m_sink.onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TOO_LARGE, download.detail);
+            break;
 
-    // Any other failure was logged by the fetcher, and the next notify re-triggers the download.
+        case ConfigDownloadFailure::TimedOut:
+            m_configRetry.recordFailure(hash, FAILED_CONFIG_WAITS);
+            m_sink.onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TIMED_OUT, download.detail);
+            break;
+
+        case ConfigDownloadFailure::NotWritten:
+            m_configRetry.recordFailure(hash, FAILED_CONFIG_WAITS);
+            m_sink.onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_NOT_WRITTEN, download.detail);
+            break;
+
+        case ConfigDownloadFailure::None:
+        case ConfigDownloadFailure::Other:
+            break; // Logged by the fetcher; the next notify re-triggers the download.
+    }
 }
 
 /* agent.groups is otherwise a Startup-only fact on the C side (see

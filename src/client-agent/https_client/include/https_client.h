@@ -109,8 +109,10 @@ typedef enum hc_config_download_failure_t
 {
     HC_CONFIG_DOWNLOAD_TOO_LARGE = 0, ///< Over config_max_download_bytes. Tried again after 10 minutes,
     ///< a wait that doubles up to 4 hours.
-    HC_CONFIG_DOWNLOAD_TIMED_OUT      ///< Not complete within stateful_timeout_ms. Tried again after 30
+    HC_CONFIG_DOWNLOAD_TIMED_OUT,     ///< Not complete within stateful_timeout_ms. Tried again after 30
     ///< seconds, a wait that doubles up to 10 minutes.
+    HC_CONFIG_DOWNLOAD_NOT_WRITTEN    ///< The temporary file could not be written, on a full disk for
+    ///< example. Tried again like a timed out one.
 } hc_config_download_failure_t;
 
 /* /enroll default budget; it must exceed remoted's default http_request_timeout, or the agent
@@ -368,7 +370,8 @@ typedef struct hc_callbacks_t
     /// The configuration with this hash could not be downloaded, for one of the
     /// reasons in hc_config_download_failure_t; any other failure is only logged.
     /// Fired on every such attempt, so the consumer limits how often it reports it.
-    void (*on_config_download_failed)(const char* config_hash, int failure, void* user_data);
+    /// detail is the file and the reason for HC_CONFIG_DOWNLOAD_NOT_WRITTEN, empty for the others.
+    void (*on_config_download_failed)(const char* config_hash, int failure, const char* detail, void* user_data);
     /// The config hash the manager reported on the last accepted Notify,
     /// whether or not it differed from ours. Fired on every Notify so a
     /// consumer holding a gate on the manager-validated configuration (the

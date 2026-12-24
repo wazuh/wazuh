@@ -19,8 +19,9 @@
  * same hash. That leaves the agent waiting on the manager, with the modules on
  * hold if the startup gate is still closed, so it is announced at WARNING level
  * when it happens and again every SHARED_CONFIG_WARN_INTERVAL seconds for as
- * long as the manager keeps advertising it. One that timed out is downloaded
- * again within minutes, so it is announced by its own failures, at the same pace.
+ * long as the manager keeps advertising it. One that timed out or could not be
+ * written is downloaded again within minutes, so it is announced by its own
+ * failures, at the same pace.
  *
  * Times are monotonic seconds (w_get_monotonic_time()), so a clock change can't
  * silence a warning.
@@ -32,15 +33,17 @@
 typedef enum {
     SHARED_CONFIG_INVALID,   ///< Failed validation.
     SHARED_CONFIG_TOO_LARGE, ///< Over agent.https_config_max_download_bytes.
-    SHARED_CONFIG_TIMED_OUT  ///< Not downloaded within agent.https_stateful_timeout.
+    SHARED_CONFIG_TIMED_OUT, ///< Not downloaded within agent.https_stateful_timeout.
+    SHARED_CONFIG_NOT_WRITTEN ///< The temporary file of the download could not be written.
 } shared_config_problem_t;
 
 /// Forget any problem and take the limits the warnings quote. For a client that starts over.
 void shared_config_warning_reset(uint64_t max_download_bytes, uint32_t download_timeout_ms);
 
 /// Warn about the configuration with this hash and remember it. Does nothing if the same problem
-/// was announced less than SHARED_CONFIG_WARN_INTERVAL seconds ago.
-void shared_config_warning_raise(shared_config_problem_t problem, const char *hash, time_t now);
+/// was announced less than SHARED_CONFIG_WARN_INTERVAL seconds ago. detail is the file and the reason
+/// for SHARED_CONFIG_NOT_WRITTEN; the others don't use it.
+void shared_config_warning_raise(shared_config_problem_t problem, const char *hash, const char *detail, time_t now);
 
 /// Take the hash the manager advertises: warn again if it is the remembered one and the interval has
 /// passed. Another hash doesn't forget it: two nodes of a cluster can advertise different ones in turn.

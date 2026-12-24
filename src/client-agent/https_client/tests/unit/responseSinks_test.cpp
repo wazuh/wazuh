@@ -120,6 +120,20 @@ TEST_F(FileSinkTest, RefusesThePieceThatWouldCrossTheCapAndKeepsWhatCameBefore)
     EXPECT_EQ("abcde", contents());
 }
 
+TEST_F(FileSinkTest, KeepsTheReasonOfAFailedWriteButNotOfACap)
+{
+    FileSink capped {m_file, 0, 1};
+    EXPECT_EQ(0u, writeFile(capped, "ab"));
+    EXPECT_EQ(0, capped.writeError);
+
+    closeFile();
+    m_file = std::fopen(m_path.c_str(), "rb"); // Not open for writing, so the write fails.
+    ASSERT_NE(nullptr, m_file);
+    FileSink broken {m_file, 0, 0};
+    EXPECT_EQ(0u, writeFile(broken, "ab"));
+    EXPECT_NE(0, broken.writeError);
+}
+
 TEST_F(FileSinkTest, ZeroMeansUnlimited)
 {
     FileSink sink {m_file, 0, 0};

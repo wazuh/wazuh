@@ -19,6 +19,7 @@
 static struct {
     shared_config_problem_t problem;
     os_sha256 hash; ///< Empty when there is nothing to report.
+    char detail[OS_SIZE_1024];
     time_t warned_at;
 } pending;
 
@@ -45,6 +46,12 @@ static void warn_timed_out(const char *effect)
           pending.hash, timeout_ms, effect);
 }
 
+static void warn_not_written(const char *effect)
+{
+    mwarn("The shared configuration the manager provides (hash=%s) could not be written to a temporary "
+          "file (%s); %s and the download will be tried again.", pending.hash, pending.detail, effect);
+}
+
 static void warn_pending(time_t now)
 {
     const char *effect = startup_gate_is_ready() ? "the agent keeps its current configuration"
@@ -60,6 +67,9 @@ static void warn_pending(time_t now)
         case SHARED_CONFIG_TIMED_OUT:
             warn_timed_out(effect);
             break;
+        case SHARED_CONFIG_NOT_WRITTEN:
+            warn_not_written(effect);
+            break;
     }
 
     pending.warned_at = now;
@@ -68,6 +78,12 @@ static void warn_pending(time_t now)
 static bool is_pending(const char *hash)
 {
     return pending.hash[0] && hash && strcmp(hash, pending.hash) == 0;
+}
+
+/// Whether nothing but the manager's hash is left to repeat the warning.
+static bool stays_until_changed(void)
+{
+    return pending.problem == SHARED_CONFIG_INVALID || pending.problem == SHARED_CONFIG_TOO_LARGE;
 }
 
 static bool interval_elapsed(time_t now)
@@ -82,7 +98,7 @@ void shared_config_warning_reset(uint64_t max_download_bytes, uint32_t download_
     timeout_ms = download_timeout_ms;
 }
 
-void shared_config_warning_raise(shared_config_problem_t problem, const char *hash, time_t now)
+void shared_config_warning_raise(shared_config_problem_t problem, const char *hash, const char *detail, time_t now)
 {
     if (pending.problem == problem && is_pending(hash) && !interval_elapsed(now)) {
         return;
@@ -90,13 +106,14 @@ void shared_config_warning_raise(shared_config_problem_t problem, const char *ha
 
     pending.problem = problem;
     snprintf(pending.hash, sizeof(pending.hash), "%s", hash ? hash : "?");
+    snprintf(pending.detail, sizeof(pending.detail), "%s", detail ? detail : "");
     warn_pending(now);
 }
 
 void shared_config_warning_on_manager_hash(const char *manager_hash, time_t now)
 {
-    // A download that timed out is tried again on its own, and reports itself if it fails.
-    if (is_pending(manager_hash) && pending.problem != SHARED_CONFIG_TIMED_OUT && interval_elapsed(now)) {
+    // The other problems are tried again within minutes, and report themselves if they fail.
+    if (is_pending(manager_hash) && stays_until_changed() && interval_elapsed(now)) {
         warn_pending(now);
     }
 }

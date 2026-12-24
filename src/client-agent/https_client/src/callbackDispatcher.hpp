@@ -53,7 +53,8 @@ class CallbackDispatcher final : public ICallbackSink
         void onTaskFailed(const std::string& taskId, const std::string& taskType,
                           const std::string& reason) override;
         void onConfigDownloadFailed(const std::string& configHash,
-                                    hc_config_download_failure_t failure) override;
+                                    hc_config_download_failure_t failure,
+                                    const std::string& detail) override;
         void onManagerConfigHash(const std::string& configHash) override;
         void onAgentGroups(const std::string& groupsCsv) override;
         void onSyncResponse(const std::string& sessionId, int result, const std::string& body) override;

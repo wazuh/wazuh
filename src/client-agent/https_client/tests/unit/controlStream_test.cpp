@@ -23,6 +23,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -1057,7 +1058,7 @@ namespace
 
 TEST_F(ConfigRetryTest, AnOversizedConfigIsTriedAgainAfterAGrowingWait)
 {
-    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(3);
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TOO_LARGE, "")).Times(3);
 
     EXPECT_EQ(1, downloadsOnNotify("ffff")); // One attempt.
     m_clock.advance(std::chrono::minutes {10} - std::chrono::seconds {1});
@@ -1075,8 +1076,8 @@ TEST_F(ConfigRetryTest, AnOversizedConfigIsTriedAgainAfterAGrowingWait)
 // Two nodes of a cluster that hold different bundles answer the notifies in turn.
 TEST_F(ConfigRetryTest, AnotherHashDoesNotCancelTheWait)
 {
-    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(1);
-    EXPECT_CALL(m_sink, onConfigDownloadFailed("eeee", HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(1);
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TOO_LARGE, "")).Times(1);
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("eeee", HC_CONFIG_DOWNLOAD_TOO_LARGE, "")).Times(1);
 
     EXPECT_EQ(1, downloadsOnNotify("ffff"));
     EXPECT_EQ(0, downloadsOnNotify("abc")); // The local one.
@@ -1090,7 +1091,7 @@ TEST_F(ConfigRetryTest, AGoodConfigMarkedOversizedByAnotherNodeEndsUpApplied)
 {
     const std::string merged = "#default\n!4 agent.conf\ntest";
     const std::string hash = sha256Hex(merged.data(), merged.size());
-    EXPECT_CALL(m_sink, onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(1);
+    EXPECT_CALL(m_sink, onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TOO_LARGE, "")).Times(1);
     EXPECT_CALL(m_sink, onConfigDownloaded(hash, _)).Times(1);
 
     EXPECT_EQ(1, downloadsOnNotify(hash));
@@ -1103,6 +1104,22 @@ TEST_F(ConfigRetryTest, AGoodConfigMarkedOversizedByAnotherNodeEndsUpApplied)
     m_clock.advance(std::chrono::minutes {10});
     EXPECT_EQ(1, downloadsOnNotify(hash));
     EXPECT_EQ(hash, m_configHash.get());
+}
+
+TEST_F(ConfigRetryTest, AConfigThatCannotBeWrittenIsReportedAndTriedAgainAfterAWait)
+{
+    m_download = [](const HttpRequestSpec&)
+    {
+        auto reply = response(TransportStatus::OtherError, 200);
+        reply.fileWriteError = ENOSPC;
+        return reply;
+    };
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_NOT_WRITTEN, ::testing::Ne(""))).Times(2);
+
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    m_clock.advance(std::chrono::seconds {30});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
 }
 
 TEST_F(ConfigRetryTest, AConfigThatCouldNotBeAppliedIsDownloadedAgainAfterAWait)
@@ -1128,7 +1145,7 @@ TEST_F(ConfigRetryTest, AFailedApplyLeavesANewerConfigAlone)
 TEST_F(ConfigRetryTest, ATimedOutConfigIsTriedOnceAndAgainAfterAShortWait)
 {
     m_download = timedOut;
-    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TIMED_OUT)).Times(2);
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TIMED_OUT, "")).Times(2);
 
     EXPECT_EQ(1, downloadsOnNotify("ffff"));
     EXPECT_EQ(0, downloadsOnNotify("ffff"));

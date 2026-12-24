@@ -20,8 +20,9 @@
  * Compared against the manager-reported agent.config_hash on every Notify.
  * Updated optimistically after a verified download is delivered; corrected by
  * the consumer through hc_config_apply_failed() when applying fails, or
- * hc_set_config_hash() when it lands on a different result. Guarded: written from the control thread and from the C
- * ABI (any thread, including inside callbacks).
+ * hc_set_config_hash() when it lands on a different result. Guarded: written
+ * from the control thread and from the C ABI (any thread, including inside
+ * callbacks).
  */
 class ConfigHashState final
 {

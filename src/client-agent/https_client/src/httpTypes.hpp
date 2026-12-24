@@ -261,15 +261,18 @@ struct HttpResponse
     bool contentDecodingFailed {false};
     /// The reply was larger than HttpRequestSpec::maxResponseBytes and the transfer was stopped.
     bool sizeLimitExceeded {false};
+    /// errno of the write to HttpRequestSpec::responseFilePath that stopped the transfer (ENOSPC on
+    /// a full disk), 0 if none did.
+    int fileWriteError {0};
 };
 
-/// Whether this agent gave up on a reply the manager was sending: over the size cap, or still not
-/// complete when the timeout ran out. An error reply is judged by its status instead, and without
+/// Whether this agent gave up on a reply the manager was sending: over the size cap, impossible to
+/// write to its file, or still not complete when the timeout ran out. An error reply is judged by its status instead, and without
 /// a request sent it was the connection that timed out.
 inline bool stoppedByAgent(const HttpResponse& response)
 {
     const bool timedOut = response.status == TransportStatus::Timeout && response.requestSent;
-    return response.httpCode < 300 && (response.sizeLimitExceeded || timedOut);
+    return response.httpCode < 300 && (response.sizeLimitExceeded || response.fileWriteError != 0 || timedOut);
 }
 
 /// Name of a TransportStatus, for the printer below and for logs, on the same reasoning as

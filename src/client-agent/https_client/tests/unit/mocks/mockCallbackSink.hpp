@@ -34,7 +34,8 @@ class MockCallbackSink : public ICallbackSink
                     (const std::string& taskId, const std::string& taskType, const std::string& reason),
                     (override));
         MOCK_METHOD(void, onConfigDownloadFailed,
-                    (const std::string& configHash, hc_config_download_failure_t failure), (override));
+                    (const std::string& configHash, hc_config_download_failure_t failure, const std::string& detail),
+                    (override));
         MOCK_METHOD(void, onManagerConfigHash, (const std::string& configHash), (override));
         MOCK_METHOD(void, onAgentGroups, (const std::string& groupsCsv), (override));
         MOCK_METHOD(void, onSyncResponse,

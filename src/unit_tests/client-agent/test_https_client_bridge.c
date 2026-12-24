@@ -2254,7 +2254,27 @@ static void expect_timed_out_config_warning(const char *hash, bool gate_open)
 static void fail_download(const char *hash, int failure, time_t now)
 {
     will_return(__wrap_w_get_monotonic_time, now);
-    g_captured_callbacks.on_config_download_failed(hash, failure, g_captured_callbacks.user_data);
+    g_captured_callbacks.on_config_download_failed(hash, failure, "/tmp/hc_sync_1: No space left on device",
+                                                   g_captured_callbacks.user_data);
+}
+
+static void test_config_that_cannot_be_written_warns_with_the_reason(void **state)
+{
+    (void)state;
+    char expected[400];
+    start_client_successfully();
+
+    snprintf(expected, sizeof(expected),
+             "The shared configuration the manager provides (hash=%s) could not be written to a temporary "
+             "file (/tmp/hc_sync_1: No space left on device); the modules stay on hold and the download "
+             "will be tried again.", DOWNLOAD_HASH);
+    will_return(__wrap_startup_gate_is_ready, false);
+    expect_string(__wrap__mwarn, formatted_msg, expected);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_NOT_WRITTEN, 1000);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_NOT_WRITTEN, 1030);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
 }
 
 /* With remote_conf off, so that nothing reloads. */
@@ -3866,6 +3886,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_config_downloaded_invalid_config_on_fresh_agent_empties_shared_dir, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_rollback_failure_discards_merged_file, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_rejected_config_warning_repeats_after_interval, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_config_that_cannot_be_written_warns_with_the_reason, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_oversized_config_warning_repeats_until_applied, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_oversized_config_warning_is_not_restarted_by_another_hash, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_timed_out_config_warning_repeats_only_with_a_new_failure, setup_test, teardown_test),
