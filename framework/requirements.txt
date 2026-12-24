@@ -20,7 +20,6 @@ Cython==0.29.36
 defusedxml==0.6.0
 docker==7.1.0
 docker-pycreds==0.4.0
-docutils==0.15.2
 exceptiongroup==1.2.0
 frozenlist==1.8.0
 google-api-core==2.19.2

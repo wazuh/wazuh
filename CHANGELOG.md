@@ -23,6 +23,10 @@ All notable changes to this project will be documented in this file.
 - Fixed the RBAC filtering of agent queries when the list of allowed or denied agents is very long. ([#42902](https://github.com/wazuh/wazuh/pull/42902))
 - Fixed RBAC policies on numeric resource ids not applying to other spellings of the same id, such as `01` for role 1 or `0005` for agent 005. ([#42950](https://github.com/wazuh/wazuh/pull/42950))
 
+#### Removed
+
+- Removed the unused `docutils` package from the embedded Python. ([#42987](https://github.com/wazuh/wazuh/pull/42987))
+
 ### Agent
 
 #### Fixed
