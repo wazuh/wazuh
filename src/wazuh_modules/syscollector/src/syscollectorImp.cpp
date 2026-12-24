@@ -126,9 +126,9 @@ constexpr auto SYSCOLLECTOR_TABLE_SCAN_BASELINE_METADATA_PREFIX {"scan_baseline:
 // cannot bring them back without an alert each: the scan that follows re-enabling queues only the
 // rows that changed, so a first-scan session sent from that queue would miss the OS or the packages.
 constexpr auto SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY {"vd_lane_rearm"};
-// When the first packages scan that collects every install time completed. Before it, a package
-// install time going from unknown to a date is a value this agent now collects, not a change.
-constexpr auto SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY {"packages_install_time_collected"};
+// The PACKAGES_INSTALL_TIME_VERSION of the last packages scan that ran to the end. While it is lower
+// than this build's, a package install time going from unknown to a date is newly collected, not a change.
+constexpr auto SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY {"packages_install_time_version"};
 // Values of SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY.
 // PENDING: the lane was disabled, and its inventory must be requeued and sent as a first scan. It is
 // kept until that session landed.
@@ -2282,16 +2282,21 @@ void Syscollector::scan()
 
     // Before any task opens a transaction: the dispatch threads read this set while one is open.
     loadTablesWithoutBaseline();
-    int64_t installTimeCollected {0};
-    m_packagesInstallTimeCollected = getMetadataValue(SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY, installTimeCollected)
-                                     && installTimeCollected != 0;
+    // A key never written, or one that cannot be read, counts as version 0.
+    int64_t installTimeVersion {0};
+    getMetadataValue(SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY, installTimeVersion);
+    m_packagesInstallTimeCollected = installTimeVersion >= m_packagesInstallTimeVersion;
 
     // TRY_CATCH_TASK, plus the baseline of the task's tables once it has completed. Recorded only
     // for a task that ran to the end with every row written: one skipped by a stop, cut short by an
     // exception or with rows DBSync could not write may have left its table partly filled, and the
     // rows its next scan inserts are not changes either.
-    const auto runScanTask = [this](void (Syscollector::*task)(), const std::vector<std::string>& tables)
+    // taskRanToEnd: the last task was not stopped and threw nothing, even if some rows failed.
+    bool taskRanToEnd {false};
+    const auto runScanTask = [this, &taskRanToEnd](void (Syscollector::*task)(), const std::vector<std::string>& tables)
     {
+        taskRanToEnd = false;
+
         if (m_stopping.load())
         {
             return false;
@@ -2313,6 +2318,7 @@ void Syscollector::scan()
         {
             (this->*task)();
             m_scanErrors.succeeded(taskKey);
+            taskRanToEnd = true;
         }
         catch (const std::exception& ex)
         {
@@ -2342,10 +2348,12 @@ void Syscollector::scan()
     const bool osScanned = runScanTask(&Syscollector::scanOs, {OS_TABLE});
     runScanTask(&Syscollector::scanNetwork, {NET_IFACE_TABLE, NET_PROTOCOL_TABLE, NET_ADDRESS_TABLE});
     const bool packagesScanned = runScanTask(&Syscollector::scanPackages, {PACKAGES_TABLE});
+    const bool packagesRanToEnd = taskRanToEnd;
 
     // Only between tasks: the dispatch threads read the flag while the packages transaction is open.
-    if (packagesScanned && m_packages && !m_packagesInstallTimeCollected
-            && updateMetadataValue(SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY, Utils::getSecondsFromEpoch()))
+    // A row DBSync could not write does not hold it back, or a persistent one would keep the mute on.
+    if (packagesRanToEnd && m_packages && !m_packagesInstallTimeCollected
+            && updateMetadataValue(SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY, m_packagesInstallTimeVersion))
     {
         m_packagesInstallTimeCollected = true;
     }

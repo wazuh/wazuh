@@ -6515,8 +6515,24 @@ static std::string legacyRowChecksum(const nlohmann::json& row)
 // unchanged, must refresh its state document without a stateless event. So must an install time the
 // older agent did not collect, but only on that first scan: later, a date lost and found again is
 // reported both ways. A real change made while the agent was down must still be reported.
+// Sets the install time version for one test, and restores the build's own when the test ends.
+struct PackagesInstallTimeVersionGuard
+{
+    explicit PackagesInstallTimeVersionGuard(int64_t version)
+    {
+        Syscollector::instance().setPackagesInstallTimeVersion(version);
+    }
+
+    ~PackagesInstallTimeVersionGuard()
+    {
+        Syscollector::instance().setPackagesInstallTimeVersion(Syscollector::PACKAGES_INSTALL_TIME_VERSION);
+    }
+};
+
 TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChangeEvent)
 {
+    // A build that collects install times 5.0.x did not.
+    const PackagesInstallTimeVersionGuard installTimeVersion {1};
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
     EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
 
@@ -6685,7 +6701,7 @@ TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChange
         execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(resizedPackageBefore) + "' WHERE name = 'libc6';");
         execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(untimedPackageBefore) + "' WHERE name = 'tree';");
         // A 5.0.x agent never collected every install time.
-        execSql(db, "DELETE FROM table_metadata WHERE table_name = 'packages_install_time_collected';");
+        execSql(db, "DELETE FROM table_metadata WHERE table_name = 'packages_install_time_version';");
         execSql(db, "UPDATE dbsync_groups SET checksum = 'checksum-computed-by-an-older-agent';");
         sqlite3_close(db);
     }
@@ -6739,6 +6755,180 @@ TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChange
 
     EXPECT_TRUE(packageEvents[1]["data"]["package"]["installed"].is_null());
     EXPECT_EQ(packageEvents[2]["data"]["package"]["installed"], "2024-03-15T08:03:41.000Z");
+}
+
+// A packages scan that runs to the end ends the install time mute even when DBSync could not write
+// one of its rows, or a row failing on every scan would keep later install time changes unreported.
+TEST_F(SyscollectorImpTest, installTimeMuteEndsAfterPackagesScanWithRowError)
+{
+    // Starts as a build that collects no install time beyond 5.0.x.
+    PackagesInstallTimeVersionGuard installTimeVersion {0};
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    const auto untimedPackage = nlohmann::json::parse(
+                                    R"({"architecture":"amd64","category":"utils","name":"tree","priority":"optional","size":104448,"source":"tree","version_":"2.1.1-2ubuntu3","type":"deb","path":" ","installed":" "})");
+    // DBSync cannot bind a text where the table holds a number.
+    const auto unwritablePackage = nlohmann::json::parse(
+                                       R"({"architecture":"amd64","category":"utils","name":"broken","priority":"optional","size":"not-a-number","source":"broken","version_":"1.0","type":"deb","path":" "})");
+    // Switched only while no instance is running.
+    std::string treeInstalled {" "};
+    bool withUnwritableRow {false};
+
+    EXPECT_CALL(*spInfoWrapper, packages(_)).WillRepeatedly(testing::Invoke(
+                                                                [&](std::function<void(nlohmann::json&)> callback)
+    {
+        auto tree = untimedPackage;
+        tree["installed"] = treeInstalled;
+        callback(tree);
+
+        if (withUnwritableRow)
+        {
+            auto broken = unwritablePackage;
+            callback(broken);
+        }
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json::array()));
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, users()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, services()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).Times(0);
+
+    std::mutex eventsMutex;
+    std::vector<nlohmann::json> packageEvents;
+    std::atomic<int> rowErrors {0};
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [](const std::string&, Operation_t, const std::string&, const std::string&, uint64_t) {}
+    };
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&eventsMutex, &packageEvents](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+
+            if (parsed.at("collector") == "dbsync_packages")
+            {
+                std::lock_guard<std::mutex> lock{eventsMutex};
+                packageEvents.push_back(parsed);
+            }
+        }
+    };
+
+    const auto runAgent
+    {
+        [&]()
+        {
+            std::mutex endedMutex;
+            std::condition_variable endedCv;
+            std::set<std::string> ended;
+            std::function<void(const modules_log_level_t, const std::string&)> logCallback
+            {
+                [&endedMutex, &endedCv, &ended, &rowErrors](const modules_log_level_t level, const std::string & log)
+                {
+                    if (LOG_ERROR == level && log.find("not-a-number") != std::string::npos)
+                    {
+                        ++rowErrors;
+                    }
+
+                    if (log == "Ending packages scan" || log == "Ending groups scan")
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock{endedMutex};
+                            ended.insert(log);
+                        }
+                        endedCv.notify_all();
+                    }
+                }
+            };
+
+            std::thread t
+            {
+                [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &logCallback]()
+                {
+                    Syscollector::instance().init(spInfoWrapper,
+                                                  callbackDataDelta,
+                                                  callbackDataPersist,
+                                                  logCallback,
+                                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                                  "",
+                                                  "",
+                                                  3600, true, false, false, false, true, false, false, false, false, true, false, false, false, false);
+
+                    Syscollector::instance().start();
+                }
+            };
+
+            bool bothEnded {false};
+            {
+                std::unique_lock<std::mutex> lock{endedMutex};
+                bothEnded = endedCv.wait_for(lock, std::chrono::seconds(30), [&ended]()
+                {
+                    return ended.size() == 2;
+                });
+            }
+
+            // The scan thread keeps the scan mutex until it waits on the interval, so this stop cannot be missed.
+            if (bothEnded)
+            {
+                Syscollector::instance().lockScanMutex();
+                Syscollector::instance().unlockScanMutex();
+            }
+
+            Syscollector::instance().destroy();
+
+            if (t.joinable())
+            {
+                t.join();
+            }
+
+            // The first destroy() can skip closing the database while a scan holds its mutex.
+            Syscollector::instance().destroy();
+
+            EXPECT_TRUE(bothEnded);
+        }
+    };
+
+    runAgent();
+
+    // That build records no version, so a later build collecting more still mutes its first dates.
+    {
+        sqlite3* db {nullptr};
+        ASSERT_EQ(SQLITE_OK, sqlite3_open_v2(SYSCOLLECTOR_TEST_DB_PATH, &db, SQLITE_OPEN_READONLY, nullptr));
+        const auto versionRows {selectSql(db, "SELECT last_sync_time FROM table_metadata WHERE table_name = 'packages_install_time_version';")};
+        sqlite3_close(db);
+        EXPECT_TRUE(versionRows.empty());
+    }
+
+    // The upgraded agent collects the install time while one row fails on every scan.
+    Syscollector::instance().setPackagesInstallTimeVersion(1);
+    withUnwritableRow = true;
+    treeInstalled = "2024-03-15T08:03:41.000Z";
+    runAgent();
+    EXPECT_GT(rowErrors.load(), 0);
+    EXPECT_TRUE(packageEvents.empty());
+
+    // From then on the install time is tracked: lost in one scan and found again in the next, both
+    // moves are reported.
+    treeInstalled = " ";
+    runAgent();
+    treeInstalled = "2024-03-15T08:03:41.000Z";
+    runAgent();
+    ASSERT_EQ(packageEvents.size(), 2u);
+
+    for (const auto& event : packageEvents)
+    {
+        EXPECT_EQ(event["data"]["package"]["name"], "tree");
+        EXPECT_EQ(event["data"]["event"]["changed_fields"], R"(["package.installed"])"_json);
+    }
 }
 
 // Windows reports interface_mtu as 4294967295 (UINT32_MAX) when the MTU is not available;

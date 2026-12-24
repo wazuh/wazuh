@@ -292,7 +292,7 @@ processVDDataContext() ──────► getDataContextTables() ────
 Generated immediately when changes are detected and written to the agent's local message queue (`queue/sockets/queue`, event type `d`) by the wodle's report callback, rate-limited by `max_eps`:
 
 ```cpp
-if (m_notify && tableHasNotifiableBaseline(table) && !onlyUntrackedFieldsChanged(result, data, table)) {
+if (m_notify && tableHasNotifiableBaseline(table) && !onlyUntrackedFieldsChanged(result, data, table, m_packagesInstallTimeCollected)) {
     // build the stateless event
     m_reportDiffFunction(stateless.dump());
 }
