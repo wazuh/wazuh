@@ -36,6 +36,12 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed the Windows agent reading one byte before empty or blank `windows_registry` entries of the FIM configuration while removing their trailing spaces. ([#42933](https://github.com/wazuh/wazuh/pull/42933))
 
+### Ruleset
+
+#### Fixed
+
+- Fixed the `ufw` decoder requiring the kernel's monotonic timestamp, which journald does not store and current rsyslog does not write, so UFW lines read from the journal or from `/var/log/kern.log` decoded without `action`, `srcip`, `dstip`, `protocol` or ports and reached no firewall rule. ([#41035](https://github.com/wazuh/wazuh/issues/41035))
+
 ## [v4.14.13]
 
 ### Manager
