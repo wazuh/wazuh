@@ -241,7 +241,8 @@ static bool setModificationTime(const std::filesystem::path& path, int64_t secon
 }
 
 // A time set in winter and one set in summer read back exactly whatever season it is now: a reader
-// that applies today's daylight saving offset would be an hour off for one of them.
+// that applies today's daylight saving offset would be an hour off for one of them. It catches that
+// only on Windows with a daylight saving time zone, not under Wine on a UTC CI runner.
 TEST_F(FileSystemWrapperTest, LastWriteTimeIsExactInBothDaylightSavingSeasons)
 {
     std::filesystem::create_directories(m_root / "pkg");
