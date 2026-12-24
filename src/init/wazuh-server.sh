@@ -19,8 +19,8 @@ WAZUH_CONF="${WAZUH_CONF:-wazuh-manager.conf}"
 MCONF="${DIR}/bin/wazuh-manager-conf -H ${DIR} -f ${CONF_DIR}/${WAZUH_CONF}"
 
 # Installation info
-VERSION="v5.0.0"
-REVISION="rc3"
+VERSION="v5.0.1"
+REVISION="rc1"
 TYPE="manager"
 
 ###  Do not modify below here ###
