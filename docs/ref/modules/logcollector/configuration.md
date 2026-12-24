@@ -58,7 +58,7 @@ Defines the format of the log source to determine how logs are read and parsed.
   - `macos` - macOS Unified Logging System
   - `journald` - Linux systemd journal
   - `command` - Output from a command, one event per output line. Empty lines are skipped
-  - `full_command` - Output from a command as a single event, read in one block of up to the maximum event size. It does not keep empty lines: carriage returns are removed and every run of empty lines is dropped. Trailing line breaks of the output are trimmed, and a last line with no trailing newline is kept. Output longer than that block is cut at the end of its last full line, and the rest is not collected
+  - `full_command` - Output from a command as a single event, read in one block of up to 65024 bytes. It does not keep empty lines: carriage returns are removed and every run of empty lines is dropped. Trailing line breaks of the output are trimmed, and a last line with no trailing newline is kept. Output longer than that block is cut at the end of its last full line, or sent truncated when the block holds no full line, and the rest is not collected
   - `audit` - Linux audit logs
   - `nmapg` - NMAP grepable output
   - `mysql_log` - MySQL logs

@@ -49,11 +49,21 @@ void *read_fullcommand(logreader *lf, int *rc, int drop_it) {
         const bool cut = n > max_read;
 
         n = cmd_size + (cut ? max_read : n);
+
+        /* The last line in the block is partial unless the block or the extra byte ends it */
+        const bool partial = cut && str[n - 1] != '\n' && str[n] != '\n' && str[n] != '\r';
         str[n] = '\0';
 
-        /* Output cut by the buffer: drop the partial last line */
-        if (cut && str[n - 1] != '\n' && (p = strrchr(str + cmd_size, '\n')) != NULL) {
-            n = (size_t)(p - str);
+        /* Output cut by the buffer: drop the partial last line, unless nothing else is left */
+        if (partial && (p = strrchr(str + cmd_size, '\n')) != NULL) {
+            size_t end = (size_t)(p - str);
+
+            while (end > cmd_size && (str[end - 1] == '\n' || str[end - 1] == '\r')) {
+                end--;
+            }
+            if (end > cmd_size) {
+                n = end;
+            }
         }
 
         /* Trim trailing \n and \r from the output only; the header's \n stays */

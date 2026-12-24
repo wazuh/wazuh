@@ -120,6 +120,42 @@ void test_read_fullcommand_cut_output_without_newline_keeps_truncated_line(void 
     run_fullcommand("full-cut-long", output, MAX_READ + 1, expected);
 }
 
+void test_read_fullcommand_cut_output_newline_in_extra_byte_keeps_last_line(void **state) {
+    memset(output, 'a', MAX_READ + 1);
+    output[9] = '\n';
+    output[MAX_READ] = '\n';
+    snprintf(expected, sizeof(expected), "wazuh: output: 'full-cut-next':\n%.*s", MAX_READ, output);
+
+    run_fullcommand("full-cut-next", output, MAX_READ + 1, expected);
+}
+
+void test_read_fullcommand_cut_output_crlf_across_boundary_keeps_last_line(void **state) {
+    memset(output, 'a', MAX_READ + 1);
+    output[9] = '\n';
+    output[MAX_READ - 1] = '\r';
+    output[MAX_READ] = '\n';
+    snprintf(expected, sizeof(expected), "wazuh: output: 'full-cut-crlf':\n%.*s", MAX_READ - 1, output);
+
+    run_fullcommand("full-cut-crlf", output, MAX_READ + 1, expected);
+}
+
+void test_read_fullcommand_cut_output_cr_in_extra_byte_keeps_last_line(void **state) {
+    memset(output, 'a', MAX_READ + 1);
+    output[9] = '\n';
+    output[MAX_READ] = '\r';
+    snprintf(expected, sizeof(expected), "wazuh: output: 'full-cut-cr':\n%.*s", MAX_READ, output);
+
+    run_fullcommand("full-cut-cr", output, MAX_READ + 1, expected);
+}
+
+void test_read_fullcommand_cut_output_blank_lines_before_long_line_keeps_truncated_line(void **state) {
+    memset(output, 'a', MAX_READ + 1);
+    memcpy(output, "\r\n\n", 3);
+    snprintf(expected, sizeof(expected), "wazuh: output: 'full-cut-lead':\n%.*s", MAX_READ - 3, output + 3);
+
+    run_fullcommand("full-cut-lead", output, MAX_READ + 1, expected);
+}
+
 void test_read_fullcommand_output_fills_buffer_without_trailing_newline(void **state) {
     memset(output, 'a', MAX_READ);
     memcpy(output + MAX_READ - 4, "\nEND", 4);
@@ -140,6 +176,10 @@ int main(void) {
         cmocka_unit_test_setup(test_read_fullcommand_cut_output_drops_partial_line_and_blank_lines, test_setup),
         cmocka_unit_test_setup(test_read_fullcommand_cut_output_at_line_end_keeps_last_line, test_setup),
         cmocka_unit_test_setup(test_read_fullcommand_cut_output_without_newline_keeps_truncated_line, test_setup),
+        cmocka_unit_test_setup(test_read_fullcommand_cut_output_newline_in_extra_byte_keeps_last_line, test_setup),
+        cmocka_unit_test_setup(test_read_fullcommand_cut_output_crlf_across_boundary_keeps_last_line, test_setup),
+        cmocka_unit_test_setup(test_read_fullcommand_cut_output_cr_in_extra_byte_keeps_last_line, test_setup),
+        cmocka_unit_test_setup(test_read_fullcommand_cut_output_blank_lines_before_long_line_keeps_truncated_line, test_setup),
         cmocka_unit_test_setup(test_read_fullcommand_output_fills_buffer_without_trailing_newline, test_setup),
     };
     return cmocka_run_group_tests(tests, group_setup, group_teardown);
