@@ -292,7 +292,7 @@ processVDDataContext() ──────► getDataContextTables() ────
 Generated immediately when changes are detected and written to the agent's local message queue (`queue/sockets/queue`, event type `d`) by the wodle's report callback, rate-limited by `max_eps`:
 
 ```cpp
-if (m_notify && !onlyVolatileFieldsChanged(result, data, table)) {
+if (m_notify && tableHasNotifiableBaseline(table) && !onlyUntrackedFieldsChanged(result, data, table, m_packagesInstallTimeCollected)) {
     // build the stateless event
     m_reportDiffFunction(stateless.dump());
 }
@@ -301,7 +301,9 @@ if (m_notify && !onlyVolatileFieldsChanged(result, data, table)) {
 **Characteristics:**
 - Sent immediately when changes detected
 - Not sent for the first scan of an agent when `notify_first_scan` is `no`
-- Not sent when only volatile counters changed (memory free/used, process `utime`/`stime`, interface traffic counters)
+- Not sent when only volatile counters changed (memory free/used, process `utime`/`stime`, interface traffic counters, package `size`)
+- Not sent when only the row checksum changed, as after an upgrade that computes it differently; the stateful document is still refreshed
+- Not sent, on the first packages scan after an upgrade from an agent that did not collect them, when only a package install time changed from unknown to a date
 - Not subject to document limits
 - Contain essential inventory change information
 - No persistence or retry mechanism
@@ -485,7 +487,7 @@ The `processEvent()` function handles the database response:
 1. **Receives database comparison result** from DBSync
 2. **Determines change type** (create, modify, delete) based on database state
 3. **Generates both event types**:
-   - Stateless event for immediate alerts (unless `notify_first_scan` or the volatile-counter rule suppresses it)
+   - Stateless event for immediate alerts (unless `notify_first_scan` suppresses it, or only volatile counters, the row checksum or, after an upgrade, a newly collected install time changed)
    - Stateful event for synchronization (validated against the index schema and the document limit first)
 4. **Persists stateful event** to the sync protocol that carries its index
 

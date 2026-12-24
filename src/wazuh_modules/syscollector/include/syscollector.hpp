@@ -119,6 +119,16 @@ class EXPORTED Syscollector final
         bool notifyDisableCollectorsDataClean();
         void deleteDisableCollectorsData();
 
+        /// @brief Which package install times this build collects beyond what 5.0.x did: 0 for none.
+        /// A change that collects more raises it, so its first packages scan mutes the new dates.
+        static constexpr int64_t PACKAGES_INSTALL_TIME_VERSION {0};
+
+        /// @brief Tests only: overrides PACKAGES_INSTALL_TIME_VERSION. Set while no instance runs.
+        void setPackagesInstallTimeVersion(int64_t version)
+        {
+            m_packagesInstallTimeVersion = version;
+        }
+
         // Mutex access for external synchronization (e.g., from wm_sync_module)
         void lockScanMutex();
         void unlockScanMutex();
@@ -612,6 +622,10 @@ class EXPORTED Syscollector final
         /// open, which is why it is never modified while one is: each task's transaction is
         /// destroyed, and its dispatch drained, before the task returns.
         std::set<std::string>                                                    m_tablesWithoutBaseline;
+        /// @brief Whether a packages scan of this install time version has completed, loaded at the
+        /// start of each scan and set only between scan tasks, like m_tablesWithoutBaseline.
+        bool                                                                     m_packagesInstallTimeCollected {false};
+        int64_t                                                                  m_packagesInstallTimeVersion {PACKAGES_INSTALL_TIME_VERSION};
         /// @brief Set once a scan completes in this run with the VD lane enabled: the re-arm waits
         /// for it, so the first-scan session it sends carries the inventory that scan rebuilt.
         std::atomic<bool>                                                        m_vdLaneScanCompleted {false};
