@@ -13,4 +13,6 @@
 
 void __wrap_audit_parse(char *buffer);
 
+void __wrap_clean_regex();
+
 #endif // AUDIT_PARSE_WRAPPERS

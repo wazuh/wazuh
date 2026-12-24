@@ -2117,6 +2117,8 @@ void test_audit_parse_thread(void **state) {
     expect_value(__wrap_atomic_int_get, atomic, &audit_parse_thread_active);
     will_return(__wrap_atomic_int_get, 0);
 
+    expect_function_call(__wrap_clean_regex);
+
     audit_parse_thread();
 }
 
