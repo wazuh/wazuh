@@ -53,9 +53,21 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
  * @param auth Office365 authentication node
  * @param max_size Max response size allowed
  * @param error_msg Error message to complete in case of failure
+ * @param expiration Time when the token expires, or 0 if the response has no valid expires_in
  * @return access_token if no error, NULL otherwise
  */
-STATIC char* wm_office365_get_access_token(wm_office365_auth* auth, size_t max_size, char **error_msg);
+STATIC char* wm_office365_get_access_token(wm_office365_auth* auth, size_t max_size, char **error_msg, time_t *expiration);
+
+/**
+ * @brief Get a new access token when the current one expires within WM_OFFICE365_DEFAULT_CURL_REQUEST_TIMEOUT seconds
+ * @param auth Office365 authentication node
+ * @param max_size Max response size allowed
+ * @param access_token Current access token, replaced by the new one
+ * @param expiration Expiration of the current access token. A token without expiration is kept
+ * @param error_msg Error message to complete in case of failure
+ * @return OS_SUCCESS if the access token can be used, OS_INVALID if a new one was needed and could not be obtained
+ */
+STATIC int wm_office365_renew_access_token(wm_office365_auth* auth, size_t max_size, char **access_token, time_t *expiration, char **error_msg);
 
 /**
  * @brief Start/stop a subscription through Office365 API
@@ -66,9 +78,10 @@ STATIC char* wm_office365_get_access_token(wm_office365_auth* auth, size_t max_s
  * @param start Whether to start/end a subscription
  * @param max_size Max response size allowed
  * @param error_msg Error message to complete in case of failure
+ * @param token_expiration Expiration of the token, set to the current time if the API rejects it (401). Can be NULL
  * @return 0 if no error, -1 otherwise
  */
-STATIC int wm_office365_manage_subscription(wm_office365_subscription* subscription, const char* management_fqdn, const char* client_id, const char* token, int start, size_t max_size, char **error_msg);
+STATIC int wm_office365_manage_subscription(wm_office365_subscription* subscription, const char* management_fqdn, const char* client_id, const char* token, int start, size_t max_size, char **error_msg, time_t *token_expiration);
 
 /**
  * @brief Get a content blob through Office365 API
@@ -78,9 +91,10 @@ STATIC int wm_office365_manage_subscription(wm_office365_subscription* subscript
  * @param max_size Max response size allowed
  * @param buffer_size_reached Flag to set if max response size error happens
  * @param error_msg Error message to complete in case of failure
+ * @param token_expiration Expiration of the token, set to the current time if the API rejects it (401). Can be NULL
  * @return JSON content blob if no error, NULL otherwise
  */
-STATIC cJSON* wm_office365_get_content_blobs(const char* url, const char* token, char** next_page, size_t max_size, bool* buffer_size_reached, char **error_msg);
+STATIC cJSON* wm_office365_get_content_blobs(const char* url, const char* token, char** next_page, size_t max_size, bool* buffer_size_reached, char **error_msg, time_t *token_expiration);
 
 /**
  * @brief Get logs from content blob through Office365 API
@@ -89,9 +103,10 @@ STATIC cJSON* wm_office365_get_content_blobs(const char* url, const char* token,
  * @param max_size Max response size allowed
  * @param buffer_size_reached Flag to set if max response size error happens
  * @param error_msg Error message to complete in case of failure
+ * @param token_expiration Expiration of the token, set to the current time if the API rejects it (401). Can be NULL
  * @return JSON logs if no error, NULL otherwise
  */
-STATIC cJSON* wm_office365_get_logs_from_blob(const char* url, const char* token, size_t max_size, bool* buffer_size_reached, char **error_msg);
+STATIC cJSON* wm_office365_get_logs_from_blob(const char* url, const char* token, size_t max_size, bool* buffer_size_reached, char **error_msg, time_t *token_expiration);
 
 /**
  * @brief Get tenant and subscription node from office365 failure list
@@ -296,6 +311,7 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
     char url[OS_SIZE_8192];
     char tenant_state_name[OS_SIZE_1024];
     char *access_token = NULL;
+    time_t token_expiration = 0;
     char *next_page = NULL;
     char *payload = NULL;
     char *error_msg = NULL;
@@ -321,7 +337,7 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
 
         // Get access token
         if (!initial_scan || !office365_config->only_future_events) {
-            if (access_token = wm_office365_get_access_token(current_auth, office365_config->curl_max_size, &error_msg), !access_token) {
+            if (access_token = wm_office365_get_access_token(current_auth, office365_config->curl_max_size, &error_msg, &token_expiration), !access_token) {
                 wm_office365_scan_failure_action(&office365_config->fails, current_auth->tenant_id, NULL, error_msg, office365_config->queue_fd);
                 current_auth = next_auth;
                 os_free(error_msg);
@@ -373,7 +389,8 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
             }
 
             // Start subscription
-            if (wm_office365_manage_subscription(current_subscription, current_auth->management_fqdn, current_auth->client_id, access_token, 1, office365_config->curl_max_size, &error_msg)) {
+            if (wm_office365_renew_access_token(current_auth, office365_config->curl_max_size, &access_token, &token_expiration, &error_msg)
+                || wm_office365_manage_subscription(current_subscription, current_auth->management_fqdn, current_auth->client_id, access_token, 1, office365_config->curl_max_size, &error_msg, &token_expiration)) {
                 wm_office365_scan_failure_action(&office365_config->fails, current_auth->tenant_id,
                     current_subscription->subscription_name, error_msg, office365_config->queue_fd);
                 current_subscription = next_subscription;
@@ -400,8 +417,8 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
                 gmtime_r(&start_time, &tm_aux);
                 strftime(start_time_str, sizeof(start_time_str), "%Y-%m-%dT%H:%M:%SZ", &tm_aux);
 
-                if ((end_time - start_time) > DAY_SEC) {
-                    end_time = start_time + DAY_SEC;
+                if ((end_time - start_time) > WM_OFFICE365_SCAN_WINDOW) {
+                    end_time = start_time + WM_OFFICE365_SCAN_WINDOW;
                 }
 
                 memset(end_time_str, '\0', 80);
@@ -419,7 +436,10 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
                     cJSON *blobs_array = NULL;
                     bool buffer_size_reached = false;
 
-                    if (blobs_array = wm_office365_get_content_blobs(url, access_token, &next_page, office365_config->curl_max_size, &buffer_size_reached, &error_msg), blobs_array) {
+                    if (wm_office365_renew_access_token(current_auth, office365_config->curl_max_size, &access_token, &token_expiration, &error_msg)) {
+                        scan_finished = 1;
+                        fail = 1;
+                    } else if (blobs_array = wm_office365_get_content_blobs(url, access_token, &next_page, office365_config->curl_max_size, &buffer_size_reached, &error_msg, &token_expiration), blobs_array) {
                         int size_blobs = cJSON_GetArraySize(blobs_array);
 
                         for (int i = 0; !scan_finished && (i < size_blobs); i++) {
@@ -433,7 +453,10 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
                             } else if (content && (content->type == cJSON_String)) {
                                 cJSON *logs_array = NULL;
 
-                                if (logs_array = wm_office365_get_logs_from_blob(content->valuestring, access_token, office365_config->curl_max_size, &buffer_size_reached, &error_msg), logs_array) {
+                                if (wm_office365_renew_access_token(current_auth, office365_config->curl_max_size, &access_token, &token_expiration, &error_msg)) {
+                                    scan_finished = 1;
+                                    fail = 1;
+                                } else if (logs_array = wm_office365_get_logs_from_blob(content->valuestring, access_token, office365_config->curl_max_size, &buffer_size_reached, &error_msg, &token_expiration), logs_array) {
                                     int size_logs = cJSON_GetArraySize(logs_array);
 
                                     for (int i = 0 ; i < size_logs ; i++) {
@@ -495,6 +518,9 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
                     }
                 }
 
+                // A window can stop before its last page: a later list without blobs must not follow that page
+                os_free(next_page);
+
                 if (fail) {
                     wm_office365_scan_failure_action(&office365_config->fails, current_auth->tenant_id,
                         current_subscription->subscription_name, error_msg, office365_config->queue_fd);
@@ -526,16 +552,19 @@ STATIC void wm_office365_execute_scan(wm_office365* office365_config, int initia
         current_auth = next_auth;
 
         os_free(access_token);
+        token_expiration = 0;
     }
 }
 
-STATIC char* wm_office365_get_access_token(wm_office365_auth* auth, size_t max_size, char **error_msg) {
+STATIC char* wm_office365_get_access_token(wm_office365_auth* auth, size_t max_size, char **error_msg, time_t *expiration) {
     char **headers = NULL;
     char url[OS_SIZE_8192];
     char auth_payload[OS_SIZE_8192];
     char auth_secret[OS_SIZE_1024];
     char *access_token = NULL;
     curl_response *response;
+
+    *expiration = 0;
 
     memset(auth_secret, '\0', OS_SIZE_1024);
     if (auth->client_secret) {
@@ -581,7 +610,16 @@ STATIC char* wm_office365_get_access_token(wm_office365_auth* auth, size_t max_s
             cJSON *access_token_json = cJSON_GetObjectItem(response_json, "access_token");
 
             if ((response->status_code == 200) && access_token_json && (access_token_json->type == cJSON_String)) {
+                cJSON *expires_in_json = cJSON_GetObjectItem(response_json, "expires_in");
+
                 os_strdup(access_token_json->valuestring, access_token);
+
+                // Validity in seconds from when the token was issued
+                // Out of range values are ignored, as a missing one, so the cast and the sum cannot overflow
+                if (expires_in_json && (expires_in_json->type == cJSON_Number)
+                    && (expires_in_json->valuedouble > 0) && (expires_in_json->valuedouble <= WEEK_SEC)) {
+                    *expiration = time(NULL) + (time_t)expires_in_json->valuedouble;
+                }
             } else {
                 os_strdup(response->body, *error_msg);
                 mtdebug1(WM_OFFICE365_LOGTAG, "Error while getting access token: '%s'", response->body);
@@ -600,7 +638,28 @@ STATIC char* wm_office365_get_access_token(wm_office365_auth* auth, size_t max_s
     return access_token;
 }
 
-STATIC int wm_office365_manage_subscription(wm_office365_subscription* subscription, const char* management_fqdn, const char* client_id, const char* token, int start, size_t max_size, char **error_msg) {
+STATIC int wm_office365_renew_access_token(wm_office365_auth* auth, size_t max_size, char **access_token, time_t *expiration, char **error_msg) {
+    char *new_token = NULL;
+    time_t new_expiration = 0;
+
+    if (!*expiration || (time(NULL) < (*expiration - WM_OFFICE365_DEFAULT_CURL_REQUEST_TIMEOUT))) {
+        return OS_SUCCESS;
+    }
+
+    if (new_token = wm_office365_get_access_token(auth, max_size, error_msg, &new_expiration), !new_token) {
+        return OS_INVALID;
+    }
+
+    os_free(*access_token);
+    *access_token = new_token;
+    *expiration = new_expiration;
+
+    mtdebug1(WM_OFFICE365_LOGTAG, "Access token renewed for tenant '%s'.", auth->tenant_id);
+
+    return OS_SUCCESS;
+}
+
+STATIC int wm_office365_manage_subscription(wm_office365_subscription* subscription, const char* management_fqdn, const char* client_id, const char* token, int start, size_t max_size, char **error_msg, time_t *token_expiration) {
     char **headers = NULL;
     char url[OS_SIZE_8192];
     curl_response *response;
@@ -631,6 +690,11 @@ STATIC int wm_office365_manage_subscription(wm_office365_subscription* subscript
     if (response) {
         cJSON *response_json = NULL;
 
+        // A rejected token is renewed before the next request
+        if ((response->status_code == 401) && token_expiration) {
+            *token_expiration = time(NULL);
+        }
+
         if (response->max_size_reached) {
             mtdebug1(WM_OFFICE365_LOGTAG, "Libcurl error, reached maximum response size.");
         } else if (response_json = cJSON_Parse(response->body), response_json) {
@@ -658,7 +722,7 @@ STATIC int wm_office365_manage_subscription(wm_office365_subscription* subscript
     return ret_value;
 }
 
-STATIC cJSON* wm_office365_get_content_blobs(const char* url, const char* token, char** next_page, size_t max_size, bool* buffer_size_reached, char **error_msg) {
+STATIC cJSON* wm_office365_get_content_blobs(const char* url, const char* token, char** next_page, size_t max_size, bool* buffer_size_reached, char **error_msg, time_t *token_expiration) {
     char **headers = NULL;
     curl_response *response;
     cJSON *blobs_array = NULL;
@@ -680,6 +744,11 @@ STATIC cJSON* wm_office365_get_content_blobs(const char* url, const char* token,
 
     if (response) {
         cJSON *response_json = NULL;
+
+        // A rejected token is renewed before the next request
+        if ((response->status_code == 401) && token_expiration) {
+            *token_expiration = time(NULL);
+        }
 
         if (response->max_size_reached) {
             *buffer_size_reached = true;
@@ -715,7 +784,7 @@ STATIC cJSON* wm_office365_get_content_blobs(const char* url, const char* token,
     return blobs_array;
 }
 
-STATIC cJSON* wm_office365_get_logs_from_blob(const char* url, const char* token, size_t max_size, bool* buffer_size_reached, char **error_msg) {
+STATIC cJSON* wm_office365_get_logs_from_blob(const char* url, const char* token, size_t max_size, bool* buffer_size_reached, char **error_msg, time_t *token_expiration) {
     char **headers = NULL;
     curl_response *response;
     cJSON *logs_array = NULL;
@@ -737,6 +806,11 @@ STATIC cJSON* wm_office365_get_logs_from_blob(const char* url, const char* token
 
     if (response) {
         cJSON *response_json = NULL;
+
+        // A rejected token is renewed before the next request
+        if ((response->status_code == 401) && token_expiration) {
+            *token_expiration = time(NULL);
+        }
 
         if (response->max_size_reached) {
             *buffer_size_reached = true;

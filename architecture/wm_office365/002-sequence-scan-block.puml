@@ -39,7 +39,7 @@ loop for every tenant
         deactivate wm_office365
 
         loop scan_time 
-            rnote over wm_office365, wm_office365: The scan interval can be a maximum of 24 hours \nbut the user can configure a longer interval.\nSuccessive scans are performed
+            rnote over wm_office365, wm_office365: Each window can cover a maximum of 1 hour of content \nbut the user can configure a longer interval.\nSuccessive windows are requested and the bookmark\nis saved after each one
             loop !scan_finished
                 wm_office365 -> wm_office365 ++ #red: Get content blobs
                 wm_office365 -> url ++ #red: Execute content blobs request
