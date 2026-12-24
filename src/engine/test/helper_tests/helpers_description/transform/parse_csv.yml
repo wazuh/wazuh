@@ -12,11 +12,16 @@ metadata:
     - The number of values must be exactly the number of output names; otherwise nothing is stored.
     - Every value is stored as a string, without type inference; an empty value becomes null.
     - Each output name is a path relative to the target: a name with `.` or `/` creates nested objects.
+      Output names are JSON Pointer tokens: `~0` and `~1` are the only valid escapes after `~`.
     - The resulting object replaces the target field.
+    - When the target is an `object` schema field, what the parser would write is validated against the field
+      first: a member the field does not declare, or a member value that is not valid for its type, fails the
+      operation and leaves the event unchanged.
 
     Build errors:
     - `input` is not a reference, or references a schema field that is not a string.
     - Fewer than 2 or more than 149 output names, or an output name that is not a literal string.
+    - An output name with a `~` not followed by `0` or `1`.
     - The target field is a schema field that is not an object.
 
     Notes:
@@ -26,6 +31,7 @@ metadata:
     - The input field does not exist or is not a string.
     - The number of values differs from the number of output names.
     - The quoting is not balanced.
+    - The target is an `object` schema field and the value to write does not fit it.
 
 helper_type: transform
 

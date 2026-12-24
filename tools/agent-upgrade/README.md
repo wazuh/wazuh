@@ -184,7 +184,10 @@ v4.14.1 ba45f0fe9ca4b3c3b4c3b42b4a2e647f3e2df4a3
 
 In the same way, the root CA certificate must be installed in the agent prior to run an upgrade.
 
-Run this command from the manager:
+The manager fetches WPKs only from the repository its configuration names, so point every manager
+node at yours first (`<task-manager><wpk_repository>example.com/repo/</wpk_repository>` in
+`/etc/wazuh-manager/wazuh-manager.conf`, then restart the manager). Then run this command from the
+manager:
 
 ```
 /var/wazuh-manager/bin/agent_upgrade -a 001 -r example.com/repo/
@@ -192,9 +195,7 @@ Run this command from the manager:
 
 - `-a`/`--agents 001` specifies the agent to upgrade.
 - `-r`/`--repository example.com/repo/` names the WPK repository, as host and path; `https://` is
-  prepended unless the value already names a scheme (`http://` with `--http`). If omitted,
-  `task-manager.wpk_repository` is used, or else `packages.wazuh.com/<major>.x/wpk/` for the target
-  version. The manager accepts only that same repository here: to use your own, set
-  `task-manager.wpk_repository` in the manager's configuration, an upgrade naming another one is
-  refused.
+  prepended unless the value already names a scheme. If omitted, `task-manager.wpk_repository` is
+  used, or else `packages.wazuh.com/production/<major>.x/wpk/` for the target version
+  (`packages.wazuh.com/4.x/wpk/` for 4.x). Any other repository is refused.
 - The target version defaults to the manager's own version; choose another with `-v`.

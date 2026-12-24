@@ -66,7 +66,7 @@ pressure.
 | Block | Meaning |
 |---|---|
 | `name`, `description` | Free text; `name` is echoed by `--validate` and recorded as `meta.scenario_name` |
-| `mode` | `uds` or `agent` (required: anything else is refused). **MAY** be omitted from the file only when `--mode` supplies it per run, which is how the relay overhead is measured on one file. `engine`, `scan_vd`, `cacerts` and `enroll_https` steps are `agent`-mode only, `delete_agent` `uds`-mode only |
+| `mode` | `uds` or `agent` (required: anything else is refused). **MAY** be omitted from the file only when `--mode` supplies it per run, which is how the relay overhead is measured on one file. `engine` lanes run in both modes: agent mode posts to remoted's `POST /stateless`, uds mode straight to the engine's `POST /events/enriched` (see [13](13-engine-event-streams.md)). `scan_vd`, `cacerts` and `enroll_https` steps are `agent`-mode only, `delete_agent` `uds`-mode only |
 | `defaults` | Inherited by every lane step unless overridden (below) |
 | `lanes` | A named map of **lane definitions**. A lane is an ordered list of steps one agent walks (see below). Lanes are the reusable unit — many fleets reference the same lane |
 | `fleets` | One or more fleets (none is refused), below |
@@ -99,7 +99,7 @@ pressure.
 |---|---|
 | `name` | Fleet name: the `by_fleet` key and part of each agent's name, `bench-<name>-<NNNN>` (`bench` when empty) |
 | `agents` | Agent count; must be > 0 |
-| `first_id` | Default `0`. Numbers the fleet's agents `first_id + i`: their names, and in `uds` mode their ids. In `agent` mode the manager assigns the ids at enrollment, so it only names them. In `uds` mode it needs to be ≥ 100, which the loader does not check: the id is sent unpadded and the server takes only the canonical spelling (at least three digits), so the sessions of an agent numbered below 100 are answered `400` ([05](05-flatbuffers-messages.md#start)) |
+| `first_id` | Default `0`. Numbers the fleet's agents `first_id + i`: their names, and in `uds` mode their ids. In `agent` mode the manager assigns the ids at enrollment, so it only names them. In `uds` mode the id is zero-padded to at least three digits, the canonical spelling the server takes ([05](05-flatbuffers-messages.md#start)) |
 | `lanes` | The lanes every agent of the fleet runs in parallel; at least one, each a key of `lanes` |
 | `start` | Per-fleet metadata stamped onto the fleet's sessions (and its notifies' `host` block): `architecture`, `osname`, `osplatform`, `ostype`, `osversion`, `agentversion` (also the version an enrollment claims). An unset one falls back to the built-in value of [05](05-flatbuffers-messages.md#start) (`x86_64`, `Ubuntu`, `ubuntu`, `linux`, `22.04`, `5.0.0`), not to `defaults` |
 
@@ -131,7 +131,7 @@ independent.
 | `metadata` / `groups` | `MetadataDelta` / `GroupDelta` | Start-only; the loader requires `indices`. Set `global_version` too: the server needs it for these modes, but the loader does not check it. The `*Check` variants cannot be built from a scenario |
 | `full_resync` | Expands to `cleans` + `delta` | The D19 composition, as two sequential sessions on the same lane (one repetition sends both) |
 | `delete_agent` | `POST /_internal/agents/delete` | `uds` mode only; body `{"agent_id":"<id>"}` |
-| `engine` | An H/E event batch to `POST /stateless` | `agent` mode only; see [13](13-engine-event-streams.md) |
+| `engine` | An H/E event batch: `POST /stateless` (agent mode) or the engine's `POST /events/enriched` (uds mode) | Optional `header` block shapes the H line; `batching: "agent"` (with `batch_size_bytes`, `batch_interval`, `retry_max_attempts`) groups and retries events as the agent does, and `start_jitter` staggers the fleet; see [13](13-engine-event-streams.md) |
 | `scan_vd` | A feed-update re-scan request to `POST /scan/vd` | `agent` mode only; takes ONLY `feed_offset` and the timing fields — no payload; see [14](14-scan-vd.md) |
 | `cacerts` | A body-less `GET /cacerts` (the CA that signs the listener certificate) | `agent` mode only; takes ONLY the timing fields (`repeat_count`, `repeat_delay`, `initial_delay`); see [15](15-cacerts.md) |
 | `enroll_https` | A `POST /enroll` of a FRESH agent name with the `wazuh-enroll+jwt` bearer of an enrollment token | `agent` mode only; takes ONLY the timing fields; the token comes from `--enroll-token-file` / `WAZUH_ENROLLMENT_TOKEN`, never from the scenario; see [16](16-enroll-https.md) |

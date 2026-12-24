@@ -10,6 +10,7 @@
 
 #include "mockFsProbe.hpp"
 #include "moduleConfig.hpp"
+#include "moduleLogCapture.hpp"
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -54,6 +55,7 @@ TEST(ModuleConfigTest, DefaultsAppliedOnZeroFields)
     EXPECT_EQ(5u, typed.statefulMaxAttempts);
     EXPECT_EQ(2u, typed.downloadMaxAttempts);
     EXPECT_EQ(2u, typed.producerPauseThreshold);
+    EXPECT_EQ(300u, typed.configDeferMaxS);
     EXPECT_FALSE(typed.statsEnabled);
     EXPECT_EQ(60u, typed.statsIntervalS);
     EXPECT_FALSE(typed.configReportEnabled);
@@ -83,6 +85,7 @@ TEST(ModuleConfigTest, ExplicitValuesAreKept)
     config.stateful_max_attempts = 3;
     config.download_max_attempts = 1;
     config.producer_pause_threshold = 5;
+    config.config_defer_max_s = 60;
     const auto typed = ModuleConfig::fromC(config);
     EXPECT_EQ(27840, typed.serverPort);
     EXPECT_EQ(2048u, typed.batchSizeBytes);
@@ -97,6 +100,7 @@ TEST(ModuleConfigTest, ExplicitValuesAreKept)
     EXPECT_EQ(3u, typed.statefulMaxAttempts);
     EXPECT_EQ(1u, typed.downloadMaxAttempts);
     EXPECT_EQ(5u, typed.producerPauseThreshold);
+    EXPECT_EQ(60u, typed.configDeferMaxS);
 }
 
 TEST(ModuleConfigTest, UnterminatedFixedFieldIsBounded)
@@ -339,6 +343,40 @@ TEST(ModuleConfigTest, ClientCertFilesMustBeReadable)
     std::strncpy(config.client_key, "/etc/agent.key", sizeof(config.client_key) - 1);
     EXPECT_CALL(fsProbe, isReadableFile("/etc/agent.pem")).WillOnce(Return(false));
     EXPECT_FALSE(ModuleConfig::fromC(config).validate(fsProbe, TEST_LOG));
+}
+
+// The rejection names which of the two files is missing, and where it was looked for.
+TEST(ModuleConfigTest, UnreadableClientCertOrKeyIsNamedWithItsPath)
+{
+    captureTheModuleLog();
+
+    {
+        MockFsProbe fsProbe;
+        auto config = minimalConfig();
+        std::strncpy(config.client_cert, "/etc/agent.pem", sizeof(config.client_cert) - 1);
+        std::strncpy(config.client_key, "/etc/agent.key", sizeof(config.client_key) - 1);
+        EXPECT_CALL(fsProbe, isReadableFile("/etc/agent.pem")).WillOnce(Return(false));
+        EXPECT_FALSE(ModuleConfig::fromC(config).validate(fsProbe, TEST_LOG));
+    }
+
+    {
+        MockFsProbe fsProbe;
+        auto config = minimalConfig();
+        std::strncpy(config.client_cert, "/etc/agent.pem", sizeof(config.client_cert) - 1);
+        std::strncpy(config.client_key, "/etc/agent.key", sizeof(config.client_key) - 1);
+        EXPECT_CALL(fsProbe, isReadableFile("/etc/agent.pem")).WillOnce(Return(true));
+        EXPECT_CALL(fsProbe, isReadableFile("/etc/agent.key")).WillOnce(Return(false));
+        EXPECT_FALSE(ModuleConfig::fromC(config).validate(fsProbe, TEST_LOG));
+    }
+
+    const auto cert = loggedAt(ERROR_LEVEL, "client certificate");
+    const auto key = loggedAt(ERROR_LEVEL, "client key");
+    stopCapturingTheModuleLog();
+
+    ASSERT_EQ(cert.size(), 1U);
+    EXPECT_EQ(cert[0], "Config rejected: the client certificate '/etc/agent.pem' is missing or not readable.");
+    ASSERT_EQ(key.size(), 1U);
+    EXPECT_EQ(key[0], "Config rejected: the client key '/etc/agent.key' is missing or not readable.");
 }
 
 TEST(ModuleConfigTest, ClientCertValidWhenBothReadable)

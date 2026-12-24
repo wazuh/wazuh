@@ -17,7 +17,7 @@ Each step writes `result-*.txt` and a `*.log` into `src/`, and the report is gen
 
 The run works on the checkout itself, mounted into the container: it deletes `src/external/*` and
 cleans the main build tree (src/build) before the manager build and again before the Windows one, and each
-`build.py -r` runs `make clean` first, so any build tree you had is gone afterwards.
+`build.py -r` runs `make clean` first, so any build tree you had is gone afterwards; what is left is a `TARGET=winagent TEST=1` tree, whose flags stay cached for the next build (`make clean-internals` clears them).
 
 This is a local convenience, not a reproduction of CI: the CMocka suites run in CI in
 [5_testunit_linux-win.yml](../../../.github/workflows/5_testunit_linux-win.yml), described in

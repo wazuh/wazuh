@@ -227,7 +227,7 @@ TEST_F(AgentInfoDBSyncIntegrationTest, LoadSyncFlagsCallbackWithData)
 // Durable /control task_id dedup guard, backed by the `tasks` table in this same
 // DBSync-managed agent_info.db. See AgentInfoImpl::checkAndRecordTask/cleanupExpiredTasks.
 
-TEST_F(AgentInfoDBSyncIntegrationTest, CheckAndRecordTaskNewTaskInsertsAndReturnsTrue)
+TEST_F(AgentInfoDBSyncIntegrationTest, CheckAndRecordTaskNewTaskInsertsAndReturnsRecorded)
 {
     m_agentInfo = std::make_shared<AgentInfoImpl>(":memory:", nullptr, m_logFunc, m_queryModuleFunc, m_mockDBSync);
 
@@ -248,10 +248,10 @@ TEST_F(AgentInfoDBSyncIntegrationTest, CheckAndRecordTaskNewTaskInsertsAndReturn
         EXPECT_TRUE(jsInsert.at("data")[0].contains("recorded_at"));
     }));
 
-    EXPECT_TRUE(m_agentInfo->checkAndRecordTask("task-abc"));
+    EXPECT_EQ(TaskRecordResult::Recorded, m_agentInfo->checkAndRecordTask("task-abc"));
 }
 
-TEST_F(AgentInfoDBSyncIntegrationTest, CheckAndRecordTaskDuplicateReturnsFalseWithoutInserting)
+TEST_F(AgentInfoDBSyncIntegrationTest, CheckAndRecordTaskDuplicateReturnsDuplicateWithoutInserting)
 {
     m_agentInfo = std::make_shared<AgentInfoImpl>(":memory:", nullptr, m_logFunc, m_queryModuleFunc, m_mockDBSync);
 
@@ -266,19 +266,19 @@ TEST_F(AgentInfoDBSyncIntegrationTest, CheckAndRecordTaskDuplicateReturnsFalseWi
     EXPECT_CALL(*m_mockDBSync, insertData(::testing::_)).Times(0);
 
     m_logOutput.clear();
-    EXPECT_FALSE(m_agentInfo->checkAndRecordTask("task-abc"));
+    EXPECT_EQ(TaskRecordResult::Duplicate, m_agentInfo->checkAndRecordTask("task-abc"));
     EXPECT_THAT(m_logOutput, ::testing::HasSubstr("already recorded"));
 }
 
 // A checkAndRecordTask() call landing after DBSync is dropped logs at WARNING when
 // unexpected, and at DEBUG once a shutdown is in progress (verified in the next test).
-TEST_F(AgentInfoDBSyncIntegrationTest, CheckAndRecordTaskFailsClosedWithoutDBSync)
+TEST_F(AgentInfoDBSyncIntegrationTest, CheckAndRecordTaskReportsUnavailableWithoutDBSync)
 {
     m_agentInfo = std::make_shared<AgentInfoImpl>(":memory:", nullptr, m_logFunc, m_queryModuleFunc, m_mockDBSync);
     m_agentInfo->releaseResources(); // Drops the DBSync connection, no shutdown signaled.
 
     m_logMessages.clear();
-    EXPECT_FALSE(m_agentInfo->checkAndRecordTask("task-abc"));
+    EXPECT_EQ(TaskRecordResult::Unavailable, m_agentInfo->checkAndRecordTask("task-abc"));
 
     ASSERT_EQ(1u, m_logMessages.size());
     EXPECT_EQ(LOG_WARNING, m_logMessages[0].first);
@@ -292,11 +292,28 @@ TEST_F(AgentInfoDBSyncIntegrationTest, CheckAndRecordTaskWithoutDBSyncLogsDebugD
     m_agentInfo->releaseResources(); // Drops the DBSync connection, same as the real shutdown path.
 
     m_logMessages.clear();
-    EXPECT_FALSE(m_agentInfo->checkAndRecordTask("task-abc"));
+    EXPECT_EQ(TaskRecordResult::Unavailable, m_agentInfo->checkAndRecordTask("task-abc"));
 
     ASSERT_EQ(1u, m_logMessages.size());
     EXPECT_EQ(LOG_DEBUG, m_logMessages[0].first);
     EXPECT_THAT(m_logMessages[0].second, ::testing::HasSubstr("Cannot check/record task task-abc: DBSync not available"));
+}
+
+// A failed insert is not a duplicate: the caller has to be able to retry the task later.
+TEST_F(AgentInfoDBSyncIntegrationTest, CheckAndRecordTaskReportsUnavailableWhenInsertThrows)
+{
+    m_agentInfo = std::make_shared<AgentInfoImpl>(":memory:", nullptr, m_logFunc, m_queryModuleFunc, m_mockDBSync);
+
+    EXPECT_CALL(*m_mockDBSync, selectRows(::testing::_, ::testing::_)).Times(1);
+    EXPECT_CALL(*m_mockDBSync, insertData(::testing::_))
+    .WillOnce(::testing::Throw(std::runtime_error("database is locked")));
+
+    m_logMessages.clear();
+    EXPECT_EQ(TaskRecordResult::Unavailable, m_agentInfo->checkAndRecordTask("task-abc"));
+
+    ASSERT_EQ(1u, m_logMessages.size());
+    EXPECT_EQ(LOG_ERROR, m_logMessages[0].first);
+    EXPECT_THAT(m_logMessages[0].second, ::testing::HasSubstr("Failed to check/record task task-abc"));
 }
 
 TEST_F(AgentInfoDBSyncIntegrationTest, CleanupExpiredTasksIssuesTtlThenCapDeletes)

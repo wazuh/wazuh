@@ -109,7 +109,10 @@ class TaskManagerHTTPClient:
             return unavailable_result
 
         if response.is_error:
-            raise WazuhError(2019, extra_message=response.text)
+            error = WazuhError(2019, extra_message=response.text)
+            # For a caller that tells a refusal (4xx) from a request that was shed or failed (5xx).
+            error.status_code = response.status_code
+            raise error
 
         try:
             return response.json()

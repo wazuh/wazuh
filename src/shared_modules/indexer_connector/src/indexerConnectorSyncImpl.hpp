@@ -15,6 +15,7 @@
 #include "exponentialBackoff.hpp"
 #include "external/nlohmann/json.hpp"
 #include "indexerConnector.hpp"
+#include "indexerResponse.hpp"
 #include "indexerTransport.hpp"
 #include "loggerHelper.h"
 #include "reflectiveJson.hpp"
@@ -24,12 +25,14 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <exception>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 constexpr auto HTTP_OK {200};
@@ -41,6 +44,9 @@ constexpr auto HTTP_TOO_MANY_REQUESTS {429};
 constexpr auto HTTP_BAD_GATEWAY {502};
 constexpr auto HTTP_SERVICE_UNAVAILABLE {503};
 constexpr auto HTTP_GATEWAY_TIMEOUT {504};
+
+/// Longest bulk operation name (the key of a response item: "index", "delete"...) quoted in a log line.
+constexpr std::size_t MAX_LOGGED_OPERATION_BYTES {32};
 
 // A proxy, load balancer or an overloaded node answering for the indexer: transient, retried
 // with backoff like 429. 500 is not here: it may be deterministic, and retrying it would only
@@ -93,6 +99,14 @@ inline void appendEscapedId(std::string& bulkData, std::string_view id)
 // Retries OpenSearch does inside a bulk `update` item on a seq_no conflict before answering 409.
 constexpr auto UPDATE_RETRY_ON_CONFLICT {5};
 
+// The 5.0.1 script: external_gte on state.document_version, every admitted document is written.
+constexpr std::string_view VERSION_GUARD_SCRIPT {
+    R"(if (ctx._source?.state?.document_version == null || ctx._source.state.document_version <= params.doc_version) { ctx._source = params.doc } else { ctx.op = 'none' })"};
+
+// The same guard, plus a no-op for an admitted document identical to the stored one.
+constexpr std::string_view SKIP_UNCHANGED_SCRIPT {
+    R"(if (ctx.op == 'create') { ctx._source = params.doc } else if (ctx._source?.state?.document_version == null || ctx._source.state.document_version <= params.doc_version) { if (ctx._source.state?.document_version != params.doc.state?.document_version || !ctx._source.equals(params.doc)) { ctx._source = params.doc } else { ctx.op = 'none' } } else { ctx.op = 'none' })"};
+
 /**
  * @brief Builds an update operation with Painless script for version checking
  * @param bulkData The string to append the update operation to
@@ -100,10 +114,25 @@ constexpr auto UPDATE_RETRY_ON_CONFLICT {5};
  * @param id Document ID (will be escaped if needed)
  * @param version Document version to check against state.document_version
  * @param data Document data (JSON string)
+ * @param unchanged Whether a document identical to the stored one is written again or skipped
  *
- * The script implements external_gte behavior on state.document_version:
- * - Updates if state.document_version is null or <= provided version
+ * Both scripts implement external_gte behavior on state.document_version:
+ * - Create the document when it does not exist yet
+ * - Replace it if state.document_version is null or <= provided version
  * - No-op if state.document_version > provided version
+ *
+ * UnchangedDocument::Skip adds one rule: an admitted document identical to the stored one is a no-op. It is meant for a
+ * caller that resends unchanged documents, such as a session the manager refused and the agent sends again in full on
+ * each synchronization cycle; without it the indexer would store a new version of every document the resend carries.
+ * Every other writer uses UnchangedDocument::Write and does not pay for the comparison.
+ *
+ * In the Skip script, creation is decided before the comparison: with `scripted_upsert` the script also runs on a
+ * missing document, with `ctx._source` already holding the upsert body, so comparing first would skip the creation
+ * itself. The whole-document comparison only runs when the stored and the sent document carry the same
+ * `state.document_version`: a differing field already means the documents differ, so the `||` writes without walking
+ * them. Both values are read from the documents themselves, not from `params.doc_version`, because the caller passes
+ * that version separately from the body and nothing makes them equal. Painless `!=` compares numbers by value, so two
+ * equal versions above the boxed-Integer cache (127) are still equal.
  *
  * The no-op is `ctx.op = 'none'`, the value the update API accepts; any other value is still skipped but
  * logged by OpenSearch as a WARN per document. `_update_by_query` scripts use `noop` instead and reject `none`.
@@ -112,8 +141,12 @@ constexpr auto UPDATE_RETRY_ON_CONFLICT {5};
  * concurrent write to the same document (a group or metadata `_update_by_query` from another node) makes the
  * item answer 409 and drop its data. With it, OpenSearch re-reads the document and re-runs the script instead.
  */
-inline void appendScriptedUpdate(
-    std::string& bulkData, std::string_view index, std::string_view id, std::string_view version, std::string_view data)
+inline void appendScriptedUpdate(std::string& bulkData,
+                                 std::string_view index,
+                                 std::string_view id,
+                                 std::string_view version,
+                                 std::string_view data,
+                                 UnchangedDocument unchanged = UnchangedDocument::Write)
 {
     // Build update operation metadata
     bulkData.append(R"({"update":{"_index":")");
@@ -127,8 +160,7 @@ inline void appendScriptedUpdate(
 
     // Build script that checks state.document_version field
     bulkData.append(R"({"script":{"source":")");
-    bulkData.append(
-        R"(if (ctx._source?.state?.document_version == null || ctx._source.state.document_version <= params.doc_version) { ctx._source = params.doc } else { ctx.op = 'none' })");
+    bulkData.append(unchanged == UnchangedDocument::Skip ? SKIP_UNCHANGED_SCRIPT : VERSION_GUARD_SCRIPT);
     bulkData.append(R"(","lang":"painless","params":{"doc_version":)");
     bulkData.append(version);
     bulkData.append(R"(,"doc":)");
@@ -139,9 +171,23 @@ inline void appendScriptedUpdate(
     bulkData.append("\n");
 }
 
+/// Adds the `_id` of a bulk response item that counts as done to @p stored, when the caller tracks them.
+inline void noteStoredItem(const nlohmann::json& result, std::unordered_set<std::string>* stored)
+{
+    if (!stored)
+    {
+        return;
+    }
+    if (const auto id = result.find("_id"); id != result.end() && id->is_string())
+    {
+        stored->insert(id->get_ref<const std::string&>());
+    }
+}
+
 /**
  * @brief Validates bulk API response at document level
  * @param response The bulk API response JSON string
+ * @param stored When not null, receives the `_id` of every item that counts as done, also when other items failed.
  * @return true if all operations succeeded (or had acceptable version conflicts), false otherwise
  * @throws std::exception if response parsing fails
  *
@@ -150,12 +196,13 @@ inline void appendScriptedUpdate(
  * and `create` items; a version conflict on an `update` item is a failure, since its write was refused.
  * Memory-safe: uses nlohmann::json which handles large documents efficiently.
  */
-inline bool validateBulkResponse(const std::string& response, const char* tag)
+inline bool
+validateBulkResponse(const std::string& response, const char* tag, std::unordered_set<std::string>* stored = nullptr)
 {
     try
     {
         // Parse response - nlohmann::json handles large documents efficiently
-        auto responseJson = nlohmann::json::parse(response);
+        auto responseJson = parseIndexerJson(response);
 
         // A _bulk answer always carries `errors`; a 200 body without it is not a bulk result and
         // confirms nothing, so treating it as success would report unindexed documents as indexed.
@@ -168,6 +215,16 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
         // If no errors reported, success
         if (!responseJson["errors"].get<bool>())
         {
+            if (const auto items = responseJson.find("items"); stored && items != responseJson.end())
+            {
+                for (const auto& item : *items)
+                {
+                    if (!item.empty())
+                    {
+                        noteStoredItem(item.begin().value(), stored);
+                    }
+                }
+            }
             logDebug2(tag, "Bulk operation completed with no errors");
             return true;
         }
@@ -213,6 +270,7 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
             // Success statuses
             if (status == HTTP_OK || status == HTTP_CREATED)
             {
+                noteStoredItem(result, stored);
                 successCount++;
                 continue;
             }
@@ -229,7 +287,7 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
                             "Version conflict on the update of document '%s': the write was refused and its data was "
                             "not stored",
                             docIdIt != result.end() && docIdIt->is_string()
-                                ? docIdIt->get_ref<const std::string&>().c_str()
+                                ? printableForLog(docIdIt->get_ref<const std::string&>()).c_str()
                                 : "unknown");
                     realFailureCount++;
                     continue;
@@ -249,6 +307,7 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
                         if (errorType == "version_conflict_engine_exception")
                         {
                             isAcceptableConflict = true;
+                            noteStoredItem(result, stored);
                             versionConflictAcceptedCount++;
                             logDebug2(tag,
                                       "Document version conflict (same version already indexed) for %s operation - "
@@ -276,6 +335,7 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
                 result.contains("result") && result["result"].is_string() &&
                 result["result"].get_ref<const std::string&>() == "not_found")
             {
+                noteStoredItem(result, stored);
                 alreadyAbsentDeleteCount++;
                 const auto docIdIt = result.find("_id");
                 logDebug2(tag,
@@ -301,8 +361,12 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
                 }
             }
 
-            logWarn(
-                tag, "Indexing failure for %s operation (status %d): %s", operation.c_str(), status, errorMsg.c_str());
+            // 'operation' and 'errorMsg' are the indexer's words: one line each, bounded.
+            logWarn(tag,
+                    "Indexing failure for %s operation (status %d): %s",
+                    printableForLog(operation, MAX_LOGGED_OPERATION_BYTES).c_str(),
+                    status,
+                    printableForLog(errorMsg).c_str());
             realFailureCount++;
         }
 
@@ -334,12 +398,12 @@ inline bool validateBulkResponse(const std::string& response, const char* tag)
     }
     catch (const nlohmann::json::exception& e)
     {
-        logWarn(tag, "Failed to parse bulk response: %s", e.what());
+        logWarn(tag, "Failed to parse bulk response: %s", printableForLog(e.what()).c_str());
         return false;
     }
     catch (const std::exception& e)
     {
-        logWarn(tag, "Error validating bulk response: %s", e.what());
+        logWarn(tag, "Error validating bulk response: %s", printableForLog(e.what()).c_str());
         return false;
     }
 }
@@ -362,6 +426,9 @@ class IndexerConnectorSyncImpl final
     std::string m_bulkData;
     std::map<std::string, nlohmann::json, std::less<>> m_deleteByQuery;
     std::vector<std::function<void()>> m_notify;
+    /// The `_id` of every document a bulk confirmed while a caller tracks them (trackStored() until
+    /// takeStored()); nullopt otherwise. Guarded by m_mutex.
+    std::optional<std::unordered_set<std::string>> m_stored;
     std::chrono::steady_clock::time_point m_lastBulkTime;
     std::condition_variable m_cv;
     std::mutex m_mutex;
@@ -465,13 +532,86 @@ class IndexerConnectorSyncImpl final
         return !m_stopping.load();
     }
 
-    void processBulk()
+    /// How much of the indexer's response body the search / update_by_query failure text carries.
+    /// OpenSearch puts the error type near the start of the body, so the type survives the cut. The
+    /// kept part is quoted through printableForLog(), so it carries no control byte.
+    static constexpr std::size_t MAX_FAILURE_BODY_LENGTH {256};
+
+    /// @brief True when the indexer answered "this index does not exist" rather than failing.
+    ///
+    /// The single definition of the rule: the HTTP status AND the error type must both say so, so a
+    /// body that merely quotes `index_not_found_exception` inside another error (a
+    /// `search_phase_execution_exception` with it as `caused_by`, a 500) is NOT a missing index.
+    /// Callers classify on it (the scanner's `vulnscan::isMissingIndexResponse` reads the same two
+    /// facts back off the exception), so it may not drift between the search and the update_by_query paths.
+    static bool isIndexNotFound(const long statusCode, const std::string& responseBody)
+    {
+        return statusCode == HTTP_NOT_FOUND && responseBody.find("index_not_found_exception") != std::string::npos;
+    }
+
+    /// @brief Build the failure text of the search / update_by_query error contract.
+    ///
+    /// The transport reduces every HTTP failure to "Client error"/"Server error", so without the
+    /// status and the (truncated) body the exception is undiagnosable AND unclassifiable -- callers
+    /// must be able to tell "no such index" (an empty dataset, e.g. no Windows agent ever synced a
+    /// hotfix) from a real outage. One definition for both paths: the shape is documented as a
+    /// contract in docs/ref/modules/indexer_connector/README.md.
+    ///
+    /// @param prefix What failed ("Search query failed", "Update by query failed").
+    /// @param error Transport error text.
+    /// @param statusCode HTTP status the indexer answered with.
+    /// @param responseBody Response body, truncated into the text when not empty.
+    /// @return std::string "<prefix> (status N): <error>[ - <body>]".
+    static std::string failureDetail(const std::string& prefix,
+                                     const std::string& error,
+                                     const long statusCode,
+                                     const std::string& responseBody)
+    {
+        std::string detail = prefix + " (status " + std::to_string(statusCode) + "): " + error;
+        if (!responseBody.empty())
+        {
+            detail += " - ";
+            detail += printableForLog(std::string_view {responseBody}.substr(0, MAX_FAILURE_BODY_LENGTH));
+        }
+
+        return detail;
+    }
+
+    /// Who runs a flush, which decides what a failed one leaves staged.
+    enum class FlushOwner
+    {
+        Caller, ///< flush() or a size-triggered flush while staging: the failure is thrown to the caller.
+        Timer   ///< The background thread: the failure is only logged.
+    };
+
+    void processBulk(const FlushOwner owner = FlushOwner::Caller)
     {
         bool needToRetry = false;
+        long lastServerStatus {0};
         if (m_bulkData.empty() && m_deleteByQuery.empty())
         {
             throw IndexerConnectorException("No data to process");
         }
+
+        // A flush that fails in front of its caller leaves nothing staged, whatever failed and in
+        // which phase: the caller is told and stages its own operations again. Kept here, they
+        // would be sent by the next flush, whose result then depends on operations it did not stage
+        // (bulk writes), or would run again after the retry already succeeded (queries).
+        //
+        // Not on the timer: nobody is told about that failure, so dropping here what the failure
+        // paths below do not drop themselves (a flush that finds no host) would lose operations
+        // whose owner then flushes an empty buffer and reads it as stored.
+        DEFER(
+            [this, owner, uncaught = std::uncaught_exceptions()]()
+            {
+                if (owner == FlushOwner::Caller && std::uncaught_exceptions() > uncaught)
+                {
+                    m_bulkData.clear();
+                    m_boundaries.clear();
+                    m_deleteByQuery.clear();
+                    m_lastBulkTime = std::chrono::steady_clock::now();
+                }
+            });
 
         // No success callback below may throw: THttpRequest::post() invokes them inside its own
         // try block and remaps anything thrown there to onError(statusCode = -1), which the error
@@ -489,16 +629,16 @@ class IndexerConnectorSyncImpl final
         const auto onSuccessDeleteByQuery =
             [this, &deleteByQueryLeftDocuments, &deleteByQueryConflicts](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Response: %s", printableForLog(response).c_str());
 
-            const auto parsed = nlohmann::json::parse(response, nullptr, false);
+            const auto parsed = parseIndexerJsonNoThrow(response);
             if (parsed.is_discarded())
             {
                 // An unparseable 200 confirms nothing; passing it would report a deletion that
                 // may never have happened.
                 LOGFN_WARN(m_logFn,
                            "deleteByQuery response could not be parsed, cannot confirm the deletion. Response: %s",
-                           response.c_str());
+                           printableForLog(response).c_str());
                 deleteByQueryLeftDocuments = true;
                 return;
             }
@@ -536,7 +676,7 @@ class IndexerConnectorSyncImpl final
                        "Response: %s",
                        failures,
                        conflicts,
-                       response.c_str());
+                       printableForLog(response).c_str());
             deleteByQueryLeftDocuments = true;
         };
 
@@ -616,7 +756,9 @@ class IndexerConnectorSyncImpl final
                         RequestParameters {
                             .url = HttpURL(url), .data = query.dump(), .secureCommunication = m_secureCommunication},
                         PostRequestParameters {.onSuccess = onSuccessDeleteByQuery, .onError = onErrorDeleteByQuery},
-                        ConfigurationParameters {.timeout = m_requestTimeoutMs});
+                        ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                                 .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                                 .followRedirects = false});
                     if (deleteByQueryConflicts > 0 &&
                         !retryAfterVersionConflict(
                             deleteByQueryConflicts, conflictBackoff, conflictBudget, "deleteByQuery"))
@@ -659,10 +801,10 @@ class IndexerConnectorSyncImpl final
 
         const auto onSuccess = [this, &needToRetry, &indexingFailures](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Response: %s", printableForLog(response).c_str());
 
             // Validate bulk response at document level
-            if (!validateBulkResponse(response, m_logFn.c_str()))
+            if (!validateBulkResponse(response, m_logFn.c_str(), m_stored ? &*m_stored : nullptr))
             {
                 indexingFailures = true;
                 return;
@@ -675,10 +817,13 @@ class IndexerConnectorSyncImpl final
         // One budget for the whole bulk operation: the chunks of a 413 split, nested ones
         // included, draw from it too, so a split cannot multiply what a flush may spend.
         IndexerRetryBudget retryBudget {m_maxRetryAttempts, budgetLeft(flushDeadline)};
-        const auto onError = [this, &needToRetry, &retryBudget](const std::string& error,
-                                                                const long statusCode,
-                                                                const std::string& responseBody) -> void
+        const auto onError =
+            [this, &needToRetry, &retryBudget, &lastServerStatus](
+                const std::string& error, const long statusCode, const std::string& responseBody) -> void
         {
+            // Same rule as executeSearchQuery(): the exhaustion carries the status of the last failed
+            // attempt when it was a 502/503/504, and 0 for a 429 or a transport failure.
+            lastServerStatus = isRetryableServerError(statusCode) ? statusCode : 0;
             if (statusCode == HTTP_CONTENT_LENGTH)
             {
                 LOGFN_DEBUG2(m_logFn, "Received 413 error (Payload Too Large). Splitting bulk data.");
@@ -761,11 +906,13 @@ class IndexerConnectorSyncImpl final
 
                 m_bulkRequestsSent.fetch_add(1);
                 m_bulkBytesSent.fetch_add(m_bulkData.size());
-                m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                                       .data = m_bulkData,
-                                                       .secureCommunication = m_secureCommunication},
-                                    PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                    ConfigurationParameters {.timeout = m_requestTimeoutMs});
+                m_httpRequest->post(
+                    RequestParameters {
+                        .url = HttpURL(url), .data = m_bulkData, .secureCommunication = m_secureCommunication},
+                    PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                    ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                             .maxResponseSize = IndexerResponseLimits::MAX_BULK_RESPONSE_BYTES,
+                                             .followRedirects = false});
                 if (indexingFailures)
                 {
                     m_bulkData.clear();
@@ -783,7 +930,8 @@ class IndexerConnectorSyncImpl final
                         m_boundaries.clear();
                         m_lastBulkTime = std::chrono::steady_clock::now();
                         throw IndexerConnectorException("Bulk retry budget exhausted",
-                                                        IndexerConnectorException::Category::RetryExhausted);
+                                                        IndexerConnectorException::Category::RetryExhausted,
+                                                        lastServerStatus);
                     }
                     LOGFN_DEBUG2(
                         m_logFn, "Retrying bulk request in %lld ms.", static_cast<long long>(retryDelay.count()));
@@ -869,6 +1017,7 @@ class IndexerConnectorSyncImpl final
     void processBulkChunk(std::string_view data, const std::span<size_t>& boundaries, IndexerRetryBudget& retryBudget)
     {
         bool needToRetry = false;
+        long lastServerStatus {0};
         // Reported instead of thrown: see processBulk() on why success callbacks must not throw.
         // Throwing here additionally livelocked -- the remapped onError(-1) retried the same
         // chunk, whose 200 answer carried the same failing items, forever.
@@ -876,17 +1025,20 @@ class IndexerConnectorSyncImpl final
 
         const auto onSuccess = [this, &indexingFailures](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Chunk processed successfully: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Chunk processed successfully: %s", printableForLog(response).c_str());
 
             // Validate bulk response at document level
-            if (!validateBulkResponse(response, m_logFn.c_str()))
+            if (!validateBulkResponse(response, m_logFn.c_str(), m_stored ? &*m_stored : nullptr))
             {
                 indexingFailures = true;
             }
         };
-        const auto onError = [this, &needToRetry, &retryBudget, boundaries, data](
+        const auto onError = [this, &needToRetry, &retryBudget, &lastServerStatus, boundaries, data](
                                  const std::string& error, const long statusCode, const std::string& responseBody)
         {
+            // Same rule as executeSearchQuery(): the exhaustion carries the status of the last failed
+            // attempt when it was a 502/503/504, and 0 for a 429 or a transport failure.
+            lastServerStatus = isRetryableServerError(statusCode) ? statusCode : 0;
             if (statusCode == HTTP_CONTENT_LENGTH)
             {
                 if (boundaries.size() > 1)
@@ -973,11 +1125,13 @@ class IndexerConnectorSyncImpl final
             LOGFN_DEBUG2(m_logFn, "Sending bulk chunk to: %s", url.c_str());
             m_bulkRequestsSent.fetch_add(1);
             m_bulkBytesSent.fetch_add(data.size());
-            m_httpRequest->post(RequestParametersStringView {.url = HttpURL(url),
-                                                             .data = data,
-                                                             .secureCommunication = m_secureCommunication},
-                                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            m_httpRequest->post(
+                RequestParametersStringView {
+                    .url = HttpURL(url), .data = data, .secureCommunication = m_secureCommunication},
+                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                         .maxResponseSize = IndexerResponseLimits::MAX_BULK_RESPONSE_BYTES,
+                                         .followRedirects = false});
             if (indexingFailures)
             {
                 throw IndexerConnectorException("Bulk chunk operation had indexing failures",
@@ -989,7 +1143,8 @@ class IndexerConnectorSyncImpl final
                 if (retryBudget.exhausted(retryDelay))
                 {
                     throw IndexerConnectorException("Bulk chunk retry budget exhausted",
-                                                    IndexerConnectorException::Category::RetryExhausted);
+                                                    IndexerConnectorException::Category::RetryExhausted,
+                                                    lastServerStatus);
                 }
                 LOGFN_DEBUG2(m_logFn, "Retrying bulk chunk in %lld ms.", static_cast<long long>(retryDelay.count()));
                 std::unique_lock<std::mutex> lock(m_retryMutex);
@@ -1144,7 +1299,7 @@ public:
                     {
                         try
                         {
-                            processBulk();
+                            processBulk(FlushOwner::Timer);
 
                             // Invoke pending callbacks after releasing mutex
                             if (m_shouldNotifyAfterBulk)
@@ -1163,7 +1318,7 @@ public:
                         }
                         catch (const IndexerConnectorException& e)
                         {
-                            LOGFN_WARN(m_logFn, "Error processing bulk: %s", e.what());
+                            LOGFN_WARN(m_logFn, "Error processing bulk: %s", printableForLog(e.what()).c_str());
                         }
                         catch (const std::exception& e)
                         {
@@ -1254,17 +1409,18 @@ public:
         }
 
         bool needToRetry = false;
+        long lastServerStatus {0};
         // Reported instead of thrown: see processBulk() on why success callbacks must not throw.
         bool updateByQueryFailed = false;
         std::size_t updateByQueryConflicts {0};
 
         const auto onSuccess = [this, &updateByQueryFailed, &updateByQueryConflicts](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Update by query response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Update by query response: %s", printableForLog(response).c_str());
 
             try
             {
-                const auto responseJson = nlohmann::json::parse(response);
+                const auto responseJson = parseIndexerJson(response);
 
                 // Same contract as _delete_by_query's 200, conflict handling included: `failures`
                 // is raised, and the skips `conflicts=proceed` tallies in `version_conflicts` are
@@ -1291,7 +1447,7 @@ public:
                                "Response: %s",
                                failures,
                                conflicts,
-                               response.c_str());
+                               printableForLog(response).c_str());
                     updateByQueryFailed = true;
                     return;
                 }
@@ -1319,7 +1475,8 @@ public:
             catch (const std::exception& e)
             {
                 // Unparseable body or one without the documented fields confirms nothing.
-                LOGFN_WARN(m_logFn, "Update by query response could not be validated: %s", e.what());
+                LOGFN_WARN(
+                    m_logFn, "Update by query response could not be validated: %s", printableForLog(e.what()).c_str());
                 updateByQueryFailed = true;
                 return;
             }
@@ -1327,9 +1484,12 @@ public:
             m_shouldNotifyAfterBulk = true;
         };
 
-        const auto onError =
-            [this, &needToRetry](const std::string& url, const long statusCode, const std::string& error)
+        const auto onError = [this, &needToRetry, &lastServerStatus](
+                                 const std::string& error, const long statusCode, const std::string& responseBody)
         {
+            // Same rule as executeSearchQuery(): the exhaustion carries the status of the last failed
+            // attempt when it was a 502/503/504, and 0 for a 429 or a transport failure.
+            lastServerStatus = isRetryableServerError(statusCode) ? statusCode : 0;
             if (statusCode == HTTP_VERSION_CONFLICT)
             {
                 LOGFN_WARN(m_logFn,
@@ -1356,11 +1516,39 @@ public:
                     statusCode,
                     error.c_str());
             }
+            else if (isRetryableServerError(statusCode))
+            {
+                // 502/503/504: the node is reshuffling, not refusing the update. `conflicts=proceed`
+                // plus the caller-side idempotency contract (a version gate, or a script that goes
+                // `ctx.op = 'noop'` when the document already matches) makes a re-run safe, exactly
+                // as for the transport retry above.
+                needToRetry = true;
+                LOGFN_DEBUG2(m_logFn,
+                             "Update by query: server unavailable (HTTP %ld), retrying with exponential backoff.",
+                             statusCode);
+            }
             else
             {
-                LOGFN_WARN(m_logFn, "Update by query failed: %s, status code: %ld.", error.c_str(), statusCode);
-                m_notify.clear();
-                throw IndexerConnectorException(error);
+                // Same rule as the search: a missing index is the caller's decision (for the VD an
+                // empty dataset), so it is logged at debug level; any other failure warns.
+                if (isIndexNotFound(statusCode, responseBody))
+                {
+                    LOGFN_DEBUG2(m_logFn, "Update by query failed: %s, status code: %ld.", error.c_str(), statusCode);
+                    // A no-op for the caller, so it may not drop the session's pending callbacks
+                    // (e.g. unlockAgent) the way a real failure does: the filtered-indices no-op
+                    // above keeps them for the same reason. The caller still gets the exception and
+                    // decides; its flush/invokePendingCallbacks then fires them.
+                    m_shouldNotifyAfterBulk = true;
+                }
+                else
+                {
+                    LOGFN_WARN(m_logFn, "Update by query failed: %s, status code: %ld.", error.c_str(), statusCode);
+                    m_notify.clear();
+                }
+                throw IndexerConnectorException(
+                    failureDetail("Update by query failed", error, statusCode, responseBody),
+                    IndexerConnectorException::Category::Other,
+                    statusCode);
             }
         };
 
@@ -1391,11 +1579,13 @@ public:
             url += indexList;
             url += "/_update_by_query?conflicts=proceed";
 
-            m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                                   .data = updateQuery.dump(),
-                                                   .secureCommunication = m_secureCommunication},
-                                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            m_httpRequest->post(
+                RequestParameters {
+                    .url = HttpURL(url), .data = updateQuery.dump(), .secureCommunication = m_secureCommunication},
+                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                         .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                         .followRedirects = false});
 
             if (updateByQueryConflicts > 0 &&
                 !retryAfterVersionConflict(updateByQueryConflicts, conflictBackoff, conflictBudget, "Update by query"))
@@ -1418,7 +1608,8 @@ public:
                 {
                     m_notify.clear();
                     throw IndexerConnectorException("Update by query retry budget exhausted",
-                                                    IndexerConnectorException::Category::RetryExhausted);
+                                                    IndexerConnectorException::Category::RetryExhausted,
+                                                    lastServerStatus);
                 }
                 LOGFN_DEBUG2(
                     m_logFn, "Retrying update by query in %lld ms.", static_cast<long long>(retryDelay.count()));
@@ -1438,37 +1629,82 @@ public:
 
         nlohmann::json resultJson;
         bool needToRetry = false;
+        // Status of the last failed attempt when it was a 502/503/504, 0 otherwise (429, transport):
+        // the exhaustion exception carries it so callers can tell an indexer that could not serve the
+        // read from a rate-limited or unreachable one.
+        long lastServerStatus {0};
+        std::optional<std::string> invalidResponse;
 
-        const auto onSuccess = [this, &resultJson](const std::string& response)
+        // The parse failure must be caught here, not left to propagate: HTTPRequest::post() runs
+        // onSuccess inside its own try and forwards any exception to onError with status -1, which
+        // the transport-failure branch below would retry until the budget ran out, losing the
+        // parse error. A 2xx with a body that is not JSON is deterministic, so it fails at once.
+        const auto onSuccess = [this, &resultJson, &invalidResponse](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Search query response: %s", response.c_str());
-            resultJson = nlohmann::json::parse(response);
+            LOGFN_DEBUG2(m_logFn, "Search query response: %s", printableForLog(response).c_str());
+            try
+            {
+                resultJson = parseIndexerJson(response);
+            }
+            catch (const nlohmann::json::exception& e)
+            {
+                std::string detail = e.what();
+                if (!response.empty())
+                {
+                    detail += " - ";
+                    detail += printableForLog(std::string_view {response}.substr(0, MAX_FAILURE_BODY_LENGTH));
+                }
+                invalidResponse = std::move(detail);
+            }
         };
 
-        const auto onError =
-            [this, &needToRetry](const std::string& error, const long statusCode, const std::string& responseBody)
+        const auto onError = [this, &needToRetry, &lastServerStatus](
+                                 const std::string& error, const long statusCode, const std::string& responseBody)
         {
+            lastServerStatus = isRetryableServerError(statusCode) ? statusCode : 0;
             if (statusCode == HTTP_TOO_MANY_REQUESTS)
             {
                 needToRetry = true;
                 LOGFN_DEBUG2(m_logFn, "Search query rate-limited (429), retrying with exponential backoff.");
             }
+            else if (statusCode <= 0)
+            {
+                // No HTTP response at all (timeout, connection refused, TLS failure): the transport
+                // reports these as a negative status. A search is a read, so re-running it is
+                // idempotent; failing here turns an indexer rolling restart into a lost caller
+                // operation -- for the VD, a whole scan including the new findings it had computed.
+                needToRetry = true;
+                LOGFN_DEBUG2(m_logFn,
+                             "Transport-level failure, no HTTP status received (code %ld): %s. Retrying search query.",
+                             statusCode,
+                             error.c_str());
+            }
+            else if (isRetryableServerError(statusCode))
+            {
+                // 502/503/504 are what a cluster answers while it reshuffles; the next attempt goes
+                // to another host (m_selector->getNext()). 500 stays out of this branch: it may be
+                // deterministic, and retrying it would only burn the budget.
+                needToRetry = true;
+                LOGFN_DEBUG2(m_logFn,
+                             "Search query: server unavailable (HTTP %ld), retrying with exponential backoff.",
+                             statusCode);
+            }
             else
             {
-                LOGFN_WARN(m_logFn, "Search query failed: %s, status code: %ld", error.c_str(), statusCode);
-                // The transport reduces every HTTP failure to "Client error"/"Server error", so
-                // without the status and (truncated) body the exception is undiagnosable AND
-                // unclassifiable -- callers must be able to tell "no such index" (an empty
-                // dataset, e.g. no Windows agent ever synced a hotfix) from a real outage. The status
-                // also travels in statusCode(), so a refusal (503/500) is told from a 404 without
-                // reading the text; the text itself is a contract callers match on and must not change.
-                std::string detail = "Search query failed (status " + std::to_string(statusCode) + "): " + error;
-                if (!responseBody.empty())
+                // A missing index is not an indexer failure: the caller owns the decision (for the
+                // VD it is an empty dataset), so it is logged at debug level instead of warning on
+                // every scan. Any other failure keeps the warning.
+                if (isIndexNotFound(statusCode, responseBody))
                 {
-                    detail += " - ";
-                    detail += responseBody.substr(0, 256);
+                    LOGFN_DEBUG2(m_logFn, "Search query failed: %s, status code: %ld", error.c_str(), statusCode);
                 }
-                throw IndexerConnectorException(detail, IndexerConnectorException::Category::Other, statusCode);
+                else
+                {
+                    LOGFN_WARN(m_logFn, "Search query failed: %s, status code: %ld", error.c_str(), statusCode);
+                }
+                throw IndexerConnectorException(failureDetail("Search query failed", error, statusCode, responseBody),
+                                                IndexerConnectorException::Category::Other,
+                                                statusCode);
             }
         };
 
@@ -1494,11 +1730,20 @@ public:
 
             LOGFN_DEBUG2(m_logFn, "Executing search query on: %s", url.c_str());
 
-            m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                                   .data = searchQuery.dump(),
-                                                   .secureCommunication = m_secureCommunication},
-                                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            m_httpRequest->post(
+                RequestParameters {
+                    .url = HttpURL(url), .data = searchQuery.dump(), .secureCommunication = m_secureCommunication},
+                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                         .maxResponseSize = IndexerResponseLimits::MAX_SEARCH_RESPONSE_BYTES,
+                                         .followRedirects = false});
+
+            if (invalidResponse)
+            {
+                LOGFN_WARN(m_logFn, "Search query returned an invalid response: %s", invalidResponse->c_str());
+                throw IndexerConnectorException("Search query returned an invalid response: " + *invalidResponse,
+                                                IndexerConnectorException::Category::Other);
+            }
 
             if (needToRetry)
             {
@@ -1506,7 +1751,8 @@ public:
                 if (retryBudget.exhausted(retryDelay))
                 {
                     throw IndexerConnectorException("Search query retry budget exhausted",
-                                                    IndexerConnectorException::Category::RetryExhausted);
+                                                    IndexerConnectorException::Category::RetryExhausted,
+                                                    lastServerStatus);
                 }
                 LOGFN_DEBUG2(m_logFn, "Retrying search query in %lld ms.", static_cast<long long>(retryDelay.count()));
                 std::unique_lock<std::mutex> lock(m_retryMutex);
@@ -1637,7 +1883,7 @@ public:
         {
             try
             {
-                auto jsonResponse = nlohmann::json::parse(response);
+                auto jsonResponse = parseIndexerJson(response);
 
                 if (!jsonResponse.contains("pit_id"))
                 {
@@ -1673,9 +1919,12 @@ public:
             LOGFN_DEBUG1(m_logFn, "%s", errorMessage.c_str());
         };
 
-        m_httpRequest->post(RequestParameters {.url = HttpURL(url), .secureCommunication = m_secureCommunication},
-                            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                            ConfigurationParameters {.timeout = m_requestTimeoutMs});
+        m_httpRequest->post(
+            RequestParameters {.url = HttpURL(url), .secureCommunication = m_secureCommunication},
+            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+            ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                     .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                     .followRedirects = false});
 
         if (!success)
         {
@@ -1704,7 +1953,7 @@ public:
 
         const auto onSuccess = [this](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "PIT successfully deleted. Response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "PIT successfully deleted. Response: %s", printableForLog(response).c_str());
         };
 
         const auto onError = [&pitId](const std::string& error, const long statusCode, const std::string&)
@@ -1713,11 +1962,13 @@ public:
                                             ", Status: " + std::to_string(statusCode));
         };
 
-        m_httpRequest->delete_(RequestParameters {.url = HttpURL(url),
-                                                  .data = deleteBody.dump(),
-                                                  .secureCommunication = m_secureCommunication},
-                               PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                               ConfigurationParameters {.timeout = m_requestTimeoutMs});
+        m_httpRequest->delete_(
+            RequestParameters {
+                .url = HttpURL(url), .data = deleteBody.dump(), .secureCommunication = m_secureCommunication},
+            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+            ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                     .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                     .followRedirects = false});
     }
 
     nlohmann::json search(const PointInTime& pit,
@@ -1759,15 +2010,20 @@ public:
         bool needToRetry = false;
         std::string errorMessage;
 
-        const auto onSuccess = [&hitsResult, &success](const std::string& response)
+        // An answer that cannot be used is recorded here and thrown once post() has returned: the transport
+        // reports an exception that leaves a success callback as a transport failure of its own (status -1),
+        // which the error callback below would then describe instead of the answer.
+        std::optional<std::string> invalidResponse;
+        const auto onSuccess = [&hitsResult, &success, &invalidResponse](const std::string& response)
         {
             try
             {
-                auto jsonResponse = nlohmann::json::parse(response);
+                auto jsonResponse = parseIndexerJson(response);
 
                 if (!jsonResponse.contains("hits"))
                 {
-                    throw IndexerConnectorException("Response does not contain 'hits' field");
+                    invalidResponse = "Response does not contain 'hits' field";
+                    return;
                 }
 
                 hitsResult = std::move(jsonResponse["hits"]);
@@ -1775,7 +2031,7 @@ public:
             }
             catch (const nlohmann::json::exception& e)
             {
-                throw IndexerConnectorException(std::string("Failed to parse search response: ") + e.what());
+                invalidResponse = std::string("Failed to parse search response: ") + e.what();
             }
         };
 
@@ -1811,11 +2067,21 @@ public:
             url += m_selector->getNext();
             url += "/_search?allow_partial_search_results=false";
 
-            m_httpRequest->post(RequestParameters {.url = HttpURL(url),
-                                                   .data = requestBody.dump(),
-                                                   .secureCommunication = m_secureCommunication},
-                                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            m_httpRequest->post(
+                RequestParameters {
+                    .url = HttpURL(url), .data = requestBody.dump(), .secureCommunication = m_secureCommunication},
+                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                         .maxResponseSize = IndexerResponseLimits::MAX_SEARCH_RESPONSE_BYTES,
+                                         .followRedirects = false});
+
+            if (invalidResponse)
+            {
+                LOGFN_WARN(m_logFn,
+                           "Search request returned an invalid response: %s",
+                           printableForLog(*invalidResponse).c_str());
+                throw IndexerConnectorException("Search request returned an invalid response: " + *invalidResponse);
+            }
 
             if (needToRetry)
             {
@@ -1878,6 +2144,15 @@ public:
 
     void bulkIndex(std::string_view id, std::string_view index, std::string_view data, std::string_view version)
     {
+        bulkIndex(id, index, data, version, UnchangedDocument::Write);
+    }
+
+    void bulkIndex(std::string_view id,
+                   std::string_view index,
+                   std::string_view data,
+                   std::string_view version,
+                   UnchangedDocument unchanged)
+    {
         constexpr auto FORMATTED_SIZE {FORMATTED_LENGTH};
         constexpr auto VERSION_SIZE {32};
 
@@ -1918,7 +2193,7 @@ public:
                 throw IndexerConnectorException("Id must be provided if version value is provided");
             }
 
-            appendScriptedUpdate(m_bulkData, index, id, version, data);
+            appendScriptedUpdate(m_bulkData, index, id, version, data, unchanged);
 
             LOGFN_DEBUG2(m_logFn,
                          "Using document version %.*s for document %.*s (checking state.document_version)",
@@ -2008,6 +2283,19 @@ public:
         m_notify.push_back(std::move(callback));
     }
 
+    void trackStored()
+    {
+        m_stored.emplace();
+    }
+
+    std::unordered_set<std::string> takeStored()
+    {
+        std::lock_guard lock(m_mutex);
+        auto stored = std::move(m_stored).value_or(std::unordered_set<std::string> {});
+        m_stored.reset();
+        return stored;
+    }
+
     void refresh(std::string_view indexPattern)
     {
         if (!isSafeIndexName(indexPattern))
@@ -2025,16 +2313,19 @@ public:
 
         const auto onSuccess = [this](const std::string& response)
         {
-            LOGFN_DEBUG2(m_logFn, "Index refresh response: %s", response.c_str());
+            LOGFN_DEBUG2(m_logFn, "Index refresh response: %s", printableForLog(response).c_str());
         };
         const auto onError = [this](const std::string& error, const long statusCode, const std::string&)
         {
             LOGFN_WARN(m_logFn, "Index refresh failed: %s, status code: %ld", error.c_str(), statusCode);
         };
 
-        m_httpRequest->post(RequestParameters {.url = HttpURL(url), .secureCommunication = m_secureCommunication},
-                            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                            ConfigurationParameters {.timeout = m_requestTimeoutMs});
+        m_httpRequest->post(
+            RequestParameters {.url = HttpURL(url), .secureCommunication = m_secureCommunication},
+            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+            ConfigurationParameters {.timeout = m_requestTimeoutMs,
+                                     .maxResponseSize = IndexerResponseLimits::MAX_CONTROL_RESPONSE_BYTES,
+                                     .followRedirects = false});
     }
 
     bool isAvailable() const

@@ -363,7 +363,7 @@ one `remote_upgrade` agent task per agent.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `<upgrade_enabled>` | `yes` | `no` refuses every upgrade request, per agent, with *Upgrade procedure could not start* (Server API error 1827); modulesd says so once at start, at INFO: `Agent upgrades are disabled by configuration; the upgrade routes will refuse every request.` |
-| `<wpk_repository>` | none | Non-empty string (an empty element fails validation). Repository to fetch WPKs from, `host/path` with or without a scheme; with no scheme, `https://` is prepended; plain HTTP is used only when this value is an `http://` URL. A request's own `wpk_repo` must name this same repository, and its `use_http` is accepted only when this is an `http://` URL (otherwise refused, Server API error 1829), so set the same value on every node of a cluster. Unset, the repository is derived from the target version: `packages.wazuh.com/<major>.x/wpk/`, or `packages.wazuh.com/wpk/` for a target below v4.0.0 |
+| `<wpk_repository>` | none | Non-empty string (an empty element fails validation). Repository to fetch WPKs from, `host/path` with or without a scheme; with no scheme, `https://` is prepended; plain HTTP is used only when this value is an `http://` URL. Unset, the repository is derived from the target version. A request may name no other repository or scheme (Server API error 1829), so set the same value on every node of a cluster; the defaults and the request rules are in [The WPK file](agent-upgrades.md#the-wpk-file) |
 
 ```xml,fragment
 <task-manager>
@@ -456,7 +456,8 @@ version gates are listed under
 
 **WPK downloads fail.** Confirm outbound HTTPS access to `<wpk_repository>`, or place the WPK under
 `/var/wazuh-manager/var/upgrade/` and use the custom-upgrade endpoint. A custom WPK **must** be
-inside that directory; anything else is refused with *The WPK file does not exist*.
+inside that directory, with a name of ASCII letters, digits, `.`, `_` and `-`; anything else is
+refused with *The WPK file does not exist*.
 Both the `versions` fetch and the WPK download send `User-Agent: wazuh-manager/<version>` (for
 example `wazuh-manager/5.0.0`); a repository behind a WAF or proxy that filters on that header must
 allow it.

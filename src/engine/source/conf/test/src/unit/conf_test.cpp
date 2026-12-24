@@ -4,6 +4,7 @@
 
 #include <conf/conf.hpp>
 #include <conf/keys.hpp>
+#include <iockvdb/types.hpp>
 
 #include "mockFileLoader.hpp"
 #include "utils.hpp"
@@ -628,6 +629,7 @@ TEST(ConfRange, EngineKeysHaveTheirDocumentedRanges)
     expectRange(conf::key::AGENT_METADATA_CACHE_TTL, 1, 86400);
     expectRange(conf::key::SERVER_API_TIMEOUT, 1, std::numeric_limits<int>::max());
     expectRange(conf::key::STREAMLOG_COMPRESSION_LEVEL, 1, 9);
+    expectRange(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES, 0, int64_t {4} << 30);
 }
 
 TEST(ConfRange, OrchestratorThreadsOutOfRangeFailsTheLoad)
@@ -637,6 +639,21 @@ TEST(ConfRange, OrchestratorThreadsOutOfRangeFailsTheLoad)
 
     conf::Conf conf(conf::mocks::createMockFileLoader({{std::string(conf::key::ORCHESTRATOR_THREADS), "999"}}));
     EXPECT_THROW(conf.load(), std::runtime_error);
+}
+
+TEST(ConfRange, IocKvdbBlockCacheOutOfRangeFailsTheLoad)
+{
+    unsetenv(base::process::ENV_ENGINE_STANDALONE);
+    ScopedEnv cacheEnv("WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES");
+
+    // 4 GiB is the inclusive upper bound
+    conf::Conf atLimit(
+        conf::mocks::createMockFileLoader({{std::string(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), "4294967296"}}));
+    EXPECT_NO_THROW(atLimit.load());
+
+    conf::Conf overLimit(
+        conf::mocks::createMockFileLoader({{std::string(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), "4294967297"}}));
+    EXPECT_THROW(overLimit.load(), std::runtime_error);
 }
 
 /************************************************************************
@@ -746,6 +763,160 @@ TEST(ConfType, EngineUnsignedKeyRefusesANegativeValue)
 
     conf::Conf conf(conf::mocks::createMockFileLoader({{std::string(conf::key::INDEXER_BULK_MAX_BYTES), "-1"}}));
     EXPECT_THROW(conf.load(), std::runtime_error);
+}
+// Conf::load() reads the file only outside standalone mode, and that mode is cached for the whole
+// process on first use (logging::testInit() primes it to true). A test that needs the file must skip,
+// not fail, when an earlier step of this process already cached standalone mode.
+#define SKIP_UNLESS_FILE_IS_LOADED()                                                                                   \
+    if (base::process::isStandaloneModeEnable())                                                                       \
+    {                                                                                                                  \
+        GTEST_SKIP() << "standalone mode is cached for this process: the configuration file is not read";              \
+    }
+
+TEST(ConfTest, AgentCacheDefaultsAndOverrides)
+{
+    SKIP_UNLESS_FILE_IS_LOADED();
+    logging::testInit();
+    ScopedEnv entriesEnv("WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES");
+    ScopedEnv bytesEnv("WAZUH_AGENT_METADATA_CACHE_MAX_BYTES");
+    conf::Conf defaults(std::make_shared<conf::mocks::MockFileLoader>());
+    EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 50000u);
+    EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), 134217728u);
+
+    conf::Conf configured(
+        conf::mocks::createMockFileLoader({{std::string(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), "17"},
+                                           {std::string(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), "8192"}}));
+    configured.load();
+    EXPECT_EQ(configured.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 17u);
+    EXPECT_EQ(configured.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), 8192u);
+    setEnv("WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES", "23");
+    setEnv("WAZUH_AGENT_METADATA_CACHE_MAX_BYTES", "16384");
+    EXPECT_EQ(configured.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 23u);
+    EXPECT_EQ(configured.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), 16384u);
+    EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 23u);
+    EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), 16384u);
+}
+
+TEST(ConfTest, IocKvdbBlockCacheDefaultsAndOverrides)
+{
+    SKIP_UNLESS_FILE_IS_LOADED();
+    logging::testInit();
+    ScopedEnv cacheEnv("WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES");
+    conf::Conf defaults(std::make_shared<conf::mocks::MockFileLoader>());
+    EXPECT_EQ(defaults.get<size_t>(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), 67108864u);
+
+    conf::Conf configured(
+        conf::mocks::createMockFileLoader({{std::string(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), "8388608"}}));
+    configured.load();
+    EXPECT_EQ(configured.get<size_t>(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), 8388608u);
+    setEnv("WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES", "0");
+    EXPECT_EQ(configured.get<size_t>(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), 0u);
+}
+
+TEST(ConfTest, IocKvdbBlockCacheDefaultIsTheManagerDefault)
+{
+    ScopedEnv cacheEnv("WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES");
+    // The documented key and default: an operator sets this name, and 64 MiB is what the docs promise
+    EXPECT_EQ(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES, "analysisd.ioc_kvdb_block_cache_bytes");
+    EXPECT_EQ(ioc::kvdb::kDefaultBlockCacheBytes, 64ULL * 1024 * 1024);
+
+    conf::Conf defaults(std::make_shared<conf::mocks::MockFileLoader>());
+    EXPECT_EQ(defaults.get<size_t>(conf::key::IOC_KVDB_BLOCK_CACHE_BYTES), ioc::kvdb::kDefaultBlockCacheBytes);
+}
+
+TEST(ConfTest, AgentCacheZeroLimits)
+{
+    SKIP_UNLESS_FILE_IS_LOADED();
+    logging::testInit();
+    ScopedEnv entriesEnv("WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES");
+    ScopedEnv bytesEnv("WAZUH_AGENT_METADATA_CACHE_MAX_BYTES");
+    conf::Conf configured(
+        conf::mocks::createMockFileLoader({{std::string(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), "0"},
+                                           {std::string(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), "0"}}));
+    configured.load();
+    EXPECT_EQ(configured.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 0u);
+    EXPECT_EQ(configured.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), 0u);
+    conf::Conf defaults(std::make_shared<conf::mocks::MockFileLoader>());
+    setEnv("WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES", "0");
+    EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 0u);
+    EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), 134217728u);
+    unsetEnv("WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES");
+    setEnv("WAZUH_AGENT_METADATA_CACHE_MAX_BYTES", "0");
+    EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 50000u);
+    EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), 0u);
+    setEnv("WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES", "0");
+    EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 0u);
+    EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), 0u);
+}
+
+TEST(ConfTest, UnsignedFileRangeGuard)
+{
+    SKIP_UNLESS_FILE_IS_LOADED();
+    logging::testInit();
+    ScopedEnv env("TEST_ENV_UNSIGNED_FILE");
+    const auto wide = std::numeric_limits<int64_t>::max();
+    for (const auto& value : {std::string("0"), std::to_string(wide), std::string("18446744073709551615")})
+    {
+        SCOPED_TRACE(value);
+        conf::Conf configured(conf::mocks::createMockFileLoader({{"analysisd.unsigned_file", value}}));
+        configured.addUnit<size_t>("analysisd.unsigned_file", "TEST_ENV_UNSIGNED_FILE", 7);
+        // The whole unsigned range validates, not only up to the signed maximum
+        ASSERT_NO_THROW(configured.load());
+        EXPECT_EQ(configured.get<size_t>("analysisd.unsigned_file"), static_cast<size_t>(std::stoull(value)));
+    }
+}
+
+// A negative value cannot mean anything for an unsigned setting: rather than falling back to the
+// default (so "-1" meant as "unlimited" silently became the default limit), the file is refused.
+TEST(ConfTest, NegativeUnsignedFileValueFailsValidation)
+{
+    SKIP_UNLESS_FILE_IS_LOADED();
+    logging::testInit();
+    for (const auto* value : {"-1", " -5", "-18446744073709551615"})
+    {
+        SCOPED_TRACE(value);
+        conf::Conf configured(
+            conf::mocks::createMockFileLoader({{std::string(conf::key::AGENT_METADATA_CACHE_MAX_BYTES), value}}));
+        try
+        {
+            configured.load();
+            ADD_FAILURE() << "load() accepted a negative unsigned value";
+        }
+        catch (const std::runtime_error& e)
+        {
+            EXPECT_THAT(e.what(), testing::HasSubstr("Expected an integer from 0 to"));
+        }
+    }
+}
+
+// Signed settings keep accepting negative values in the file.
+TEST(ConfTest, NegativeSignedFileValueStillValidates)
+{
+    SKIP_UNLESS_FILE_IS_LOADED();
+    logging::testInit();
+    ScopedEnv env("TEST_ENV_SIGNED_FILE");
+    conf::Conf configured(conf::mocks::createMockFileLoader({{"analysisd.signed_file", "-3"}}));
+    configured.addUnit<int64_t>("analysisd.signed_file", "TEST_ENV_SIGNED_FILE", 7);
+    ASSERT_NO_THROW(configured.load());
+    EXPECT_EQ(configured.get<int64_t>("analysisd.signed_file"), -3);
+}
+
+TEST(ConfTest, InvalidUnsignedEnvironmentFallsBack)
+{
+    SKIP_UNLESS_FILE_IS_LOADED();
+    logging::testInit();
+    ScopedEnv env("WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES");
+    conf::Conf configured(
+        conf::mocks::createMockFileLoader({{std::string(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), "31"}}));
+    configured.load();
+    conf::Conf defaults(std::make_shared<conf::mocks::MockFileLoader>());
+    for (const auto invalid : {"-1", "-18446744073709551615", " 1", "1x", "18446744073709551616"})
+    {
+        SCOPED_TRACE(invalid);
+        setEnv("WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES", invalid);
+        EXPECT_EQ(configured.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 31u);
+        EXPECT_EQ(defaults.get<size_t>(conf::key::AGENT_METADATA_CACHE_MAX_ENTRIES), 50000u);
+    }
 }
 
 } // namespace

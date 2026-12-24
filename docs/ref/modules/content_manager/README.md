@@ -31,30 +31,33 @@ Each update:
    - **Initial load** (no cursor): first waits until the global-map documents `FEED-GLOBAL`,
      `OSCPE-GLOBAL` and `CNA-MAPPING-GLOBAL` are present in `.wazuh-threatintel-vulnerabilities`
      (checked every 30 seconds), then downloads every document of the index. If the download fails
-     or the index returns no documents, the whole initial load starts again from the beginning after
-     30 seconds.
+     or the index returns no documents, it retries every 30 seconds from the last cursor it persisted
+     (every failed attempt is logged with its reason and that offset). A manager restart during the
+     initial load continues it from that cursor as well.
    - **Incremental update** (cursor stored): downloads only the documents whose `offset` is greater
      than the cursor.
 3. **Downloads with a point-in-time (PIT) snapshot**, sorted by `offset` and `_id`, `pageSize`
    documents per request. An initial load splits the index into `numSlices` parallel slices when
    `numSlices` is greater than 1; incremental updates are always sequential. A page request that
    fails (for example the indexer answering HTTP 429 under memory pressure) is repeated from the same
-   position, up to 5 times over about 2 minutes (5, 10, 20, 40 and 60 seconds apart). The indexer
+   position, up to 5 times over 135 seconds (5, 10, 20, 40 and 60 seconds apart). The indexer
    is asked to refuse a page it cannot answer over every shard (a node stopping during the download),
    so such a page is a failed request too, never a short last page, and a PIT it cannot open over
    every shard fails the attempt: a partial feed never moves the stored cursor (see
    [Searches and points in time](../indexer_connector/README.md#searches-and-points-in-time)). Only the slice
    that failed waits: the pages already downloaded, and the other slices, are kept. A page that still
    fails after that fails the download. A failed initial load (in a sliced load, once the other slices
-   have stopped at their next page) starts again **from the beginning** after 30 seconds; a failed
-   incremental update ends the run, and the next run resumes from the stored cursor.
+   have stopped at their next page) starts again after 30 seconds from the last cursor it persisted
+   (from the beginning when none was persisted yet); a failed incremental update ends the run, and
+   the next run resumes from the stored cursor.
 4. **Asks the Vulnerability Scanner to validate the result.** If the scanner reports the local feed
    as not usable, the stored cursor is invalidated and a full reload is retried after 30 seconds.
 5. **Stores the new cursor**, so the next update resumes from it.
 
-A stop of the manager during a download aborts it. The cursor already stored is kept for a sequential
-download; an interrupted parallel (sliced) initial load stores no cursor, so the next run starts the
-initial load again.
+A stop of the manager during a download aborts it. The cursor persisted so far is kept in both modes
+(a sequential download persists it on every flush of the consumer, a parallel one persists the lowest
+offset every slice has delivered at each flush), and an initial load left incomplete is marked as
+pending, so the next run continues it from that cursor instead of starting again.
 
 ## Configuration
 
@@ -77,11 +80,13 @@ places:
 
 | Path | Contents |
 |---|---|
-| `/var/wazuh-manager/queue/vd/vd_updater/rocksdb/updater_vulnerability_feed_manager_metadata/` | RocksDB database holding the cursor (`current_offset` column) |
+| `/var/wazuh-manager/queue/vd/vd_updater/rocksdb/updater_vulnerability_feed_manager_metadata/` | RocksDB database holding the cursor (`current_offset` column) and the marker of an initial load not yet completed (`initial_load_pending` column) |
 
 The Vulnerability Scanner deletes the whole `queue/vd/vd_updater/` directory when it finds its own
 feed database (`queue/vd/feed`) incomplete or unreadable at start, which forces the next update to be
-an initial load.
+an initial load. It keeps the directory when the database is incomplete only because an initial load
+was interrupted (the global maps sit near the end of the feed) and the database still holds the CVEs
+that load stored; that load then continues from its cursor.
 
 ## On-demand updates
 
@@ -108,21 +113,22 @@ The Content Manager logs to `/var/wazuh-manager/logs/wazuh-manager.log` under th
 | `IndexerDownloader: Failed to probe global-map documents in '<index>' (<error>). Waiting 30s before retrying.` | The global-map check itself failed (a warning from the third consecutive failure on; earlier failures log at debug level) |
 | `IndexerDownloader: Global-map documents present in '<index>'. Starting initial load.` | The global maps are indexed; the initial load proceeds |
 | `IndexerDownloader: Starting initial full load (slices=<n>)` | A full download started |
-| `IndexerDownloader: Retrying initial full load (attempt <n>) ...` | A previous full download failed (see the `Initial load failed` or `Slice <i> failed` line before it) or found the index empty, and the full download starts again from the beginning |
-| `IndexerDownloader: <who> page request failed (<error>) — retrying from the same position in <ms>ms (retry <k>/5).` | A page request failed and is repeated from the same position; nothing already downloaded is lost. While an indexer node is stopping, `<error>` may read `Search request failed with status 500: Server error`: the indexer refused a page it could not answer over every shard. A `500` alone does not identify a stopped node, and once the indexer's health check reports the cluster `red` the request fails earlier with `No available server` instead. A PIT the indexer refuses for the same reason is not a page request: it ends the attempt and shows in the `Initial load failed (<error>)` or `Action for 'vulnerability_feed_manager' failed` line as `Failed to create PIT. Error: Server error, Status code: 503`. `<who>` is `Slice <i> (<i+1>/<n>)` for a sliced load, `Download` for a sequential one. A warning: it means the indexer is rejecting or failing requests (HTTP 429 is the indexer's circuit breaker) |
+| `IndexerDownloader: Resuming initial full load from offset <m> (slices=<n>)` | An initial load interrupted earlier (stop, restart) continues from the cursor it persisted |
+| `IndexerDownloader: Retrying initial full load (attempt <n>) from offset <m> ...` | A previous attempt failed (see the `Initial load attempt <n> failed` or `Slice <i> failed` line before it) or found the index empty, and the download starts again from offset `<m>`, the last cursor persisted (`0`: from the beginning) |
+| `IndexerDownloader: <who> page request failed (<error>) — retrying from the same position in <ms>ms (retry <k>/5).` | A page request failed and is repeated from the same position; nothing already downloaded is lost. While an indexer node is stopping, `<error>` may read `Search request failed with status 500: Server error`: the indexer refused a page it could not answer over every shard. A `500` alone does not identify a stopped node, and once the indexer's health check reports the cluster `red` the request fails earlier with `No available server` instead. A PIT the indexer refuses for the same reason is not a page request: it ends the attempt and shows in the `Initial load attempt <n> failed (<error>)` or `Action for 'vulnerability_feed_manager' failed` line as `Failed to create PIT. Error: Server error, Status code: 503`. `<who>` is `Slice <i> (<i+1>/<n>)` for a sliced load, `Download` for a sequential one. A warning: it means the indexer is rejecting or failing requests (HTTP 429 is the indexer's circuit breaker) |
 | `IndexerDownloader: Slice <i> (<i+1>/<n>) in progress — <n> documents so far, cursor '<c>', <s>s elapsed` | A sliced full download is advancing (one line per slice at most once a minute) |
 | `IndexerDownloader: Slice <i> (<i+1>/<n>) complete — <n> docs in <ms>ms` | One slice of a full download finished (`interrupted` instead of `complete` when the module is stopping; `abandoned after another slice failed` when another slice exhausted its retries) |
 | `IndexerDownloader: Download in progress — <n> documents so far, cursor '<c>', <s>s elapsed` | A sequential download (full load with `numSlices` = 1, or an incremental update) is advancing (at most once a minute) |
 | `IndexerDownloader: Starting incremental update from offset <n>` | An incremental download started |
-| `IndexerDownloader: Initial load download phase complete — <n> documents, cursor: '<n>'` | A full download finished (`interrupted` instead of `complete` when the module stopped during it) |
+| `IndexerDownloader: Initial load download phase complete — <n> documents, cursor: '<n>'` | A full download finished (`interrupted` instead of `complete` when the module stopped during it). `— no documents after offset <m>.` instead when a resumed or retried load found nothing after its cursor: the earlier attempt had delivered everything |
 | `IndexerDownloader: Incremental update download phase complete — <n> documents, new cursor: '<n>'` | An incremental download finished (`interrupted` instead of `complete` when the module stopped during it) |
-| `IndexerDownloader: Slice <i> failed: <error> — the initial load will be retried` | One slice of a sliced full download still failed after its page retries (a warning); the whole download fails with it and starts again from the beginning |
-| `IndexerDownloader: Initial load failed (<error>) — retrying in 30s.` | A full download failed, with its reason (an info line for the first two attempts, a warning from the third on) |
+| `IndexerDownloader: Slice <i> failed: <error> — the initial load will be retried` | One slice of a sliced full download still failed after its page retries (a warning); the whole attempt fails with it and is retried from the last cursor persisted |
+| `IndexerDownloader: Initial load attempt <n> failed (<error>) — retrying in 30s from offset <m>.` | An initial-load attempt failed, with its reason and the offset the next attempt resumes from (an info line for the first two attempts, a warning from the third on) |
 | `IndexerDownloader: Indexer index not ready (0 documents) — retrying in 30s.` | A full download found the feed index empty (a warning from the third attempt on; earlier attempts log at debug level) |
 | `IndexerDownloader: downloaded feed is not ready after completion validation. The stored cursor was invalidated and a full reload will be retried in 30s.` | The Vulnerability Scanner reported the downloaded feed as not usable (a warning from the third consecutive rejection on; earlier rejections log at debug level) |
 | `IndexerDownloader: The point-in-time context could not be deleted on the indexer (<error>). The indexer releases it on its own within 5m of the last search that used it; no operator action is needed.` | Cleanup of a download's PIT failed; harmless |
 | `IndexerDownloader: Stop requested <when> — aborting.` (or `— slice <i> aborting.`, or `… while waiting for …`) | The module is stopping; the wait or download in progress is abandoned |
-| `IndexerDownloader: Initial load interrupted by stop request — cursor not persisted, <n> documents processed this cycle will be re-fetched on the next initial load.` | A sliced initial load was stopped; the next run starts the initial load again |
+| `IndexerDownloader: Initial load interrupted by stop request — <n> documents processed this cycle; the next initial load resumes from offset <m>.` | A sliced initial load was stopped; the next run continues it from offset `<m>` |
 | `Action for 'vulnerability_feed_manager' failed: Orchestration run failed: <error>.` | The update ended with an error (an error line); the next scheduled run retries it |
 | `Rejected <n> on-demand request(s) with 404 <period>: unknown topic (last: '<topic>').` | `POST /ondemand` named a topic that is not registered |
 | `Rejected <n> on-demand update(s) with 503 <period>: the on-demand lane is full (4 slot(s)) (last topic: '<topic>').` | 4 on-demand requests were already queued behind the ones running; the extra ones were refused |

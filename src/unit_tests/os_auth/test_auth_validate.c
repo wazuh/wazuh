@@ -949,6 +949,27 @@ static void test_validate_replacement_queues_the_replaced_agent(void **state) {
     assert_true(OS_IsAllowedID(&keys, "001") < 0);
 }
 
+static void test_validate_replacement_without_an_id_left_removes_nothing(void **state) {
+    /* The new agent could not be given an id, so the one it would replace stays. */
+    char response[2048] = {0};
+    int id_counter = keys.id_counter;
+    w_err_t err;
+
+    keys.id_counter = AGENT_ID_MAX;
+
+    expect_row(1, agent_info_row("never_connected"));
+    expect_string(__wrap__merror, formatted_msg,
+                  "Unable to add agent: "EXISTENT_AGENT1". No automatic agent ID is left (the last one is 99999999).");
+
+    err = validate(response, NEW_IP1, EXISTENT_AGENT1, NULL, NULL);
+    keys.id_counter = id_counter;
+
+    assert_int_equal(err, OS_INVALID);
+    assert_string_equal(response, "ERROR: No agent ID left");
+    assert_removed_ids(NULL, NULL);
+    assert_true(OS_IsAllowedID(&keys, "001") >= 0);
+}
+
 static void test_validate_missing_rows_leave_response_and_keystore_untouched(void **state) {
     /* Every byte of the buffer is set beforehand: "untouched" has to mean not even cleared. */
     char response[2048];
@@ -1241,6 +1262,7 @@ int main(void) {
         cmocka_unit_test_setup(test_w_auth_check_replace_agent_success, setup_validate_force_enabled),
         cmocka_unit_test_setup(test_w_auth_check_replace_agent_backlog_full, setup_validate_force_enabled),
         cmocka_unit_test_setup_teardown(test_validate_replacement_queues_the_replaced_agent, setup_holders, teardown_holders),
+        cmocka_unit_test_setup_teardown(test_validate_replacement_without_an_id_left_removes_nothing, setup_holders, teardown_holders),
         cmocka_unit_test_setup_teardown(test_validate_missing_rows_leave_response_and_keystore_untouched, setup_holders, teardown_holders),
         cmocka_unit_test_setup_teardown(test_validate_unreadable_row_refuses_and_removes_nothing, setup_holders, teardown_holders),
         cmocka_unit_test_setup_teardown(test_validate_holder_replaced_once_is_judged_again, setup_holders, teardown_holders),

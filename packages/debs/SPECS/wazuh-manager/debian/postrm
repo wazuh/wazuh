@@ -108,8 +108,9 @@ case "$1" in
                 # If the directory is not empty, copy the files into ${CONF_DIR}, which wazuh-manager
                 # can write: --remove-destination replaces a link planted at a destination instead of
                 # writing through it. Only files are left to copy, into ${CONF_DIR} itself, so no
-                # directory below it is on the way.
-                if [ -n "$(ls -A ${DIR}/tmp/conffiles)" ]; then
+                # directory below it is on the way. As above, only into a configuration directory that
+                # still exists.
+                if [ -d ${CONF_DIR} ] && [ -n "$(ls -A ${DIR}/tmp/conffiles)" ]; then
                     cp -f --remove-destination ${DIR}/tmp/conffiles/* ${CONF_DIR} \
                         || echo "WARNING: some configuration files could not be kept in ${CONF_DIR}." >&2
                 fi

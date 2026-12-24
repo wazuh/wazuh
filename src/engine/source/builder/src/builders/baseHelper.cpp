@@ -333,7 +333,8 @@ baseHelperBuilder(const json::Json& definition, const std::shared_ptr<const IBui
             // Check for reference
             if (strValue.find(syntax::field::REF_ANCHOR) == 0)
             {
-                auto parseRes = parsers::getHelperRefArgParser()(strValue, 0);
+                // The whole value must be the reference: only trailing whitespace may follow it
+                auto parseRes = (parsers::getHelperRefArgParser() << parsers::getEndOfInputParser(true))(strValue, 0);
                 if (!parseRes.success())
                 {
                     throw std::runtime_error(fmt::format("Failed to parse helper reference '{}: {}'{}",

@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -353,14 +354,14 @@ class TOfflineRegistry final
                 throw std::system_error {static_cast<int>(result), std::system_category(), "Error reading String value of: " + valueName};
             }
 
-            // As the ANSI registry functions, the string types are converted and the rest is returned as is.
-            if (type == REG_SZ || type == REG_EXPAND_SZ || type == REG_MULTI_SZ)
+            // As Utils::Registry::string(), a value of another type is refused.
+            if (type != REG_SZ && type != REG_EXPAND_SZ && type != REG_MULTI_SZ)
             {
-                const auto text {reinterpret_cast<const wchar_t*>(data.data())};
-                return Utils::EncodingWindowsHelper::wstringToStringAnsi(std::wstring(text, wcsnlen(text, size / sizeof(wchar_t))));
+                throw std::runtime_error {"Registry value is not a string: " + valueName};
             }
 
-            return std::string {reinterpret_cast<const char*>(data.data())};
+            const auto text {reinterpret_cast<const wchar_t*>(data.data())};
+            return Utils::EncodingWindowsHelper::wstringToStringAnsi(std::wstring(text, wcsnlen(text, size / sizeof(wchar_t))));
         }
 
         bool string(const std::string& valueName, std::string& value) const

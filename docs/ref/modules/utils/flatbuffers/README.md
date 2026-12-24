@@ -38,8 +38,10 @@ is parsed from JSON by a `flatbuffers::Parser` loaded with the embedded schema t
 stored as a FlatBuffers buffer in a column of the scanner's RocksDB database (an update
 re-reads the stored buffer, patches it as JSON and re-parses it); the candidate,
 description and remediation records derived from each `cve5` entry use the other three
-schemas. Every read verifies the buffer (`flatbuffers::Verifier`) before a scan accesses
-it in place. The tables and fields are documented in the
+schemas. An update verifies the stored `cve5` or `packageTranslation` buffer
+(`flatbuffers::Verifier`) before patching it, and a read of a stored translation, candidate
+or remediation record verifies it before accessing it in place; description records are
+read without that check. The tables and fields are documented in the
 [Vulnerability Scanner schemas](../../vulnerability-scanner/flatbuffers.md).
 
 ## Checking a JSON sample against a schema

@@ -88,7 +88,7 @@ metadata:
   author: <ORGANIZATION/AUTHOR OF DECODER>
   date: <YYYY-MM-DD>
   references:
-    - https://github.com/wazuh/wazuh/tree/5.0.0/docs/ref/modules/engine/
+    - https://github.com/wazuh/wazuh/tree/5.0.1/docs/ref/modules/engine/
   compatibility:
     - Wazuh 5.0
   supports:

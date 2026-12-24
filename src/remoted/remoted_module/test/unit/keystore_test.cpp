@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "auth/keystore.hpp"
+#include "inotifyTestHelper.hpp"
 
 using namespace remoted::auth;
 
@@ -448,6 +449,18 @@ namespace
 
         EXPECT_TRUE(waitFor([&] { return keyOf(keystore, 9999).has_value(); }));
         EXPECT_FALSE(keyOf(keystore, 3824).has_value());
+    }
+
+    TEST_F(KeystoreTest, WatcherRestsAfterARearm)
+    {
+        writeFile("3824 debian10 any ab3193e717865907fc0d347fe49f854699d497e441dd7f4d4c48052334363751\n");
+        // An interval longer than the test: only a working watch can pick up the rewrite.
+        Keystore keystore(m_path, /*refreshIntervalSeconds=*/60);
+
+        ASSERT_NO_FATAL_FAILURE(remoted::test::expectSingleRearmAfterMoveSelf(m_path));
+
+        writeFile("9999 debian11 any ab3193e717865907fc0d347fe49f854699d497e441dd7f4d4c48052334363751\n");
+        EXPECT_TRUE(waitFor([&] { return keyOf(keystore, 9999).has_value(); }));
     }
 
     // Races a background writer (repeatedly rewriting the file between two fully-valid but

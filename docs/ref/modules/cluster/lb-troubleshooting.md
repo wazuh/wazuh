@@ -36,8 +36,9 @@ A newly enrolled agent is known to the master immediately and to the workers a f
 Requests routed to a worker in between are rejected. The measured windows, per replicated file, are
 in [§7.1 of the architecture page](lb.md#71-replicated-state-brief-401s-after-enrollment).
 
-The agent recovers unattended, by retrying or, when it takes the `unknown_agent` answer for the loss
-of its identity, by enrolling again once more; neither needs action. A real agent enrolling through a balancer typically meets **three
+The agent recovers unattended: it keeps retrying the credential it holds for up to
+`agent.https_unknown_agent_retry` (30 s by default), and enrolls again only if a node still answers
+`unknown_agent` after that; neither needs action. A real agent enrolling through a balancer typically meets **three
 different errors in the same burst** — a `503`, a `401`, and possibly a TLS error under passthrough
 — all from the same cause.
 
@@ -436,7 +437,7 @@ agents there: remove the node from the balancer yourself and restart it.
 |---|---|---|
 | `401` right after enrolling | replication window | **yes**, clears within ~25 s |
 | `401` persistent | clock drift | no |
-| `401 token_unknown` | token not replicated yet | **yes**, clears within ~15 s |
+| `401 token_unknown` | token not replicated yet | **yes**, clears within ~13 s |
 | `401 token_expired` / `token_revoked` | the token itself is dead | no, final: the agent deletes its token file; create a new token |
 | `403` on configuration download | node has not met the agent yet | **yes**, scales with node count |
 | `404` on everything | `global_prefix` mismatch, or path rewriting | no |

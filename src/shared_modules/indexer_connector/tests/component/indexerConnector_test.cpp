@@ -19,6 +19,7 @@
 #include "gtest/gtest.h"
 #include <atomic>
 #include <chrono>
+#include <external/cpp-httplib/httplib.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -728,4 +729,102 @@ TEST_F(IndexerConnectorTest, AConnectorKeepsWorkingAfterItsSessionIsDestroyed)
     }
 
     ASSERT_TRUE(connector->isAvailable());
+}
+
+// ─── FakeIndexer health routes ────────────────────────────────────────────────
+
+/**
+ * @brief The fake serves the index-scoped health route, with the shape `_cluster/health` really has.
+ *
+ * This is the route the connector probes with, so the rest of the suite drives it indirectly. What
+ * this case adds is the contract the others take for granted: 200, a bare OBJECT (not the one-row
+ * array the cluster-wide `_cat/health` answered with) carrying `status`, a health-request count that
+ * moves, and -- the part the whole change rests on -- that a path holding `*` and `,` reaches the
+ * regex handler at all.
+ */
+TEST_F(IndexerConnectorTest, ScopedClusterHealthRouteAnswersAnObjectAndCountsAsAHealthRequest)
+{
+    const auto before = m_indexerServers[A_IDX]->healthRequests();
+
+    httplib::Client client(INDEXER_HOSTNAME, A_PORT);
+    const auto response = client.Get("/_cluster/health/wazuh-*,.wazuh-*");
+
+    ASSERT_TRUE(response) << "the fake did not route GET /_cluster/health/wazuh-*,.wazuh-*";
+    ASSERT_EQ(200, response->status);
+
+    nlohmann::json body;
+    ASSERT_NO_THROW(body = nlohmann::json::parse(response->body)) << response->body;
+    ASSERT_TRUE(body.is_object()) << body.dump();
+    ASSERT_FALSE(body.is_array()) << body.dump();
+    ASSERT_TRUE(body.contains("status")) << body.dump();
+    ASSERT_EQ("green", body.at("status").get<std::string>());
+
+    ASSERT_EQ(before + 1, m_indexerServers[A_IDX]->healthRequests());
+}
+
+// ─── Answers a host in the indexer's place can give ──────────────────────────
+
+/**
+ * @brief A redirection is not followed: the request carries the indexer credentials, which must not reach an
+ * address the configuration does not name.
+ *
+ * B redirects its health route to A, which is green. Followed, the probe would see A's answer and call B
+ * available; A must not receive the request at all.
+ */
+TEST_F(IndexerConnectorTest, HealthProbeDoesNotFollowARedirection)
+{
+    m_indexerServers[B_IDX]->setHealthAnswer(
+        [](httplib::Response& res) { res.set_redirect(A_ADDRESS + "/_cluster/health/wazuh-*,.wazuh-*", 302); });
+
+    nlohmann::json config;
+    config["hosts"] = nlohmann::json::array({B_ADDRESS});
+
+    IndexerConnectorSync connector(config);
+
+    EXPECT_FALSE(connector.isAvailable());
+    EXPECT_GE(m_indexerServers[B_IDX]->healthRequests(), 1);
+    EXPECT_EQ(m_indexerServers[A_IDX]->healthRequests(), 0) << "the redirection target must not be requested";
+}
+
+/**
+ * @brief A health answer larger than the limit of the probe is refused: the host is unavailable, whatever the
+ * body says.
+ */
+TEST_F(IndexerConnectorTest, HealthProbeRefusesAnAnswerOverTheSizeLimit)
+{
+    constexpr std::size_t TWO_MEBIBYTES {2 * 1024 * 1024};
+    m_indexerServers[A_IDX]->setHealthAnswer(
+        [](httplib::Response& res)
+        {
+            res.set_content(R"({"status":"green","padding":")" + std::string(TWO_MEBIBYTES, 'p') + R"("})",
+                            "application/json");
+        });
+
+    nlohmann::json config;
+    config["hosts"] = nlohmann::json::array({A_ADDRESS});
+
+    IndexerConnectorSync connector(config);
+
+    EXPECT_FALSE(connector.isAvailable());
+}
+
+/**
+ * @brief A health answer nested deeper than the connector handles is refused instead of parsed.
+ */
+TEST_F(IndexerConnectorTest, HealthProbeRefusesAnAnswerNestedTooDeep)
+{
+    constexpr std::size_t DEPTH {100000};
+    m_indexerServers[A_IDX]->setHealthAnswer(
+        [](httplib::Response& res)
+        {
+            res.set_content(R"({"status":"green","deep":)" + std::string(DEPTH, '[') + std::string(DEPTH, ']') + "}",
+                            "application/json");
+        });
+
+    nlohmann::json config;
+    config["hosts"] = nlohmann::json::array({A_ADDRESS});
+
+    IndexerConnectorSync connector(config);
+
+    EXPECT_FALSE(connector.isAvailable());
 }

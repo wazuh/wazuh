@@ -12,10 +12,12 @@
 #include "digest.hpp"
 #include "fakeSysSeams.hpp"
 #include "fakeTaskIdStore.hpp"
+#include "fakeTaskReadiness.hpp"
 #include "fakeVdOffsetStore.hpp"
 #include "jwtSigner.hpp"
 #include "mockCallbackSink.hpp"
 #include "mockHttpPerformer.hpp"
+#include "moduleLogCapture.hpp"
 
 #include "external/nlohmann/json.hpp"
 
@@ -107,7 +109,8 @@ namespace
                        m_compressionGate,
                        m_taskStore,
                        m_vdOffsetStore,
-                       [this] { return m_hostJson; })
+                       [this] { return m_hostJson; },
+                       &m_readiness)
             {
             }
 
@@ -141,6 +144,7 @@ namespace
             FakeWaiter m_waiter;
             FakeTaskIdStore m_taskStore;
             FakeVdOffsetStore m_vdOffsetStore;
+            FakeTaskReadiness m_readiness;
             std::string m_hostJson; ///< Injected Notify host block ("" -> omitted).
             ControlStream m_stream;
     };
@@ -1056,10 +1060,8 @@ TEST_F(ControlStreamTest, NotifyTasksAreDispatchedAndDeduped)
 
 TEST_F(ControlStreamTest, DurableStoreIsCheckedBeforeDispatchSoARejectionDropsTheTask)
 {
-    // Simulates the durable registry either already holding this task_id
-    // (a genuine duplicate) or being unreachable (fail-closed): in
-    // both cases checkAndRecord() returning false must drop the task before
-    // any handler runs, never after.
+    // Simulates the durable registry already holding this task_id: the
+    // duplicate must be dropped before any handler runs, never after.
     const std::string body = R"({"status":"ok","tasks":[)"
                              R"({"task_id":"blocked","task_type":"active_response","payload":{}}]})";
     m_taskStore.forceDuplicate("blocked");
@@ -1137,7 +1139,7 @@ TEST_F(ControlStreamTest, RemoteUpgradeDownloadsVerifiesAndDeliversInsteadOfOnTa
     // A remote_upgrade task is intercepted before the generic on_task
     // callback -- its WPK is downloaded via /download and sha1-verified here,
     // and only onUpgradeReady (never onTask) is called for it. The task_id is
-    // already durably recorded by this point (checked in collectFreshTasks,
+    // already durably recorded by this point (checked in drainPendingTasks,
     // before planning/dispatch), so this is what makes the eventual installer
     // run idempotent across the restart it triggers.
     const std::string wpkBytes = "fake-wpk-bytes";
@@ -1276,6 +1278,566 @@ TEST_F(ControlStreamTest, TaskWithoutATaskIdIsSkippedAndTheRestOfTheBatchSurvive
     m_stream.step(m_waiter);
 }
 
+TEST_F(ControlStreamTest, TaskWaitsUntilTheConsumerIsReadyInsteadOfBeingDropped)
+{
+    // The manager marks a task delivered as soon as a Notify carries it, so a
+    // task the consumer is not ready for yet (its daemons are still starting)
+    // has to wait here: dropping it would lose it for good. It is not even
+    // recorded until it can run.
+    const std::string body = R"({"tasks":[{"task_id":"t1","task_type":"active_response","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    m_readiness.ready = false;
+
+    m_stream.step(m_waiter); // Startup.
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+    m_stream.step(m_waiter); // Notify: t1 queued.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+    EXPECT_TRUE(m_taskStore.calls().empty());
+
+    m_readiness.ready = true;
+    EXPECT_CALL(m_sink, onTask("t1", "active_response", "{}"));
+    m_stream.step(m_waiter); // Dispatched before this step's Notify goes out.
+    EXPECT_THAT(m_taskStore.calls(), ::testing::ElementsAre("t1"));
+}
+
+TEST_F(ControlStreamTest, RegistryNotAnsweringKeepsTheTasksAndIsAskedOncePerStep)
+{
+    // A registry that does not answer (agent-info still starting) is neither a
+    // duplicate nor a reason to drop the task: it stays pending, and the rest
+    // of the queue is not asked about this step, so the control thread pays the
+    // registry's bounded wait once, not once per task.
+    const std::string body = R"({"tasks":[)"
+                             R"({"task_id":"t1","task_type":"active_response","payload":{}},)"
+                             R"({"task_id":"t2","task_type":"active_response","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    m_taskStore.setUnavailable(true);
+
+    m_stream.step(m_waiter); // Startup.
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+    EXPECT_CALL(m_sink, onTaskFailed(_, _, _)).Times(0);
+    m_stream.step(m_waiter); // Notify: t1 asked, t2 not.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+    EXPECT_THAT(m_taskStore.calls(), ::testing::ElementsAre("t1"));
+
+    m_taskStore.setUnavailable(false);
+    EXPECT_CALL(m_sink, onTask("t1", "active_response", "{}"));
+    EXPECT_CALL(m_sink, onTask("t2", "active_response", "{}"));
+    m_stream.step(m_waiter);
+    EXPECT_THAT(m_taskStore.calls(), ::testing::ElementsAre("t1", "t1", "t2"));
+}
+
+TEST_F(ControlStreamTest, ATaskIdAlreadyPendingIsQueuedOnce)
+{
+    const std::string body = R"({"tasks":[{"task_id":"t1","task_type":"active_response","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    m_readiness.ready = false;
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: t1 queued.
+    m_stream.step(m_waiter); // Notify: t1 again, already queued.
+
+    m_readiness.ready = true;
+    EXPECT_CALL(m_sink, onTask("t1", "active_response", "{}")).Times(1);
+    m_stream.step(m_waiter);
+    EXPECT_THAT(m_taskStore.calls(), ::testing::ElementsAre("t1"));
+}
+
+TEST_F(ControlStreamTest, PendingTaskIsGivenUpAsFailedAfterConfigDeferMax)
+{
+    const std::string body = R"({"tasks":[{"task_id":"t1","task_type":"agent_restart","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)))
+    .WillRepeatedly(Return(response(TransportStatus::Ok, 200, "{}")));
+    m_readiness.ready = false;
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: t1 queued.
+
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS - 1});
+    EXPECT_CALL(m_sink, onTaskFailed(_, _, _)).Times(0);
+    m_stream.step(m_waiter); // Still within the limit.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+
+    m_clock.advance(std::chrono::seconds {1});
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+    EXPECT_CALL(m_sink, onTaskFailed("t1", "agent_restart", _));
+    m_stream.step(m_waiter);
+
+    m_readiness.ready = true;
+    m_stream.step(m_waiter); // Nothing left to dispatch.
+    EXPECT_TRUE(m_taskStore.calls().empty());
+}
+
+TEST_F(ControlStreamTest, ConfigChangeWaitsForThePendingTasksAndFollowsThem)
+{
+    // A Notify bringing both tasks and a configuration change: the tasks go
+    // first, with the configuration on disk (the consumer opens its gate for
+    // them), and the new configuration is downloaded once they are dispatched --
+    // its reload would otherwise restart the daemons they are handed to.
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+    const std::string agent = R"("agent":{"groups":["default"],"config_token":"default","config_hash":")" +
+                              blobHash + R"("})";
+    const std::string withTasks =
+        R"({"tasks":[{"task_id":"t1","task_type":"active_response","payload":{}}],)" + agent + "}";
+    const std::string withoutTasks = "{" + agent + "}";
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, withTasks)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, withoutTasks)))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        EXPECT_EQ("/download", spec.target);
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }));
+    m_readiness.ready = false;
+
+    m_stream.step(m_waiter); // Startup.
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+    EXPECT_CALL(m_sink, onConfigDownloaded(_, _)).Times(0);
+    m_stream.step(m_waiter); // Notify: t1 queued, gate opened for it, download deferred.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+    EXPECT_THAT(m_readiness.releaseCalls, ::testing::ElementsAre(blobHash));
+    EXPECT_EQ("abc", m_configHash.get());
+
+    m_readiness.ready = true;
+    {
+        ::testing::InSequence order;
+        EXPECT_CALL(m_sink, onTask("t1", "active_response", "{}"));
+        EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+    }
+    m_stream.step(m_waiter); // t1 dispatched, then this step's Notify downloads.
+    EXPECT_EQ(blobHash, m_configHash.get());
+}
+
+TEST_F(ControlStreamTest, ConfigGoesFirstWhenTheGateCannotOpenForTheTasks)
+{
+    // A consumer that cannot start with what is on disk (nothing validated
+    // there yet, or a downloaded configuration already being applied) keeps its
+    // gate closed: the configuration is downloaded at once, and the tasks wait
+    // for the gate its apply opens.
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+    const std::string notify =
+        R"({"tasks":[{"task_id":"t1","task_type":"active_response","payload":{}}],)"
+        R"("agent":{"groups":["default"],"config_token":"default","config_hash":")" + blobHash + R"("}})";
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notify)))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }));
+    m_readiness.ready = false;
+    m_readiness.releaseResult = false;
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+    EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: download now, t1 stays queued.
+    EXPECT_TRUE(m_taskStore.calls().empty());
+}
+
+TEST_F(ControlStreamTest, ConfigWaitsForRunningTaskWorkUpToConfigDeferMax)
+{
+    // Nothing queued, but the consumer still runs work for dispatched tasks (a
+    // restart being dispatched, say): the configuration waits for it, bounded.
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+    const std::string notify =
+        R"({"agent":{"groups":["default"],"config_token":"default","config_hash":")" + blobHash + R"("}})";
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notify)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notify)))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        EXPECT_EQ("/download", spec.target);
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }));
+    m_readiness.blocker = ConfigApplyBlocker::Tasks;
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: deferred.
+    EXPECT_EQ("abc", m_configHash.get());
+
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS});
+    EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+    m_stream.step(m_waiter); // Notify: waited long enough, downloads.
+}
+
+TEST_F(ControlStreamTest, ConfigWaitsANotifyForARestartDispatchedWithIt)
+{
+    // The consumer starts a restart's work on its dispatcher thread, after this
+    // Notify's own checks: the configuration that came with it waits for the next
+    // Notify, by when the consumer reports that work itself.
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+    const std::string agent = R"("agent":{"groups":["default"],"config_token":"default","config_hash":")" +
+                              blobHash + R"("})";
+    const std::string withTask =
+        R"({"tasks":[{"task_id":"t1","task_type":"agent_restart","payload":{}}],)" + agent + "}";
+    const std::string withoutTask = "{" + agent + "}";
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, withTask)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, withoutTask)))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }));
+    EXPECT_CALL(m_sink, onTask("t1", "agent_restart", "{}"));
+
+    m_stream.step(m_waiter); // Startup.
+    EXPECT_CALL(m_sink, onConfigDownloaded(_, _)).Times(0);
+    m_stream.step(m_waiter); // Notify: t1 dispatched, configuration deferred.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+
+    EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+    m_stream.step(m_waiter); // Nothing reported as running: downloads.
+}
+
+TEST_F(ControlStreamTest, ConfigWaitsForAnUpgradeInProgressBeyondConfigDeferMax)
+{
+    // Restarting the agent in the middle of an upgrade could leave it half
+    // upgraded, so an upgrade holds the configuration for as long as it lasts.
+    const std::string notify =
+        R"({"agent":{"groups":["default"],"config_token":"default","config_hash":"def"}})";
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(response(TransportStatus::Ok, 200, notify)));
+    m_readiness.blocker = ConfigApplyBlocker::Upgrade;
+    EXPECT_CALL(m_sink, onConfigDownloaded(_, _)).Times(0);
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: deferred.
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS + 1});
+    m_stream.step(m_waiter); // Still deferred.
+    EXPECT_EQ("abc", m_configHash.get());
+}
+
+TEST_F(ControlStreamTest, ConfigDeferMaxGivesUpOnThePendingTasksBeforeApplying)
+{
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+    const std::string agent = R"("agent":{"groups":["default"],"config_token":"default","config_hash":")" +
+                              blobHash + R"("})";
+    const std::string withTasks =
+        R"({"tasks":[{"task_id":"t1","task_type":"agent_reload","payload":{}}],)" + agent + "}";
+    const std::string withoutTasks = "{" + agent + "}";
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, withTasks)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, withoutTasks)))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }));
+    m_readiness.ready = false;
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: t1 queued, download deferred.
+
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS});
+    {
+        ::testing::InSequence order;
+        EXPECT_CALL(m_sink, onTaskFailed("t1", "agent_reload", _));
+        EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+    }
+    m_stream.step(m_waiter);
+}
+
+TEST_F(ControlStreamTest, OnlyActiveResponsesRunRightAfterAWpkHandOff)
+{
+    // Once a WPK is handed over, the consumer's installer is about to run. A
+    // restart, a reload or another upgrade would interrupt it, so they wait;
+    // an active response restarts nothing and goes ahead.
+    const std::string wpkBytes = "fake-wpk-bytes";
+    const std::string wpkSha1 = sha1Hex(wpkBytes.data(), wpkBytes.size());
+    const std::string upgrade = R"({"tasks":[{"task_id":"up-1","task_type":"remote_upgrade",)"
+                                R"("payload":{"wpk_file":"agent.wpk","wpk_sha1":")" +
+                                wpkSha1 + R"(","installer":"upgrade.sh"}}]})";
+    const std::string followUps = R"({"tasks":[)"
+                                  R"({"task_id":"t-restart","task_type":"agent_restart","payload":{}},)"
+                                  R"({"task_id":"t-ar","task_type":"active_response","payload":{}}]})";
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, upgrade)))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << wpkBytes;
+        return response(TransportStatus::Ok, 200);
+    }))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, followUps)))
+    .WillRepeatedly(Return(response(TransportStatus::Ok, 200, "{}")));
+    EXPECT_CALL(m_sink, onUpgradeReady("up-1", _, _, _));
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: WPK fetched and handed over off the control thread.
+    m_stream.joinUpgradeWork();
+
+    EXPECT_CALL(m_sink, onTask("t-ar", "active_response", "{}"));
+    EXPECT_CALL(m_sink, onTask("t-restart", _, _)).Times(0);
+    m_stream.step(m_waiter); // Notify: the active response runs, the restart waits.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+
+    m_clock.advance(std::chrono::seconds {30});
+    EXPECT_CALL(m_sink, onTask("t-restart", "agent_restart", "{}"));
+    m_stream.step(m_waiter);
+}
+
+TEST_F(ControlStreamTest, RegistryIsAskedOnceAcrossBothDrainsOfAStep)
+{
+    // A step drains the queue twice: before its own request and after the Notify it
+    // receives. A registry that did not answer the first is not asked again by the second.
+    const std::string first = R"({"tasks":[{"task_id":"t1","task_type":"active_response","payload":{}}]})";
+    const std::string second = R"({"tasks":[{"task_id":"t2","task_type":"active_response","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, first)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, second)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    m_taskStore.setUnavailable(true);
+
+    m_stream.step(m_waiter); // Startup.
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+    m_stream.step(m_waiter); // Notify: t1 asked after it.
+    m_stream.step(m_waiter); // t1 asked before the Notify; t2 queued after it, not asked.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+    EXPECT_THAT(m_taskStore.calls(), ::testing::ElementsAre("t1", "t1"));
+
+    m_taskStore.setUnavailable(false);
+    EXPECT_CALL(m_sink, onTask("t1", "active_response", "{}"));
+    EXPECT_CALL(m_sink, onTask("t2", "active_response", "{}"));
+    m_stream.step(m_waiter);
+}
+
+TEST_F(ControlStreamTest, ATaskIdTheRegistryCannotBeAskedAboutFailsAtOnce)
+{
+    // The id goes verbatim into the registry's query: one that would malform it would get
+    // an error on every attempt, and hold every task queued behind it until it expired.
+    const std::string longId(129, 'a');
+    const std::string body = R"({"tasks":[)"
+                             R"({"task_id":"bad\"id","task_type":"active_response","payload":{}},)"
+                             R"({"task_id":")" + longId + R"(","task_type":"active_response","payload":{}},)"
+                             R"({"task_id":"t1","task_type":"active_response","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)));
+    EXPECT_CALL(m_sink, onTaskFailed("bad\"id", "active_response", "invalid task_id"));
+    EXPECT_CALL(m_sink, onTaskFailed(std::string(64, 'a') + "...", "active_response", "invalid task_id"));
+    EXPECT_CALL(m_sink, onTask("t1", "active_response", "{}"));
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify.
+    EXPECT_THAT(m_taskStore.calls(), ::testing::ElementsAre("t1"));
+}
+
+TEST_F(ControlStreamTest, PendingTasksAreCappedAndAnIdAlreadyQueuedDoesNotCount)
+{
+    std::string tasks;
+
+    for (int i = 0; i < 512; ++i)
+    {
+        tasks += R"({"task_id":"t)" + std::to_string(i) + R"(","task_type":"active_response","payload":{}},)";
+    }
+
+    tasks += R"({"task_id":"t0","task_type":"active_response","payload":{}},)";
+    tasks += R"({"task_id":"t512","task_type":"active_response","payload":{}})";
+    const std::string body = R"({"tasks":[)" + tasks + "]}";
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")));
+    m_readiness.ready = false;
+    EXPECT_CALL(m_sink, onTaskFailed(_, _, _)).Times(0);
+    EXPECT_CALL(m_sink, onTaskFailed("t512", "active_response", "too many tasks waiting to be dispatched"));
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: 512 queued, t0 again ignored, t512 refused.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+
+    m_readiness.ready = true;
+    EXPECT_CALL(m_sink, onTask(_, "active_response", "{}")).Times(512);
+    m_stream.step(m_waiter);
+    EXPECT_EQ(512U, m_taskStore.calls().size());
+}
+
+namespace
+{
+    /// A Notify carrying @p taskId (an agent_reload) and the configuration @p configHash.
+    std::string notifyWith(const std::string& taskId, const std::string& configHash)
+    {
+        const std::string agent = R"("agent":{"groups":["default"],"config_token":"default","config_hash":")" +
+                                  configHash + R"("})";
+
+        if (taskId.empty())
+        {
+            return "{" + agent + "}";
+        }
+
+        return R"({"tasks":[{"task_id":")" + taskId + R"(","task_type":"agent_reload","payload":{}}],)" + agent +
+               "}";
+    }
+} // namespace
+
+TEST_F(ControlStreamTest, ConfigDeferMaxKeepsTheYoungerTasksWhereTheApplyOnlyReloadsTheDaemons)
+{
+    // Linux and macOS: applying the configuration reloads the other daemons and this process
+    // keeps its queue. A task received after the configuration started waiting has not had
+    // its own time yet: it waits for that reload and runs after it.
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+    m_config.configApplyRestartsProcess = false;
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("t1", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("t2", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }))
+    .WillRepeatedly(Return(response(TransportStatus::Ok, 200, "{}")));
+    m_readiness.ready = false;
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: t1 queued, download deferred.
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS - 100});
+    m_stream.step(m_waiter); // Notify: t2 queued.
+
+    m_clock.advance(std::chrono::seconds {100});
+    EXPECT_CALL(m_sink, onTaskFailed("t1", "agent_reload", _)); // Its own time is up.
+    EXPECT_CALL(m_sink, onTaskFailed("t2", _, _)).Times(0);
+    EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+    m_stream.step(m_waiter);
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+
+    m_readiness.ready = true;
+    EXPECT_CALL(m_sink, onTask("t2", "agent_reload", "{}"));
+    m_stream.step(m_waiter);
+}
+
+TEST_F(ControlStreamTest, ConfigDeferMaxGivesUpOnTheTasksWhereTheApplyRestartsTheProcess)
+{
+    // Windows: applying the configuration restarts the whole service, and the queue would
+    // go with it unreported.
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+    m_config.configApplyRestartsProcess = true;
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("t1", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("t2", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }));
+    m_readiness.ready = false;
+    EXPECT_CALL(m_sink, onTask(_, _, _)).Times(0);
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify: t1 queued, download deferred.
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS - 100});
+    m_stream.step(m_waiter); // Notify: t2 queued.
+
+    m_clock.advance(std::chrono::seconds {100});
+    {
+        ::testing::InSequence order;
+        EXPECT_CALL(m_sink, onTaskFailed("t1", "agent_reload", _));
+        EXPECT_CALL(m_sink, onTaskFailed("t2", "agent_reload",
+                                         "the shared configuration could not wait any longer for it"));
+        EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+    }
+    m_stream.step(m_waiter);
+}
+
+TEST_F(ControlStreamTest, TheTimeAnUpgradeTakesDoesNotCountAgainstTheTasks)
+{
+    // The configuration waits for an upgrade without a limit, and only then for the tasks,
+    // up to configDeferMax from the moment the upgrade is over.
+    const std::string blob = "new-config-bytes";
+    const std::string blobHash = sha256Hex(blob.data(), blob.size());
+
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, notifyWith("", blobHash))))
+    .WillOnce(Invoke(
+                  [&](const HttpRequestSpec & spec)
+    {
+        std::ofstream file {spec.responseFilePath, std::ios::binary};
+        file << blob;
+        return response(TransportStatus::Ok, 200);
+    }));
+    m_readiness.blocker = ConfigApplyBlocker::Upgrade;
+
+    m_stream.step(m_waiter); // Startup.
+    EXPECT_CALL(m_sink, onConfigDownloaded(_, _)).Times(0);
+    m_stream.step(m_waiter); // Notify: deferred for the upgrade.
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS * 3});
+    m_stream.step(m_waiter); // Still upgrading.
+
+    m_readiness.blocker = ConfigApplyBlocker::Tasks; // Upgrade over; a restart's work runs.
+    m_clock.advance(std::chrono::seconds {m_config.configDeferMaxS - 1});
+    m_stream.step(m_waiter); // Not yet configDeferMax since the upgrade ended.
+    ::testing::Mock::VerifyAndClearExpectations(&m_sink);
+
+    m_clock.advance(std::chrono::seconds {1});
+    EXPECT_CALL(m_sink, onConfigDownloaded(blobHash, _));
+    m_stream.step(m_waiter);
+}
+
 TEST_F(ControlStreamTest, MalformedNotifyBodyIsIgnored)
 {
     EXPECT_CALL(m_performer, perform(_))
@@ -1293,7 +1855,7 @@ TEST_F(ControlStreamTest, ASingleUnreachableStepDoesNotPauseProducers)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Timeout, 0)));
-    EXPECT_CALL(m_sink, onProducerPause(_, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
     m_waiter.script({true, true, true});
 
     m_stream.step(m_waiter); // Startup.
@@ -1330,13 +1892,13 @@ TEST_F(ControlStreamTest, ThresholdPausesOnceAndRecoveryReleasesWithoutAStateCha
 
     ::testing::InSequence sequence;
     EXPECT_CALL(m_sink, onStateChange(HC_STATE_REGISTERED)).Times(1);
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         pauses++;
     }));
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         resumes++;
     }));
@@ -1367,7 +1929,7 @@ TEST_F(ControlStreamTest, SelfClearingFailuresNeverPauseProducers)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Ok, 500)));
-    EXPECT_CALL(m_sink, onProducerPause(_, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
     m_waiter.script({true, true, true, true, true, true, true, true, true});
 
     m_stream.step(m_waiter); // Startup.
@@ -1384,8 +1946,8 @@ TEST_F(ControlStreamTest, VersionRejectionPausesProducers)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Ok, 409)));
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1);
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_VERSION_REJECTED, _)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(0);
 
     m_stream.step(m_waiter); // Startup accepted.
     m_stream.step(m_waiter); // 409: 1/2.
@@ -1403,8 +1965,8 @@ TEST_F(ControlStreamTest, PauseCarriesTheTransportReasonToTheConsumer)
     .WillRepeatedly(Return(response(TransportStatus::TlsFail, 0, {}, {}, curlError)));
 
     std::string reported;
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string & reason)
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_UNREACHABLE, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string & reason)
     {
         reported = reason;
     }));
@@ -1437,8 +1999,8 @@ TEST_F(ControlStreamTest, CertVerificationFailureStillPausesProducersAfterThresh
     .WillRepeatedly(Return(certFailure));
 
     std::string reported;
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string & reason)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string & reason)
     {
         reported = reason;
     }));
@@ -1484,13 +2046,13 @@ TEST_F(ControlStreamTest, CertVerificationFailureRecoveryStillResumesProducers)
     int resumes = 0;
 
     ::testing::InSequence sequence;
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         pauses++;
     }));
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         resumes++;
     }));
@@ -1522,8 +2084,8 @@ TEST_F(ControlStreamTest, PauseFromAnAnsweredRejectionCarriesNoTransportReason)
     .WillRepeatedly(Return(response(TransportStatus::Ok, 409, {}, {}, "(7) Couldn't connect")));
 
     std::string reported {"unset"};
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string & reason)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string & reason)
     {
         reported = reason;
     }));
@@ -1544,12 +2106,349 @@ TEST_F(ControlStreamTest, RouteNotFoundNeverPausesProducers)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Ok, 404)));
-    EXPECT_CALL(m_sink, onProducerPause(_, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
 
     m_stream.step(m_waiter); // Startup accepted.
     m_stream.step(m_waiter);
     m_stream.step(m_waiter);
     m_stream.step(m_waiter); // Well past producer_pause_threshold, still no pause.
+}
+
+/* A 403 on /control: what the manager's transport answers on every route when it refuses the
+ * connection itself (verification_mode "full", client certificate without the peer's address).
+ * These tests read the module's own log lines, so they record it for their duration. */
+class ControlStreamForbiddenTest : public ControlStreamTest
+{
+    protected:
+        void SetUp() override
+        {
+            captureTheModuleLog();
+        }
+
+        void TearDown() override
+        {
+            stopCapturingTheModuleLog();
+        }
+
+        static HttpResponse forbidden(const std::string& body = MANAGER_FORBIDDEN_BODY)
+        {
+            return response(TransportStatus::Ok, 403, body);
+        }
+
+        static constexpr const char* MANAGER_FORBIDDEN_BODY =
+            R"({"error":"Client certificate does not match the peer address","code":403})";
+        static constexpr const char* MANAGER_FORBIDDEN_WARNING =
+            "refuses this agent's connections (HTTP 403: Client certificate does not match the peer address)";
+        static constexpr const char* FORBIDDEN_RECOVERY = "accepting this agent's connections again";
+};
+
+TEST_F(ControlStreamForbiddenTest, ForbiddenIsReportedAtOnceThenPausesProducersWithItsCause)
+{
+    // The silence this replaces: a 403 is ServerError, retried and kept like a 5xx, and it
+    // neither logged anything nor touched the producer pause, so the agent looked connected.
+    // ServerError is retryable, so each failing step spends four attempts and three waiter
+    // answers.
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(forbidden()));
+
+    int pauses = 0;
+    hc_pause_cause_t cause = HC_PAUSE_NONE;
+    std::string reason {"unset"};
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t pauseCause, const std::string & pauseReason)
+    {
+        pauses++;
+        cause = pauseCause;
+        reason = pauseReason;
+    }));
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(0);
+    m_waiter.script({true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+
+    m_stream.step(m_waiter); // 403: reported now, not after the threshold; 1/2.
+    const auto warnings = loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING);
+    ASSERT_EQ(1u, warnings.size());
+    EXPECT_NE(std::string::npos, warnings.front().find("verification_mode 'full'"));
+    EXPECT_NE(std::string::npos, warnings.front().find("Events are kept and retried."));
+    EXPECT_EQ(0, pauses);
+
+    m_stream.step(m_waiter); // 2/2 -> pause, as for an unreachable manager.
+    EXPECT_EQ(1, pauses);
+    EXPECT_EQ(HC_PAUSE_FORBIDDEN, cause);
+    EXPECT_EQ("Client certificate does not match the peer address", reason);
+
+    m_stream.step(m_waiter); // Still refused: no second pause, and no second line in the window.
+    EXPECT_EQ(1, pauses);
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+}
+
+TEST_F(ControlStreamForbiddenTest, ForbiddenBeforeRegistrationIsReportedAndPausesToo)
+{
+    // An agent that starts against a manager already refusing it never gets its Startup
+    // accepted, so it stays STARTING; that must not keep the refusal out of the log either.
+    EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Return(forbidden()));
+    EXPECT_CALL(m_sink, onStateChange(_)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1);
+    m_waiter.script({true, true, true, true, true, true});
+
+    EXPECT_FALSE(m_stream.step(m_waiter)); // Startup refused: 1/2.
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+
+    EXPECT_FALSE(m_stream.step(m_waiter)); // 2/2 -> pause.
+}
+
+TEST_F(ControlStreamForbiddenTest, ForbiddenIsRemindedOncePerHourWithWhatWasSuppressed)
+{
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(forbidden()));
+    // Four refused steps, three waiter answers each.
+    m_waiter.script({true, true, true, true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter); // Reported.
+    m_stream.step(m_waiter); // Inside the window: counted, not logged.
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+
+    m_clock.advance(std::chrono::minutes {59});
+    m_stream.step(m_waiter); // Still inside it.
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+
+    m_clock.advance(std::chrono::minutes {1});
+    m_stream.step(m_waiter); // An hour after the first line: the reminder.
+    const auto warnings = loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING);
+    ASSERT_EQ(2u, warnings.size());
+    EXPECT_NE(std::string::npos, warnings.back().find("(2 more suppressed in the last 3600s)"));
+}
+
+TEST_F(ControlStreamForbiddenTest, RecoveryFromForbiddenIsLoggedAndReleasesThePause)
+{
+    // Attempt 1 is the Startup, 2-9 two refused steps of four attempts, 10 the Notify that gets
+    // through, 11 onwards a fresh refusal -- which must be reported at once again, not swallowed
+    // by the window the first incident opened.
+    int attempt = 0;
+    EXPECT_CALL(m_performer, perform(_))
+    .WillRepeatedly(Invoke(
+                        [&](const HttpRequestSpec&)
+    {
+        attempt++;
+        return (attempt == 1 || attempt == 10) ? response(TransportStatus::Ok, 200, "{}") : forbidden();
+    }));
+
+    ::testing::InSequence sequence;
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(false, HC_PAUSE_NONE, std::string())).Times(1);
+    m_waiter.script({true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter); // 1/2, reported.
+    m_stream.step(m_waiter); // 2/2 -> pause.
+    EXPECT_TRUE(loggedAt(INFO_LEVEL, FORBIDDEN_RECOVERY).empty());
+
+    m_stream.step(m_waiter); // Accepted again: released, and said so.
+    EXPECT_EQ(1u, loggedAt(INFO_LEVEL, FORBIDDEN_RECOVERY).size());
+
+    m_stream.step(m_waiter); // Refused again: a new incident, reported straight away.
+    EXPECT_EQ(2u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+    EXPECT_EQ(1u, loggedAt(INFO_LEVEL, FORBIDDEN_RECOVERY).size());
+}
+
+TEST_F(ControlStreamForbiddenTest, ForbiddenWithoutAReadableReasonBlamesTheManagerOrAProxy)
+{
+    // A proxy's own 403 page is not the manager's JSON: nothing of it is quoted, and the
+    // verification_mode advice, which only fits the manager's own refusal, is left out.
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(forbidden("<html><body>403 Forbidden</body></html>")));
+
+    std::string reason {"unset"};
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string & pauseReason)
+    {
+        reason = pauseReason;
+    }));
+    m_waiter.script({true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter);
+    m_stream.step(m_waiter);
+
+    const auto warnings = loggedAt(WARNING_LEVEL, "or a proxy in between, refuses this agent's connections "
+                                   "(HTTP 403). Events are kept and retried.");
+    ASSERT_EQ(1u, warnings.size());
+    EXPECT_EQ(std::string::npos, warnings.front().find("verification_mode"));
+    EXPECT_EQ(std::string::npos, warnings.front().find("<html>"));
+    EXPECT_TRUE(reason.empty());
+}
+
+TEST_F(ControlStreamForbiddenTest, AnotherForbiddenReasonIsQuotedSanitizedAndCut)
+{
+    // Whatever answered may put terminal escapes or a whole page into "error": control bytes
+    // are shown escaped and the text is cut, both in the line and in the pause's reason.
+    const std::string longTail(300, 'x');
+    const std::string body = R"({"error":"denied\u001b[2J)" + longTail + R"(","code":403})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(forbidden(body)));
+
+    std::string reason;
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string & pauseReason)
+    {
+        reason = pauseReason;
+    }));
+    m_waiter.script({true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter);
+    m_stream.step(m_waiter);
+
+    const auto warnings = loggedAt(WARNING_LEVEL, "or a proxy in between, refuses this agent's connections "
+                                   "(HTTP 403: denied\\x1b[2J");
+    ASSERT_EQ(1u, warnings.size());
+    EXPECT_EQ(std::string::npos, warnings.front().find('\x1b'));
+
+    // 200 bytes of "error" ("denied" + ESC + "[2J" + 190 x), the ESC shown as four characters.
+    EXPECT_EQ("denied\\x1b[2J" + std::string(190, 'x') + "...", reason);
+}
+
+TEST_F(ControlStreamForbiddenTest, AServerErrorThatIsNotAForbiddenStaysSilentAndNeverPauses)
+{
+    // The 403 is told apart by its status alone: the 5xx sharing its class keep clearing on
+    // their own, unreported and without the producer lock.
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(response(TransportStatus::Ok, 500, MANAGER_FORBIDDEN_BODY)));
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
+    m_waiter.script({true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter);
+    m_stream.step(m_waiter);
+    m_stream.step(m_waiter);
+
+    EXPECT_TRUE(loggedAt(WARNING_LEVEL, "HTTP 403").empty());
+}
+
+TEST_F(ControlStreamForbiddenTest, AServerErrorBetweenTwoForbiddenStepsRestartsTheCount)
+{
+    // A 5xx is not a pause condition, so it breaks the run like any other answer that is not:
+    // a 403 on either side of it counts from 1 again.
+    HttpResponse current = response(TransportStatus::Ok, 200, "{}");
+    EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Invoke([&](const HttpRequestSpec&)
+    {
+        return current;
+    }));
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
+    m_waiter.script({true, true, true, true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    current = forbidden();
+    m_stream.step(m_waiter); // 1/2.
+    current = response(TransportStatus::Ok, 500);
+    m_stream.step(m_waiter); // Breaks the run.
+    current = forbidden();
+    m_stream.step(m_waiter); // 1/2 again: no pause.
+
+    // Each 403 is still reported, from the first; the second is inside the hour.
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+}
+
+TEST_F(ControlStreamForbiddenTest, TheOutcomeThatCrossesTheThresholdNamesThePause)
+{
+    // A run of pause conditions of different kinds pauses at the threshold like one of a single
+    // kind, and the pause is named after the outcome that crossed it, with that outcome's reason.
+    const std::string curlError = "(7) Failed to connect to manager port 27000";
+    HttpResponse current = response(TransportStatus::Ok, 200, "{}");
+    EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Invoke([&](const HttpRequestSpec&)
+    {
+        return current;
+    }));
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_UNREACHABLE, curlError)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(0);
+    m_waiter.script({true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    current = forbidden();
+    m_stream.step(m_waiter); // 1/2.
+    current = response(TransportStatus::ConnectFail, 0, {}, {}, curlError);
+    m_stream.step(m_waiter); // 2/2 -> pause, as unreachable.
+}
+
+TEST_F(ControlStreamForbiddenTest, ACauseThatChangesWhilePausedIsReportedAgain)
+{
+    // The consumer's pause line names the cause; a 403 pause whose manager then goes down must
+    // not keep saying 403. Reported once per change, not once per step.
+    const std::string curlError = "(28) Connection timed out";
+    HttpResponse current = response(TransportStatus::Ok, 200, "{}");
+    EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Invoke([&](const HttpRequestSpec&)
+    {
+        return current;
+    }));
+
+    ::testing::InSequence sequence;
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_UNREACHABLE, curlError)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, _)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(false, HC_PAUSE_NONE, std::string())).Times(1);
+    m_waiter.script({true, true, true, true, true, true, true, true, true, true, true, true,
+                     true, true, true, true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    current = forbidden();
+    m_stream.step(m_waiter); // 1/2.
+    m_stream.step(m_waiter); // 2/2 -> pause, as 403.
+    current = response(TransportStatus::Timeout, 0, {}, {}, curlError);
+    m_stream.step(m_waiter); // Now unreachable: reported again.
+    m_stream.step(m_waiter); // Same cause: nothing new.
+    current = forbidden();
+    m_stream.step(m_waiter); // Refused again: reported again.
+    current = response(TransportStatus::Ok, 200, "{}");
+    m_stream.step(m_waiter); // Released.
+}
+
+TEST_F(ControlStreamForbiddenTest, ARefusalThatClearsBeforeTheThresholdLogsItsRecoveryWithoutAPause)
+{
+    // The WARNING comes at the first 403, before any pause, so its recovery line must not wait
+    // for one either: an operator who read the WARNING needs to see it cleared.
+    HttpResponse current = response(TransportStatus::Ok, 200, "{}");
+    EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Invoke([&](const HttpRequestSpec&)
+    {
+        return current;
+    }));
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
+    m_waiter.script({true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    current = forbidden();
+    m_stream.step(m_waiter); // 1/2, reported.
+    current = response(TransportStatus::Ok, 200, "{}");
+    m_stream.step(m_waiter); // Accepted: recovery logged, nothing to release.
+
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).size());
+    EXPECT_EQ(1u, loggedAt(INFO_LEVEL, FORBIDDEN_RECOVERY).size());
+}
+
+TEST_F(ControlStreamForbiddenTest, AnOversizedForbiddenBodyIsNotParsedOrQuoted)
+{
+    // The manager's body is under 100 bytes. A far larger one is not read for a reason: the
+    // refusal is still reported and counted, just without the quote.
+    const std::string body = R"({"error":"Client certificate does not match the peer address","pad":")" +
+                             std::string(8192, 'x') + R"("})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillRepeatedly(Return(forbidden(body)));
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_FORBIDDEN, std::string())).Times(1);
+    m_waiter.script({true, true, true, true, true, true});
+
+    m_stream.step(m_waiter); // Startup accepted.
+    m_stream.step(m_waiter); // 1/2, reported without a quote.
+    m_stream.step(m_waiter); // 2/2 -> pause, with no reason.
+
+    EXPECT_TRUE(loggedAt(WARNING_LEVEL, MANAGER_FORBIDDEN_WARNING).empty());
+    EXPECT_EQ(1u, loggedAt(WARNING_LEVEL, "or a proxy in between, refuses this agent's connections (HTTP 403).").size());
 }
 
 TEST_F(ControlStreamTest, LatchedAuthFailurePausesProducersAcrossGatedCycles)
@@ -1565,12 +2464,12 @@ TEST_F(ControlStreamTest, LatchedAuthFailurePausesProducersAcrossGatedCycles)
     // is the whole claim: without counting gated cycles the streak would freeze
     // at 1 and never arm, and a total of one would not distinguish the two.
     int pauses = 0;
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(true, HC_PAUSE_CREDENTIAL_REJECTED, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         pauses++;
     }));
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(0);
 
     m_stream.step(m_waiter); // Startup accepted.
 
@@ -1602,9 +2501,9 @@ TEST_F(ControlStreamTest, ANewKeyClearsTheAuthPauseAndResumesProducers)
     int resumes = 0;
 
     ::testing::InSequence sequence;
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1);
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1);
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         resumes++;
     }));
@@ -1629,7 +2528,7 @@ TEST_F(ControlStreamTest, AnInterruptedAttemptIsNotAConfirmedDisconnect)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Timeout, 0)));
-    EXPECT_CALL(m_sink, onProducerPause(_, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(_, _, _)).Times(0);
 
     m_stream.step(m_waiter); // Startup.
     m_stream.step(m_waiter); // Interrupted.
@@ -1651,12 +2550,12 @@ TEST_F(ControlStreamTest, AFailingShutdownDoesNotCountTowardTheThreshold)
     EXPECT_CALL(m_performer, perform(_))
     .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
     .WillRepeatedly(Return(response(TransportStatus::Timeout, 0)));
-    EXPECT_CALL(m_sink, onProducerPause(true, _)).Times(1)
-    .WillOnce(Invoke([&](bool, const std::string&)
+    EXPECT_CALL(m_sink, onProducerPause(true, _, _)).Times(1)
+    .WillOnce(Invoke([&](bool, hc_pause_cause_t, const std::string&)
     {
         pauses++;
     }));
-    EXPECT_CALL(m_sink, onProducerPause(false, _)).Times(0);
+    EXPECT_CALL(m_sink, onProducerPause(false, _, _)).Times(0);
     m_waiter.script({true, true, true, true, true, true});
 
     m_stream.step(m_waiter);      // Startup accepted.
@@ -1683,6 +2582,57 @@ TEST_F(ControlStreamTest, NotifyWithAHigherCaGenerationArmsARefresh)
 
     EXPECT_EQ(1789000012, m_caPublication.pending());
     EXPECT_EQ(1789000010, m_caPublication.local()); // Nothing is installed by observing.
+}
+
+/* What the agent logs when a Notify arms a CA refresh. */
+class ControlStreamCaLogTest : public ControlStreamTest
+{
+    protected:
+        void SetUp() override
+        {
+            captureTheModuleLog();
+        }
+
+        void TearDown() override
+        {
+            stopCapturingTheModuleLog();
+        }
+
+        void armRefresh()
+        {
+            const std::string notify = R"({"status":"ok","ca_generation":1789000012})";
+            EXPECT_CALL(m_performer, perform(_))
+            .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+            .WillOnce(Return(response(TransportStatus::Ok, 200, notify)))
+            .WillRepeatedly(Return(response(TransportStatus::Ok, 200, "{}")));
+
+            m_stream.step(m_waiter); // Startup.
+            m_stream.step(m_waiter); // Notify.
+        }
+};
+
+TEST_F(ControlStreamCaLogTest, ArmedRefreshIsLoggedInPlainWordsWithBothVersions)
+{
+    armRefresh();
+
+    const auto lines = loggedAt(INFO_LEVEL, "newer CA bundle");
+    ASSERT_EQ(1U, lines.size());
+    EXPECT_EQ("The manager has a newer CA bundle than this agent; downloading it (manager's version 1789000012, "
+              "this agent's 1789000010).",
+              lines[0]);
+}
+
+/* An agent that records no publication says "none", not the -1 that stands for it internally. */
+TEST_F(ControlStreamCaLogTest, ArmedRefreshWithoutALocalPublicationSaysNone)
+{
+    m_caPublication.setLocal(CA_PUBLICATION_UNKNOWN);
+    armRefresh();
+
+    const auto lines = loggedAt(INFO_LEVEL, "newer CA bundle");
+    ASSERT_EQ(1U, lines.size());
+    EXPECT_EQ("The manager has a newer CA bundle than this agent; downloading it (manager's version 1789000012, "
+              "this agent's none).",
+              lines[0]);
 }
 
 TEST_F(ControlStreamTest, NotifyWithALowerCaGenerationIsIgnored)
@@ -1912,4 +2862,59 @@ TEST_F(ControlStreamTest, NoPendingRescanMeansNoScanVdRequest)
     m_stream.step(m_waiter); // Notify: offset observed, but not pending.
 
     EXPECT_FALSE(m_vdOffsetStore.pending());
+}
+
+/* What becomes of a /control task is told in the module's own log. */
+class ControlStreamTaskLogTest : public ControlStreamTest
+{
+    protected:
+        void SetUp() override
+        {
+            captureTheModuleLog();
+        }
+
+        void TearDown() override
+        {
+            stopCapturingTheModuleLog();
+        }
+};
+
+TEST_F(ControlStreamTaskLogTest, TasksStillQueuedWhenTheStreamStopsAreLogged)
+{
+    // The manager already marked them delivered and does not send them again.
+    const std::string body = R"({"tasks":[{"task_id":"t1","task_type":"agent_restart","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)));
+    m_readiness.ready = false;
+
+    {
+        ControlStream stream {m_config,          m_performer,     m_signer,        m_clock,
+                              m_random,          m_sink,          m_spoolFactory,  m_configHash,
+                              m_caPublication,   m_cluster,       m_authGate,      m_compressionGate,
+                              m_taskStore,       m_vdOffsetStore, [this] { return m_hostJson; },
+                              &m_readiness};
+        stream.step(m_waiter); // Startup.
+        stream.step(m_waiter); // Notify: t1 queued.
+        EXPECT_TRUE(loggedAt(WARNING_LEVEL, "the agent stopped").empty());
+    }
+
+    const auto lines = loggedAt(WARNING_LEVEL, "the agent stopped");
+    ASSERT_EQ(1U, lines.size());
+    EXPECT_EQ("1 /control task(s) not dispatched: the agent stopped before it was ready to run them.", lines[0]);
+}
+
+TEST_F(ControlStreamTaskLogTest, AnInvalidTaskIdIsLoggedPrintableAndBounded)
+{
+    const std::string body = R"({"tasks":[{"task_id":"a\nb","task_type":"active_response","payload":{}}]})";
+    EXPECT_CALL(m_performer, perform(_))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, "{}")))
+    .WillOnce(Return(response(TransportStatus::Ok, 200, body)));
+
+    m_stream.step(m_waiter); // Startup.
+    m_stream.step(m_waiter); // Notify.
+
+    const auto lines = loggedAt(WARNING_LEVEL, "not a valid identifier");
+    ASSERT_EQ(1U, lines.size());
+    EXPECT_EQ("Dropping /control task 'a?b' (active_response): its task_id is not a valid identifier.", lines[0]);
 }

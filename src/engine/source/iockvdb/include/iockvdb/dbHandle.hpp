@@ -74,6 +74,16 @@ public:
      */
     bool hasInstance() const noexcept override { return load() != nullptr; }
 
+    /**
+     * @brief Get a single value while loading the database, without caching the blocks read.
+     *
+     * Not part of IReadOnlyKVDBHandler: it serves loaders, not readers.
+     * @param key Key to retrieve
+     * @return Optional JSON value if key exists, std::nullopt otherwise
+     * @throws std::runtime_error if no instance available or on read errors
+     */
+    std::optional<json::Json> getForLoad(std::string_view key) const;
+
     // === Lifecycle Management (RCU-like, lock-free for readers) ===
 
     /**
@@ -143,6 +153,12 @@ public:
     std::mutex& structuralMutex() noexcept { return m_structuralMutex; }
 
 private:
+    /**
+     * @brief Published instance for a read.
+     * @throws std::runtime_error if there is none (being deleted or never published).
+     */
+    std::shared_ptr<DbInstance> readableInstance() const;
+
     std::string m_name;
 
     // === Published instance (RCU-like, lock-free for readers) ===

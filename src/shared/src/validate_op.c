@@ -28,6 +28,7 @@
 
 
 static char *_read_file(const char *high_name, const char *low_name, const char *defines_file) __attribute__((nonnull(3)));
+static char *read_define(const char *high_name, const char *low_name, const char *defines_file, int exit_on_empty) __attribute__((nonnull(3)));
 static void _init_masks(void);
 static const char *__gethour(const char *str, char *ossec_hour, const size_t ossec_hour_len) __attribute__((nonnull));
 static int define_int_value(const char *value, int min, int max, int *out) __attribute__((nonnull));
@@ -89,7 +90,77 @@ NULL,
  * format: high_name.low_name.
  * If return is not null, value must be freed
  */
+#if !defined(WIN32) && !defined(CLIENT)
+/* Whether a refused internal options file, or one that could not be opened, was already reported: it
+ * is read once per option, and one line per process is enough. */
+static bool defines_refusal_reported = false;
+static bool defines_open_error_reported = false;
+
+/* Whether the internal options file belongs to who it must. Root, whoever reads it: a daemon reads the
+ * file both before and after it gives up root, and a file of the service user would be refused by the
+ * first reads and taken by the later ones. The tests write theirs as whoever runs them. */
+static bool defines_owner_allowed(uid_t owner)
+{
+#ifdef WAZUH_UNIT_TESTING
+    return owner == 0 || owner == geteuid();
+#else
+    return owner == 0;
+#endif
+}
+
+/* Opens the manager's internal options file, the way the engine does: only a lone regular file (no link
+ * to it, no other name for it) that belongs to root and that neither its group nor others can write. The
+ * file sits in a directory the service group writes to, and most options are read before the daemon
+ * gives up root, so anything else is not the file the administrator wrote.
+ *
+ * Returns NULL with errno set to ENOENT when there is no file, to another error when it could not be
+ * opened, and to 0 when it was refused: a refused file is ignored, so the defaults apply, and reported
+ * once. */
+static FILE *open_defines_file(const char *defines_file)
+{
+    struct stat statbuf;
+    FILE *fp;
+    int fd = w_open_path_vetted(defines_file, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY, 0);
+
+    if (fd < 0 && (errno == ENOENT || (errno != ELOOP && errno != EMLINK && errno != EINVAL))) {
+        return NULL;
+    }
+
+    if (fd >= 0 && fstat(fd, &statbuf) == 0 && defines_owner_allowed(statbuf.st_uid) &&
+        (statbuf.st_mode & (S_IWGRP | S_IWOTH)) == 0) {
+        if (fp = fdopen(fd, "r"), fp) {
+            return fp;
+        }
+
+        const int saved_errno = errno;
+        close(fd);
+        errno = saved_errno;
+        return NULL;
+    }
+
+    if (fd >= 0) {
+        close(fd);
+    }
+
+    if (!defines_refusal_reported) {
+        defines_refusal_reported = true;
+        merror("Ignoring '%s': it must be a lone regular file owned by root, not writable by group or others.",
+               defines_file);
+    }
+
+    errno = 0;
+    return NULL;
+}
+#endif
+
 static char *_read_file(const char *high_name, const char *low_name, const char *defines_file)
+{
+    return read_define(high_name, low_name, defines_file, 1);
+}
+
+/* Read a definition. A key written with no value exits when exit_on_empty is set; otherwise it is
+ * returned as an empty string, which the caller treats as an invalid value. */
+static char *read_define(const char *high_name, const char *low_name, const char *defines_file, int exit_on_empty)
 {
     FILE *fp;
     char buf[OS_SIZE_1024 + 1];
@@ -101,6 +172,18 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
     size_t len;
     unsigned int chunk_line;
 
+#if !defined(WIN32) && !defined(CLIENT)
+    fp = open_defines_file(defines_file);
+    if (!fp) {
+        // 0: the file was refused and reported; it reads as absent. Any other failure repeats for
+        // every option read, so it is reported once too.
+        if (errno != ENOENT && errno != 0 && !defines_open_error_reported) {
+            defines_open_error_reported = true;
+            merror(FOPEN_ERROR, defines_file, errno, strerror(errno));
+        }
+        return (NULL);
+    }
+#else
     fp = wfopen(defines_file, "r");
     if (!fp) {
         if (errno != ENOENT) {
@@ -109,6 +192,7 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
         return (NULL);
     }
     w_file_cloexec(fp);
+#endif
 
     /* Invalid call */
     if (!high_name || !low_name) {
@@ -189,7 +273,7 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
         /* A key written with no value is an unfinished edit, not an unset option. Left through, it
          * reaches atoi() as 0, which the range check accepts on every option whose minimum is 0 and
          * rejects on the rest. Refused here, before anything is allocated. */
-        if (*buf_pt == '\0') {
+        if (*buf_pt == '\0' && exit_on_empty) {
             fclose(fp);
             merror_exit(INV_DEF, high_name, low_name, buf_pt);
         }
@@ -395,10 +479,10 @@ int getDefine_Int_noexit(const char *high_name, const char *low_name, int min, i
     char *value;
 
     /* Try to read from the local define file */
-    value = _read_file(high_name, low_name, WAZUH_LDEFINES);
+    value = read_define(high_name, low_name, WAZUH_LDEFINES, 0);
 #ifdef WAZUH_DEFINES
     if (!value) {
-        value = _read_file(high_name, low_name, WAZUH_DEFINES);
+        value = read_define(high_name, low_name, WAZUH_DEFINES, 0);
     }
 #endif
     if (!value) {

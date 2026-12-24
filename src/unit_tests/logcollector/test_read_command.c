@@ -56,7 +56,7 @@ void test_read_command_skips_empty_lines(void **state) {
     will_return(__wrap_can_read, 1);
     expect_any(__wrap_fgets, __stream);
     will_return(__wrap_fgets, "line1\n");
-    expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'cmd-alias': line1");
+    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'cmd-alias': line1");
 
     will_return(__wrap_can_read, 1);
     expect_any(__wrap_fgets, __stream);
@@ -65,7 +65,7 @@ void test_read_command_skips_empty_lines(void **state) {
     will_return(__wrap_can_read, 1);
     expect_any(__wrap_fgets, __stream);
     will_return(__wrap_fgets, "line2\n");
-    expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'cmd-alias': line2");
+    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'cmd-alias': line2");
 
     will_return(__wrap_can_read, 1);
     expect_any(__wrap_fgets, __stream);

@@ -129,8 +129,8 @@ modulesd and becomes `root` before running:
 
 | Action | systemd is PID 1 | No systemd |
 |--------|------------------|------------|
-| `restart` | `bin/wazuh-manager-control check`, then `/usr/bin/systemctl restart wazuh-manager.service` | `bin/wazuh-manager-control restart` (it runs the same checks before stopping anything) |
-| `reload` | polls `systemctl is-active wazuh-manager.service` once a second, up to 60 times: `active` → `bin/wazuh-manager-control check`, then `systemctl reload wazuh-manager.service`; `inactive` or `failed` → `bin/wazuh-manager-control reload`; any other state, or a failed query → wait | `bin/wazuh-manager-control reload` (it runs the same checks before stopping anything) |
+| `restart` | `bin/wazuh-manager-control check`, then `/usr/bin/systemctl restart wazuh-manager.service` | `bin/wazuh-manager-control restart` (it runs the checks of `check` before stopping anything) |
+| `reload` | polls `systemctl is-active wazuh-manager.service` once a second, up to 60 times: `active` → `bin/wazuh-manager-control check`, then `systemctl reload wazuh-manager.service`; `inactive` or `failed` → `bin/wazuh-manager-control reload`; any other state, or a failed query → wait | `bin/wazuh-manager-control reload` (it runs the checks of `check` before stopping anything) |
 
 The unit's `ExecStop` stops every daemon before its `ExecStart` checks anything, so before handing a
 restart or reload to systemd the helper runs [`wazuh-manager-control check`](../../architecture.md#wazuh-manager-control)
@@ -144,6 +144,12 @@ test output, for example
 `wazuh-manager-control: ERROR: wazuh-manager-analysisd: Configuration error: Error loading configuration: …`.
 Without systemd,
 `wazuh-manager-control restart|reload` runs the same checks before it stops anything.
+
+`check` does not run the credential resolution a start ends with (`wazuh-manager-resolve-credentials
+--prestart`, which opens the keystore and so never runs while the manager is up). A refusal only that step
+makes — an indexer password nobody supplied, for example — passes the helper's check, and the restart or
+reload that follows stops the daemons and then refuses to start them: the manager is left stopped, with the
+`MISSING|INVALID <subject>` line in `logs/wazuh-manager.log`.
 
 The unit's `ExecReload` is `wazuh-manager-control reload`, which restarts every daemon except
 `wazuh-manager-remoted`, so agent connections stay up. On a systemd host this helper and the unit keep the
@@ -180,11 +186,12 @@ Restart and reload are the only recovery the manager has: nothing supervises the
 `wazuh-manager-control check && systemctl restart wazuh-manager`, or remotely with `PUT /cluster/restart`.
 A plain `systemctl restart` runs no check before its `ExecStop`: when the start that follows refuses the
 configuration or a credential, the manager stays **down** until it is fixed and started. Check first (the
-API's helper does), or use `wazuh-manager-control restart`, which refuses before it stops anything but
-relaunches the daemons outside the unit (see
+API's helper does), or use `wazuh-manager-control restart`, which runs the same checks before it stops
+anything (the credential resolution above still comes after the stop) but relaunches the daemons outside the
+unit (see
 [`wazuh-manager-control`](../../architecture.md#wazuh-manager-control)). While one of the core daemons
-(`wazuh-manager-modulesd`, `-remoted`, `-analysisd`, `-db`) is down, the Server API still answers login, the
-status queries and the restart and reload endpoints, and every other call with error `1017`. `wm_control`
+(`wazuh-manager-modulesd`, `-remoted`, `-analysisd`, `-db`) is down, the Server API still answers login and logout,
+the status and health queries and the restart and reload endpoints, and every other call with error `1017`. `wm_control`
 lives in `wazuh-manager-modulesd`; with modulesd down the API runs `wazuh-manager-service-control` itself
 (see [Manager restart and reload](#manager-restart-and-reload)), so `PUT /cluster/restart` still works as long
 as `wazuh-manager-apid` runs. From a shell, `wazuh-manager-control start` relaunches only the dead daemon,

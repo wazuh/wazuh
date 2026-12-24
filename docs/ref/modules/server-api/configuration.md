@@ -95,7 +95,9 @@ Addresses the API listens on.
 - **Note:** Use a port of `1024` or higher. The API binds its sockets after it has switched to the `wazuh-manager`
   user, so a privileged port (below `1024`, such as `443`) fails at start with `EACCES` and the API does not start.
   To serve the API on such a port, keep it on its own port and put a reverse proxy or a port redirect (for example
-  an `iptables` `REDIRECT` rule) in front of it.
+  an `iptables` `REDIRECT` rule) in front of it. At start the API adds the port to the kernel's
+  `net.ipv4.ip_local_reserved_ports`, so that no outbound connection is given it as its local port (see
+  [Ephemeral port reservation](architecture.md#ephemeral-port-reservation)).
 
 ### max_upload_size
 
@@ -223,7 +225,7 @@ Cross-origin resource sharing, applied with Starlette's `CORSMiddleware`.
 | `max_login_attempts` | `50` | Failed logins for one user from one client before that user is blocked from it (`403`, error `6000`). Ten times this many failures across all users block the client for every user |
 | `block_time` | `300` | Length, in seconds, of the window the failed logins are counted in, starting at the first one: a block lasts until that window ends |
 | `max_request_per_minute` | `300` | Authenticated requests per minute per client address (`429`, error `6001`); `0` disables it |
-| `max_unauthenticated_request_per_minute` | `10` | Unauthenticated or failed-authentication requests per minute per client address (`429`, error `6005`); `0` disables it. A request whose path matches no API operation (`404`) is never authenticated, so it is charged here even when it carries a valid token, unless `max_request_per_minute` is `0` |
+| `max_unauthenticated_request_per_minute` | `10` | Unauthenticated or failed-authentication requests per minute per client address (`429`, error `6005`); `0` disables it. A request whose path or method matches no API operation is charged here only when it carries no valid token |
 
 The client address is always the TCP peer of the connection. The API ignores `X-Forwarded-For` and
 `X-Forwarded-Proto` from any peer, loopback included, so behind a reverse proxy every client shares
@@ -419,8 +421,9 @@ that. Failed and unauthenticated requests draw from the separate `max_unauthenti
 allowance, which bounds probing rather than legitimate demand, so it need not grow with the deployment (see
 [access](#access)).
 
-A method the API does not expose on an existing path (`405`) is refused before any rate limit is charged, so it is
-billed to neither allowance. While an address's `max_request_per_minute` quota is spent, every request from it is
+A request to a path (`404`) or method (`405`) the API does not expose is billed like a declared route: to
+`max_request_per_minute` when it carries a valid token, to the smaller `max_unauthenticated_request_per_minute`
+allowance otherwise. While an address's `max_request_per_minute` quota is spent, every request from it is
 refused with error `6001` before authentication runs, logins and unauthenticated requests included (unless
 `max_unauthenticated_request_per_minute` is `0`, which also removes this early check).
 

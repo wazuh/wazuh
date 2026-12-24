@@ -73,6 +73,19 @@ python -m pytest framework --ignore=tests     # 5_testunit_framework.yml
 python -m pytest api/api --ignore=test        # 5_testunit_api.yml
 ```
 
+### Credential resolver and wodles
+
+The credential resolver suite needs root (it fails without it) and runs on the Python of `framework/.python-version`; the wodles suite runs on Python 3.10 in CI, with the same `PYTHONPATH` as above:
+
+```bash
+pip install -c framework/requirements.txt cryptography PyYAML "pytest==7.3.1"
+sudo env "PATH=$PATH" python -m pytest -p no:cacheprovider -q src/init/credentials/tests   # 5_testunit_credentials.yml
+pip install -r framework/requirements-wodles-dev.txt --no-build-isolation
+python -m pytest wodles                                                                    # 5_testunit_wodles.yml
+```
+
+The other lanes (component tests, the engine and module integration suites, the installer-script and agent lanes) have no shared recipe: each `5_test*` workflow holds its own steps.
+
 ## Integration tests
 
 ### Manager

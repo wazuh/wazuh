@@ -181,6 +181,8 @@ add_executable(builder_utest
 	# ${UNIT_SRC_DIR}/builders/optransform/windows_test.cpp
 	${UNIT_SRC_DIR}/builders/optransform/hlp_test.cpp
 	${UNIT_SRC_DIR}/builders/optransform/hlpAllParsers_test.cpp
+	# Whole values written into object fields, through a real Schema
+	${UNIT_SRC_DIR}/builders/optransform/objectTarget_test.cpp
 	# Per-event array helpers under an address space cap
 	${UNIT_SRC_DIR}/builders/arrayHelpersMemory_test.cpp
 	# Stage Builders

@@ -28,6 +28,10 @@ into one `summary.json` and plots it.
 # agent mode — enroll the fleet over POST /enroll, then HTTPS to remoted (the whole relay)
 sudo ./prepare_manager.sh                                    # one-time: reachable enrollment + the fleet's token
 ./run_benchmark.sh --scenario scenarios/real_syscollector_debian.json --mode agent
+
+# uds mode with engine lanes — straight to the engine's POST /events/enriched (no remoted, no enrollment)
+./run_benchmark.sh --scenario scenarios/engine_direct_flood.json --mode uds \
+                   --socket /var/wazuh-manager/queue/sockets/engine-ingest-http.sock
 ```
 
 **The cluster name is read from the manager's own config.** The server answers `403` to any session
@@ -66,7 +70,13 @@ request is `401`, which has its own counter and invalidates the run rather than 
 load. Give big fleets a generous budget (`--enroll-settle 240s`, which is what `run_matrix.sh`
 passes).
 
-Each run creates `results_<label>/` with `bench.csv` (per-second cumulative counters + latency percentiles), `sender_summary.json` (metadata, totals, the same counters broken down `by_fleet` and `by_lane`, and the scenario's `expected` verdict), `scenario.json` (the exact scenario, copied for reproducibility), `samples/metrics.ndjson` (every daemon's `GET /metrics`, one JSON object per scrape), `summary.json` (what those inputs add up to), `monitor/` (process, disk and log samples) and `charts/`. The sender's formats are pinned by [`docu/09-metrics-and-output.md`](tool_simulator/docu/09-metrics-and-output.md).
+The other flags: `-l`/`--label` names the run (default `<scenario name>_<mode>`), `-m`/`--manager`,
+`-p`/`--port` and `--reg-port` select the target (default `127.0.0.1`, `1517`, `1515`), `--seed`
+pins the document seed, `--no-monitor`, `--no-metrics` and `--no-charts` skip a collector or the
+plots, `--metrics-interval` sets the fallback scraper's period (1 s), and `--cleanup-after` deletes
+the `bench-*` agents once an agent-mode run ends. `--help` prints them all.
+
+Each run creates `results_<label>/` with `params.json` (the effective parameters), `bench.csv` (per-second cumulative counters + latency percentiles), `sender_summary.json` (metadata, totals, the same counters broken down `by_fleet` and `by_lane`, and the scenario's `expected` verdict), `scenario.json` (the exact scenario, copied for reproducibility), `samples/metrics.ndjson` (every daemon's `GET /metrics`, one JSON object per scrape), `summary.json` (what those inputs add up to), `monitor/` (process, disk and log samples) and `charts/`. The sender's formats are pinned by [`docu/09-metrics-and-output.md`](tool_simulator/docu/09-metrics-and-output.md).
 
 ### `samples/metrics.ndjson` is the server-side artifact
 
@@ -394,7 +404,7 @@ agent has to follow).
 ## Related
 
 - System under test: [`docs/ref/modules/inventory-sync-server/`](../../docs/ref/modules/inventory-sync-server/README.md)
-- The module's developer map (requirements, design decisions D1–D33, developer FAQ):
+- The module's developer map (requirements, numbered design decisions, developer FAQ):
   [`inventory_sync_server/README.md`](../../src/wazuh_modules/inventory_sync_server/README.md)
 - Correctness (not performance): the integration QA in [`inventory_sync_server/qa/`](../../src/wazuh_modules/inventory_sync_server/qa/README.md)
 - Runtime statistics the monitor scrapes: `GET /metrics`, documented in the inventory sync server's

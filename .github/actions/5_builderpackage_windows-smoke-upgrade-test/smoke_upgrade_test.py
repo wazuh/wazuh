@@ -96,6 +96,22 @@ def install_package(package_path):
         except Exception as e:
             print(f"Warning: Unable to process msiexec log file: {e}")
 
+def set_dummy_manager_ip():
+    """
+    5.x packages ignore WAZUH_MANAGER, so the agent keeps the placeholder endpoint
+    (0.0.0.0:1517/wazuh-manager/) and does not start. Set a dummy address, as the
+    Linux upgrade test does.
+    """
+    conf_path = r"C:\Program Files (x86)\ossec-agent\ossec.conf"
+    try:
+        with open(conf_path, "rb") as f:
+            content = f.read()
+        with open(conf_path, "wb") as f:
+            f.write(content.replace(b"<endpoint>0.0.0.0:", b"<endpoint>1.1.1.1:"))
+    except OSError as e:
+        print(f"Error: Unable to set the manager address in {conf_path} -> {e}")
+        sys.exit(1)
+
 def verify_installation(expected_version):
     success_pattern = "Product: Wazuh Agent -- Installation completed successfully"
 
@@ -184,6 +200,7 @@ def main():
     # 2. Download & install old package
     old_package_path = download_package(old_package_url)
     install_package(old_package_path)
+    set_dummy_manager_ip()
 
     # 3. Find & install new package
     new_pkg_dir = r"C:\win-agent-base"

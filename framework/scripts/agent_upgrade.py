@@ -29,14 +29,24 @@ path.append(dirname(argv[0]) + '/../framework')  # It is necessary to import Waz
 
 # Import framework
 try:
+    from wazuh.core import common
+except Exception as e:
+    print("Error importing 'Wazuh' package.\n\n{0}\n".format(e))
+    exit(1)
+
+if __name__ == "__main__":
+    # Before the rest of the framework: importing wazuh.agent reads api.yaml and security.yaml by path, and the
+    # wazuh group can replace them.
+    common.drop_privileges()
+
+try:
     import wazuh.agent
     from wazuh.agent import upgrade_agents
-    from wazuh.core import common
     from wazuh.core.exception import WazuhError
     from wazuh.core.cluster import utils as cluster_utils
 except Exception as e:
     print("Error importing 'Wazuh' package.\n\n{0}\n".format(e))
-    exit()
+    exit(1)
 
 
 # Functions
@@ -57,7 +67,8 @@ def get_script_arguments() -> argparse.Namespace:
     parser.add_argument("-a", "--agents", nargs='+', help="Agent IDs to upgrade.")
     parser.add_argument("-r", "--repository", type=str,
                         help="Specify a repository URL. [Default: task-manager.wpk_repository if set, otherwise "
-                             "packages.wazuh.com/<major>.x/wpk/ for the target version]")
+                             "packages.wazuh.com/production/<major>.x/wpk/ for the target version, "
+                             "packages.wazuh.com/4.x/wpk/ for a 4.x target]")
     parser.add_argument("-v", "--version", type=str, help="Version to upgrade. [Default: the manager's version]")
     parser.add_argument("-F", "--force", action="store_true",
                         help="Forces the agents to upgrade, ignoring version validations.")

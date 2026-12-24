@@ -48,7 +48,8 @@ A route that parses a JSON body and may copy, compare or serialize the result mu
 call `wazuh::uds_http::exceedsNestingDepth()` (`jsonNestingDepth.hpp`, cap
 `MAX_JSON_NESTING_DEPTH` = 256) on the raw bytes and refuse the body when it returns
 `true`. A body far below any byte cap can nest deeply enough to overflow the stack in
-nlohmann's recursive `dump()`, copy and comparison. Inventory Sync and Task Manager do this.
+nlohmann's recursive `dump()`, copy and comparison. Inventory Sync, Task Manager and Wazuh DB
+(`POST /v1/agents/sync`) do this.
 
 ## Route classes
 

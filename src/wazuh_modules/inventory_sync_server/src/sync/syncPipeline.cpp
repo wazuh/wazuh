@@ -102,8 +102,12 @@ namespace invsync::sync
         m_flushFailuresOther = failureCounter("other", "Group-commit flushes failed for any other reason");
         m_bulkSessionsFailed = m_metrics->getOrCreateCounter(
             invsync::metrics::BULK_SESSIONS_FAILED,
-            "Sessions answered 500/503 by a failed group commit -- the blast radius: one bad flush "
-            "punishes every session in its batch",
+            "Sessions answered 500/503 after a failed group commit: all of its sessions when the failure "
+            "cannot be attributed, only the ones that fail again on their own when it can",
+            "count");
+        m_bulkSessionsRetried = m_metrics->getOrCreateCounter(
+            invsync::metrics::BULK_SESSIONS_RETRIED,
+            "Sessions staged and flushed again on their own after the group commit that carried them failed",
             "count");
         m_durationBulk = m_metrics->getOrCreateHistogram(
             invsync::metrics::SESSION_DURATION_BULK, "Enqueue-to-response time of bulk sessions", "microseconds");
@@ -393,8 +397,15 @@ namespace invsync::sync
                 case indexer::ConnectorError::Cause::IndexerUnavailable:
                 case indexer::ConnectorError::Cause::Other: m_flushFailuresOther->add(); break;
             }
-            m_bulkSessionsFailed->add(batch.size());
-            respondConnectorFailure(batch, connector, cause);
+            if (isAttributable(batch.size(), cause, connector))
+            {
+                retryOneByOne(batch, connector);
+            }
+            else
+            {
+                m_bulkSessionsFailed->add(batch.size());
+                respondConnectorFailure(batch, connector, cause);
+            }
         }
 
         // Drained here, once per flush attempt, so auto-flushes fired during staging are also
@@ -403,6 +414,123 @@ namespace invsync::sync
 
         batch.clear();
         batchBytes = 0;
+    }
+
+    bool SyncPipeline::isAttributable(const std::size_t sessions,
+                                      const indexer::ConnectorError::Cause cause,
+                                      indexer::IIndexerConnectorSync& connector) const
+    {
+        // A batch of one already has its owner. An exhausted retry budget, a lost by-query race and
+        // an unreachable indexer say nothing about any one session: every retry would fail the same
+        // way and only add load to an indexer that is already in trouble.
+        if (sessions < 2 || m_stopping.load(std::memory_order_acquire))
+        {
+            return false;
+        }
+        if (cause != indexer::ConnectorError::Cause::DocumentRejected && cause != indexer::ConnectorError::Cause::Other)
+        {
+            return false;
+        }
+        try
+        {
+            return connector.isAvailable();
+        }
+        catch (...) // LCOV_EXCL_LINE -- isAvailable() does not throw in the real connector
+        {
+            return false; // LCOV_EXCL_LINE
+        }
+    }
+
+    void SyncPipeline::retryOneByOne(std::vector<Item>& items, indexer::IIndexerConnectorSync& connector)
+    {
+        // The failed flush dropped the connector's buffer, so nothing of these sessions is staged.
+        // Staging a session again writes the same operations (idempotence is the contract every
+        // re-POST already relies on), and flushing it alone gives it an answer that is its own: the
+        // session whose document the indexer refuses fails, and the others are no longer failed
+        // with it on this attempt and on every re-POST after it.
+        //
+        // Bounded: one extra flush per session of the failed batch, on this worker, which is the
+        // one already serving these agents.
+        //
+        // A refusal the indexer does not tie to a document (cause Other) may belong to one session,
+        // such as an operation over the indexer's payload limit, or to none, such as an indexer that
+        // refuses every write. Two sessions in a row refused that way are read as the second: the
+        // rest get the batch's answer without one more request each.
+        constexpr std::size_t MAX_CONSECUTIVE_UNTIED_REFUSALS {2};
+        std::size_t untiedRefusals {0};
+        bool indexerGone {false};
+        for (auto& item : items)
+        {
+            if (m_stopping.load(std::memory_order_acquire))
+            {
+                m_bulkSessionsFailed->add();
+                respond(item, 503, SHUTTING_DOWN_BODY);
+                continue;
+            }
+            if (indexerGone)
+            {
+                m_bulkSessionsFailed->add();
+                respond(item, 503, INDEXER_UNAVAILABLE_BODY);
+                continue;
+            }
+            if (untiedRefusals >= MAX_CONSECUTIVE_UNTIED_REFUSALS)
+            {
+                m_bulkSessionsFailed->add();
+                std::vector<Item> just;
+                just.push_back(std::move(item));
+                respondConnectorFailure(just, connector, indexer::ConnectorError::Cause::Other);
+                continue;
+            }
+
+            m_bulkSessionsRetried->add();
+            try
+            {
+                const auto outcome = m_processor.stageBulk(item.session, connector, SessionProcessor::Staging::Again);
+                if (outcome.staged)
+                {
+                    connector.flush();
+                }
+                respond(item, outcome.status, outcome.body);
+                untiedRefusals = 0;
+            }
+            catch (const std::exception& e)
+            {
+                LOGFN_WARN(logFn(),
+                           "A session from agent %s failed against the indexer on its own: %s. The agent will retry.",
+                           item.session.agentId.c_str(),
+                           e.what());
+                const auto* typed = dynamic_cast<const indexer::ConnectorError*>(&e);
+                const auto cause = typed ? typed->cause() : indexer::ConnectorError::Cause::Other;
+                untiedRefusals = cause == indexer::ConnectorError::Cause::Other ? untiedRefusals + 1 : 0;
+
+                // Whatever a failed staging left behind must not ride with the next session.
+                try
+                {
+                    connector.flush();
+                }
+                catch (...)
+                {
+                    // The buffer was dropped by the connector's own cleanup.
+                }
+
+                m_bulkSessionsFailed->add();
+                std::vector<Item> just;
+                just.push_back(std::move(item));
+                respondConnectorFailure(just, connector, cause);
+
+                // The remaining sessions are not tried against an indexer that stopped answering.
+                bool available {false};
+                try
+                {
+                    available = connector.isAvailable();
+                }
+                catch (...) // LCOV_EXCL_LINE -- isAvailable() does not throw in the real connector
+                {
+                }
+                indexerGone = !available || cause == indexer::ConnectorError::Cause::IndexerUnavailable ||
+                              cause == indexer::ConnectorError::Cause::RetryExhausted;
+            }
+        }
     }
 
     void SyncPipeline::drainConnectorStats(indexer::IIndexerConnectorSync& connector)
@@ -571,6 +699,7 @@ namespace invsync::sync
 
             ProcessOutcome outcome;
             bool stagingFailed {false};
+            auto stagingCause = indexer::ConnectorError::Cause::Other;
             try
             {
                 outcome = m_processor.stageBulk(item.session, connector);
@@ -582,34 +711,47 @@ namespace invsync::sync
                            item.session.agentId.c_str(),
                            e.what());
                 stagingFailed = true;
+                if (const auto* typed = dynamic_cast<const indexer::ConnectorError*>(&e))
+                {
+                    stagingCause = typed->cause();
+                }
             }
 
             if (stagingFailed)
             {
                 // The connector's buffer state is unknown (an auto-flush inside bulkIndex may have
-                // failed halfway through this session), so the open batch is poisoned with it:
-                // answer everything and drain whatever is left in the buffer. If that leftover
-                // flush indexes a partial session, the re-POST overwrites it -- idempotence is
+                // failed halfway through this session), so the open batch is poisoned with it.
+                // Drain whatever is left in the buffer first: if that leftover flush indexes a
+                // partial session, staging it again or its re-POST overwrites it -- idempotence is
                 // what makes this recovery safe.
                 std::vector<Item> failed;
                 failed.reserve(batch.size() + 1);
-                failed.push_back(std::move(item));
                 for (auto& pending : batch)
                 {
                     failed.push_back(std::move(pending));
                 }
+                failed.push_back(std::move(item)); // last: it arrived after the batch it joined
                 batch.clear();
                 batchBytes = 0;
-                m_bulkSessionsFailed->add(failed.size());
-                respondConnectorFailure(failed, connector);
                 try
                 {
                     connector.flush();
                 }
                 catch (...)
                 {
-                    // Already answered; the buffer was dropped by the connector's own cleanup.
+                    // The buffer was dropped by the connector's own cleanup.
                 }
+
+                if (isAttributable(failed.size(), stagingCause, connector))
+                {
+                    retryOneByOne(failed, connector);
+                }
+                else
+                {
+                    m_bulkSessionsFailed->add(failed.size());
+                    respondConnectorFailure(failed, connector, stagingCause);
+                }
+                drainConnectorStats(connector);
                 continue;
             }
 

@@ -13658,6 +13658,9 @@ Behavior:
 - When the asset type has an allowed-fields list, the path of every top-level member of an object source
   under the target field must be in that list (checked at runtime, whether or not the target is a schema
   field).
+- When the target is an `object` or `nested` schema field, the source (the object, or every object of the
+  array) must fit the field: a member the field does not declare, or a member value that is not valid for
+  its type, fails the operation and leaves both fields as they were.
 
 Build errors:
 - `source` is not a reference (a literal or definition object is rejected).
@@ -13680,6 +13683,7 @@ Notes:
 - The source and the target field have different types, or are not both objects or both arrays.
 - In deep mode, a nested member is an object or array in the source and has another type in the target.
 - A top-level member of an object source is not in the allowed-fields list of the asset type.
+- The target is an `object` or `nested` schema field and the source does not fit it.
 
 ## Examples
 
@@ -14112,7 +14116,9 @@ Build errors:
 - A number of arguments other than 1.
 
 Notes:
-- The moved value is not validated against the schema type of the target field.
+- A value moved into an `object` or `nested` schema field must fit the field (members it declares, with
+  values valid for their types); otherwise the operation fails and both fields are left as they were.
+  Into any other schema field the value is not validated against the field's type.
 - To overwrite an existing target, map the value and then `delete` the source.
 
 
@@ -14120,6 +14126,7 @@ Notes:
 
 - The target field already exists.
 - The source field does not exist.
+- The target is an `object` or `nested` schema field and the source value does not fit it.
 
 ## Examples
 
@@ -16102,6 +16109,7 @@ Reads a string of hexadecimal digits as a signed 64-bit integer and maps it to t
 Behavior:
 - The digits can be in either case and a `0x` prefix is optional: `0xBC763516` gives `3161863446`
   and `48656C` gives `4744556`.
+- Leading whitespace and a sign before the digits are accepted: `-1A` gives `-26`.
 - The whole string must be consumed: trailing characters, whitespace included, fail.
 
 Build errors:
@@ -18928,6 +18936,9 @@ Behavior:
 - The result has the form `YYYY-MM-DDTHH:MM:SS.ffffffZ`, always with 6 fractional digits: `0`
   gives `1970-01-01T00:00:00.000000Z` and `1727218980.597629` gives
   `2024-09-24T23:03:00.597629Z`.
+- The exact value of the number is rounded to the nearest microsecond, an exact half microsecond to
+  the even digit, before and after the epoch. A fraction that rounds up to a whole second carries into
+  the next second, minute and date: `1727218979.9999998` gives `2024-09-24T23:03:00.000000Z`.
 
 Build errors:
 - `epoch` is a literal.
@@ -19070,6 +19081,285 @@ normalize:
 *The operation was successful*
 
 ### Example 5
+
+Carry a fraction that rounds up to a whole second into the next minute
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 1727218979.9999998
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 1727218979.9999998,
+  "target_field": "2024-09-24T23:03:00.000000Z"
+}
+```
+
+*The operation was successful*
+
+### Example 6
+
+Carry a fraction that rounds up to a whole second into a two-digit second
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 1727218929.9999998
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 1727218929.9999998,
+  "target_field": "2024-09-24T23:02:10.000000Z"
+}
+```
+
+*The operation was successful*
+
+### Example 7
+
+Carry a negative fraction that rounds up to the epoch start
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": -1e-07
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": -1e-07,
+  "target_field": "1970-01-01T00:00:00.000000Z"
+}
+```
+
+*The operation was successful*
+
+### Example 8
+
+Round an exact half microsecond to the even digit
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 0.0234375
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 0.0234375,
+  "target_field": "1970-01-01T00:00:00.023438Z"
+}
+```
+
+*The operation was successful*
+
+### Example 9
+
+Keep an exact half microsecond on an even digit
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 0.0390625
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 0.0390625,
+  "target_field": "1970-01-01T00:00:00.039062Z"
+}
+```
+
+*The operation was successful*
+
+### Example 10
+
+Round down a fraction just below a half microsecond
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": 1.499999999e-06
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": 1.499999999e-06,
+  "target_field": "1970-01-01T00:00:00.000001Z"
+}
+```
+
+*The operation was successful*
+
+### Example 11
+
+Round an exact half microsecond to the even digit before the epoch
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": -0.0234375
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": -0.0234375,
+  "target_field": "1969-12-31T23:59:59.976562Z"
+}
+```
+
+*The operation was successful*
+
+### Example 12
+
+Round the fraction of a negative number of seconds to the nearest microsecond
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": -1.8904395
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": -1.8904395,
+  "target_field": "1969-12-31T23:59:58.109560Z"
+}
+```
+
+*The operation was successful*
+
+### Example 13
+
+Carry a negative fraction that rounds up to a whole second
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: epoch_to_date($epoch)
+```
+
+#### Input Event
+
+```json
+{
+  "epoch": -0.9999999
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "epoch": -0.9999999,
+  "target_field": "1969-12-31T23:59:59.000000Z"
+}
+```
+
+*The operation was successful*
+
+### Example 14
 
 Fail on a string, even when it holds a number
 
@@ -26207,11 +26497,16 @@ Behavior:
 - The number of values must be exactly the number of output names; otherwise nothing is stored.
 - Every value is stored as a string, without type inference; an empty value becomes null.
 - Each output name is a path relative to the target: a name with `.` or `/` creates nested objects.
+  Output names are JSON Pointer tokens: `~0` and `~1` are the only valid escapes after `~`.
 - The resulting object replaces the target field.
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
 - Fewer than 2 or more than 149 output names, or an output name that is not a literal string.
+- An output name with a `~` not followed by `0` or `1`.
 - The target field is a schema field that is not an object.
 
 Notes:
@@ -26223,6 +26518,7 @@ Notes:
 - The input field does not exist or is not a string.
 - The number of values differs from the number of output names.
 - The quoting is not balanced.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -26841,17 +27137,25 @@ Splits the delimiter-separated input string into the named output fields of the 
 Behavior:
 - `delimiter`, `quote` and `escape` are literal single characters.
 - The whole input is split on the delimiter; the text between quote characters is one value even when
-  it contains the delimiter, and an escaped quote inside a quoted value is a literal character.
-  Unbalanced quotes fail.
+  it contains the delimiter. Unbalanced quotes fail.
+- Inside a quoted value the escape character before the quote or before another escape character is
+  removed and that character is kept as a literal: `\\` gives one `\`, which does not escape the closing
+  quote. Before any other character, and outside quotes, the escape character is kept. When `quote` and
+  `escape` are the same character, a doubled quote inside a quoted value stands for one quote instead.
 - The number of values must be exactly the number of output names; otherwise nothing is stored.
 - Every value is stored as a string, without type inference; an empty value becomes null.
 - Each output name is a path relative to the target: a name with `.` or `/` creates nested objects.
+  Output names are JSON Pointer tokens: `~0` and `~1` are the only valid escapes after `~`.
 - The resulting object replaces the target field.
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
 - `delimiter`, `quote` or `escape` is not a single-character literal string.
 - Fewer than 2 or more than 146 output names, or an output name that is not a literal string.
+- An output name with a `~` not followed by `0` or `1`.
 - The target field is a schema field that is not an object.
 
 Notes:
@@ -26863,6 +27167,7 @@ Notes:
 - The input field does not exist or is not a string.
 - The number of values differs from the number of output names.
 - The quoting is not balanced.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -26982,6 +27287,111 @@ normalize:
 
 ### Example 4
 
+An escaped quote and an escaped escape character are kept without their escape character
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_dsv($input, '|', "'", '\\', 'out1', 'out2')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "'a\\'b\\\\c'|z",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "'a\\'b\\\\c'|z",
+  "target_field": {
+    "out1": "a'b\\c",
+    "out2": "z"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 5
+
+An escaped escape character gives one escape character
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_dsv($input, '|', "'", '\\', 'out1', 'out2')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "'a\\\\c'|z",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "'a\\\\c'|z",
+  "target_field": {
+    "out1": "a\\c",
+    "out2": "z"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 6
+
+An escaped escape character does not escape the closing quote
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_dsv($input, '|', "'", '\\', 'out1', 'out2')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "'C:\\\\dir\\\\'|z",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "'C:\\\\dir\\\\'|z",
+  "target_field": {
+    "out1": "C:\\dir\\",
+    "out2": "z"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 7
+
 Fails because the input holds fewer values than output names
 
 #### Asset
@@ -27058,6 +27468,9 @@ Behavior:
   - `ext`: the lowercased text after the last `.` of the name, or an empty string.
   - `drive_letter`: only in backslash mode, the first character when it is an uppercase letter from `B`
     to `Y` (`A` and `Z` are not recognized, and the `:` is not checked).
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
@@ -27072,6 +27485,7 @@ Notes:
 
 - The input field does not exist or is not a string.
 - The input is empty.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -28389,14 +28803,14 @@ Behavior:
 - Leading whitespace is accepted, but any character after the value, a trailing space or newline
   included, makes the operation fail.
 - The parsed value replaces the target field.
+- When the target is an `object` schema field, the parsed value is validated against the field first: a
+  value that is neither an object nor an array of objects, a member the field does not declare, or a member
+  value that is not valid for its type fails the operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
 - A number of arguments other than 1.
 - The target field is a schema field that is not an object.
-
-Notes:
-- A value that is not an object written into an object schema field is not rejected at runtime.
 
 
 ## Fails when
@@ -28404,6 +28818,7 @@ Notes:
 - The input field does not exist or is not a string.
 - The input is not valid JSON, or is nested deeper than 256 levels.
 - The input has characters after the JSON value.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -28621,18 +29036,28 @@ Behavior:
 - `separator` joins a key to its value and `delimiter` separates the pairs; both are literal strings of
   one or more characters and must differ. `quote` and `escape` are literal single characters.
 - The whole input must be a list of pairs with at least one pair. The text between quote characters is
-  one value even when it contains the separator or the delimiter, and an escaped quote is kept as a
-  literal character; unbalanced quotes fail.
+  one value even when it contains the separator or the delimiter; unbalanced quotes fail.
+- The escape character before the quote, the separator, the delimiter or another escape character is
+  removed and what it escapes is kept as a literal: `\\` gives one `\`, which does not escape what
+  follows it. Before anything else the escape character is kept. When several of them match right after
+  an escape character, the longest one is taken. When `quote` and `escape` are the same character, a
+  doubled quote inside a quoted value stands for one quote instead.
 - Every value is stored as a string with its outer quotes removed; an empty value becomes null.
-- Keys lose their outer quotes; a key with dots creates nested objects (`a.b=1` gives
-  `{"a": {"b": "1"}}`); a key nested deeper than 256 levels fails; when a key is repeated the last
-  value wins.
+- Keys lose their outer quotes and nothing else: the escape characters of a key are kept as written. A
+  key with dots creates nested objects (`a.b=1` gives `{"a": {"b": "1"}}`); a key nested deeper than 256
+  levels fails; when a key is repeated the last value wins.
+- Keys are written as JSON Pointer tokens: `~0` and `~1` are the pointer escapes (the key `a~1b` maps to
+  the member `a/b`); a `~` followed by any other character, or at the end of the key, fails the parse.
 - The resulting object replaces the target field.
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
 - `separator` or `delimiter` is empty, or both are equal.
 - `quote` or `escape` is not a single character.
+- `separator` starts or ends with the `escape` character, or `delimiter` starts with it.
 - An option is not a literal string, or the number of arguments is not 5.
 - The target field is a schema field that is not an object.
 
@@ -28645,6 +29070,8 @@ Notes:
 - The input field does not exist or is not a string.
 - The input is not entirely made of key-value pairs, or holds no pair.
 - The quoting is not balanced, or a key is nested deeper than 256 levels.
+- A key has a `~` not followed by `0` or `1`.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -28858,6 +29285,111 @@ normalize:
 
 ### Example 7
 
+An escaped escape character gives one escape character and does not escape the delimiter
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '=', ' ', '"', '\\')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a=x\\\\ b=z",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a=x\\\\ b=z",
+  "target_field": {
+    "a": "x\\",
+    "b": "z"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 8
+
+An escaped escape character does not escape the closing quote
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '=', ' ', '"', '\\')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a=\"C:\\\\Windows\\\\\" b=z",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a=\"C:\\\\Windows\\\\\" b=z",
+  "target_field": {
+    "a": "C:\\Windows\\",
+    "b": "z"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 9
+
+An escaped delimiter is kept and an escape character before any other character is kept as it is
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '=', ',', '"', '\\')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a=x\\y\\,z,b=1",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a=x\\y\\,z,b=1",
+  "target_field": {
+    "a": "x\\y,z",
+    "b": "1"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 10
+
 An empty value is stored as null
 
 #### Asset
@@ -28891,7 +29423,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 8
+### Example 11
 
 Values are stored as strings and a dotted key creates nested objects
 
@@ -28928,7 +29460,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 9
+### Example 12
 
 Rejected at build time because the separator and the delimiter are equal
 
@@ -28954,6 +29486,201 @@ normalize:
 ```json
 {
   "input": "a=b=c",
+  "target_field": "any_value"
+}
+```
+
+*The operation was performed with errors*
+
+### Example 13
+
+Rejected at build time because the escape character is equal to the separator
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '\\', ' ', "'", '\\')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a\\1 b\\2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a\\1 b\\2",
+  "target_field": "any_value"
+}
+```
+
+*The operation was performed with errors*
+
+### Example 14
+
+Rejected at build time because the separator ends with the escape character
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, ':@', ',', "'", '@')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a:@1,b:@2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a:@1,b:@2",
+  "target_field": "any_value"
+}
+```
+
+*The operation was performed with errors*
+
+### Example 15
+
+Rejected at build time because the separator starts with the escape character
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '@:', ',', "'", '@')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a@:1,b@:2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a@:1,b@:2",
+  "target_field": "any_value"
+}
+```
+
+*The operation was performed with errors*
+
+### Example 16
+
+Rejected at build time because the delimiter starts with the escape character
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '=', '@=', "'", '@')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a=1@=b=2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a=1@=b=2",
+  "target_field": "any_value"
+}
+```
+
+*The operation was performed with errors*
+
+### Example 17
+
+The JSON Pointer escapes ~0 and ~1 in a key map to ~ and /
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '=', ' ', "'", '\\')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a~0b=1 c~1d=2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a~0b=1 c~1d=2",
+  "target_field": {
+    "a~b": "1",
+    "c/d": "2"
+  }
+}
+```
+
+*The operation was successful*
+
+### Example 18
+
+Fails when a key has an invalid JSON Pointer escape
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_kv($input, '=', ' ', "'", '\\')
+```
+
+#### Input Event
+
+```json
+{
+  "input": "a~2=1 b=2",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "a~2=1 b=2",
   "target_field": "any_value"
 }
 ```
@@ -29192,8 +29919,8 @@ Behavior:
   the end of the input.
 - Inside the text the escape character must be followed by the quote or by the escape character;
   anything else makes the operation fail.
-- The stored value is the text between the quotes with every escape character removed: `\"` gives `"`
-  and an escaped escape `\\` disappears instead of giving one `\`.
+- The stored value is the text between the quotes, where each escape character is removed and the
+  character after it is kept: `\"` gives `"` and an escaped escape `\\` gives one `\`.
 - The string replaces the target field.
 
 Build errors:
@@ -29282,7 +30009,7 @@ normalize:
 
 ### Example 3
 
-An escaped escape character disappears entirely
+An escaped escape character gives one escape character
 
 #### Asset
 
@@ -29306,13 +30033,45 @@ normalize:
 ```json
 {
   "input": "\"a\\\\b\"",
-  "target_field": "ab"
+  "target_field": "a\\b"
 }
 ```
 
 *The operation was successful*
 
 ### Example 4
+
+An escaped escape character before the closing quote does not escape it
+
+#### Asset
+
+```yaml
+normalize:
+  - map:
+      - target_field: parse_quoted($input)
+```
+
+#### Input Event
+
+```json
+{
+  "input": "\"C:\\\\Windows\\\\\"",
+  "target_field": "any_value"
+}
+```
+
+#### Outcome Event
+
+```json
+{
+  "input": "\"C:\\\\Windows\\\\\"",
+  "target_field": "C:\\Windows\\"
+}
+```
+
+*The operation was successful*
+
+### Example 5
 
 The quote character can be changed
 
@@ -29344,7 +30103,7 @@ normalize:
 
 *The operation was successful*
 
-### Example 5
+### Example 6
 
 Fails because the input does not start with the default quote character
 
@@ -29376,7 +30135,7 @@ normalize:
 
 *The operation was performed with errors*
 
-### Example 6
+### Example 7
 
 Fails because the input does not start with a quote
 
@@ -29821,9 +30580,12 @@ Behavior:
 - The whole input is validated with libcurl; a scheme is required (there is no default scheme).
 - These members are written into the target field as strings, keeping any other member it has, each
   one only when the URL contains it: `original` (the URL as normalized by libcurl, for example with the
-  `/` path added), `scheme`, `domain`, `port` (a string, not a number), `path`, `query`, `fragment`,
+  `/` path added), `scheme`, `domain`, `port` (a number when the target declares one, see Notes), `path`, `query`, `fragment`,
   `username` and `password`.
 - A target that is not an object becomes one.
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
@@ -29831,7 +30593,8 @@ Build errors:
 - The target field is a schema field that is not an object.
 
 Notes:
-- `port` is written as a string also when the target is a schema object with a numeric `port` field.
+- `port` is written as a number when the target is a schema field that declares a numeric `port` (`url`,
+  `threat.indicator.url`), and as a string into any other target, a temporary field included.
 - `parse_fqdn` validates a bare domain name.
 
 
@@ -29839,6 +30602,7 @@ Notes:
 
 - The input field does not exist or is not a string.
 - The input is not a URL accepted by libcurl, a missing scheme included.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 
@@ -29881,7 +30645,7 @@ normalize:
 
 ### Example 2
 
-Every part present in the URL is written, the port as a string
+Every part present in the URL is written, the port as a string because the target declares no numeric port
 
 #### Asset
 
@@ -30064,8 +30828,7 @@ Behavior:
   is a string.
 - An element is indexed only when it repeats: `<r><i><n>1</n></i></r>` gives `r.i.n`, while two `i`
   siblings give `r.i.0.n` and `r.i.1.n`. A decoder that must read both shapes checks the element with
-  `is_array` first. Up to 5.0.0-rc2 the repeated siblings that had child elements were lost but the last
-  one, whose children were at `r.i.n`; they are now at `r.i.<index>.n`.
+  `is_array` first.
 - The result nests at most 256 objects and arrays: the object returned is the first, each element adds
   one and a repeated sibling two (the array and its element). A deeper document fails. Independently of
   that, no element may be nested more than 256 elements deep (a top-level element is level 1),
@@ -30075,6 +30838,9 @@ Behavior:
   placed at its level, `<Data Name="X">v</Data>` becomes the member `X` of its parent, and a `Data`
   element without `Name` is appended to a string array in its parent.
 - The resulting object replaces the target field.
+- When the target is an `object` schema field, what the parser would write is validated against the field
+  first: a member the field does not declare, or a member value that is not valid for its type, fails the
+  operation and leaves the event unchanged.
 
 Build errors:
 - `input` is not a reference, or references a schema field that is not a string.
@@ -30091,6 +30857,7 @@ Notes:
 - The input is not a well-formed XML document.
 - The resulting object would nest more than 256 objects and arrays.
 - An element is nested more than 256 elements deep (a top-level element is level 1), whether or not it counts as a level of the result; in the `windows` mode `Event` and `Data` count as elements.
+- The target is an `object` schema field and the value to write does not fit it.
 
 ## Examples
 

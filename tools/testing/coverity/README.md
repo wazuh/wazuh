@@ -4,8 +4,12 @@ This directory contains a helper script and a Dockerfile for running [Coverity s
 
 ## Files
 
-- `coverity.sh`: main helper script for downloading the image, running the analysis, and uploading results.
+- `coverity.sh`: main helper script: it downloads the Coverity tool and builds the image, runs the analysis, and uploads the results.
 - `Dockerfile`: defines the image used to compile Wazuh with Coverity analysis enabled.
+
+## Requirements
+
+Docker, `git` and `jq` on the host (the script reads `VERSION.json` with `jq` on every run, `--clean` and `--help` included), and `wget` for `--build-image`.
 
 ## Usage
 
@@ -82,4 +86,4 @@ COVERITY_TOKEN=your_token PROJECT=ossec-wazuh ./coverity.sh --upload
 
 ## Notes
 
-You can run this same scan from GitHub Actions, in the `5_codeanalysis_coverity.yml` workflow; `5_codeanalysis_coverity-image.yml` builds the image.
+The same scan runs by hand from GitHub Actions, in the `5_codeanalysis_coverity.yml` workflow (`workflow_dispatch`), which does not call `coverity.sh`: it runs the same `make … COVERITY=YES` in the image, for a `manager` or `agent` target and the `wazuh` or `ossec-wazuh` project, with the image tag `5.x` by default; `5_codeanalysis_coverity-image.yml` builds the image.

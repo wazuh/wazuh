@@ -99,6 +99,7 @@ main(){
     fi
 
     install_agent $old_version
+    sed -i '' 's/MANAGER_IP/1.1.1.1/g' "$ossec_path/etc/ossec.conf"
     start_wazuh_agent
 
     log_info "Perform upgrade"

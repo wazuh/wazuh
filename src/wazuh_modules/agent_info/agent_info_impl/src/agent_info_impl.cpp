@@ -2295,14 +2295,14 @@ void AgentInfoImpl::loadSyncFlags()
     }
 }
 
-bool AgentInfoImpl::checkAndRecordTask(const std::string& taskId)
+TaskRecordResult AgentInfoImpl::checkAndRecordTask(const std::string& taskId)
 {
     std::lock_guard<std::mutex> lock(m_dbSyncMutex);
 
     if (!m_dBSync)
     {
         logDbSyncUnavailable("Cannot check/record task " + taskId + ": DBSync not available");
-        return false;
+        return TaskRecordResult::Unavailable;
     }
 
     try
@@ -2327,7 +2327,7 @@ bool AgentInfoImpl::checkAndRecordTask(const std::string& taskId)
         if (alreadyRecorded)
         {
             m_logFunction(LOG_DEBUG, "Dropping /control task " + taskId + ": already recorded in agent_info.db.");
-            return false;
+            return TaskRecordResult::Duplicate;
         }
 
         nlohmann::json row;
@@ -2339,12 +2339,12 @@ bool AgentInfoImpl::checkAndRecordTask(const std::string& taskId)
         insertInput["data"] = nlohmann::json::array({row});
 
         m_dBSync->insertData(insertInput);
-        return true;
+        return TaskRecordResult::Recorded;
     }
     catch (const std::exception& e)
     {
         m_logFunction(LOG_ERROR, "Failed to check/record task " + taskId + " in agent_info.db: " + std::string(e.what()));
-        return false;
+        return TaskRecordResult::Unavailable;
     }
 }
 

@@ -87,6 +87,7 @@ def findResultFolders(smokeTestPath):
     """
     folder = smokeTestPath
     outputFolder = os.path.join(folder, "output")
+    assert os.path.isdir(outputFolder), "The test tool wrote no output in {}".format(outputFolder)
     for rootDir, dirs, _ in os.walk(outputFolder):
         return rootDir, dirs
 
@@ -242,6 +243,7 @@ def readResults(readResultFiles, testCase):
         - None
     """
     resultFiles = readResultFiles
+    assert testCase in resultFiles, "The test tool wrote no {} output".format(testCase)
     results = {'actions': [], 'txnActions': []}
     for rootPath, files in resultFiles[testCase].items():
         for file in files:
@@ -296,11 +298,12 @@ def checkTransactionOp(result, configLogging, testCase, inputJSONs):
     """
     logger = configLogging
     for inputData in inputJSONs:
-        if result['value'] == inputData['body']['data'][0]:
-            assert True
+        # The database adds the version column to every row
+        row = {key: value for key, value in result['value'].items() if key != 'version'}
+        if row == inputData['body']['data'][0]:
             break
     else:
-        assert False
+        assert False, "No input matches {}".format(result['value'])
 
     logger.info("{0:>20} {1:>20}\t\t\t\t{2}".format(testCase,
                                                     inputData['action'],
@@ -325,6 +328,7 @@ def testAtomicActions(readResultFiles, configLogging):
     results = readResults(readResultFiles=readResultFiles,
                           testCase=testCase)
     print("")
+    assert results['actions'], "The test tool wrote no {} actions".format(testCase)
     for result in results['actions']:
         checkResult(result=result,
                     configLogging=configLogging,
@@ -355,8 +359,11 @@ def testFileTransactions(readResultFiles, configLogging, readFileTxnInputs):
     inputJSONs = readFileTxnInputs
     results = readResults(readResultFiles=readResultFiles,
                           testCase=testCase)
+    assert results['txnActions'] and results['txnActions'][0]['data'], \
+        "The test tool wrote no {} transactions".format(testCase)
     resultTransactions = results['txnActions'][0]['data']
     print("")
+    assert results['actions'], "The test tool wrote no {} actions".format(testCase)
     for result in results['actions']:
         checkResult(result=result,
                     configLogging=configLogging,
@@ -406,8 +413,11 @@ def testRegistryKeytransactions(readResultFiles,
     inputJSONs = readRegistryKeyTxnInputs
     results = readResults(readResultFiles=readResultFiles,
                           testCase=testCase)
+    assert results['txnActions'] and results['txnActions'][0]['data'], \
+        "The test tool wrote no {} transactions".format(testCase)
     resultTransactions = results['txnActions'][0]['data']
     print("")
+    assert results['actions'], "The test tool wrote no {} actions".format(testCase)
     for result in results['actions']:
         checkResult(result=result,
                     configLogging=configLogging,
@@ -425,7 +435,7 @@ def testRegistryKeytransactions(readResultFiles,
                                inputJSONs=inputJSONs)
         if "DELETED" in operation['Operation type']:
             assert operation['value']['path'] == "HKEY_LOCAL_MACHINE\\SOFTWARE"
-            assert operation['value']['arch'] == "[x64]"
+            assert operation['value']['architecture'] == "[x64]"
             logger.info("{0:>20} {1:>20}\t\t\t\t{2}"
                         .format(testCase,
                                 operation['action'],
@@ -458,8 +468,11 @@ def testRegistryDatatransactions(readResultFiles,
     inputJSONs = readRegistryValueTxnInputs
     results = readResults(readResultFiles=readResultFiles,
                           testCase=testCase)
+    assert results['txnActions'] and results['txnActions'][0]['data'], \
+        "The test tool wrote no {} transactions".format(testCase)
     resultTransactions = results['txnActions'][0]['data']
     print("")
+    assert results['actions'], "The test tool wrote no {} actions".format(testCase)
     for result in results['actions']:
         checkResult(result=result,
                     configLogging=configLogging,
@@ -476,8 +489,8 @@ def testRegistryDatatransactions(readResultFiles,
                                inputJSONs=inputJSONs)
         if "DELETED" in operation['Operation type']:
             assert operation['value']['path'] == "/tmp/pathTestRegistry"
-            assert operation['value']['name'] == "testRegistry"
-            assert operation['value']['arch'] == "[x64]"
+            assert operation['value']['value'] == "testRegistry"
+            assert operation['value']['architecture'] == "[x64]"
             logger.info("{0:>20} {1:>20}\t\t\t\t{2}"
                         .format(testCase,
                                 operation['action'],

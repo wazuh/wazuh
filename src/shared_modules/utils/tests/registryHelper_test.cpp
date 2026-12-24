@@ -203,6 +203,157 @@ TEST_F(RegistryStringTest, QwordWithEightBytes)
     EXPECT_EQ(data, value);
 }
 
+TEST_F(RegistryStringTest, GetValueStringWithOddByteCount)
+{
+    ASSERT_TRUE(
+        setRawValue(L"Name", REG_SZ, PACKAGE_NAME_W, static_cast<DWORD>(wcslen(PACKAGE_NAME_W) * sizeof(wchar_t) + 1)));
+
+    EXPECT_EQ(PACKAGE_NAME, Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).getValue("Name"));
+}
+
+TEST_F(RegistryStringTest, GetValueExpandStringWithoutTerminator)
+{
+    ASSERT_TRUE(
+        setRawValue(L"Path", REG_EXPAND_SZ, L"C:\\Wazuh", static_cast<DWORD>(wcslen(L"C:\\Wazuh") * sizeof(wchar_t))));
+
+    EXPECT_EQ("C:\\Wazuh", Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).getValue("Path"));
+}
+
+TEST_F(RegistryStringTest, GetValueStringTooShortForOneCharacter)
+{
+    ASSERT_TRUE(setRawValue(L"Name", REG_SZ, PACKAGE_NAME_W, 1));
+
+    EXPECT_EQ("", Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).getValue("Name"));
+}
+
+TEST_F(RegistryStringTest, GetValueEmptyString)
+{
+    ASSERT_TRUE(setRawValue(L"Name", REG_SZ, nullptr, 0));
+
+    EXPECT_EQ("", Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).getValue("Name"));
+}
+
+TEST_F(RegistryStringTest, GetValueMultiString)
+{
+    constexpr wchar_t data[] {L"first\0second\0"};
+    ASSERT_TRUE(setRawValue(L"Multi", REG_MULTI_SZ, data, sizeof(data)));
+
+    EXPECT_EQ("first second", Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).getValue("Multi"));
+}
+
+TEST_F(RegistryStringTest, GetValueDwordWithFourBytes)
+{
+    const DWORD data {0x41414141};
+    ASSERT_TRUE(setRawValue(L"Number", REG_DWORD, &data, sizeof(data)));
+
+    EXPECT_EQ(std::to_string(data), Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).getValue("Number"));
+}
+
+// The size is refused, not the read: std::system_error would also be a std::runtime_error.
+static ::testing::AssertionResult getValueIsRefused(const std::string& valueName)
+{
+    try
+    {
+        const auto value {Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).getValue(valueName)};
+        return ::testing::AssertionFailure() << "Read as \"" << value << "\"";
+    }
+    catch (const std::system_error& e)
+    {
+        return ::testing::AssertionFailure() << "The read failed: " << e.what();
+    }
+    catch (const std::runtime_error&)
+    {
+        return ::testing::AssertionSuccess();
+    }
+}
+
+TEST_F(RegistryStringTest, GetValueDwordShorterThanFourBytes)
+{
+    const DWORD data {0x00004141};
+    ASSERT_TRUE(setRawValue(L"Number", REG_DWORD, &data, 2));
+
+    EXPECT_TRUE(getValueIsRefused("Number"));
+}
+
+TEST_F(RegistryStringTest, GetValueEmptyDword)
+{
+    ASSERT_TRUE(setRawValue(L"Number", REG_DWORD, nullptr, 0));
+
+    EXPECT_TRUE(getValueIsRefused("Number"));
+}
+
+TEST_F(RegistryStringTest, GetValueQwordWithEightBytes)
+{
+    constexpr ULONGLONG data {0x01D9A1B2C3D4E5F6};
+    ASSERT_TRUE(setRawValue(L"InstallTime", REG_QWORD, &data, sizeof(data)));
+
+    EXPECT_EQ(std::to_string(data), Utils::Registry(HKEY_CURRENT_USER, STRING_TEST_SUBKEY).getValue("InstallTime"));
+}
+
+TEST_F(RegistryStringTest, GetValueQwordShorterThanEightBytes)
+{
+    constexpr ULONGLONG data {0x0000000000414141};
+    ASSERT_TRUE(setRawValue(L"InstallTime", REG_QWORD, &data, 3));
+
+    EXPECT_TRUE(getValueIsRefused("InstallTime"));
+}
+
+TEST_F(RegistryStringTest, GetValueBinaryIsRefused)
+{
+    ASSERT_TRUE(setRawValue(L"Name", REG_BINARY, PACKAGE_NAME, static_cast<DWORD>(strlen(PACKAGE_NAME))));
+
+    EXPECT_TRUE(getValueIsRefused("Name"));
+}
+
+TEST_F(RegistryStringTest, DwordWithFourBytes)
+{
+    const DWORD data {0x41414141};
+    ASSERT_TRUE(setRawValue(L"Number", REG_DWORD, &data, sizeof(data)));
+
+    const Utils::Registry reg(HKEY_CURRENT_USER, STRING_TEST_SUBKEY);
+    DWORD value {0};
+    EXPECT_TRUE(reg.dword("Number", value));
+    EXPECT_EQ(data, value);
+    EXPECT_EQ(data, reg.dword("Number"));
+}
+
+TEST_F(RegistryStringTest, DwordShorterThanFourBytes)
+{
+    const DWORD data {0x00004141};
+    ASSERT_TRUE(setRawValue(L"Number", REG_DWORD, &data, 2));
+
+    const Utils::Registry reg(HKEY_CURRENT_USER, STRING_TEST_SUBKEY);
+    DWORD value {0x11223344};
+    EXPECT_FALSE(reg.dword("Number", value));
+    EXPECT_EQ(0x11223344u, value);
+    EXPECT_THROW(reg.dword("Number"), std::runtime_error);
+}
+
+TEST_F(RegistryStringTest, BinaryValueIsNotADword)
+{
+    const DWORD data {0x41414141};
+    ASSERT_TRUE(setRawValue(L"Number", REG_BINARY, &data, sizeof(data)));
+
+    const Utils::Registry reg(HKEY_CURRENT_USER, STRING_TEST_SUBKEY);
+    DWORD value {0x11223344};
+    EXPECT_FALSE(reg.dword("Number", value));
+    EXPECT_EQ(0x11223344u, value);
+
+    try
+    {
+        reg.dword("Number");
+        ADD_FAILURE() << "A REG_BINARY value was read as a DWORD";
+    }
+    catch (const std::system_error& e)
+    {
+        ADD_FAILURE() << "The read failed instead of refusing the type: " << e.what();
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_NE(std::string::npos, std::string {e.what()}.find("is not a DWORD"));
+    }
+}
+
 TEST_F(RegistryUtilsTest, RegistryDWORD)
 {
     Utils::Registry reg(HKEY_LOCAL_MACHINE, CENTRAL_PROCESSOR_REGISTRY_0);

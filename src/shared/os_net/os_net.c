@@ -83,8 +83,11 @@ static int OS_Bindport(u_int16_t _port, unsigned int _proto, const char *_ip, in
 
         if ((_ip == NULL) || (_ip[0] == '\0')) {
             server6.sin6_addr = in6addr_any;
-        } else {
-            get_ipv6_numeric(_ip, &server6.sin6_addr);
+        } else if (get_ipv6_numeric(_ip, &server6.sin6_addr) != OS_SUCCESS) {
+            /* Not an address of this family: binding the zeroed one would listen on every interface */
+            OS_CloseSocket(ossock);
+            errno = EINVAL;
+            return (OS_INVALID);
         }
 
         if (bind(ossock, (struct sockaddr *) &server6, sizeof(server6)) < 0) {
@@ -98,8 +101,10 @@ static int OS_Bindport(u_int16_t _port, unsigned int _proto, const char *_ip, in
 
         if ((_ip == NULL) || (_ip[0] == '\0')) {
             server.sin_addr.s_addr = htonl(INADDR_ANY);
-        } else {
-            get_ipv4_numeric(_ip, &server.sin_addr);
+        } else if (get_ipv4_numeric(_ip, &server.sin_addr) != OS_SUCCESS) {
+            OS_CloseSocket(ossock);
+            errno = EINVAL;
+            return (OS_INVALID);
         }
 
         if (bind(ossock, (struct sockaddr *) &server, sizeof(server)) < 0) {

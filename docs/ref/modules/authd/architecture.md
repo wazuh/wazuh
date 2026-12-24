@@ -159,9 +159,10 @@ Checked before the keystore is mutated:
 | version | port 1515 only: rejected if newer than the manager's, unless `<agents><allow_higher_versions>` is `yes`. The local socket carries no version; remoted applies the same rule to `/enroll` before calling authd |
 
 The agent limit is not on that list because it is not a separate check: `OS_AddNewAgent()` enforces
-`max_agents` itself and returns `OS_ADDAGENT_LIMIT_REACHED`, which becomes `9013`. The same sentinel
-covers the id-assignment counter (`id_counter`) reaching `99999999`: both are "no capacity left"
-conditions and neither leaves a corrupted record behind.
+`max_agents` itself and returns `OS_ADDAGENT_LIMIT_REACHED`, which becomes `9013`. The id-assignment
+counter (`id_counter`) reaching `99999999` returns `OS_ADDAGENT_ID_EXHAUSTED` instead, which becomes
+`9033`: removing agents clears the first and never the second, since ids are not reused. Neither
+leaves a corrupted record behind.
 
 **The name is checked by two different validators, and the difference is intentional.** The TLS
 port 1515 path applies `OS_IsValidName()` — 2–128 characters, no leading `.`, a restricted charset.
@@ -196,7 +197,8 @@ Four consequences an operator can observe:
 
 - **A transition that cannot be recorded is refused** (`9031`), and no credential is handed out: the
   new entry is undone in the keystore, and a rotation never starts. A force replacement may already
-  have deleted the previous agent; that deletion is not rolled back. The deletion journal may lose a
+  have deleted the previous agent; that deletion is not rolled back. The journal's room is checked
+  before any agent is removed, but nothing checks beforehand that the file can be written. The deletion journal may lose a
   line and carry on, because its entries can be rebuilt from `client.keys`; a secret exists nowhere
   else, so the same tolerance here would produce an agent that can never re-enroll.
 - **The writer retries on its own clock** while anything is owed. The delay starts at one second,
@@ -248,43 +250,20 @@ os_strdup(keys.keyentries[index]->raw_key, *key);
 ```
 
 An insertion may also *name* an id explicitly (`POST /agents/insert`). That path is
-refused rather than served when the id has more than eight digits or is `0` (`9020`), is taken
+refused rather than served when the id is above `9999999` or is `0` (`9020`), is taken
 (`9012`) or still owes a purge (`9018`); self-enrolling agents never send one. An accepted id raises the
-automatic id counter to it, so automatic ids continue after it. The id is first rewritten to its canonical spelling (`OS_CanonicalAgentInsertID()`:
+automatic id counter to it, so automatic ids continue after it; the seven-digit cap keeps them within the
+eight digits agents accept. The id is first rewritten to its canonical spelling (`OS_CanonicalAgentInsertID()`:
 `0042` → `042`), so another spelling of a taken id is a duplicate, not a second agent.
 
 ## Duplicate handling and force replacement
 
 When the name or IP already exists, `w_auth_check_replace_agent()` decides whether the newcomer may take it
-over. **Every guard has to allow it**, and they are evaluated in this order — the first one that
-refuses ends the decision:
+over: every `<force>` guard has to allow it, the first refusal ends the decision, and nothing is removed
+until the whole request is admitted. The guards, their order and the reason each logs are in
+[the guard chain](enrollment-lifecycle.md#a-collision-and-what-key_hash-changes).
 
-```mermaid
-flowchart TB
-    S["duplicate name or IP found"] --> G1{"&lt;force&gt; enabled?"}
-    G1 -->|no| X1["refuse:<br/>force option is disabled"]
-    G1 -->|yes| G2{"agent-info readable<br/>in wazuh-db?"}
-    G2 -->|no| X2["refuse:<br/>Failed to get agent-info"]
-    G2 -->|yes| G3{"disconnected_time<br/>satisfied?"}
-    G3 -->|"status not disconnected,<br/>or no disconnection time"| X3["refuse:<br/>can't be replaced since<br/>it is not disconnected"]
-    G3 -->|"disconnected too recently"| X4["refuse:<br/>has not been disconnected<br/>long enough"]
-    G3 -->|ok| G4{"registered longer ago<br/>than after_registration_time?"}
-    G4 -->|no| X5["refuse:<br/>doesn't comply with the<br/>registration time"]
-    G4 -->|yes| G5{"key_mismatch: does the<br/>presented key_hash match?"}
-    G5 -->|"matches"| X6["refuse:<br/>key already exists<br/>on the manager"]
-    G5 -->|"differs / absent"| G6{"deletion backlog<br/>full?"}
-    G6 -->|yes| X7["refuse:<br/>can't be replaced: too many<br/>deletions are in progress"]
-    G6 -->|no| OK["replaceable<br/>(nothing removed yet)"]
-```
-
-The IP holder and the name holder (when they are two different agents) are judged separately, and
-**nothing is removed until both are allowed and every other check of the request has passed**: a
-request carrying one agent's IP and another, non-replaceable agent's name is refused and removes
-neither. Only then does `w_auth_remove_replaced_agent()` run `add_remove()` and `OS_DeleteKey()` on
-each.
-
-The disconnection guard is skipped when `disconnected_time` is disabled or the existing agent has
-never connected. A refusal is logged as `Duplicate name '<name>', rejecting enrollment. <reason>` (or
+A refusal is logged as `Duplicate name '<name>', rejecting enrollment. <reason>` (or
 `Duplicate IP '<ip>', …`) — at warning level when the agent is not disconnected, info otherwise — and
 answered `ERROR: Duplicate agent name: <name>` / `ERROR: Duplicate IP: <ip>` on port 1515, `9008` /
 `9007` on the local socket. An allowed replacement logs `Duplicate name. Removing old agent '<name>'
@@ -297,10 +276,6 @@ Two consequences worth internalising:
   the queued indexer purge. A fleet re-enrolling under names that already exist generates one deletion
   per agent with nobody touching the API.
 - **A replacement never reuses the id.** The replacing agent is a new registration with a new id.
-
-`key_hash` is the caller's `SHA1(id ‖ name ‖ raw_key)` over its *current* credential — the same value
-the legacy `K:` field carried, computed by `w_get_key_hash()` on both sides. It is a proof of
-possession, not the key itself, and it is the last `<force>` guard consulted rather than the first.
 
 ## Cluster
 
@@ -362,21 +337,23 @@ The local socket answers a numeric code that the server API maps onto its own, a
 
 | Code | Meaning | `/enroll` |
 |---|---|---|
-| 9001 / 9002 / 9009 | internal error, JSON parse failure, key generation failure | `500` |
+| 9001 / 9002 / 9009 | internal error, JSON parse failure, key generation failure. On a re-enrollment, `9001` is also the answer when the agent's row cannot be read from wazuh-db (an `err` answer or no connection): a failure of the manager, so the agent keeps its secret and retries | `500` |
 | 9003 / 9004 / 9005 / 9006 / 9014 / 9017 | no such function/argument/name/IP, invalid groups, invalid agent name | `400` |
 | 9007 / 9008 / 9012 | duplicate IP, name or id | `409` |
 | 9010 / 9011 | no such agent id / agent id not found | — |
-| 9013 | `max_agents` reached, or the id-assignment counter (`id_counter`) exhausted at `99999999` (an agent id has at most eight digits) | `503` — the latter is reachable from ordinary self-enrollment, since it never sends an id of its own |
+| 9013 | `max_agents` reached (`1777` through the server API) | `503` |
 | 9015 / 9016 | request not valid on a worker / cannot reach the master | `503` |
 | 9018 | the id still has a pending deletion | — |
-| 9019 / 9020 | invalid caller-supplied key / id (id outside `[1, 99999999]`, or `0`) | `400` — unreachable from here in practice: self-enrollment never sends a key or an id, mapped for completeness |
+| 9019 / 9020 | invalid caller-supplied key / id (id outside `[1, 9999999]`, or `0`) | `400` — unreachable from here in practice: self-enrollment never sends a key or an id, mapped for completeness |
 | 9021 | too many deletions are pending; the agent was NOT deleted (`1766` through the server API) | — |
 | 9022 / 9023 / 9024 | enrollment token unknown or revoked / expired / out of uses (`add` with `token_id`) | `403` — the bearer verified, authd refused the use. Expiry and successfully persisted revocation survive restart; the **use count is best effort**, so `9024` is a best-effort bound — see [the README](README.md#enrollment-tokens) |
 | 9025 | mint refused (`token_create`); the message carries the reason after `Enrollment token refused:` — the address checks against the listener certificate, an `--embed-ca` bundle over 64 KiB, or the store being full (5000 tokens) or about to cross its 7 MiB ceiling | — |
-| 9026 / 9027 / 9028 | re-enrollment: unknown agent or no secret on record / invalid credential / outside the time window | `401` (`unknown_agent` / `invalid_signature` / `stale_token`) |
+| 9026 / 9027 / 9028 | re-enrollment: unknown agent or no valid secret on record / invalid credential / outside the time window | `401` (`unknown_agent` / `invalid_signature` / `stale_token`) |
 | 9029 | *Enrollment token store write failed* — `token_revoke` could not persist. The token stops being honoured here immediately and the id is retried on the next verb, but the caller is told the write failed rather than given a success or the `9022` of an unknown id | No `/enroll` path; server API `1771` → `500` |
 | 9030 | *Re-enrollment already in progress* — another rotation holds that agent's reservation. A wait, not a credential problem | `409`, counter `remoted.enroll.reenroll.rejected_in_progress` |
 | 9031 | *Identity transition could not be recorded* — the [identity journal](#the-identity-journal) could not take the line, so no credential is handed out at all | `503` (the server API's `1772`) |
+| 9032 | *Enrollment deadline expired* — the `deadline_ms` the caller stamped on the `add` had already passed, so the enrollment or rotation was discarded without touching anything. A worker refuses either shape with it before forwarding; the master refuses either shape under the keystore lock, before the credential is journalled. See [the deadline remoted stamps](enrollment-lifecycle.md#the-deadline-remoted-stamps) | `503` like a timeout — the agent's credential is intact and the right answer is *retry*. Counted as `remoted.enroll.authd_error` **and** [`remoted.enroll.discarded_late`](../remoted/metrics.md#agent-enrollment--remotedenroll) only when it reaches a remoted that is still waiting; a discard decided after remoted stopped waiting reaches nobody, and the `INFO` line in [Observability](#observability) is what reports it |
+| 9033 | *No agent ID left* — the id-assignment counter (`id_counter`) is at `99999999` (an agent id has at most eight digits), so no automatic id is left (`1778` through the server API) | `503` — reachable from ordinary self-enrollment, since it never sends an id of its own |
 
 ## Agent removal
 
@@ -559,11 +536,13 @@ The re-enrollment secret is retained in `agent.reenroll_secret` in `global.db` a
 | `Refusing the deletion: ...` | phase 0 said no (`9021`); the agent is untouched and the request can be repeated. A force replacement refused by the same bound reports `Agent 'N' can't be replaced: too many deletions are in progress` |
 | `Shutting down with N agent deletion(s) still being recorded` | they stay in the journal and are reconciled on the next start |
 | `Agent ID 'N' still has a pending deletion, rejecting the insertion.` | the `9018` path of an explicit-id insertion |
-| `Unable to add agent: NAME. Agent limit (N) reached.` | `9013`; also fires when the id counter reached `99999999`, so the enrollment is refused instead of handing out a ninth digit (`N` is then the configured `authd.max_agents`, `0` when unlimited) |
+| `Unable to add agent: NAME. Agent limit (N) reached.` | `9013`: the keystore holds `authd.max_agents` agents |
+| `Unable to add agent: NAME. No automatic agent ID is left (the last one is 99999999).` | `9033`: the id counter reached `99999999`, so the enrollment is refused instead of handing out a ninth digit. No option raises it; an agent can still be added with an explicit id that is free (`POST /agents/insert`). An enrollment that would replace an existing agent is refused before that agent is removed |
 | `Refusing the identity transition of agent 'N': …` / `Refusing the operation: N identity transitions are still waiting…` | the identity journal is at its 5000-entry admission bound; the request was answered `9031` |
 | `Could not record the identity transition of agent 'N' in '…'` | the append itself failed (for example an unwritable `queue/authd/`); `9031` |
 | `Recovered N identity transition(s) that the previous run did not finish writing to the database.` | startup found credentials still owed; the writer applies them on its own clock |
 | `Discarded N recorded identity transition(s) whose agent is no longer in client.keys and M superseded by a later one.` | startup reconciliation dropped what is no longer owed |
+| `N identity transition(s) are still owed to the database; the writer applies them as soon as it is reachable. M agent(s) cannot rotate until theirs is written.` | startup kept credentials still owed; the M agents whose rotation is among them are answered `9030` on re-enrollment until it is written |
 | `Enrollment token 'X' minted for '…' (expires …, max_uses …, credential …)…` | a mint; never the secret or the token text |
 | `Agent key generated for agent 'N' (requested by <address>)` / `… (requested locally)` | a new agent on the local socket: the agent's peer address when the request came through remoted's `POST /enroll` (also when a worker forwarded it), `locally` for the server API. A port-1515 enrollment served by this node (the master) logs the same `INFO` line with the agent's peer address; one a worker forwards from port 1515 is logged by the master, the worker keeping only a debug-level `Agent key generated for '<name>' …` |
 | `Enrollment token 'X' used by agent 'N' (U/M).` / `Enrollment token 'X' revoked.` | the token paths; `U/M` is uses spent against `max_uses` (`U/unlimited` when it is `0`, the default). A refused token logs `Local request refused with error 902x: …` at `INFO` |
@@ -574,8 +553,12 @@ The re-enrollment secret is retained in `agent.reenroll_secret` in `global.db` a
 | `N enrollment token(s) loaded from '…'.` | start: the token store was read and is not empty |
 | `Could not load the enrollment tokens from '…'` | the store could not be loaded at start; enrollments presenting a token are refused until it is fixed |
 | `Agent 'N' (id 'I') re-enrolled: key and re-enrollment secret rotated.` | a rotation in place; nothing was deleted |
+| `Re-enrollment of agent 'I' failed: its record could not be read from wazuh-db. Nothing was rotated; the agent keeps its credentials and may retry.` | `ERROR` (debug while the daemon is stopping, like the wazuh-db client's own lines): the master answered `9001` because the wazuh-db read of the agent's row failed; it follows wazuh-db's own error line. Look at wazuh-db (`wazuh-manager-db`), not at the agent |
+| `Enrollment of 'NAME' discarded: the deadline the request carried had already passed, so no agent was registered.` / `Re-enrollment of agent 'I' discarded: the deadline the request carried had already passed, so nothing was rotated.` | `INFO`, throttled with the other client-caused rejections (one line per 90 s per message): this node refused a `9032` — it took longer than the budget its caller gave it, and the enrollment was discarded rather than applied to nobody. `INFO` and not `WARNING` because nothing is wrong with the request and a caller cannot forge a deadline that has passed. Both lines are emitted where the decision is made, which is **not** the dispatcher: on a worker by `local_add_clustered()`, which cuts a late request before forwarding it, and on the master by `local_reenroll()` and `local_add_ex()`, which answer with a response of their own — without them the node that discarded the enrollment would report it nowhere. A worker that forwarded a request the master then discarded logs it in a shape of its own, below |
+| `Enrollment of 'NAME' discarded by the master node: the deadline had already passed on its clock. If this repeats, check that the clocks of both nodes agree.` / `Re-enrollment of agent 'I' discarded by the master node: …` | `INFO`, throttled the same way: a worker relaying the `9032` of a request it forwarded and the master discarded. One line per 90 s, not one `WARNING` per forwarded request, because when the master's clock runs ahead of the worker's **every** forwarded request gets one (see [Clocks between cluster nodes](enrollment-lifecycle.md#clocks-between-cluster-nodes)); kept apart from the lines above, which on a worker mean the worker itself was the slow one |
 | `Agent 'I' (N) deleted (requested locally)` | a `remove` over the local socket (`DELETE /agents`) was admitted; the writer completes it |
 | `Duplicate ID 'I', rejecting the insertion: delete the agent and let its deletion finish before reusing the ID.` | the `9012` path of an explicit-id insertion |
+| `Duplicate ID 'I', rejecting the insertion: it belongs to an agent registered with an address that is not valid. …` | also `9012`: the id belongs to a `client.keys` line authd left out of the keystore because its address is not valid; fix or remove that line first |
 | `Unable to store the rotated credentials of agent I 'N' in the database. …` / `Could not commit the credentials of N agent(s) to the database. …` | a database write or `global commit` failed; the entries stay in the identity journal and the writer retries on its own clock. The agents keep the credentials they were given |
 | `Recorded credentials of agent 'I' written to the database (enrollment recovered)` / `… (rotation recovered)` | a retried journal entry reached the database |
 

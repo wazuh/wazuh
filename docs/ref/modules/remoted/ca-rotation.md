@@ -281,7 +281,7 @@ what it read fine but would not accept is exit 1.**
 | 2 | Environment: configuration file not found or invalid; CA bundle, leaf or input not found or not readable (not a regular file, or over the 1 MiB cap; the writing commands and `--from-master` also refuse a bundle that is a symlink); a bundle or input that is not well formed; not running as root; a writing command on a cluster worker; a write that failed (errno on stderr, destination untouched). For `--from-master` also: this node is not a worker, the local bundle is empty, the master address or port is unusable, the master is unreachable or its certificate is not verified by the local bundle, the answer is not a complete `200`, the generation header is missing or unreadable, or the downloaded body does not parse |
 
 Which guard applies to which command, in evaluation order, and the exit code of each, is in the
-[Guards](https://github.com/wazuh/wazuh/blob/5.0.0/src/shared_modules/manager_certs/README.md#guards)
+[Guards](https://github.com/wazuh/wazuh/blob/5.0.1/src/shared_modules/manager_certs/README.md#guards)
 section of the tool's developer README.
 
 ### Messages you may meet
@@ -322,8 +322,8 @@ means the token is stale, not that the manager is being impersonated; see
   placed by hand — is served as it is and announced as `0` with an INFO line; nothing changes until an
   operator runs `stamp` (or `add`) on the master for the first time.
 - **4.x agents mid-upgrade** receive, over the legacy WPK channel, only the single CA that the
-  currently served leaf chains to, re-serialized — the same anchor they would have received before
-  this feature, regardless of how many CAs the bundle carries.
+  currently served leaf chains to, re-serialized, however many CAs the bundle carries — see
+  [`legacy.ca_delivery`](configuration.md#legacyca_delivery).
 - **The `##` publication block** is PEM explanatory text (RFC 7468 §2): remoted and
   `wazuh-manager-certs` read it, and any other PEM consumer (OpenSSL, an agent's trust store) ignores
   it, so a stamped bundle stays an ordinary CA file. `GET /cacerts` serves only the re-serialised
@@ -331,7 +331,7 @@ means the token is stale, not that the manager is being impersonated; see
 
 ## See also
 
-- [`wazuh-manager-certs` README](https://github.com/wazuh/wazuh/blob/5.0.0/src/shared_modules/manager_certs/README.md) — the
+- [`wazuh-manager-certs` README](https://github.com/wazuh/wazuh/blob/5.0.1/src/shared_modules/manager_certs/README.md) — the
   developer reference: every guard in evaluation order with its exit code, design decisions and tests.
 - [HTTPS Agent API — `GET /cacerts`](https-events-api.md#ca-certificate-endpoint-get-cacerts) and
   [`POST /control` notify](https-events-api.md#notify-keepalive) — the wire contract `ca_generation`

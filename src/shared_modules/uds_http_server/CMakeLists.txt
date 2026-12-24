@@ -47,7 +47,8 @@ target_link_options(wazuh_uds_http_server INTERFACE "LINKER:--exclude-libs,libwa
 target_include_directories(
   wazuh_uds_http_server
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${SRC_FOLDER}/shared_modules/utils # loggerHelper.h, proc.hpp
+         ${SRC_FOLDER}/shared_modules/utils # jsonNestingLimit.hpp (public header); loggerHelper.h, proc.hpp
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
 
 # Transport stays PRIVATE and confined behind the PImpl: no public header names asio or llhttp,

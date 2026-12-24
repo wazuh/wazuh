@@ -22,8 +22,8 @@ namespace invsync::vd
      * @brief What the scan lane learned from asking the scanner to run one session's scan.
      *
      * A scan FAILURE is not a value here on purpose: it is an exception out of scan(), because it
-     * poisons the whole session (500, nothing indexed) while these two outcomes both continue into
-     * indexing (D22 skip semantics).
+     * fails the whole session (500, or 503 with the indexer unreachable; its inventory is already
+     * indexed) while these two outcomes both answer it 200 (D22 skip semantics).
      */
     enum class ScanVerdict
     {
@@ -88,8 +88,8 @@ namespace invsync::vd
          * @brief Run the vulnerability scan for one validated session, SYNCHRONOUSLY.
          *
          * VD writes the vulnerability findings with its own connector before returning; the caller
-         * only ever indexes the session's INVENTORY afterwards. Throws when the scan fails -- the
-         * lane answers 500 with zero inventory documents indexed (the gating of D22).
+         * has already indexed the session's INVENTORY. Throws when the scan fails -- the lane answers
+         * 500 (503 with the indexer unreachable) and the inventory stays indexed.
          */
         virtual ScanVerdict scan(const sync::ValidatedSession& session) = 0;
 

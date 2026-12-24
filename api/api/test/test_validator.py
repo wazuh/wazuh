@@ -3,6 +3,8 @@
 # Created by Wazuh, Inc. <info@wazuh.com>.
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 
+from unittest.mock import patch
+
 import jsonschema as js
 import pytest
 
@@ -19,6 +21,7 @@ from api.validator import (
     _timeframe_type,
     allowed_fields,
     format_agent_id,
+    format_wpk_path,
     is_safe_path,
     _wazuh_version,
     _symbols_alphanumeric_param,
@@ -49,10 +52,14 @@ from wazuh import WazuhError
         ("Group_name-2", _group_names),
         (".group-2", _group_names),
         ("...", _group_names),
+        ("null2", _group_names),
+        ("Null", _group_names),
+        ("xnull", _group_names),
         ("Group_name-2", _group_names_or_all),
         (".Group_name-2", _group_names_or_all),
         ("...", _group_names_or_all),
         ("all", _group_names_or_all),
+        ("null", _group_names_or_all),
         # IPs
         # hashes
         ("e4d909c290d0fb1ca068ffaddf22cbd0", _hashes),
@@ -99,6 +106,7 @@ def test_validation_check_exp_ok(exp, regex_name):
         # names
         ("alphanumeric1_$param2", _alphanumeric_param),
         ("all", _group_names),
+        ("null", _group_names),
         (".", _group_names),
         ("..", _group_names),
         ("解放加大了看", _group_names),
@@ -144,6 +152,28 @@ def test_validation_check_exp_ko(exp, regex_name):
     assert not check_exp(exp, regex_name)
 
 
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("qa_agent-1.0.wpk", True),
+        ("/var/wazuh-manager/var/upgrade/qa_agent-1.0.wpk", True),
+        ("a" * 251 + ".wpk", True),
+        ("qa noinst.wpk", False),
+        ("qa-noinst\u00e9.wpk", False),
+        ("/var/wazuh-manager/var/upgrade/qa noinst.wpk", False),
+        (".hidden.wpk", False),
+        ("/var/wazuh-manager/var/upgrade/.hidden.wpk", False),
+        ("a" * 252 + ".wpk", False),
+        ("agent.WPK", False),
+    ],
+)
+def test_format_wpk_path_file_name(value, expected):
+    """format_wpk_path() accepts only a file name the delivery paths serve: [A-Za-z0-9._-], no leading dot, ending in
+    '.wpk', at most 255 characters."""
+    with patch("api.validator.is_safe_path", return_value=True):
+        assert format_wpk_path(value) is expected
+
+
 def test_allowed_fields():
     """Verify that allowed_fields() returns list with allowed fields from a dict"""
     result = allowed_fields({"field0": "value0", "field1": "value1"})
@@ -170,6 +200,13 @@ def test_format_agent_id_rejects_non_string(value):
     assert format_agent_id(value) is False
 
 
+@pytest.mark.parametrize("value, expected", [("1" * 5000, False), ("0" * 5000 + "1", False),
+                                             ("0" * 31 + "1", True), ("0" * 32 + "1", False)])
+def test_format_agent_id_bounds_long_digit_strings(value, expected):
+    """format_agent_id() refuses an id longer than 32 characters, leading zeros included, instead of raising."""
+    assert format_agent_id(value) is expected
+
+
 @pytest.mark.parametrize(
     "value, format",
     [
@@ -184,8 +221,8 @@ def test_format_agent_id_rejects_non_string(value):
         ("file_test-33.xml", "names"),
         ("651403650840", "numbers"),
         ("001", "agent_id"),
-        ("99999999", "agent_id"),
-        ("000099999999", "agent_id"),
+        ("9999999", "agent_id"),
+        ("09999999", "agent_id"),
         ("/var/wazuh/test", "path"),
         ("test,.", "search"),
         ("+field", "sort"),
@@ -223,7 +260,9 @@ def test_validation_json_ok(value, format):
         ("a651403650840", "numbers"),
         ("0", "agent_id"),
         ("000", "agent_id"),
-        # An explicit agent id has at most eight digits
+        # Above the 7-digit bound: an insert up to 99999999 could leave no automatic id the agent accepts
+        ("10000000", "agent_id"),
+        ("99999999", "agent_id"),
         ("100000000", "agent_id"),
         ("2147483647", "agent_id"),
         ("2147483648", "agent_id"),

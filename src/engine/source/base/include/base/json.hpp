@@ -536,8 +536,9 @@ public:
      *
      * When @p skipDot is false (default), the input is interpreted as a dot-separated path
      * (e.g. "a.b.c" → "/a/b/c"). The special value "." represents the root document and
-     * is converted to an empty string. Literal dots can be escaped with a backslash ("a\\.b"
-     * → "/a.b"), and a literal backslash is written as "\\\\".
+     * is converted to an empty string. A backslash escapes the next character: "a\\.b" → "/a.b",
+     * and a literal backslash is written as "\\\\", so a dot after it still separates
+     * ("a\\\\.b" → "/a\\/b"). A trailing lone backslash is dropped.
      *
      * When @p skipDot is true, dots are **not** treated as separators; the input is taken as
      * a single raw field name. Only JSON Pointer escaping is applied ('~' → '~0', '/' → '~1')
@@ -586,6 +587,15 @@ public:
      * @throws std::runtime_error If the pointer path is invalid.
      */
     bool exists(std::string_view pointerPath) const;
+
+    /**
+     * @brief Test decoded member names at one object without copying or traversing member values.
+     *
+     * Calls predicate with a length-aware view of each name, including repeated names, until it
+     * returns true. Views are valid while this document remains alive and unmodified.
+     * Returns false for an absent path, a non-object, or no match. Predicate exceptions propagate.
+     */
+    bool anyMemberName(const std::function<bool(std::string_view)>& predicate, const PointerPath& path = ROOT_PP) const;
 
     /**
      * @brief Check if the Json contains a field with the given dot path, and if so, with
@@ -691,6 +701,19 @@ public:
         }
         return RetGet::Success;
     }
+
+    /**
+     * @brief Get a string through a unique path of object members.
+     *
+     * Each decoded pointer token must match exactly one member, comparing both bytes and length.
+     * Arrays are not traversed; numeric tokens are object member names. An empty path selects the root.
+     * Off-path members are not traversed or checked for uniqueness.
+     *
+     * @return Success, NotFound (absent or repeated member), or WrongType (non-object intermediate
+     *         or non-string leaf). The output is assigned only on success.
+     * @warning The returned view is valid only while this document remains alive and unmodified.
+     */
+    RetGet getUniqueString(std::string_view& out, const PointerPath& path = ROOT_PP) const noexcept;
 
     /**
      * @brief Get the value of the int field at the given path.

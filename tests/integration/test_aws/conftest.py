@@ -60,10 +60,12 @@ _PERMANENT_SEED_FLOW_LOG_IDS = frozenset({'fl-0754d951c16f517fa'})
 _ORPHAN_STALENESS_THRESHOLD = timedelta(hours=3)
 
 # Per-run S3 namespace to isolate concurrent AWS IT runs on the shared bucket (issue #38194).
-# Every key a run uploads - and the module's configured path - is placed under "<GITHUB_RUN_ID>/",
-# so two runs executing at the same time never share keys/prefixes. Empty locally (no GITHUB_RUN_ID),
-# which keeps the current bucket layout for local runs.
-_RUN_ID = os.environ.get('GITHUB_RUN_ID', '')
+# Every key a run uploads - and the module's configured path - is placed under "<namespace>/",
+# so two runs executing at the same time never share keys/prefixes. The workflow names it after the
+# run, its attempt and the job (AWS_IT_RUN_NAMESPACE), because several AWS jobs of one run execute at
+# the same time; without it, the run id is used. Empty locally (neither is set), which keeps the
+# current bucket layout for local runs.
+_RUN_ID = os.environ.get('AWS_IT_RUN_NAMESPACE') or os.environ.get('GITHUB_RUN_ID', '')
 
 _GUARDDUTY_SHARED_BUCKET_INCOMPATIBLE = {
     'guardduty_discard_regex',

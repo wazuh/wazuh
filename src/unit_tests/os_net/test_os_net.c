@@ -129,6 +129,36 @@ void test_bind_TCP_port_ipv6(void **state) {
     assert_return_code(data->server_root_socket, 0);
 }
 
+/* An address the socket's family cannot take is refused before bind(): no will_return() is queued for
+ * __wrap_bind, so a call to it fails the test. The failure path closes the socket for real, hence a
+ * descriptor the test owns instead of a made-up number. */
+static void assert_bind_refuses_address(bool tcp, const char *ip, int ipv6) {
+    int fd = open("/dev/null", O_RDONLY);
+    assert_true(fd >= 0);
+
+    will_return(__wrap_socket, fd);
+    if (tcp) {
+        will_return(__wrap_setsockopt, 0);
+    }
+
+    errno = 0;
+    assert_int_equal(tcp ? OS_Bindporttcp(PORT, ip, ipv6) : OS_Bindportudp(PORT, ip, ipv6), OS_INVALID);
+    assert_int_equal(errno, EINVAL);
+
+    assert_int_equal(close(fd), -1);
+    assert_int_equal(errno, EBADF);
+}
+
+void test_bind_TCP_port_ipv4_address_on_ipv6_socket(void **state) {
+    (void) state;
+    assert_bind_refuses_address(true, IPV4, 1);
+}
+
+void test_bind_TCP_port_ipv6_address_on_ipv4_socket(void **state) {
+    (void) state;
+    assert_bind_refuses_address(true, IPV6, 0);
+}
+
 void test_connect_TCP_ipv4(void **state) {
     test_struct_t *data  = (test_struct_t *)*state;
 
@@ -319,6 +349,16 @@ void test_bind_UDP_port_ipv6(void **state) {
 
     data->server_socket = OS_Bindportudp(PORT, IPV6, 1);
     assert_return_code(data->server_socket, 0);
+}
+
+void test_bind_UDP_port_ipv4_address_on_ipv6_socket(void **state) {
+    (void) state;
+    assert_bind_refuses_address(false, IPV4, 1);
+}
+
+void test_bind_UDP_port_ipv6_address_on_ipv4_socket(void **state) {
+    (void) state;
+    assert_bind_refuses_address(false, IPV6, 0);
 }
 
 void test_connect_UDP_ipv4(void **state) {
@@ -983,6 +1023,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_bind_TCP_port_ipv4, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_bind_TCP_port_null, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_bind_TCP_port_ipv6, test_setup, test_teardown),
+        cmocka_unit_test(test_bind_TCP_port_ipv4_address_on_ipv6_socket),
+        cmocka_unit_test(test_bind_TCP_port_ipv6_address_on_ipv4_socket),
 
         /* Open a TCP socket */
         cmocka_unit_test_setup_teardown(test_connect_TCP_ipv4, test_setup, test_teardown),
@@ -1018,6 +1060,8 @@ int main(void) {
         /* Bind a UDP port */
         cmocka_unit_test_setup_teardown(test_bind_UDP_port_ipv4, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_bind_UDP_port_ipv6, test_setup, test_teardown),
+        cmocka_unit_test(test_bind_UDP_port_ipv4_address_on_ipv6_socket),
+        cmocka_unit_test(test_bind_UDP_port_ipv6_address_on_ipv4_socket),
 
         /* Open a UDP socket */
         cmocka_unit_test_setup_teardown(test_connect_UDP_ipv4, test_setup, test_teardown),

@@ -52,6 +52,11 @@ are not available. Do not run a cluster against an indexer with the default 1 GB
 the host the memory for it), more as nodes are added, and expect the first feed load to take tens of minutes per
 node.
 
+### Building from sources
+
+Building the manager from sources needs its toolchain (compilers, CMake and the other tools); see
+[Development Environment Setup](../../dev/setup.md#requirements).
+
 ## Agent
 
 ### Operating System Requirements

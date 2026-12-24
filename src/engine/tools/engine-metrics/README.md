@@ -44,6 +44,9 @@ The dashboard organises global metrics into sections by the `category` of their 
 
 - **Events** — `"events"`
 - **Bytes** — `"bytes"`
+- **Cache** — agent metadata cache occupancy, limits, hits, insertions, updates, evictions and
+  capacity bypasses. Ingestion identity rejections (`agent.cache.rejected.identity`) remain in
+  **Events**, because they count rejected requests rather than cache operations.
 - Any other category creates its own section on the fly.
 - Per-space metrics always get their own section, one per space, whatever their metadata.
 

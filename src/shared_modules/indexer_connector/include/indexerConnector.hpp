@@ -13,6 +13,7 @@
 #ifndef _INDEXER_CONNECTOR_HPP
 #define _INDEXER_CONNECTOR_HPP
 
+#include <cstdint>
 #include <functional>
 #include <json.hpp>
 #include <memory>
@@ -20,6 +21,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 
 #if __GNUC__ >= 4
@@ -102,8 +104,8 @@ struct IndexerSessionData;
  *
  * Build ONE and hand it to several connectors in the same process so they share a single health
  * check thread, a single keystore read and a single CA merge, instead of one each. Without it, every
- * connector runs its own synchronous round of `GET /_cat/health` (5 s timeout per host) inside its
- * constructor, so a process holding both a sync and an async connector pays that cost twice.
+ * connector runs its own synchronous round of `GET /_cluster/health/<manager indices>` (5 s timeout per host) inside
+ * its constructor, so a process holding both a sync and an async connector pays that cost twice.
  *
  * The constructor performs the SAME synchronous validation a connector's own constructor does --
  * `hosts` present, referenced CA files exist on disk, keystore credentials readable -- and throws
@@ -161,6 +163,20 @@ struct IndexerBulkRequestStats
     uint64_t requests {0};        ///< `_bulk` POSTs sent (full buffers and split chunks alike).
     uint64_t bytes {0};           ///< NDJSON payload bytes those POSTs carried.
     uint64_t conflictRetries {0}; ///< by-query version conflict waits spent, delete and update alike.
+};
+
+/**
+ * @brief What a versioned bulkIndex() does with a document identical to the stored one.
+ *
+ * `Write` stores it again as a new document version, like any other admitted write. `Skip` compares the stored
+ * and the sent document first and leaves an identical one untouched (the bulk item reports a no-op). The
+ * comparison costs the indexer work on every admitted write, so only a caller that expects to resend unchanged
+ * documents asks for it.
+ */
+enum class UnchangedDocument : std::uint8_t
+{
+    Write,
+    Skip
 };
 
 /**
@@ -257,10 +273,12 @@ public:
      * @return JSON response from the indexer containing search results.
      * @throws IndexerConnectorException if the search fails. On an HTTP error other than 429,
      *         statusCode() holds the indexer's status. The indexer is asked to refuse an answer it
-     *         cannot give over every shard (allow_partial_search_results=false); that refusal is not
-     *         retried and reaches the caller. A 429 is retried within the retry budget first; when the
-     *         budget runs out the category is RetryExhausted and statusCode() is 0. statusCode() is 0
-     *         when no server is available and 0 or negative on a transport failure.
+     *         cannot give over every shard (allow_partial_search_results=false). A 429, a 502/503/504
+     *         (such a refusal included) and a transport failure are retried within the retry budget;
+     *         when the budget runs out the category is RetryExhausted and statusCode() is the status of
+     *         the last attempt if it was a 502/503/504, 0 if it was a 429 or a transport failure. Any
+     *         other status, a 500 refusal included, is not retried and reaches the caller with its
+     *         status. statusCode() is 0 when no server is available.
      */
     nlohmann::json executeSearchQuery(const std::string& index, const nlohmann::json& searchQuery);
 
@@ -351,9 +369,11 @@ public:
      * @brief Bulk index with version.
      *
      * Not OpenSearch external versioning: with a non-empty @p version the document is written by a
-     * scripted upsert that replaces it only when its stored `state.document_version` is absent or
-     * less than or equal to @p version, and is a no-op otherwise. OpenSearch's own `_version` is
-     * not involved. An empty @p version falls back to a plain `index` operation.
+     * scripted upsert that creates a missing document and replaces an existing one only when its
+     * stored `state.document_version` is absent or less than or equal to @p version; it is a no-op
+     * when the stored version is newer. A document identical to the stored one is written again
+     * (UnchangedDocument::Write). OpenSearch's own `_version` is not involved. An empty @p version
+     * falls back to a plain `index` operation.
      *
      * @param id ID. Required when @p version is not empty.
      * @param index Index name.
@@ -364,6 +384,28 @@ public:
      * @throw IndexerConnectorException if @p version is not empty and @p id is.
      */
     void bulkIndex(std::string_view id, std::string_view index, std::string_view data, std::string_view version);
+
+    /**
+     * @brief Bulk index with version, choosing what happens to a document identical to the stored one.
+     *
+     * Same as the overload without @p unchanged, which uses UnchangedDocument::Write. With
+     * UnchangedDocument::Skip an admitted document that is identical to the stored one is left
+     * untouched instead of being written again.
+     *
+     * @param id ID. Required when @p version is not empty.
+     * @param index Index name.
+     * @param data Data.
+     * @param version Document version (see the overload above).
+     * @param unchanged Whether an identical document is written again or skipped. Ignored when
+     *                  @p version is empty.
+     *
+     * @throw IndexerConnectorException if @p version is not empty and @p id is.
+     */
+    void bulkIndex(std::string_view id,
+                   std::string_view index,
+                   std::string_view data,
+                   std::string_view version,
+                   UnchangedDocument unchanged);
 
     /**
      * @brief Flush the bulk data.
@@ -422,6 +464,27 @@ public:
      * @param callback Callback to run after a confirmed write.
      */
     void registerNotify(std::function<void()> callback);
+
+    /**
+     * @brief Start tracking the documents that a bulk confirms as stored.
+     *
+     * For a caller that must act on the part a failed flush stored anyway: a
+     * response that rejects some items, the chunks of a 413 split before one of them fails, or a
+     * flush that staging triggered at `max_bulk_size`. Every bulk this connector sends counts, the
+     * background flush thread's included, until takeStored(). An item counts as stored when a bulk
+     * that fails would not fail for it: a 200/201, an accepted version conflict, or a delete of a
+     * document that is already absent.
+     *
+     * This method does not lock; call it under scopeLock().
+     */
+    void trackStored();
+
+    /**
+     * @brief Stop tracking and return the `_id` of every document a bulk confirmed since trackStored().
+     *
+     * Takes the internal mutex. Returns an empty set when nothing was being tracked.
+     */
+    std::unordered_set<std::string> takeStored();
 
     /**
      * @brief Force a refresh on one or more indices so recently indexed documents
@@ -596,9 +659,10 @@ public:
     /**
      * @brief Get the total number of dropped events.
      *
-     * @return The number of events dropped by queue overflow or discarded after an indexer response
-     * (non-retryable status, or 503 retries exhausted). Items an HTTP 200 bulk response rejected with a
-     * 429 or a cluster_block_exception are requeued and retried, not dropped.
+     * @return The number of events dropped by queue overflow, discarded after an indexer response
+     * (non-retryable status, or 500 retries exhausted) or still queued when the connector stopped. Items
+     * an HTTP 200 bulk response rejected with a 429 or a cluster_block_exception are requeued and retried,
+     * not dropped, and so is a batch answered 502, 503 or 504.
      */
     uint64_t getDroppedEvents() const;
 
@@ -666,7 +730,8 @@ public:
      * @return The hits object from the search response.
      * @throws IndexerConnectorException if the search fails; statusCode() holds the indexer's HTTP
      *         status. The indexer is asked to refuse an answer it cannot give over every shard
-     *         (allow_partial_search_results=false).
+     *         (allow_partial_search_results=false). An invalid body throws with `DocumentRejected`
+     *         and statusCode() 0.
      *
      * Example:
      * nlohmann::json query = {{"bool", {{"filter", {{{{"term", {{"space.name", "free"}}}}}}}}};

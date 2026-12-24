@@ -18,6 +18,16 @@ HTTP POST over Unix socket at `/var/wazuh-manager/queue/sockets/engine-ingest-ht
 `application/x-wev1` (classic C dispatcher) or `application/x-ndjson` (HTTPS `remoted_module`
 ingestion path, forwarding to `POST /events/enriched`).
 
+Both remoted paths also send `X-Wazuh-Agent-Id: <agent id>`. It names the agent the batch belongs to
+outside the `H` line, and remoted always writes it itself:
+
+- The HTTPS `remoted_module` path sends the canonical id of the agent it authenticated (the token's
+  `sub`, e.g. `001`), never a value copied from the agent's request.
+- The classic C dispatcher sends the canonical spelling of the key's id (`1` in `client.keys` is sent
+  as `001`), and its `H` line carries that same spelling.
+- A dispatcher batch whose stored id is not a valid agent id is discarded; warnings are limited to
+  one every 90 seconds across dispatcher threads.
+
 ## Message Format
 
 Batch structure:
@@ -79,7 +89,7 @@ The header is a JSON object with every field under `wazuh`; `wazuh.agent.host.os
 
 | Field | Type | Required | Description | Example |
 |-------|------|----------|-------------|---------|
-| `wazuh.agent.id` | string | **Yes** | Agent numeric ID | `"001"` |
+| `wazuh.agent.id` | string | **Yes** | Canonical uint32 agent ID, zero-padded only to 3 digits | `"001"` |
 | `wazuh.agent.name` | string | No | Agent name | `"web-server-01"` |
 | `wazuh.agent.version` | string | No | Wazuh agent version: `v5.0.0` from a 5.x agent; on the legacy path, the 4.x keep-alive's text, with its prefix (`Wazuh v4.14.3`) | `"v5.0.0"` |
 | `wazuh.agent.groups` | array[string] | No | Agent groups | `["web", "production"]` |
@@ -93,6 +103,15 @@ The header is a JSON object with every field under `wazuh`; `wazuh.agent.host.os
 | `wazuh.cluster.node` | string | No | Manager node | `"master-node"` |
 
 ### Rules
+
+The engine requires exactly one locally authored `X-Wazuh-Agent-Id`. It must be canonical
+(`000`–`999`, or no leading zero through `4294967295`) and equal to the H-line id. It rejects a
+missing/repeated/malformed carrier or an ambiguous/mismatched H-line identity with HTTP 400.
+On the HTTPS path, remoted verifies the JWT and checks only the literal `H ` prefix and
+8 KiB H-line slice limit before forwarding; it does not parse the JSON. H-line identity validation
+belongs to the engine, with cache hits reusing validation of the same id and exact header bytes.
+The engine does not verify JWTs; it trusts producers that can write to its local socket to supply the authenticated or
+server-side identity. See the [ingestion specification](../engine/spec-events.yaml).
 
 - Exactly one header per batch (first line)
 - JSON must be compact (no newlines)
@@ -139,7 +158,8 @@ The whole payload comes from the sender and neither channel rewrites it: the 5.x
 event line from its local message queue, which already carries this format, and remoted forwards the
 `/stateless` body to the engine byte for byte; the legacy dispatcher posts each 4.x message as it was
 decrypted. What remoted adds is the header line on the legacy channel only — on `/stateless` the agent
-writes the header too, and remoted only checks its `wazuh.agent.id` against the authenticated agent.
+writes the header too; remoted checks only its `H ` prefix and size and sends the authenticated id as
+`X-Wazuh-Agent-Id`, and the engine compares the header's `wazuh.agent.id` against it.
 
 The engine checks only the header and the batch framing when it accepts a request: it answers `200`
 (remoted then answers the agent `202`) before it parses the event lines. A line that is not a valid
@@ -201,6 +221,7 @@ E 1:/var/log/auth.log:Jan  5 10:00:01 web-01 sshd[1234]: Accepted publickey for 
 POST /events/enriched HTTP/1.1
 Host: localhost
 Content-Type: application/x-wev1
+X-Wazuh-Agent-Id: 001
 Content-Length: 665
 User-Agent: wazuh-manager-remoted/1.0
 Connection: keep-alive
@@ -225,14 +246,19 @@ unescaped to `:`) and its message.
 - `200`: the header and the framing were parsed and the events queued for processing; an event line
   that is not a valid `<queue>:<location>:<message>` payload is dropped afterwards (see
   [Event Line (E)](#event-line-e)).
-- `400`: the batch could not be parsed (`{"error": "<parser message>", "code": 400}`); nothing of it
-  is ingested. The engine logs `[API::Event] Failed to parse request: '<message>'` at most once per minute,
-  with the count of requests rejected since the previous line.
+- `400`: the identity carrier is missing, repeated or noncanonical; the H-line identity is missing,
+  ambiguous, mismatched or has a dotted alias; another dotted member name of the H line would expand
+  into `wazuh.*`; or the H/E batch is malformed. The response is
+  `{"error": "<validation message>", "code": 400}`. Identity failures are rejected before any event
+  is enqueued and increment `agent.cache.rejected.identity`. Identity warnings (`[API::Event] Identity
+  rejected`) are throttled to one per 90 seconds; parse warnings (`[API::Event] Failed to parse request`)
+  to one per minute, with the count of requests rejected since the previous line.
 - `500`: internal error in the engine.
 
 The engine's event server sets no request-size limit of its own. On the HTTPS path, remoted maps these
 answers onto what the agent receives (see [HTTPS Agent API](https-events-api.md#error-responses));
-the legacy dispatcher does not retry a failed batch.
+the legacy dispatcher does not retry a failed batch. For an engine `400`, remoted preserves the
+HTTP status but replaces the body with `{"error":"Invalid event batch","code":400}`.
 
 ## Security
 

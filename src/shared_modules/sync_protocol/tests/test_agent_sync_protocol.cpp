@@ -10,6 +10,7 @@
 #include "gtest/gtest.h"
 #include "mock_sync_transport.hpp"
 #include "gmock/gmock.h"
+#include "integrity_progress_printer.hpp"
 
 #include "agent_sync_protocol.hpp"
 #include "agent_sync_protocol_types.hpp"
@@ -3787,8 +3788,8 @@ TEST_F(AgentSyncProtocolTest, ParseResponseBufferWithFeedNotReadyReportsItsOwnRe
         EXPECT_TRUE(syncResult.feedNotReady);
         EXPECT_TRUE(syncResult.managerNotReady);
         EXPECT_EQ(syncResult.failureReason,
-                  "The manager's vulnerability feed is not ready yet; packages and OS inventory will be "
-                  "synchronized once it is.");
+                  "The manager's vulnerability feed is not ready yet; this synchronization will complete on a "
+                  "later cycle, once it is.");
     });
 
     std::this_thread::sleep_for(std::chrono::milliseconds(delay));

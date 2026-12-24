@@ -48,3 +48,6 @@ class TestInputValidator(TestCase):
 
         result = InputValidator().group(['..'])
         self.assertEqual(result, False)
+
+        result = InputValidator().group('null')
+        self.assertEqual(result, False)

@@ -15,11 +15,13 @@
 #include "common/metricNames.hpp"
 #include "indexer/IIndexerConnectorSync.hpp"
 #include "sync/agentSessionLimiter.hpp"
+#include "sync/fullSessionValidator.hpp"
 #include "sync/syncPipeline.hpp"
 #include "vd/IVdScanner.hpp"
 #include "vd/vdScanLane.hpp"
 #include <uds_http_server/IUdsHttpServer.hpp>
 
+#include <cstdint>
 #include <memory>
 
 namespace invsync::endpoints::sync
@@ -68,9 +70,7 @@ namespace invsync::endpoints::sync
         std::weak_ptr<invsync::sync::SyncPipeline> pipeline;
         std::weak_ptr<invsync::indexer::IIndexerConnectorSync> indexer;
         invsync::common::ClusterIdentity cluster;
-        /// Retry-After seconds attached to the 503 for vulnerability-detection sessions (D17).
-        int vdRetryAfterSeconds {10};
-        /// The D22 scan lane for VD data sessions and its feed gate. Both weak, like the rest;
+        /// The D22 scan lane for VD data sessions and the scanner behind it. Both weak, like the rest;
         /// either expiring means the module is stopping (503).
         std::weak_ptr<invsync::vd::VdScanLane> scanLane;
         std::weak_ptr<invsync::vd::IVdScanner> scanner;
@@ -79,19 +79,20 @@ namespace invsync::endpoints::sync
         /// shared_ptr counters, not the manager: the hot path never does a registry lookup.
         /// Default (null) counts nothing.
         invsync::metrics::RequestCounters requestCounters;
-        /// D18: 503-with-Retry-After responses (the strand-side feed gate).
-        std::shared_ptr<wazuh::metrics::ICounter> retryAfterTotal;
         /// D28: per-agent cap on sessions admitted and not yet answered. Owned by the route; null
         /// means no cap.
         std::shared_ptr<invsync::sync::AgentSessionLimiter> agentSessions;
         /// D28: sessions refused by that cap (sync.agent_busy.total).
         std::shared_ptr<wazuh::metrics::ICounter> agentBusyTotal;
+        /// D34: bytes of Start metadata one session may have stamped into its documents; 0 disables
+        /// the check.
+        std::uint64_t sessionMetadataBudgetBytes {invsync::sync::DEFAULT_SESSION_METADATA_BUDGET_BYTES};
     };
 
     /**
      * @brief Build the endpoint's route handler.
      *
-     * The handler validates on the strand and either rejects inline (400/403/413-at-transport/503)
+     * The handler validates on the strand and either rejects inline (400/403/413/503)
      * or enqueues {request, responder, session} on the pipeline and returns without answering --
      * the transport's deferred-response contract is what makes that safe.
      */

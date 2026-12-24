@@ -3,7 +3,7 @@
 The wire contract between agents and the manager is a single FlatBuffers schema:
 
 - **Schema file:** `src/shared_modules/utils/flatbuffers/schemas/inventorySync.fbs`
-- **C++ namespace:** `Wazuh.SyncSchema`
+- **Schema namespace:** `Wazuh.SyncSchema` (`Wazuh::SyncSchema` in the generated C++)
 - **Root type:** `Message` (a union envelope whose payload for synchronization is `FullSession`)
 - **Generated header:** `src/shared_modules/utils/flatbuffers/include/inventorySync_generated.h`,
   produced by the `compile_schemas_input` CMake target (the header is generated at build time;
@@ -148,9 +148,9 @@ a drift fails a test instead of becoming a fleet-wide protocol bug.
 | `MessageType` | `DataValue` (1), `DataClean` (2), `ChecksumModule` (3), `Start` (4), `DataContext` (5), `FullSession` (6) |
 
 `Option` selects the vulnerability-detection treatment of a `SyncData` session: `Sync` skips the
-scanner; `VDFirst` (an agent's first synchronization) and `VDSync` (subsequent deltas) run the
-scan synchronously before indexing, after checking `Start.feed_offset` against this node's current
-feed offset (skipped when the node runs no scanner).
+scanner; `VDFirst` (an agent's first synchronization) and `VDSync` (subsequent deltas) index their
+inventory and then run the scan synchronously, after checking `Start.feed_offset` against this
+node's current feed offset (skipped when the node runs no scanner).
 
 ## Validity
 

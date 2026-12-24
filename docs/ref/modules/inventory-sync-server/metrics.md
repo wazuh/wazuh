@@ -49,7 +49,8 @@ Reading notes:
 - **Counters accumulate for the life of the process** and survive the module's internal
   restart retries (the registry is created once and never reset). There is no reset endpoint,
   and no rates in the dump: derive events-per-second by diffing counters between polls (the
-  in-repo scraper `tools/devContainer/scripts/monitor.py` does exactly this).
+  in-repo collector `tools/devContainer/scripts/bench_collect.py`, which `monitor.py` runs, polls
+  this route on an interval for that).
 - **The catalog is dynamic**: the `sync.shard.<i>.*` gauges exist once the pipeline is built
   (one pair per worker), and the eleven `server.*` pulls appear only after the transport's
   first successful start. A manager still waiting on its startup gate answers `200` with a
@@ -79,7 +80,7 @@ in this family** (see [Accounting boundaries](#accounting-boundaries)).
 | `409` | Checksum or feed-offset mismatch (the agent retries with a fresh session), or an on-demand scan refused as `scan_in_progress` | diagnostic |
 | `500` | Scan or apply failed server-side (an exhausted version-conflict allowance is not one of these: it answers `503`, see `sync.indexer.conflict.exhausted`; nor is a checksum read the indexer answered `5xx`, see the `503` row) | diagnostic — check the indexer and the logs |
 | `503` | Shed, unavailable, or indexer contention: any of the admission gates, a by-query that ran out of its version-conflict allowance, or a checksum (`ModuleCheck`) read the indexer answered `5xx` (no extra counter: it is not a shed, a conflict or a flush failure) | the gate counters below say which: [`…sync_queue_bytes`](configuration.md#wazuh_modulesinventory_sync_server_sync_queue_bytes), [`…vd_scan_queue_slots`](configuration.md#wazuh_modulesinventory_sync_server_vd_scan_queue_slots), [`…max_sessions_per_agent`](configuration.md#wazuh_modulesinventory_sync_server_max_sessions_per_agent); the transport's own gates are counted in [`server.rejected.*`](#transport--server), except the accept-time connection cap, which shows only in the `server.sessions.*` levels |
-| `other` | Any status outside the set: today only the on-demand scan's `404 agent_not_found` | diagnostic — anything else here is a bug signal |
+| `other` | Any status outside the set: the on-demand scan's `404 agent_not_found`, and the `413` of a session over the [metadata budget](configuration.md#wazuh_modulesinventory_sync_server_session_metadata_budget_mb) | diagnostic — anything else here is a bug signal |
 
 ### Sync pipeline — `sync.pipeline.*`, `sync.shard.<i>.*`, `sync.session.duration.*`
 
@@ -121,7 +122,8 @@ group commits; `sync.indexer.bulk.*` counts the real requests those commits prod
 | `sync.bulk.flush.failures.documents` | counter | count | Group-commit flushes that failed because the indexer rejected documents, left deletions unconfirmed, or answered with a body that confirms nothing | — |
 | `sync.bulk.flush.failures.exhausted` | counter | count | Group-commit flushes that failed by an exhausted retry budget (persistent `429`, `502`, `503` or `504`, or transport failures) | [`…indexer_sync_max_retry_attempts`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_max_retry_attempts), [`…indexer_sync_max_retry_duration_seconds`](configuration.md#wazuh_modulesinventory_sync_server_indexer_sync_max_retry_duration_seconds) |
 | `sync.bulk.flush.failures.other` | counter | count | Group-commit flushes that failed for any other reason (hard rejections, unexpected state) | — |
-| `sync.bulk.sessions.failed` | counter | count | Sessions answered `500`/`503` by a failed or poisoned group commit — the blast radius: one bad flush punishes every session in its batch. Compare against `sync.bulk.sessions.total` to size the amplification | — |
+| `sync.bulk.sessions.failed` | counter | count | Sessions answered `500`/`503` after a failed or poisoned group commit: every session of the batch when the failure belongs to no single one (indexer unavailable, retry budget spent, contention), and only the sessions that fail again on their own when the batch was refused for its content | — |
+| `sync.bulk.sessions.retried` | counter | count | Sessions staged and flushed again on their own after the group commit that carried them was refused for its content. The difference with the sessions that then failed is how many sessions the retry spared. Those are answered `200` by their own flush, which is not a group commit: they are not added to `sync.bulk.sessions.total` or `sync.bulk.flushes`, so after retries a ratio of `sync.bulk.sessions.failed` to `sync.bulk.sessions.total` reads higher than the share of sessions that failed. A steady rise means some agent keeps sending a document the indexer refuses: the indexer connector's warning names the index | — |
 
 ### Documents — `sync.docs.*`, `sync.bytes.ingested`
 
@@ -136,8 +138,9 @@ fixed allowlist policy — no knob).
 
 ### Vulnerability-detection lane — `vd.*`
 
-VD data sessions take a dedicated lane: scan first, index only on an OK (or a legitimate
-skip). On-demand scans (`POST /_internal/vd/scan`) ride the same lane, so they share its queue,
+VD data sessions take a dedicated lane: their inventory is indexed first, then the feed and
+`feed_offset` are checked and the scan runs; only a scan that returned (or a legitimate skip)
+answers 200. On-demand scans (`POST /_internal/vd/scan`) ride the same lane, so they share its queue,
 its capacity counter and the scan counters. The scan itself is the vulnerability-scanner
 module's work — its duration and verdicts are diagnostic **from this module's side**.
 
@@ -146,11 +149,11 @@ module's work — its duration and verdicts are diagnostic **from this module's 
 | `vd.lane.depth` | gauge_int | items | VD sessions and on-demand scan requests queued in the lane | [`…vd_workers`](configuration.md#wazuh_modulesinventory_sync_server_vd_workers) (drain), [`…vd_scan_queue_slots`](configuration.md#wazuh_modulesinventory_sync_server_vd_scan_queue_slots) (cap) |
 | `vd.capacity.503.total` | counter | count | VD sessions and on-demand scans refused because the scan queue was full (the endpoint answers the 503). **Not** `remoted.scanvd.queue_full`, which remoted raises for the agent-initiated `POST /scan/vd` path on a different socket ([remoted metrics](../remoted/metrics.md#vd-scan-admission--remotedscanvd)) | [`…vd_scan_queue_slots`](configuration.md#wazuh_modulesinventory_sync_server_vd_scan_queue_slots) |
 | `vd.lane.time` | histogram | microseconds | Enqueue-to-response time of VD data sessions, **all outcomes** (including the feed-not-ready 503 and offset-mismatch 409). On-demand scans are not sampled | [`…vd_workers`](configuration.md#wazuh_modulesinventory_sync_server_vd_workers); bounded by [`…response_timeout`](configuration.md#wazuh_modulesinventory_sync_server_response_timeout) |
-| `vd.retry_after.total` | counter | count | 503s carrying a `Retry-After` header: the CVE feed was not ready, or the scanner is enabled here but still starting up (counted at both gates — strand-side admission and the dispatch-time re-check) | [`…vd_feed_retry_after_seconds`](configuration.md#wazuh_modulesinventory_sync_server_vd_feed_retry_after_seconds) sets the header **value** only — the *rate* is driven by the CVE-feed download state and the scanner's own startup time, which this module does not configure |
+| `vd.retry_after.total` | counter | count | 503s carrying a `Retry-After` header: the CVE feed was not ready, or the scanner is enabled here but still starting up (counted by the lane: a session's feed check after its inventory is indexed, an on-demand scan's feed check) | [`…vd_feed_retry_after_seconds`](configuration.md#wazuh_modulesinventory_sync_server_vd_feed_retry_after_seconds) sets the header **value** only — the *rate* is driven by the CVE-feed download state and the scanner's own startup time, which this module does not configure |
 | `vd.offset_mismatch.total` | counter | count | VD data sessions rejected (409) for a stale or ahead-of-node feed offset | diagnostic — offsets realign as feeds settle |
 | `vd.scan.duration` | histogram | microseconds | Time inside the vulnerability scanner, session and on-demand scans alike (success and failure both sampled) | diagnostic — owned by the vulnerability-scanner module |
 | `vd.scans.ok` | counter | count | Scans completed | diagnostic |
-| `vd.scans.failed` | counter | count | Scans failed; a session is answered 500 with nothing indexed, an on-demand scan 500 | diagnostic |
+| `vd.scans.failed` | counter | count | Failed session and on-demand scans; answered 500, or 503 when the indexer is unreachable. Inventory already stored is retained. | diagnostic |
 | `vd.scans.skipped` | counter | count | Scans skipped because this node runs no scanner; a session's inventory is indexed anyway, an on-demand scan is answered 503 | diagnostic |
 
 ### Transport — `server.*`

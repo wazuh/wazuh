@@ -10,6 +10,8 @@
 #include "services_utils_wrapper.hpp"
 #include "windows_api_wrapper.hpp"
 
+#include <algorithm>
+
 ServicesHelper::ServicesHelper(std::shared_ptr<IWindowsApiWrapper> winapiWrapper)
     : m_winapiWrapper(std::move(winapiWrapper))
 {
@@ -70,21 +72,22 @@ std::optional<std::wstring> ServicesHelper::readServiceDllFromParameters(const s
         return std::nullopt;
     }
 
-    std::wstring buffer(dataSize / sizeof(wchar_t), L'\0');
+    // Rounded up, so an odd byte count does not land on the string's own terminator.
+    std::wstring buffer((dataSize + sizeof(wchar_t) - 1) / sizeof(wchar_t), L'\0');
+    DWORD bufferSize = static_cast<DWORD>(buffer.size() * sizeof(wchar_t));
 
-    status = m_winapiWrapper->RegQueryValueExWWrapper(hKey, L"ServiceDll", nullptr, nullptr, reinterpret_cast<LPBYTE>(&buffer[0]), &dataSize);
+    status = m_winapiWrapper->RegQueryValueExWWrapper(hKey, L"ServiceDll", nullptr, nullptr, reinterpret_cast<LPBYTE>(&buffer[0]), &bufferSize);
 
     m_winapiWrapper->RegCloseKeyWrapper(hKey);
 
-    if (status != ERROR_SUCCESS)
+    if (status != ERROR_SUCCESS || bufferSize > buffer.size() * sizeof(wchar_t))
     {
         return std::nullopt;
     }
 
-    if (!buffer.empty() && buffer.back() == L'\0')
-    {
-        buffer.pop_back();
-    }
+    // Keep only the whole characters returned, up to the first terminator.
+    buffer.resize(bufferSize / sizeof(wchar_t));
+    buffer.resize(std::min(buffer.find(L'\0'), buffer.size()));
 
     return buffer;
 }

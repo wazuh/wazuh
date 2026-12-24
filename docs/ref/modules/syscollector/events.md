@@ -98,7 +98,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
 | `os_display_version` | `host.os.display_version` |
 | `os_full` | `host.os.full` |
 
-`os_kernel_name` and `os_kernel_version` are collected by the data provider but are neither stored nor sent. Agents upgraded from an earlier 5.0.0 package keep the values stored before the upgrade in those columns, which are no longer updated.
+`os_kernel_name` and `os_kernel_version` are collected by the data provider but are neither stored nor sent: Syscollector drops them before the row reaches the database, so their columns stay empty.
 
 - `host.os.kernel` is the kernel release, as reported by `uname -r` (e.g. `6.8.0-31-generic`). On Windows it is the OS version.
 - `host.os.display_version` is only set on Windows. It is the `DisplayVersion` registry value (e.g. `22H2`), used from Windows 10 20H2 on. Without it, the agent uses `ReleaseId` (e.g. `1607`), then a table of known builds, then the service pack (e.g. `sp1`).
@@ -785,7 +785,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
 Syscollector produces two kinds of events from each detected change:
 
 - **Stateful documents** (the ECS documents described above, without the `collector`/`module`/`event` wrapper) are validated against the index schema, subject to the manager's document limits, and queued in the local sync database. They reach the manager in Agent Sync Protocol sessions sent over the agent's HTTPS connection to remoted, which forwards them to the [Inventory Sync Server](../inventory-sync-server/README.md). It writes them directly to the `wazuh-states-inventory-*` indices of the Wazuh Indexer without going through the engine's rule processing, since they represent inventory state rather than security events. Syscollector's VD sessions (packages, OS and hotfixes) also drive the vulnerability scan.
-- **Stateless events** (the structure shown in [Event Structure](#event-structure)) are written to the agent's local message queue as they are detected, at most `max_eps` per second, with no persistence or retry. They are not subject to document limits. They are not generated for an agent's very first scan when `notify_first_scan` is `no`, nor for a modification where only volatile counters changed (`host.memory.free`/`used`, process `utime`/`stime`, interface packet, byte, error and drop counters).
+- **Stateless events** (the structure shown in [Event Structure](#event-structure)) are written to the agent's local message queue as they are detected, at most `max_eps` per second, with no persistence or retry. They are not subject to document limits. When `notify_first_scan` is `no`, they are not generated for an agent's very first scan, nor for the first completed scan of a table whose collector was off until then (see [`notify_first_scan`](configuration.md#notify_first_scan)), nor for a modification where only volatile counters changed (`host.memory.free`/`used`, process `utime`/`stime`, interface packet, byte, error and drop counters).
 
 ## Integration
 

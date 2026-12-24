@@ -8,7 +8,7 @@ certificates each node needs, and — the part that surprises people — **what 
 the cluster is still catching up with itself**. The propagation windows and convergence figures were
 measured on a three-node cluster; interval, timeout and cap values are the shipped defaults. The
 procedure to reproduce the measurements is in
-[`src/remoted/remoted_module/tools/load_balancer/`](https://github.com/wazuh/wazuh/tree/5.0.0/src/remoted/remoted_module/tools/load_balancer).
+[`src/remoted/remoted_module/tools/load_balancer/`](https://github.com/wazuh/wazuh/tree/5.0.1/src/remoted/remoted_module/tools/load_balancer).
 
 Related pages:
 
@@ -129,7 +129,7 @@ replicated on a timer, or never replicated at all.
 | **remoted's in-memory agent registry** | **no** | See [§7](#7-what-an-agent-observes-while-the-cluster-catches-up) |
 
 The replicated set is defined in
-[`framework/wazuh/core/cluster/cluster.json`](https://github.com/wazuh/wazuh/blob/5.0.0/framework/wazuh/core/cluster/cluster.json)
+[`framework/wazuh/core/cluster/cluster.json`](https://github.com/wazuh/wazuh/blob/5.0.1/framework/wazuh/core/cluster/cluster.json)
 and listed in [What is synchronized](README.md#what-is-synchronized). Workers poll it on a
 `sync_integrity` interval of **9 seconds**.
 

@@ -1,7 +1,8 @@
 # remoted module (C++ worker bridge)
 
 A self-contained C++17 module that `remoted` launches in its own thread, receiving a
-configuration struct to initialize itself. It mirrors the pattern `modulesd` uses for
+configuration struct to initialize itself. It builds as a shared library,
+`libremoted_module.so` (installed under `lib/`), that `wazuh-manager-remoted` links directly. It mirrors the pattern `modulesd` uses for
 `inventory_sync_server` / `vulnerability_scanner`, but integrates via **direct link**
 instead of `dlopen`, and passes configuration as a **typed C struct** instead of
 a serialized `cJSON`.
@@ -14,6 +15,8 @@ directory is C++, and the only file remoted's C sources include is
 
 ```
 remoted_module/
+├── CMakeLists.txt                  # the module library; test/ only when UNIT_TEST is on
+├── remoted_module.map              # linker version script: keeps the vendored asio's symbols local
 ├── include/                        # public surface (the only C↔C++ contact)
 │   ├── remoted_module.h            # C-ABI: config struct + start/stop + TLS helpers (see Contract)
 │   └── remotedModule.hpp           # public C++ Singleton facade
@@ -57,7 +60,8 @@ remoted_module/
 │   ├── enrollment/                 # ns remoted::enrollment — POST /enroll, bridges to authd (see below)
 │   └── downstream/                 # ns remoted::downstream — async UDS forwarding + limiter (see below);
 │                                   #   forwarderMetrics.hpp = remoted.forwarder.* failure catalog
-├── test/unit/                      # GoogleTest tests (C-ABI black-box + HTTP server + auth + gateway)
+├── test/                           # CMakeLists.txt (remoted_module_utest) + unit/: GoogleTest tests
+│                                   #   (C-ABI black-box + HTTP server + auth + gateway, see Tests)
 └── tools/                          # CLIs for an installed manager; dependencies in requirements.txt
     ├── wire_jwt.py                 # the shared bearer minter every sender imports; --self-test
     │                               #   reproduces the frozen vectors the C++ side is pinned to
@@ -328,7 +332,7 @@ src/http_server/
        What this layer does **not** bound is downstream work remoted has given up on. At
        `downstream_stateful_response_timeout` remoted answers the agent `503` and frees its slot, but
        inventory-sync keeps the admitted session queued. So inventory-sync keeps its own per-agent
-       count of pending sessions ([its D28](../../wazuh_modules/inventory_sync_server/README.md#design-decisions-d1d31)) rather than relying on this one. That `503` carries
+       count of pending sessions ([its D28](../../wazuh_modules/inventory_sync_server/README.md#design-decisions-d1d39)) rather than relying on this one. That `503` carries
        `Retry-After` (`downstream_stateful_retry_after`, 20 s): the agent re-sends the same session
        on it, and without the delay the copy lands while the first one is still being applied, the
        two race on the same documents and the loser is answered `503 indexer contention`.
@@ -437,7 +441,7 @@ src/endpoints/
 ├── authGateway.hpp/.cpp     # runs the auth middleware, then hands the verified request + responder
 │                            #   to the endpoint handler. Authentication only — body decoding is an
 │                            #   injected IBodyDecoder it knows nothing about
-├── statelessEndpoint.hpp/.cpp # /stateless policy: identity check + downstream target + post-processing
+├── statelessEndpoint.hpp/.cpp # /stateless policy: H-line slice/cap + downstream target + post-processing
 ├── statefulEndpoint.hpp/.cpp # /stateful policy: opaque inventory-sync sessions, contract passthrough
 ├── statsEndpoint.hpp/.cpp    # /stats policy: forwards to modulesd's inventory sync server
 ├── configEndpoint.hpp/.cpp   # /config policy: near-duplicate of statsEndpoint, on purpose
@@ -619,66 +623,39 @@ src/endpoints/
   never learns which encodings exist, how one is decoded, or how the memory that costs is accounted
   for — only that the step can fail with an `AuthError`. The
   facade registers **`POST /stateless`** with `stateless::makeHandler(forwarder, socketPath, metrics)`: once
-  auth succeeds it cross-checks the payload's identity, then forwards the H/E batch to the engine
+  auth succeeds it checks the H-line prefix and size, then forwards the H/E batch to the engine
   over UDS (see *Deferred forwarding*) and replies from the downstream result
   (`202`/`400`/`413`/`503`); the gateway's own rejections (`400`/`401`/`413`/`415`, and `503` for
   an agent over its per-agent share) come straight from it.
 - **Per-endpoint policy (`statelessEndpoint.hpp/.cpp`):** each endpoint owns *what* it forwards and
-  *how* it maps the answer, kept out of the generic `downstream/` machinery. `stateless::target(socket)`
-  builds the engine ingest `DownstreamTarget` (`POST /events/enriched`, `application/x-ndjson`) and
+  *how* it maps the answer, kept out of the generic `downstream/` machinery. `stateless::target(socket,
+  agentId)` builds the engine ingest `DownstreamTarget` (`POST /events/enriched`, `application/x-ndjson`,
+  plus `X-Wazuh-Agent-Id: <agentId>`, the authenticated id, written by remoted and never by the agent) and
   `stateless::postProcess(err, resp)` is the `PostProcessor` (the mapping above). A new endpoint adds
   its own `target`/`postProcess`.
-  `stateless::validatePayloadIdentity(req)` is a pure, pre-forward check: it parses the body's `H
-  <json>` line — at most 8 KiB (`kMaxHeaderLineJsonSize`; a longer one is a mismatch) — with
-  RapidJSON (`Parse<kParseIterativeFlag>(data, length)` — non-in-situ, since the
-  payload is a `string_view` into a shared, non-NUL-terminated buffer), then resolves
-  `/wazuh/agent/id` with `agentIdFromHeader()`, walking `wazuh` → `agent` → `id`. Each step must
-  exist **exactly once** and the two containers must be objects; the id must then be **the same
-  string** as the authenticated `agentId`, compared byte for byte, so `"001"`, `"01"` and `"1"` are
-  three different identities even though they are one number. Member names are
-  compared **decoded and by length** — `"\u0077azuh"` *is* `wazuh`, while a name with an embedded NUL is
-  a different, longer name. Anything unclean — a repeated step, a dotted member name that would expand
-  into `wazuh.*`, a missing/malformed header, a non-object container, a non-numeric id, or any
-  difference from the authenticated id — collapses to `AuthError::PayloadAgentMismatch`.
+  `stateless::validatePayloadIdentity(req)` is a pure pre-forward slice check: the body must
+  start with literal `H `, and the bytes after it before the first LF (or end of body) must not
+  exceed 8 KiB. A missing prefix or oversized slice returns `AuthError::PayloadAgentMismatch`.
+  It does not parse JSON or read the claimed agent id. Empty or malformed JSON and header-only
+  bodies that pass this check are left to the engine's batch parser.
 
-  **Why dotted member names reaching `wazuh.*` are refused.** Remoted and the engine treat a
-  member name as an opaque string, so `"wazuh.agent.id"` (or `"agent.id"` inside `wazuh`, or
-  `"wazuh.agent"` holding `id`) is a literal sibling of the nested identity: it passes the identity
-  check, is merged into every event, and survives the engine's stamping (which writes the nested
-  cluster fields, never a dotted sibling). The
-  indexer does not treat it that way: it expands the name into a field path and stores a second value
-  of `wazuh.agent.id` (or `wazuh.cluster.name`) next to the validated one, so the event also matches
-  queries for another agent. A dotted name only expands below the object holding it, so exactly two
-  places can reach `wazuh.*`: a root member whose first segment is `wazuh`, and any member inside the
-  root `wazuh` object. Those are refused; dotted names anywhere else are left alone. The agent builds
-  its header from nested members only, so the rule costs a conforming agent nothing. The walk covers
-  the `wazuh` subtree, bounded by the 8 KiB cap, with an explicit stack so nesting depth costs no C
-  stack. The engine's agent-metadata cache applies the same dotted-name rule as a second line (cache
-  misses only); its other header checks are its own and differ from this endpoint's. Event (`E`) lines
-  are not inspected:
-  their log text legitimately carries dotted names, and decoders map it into the schema.
+  The engine requires a unique `/wazuh/agent/id` equal byte for byte to the trusted carrier.
+  Validation runs on cache misses; hits reuse validation of the same id and exact header bytes.
+  Repeated identity members cannot select a different id during the later merge. Off-path members
+  remain literal keys because the engine escapes JSON Pointer tokens. The engine also refuses a
+  dotted member name that the indexer would expand into `wazuh.*` — a root member whose first
+  segment is `wazuh` (`"wazuh.agent.id"`, `"wazuh.cluster.name"`) or any dotted name inside the root
+  `wazuh` object (`"agent.id"`): the manager keeps it as a literal sibling, but the indexer would store
+  it as a second value of a `wazuh.*` field. Dotted names elsewhere and event (`E`) lines are left
+  alone. The full contract is in
+  [Event protocol](../../../docs/ref/modules/remoted/event-protocol.md#rules).
 
-  **Why "exactly once" and not just "present".** JSON permits repeated member
-  names, and the two parsers this payload meets disagree about which repetition counts: a lookup
-  here takes the **first**, the engine's merge keeps the **last**, and this module forwards the body
-  byte for byte in between. A header repeating `wazuh`, `agent` or `id` would therefore authorise
-  one agent and ingest another. Refusing the repetition is what keeps "validated" and "ingested"
-  the same identity.
-
-  **Why the repetition check stops at the identity path.** A repetition elsewhere in the header cannot
-  move the identity, so rejecting it would buy nothing (dotted names are a different matter, above). That holds
-  because of a matching fix on the other side: the engine escapes the member name when it builds the
-  JSON Pointer its merge recurses with (`src/engine/source/base/src/json.cpp`, via
-  `Json::formatJsonPath(name, skipDot=true)`). Before that fix a member literally called
-  `wazuh/agent` was pasted into the pointer raw, so it stopped being one token and landed on the
-  *real* `/wazuh/agent`, overwriting the id that had just been validated — from a key that is not on
-  the identity path at all. Now such a member stays an inert literal sibling. It may survive into
-  the ingested event; that is harmless, and it is rejected at index time by the template. **The two
-  halves are load-bearing together**: narrowing this check without the engine's escaping reopens the
-  bypass, which is exactly how it was found.
-  `stateless::makeHandler(forwarder, socketPath, metrics)` wires `validatePayloadIdentity` in front of
-  `forwarder.forward(...)`: on failure it answers via `errorResponseFor()` and never forwards; this is
-  the single `AuthenticatedHandler` the facade registers for `/stateless`.
+  `stateless::makeHandler(forwarder, socketPath, metrics)` applies the slice check before
+  `forwarder.forward(...)`: on local failure it answers via `errorResponseFor()` without forwarding.
+  Otherwise it forwards the unchanged body with the authenticated carrier, and maps an engine 400
+  to the same neutral `400 Invalid event batch`. Identity rejections count in the engine's
+  `agent.cache.rejected.identity`; remoted's `payload_mismatch` counts only local slice failures.
+  This is the single `AuthenticatedHandler` the facade registers for `/stateless`.
 - **`POST /stats` and `POST /config` (`statsEndpoint`, `configEndpoint`).** Same authenticated
   pipeline as `/stateless`, but forwarded to **modulesd's inventory sync server**
   (`queue/sockets/inventory-sync-http.sock`) instead of the engine. Nothing on THIS side interprets either
@@ -694,11 +671,12 @@ src/endpoints/
   `dynamic: strict_allow_templates`: an undeclared metric or key is mapped by a dynamic template from
   the type of its first value, and a type conflict rejects the whole document. Three things differ from
   `/stateless`:
-  - **They forward the authenticated agent id as an `X-Wazuh-Agent-Id` header.** Unlike an H/E batch,
-    these documents do not carry the id, and modulesd is what writes it in — so it has to receive it.
-    That is why `DownstreamTarget`/`DownstreamRequest` grew a `headers` field. The value comes from the
-    Authorization header the gateway already verified, never from the body, so a document claiming a
-    different agent cannot override it.
+  - **They forward the authenticated agent id as an `X-Wazuh-Agent-Id` header, and here it is the only
+    id.** These documents do not carry the id, and modulesd is what writes it in, so it has to receive
+    it. That is why `DownstreamTarget`/`DownstreamRequest` grew a `headers` field. `/stateless` now sends
+    the same header next to an H line that also names the agent. The value comes from the Authorization
+    header the gateway already verified, never from the body, so a document claiming a different agent
+    cannot override it.
   - **They differ from each other only in how a success is built — not in what the agent gets.**
     `/config`'s `postProcess` passes the downstream body through (`200` + modulesd's body), unlike
     `/stateless` which discards it; `/stats` answers a fixed `{}`, since the agent has nothing to read
@@ -808,7 +786,7 @@ sequenceDiagram
 
 The wire contract of the three messages (request and response bodies, which response members are
 always present, the version rules, every status and `error` code) is operator-facing and lives in
-[HTTPS Agent API: Control endpoint](https://github.com/wazuh/wazuh/blob/5.0.0/docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control).
+[HTTPS Agent API: Control endpoint](../../../docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control).
 What the handler does for each, by code path:
 
 1. **`startup`** (`ControlHandler::handleStartup()`): `isValidVersion()` and, with
@@ -949,7 +927,7 @@ this client never blocks a concurrent caller behind a slow VD module).
 The HTTP endpoint registration. Parses the JSON body (validates it's an object with a `"type"` field),
 extracts the agent ID from the authenticated request, and dispatches to the appropriate
 `ControlHandler` method. Its statuses and `error` codes are listed in
-[HTTPS Agent API: Control endpoint, Error handling](https://github.com/wazuh/wazuh/blob/5.0.0/docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control);
+[HTTPS Agent API: Control endpoint, Error handling](../../../docs/ref/modules/remoted/https-events-api.md#control-endpoint-post-control);
 `invalid_host_info` is decided by the parser, which flags `NotifyData::hostMalformed`.
 
 Every version written to wazuh-db goes through `canonicalVersion()` (`controlTypes.hpp`), so
@@ -1098,7 +1076,7 @@ ID, and dispatches to `ScanVdHandler::handleVdScan()`. Maps each `ScanVdOutcome`
 carrying VD's own `error` member verbatim whatever VD's status (or `vd_unreachable` / `vd_error`
 when the relay leg itself failed), `InvalidAgent` → `400`. The codes an operator meets, request-shape
 errors included, are in
-[HTTPS Agent API: Scan endpoint, Error handling](https://github.com/wazuh/wazuh/blob/5.0.0/docs/ref/modules/remoted/https-events-api.md#scan-endpoint-post-scanvd).
+[HTTPS Agent API: Scan endpoint, Error handling](../../../docs/ref/modules/remoted/https-events-api.md#scan-endpoint-post-scanvd).
 
 Body cap is 4 KiB (`kMaxScanVdBodySize`), far tighter than `/control`'s 64 KiB — a scan request only
 ever carries `type` and `feed_offset`.
@@ -1249,7 +1227,8 @@ shared-key verifier (which accepts no `kid` at all) when it is on
 
 - **Client certificate** — purely a property of the HTTPS listener's `ClientVerificationMode`
   (`Certificate` or `Full`). When set, the TLS handshake validates the agent's client certificate
-  against `root-ca.pem` **before the request ever reaches a handler** — `EnrollmentAuthenticator`
+  against the listener's client CA (`<remote><https><ca>`, default
+  `/etc/wazuh-manager/certs/root-ca.pem`) **before the request ever reaches a handler** — `EnrollmentAuthenticator`
   is never even consulted for this; it has no notion of a client certificate at all. Mirrors
   authd's own `agent_ca`/`ssl_verify_host` mode.
 - **Bearer (`Authorization: Bearer <wazuh-enroll+jwt>`)** — a JWT of the closed enroll profile
@@ -1476,7 +1455,7 @@ distinguishable from a slow one (a fast "could not connect" instead of waiting o
 timeout). The response wait itself is bounded the same way authd's own `OS_SetRecvTimeout` bounds its
 side: `SO_RCVTIMEO`/`SO_SNDTIMEO` set directly on the connected socket.
 
-Wire request: `{"function":"add","arguments":{"name":...,"ip":...,"groups":...,"key_hash":...,"source":...,"token_id":...,"reenroll":{"kid":...,"bearer":...}}}`.
+Wire request: `{"function":"add","arguments":{"name":...,"ip":...,"groups":...,"key_hash":...,"source":...,"deadline_ms":...,"token_id":...,"reenroll":{"kid":...,"bearer":...}}}`.
 `source` is the connection's peer address (`HttpRequest::remoteIp`), sent whatever `ip` resolved to:
 authd only logs it (`Agent key generated for agent 'N' (requested by <source>)`), and a worker
 forwards it to the master. The last two are optional and never sent together: `token_id` is the verified
@@ -1485,9 +1464,31 @@ token (`etoken_store_consume()`, answering 9022/9023/9024 when it disagrees with
 about the token's state); `reenroll` is the re-enrollment bearer and the agent id it named, both
 verbatim and **unverified**, for authd on the master to verify against that agent's `reenroll_secret`
 (`local_reenroll()`) and, when it verifies, rotate the agent's key and secret in place (9026/9027/
-9028 otherwise). Neither is present on the password and Open paths. authd's reply `data` carries `id`, `name`, `ip`, `key`
+9028 otherwise; 9001 → `500` when authd cannot read the agent's row from wazuh-db, which the agent
+retries with its secret intact). Neither is present on the password and Open paths. authd's reply `data` carries `id`, `name`, `ip`, `key`
 and — for every `add` — `reenroll_secret` (64 hex chars, generated next to the key and stored in
 `global.db`); `AuthdResult::reenrollSecret` is empty when an older authd sent none.
+**`deadline_ms` is the instant this module stops being able to deliver authd's answer**, absolute,
+in milliseconds since the Unix epoch, so that authd can discard work nobody can receive instead of
+applying it blind — the failure that leaves a re-enrolling agent locked out of its own id. It is
+computed in `deadlineFor()` **once the worker is connected to authd**, not when the request arrived
+nor when it was dequeued, because from then on the only wait left is the reply:
+`min(connected + responseTimeoutMs, arrivalMs + httpRequestTimeoutMs)`. The connect budget is not in
+it — it is spent or was never needed by then, and adding it would let authd apply a request for up to
+`connectTimeoutMs` after this module gave up. `performRequest()` sets `SO_RCVTIMEO` to exactly
+`deadline_ms - connected`, so the instant authd is told is the instant the wait ends. A request
+whose `deadline_ms` is not after `connected` — its HTTP budget was spent in the queue or the connect —
+is **not sent**: it is answered `-1` (`kAuthdRequestNotSentErrorCode`, `503`, counted in
+`authd_unavailable`) with a throttled warning, because nobody is waiting for its answer and authd would
+still pay for it (a re-enrollment reserves the agent and queries wazuh-db before its own deadline check).
+The queue therefore carries the structured `AuthdAddRequest` (with its `arrivalMs`) rather than a
+serialized payload: the bytes are built in the worker, after the connect. The field is omitted when the deadline
+is `0`, and authd treats an absent, malformed or out-of-range value as "no deadline" — the fail-safe
+direction is the behaviour that existed before it. A worker's authd adds
+`remoted.enroll_deadline_tolerance` to it before forwarding to the master, and the master's refusal
+is `9032` → `503`, counted in `remoted.enroll.discarded_late` when it arrives while this module is
+still waiting.
+
 **`force`, `id`, and `key` are never sent** — self-enrollment always gets an auto-assigned ID and an
 authd-generated key, never a caller-supplied one; `force` stays a manager-config decision, exactly as
 authd's local path already falls back to `config.force_options` from `wazuh-manager.conf` when it's absent.
@@ -1502,9 +1503,19 @@ seconds on a flaky cluster link: `w_request_agent_add_clustered` → `w_send_clu
 up to `CLUSTER_SEND_MESSAGE_ATTEMPTS = 10` times with a 1 s sleep between failures
 (`shared/src/agent_op.c`). If `AuthdClient`'s response timeout were shorter than that, a worker-node
 enrollment authd is legitimately still retrying would be cut off early as a spurious `503`. It reads
-the same `isWorkerNode` flag already plumbed into `ControlConfig` and uses a longer default (~15 s,
-covering the worst-case retry budget) on workers versus a short default (~5 s, matching
-`WazuhDBClient`/`TaskClient`, since there's no cluster hop on the master).
+the same `isWorkerNode` flag already plumbed into `ControlConfig` and uses a longer default (~15 s)
+on workers versus a short default (~5 s, matching `WazuhDBClient`/`TaskClient`, since there's no
+cluster hop on the master).
+
+**That 15 s does not cover the worst case, and no response timeout could.** Each attempt of that
+loop connects with `WAZUH_IPC_TIMEOUT` — **600 s** (`shared/os_net/os_net.h`) — as its socket
+timeout (`external_socket_connect()`, `shared/src/agent_op.c`), so ten attempts plus their sleeps
+bound the loop at roughly **6009 s**, not ~10 s: a cluster link that hangs rather than fails fast
+keeps a worker's authd inside the forward long after this module answered the agent `503`. That is
+why the `add` carries `deadline_ms` instead of relying on the two sides' timeouts agreeing — the
+master discards what can no longer be delivered. The retry loop itself does not re-check the
+deadline between attempts; doing so means changing `w_send_clustered_message`, which three other
+callers share.
 
 **Fixed: this retry no longer serializes behind authd's local-socket dispatch.** `run_local_server`
 (`os_auth/src/local-server.c`) used to be a plain accept→recv→dispatch→send→close loop with no
@@ -1573,7 +1584,7 @@ mapping is `httpStatusForAuthdError()`; 9026/9027/9028 (a re-enrollment bearer f
 are instead folded by `reenrollmentRejection()` into the uniform `401` of `authErrorResponse()`, never
 authd's code or text. Every status and code an agent can receive, the non-authd ones (`-1`, `-2`,
 `401`, `413`, `415`, `429`, `403`) included, is in
-[HTTPS Agent API: Enrollment endpoint, Error handling](https://github.com/wazuh/wazuh/blob/5.0.0/docs/ref/modules/remoted/https-events-api.md#enrollment-endpoint-post-enroll).
+[HTTPS Agent API: Enrollment endpoint, Error handling](../../../docs/ref/modules/remoted/https-events-api.md#enrollment-endpoint-post-enroll).
 
 `9013`/`9016` map to `503` rather than `429`: both are server-side conditions an operator resolves
 (raise `max_agents`, fix the cluster link), not something the caller can fix by slowing down — `429`
@@ -1737,8 +1748,13 @@ registry, a silent no-op on a null-object instance), the `remoted.enroll.*` cata
   90xx authd business rejection, the token `403`s of 9022/9023/9024 included; 9026/9027/9028 are
   `rejected_auth`'s),
   `remoted.enroll.authd_unavailable` (no clean answer from authd: queue full, unreachable, timeout,
-  shutdown), and `remoted.enroll.rate_limited` (`429`s of either enrollment bucket, counted by the
-  rate-limit gate the handler charges after authentication, and in none of the other outcome counters).
+  shutdown, or a request whose HTTP budget ran out before a worker could send it), `remoted.enroll.rate_limited` (`429`s of either enrollment bucket, counted by the
+  rate-limit gate the handler charges after authentication, and in none of the other outcome counters),
+  and `remoted.enroll.discarded_late` (the 9032s this node **received**: authd discarded the request
+  past its `deadline_ms` while this node was still waiting, so it created and rotated nothing — both
+  shapes land here, and the request is also in `authd_error`. A discard decided after this node
+  stopped waiting is answered to nobody and is not counted; authd's own `INFO` line on the deciding
+  node reports it. A sustained count on a worker means the master's clock runs ahead of it).
 - **The enrollment-token subset**, by what happened to the TOKEN —
   `remoted.enroll.token.accepted` (a `200` obtained with a token), `.rejected_unknown`,
   `.rejected_expired`, `.rejected_revoked` (decided by remoted's replica, `countTokenRejection()`, and
@@ -2070,9 +2086,9 @@ sequenceDiagram
    for an agent over its per-agent share. On success it
    builds an `AuthenticatedRequest` whose `payload` is a **zero-copy view** into the single buffer plus
    a keep-alive to the context, and calls the `/stateless` handler (`stateless::makeHandler`'s
-   closure), which first runs `validatePayloadIdentity()` (parses the `H` line, cross-checks
-   `wazuh.agent.id` against the authenticated agent id — `400` on a mismatch/malformed header,
-   without ever calling `forward()`), then calls `DeferredForwarder::forward(...)`.
+   closure), which first runs `validatePayloadIdentity()` (literal `H ` prefix and 8 KiB slice
+   limit — local `400` on failure), then calls `DeferredForwarder::forward(...)` with the verified
+   id as `X-Wazuh-Agent-Id`. The engine validates JSON and identity before enqueueing.
 3. **[B] forward().** Acquires a `DeferredWorkLimiter` slot (plain `503` if full), then
    `client->sendAsync(dreq, keepAlive = std::move(authReq), completion)`. `forward()` returns and the
    **worker thread is free** — the request is now in flight holding only the byte reservation (via the
@@ -2197,7 +2213,7 @@ agent acts on, while the fine cause stays in the log and in `remoted.auth.reject
 | `token_unknown` / `token_expired` / `token_revoked` | `… error_description="token_…"` | `TokenUnknown` / `TokenExpired` / `TokenRevoked` — the `/enroll` enrollment-token states | asks the operator for a token |
 | `enrollment_key_unavailable` | `Bearer` (bare: the server could not judge the credential) | `EnrollmentKeyUnavailable` | retries later |
 
-On `/enroll`, authd's verdicts on a re-enrollment bearer (9026 unknown agent or no secret on record,
+On `/enroll`, authd's verdicts on a re-enrollment bearer (9026 unknown agent or no valid secret on record,
 9027 invalid credential, 9028 outside the accepted time window) are mapped back onto
 `UnknownAgent`/`InvalidSignature`/`StaleToken` before rendering (`reenrollmentRejection()`,
 `enrollment/enrollmentEndpoint.cpp`), so they take the same three classes and the same
@@ -2351,8 +2367,8 @@ to change (`"…Consider increasing the value of 'max_deferred_requests'."`). Th
   deferred slots exhausted (`max_deferred_requests`), each downstream failure kind
   (`downstream_connect_timeout` / `_write_timeout` / `_response_timeout` /
   `_max_response_body_size`), clock skew (`jwt_max_age` / `jwt_clock_skew`), body cap
-  (`auth_max_body_size`), an unusable `client.keys` key, an authenticated agent claiming a
-  different agent id, an agent over its share (`max_requests_per_agent` /
+  (`auth_max_body_size`), an unusable `client.keys` key, an authenticated agent sending a
+  batch without the H-line prefix or over its 8 KiB limit, an agent over its share (`max_requests_per_agent` /
   `max_inflight_bytes_per_agent`), and an enrollment password key that is unavailable.
 - **Client-fault 4xx → `LOGFN_DEBUG2`, unthrottled.** Malformed/unauthenticated requests. An
   unauthenticated peer controls how many of these it triggers, so logging them at WARN would be a
@@ -2459,7 +2475,7 @@ the first — the route's work never ran (on `/cacerts` the gate sits in front o
 `remoted.<endpoint>.rate_limited`, and in none of that endpoint's outcome cells (nothing was
 decoded, verified or forwarded for it to have an outcome about). Auth-gateway rejections happen before any handler
 and appear only in `remoted.auth.reject.*`; a handler's own pre-forward rejection (empty body,
-payload identity) counts in its `responses.*` (the "what") and, where it is an AuthError, in
+H-line prefix/size) counts in its `responses.*` (the "what") and, where it is an AuthError, in
 `remoted.auth.reject.*` too (the "why"). EPS/rates are deliberately NOT computed in-process —
 the benchmark collector (`tools/devContainer/scripts/bench_collect.py`, which
 `tools/devContainer/scripts/monitor.py` runs — not this module's `tools/monitor.py`)
@@ -2659,9 +2675,9 @@ and the `UNSET` sentinel both mean module defaults while a configured `0` means 
 `deferredForwarder_test.cpp` (mock client: slot-full→503,
 target/body forwarded, post-processor result delivered + slot released, keep-alive release),
 `statelessEndpoint_test.cpp` (endpoint policy: `target()` + `postProcess()` mapping 202/400/413/503;
-`validatePayloadIdentity()` mismatch/malformed-header/non-numeric/leading-zero-normalization cases;
-`makeHandler()` short-circuits before `forward()` on a validation failure and still forwards +
-post-processes on success), `statsEndpoint_test.cpp` and `configEndpoint_test.cpp` (the two
+`validatePayloadIdentity()` literal-prefix and exact 8 KiB boundaries, opaque-header forwarding;
+`makeHandler()` short-circuits on local slice failures, relays engine 400 with the neutral body,
+and distinguishes local/relayed rejection metrics), `statsEndpoint_test.cpp` and `configEndpoint_test.cpp` (the two
 forwarding endpoints, one file each mirroring their near-duplicate implementations: the target's
 socket/path/content-type, the `X-Wazuh-Agent-Id` header, the `serviceName` used in failure logs, the
 full `postProcess` mapping table, **that no downstream body is ever reflected to an agent** — `/stats`
@@ -2910,7 +2926,7 @@ the target; a mismatch is a `404`); pass `/` to force the unprefixed paths.
 python3 tools/send_stateless.py            # one valid signed request -> 202
 python3 tools/send_stateless.py --tamper   # corrupted token signature -> 401 (invalid_signature)
 python3 tools/send_stateless.py --all      # every success/failure scenario with expected codes,
-                                            # incl. payload_agent_mismatch -> 400 (PayloadAgentMismatch)
+                                            # incl. payload_agent_mismatch -> 400 (engine identity check, relayed)
                                             # and a zstd body that decompresses to ~6 MiB -> 202
                                             # (past the 5 MiB wire cap, under the decoded cap)
 # options: --url (default https://127.0.0.1:1517), --agent-id, --body, --client-keys, --tamper,
@@ -3096,7 +3112,8 @@ which documents the proxy behaviour exercised by the lab.
 
 `docs/ref/modules/remoted/agent-api-reference.html` is a 638-byte ReDoc shell that loads
 `agent-api.yaml` **in the browser** (CDN bundle `redoc@2.5.2`): editing the yaml is the whole change,
-there is no generated artifact to rebuild and no tool to install (`redocly` is not part of the
-environment). From the repository root, validate the yaml (with PyYAML available:
-`python3 -c "import yaml; yaml.safe_load(open('docs/ref/modules/remoted/agent-api.yaml'))"`)
-and run the docs build from `docs/` (`cd docs && sh build.sh`); that is all.
+there is no generated artifact to rebuild (`redocly` is not part of the environment). From the
+repository root, validate the yaml the way the docs lane does (`5_testbuild_docs.yml`, which
+`build.sh` does not repeat): `python3 -m pip install openapi-spec-validator==0.7.1` once, then
+`openapi-spec-validator docs/ref/modules/remoted/agent-api.yaml`; and run the docs build from
+`docs/` (`cd docs && sh build.sh`); that is all.

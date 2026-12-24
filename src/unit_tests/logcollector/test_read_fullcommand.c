@@ -46,7 +46,7 @@ void test_read_fullcommand_multiline_without_trailing_newline(void **state) {
 
     expect_popen(lf.command, "r", fp);
     expect_fread("line1\nline2", strlen("line1\nline2"));
-    expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'full-nonl':\nline1\nline2");
+    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'full-nonl':\nline1\nline2");
     expect_value(__wrap_pclose, __stream, fp);
     will_return(__wrap_pclose, 0);
 
@@ -60,7 +60,7 @@ void test_read_fullcommand_single_line_without_trailing_newline(void **state) {
 
     expect_popen(lf.command, "r", fp);
     expect_fread("only-line", strlen("only-line"));
-    expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'full-single':\nonly-line");
+    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'full-single':\nonly-line");
     expect_value(__wrap_pclose, __stream, fp);
     will_return(__wrap_pclose, 0);
 
@@ -74,7 +74,7 @@ void test_read_fullcommand_trims_trailing_newline(void **state) {
 
     expect_popen(lf.command, "r", fp);
     expect_fread("line1\nline2\n", strlen("line1\nline2\n"));
-    expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'full-nl':\nline1\nline2");
+    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'full-nl':\nline1\nline2");
     expect_value(__wrap_pclose, __stream, fp);
     will_return(__wrap_pclose, 0);
 
@@ -88,7 +88,7 @@ void test_read_fullcommand_keeps_trailing_blank_line(void **state) {
 
     expect_popen(lf.command, "r", fp);
     expect_fread("line1\n\n", strlen("line1\n\n"));
-    expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'full-blank':\nline1\n");
+    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'full-blank':\nline1\n");
     expect_value(__wrap_pclose, __stream, fp);
     will_return(__wrap_pclose, 0);
 
@@ -107,7 +107,7 @@ void test_read_fullcommand_cut_output_drops_partial_line(void **state) {
 
     expect_popen(lf.command, "r", fp);
     expect_fread(output, max_read + 1);
-    expect_string(__wrap_w_msg_hash_queues_push, str, "ossec: output: 'full-cut':\naaaaaaaaa");
+    expect_string(__wrap_w_msg_hash_queues_push, str, "wazuh: output: 'full-cut':\naaaaaaaaa");
     expect_value(__wrap_pclose, __stream, fp);
     will_return(__wrap_pclose, 0);
 
@@ -124,7 +124,7 @@ void test_read_fullcommand_output_fills_buffer_without_trailing_newline(void **s
 
     memset(output, 'a', max_read);
     memcpy(output + max_read - 4, "\nEND", 4);
-    snprintf(expected, sizeof(expected), "ossec: output: 'full-fill':\n%s", output);
+    snprintf(expected, sizeof(expected), "wazuh: output: 'full-fill':\n%s", output);
 
     expect_popen(lf.command, "r", fp);
     expect_fread(output, max_read);

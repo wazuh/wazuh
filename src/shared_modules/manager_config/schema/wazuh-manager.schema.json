@@ -185,7 +185,7 @@
             "ipv6": {
               "type": "boolean",
               "default": false,
-              "description": "Listen on IPv6."
+              "description": "Listen on IPv6. A local_ip, when set, must then be an IPv6 address; 0.0.0.0 is accepted and means every interface."
             },
             "local_ip": {
               "allOf": [
@@ -193,7 +193,7 @@
                   "$ref": "#/definitions/ip"
                 }
               ],
-              "description": "Bind address: one IPv4 or IPv6 address, without a CIDR prefix, netmask or host name. Absent: 0.0.0.0, or every IPv6 interface (::) when ipv6 is enabled; remoted applies that default, not the schema."
+              "description": "Bind address: one IPv4 or IPv6 address, without a CIDR prefix, netmask or host name. Absent: 0.0.0.0, or every IPv6 interface (::) when ipv6 is enabled; remoted applies that default, not the schema. The address must be of the listener's family: an IPv6 address needs ipv6, and with ipv6 an IPv4 address other than 0.0.0.0 is refused."
             },
             "queue_size": {
               "type": "integer",

@@ -28,7 +28,7 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
 | RF-2 | Canonical JSON with the schema's types: `yes`/`no` → boolean, digits → integer where allowed, repeated or comma-separated values → arrays, the attribute forms of the dialect (`<backup database="…">`, `<disconnected_time enabled="…">`) → nested objects, enums matched in any case and normalized to the schema's spelling | `src/xmlToJson.cpp` |
 | RF-3 | Validation against the embedded draft-04 schema; each error is reported with its JSON pointer and keyword — the first by the loader, every one, in the order of the file, by `validateAll()` (`wazuh-manager-conf validate`) | `src/schemaValidate.cpp`, `src/manager_config.cpp` |
 | RF-4 | Defaults declared in the schema are filled into the effective document (a missing section = its defaults) | `src/defaults.cpp` |
-| RF-5 | Uniform, fatal cross-field rules: certificate/key pairing, no `.`/`..` prefix segments, distinct listener ports, existence of the HTTPS/authd certificate files (relative to the manager home; nothing recreates them at start — the credential resolver issues them once at installation, or the operator provisions them, e.g. with wazuh-certs-tool — so the `file not found` verdict carries that hint; the existence of `indexer.ssl.*` is not checked here: the credential resolver owns those files — imported from the indexer's export or staged by the operator — and refuses the start itself, before any daemon runs, when they are missing), the location of `indexer.ssl.*` (directly in `/etc/wazuh-manager/certs`, the resolver's rule), and a system CA bundle when an `https` indexer host has no `indexer.ssl.certificate_authorities` (the indexer connector's own rule) | `src/semantics.cpp` |
+| RF-5 | Uniform, fatal cross-field rules: certificate/key pairing, no `.`/`..` prefix segments, distinct listener ports, a `remote.legacy.local_ip` of the enabled legacy listener's address family (`remote.legacy.ipv6`), existence of the HTTPS/authd certificate files (relative to the manager home; nothing recreates them at start — the credential resolver issues them once at installation, or the operator provisions them, e.g. with wazuh-certs-tool — so the `file not found` verdict carries that hint; the existence of `indexer.ssl.*` is not checked here: the credential resolver owns those files — imported from the indexer's export or staged by the operator — and refuses the start itself, before any daemon runs, when they are missing), the location of `indexer.ssl.*` (directly in `/etc/wazuh-manager/certs`, the resolver's rule), and a system CA bundle when an `https` indexer host has no `indexer.ssl.certificate_authorities` (the indexer connector's own rule) | `src/semantics.cpp` |
 | RF-6 | `sectionJson()` / `documentJson()` canonical JSON (cJSON-parseable); C API without exceptions or C++ types across the boundary | `src/manager_config.cpp`, `src/manager_config_c.cpp` |
 | RNF-1 | C++17, STATIC, manager only, pugixml + rapidjson PRIVATE | `CMakeLists.txt` |
 | RNF-2 | Schema embedded at build time (`generated/embeddedSchema.hpp`) | `CMakeLists.txt` |
@@ -105,7 +105,10 @@ credential resolver (`src/init/credentials/wazuh-manager-resolve-credentials.py`
   remoted's reader refuses. Leading zeros stay free. An integer too long for `strtoll()` stays text in
   `xmlToJson`, so the pattern — not `maximum` — refuses it; `parity.py` mirrors that limit.
 - **`remote.legacy.local_ip` has no default**: the installer omits it for an IPv6 listener so that remoted applies its own
-  default.
+  default. An explicit address must be of the listener's family — one containing `:` needs `ipv6`, and with
+  `ipv6` an IPv4 address is refused — because remoted cannot bind the other family and would listen on every
+  interface. `0.0.0.0` is the exception: on an IPv6 listener it means every interface, so the installed file plus
+  `<ipv6>yes</ipv6>` stays valid. A disabled listener is not checked.
 - **An empty file is invalid** (XML needs a root); the minimal valid document is
   `<wazuh_config><cluster><key>...32 alphanumeric...</key></cluster><indexer><hosts><host>scheme://host:port</host>
   </hosts></indexer></wazuh_config>` — every other option keeps its schema default.
@@ -216,8 +219,8 @@ $WAZUH_REPO/src/build/shared_modules/manager_config/tests/unit/manager_config_ut
 $TMP_PY_VENV/bin/python3 tests/parity.py schema/wazuh-manager.schema.json tests/vectors
 ```
 
-CI runs all three on every PR touching `src/shared_modules/manager_config/**` (except this README),
-`src/shared_modules/utils/managerConfDir.hpp`, the installer files the CLI suite executes (`gen_wazuh.sh`, `shared.sh`,
+CI runs all three on every PR touching `src/shared_modules/manager_config/**` (except this README and `COPYING`),
+`src/shared_modules/utils/managerConfDir.hpp`, `src/shared_modules/utils/systemCaBundle.hpp`, the installer files the CLI suite executes (`gen_wazuh.sh`, `shared.sh`,
 `inst-functions.sh`, `template-select.sh` and the seven generic templates `WriteManager()` reads — it
 validates the configuration the installer generates), the files the installer text-handling suite covers
 (`dist-detect.sh`, `src/init/tests/test_installer_text_tools.sh`, both `generic_wrapper.sh`) or the configure and

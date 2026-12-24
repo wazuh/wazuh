@@ -16,6 +16,26 @@
 The engine is responsible for transforming raw data into standardized schema documents, enriching it with threat
 intelligence, and forwarding it to its destinations (`wazuh-indexer`, or a local file).
 
+## Event ingestion identity
+
+`POST /events/enriched` on `engine-ingest-http.sock` requires exactly one canonical
+`X-Wazuh-Agent-Id`, supplied by the local producer. The H-line `/wazuh/agent/id` must be a string
+with that value, and every member along its path must occur exactly once. Literal `wazuh.agent`
+and `wazuh.agent.id` members at the root, and `agent.id` under `wazuh`, are rejected after name
+decoding, regardless of their values: these dotted names resolve to the same indexed identity path.
+Names with trailing dots along this path (including `wazuh.`, `agent.`, `id.` and dotted aliases
+with trailing dots) are rejected as well. So is any other dotted member name the indexer would
+expand into `wazuh.*`: a root member whose first segment is `wazuh` (`wazuh.cluster.name`) and any
+dotted name inside the root `wazuh` object, at any depth. Dotted names elsewhere remain accepted.
+Violations return 400 before enqueueing. The cache validates once per distinct (id, exact header bytes) pair.
+
+The socket is `0660 wazuh-manager`; the engine performs no peer-credential or JWT verification.
+Processes allowed to write to it are trusted to author the carrier from authenticated or server-side
+identity. External local writers must add the header; the H line is never an identity fallback.
+The agent-facing HTTPS protocol is unchanged: remoted verifies the JWT and writes the carrier.
+The tester's separate `agent_metadata` path does not enforce this ingestion contract.
+See the [events specification](spec-events.yaml) for canonical ids, error cases and both content types.
+
 ## Data flow
 
 Events are received from `wazuh-manager-remoted`, which is responsible for receiving events from the agents, and
@@ -82,8 +102,8 @@ Each event travels through the following ordered stages inside a policy:
 2. **Decoders**: Normalize and extract fields from the raw event, mapping them to the [Wazuh Common Schema](../../glossary.md).
    This stage is mandatory — every event must traverse the decoder tree.
 3. **Enrichment** *(optional)*: Plugins that augment the normalized event with additional context after decoding.
-   Built-in plugins include GeoIP geolocation and Indicator of Compromise (IOC) matching. Enrichment can be
-   fully disabled at the policy level; when disabled, the normalized event is passed directly to the next stage.
+   Built-in plugins include GeoIP geolocation and Indicator of Compromise (IOC) matching, applied in the order of
+   the policy's `enrichments` list; with an empty list the normalized event is passed directly to the next stage.
 4. **Post-filter** *(optional)*: Evaluated after enrichment (or after decoding if enrichment is disabled).
    If configured, events that do not satisfy the filter conditions are discarded before reaching the outputs.
    If no post-filter is configured, all events are forwarded unconditionally.
@@ -258,9 +278,9 @@ carries, and the same id is written to the raw-event copy when raw indexing is e
         "class": "IN"
       },
       {
-        "Rdata": "2a02:cf40:add:4444:9191:a9a9:aaaa:cccc",
-        "Type": "AAAA",
-        "Class": "IN"
+        "data": "2a02:cf40:add:4444:9191:a9a9:aaaa:cccc",
+        "type": "AAAA",
+        "class": "IN"
       }
     ]
   },
@@ -831,12 +851,13 @@ Outputs are stored under `/etc/wazuh-manager/outputs/` and organized by space na
 
 `default/` is required. An optional folder, once created, must hold at least one valid output file: every folder
 under `outputs/` is checked before a start, and an empty one refuses it (see
-[the rules for output files](ref-output.md)).
+[the rules for output files](ref-output.md#output-files)).
 
 When building the output stage for a given security policy, the engine looks for a folder whose name matches the
-policy's space (e.g., `standard` or `custom`). If that folder exists, only its outputs are loaded for that policy.
+policy's origin space (e.g., `standard` or `custom`). If that folder exists, only its outputs are loaded for that policy.
 If no space-specific folder is found, the engine falls back to `default/`, ensuring every policy has a working
-set of outputs from the start.
+set of outputs from the start. Tester sessions never load these files
+([Where the outputs come from](ref-output.md#where-the-outputs-come-from)).
 
 #### Default outputs
 
@@ -1403,7 +1424,7 @@ target_field: operation
 
 Where the operation can be:
 - **Literal Value**: A direct check or map operation depending on the stage it is defined. This can be any of the YAML native values (string, number, boolean, etc.). An integer above 2^63-1 written as a YAML value is read as a floating-point number; event fields and helper arguments keep 64-bit integers exact.
-- **Reference**: Denoted by $field_name, it performs a direct check or map operation using the referenced value.
+- **Reference**: Denoted by `$field_name`, it performs a direct check or map operation using the referenced value. The value must be the reference and nothing else (see [Reference syntax](#reference-syntax)).
 - **Helper Function**: Denoted by helper_name(args), it performs a check or map operation depending on the called helper.
 
 When building an asset, the process can fail if there is any operation that contains a:
@@ -1501,7 +1522,7 @@ The complete list of helpers, grouped by topic, is in the [helper functions refe
 - Names are `snake_case` English words; the only abbreviations are `ip`, `ipv4`, `ipv6`, `cidr`, `json`, `xml`, `csv`, `dsv`, `kv`, `kvdb`, `regex`, `uri`, `fqdn`, `sha1`, `hex`, `iana`, `asn`, `epoch`, `int`, `bool` and the comparison operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`.
 - A check helper reads as a sentence about the target field: `exists($f)`, `contains($f, 'x')`, `one_of($f, [...])`, `is_key_of($f, $table)`, `in_kvdb($f, 'db')`, `in_cidr($f, '10.0.0.0/8')`, `is_string($f)`. A negated check puts `not` right before the verb: `not_exists`, `is_not_string`, `not_in_kvdb`, `regex_not_match`.
 - Typed comparisons are `string_` or `number_` followed by `eq`, `ne`, `gt`, `gte`, `lt` or `lte`. `number_*` compares two integers exactly and switches to double only when a floating-point number is involved. `==` and `one_of` compare JSON values instead: `2` equals `2.0` there as well, but an unsigned 64-bit integer and the negative integer with the same bit pattern compare equal, so use `number_eq` for exact integers. For a literal value prefer the operators (`$f >= 5`), the helpers are for comparing two fields.
-- A check over several values says how many must be present: `array_contains_all`, `array_contains_any`, `array_contains_none`. A map helper that takes several references fails when one is missing (`array_append`, `array_append_unique`, `concat`); its `_any` variant (`array_append_any`, `array_append_unique_any`, `concat_any`) uses the references that resolve and fails when none does; a literal never counts, and a call without any reference is rejected when the asset is built.
+- A check over several values says how many must be present: `array_contains_all`, `array_contains_any`, `array_contains_none`. A map helper that takes several references fails when one is missing (`array_append`, `array_append_unique`, `concat`); its `_any` variant (`array_append_any`, `array_append_unique_any`, `concat_any`) uses the references that resolve and fails when a resolved one has an incompatible type. `concat_any` also fails when no reference resolves (a literal never counts, and a call without any reference is rejected when the asset is built); `array_append_any` and `array_append_unique_any` fail only when nothing was appended, so their literals count and a call made of literals only builds.
 - A helper that produces a value is named after what it produces: `to_int`, `parse_json`, `hex_to_int`, `epoch_to_date`, `now`, `geoip`, `asn`, `sha1`, `community_id`, `syslog_facility`, `iana_protocol_number`. A helper that modifies the event is a verb: `delete`, `rename`, `merge`, `replace`, `split`, `trim`, `lookup`, `snake_case_keys`, `discard_event`.
 - An option is a trailing quoted word, not a separate helper: `merge($src, 'deep')`, `lookup_merge($table, $key, 'deep')`, `kvdb_lookup_merge('db', $key, 'deep')`, `to_int($n, 'round')`, `parse_xml($s, 'windows')`, `array_to_object($arr, 'Name', 'Value', 'raw_keys')`.
 
@@ -1525,6 +1546,46 @@ Some map helpers do not compute a value from their arguments alone: they read th
 
 ***It is important to understand that every operation can succeed or fail, and this is the foundation for defining the operation graph.***
 
+#### Reference syntax
+
+A reference names a field of the event: `$` followed by the field path. It can be used as a whole `map` or `check` value, as a helper argument and in a `check` expression, and it is read the same way in the three places.
+
+- A field name is made of letters, digits and the characters `_`, `@`, `#`, `-`, `/`, `:` and `?`.
+- A dot separates the levels of the path: `$source.ip` is the field `ip` inside `source`. A numeric level selects an array element: `$obj.nodes.0.name` is the `name` of the first element when `nodes` is an array.
+- A backslash makes the next character part of the field name. Only the characters of the table can be escaped; any other escape, and a backslash at the end, make the asset fail to build. The escapes only produce the character itself: there are no sequences such as `\n` or `\uXXXX`.
+
+| Character in the field name | Written as | Example | Field it reads |
+|---|---|---|---|
+| `.` | `\.` | `$obj.key\.part` | `key.part` inside `obj` |
+| `(` and `)` | `\(` and `\)` | `$obj.Group\(s\)` | `Group(s)` inside `obj` |
+| `,` | `\,` | `$obj.key\,part` | `key,part` inside `obj` |
+| `[` and `]` | `\[` and `\]` | `$obj.nodes\[0\].name` | `name` inside `nodes[0]`, a field whose name is literally `nodes[0]` |
+| `\` | `\\` | `$obj.key\\part` | `key\part` inside `obj` |
+
+Any other character ends the reference. Inside a helper call the reference ends at the `,` or `)` that follows it, and in a `check` expression at the operator; this is why a parenthesis, a comma or a bracket that belongs to the field name must be escaped. Brackets do not select array elements: use the numeric level (`.0`).
+
+When a `map` or `check` list value is a reference, the whole value must be that reference. Only whitespace may follow it; anything else makes the asset fail to build, and the error gives the field, the value and the position of the first unexpected character:
+
+| Value | Result |
+|---|---|
+| `$obj.name` | Accepted. |
+| `$obj.name` followed by spaces | Accepted; the spaces are not part of the field name. |
+| `$source.bytes + $destination.bytes` | Refused: a reference does not compute. Use a helper, for example `int_calculate(sum, $source.bytes, $destination.bytes)`. |
+| `$obj.status == 'FAIL' OR ...` | Refused: a condition is written as a `check` expression, not as a list value. |
+| `$obj.Group(s)` | Refused: write `$obj.Group\(s\)`. |
+| `$obj.nodes[0].name` | Refused: write `$obj.nodes.0.name` for the array element, or `$obj.nodes\[0\].name` for the field named `nodes[0]`. |
+
+```
+Failed to parse helper reference 'network.bytes: $source.bytes + $destination.bytes'
+Main error: End of string expected at 14
+```
+
+A value that does not start with `$` is not a reference, and a value that starts with `\$` is the literal text after the backslash.
+
+The escapes above are written as the engine reads them. A YAML plain or single-quoted scalar keeps the backslash as it is (`group.name: $obj.Group\(s\)`); in a YAML double-quoted string and in JSON the backslash itself must be doubled (`"$obj.Group\\(s\\)"`).
+
+The target of an operation (the field on the left) is not a reference and does not use these escapes: there, a dot separates levels, `\.` is a dot inside a field name and `\\` is a backslash; parentheses, brackets, commas and the other characters need no escape (`_tmp.Group(s): $obj.Group\(s\)`). A backslash before any other character is not supported in a target.
+
 #### Parsing rules
 When using a helper function in a map or check operation:
 ```yaml
@@ -1535,7 +1596,7 @@ The arguments for `helper_name` can be references to other fields, or JSON value
 
 When the helper function is built, arguments are parsed in the following order:
 - **Quoted argument**: `'value'` starts and ends with a single quote. `\` and `'` can be escaped.
-- **Reference**: `$reference` starts with `$`, followed by alphanumerics plus `#`, `_`, `@`, and `-`, separated by dots.
+- **Reference**: `$reference` starts with `$` and follows the [Reference syntax](#reference-syntax); it ends at the `,` or `)` after it.
 - **JSON value**: An attempt is made to parse the argument as JSON (any valid JSON type).
 - **Raw string**: If none of the above apply, the argument is handled as a string value. It cannot start with `'` or
   `$`, it ends at the first unescaped `,`, `)` or space, and `\` escapes `$`, `,`, `)`, `\` and a space.
@@ -1584,8 +1645,9 @@ When using any operator other than `==`, only string or number values are allowe
 `==` compares the field with the value whatever its type (the value may also be a reference). Every other operator desugars to the typed comparison helper selected by the type of the value: `string_<op>` for a string and `number_<op>` for a number, where `<op>` is `ne` (`!=`), `lt` (`<`), `lte` (`<=`), `gt` (`>`) or `gte` (`>=`) — `check: $event.severity > 3` is `number_gt($event.severity, 3)`. The same helpers, together with `string_eq` and `number_eq`, are the form to use when the right side is a reference (`number_gt($a, $b)`).
 
 When using the default map or check operations for string values, values are parsed according to standard YAML
-(or JSON) types. If a value is a string and begins with the reference symbol `$`, it is treated as a potential
-reference. If the reference is invalid the operation building fails.
+(or JSON) types. If a value is a string and begins with the reference symbol `$`, it is a reference and the whole
+value must be that reference: an invalid reference, or any text after it other than whitespace, makes the operation
+fail to build (see [Reference syntax](#reference-syntax)).
 ```yaml
 check:
   - target.field: <yaml_type>|<$ref>
@@ -1751,7 +1813,8 @@ In this example:
 `id`, `metadata.title`, `enabled` and `content` are required, and `content` must be an object. Additional descriptive
 metadata can be included when useful, but the important part for helper resolution is the KVDB name and its `content`
 entries. A decoder can only use a KVDB that is listed, and enabled, in the `kvdbs` of its own
-[integration](#integrations); otherwise the decoder fails to build (`KVDB '<name>' is not declared in the integration`).
+[integration](#integrations); otherwise the decoder fails to build (`KVDB '<name>' is not declared in the integration`,
+or `KVDB '<name>' is disabled in the integration`).
 
 #### Example: merge defaults into an event
 
@@ -1816,7 +1879,7 @@ kanban
 
 - **Metadata**: Provides descriptive information about the decoder; the Engine does not use it. The content store
   does not keep it either: a decoder read back from the store (a `GET`) comes without `metadata` (see
-  [Asset Adaptation](https://github.com/wazuh/wazuh/blob/5.0.0/src/engine/source/cmstore/README.md#asset-adaptation)
+  [Asset Adaptation](https://github.com/wazuh/wazuh/blob/5.0.1/src/engine/source/cmstore/README.md#asset-adaptation)
   in the content store README; whether it should be kept is unresolved). The decoder schema
   (`src/engine/ruleset/schemas/wazuh-decoders.json`, `metadata`) accepts only these fields; `title`, `author` and
   `description` are required:
@@ -2133,7 +2196,7 @@ The event is filtered through all listed conditions, and only events that satisf
 
 Depending on the value, the condition to test is:
 - **JSON value**: Tests that the field contains a specific value.
-- **Field reference**: Checks that the event contains the field denoted by the reference, and both fields have the same value. A reference is formatted as `$field.name`.
+- **Field reference**: Checks that the event contains the field denoted by the reference, and both fields have the same value. A reference is formatted as `$field.name` (see [Reference syntax](#reference-syntax)).
 - **Helper function**: Executes a conditional operation on the field, specified by `helper_name(args…)`.
 
 Example checklist:
@@ -2291,6 +2354,16 @@ If all operations fail the stage is not marked as failed and continues to the ne
   - If a fixed value is provided at build time and its type is invalid, the asset build fails immediately.
   - If the value is dynamically obtained, for example from a helper or another schema field, and it eventually fails
     type validation, it will fail at runtime. The field is then left unmapped to maintain the event’s integrity.
+- An object written into a schema field that declares sub-fields (`dns`, `network`, `observer`, ...) is checked
+  member by member against those sub-fields, at every level of the schema below the field: a member that is not in
+  the schema, or whose value does not pass the validation of its type, makes the whole assignment fail, the same
+  as writing that member by its full path. This applies to an object, or an array of objects, mapped from a
+  reference or returned by a helper (runtime; the field is left unmapped), to `rename`, `merge` and the `parse_*`
+  helpers when their target is such a field (runtime; the operation fails and the event is left as it was), and to
+  a fixed value (the asset build fails). A member name with dots is read as a path (`{"question.name": ...}` under
+  `dns` is `dns.question.name`), and an item written by its index (`dns.answers.0`) is checked like the field.
+  Schema fields of type `flat_object`, and `object` fields without declared
+  sub-fields (`labels`), accept any member.
 
 Example:
 
@@ -2550,7 +2623,7 @@ Current indexer output queue byte utilization as a percentage of the configured 
 
 ##### `indexer.events.dropped`
 
-Number of events dropped in the indexer path since the indexer connector started. It is a pull metric (type `pull` in the dump): the engine reads the connector's own count on every read, so a reset does not change it, and it reads `0` while no connector exists. It counts events refused by a full queue, plus events of batches discarded after an indexer response for their `_bulk` status (500, 502, 504 or any other status the connector does not retry, or 503 retries exhausted). A `413` batch the async connector can no longer shrink (bulk threshold at its minimum), and failed items inside a successful response, are not counted. Items a successful response rejected with a per-item `429` or a `cluster_block_exception` are requeued and retried, not dropped (see `indexer.events.requeued`); while such rejections last, the queue fills up and the new events it refuses are counted here (see the [indexer connector retry behavior](../indexer_connector/README.md#retry-and-backoff-behavior)).
+Number of events dropped in the indexer path since the indexer connector started. It is a pull metric (type `pull` in the dump): the engine reads the connector's own count on every read, so a reset does not change it, and it reads `0` while no connector exists. It counts events refused by a full queue, events of batches discarded after an indexer response for their `_bulk` status (a status the connector does not retry, or 500 retries exhausted; a 502, 503 or 504 discards nothing, the batch stays queued), and events still in the queue when the engine stops, which are also reported in one `WARNING` each time. A `413` batch the async connector can no longer shrink (bulk threshold at its minimum), and failed items inside a successful response, are not counted. Items a successful response rejected with a per-item `429` or a `cluster_block_exception` are requeued and retried, not dropped (see `indexer.events.requeued`); while such rejections last, the queue fills up and the new events it refuses are counted here (see the [indexer connector retry behavior](../indexer_connector/README.md#retry-and-backoff-behavior)).
 
 **Used for:** detecting loss conditions and overload situations.
 
@@ -2558,7 +2631,7 @@ Number of events dropped in the indexer path since the indexer connector started
 
 ##### `indexer.events.requeued`
 
-Number of items the indexer rejected with a per-item `429` (load shedding) or a `cluster_block_exception` (writes blocked) inside a successful `_bulk` response, and that the connector put back in its queue to resend, since the indexer connector started. It is a pull metric (type `pull` in the dump) and reads `0` while no connector exists. It counts requeue attempts, not unique documents: an item rejected on three consecutive sends counts three. Items still waiting when the manager stops are lost with the rest of the queue, and are not counted in `indexer.events.dropped`.
+Number of items the indexer rejected with a per-item `429` (load shedding) or a `cluster_block_exception` (writes blocked) inside a successful `_bulk` response, and that the connector put back in its queue to resend, since the indexer connector started. It is a pull metric (type `pull` in the dump) and reads `0` while no connector exists. It counts requeue attempts, not unique documents: an item rejected on three consecutive sends counts three. Items still waiting when the manager stops are lost with the rest of the queue, and are counted in `indexer.events.dropped` like it.
 
 **Used for:** detecting an indexer that refuses writes or sheds load. A value that keeps growing across reads means the rejections have not stopped; then watch `indexer.queue.usage.percent` and `indexer.events.dropped`.
 
@@ -2685,13 +2758,53 @@ is queued, so events the full queue then drops are included.
 
 #### Agent cache metrics
 
-These metrics track the agent metadata cache, which deduplicates the per-batch agent header JSON so it is parsed only once per agent instead of once per batch.
+These metrics track the agent metadata cache, which deduplicates the per-batch agent header JSON and reuses previously validated (trusted id, exact header bytes) pairs.
 
 ##### `agent.cache.entries`
 
 Current number of agent metadata entries held in the cache (one per agent).
 
 **Used for:** observing cache footprint and how many distinct agents are active.
+
+---
+
+##### `agent.cache.bytes`
+
+Pull metric: accounted bytes retained by the cache. This includes raw header and ID lengths,
+allocated JSON pool capacity and a fixed entry overhead. It excludes allocator rounding, spare
+string capacity, map buckets, pool bookkeeping, concurrent parsing, and documents kept alive by
+queued events or callers after removal. It is not an RSS or process-memory bound.
+
+**Used for:** comparing retention against `agent.cache.max_bytes` and tuning the byte limit.
+
+---
+
+##### `agent.cache.max_entries` and `agent.cache.max_bytes`
+
+Pull metrics reporting the configured entry and accounted-byte limits. Each `0` independently
+means unlimited. See [Agent metadata cache settings](configuration.md#agent-metadata-cache).
+
+---
+
+##### `agent.cache.bypass.max_entries` and `agent.cache.bypass.max_bytes`
+
+Counters of valid header admissions that did not fit the respective limit. Both increment when
+both constraints fail. A replacement that exceeds the byte limit increments the byte counter and
+releases the agent's old entry. No unrelated entry is evicted, and a bypass is not a TTL eviction.
+Invalid JSON and identity failures do not increment these counters.
+
+The parsed header is still returned for normal batch processing; capacity does not reject the
+request. Continued bypasses mean repeated parsing and validation for headers that cannot be
+retained, trading CPU savings for bounded retention. Increase the corresponding limit when that
+tradeoff warrants more retained memory.
+
+While bypasses happen, the engine also logs at most one warning every 90 seconds, with the number of
+headers parsed without being retained since the previous report, the occupancy against both limits
+(`0` limits show as `unlimited`) and the setting that refused them:
+
+```text
+WARNING: [AgentMetadataCache] Cache full: 1532 agent header(s) parsed without being retained since the previous report (entries 50000/50000, accounted bytes 127550000/134217728). Each such batch parses and validates its header again. Consider raising 'analysisd.agent_metadata_cache_max_entries'.
+```
 
 ---
 
@@ -2724,6 +2837,19 @@ Total number of cache entries replaced because the agent's header changed.
 Total number of entries removed by the periodic TTL cleanup.
 
 **Used for:** tracking cache turnover and TTL/interval tuning.
+
+---
+
+##### `agent.cache.rejected.identity`
+
+Number of HTTP batches rejected for a missing, repeated or noncanonical identity carrier, or a
+missing, ambiguous, non-string or mismatched H-line identity. Each rejected batch increments once,
+including when the cache is warm. Malformed JSON, other framing errors and hook failures are not
+identity rejections. Capacity is unrelated to this counter.
+
+Warnings (`[API::Event] Identity rejected …`) are emitted immediately and then at most once per 90 seconds across the ingress handler's
+threads; suppression does not suppress the counter. Query it with `POST /metrics/dump` on the API
+socket. A successful batch leaves this counter unchanged.
 
 ---
 
@@ -2857,8 +2983,8 @@ analysisd.debug=1
 ```
 
 Save the file and restart the `wazuh-manager` service for the change to take effect.
-`wazuh-manager-control enable debug` does not change the engine's level: `start` launches
-`wazuh-manager-analysisd` without its `-d` option (see
+`wazuh-manager-control enable debug` followed by a restart also sets the debug level, for every daemon:
+`start` then launches `wazuh-manager-analysisd` with its `-d` option (see
 [Command-line options](configuration.md#command-line-options)).
 
 > [!NOTE]
@@ -2887,7 +3013,7 @@ There are three levels of detail:
 Request them through the tester API: `POST /logtest` takes `trace_level` (`NONE`,
 `ASSET_ONLY` for the graph history, `ALL` for full traces; see the
 [Public API Reference](public-api-reference.md)), and `POST /_internal/tester/run/post`
-also takes `asset_trace`, the list of assets to keep. The API returns the traces as
+([Private API Reference](private-api-reference.md)) also takes `asset_trace`, the list of assets to keep. The API returns the traces as
 JSON; the listings below are how the `engine-test run` tool of the
 [internal tools](internal-tools.md) prints them (`-d` graph history, `-dd` full
 traces, `-t <asset>...` asset filtering).
@@ -2898,9 +3024,11 @@ After decoding, the Engine runs internal cleanup and enrichment logic. Post-filt
 assets are evaluated before outputs; if a post-filter fails, the event does not
 continue to output delivery.
 
-In traces, filters appear with their asset names, such as `filter/DiscardedEvents`.
-Some policies do not print a separate `pre-filter` or `post-filter` wrapper; the
-filter asset itself shows the decision that was made.
+In traces, pre- and post-filters appear with their own asset names; no separate
+`pre-filter` or `post-filter` wrapper is printed, the filter asset itself shows the
+decision. The pre-enrichment steps appear under fixed names:
+`filter/DiscardedEvents` (the [discarded events filter](#discarded-events-filter))
+and `cleanup/DecoderTemporaryVariables`; the space mapping step is not traced.
 
 **Generic trace structure** — a trace follows the event through the policy. Not
 every policy prints every phase, but the usual order is:
@@ -2911,6 +3039,8 @@ traces:
   ↳ [check: <condition>] -> Success
 [🟢] decoder/<decoder-name>/0 -> success
   ↳ <field>: <operation> -> Success
+[🟢] filter/DiscardedEvents -> success
+  ↳ Discard_event() -> Success: <reason>
 [🟢] cleanup/DecoderTemporaryVariables -> success
   ↳ cleanupDecoderTemporaryVariables() -> Success
 [🟢] enrichment/<enrichment-name> -> success

@@ -203,6 +203,29 @@ namespace manager_config::detail
             }
         }
 
+        // remote.legacy.local_ip must be of the listener's family: remoted cannot bind an address of the other
+        // one, and a listener meant for one interface must not end up on all of them. 0.0.0.0 on an IPv6 listener
+        // asks for every interface, as no address does. An ipv6 that is not a boolean is already reported by the
+        // schema and tells nothing about the family, so the rule waits until it is corrected.
+        const rapidjson::Value* ipv6Option = get(doc, "/remote/legacy/ipv6");
+        if (const std::string address = str(get(doc, "/remote/legacy/local_ip"));
+            legacyEnabled && !address.empty() && (ipv6Option == nullptr || ipv6Option->IsBool()))
+        {
+            const bool ipv6 = boolean(ipv6Option, false);
+            const bool isIpv6 = address.find(':') != std::string::npos;
+            if (!ipv6 && isIpv6)
+            {
+                errors.push_back(
+                    {"/remote/legacy/local_ip", "an IPv6 address needs <ipv6>yes</ipv6>: the legacy listener is IPv4"});
+            }
+            else if (ipv6 && !isIpv6 && address != "0.0.0.0")
+            {
+                errors.push_back({"/remote/legacy/local_ip",
+                                  "an IPv4 local_ip requires <ipv6>no</ipv6>; with <ipv6>yes</ipv6>, configure an "
+                                  "IPv6 local_ip. Use 0.0.0.0 or omit local_ip only to listen on every interface"});
+            }
+        }
+
         // Nothing recreates these files at start: the credential resolver issues them once, at installation,
         // and the operator provisions or rotates them out of band thereafter (e.g. with wazuh-certs-tool). So a
         // missing file is a fail-closed verdict here, before any daemon starts. indexer.ssl.* is not checked for

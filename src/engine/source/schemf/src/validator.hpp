@@ -61,6 +61,17 @@ private:
      */
     base::RespOrError<ValidationResult> validate(const DotPath& name, const ValueToken& token) const;
 
+    /**
+     * @brief Get the validator a runtime value assigned to a schema field must pass.
+     *
+     * An OBJECT or NESTED field with declared properties gets a validator that checks every member of the value
+     * against the schema subtree of the field. Any other field gets the validator of its type.
+     *
+     * @param name Dot-separated field path, it must exist in the schema.
+     * @return ValueValidator The validator, already wrapped to accept arrays when the type allows them.
+     */
+    ValueValidator runtimeValidator(const DotPath& name) const;
+
 public:
     ~Validator() = default;
     Validator(const Schema& schema)

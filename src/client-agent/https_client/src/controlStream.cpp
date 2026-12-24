@@ -17,6 +17,10 @@
 
 #include "external/nlohmann/json.hpp"
 
+#include <algorithm>
+#include <cstddef>
+#include <string_view>
+
 namespace
 {
     HttpRequestSpec controlSpec(const std::string& body, uint32_t timeoutMs)
@@ -41,6 +45,67 @@ namespace
         }
 
         return it->is_string() ? it->get<std::string>() : it->dump();
+    }
+
+    /// The manager's transport answers a connection it refuses under
+    /// verification_mode "full" with exactly this "error" text, on every route
+    /// (remoted's RestinioHttpServer.cpp). Compared verbatim: if the manager
+    /// rewords it, only the certificate advice is lost; the WARNING, quoting the
+    /// new text, and the pause still happen.
+    constexpr std::string_view FORBIDDEN_PEER_ADDRESS_MISMATCH {"Client certificate does not match the peer address"};
+
+    /// Longest part of a 403's "error" text the log quotes.
+    constexpr std::size_t FORBIDDEN_DETAIL_MAX {200};
+
+    /// Largest 403 body forbiddenDetail() parses. The manager's is under 100 bytes;
+    /// anything far larger comes from something else, and parsing it on every
+    /// /control cycle would cost more than the line it could produce is worth.
+    constexpr std::size_t FORBIDDEN_BODY_MAX {4096};
+
+    /// The "error" string of a 403 body, as the log may show it: at most FORBIDDEN_DETAIL_MAX
+    /// bytes, each byte outside printable ASCII as \xHH, "..." when cut. Empty when the body is
+    /// not a JSON object with a string "error" -- a proxy's HTML page, say -- and when it
+    /// is longer than FORBIDDEN_BODY_MAX, unparsed. The manager's
+    /// certificate was verified, but the 403 can still come from a proxy in between, whose
+    /// body is arbitrary, so it is never quoted raw.
+    std::string forbiddenDetail(const std::string& body)
+    {
+        if (body.size() > FORBIDDEN_BODY_MAX)
+        {
+            return {};
+        }
+
+        const auto parsed = nlohmann::json::parse(body, nullptr, false);
+
+        if (parsed.is_discarded() || !parsed.is_object())
+        {
+            return {};
+        }
+
+        const auto it = parsed.find("error");
+
+        if (it == parsed.end() || !it->is_string())
+        {
+            return {};
+        }
+
+        static constexpr char HEX[] = "0123456789abcdef";
+        const std::string_view value = it->get_ref<const std::string&>();
+        std::string shown;
+
+        for (const unsigned char byte : value.substr(0, FORBIDDEN_DETAIL_MAX))
+        {
+            if (byte >= 0x20 && byte < 0x7f)
+            {
+                shown += static_cast<char>(byte);
+            }
+            else
+            {
+                shown += {'\\', 'x', HEX[byte >> 4], HEX[byte & 0x0f]};
+            }
+        }
+
+        return value.size() > FORBIDDEN_DETAIL_MAX ? shown + "..." : shown;
     }
 
     /// The agent's groups, comma-joined in the exact order the manager reports them
@@ -97,13 +162,10 @@ namespace
         return csv.empty() ? "default" : csv;
     }
 
-    /// The Notify batch after dedup: fresh, identifiable tasks only.
-    /// Deliberately deduped BEFORE planning, against the DURABLE registry,
-    /// so a task dropped as redundant by planTaskBatch is still
-    /// marked seen (recorded before this function returns) and an
-    /// at-least-once redelivery -- even across a restart, notably the one a
-    /// remote_upgrade itself triggers -- stays dropped.
-    std::vector<NotifyTask> collectFreshTasks(const nlohmann::json& parsed, ITaskIdStore& taskStore, const LogFn& logFn)
+    /// The Notify's identifiable tasks, in the order it lists them. Nothing is
+    /// recorded here: a task is checked against the durable registry only when it is
+    /// about to be dispatched (ControlStream::drainPendingTasks()).
+    std::vector<NotifyTask> collectNotifyTasks(const nlohmann::json& parsed, const LogFn& logFn)
     {
         std::vector<NotifyTask> batch;
         const auto tasks = parsed.find("tasks");
@@ -118,9 +180,6 @@ namespace
             std::string taskId = jsonField(task, "task_id");
             std::string taskType = jsonField(task, "task_type");
 
-            // Two very different reasons to skip, so trace them separately.
-            // Both stay at debug: a drop is expected traffic, not an operator
-            // problem, which is the level buffer.c uses for the same thing.
             if (taskId.empty())
             {
                 // Every task carries a task_id, so one without
@@ -132,21 +191,90 @@ namespace
                 continue;
             }
 
-            if (!taskStore.checkAndRecord(taskId))
-            {
-                // Routine: delivery is at-least-once, so a redelivery inside
-                // the durable registry's TTL is the mechanism working (or, on
-                // an IPC hiccup with agent-info, the fail-closed guard: either
-                // way the safe move is to not dispatch again).
-                LOGFN_DEBUG2(logFn, "Dropping /control task %s: already seen (or its durable "
-                             "record could not be confirmed).", taskId.c_str());
-                continue;
-            }
-
             batch.push_back({std::move(taskId), std::move(taskType), jsonField(task, "payload")});
         }
 
         return batch;
+    }
+
+    /// Bound on the tasks waiting to be dispatched. The manager hands out at most 100 per
+    /// Notify, and they wait at most configDeferMaxS, so this is only reached by a manager
+    /// queueing far more than an agent could ever run.
+    constexpr std::size_t kMaxPendingTasks {512};
+
+    /// Longest task_id accepted. The manager's are UUIDs, 36 characters.
+    constexpr std::size_t kMaxTaskIdLength {128};
+
+    /// Whether @p id can be checked against the durable registry. The id goes verbatim into
+    /// that query's JSON: a quote, a backslash or a control character would malform it, and
+    /// the registry would then answer with an error on every attempt, for as long as the
+    /// task stays queued.
+    bool isValidTaskId(const std::string& id)
+    {
+        return !id.empty() && id.size() <= kMaxTaskIdLength &&
+               std::all_of(id.begin(), id.end(), [](char c)
+        {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                   c == '-' || c == '_' || c == '.';
+        });
+    }
+
+    /// A bounded, printable excerpt of a value the manager sent, for log lines only.
+    std::string logExcerpt(const std::string& value)
+    {
+        constexpr std::size_t kMaxLength {64};
+        std::string excerpt;
+
+        for (std::size_t i = 0; i < value.size() && i < kMaxLength; ++i)
+        {
+            const char c = value[i];
+            excerpt.push_back(c >= 0x20 && c < 0x7f ? c : '?');
+        }
+
+        if (value.size() > kMaxLength)
+        {
+            excerpt += "...";
+        }
+
+        return excerpt;
+    }
+
+    /// After a WPK is handed over, how long this module keeps treating the upgrade as its own
+    /// business: the hand-off reaches the consumer through the dispatcher, and only from then
+    /// on can the consumer report the upgrade itself (config_apply_blocker, task_readiness).
+    constexpr std::chrono::seconds kUpgradeHandoffGrace {30};
+
+    /// What ControlStream uses when it is given no ITaskReadiness: tasks run on the Notify
+    /// that delivers them, as when nothing on the consumer side has to start first.
+    class AlwaysReady final : public ITaskReadiness
+    {
+        public:
+            bool mayDispatch(const std::string&) override
+            {
+                return true;
+            }
+
+            ConfigApplyBlocker configApplyBlocker() override
+            {
+                return ConfigApplyBlocker::None;
+            }
+
+            bool releaseGateForTasks(const std::string&) override
+            {
+                return true;
+            }
+    };
+
+    ITaskReadiness& readinessOrAlwaysReady(ITaskReadiness* readiness)
+    {
+        static AlwaysReady instance;
+
+        if (readiness == nullptr)
+        {
+            return instance;
+        }
+
+        return *readiness;
     }
 } // namespace
 
@@ -157,7 +285,8 @@ ControlStream::ControlStream(const ModuleConfig& config, IHttpPerformer& perform
                              ClusterIdentity& cluster,
                              AuthGate& authGate, CompressionGate& compressionGate,
                              ITaskIdStore& taskStore, IVdOffsetStore& vdOffsetStore,
-                             std::function<std::string()> collectHost)
+                             std::function<std::string()> collectHost,
+                             ITaskReadiness* readiness)
     : m_config(config)
     , m_backoff(config.backoffBaseMs, config.backoffCapMs, random)
     , m_sender(performer, signer, clock, m_backoff, config.httpsCompressionEnabled, &compressionGate, &authGate,
@@ -173,19 +302,34 @@ ControlStream::ControlStream(const ModuleConfig& config, IHttpPerformer& perform
     , m_authGate(authGate)
     , m_taskStore(taskStore)
     , m_vdOffsetStore(vdOffsetStore)
+    , m_readiness(readinessOrAlwaysReady(readiness))
     , m_rescanRequester(config, performer, signer, clock, random, authGate, compressionGate, vdOffsetStore)
     , m_collectHost(std::move(collectHost))
     , m_certVerificationLimiter(clock)
+    , m_forbiddenLimiter(clock, std::chrono::hours {1})
 {
 }
 
 ControlStream::~ControlStream()
 {
     joinUpgradeWork();
+
+    // The manager already marked these delivered and does not send them again.
+    if (!m_pendingTasks.empty())
+    {
+        LOGFN_WARN(m_logFn, "%zu /control task(s) not dispatched: the agent stopped before it "
+                   "was ready to run them.", m_pendingTasks.size());
+    }
 }
 
 bool ControlStream::step(Waiter& waiter)
 {
+    // Tasks queued by an earlier Notify run as soon as the consumer is ready for them, on
+    // whatever this step sends: a settings refresh is a Startup, not a Notify.
+    m_controlTaskDispatchedThisStep = false;
+    m_registryUnansweredThisStep = false;
+    drainPendingTasks(waiter);
+
     const OutcomeClass outcome = runStep(waiter);
     m_lastOutcome = outcome;
     updateProducerPause(outcome);
@@ -452,8 +596,10 @@ void ControlStream::handleNotifyBody(const std::string& body, Waiter& waiter)
     }
 
     // Tasks first, then the hash checks: a slow config download must never
-    // delay task delivery.
-    dispatchPlannedTasks(collectFreshTasks(parsed, m_taskStore, m_logFn), waiter);
+    // delay task delivery, and a configuration change waits for the tasks
+    // still queued after this (deferConfigApply()).
+    enqueueTasks(collectNotifyTasks(parsed, m_logFn));
+    drainPendingTasks(waiter);
     maybeArmSettingsRefresh(jsonField(parsed, "settings_hash"));
 
     const auto agent = parsed.find("agent");
@@ -472,7 +618,11 @@ void ControlStream::handleNotifyBody(const std::string& body, Waiter& waiter)
         // no agent change at all. groupsCsv() is the pre-config_token path, kept only so a
         // manager that reports no token behaves exactly as it did before the field existed.
         const std::string configToken = jsonField(*agent, "config_token");
-        maybeDownloadConfig(managerHash, configToken.empty() ? groupsCsv(*agent) : configToken, waiter);
+
+        if (!deferConfigApply(managerHash))
+        {
+            maybeDownloadConfig(managerHash, configToken.empty() ? groupsCsv(*agent) : configToken, waiter);
+        }
 
         // Deliberately NOT the token: this is the agent's group identity (agcom's gethandshake,
         // /stats and /config tagging), which stays the manager-reported group list itself.
@@ -523,9 +673,14 @@ void ControlStream::maybeAdoptCaPublication(std::optional<std::int64_t> advertis
     // Logged on the observation that arms the refresh, not on every notify that raises the
     // target: at the keepalive cadence the latter would be a line every ten seconds for as long
     // as a rotation is in flight.
-    LOGFN_INFO(m_logFn, "Manager advertises CA bundle publication %lld; the agent holds %lld. A refresh is due.",
-               static_cast<long long>(m_caPublication.pending()),
-               static_cast<long long>(m_caPublication.local()));
+    // Plain words for the operator; the two versions stay at the end for whoever has to compare
+    // them with the manager's, and "none" stands for CA_PUBLICATION_UNKNOWN rather than a -1.
+    const std::int64_t local = m_caPublication.local();
+    const std::string localVersion = (local == CA_PUBLICATION_UNKNOWN) ? std::string("none")
+                                     : std::to_string(static_cast<long long>(local));
+    LOGFN_INFO(m_logFn, "The manager has a newer CA bundle than this agent; downloading it (manager's "
+               "version %lld, this agent's %s).",
+               static_cast<long long>(m_caPublication.pending()), localVersion.c_str());
 }
 
 void ControlStream::maybeRequestVdRescan(uint64_t offset, Waiter& waiter)
@@ -673,13 +828,23 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
                        "the TLS verification failure is cleared.");
         }
 
+        // Pairs with the 403 WARNING below, on the same reasoning.
+        if (m_forbiddenReported)
+        {
+            m_forbiddenReported = false;
+            m_forbiddenLimiter.reset();
+            LOGFN_INFO(m_logFn, "The manager is accepting this agent's connections again; the HTTP 403 "
+                       "refusal is cleared.");
+        }
+
         if (m_producersPaused)
         {
             m_producersPaused = false;
+            m_pauseCause = HC_PAUSE_NONE;
             // Debug: the consumer emits the operator-facing line, so logging
             // louder here would double every transition.
             LOGFN_DEBUG1(m_logFn, "/control deliverable again; releasing the producer pause.");
-            m_sink.onProducerPause(false, {}); // Nothing failed: no 'reason' to carry.
+            m_sink.onProducerPause(false, HC_PAUSE_NONE, {}); // Nothing failed: no cause or reason.
         }
 
         return;
@@ -729,6 +894,47 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
         }
     }
 
+    // A 403 shares OutcomeClass::ServerError with the 5xx answers, which clear on their own; told
+    // apart here by the status the attempt actually got, without reclassifying it, since every
+    // other stream and the retry policy rely on ServerError being kept and retried. On /control
+    // the manager's own handlers never answer 403: only its transport does, when it refuses the
+    // connection itself (verification_mode "full" and a client certificate that does not list the
+    // address the agent connects from), on every route -- events, keepalives and syncs alike. A
+    // proxy in between can answer 403 too. Either way the agent's traffic is refused until
+    // someone changes something, so it is reported from its first occurrence, on the same
+    // "before the pause bookkeeping, independent of it" footing as the blocks above, and it also
+    // counts toward the producer pause below.
+    const bool forbidden = outcome == OutcomeClass::ServerError && m_lastHttpCode == 403;
+
+    if (forbidden)
+    {
+        const auto decision = m_forbiddenLimiter.record();
+        m_forbiddenReported = true;
+
+        if (decision)
+        {
+            const std::string url = m_config.baseUrl() + prefixedTarget(m_config.serverEndpoint, "/control");
+
+            if (m_lastForbiddenDetail == FORBIDDEN_PEER_ADDRESS_MISMATCH)
+            {
+                LOGFN_WARN(m_logFn, "The manager at '%s' refuses this agent's connections (HTTP 403: %s). The "
+                           "manager verifies client certificates with verification_mode 'full', so this "
+                           "agent's client certificate must list, as an IP address in its Subject "
+                           "Alternative Name, the address the manager sees it connect from (behind a "
+                           "proxy, the proxy's). Events are kept and retried.%s",
+                           url.c_str(), m_lastForbiddenDetail.c_str(),
+                           m_forbiddenLimiter.suppressedNote(decision).c_str());
+            }
+            else
+            {
+                LOGFN_WARN(m_logFn, "The manager at '%s', or a proxy in between, refuses this agent's "
+                           "connections (HTTP 403%s%s). Events are kept and retried.%s",
+                           url.c_str(), m_lastForbiddenDetail.empty() ? "" : ": ",
+                           m_lastForbiddenDetail.c_str(), m_forbiddenLimiter.suppressedNote(decision).c_str());
+            }
+        }
+    }
+
     // Undeliverable with nothing already in motion to change it. AuthFail only surfaces once the
     // timestamp-corrected retry has also failed, so the manager is refusing this credential and
     // nothing the stream can do by itself will change that; VersionRejected needs one side
@@ -738,10 +944,14 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
     // channel that is refusing everything. What the class decides is whether the identity is
     // thrown away (eventFor()), not whether the data is flowing. Excluded: answers that clear on
     // their own (5xx, 429/503, 413), a plain 400, and a 404 -- which does not clear on its own but
-    // is left to the buffer's own cap rather than the producer lock.
+    // is left to the buffer's own cap rather than the producer lock. A 403 is in: unlike the 404,
+    // which a manager older than the agent can answer for a route it does not serve yet, it is a
+    // refusal the manager made on purpose and keeps making until its configuration or the
+    // agent's certificate changes.
     const bool blocksDelivery = outcome == OutcomeClass::Unreachable ||
                                 outcome == OutcomeClass::AuthFail ||
-                                outcome == OutcomeClass::VersionRejected;
+                                outcome == OutcomeClass::VersionRejected ||
+                                forbidden;
 
     if (!blocksDelivery)
     {
@@ -751,21 +961,37 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
         return;
     }
 
-    if (m_producersPaused)
-    {
-        // Already paused: nothing to report, and the streak has served its
-        // purpose until a success resets it.
-        LOGFN_DEBUG1(m_logFn, "/control still undeliverable; event production stays paused.");
-        return;
-    }
-
     // Only Unreachable has a transport reason behind it: the others mean the
     // manager answered, so a stored curl error there is from an earlier and
     // unrelated incident -- and the auth-gate path reaches here having sent
-    // nothing at all.
-    const std::string reason = (outcome == OutcomeClass::Unreachable)
-                               ? m_lastCurlError
+    // nothing at all. A 403 carries the manager's own words instead.
+    const hc_pause_cause_t cause = forbidden ? HC_PAUSE_FORBIDDEN
+                                   : outcome == OutcomeClass::Unreachable ? HC_PAUSE_UNREACHABLE
+                                   : outcome == OutcomeClass::AuthFail ? HC_PAUSE_CREDENTIAL_REJECTED
+                                   : HC_PAUSE_VERSION_REJECTED;
+    const std::string reason = (cause == HC_PAUSE_UNREACHABLE) ? m_lastCurlError
+                               : (cause == HC_PAUSE_FORBIDDEN) ? m_lastForbiddenDetail
                                : std::string();
+
+    if (m_producersPaused)
+    {
+        if (cause != m_pauseCause)
+        {
+            // The consumer's pause line names the cause, so one that changed
+            // while paused (a 403 that became a manager going down) is
+            // reported again rather than left naming the first.
+            m_pauseCause = cause;
+            LOGFN_DEBUG1(m_logFn, "/control still undeliverable (%s), for another cause; event "
+                         "production stays paused%s.", outcomeName(outcome), transportReason(reason).c_str());
+            m_sink.onProducerPause(true, cause, reason);
+            return;
+        }
+
+        // Already paused for this cause: nothing to report, and the streak has
+        // served its purpose until a success resets it.
+        LOGFN_DEBUG1(m_logFn, "/control still undeliverable; event production stays paused.");
+        return;
+    }
 
     if (++m_undeliverableStreak < m_config.producerPauseThreshold)
     {
@@ -776,12 +1002,241 @@ void ControlStream::updateProducerPause(OutcomeClass outcome)
     }
 
     m_producersPaused = true;
+    m_pauseCause = cause;
     // Debug: the consumer emits the operator-facing line, and the reason rides
     // along so that line can name the cause instead of just "unreachable".
     LOGFN_DEBUG1(m_logFn, "/control undeliverable (%s) (%u/%u); pausing event production%s.",
                  outcomeName(outcome), m_undeliverableStreak,
                  m_config.producerPauseThreshold, transportReason(reason).c_str());
-    m_sink.onProducerPause(true, reason);
+    m_sink.onProducerPause(true, cause, reason);
+}
+
+void ControlStream::enqueueTasks(std::vector<NotifyTask> tasks)
+{
+    const auto now = m_clock.steadyNow();
+
+    for (auto& task : tasks)
+    {
+        if (!isValidTaskId(task.id))
+        {
+            const std::string id = logExcerpt(task.id);
+            const std::string type = logExcerpt(task.type);
+            LOGFN_WARN(m_logFn, "Dropping /control task '%s' (%s): its task_id is not a valid "
+                       "identifier.", id.c_str(), type.c_str());
+            m_sink.onTaskFailed(id, type, "invalid task_id");
+            continue;
+        }
+
+        const bool queued = std::any_of(m_pendingTasks.begin(), m_pendingTasks.end(),
+                                        [&task](const PendingTask & pending)
+        {
+            return pending.task.id == task.id;
+        });
+
+        if (queued)
+        {
+            LOGFN_DEBUG2(m_logFn, "/control task %s is already pending.", task.id.c_str());
+            continue;
+        }
+
+        if (m_pendingTasks.size() >= kMaxPendingTasks)
+        {
+            const std::string type = logExcerpt(task.type);
+            LOGFN_WARN(m_logFn, "Dropping /control task %s (%s): %zu tasks are already waiting "
+                       "to be dispatched.", task.id.c_str(), type.c_str(), m_pendingTasks.size());
+            m_sink.onTaskFailed(task.id, type, "too many tasks waiting to be dispatched");
+            continue;
+        }
+
+        m_pendingTasks.push_back({std::move(task), now});
+    }
+}
+
+void ControlStream::drainPendingTasks(Waiter& waiter)
+{
+    if (m_pendingTasks.empty())
+    {
+        return;
+    }
+
+    const auto now = m_clock.steadyNow();
+    const std::chrono::seconds maxWait {m_config.configDeferMaxS};
+    const bool upgradeFetching = upgradeFetchBusy();
+    std::deque<PendingTask> kept;
+    std::vector<NotifyTask> batch;
+    std::size_t expired = 0;
+
+    for (auto& pending : m_pendingTasks)
+    {
+        if (now - pending.receivedAt >= maxWait)
+        {
+            ++expired;
+            m_sink.onTaskFailed(pending.task.id, pending.task.type,
+                                "the agent was not ready to run it within " +
+                                std::to_string(m_config.configDeferMaxS) + " seconds");
+            continue;
+        }
+
+        // An active response does not restart anything, so it does not wait for an upgrade
+        // to finish; every other task type would interrupt one.
+        const bool waitsForUpgrade = upgradeFetching && pending.task.type != "active_response";
+
+        // Once the registry has not answered, it is not asked again this step -- not even by
+        // the drain that follows this step's Notify: each attempt costs a bounded wait, and
+        // the control thread must not pay it more than once per step.
+        if (m_registryUnansweredThisStep || waitsForUpgrade || !m_readiness.mayDispatch(pending.task.type))
+        {
+            kept.push_back(std::move(pending));
+            continue;
+        }
+
+        // Recorded before planning, so a task planTaskBatch drops as redundant is still
+        // marked seen, and an at-least-once redelivery -- even across a restart, notably the
+        // one a remote_upgrade itself triggers -- stays dropped.
+        switch (m_taskStore.checkAndRecord(pending.task.id))
+        {
+            case TaskRecordOutcome::Recorded:
+                batch.push_back(std::move(pending.task));
+                break;
+
+            case TaskRecordOutcome::Duplicate:
+                // Routine: delivery is at-least-once, so a redelivery inside the durable
+                // registry's TTL is the mechanism working.
+                LOGFN_DEBUG2(m_logFn, "Dropping /control task %s: already seen.", pending.task.id.c_str());
+                break;
+
+            case TaskRecordOutcome::Unavailable:
+                LOGFN_DEBUG1(m_logFn, "The task registry did not answer; /control task %s stays "
+                             "pending.", pending.task.id.c_str());
+                m_registryUnansweredThisStep = true;
+                kept.push_back(std::move(pending));
+                break;
+        }
+    }
+
+    m_pendingTasks = std::move(kept);
+
+    if (expired > 0)
+    {
+        LOGFN_WARN(m_logFn, "%zu /control task(s) not dispatched: the agent was not ready to run "
+                   "them within %u seconds.", expired, m_config.configDeferMaxS);
+    }
+
+    if (!batch.empty())
+    {
+        dispatchPlannedTasks(std::move(batch), waiter);
+    }
+}
+
+void ControlStream::failPendingTasks(const std::string& reason)
+{
+    for (const auto& pending : m_pendingTasks)
+    {
+        m_sink.onTaskFailed(pending.task.id, pending.task.type, reason);
+    }
+
+    m_pendingTasks.clear();
+}
+
+bool ControlStream::deferConfigApply(const std::string& managerHash)
+{
+    if (managerHash.empty() || managerHash == "0" || managerHash == m_configHash.get())
+    {
+        // Nothing to download (maybeDownloadConfig() says so), or the download already
+        // happened and its apply is under way or was rejected: nothing left to defer.
+        m_configDeferredSince.reset();
+        return false;
+    }
+
+    ConfigApplyBlocker blocker =
+        upgradeFetchBusy() ? ConfigApplyBlocker::Upgrade : m_readiness.configApplyBlocker();
+
+    if (blocker == ConfigApplyBlocker::None && m_controlTaskDispatchedThisStep)
+    {
+        blocker = ConfigApplyBlocker::Tasks;
+    }
+
+    if (m_pendingTasks.empty() && blocker == ConfigApplyBlocker::None)
+    {
+        m_configDeferredSince.reset();
+        return false;
+    }
+
+    // Applying the configuration reloads or restarts the agent's daemons: a task queued now
+    // would be handed to daemons about to restart -- or lost with the whole process, where a
+    // reload is a service restart -- and one still running would be cut short. So the tasks
+    // go first, with the configuration already on disk, and the new one follows. When the
+    // consumer cannot start with what is on disk, the configuration goes first after all and
+    // the tasks wait for the gate its apply opens.
+    if (!m_readiness.releaseGateForTasks(managerHash))
+    {
+        m_configDeferredSince.reset();
+        return false;
+    }
+
+    const auto now = m_clock.steadyNow();
+
+    if (!m_configDeferredSince)
+    {
+        m_configDeferredSince = now;
+        LOGFN_INFO(m_logFn, "The shared configuration changed (hash=%s); applying it once %s.",
+                   managerHash.c_str(),
+                   blocker == ConfigApplyBlocker::Upgrade ? "the upgrade in progress finishes"
+                   : "the pending tasks are dispatched");
+    }
+
+    if (blocker == ConfigApplyBlocker::Upgrade)
+    {
+        // Restarting mid-upgrade could leave the agent half upgraded, so an upgrade holds the
+        // configuration for as long as it lasts, and the wait for the tasks only starts once
+        // it is over: what the tasks are allowed counts from there.
+        m_configDeferredSince = now;
+        return true;
+    }
+
+    if (now - *m_configDeferredSince < std::chrono::seconds {m_config.configDeferMaxS})
+    {
+        return true;
+    }
+
+    if (!m_pendingTasks.empty())
+    {
+        if (m_config.configApplyRestartsProcess)
+        {
+            // The apply restarts this very process, and the queue with it: say what it loses.
+            LOGFN_WARN(m_logFn, "Applying the new shared configuration (hash=%s) after waiting %u "
+                       "seconds; %zu pending /control task(s) are not dispatched.", managerHash.c_str(),
+                       m_config.configDeferMaxS, m_pendingTasks.size());
+            failPendingTasks("the shared configuration could not wait any longer for it");
+        }
+        else
+        {
+            // The apply reloads the other daemons and this process keeps the queue: the tasks
+            // wait for that reload like for any other, each up to its own limit.
+            LOGFN_INFO(m_logFn, "Applying the new shared configuration (hash=%s) after waiting %u "
+                       "seconds; the %zu pending /control task(s) wait for its reload.",
+                       managerHash.c_str(), m_config.configDeferMaxS, m_pendingTasks.size());
+        }
+    }
+
+    m_configDeferredSince.reset();
+    return false;
+}
+
+bool ControlStream::upgradeFetchBusy() const
+{
+    if (m_upgradeFetchActive.load())
+    {
+        return true;
+    }
+
+    if (!m_upgradeHandedOff.load())
+    {
+        return false;
+    }
+
+    const std::chrono::steady_clock::duration handedOffAt {m_upgradeHandedOffAt.load()};
+    return m_clock.steadyNow().time_since_epoch() - handedOffAt < kUpgradeHandoffGrace;
 }
 
 void ControlStream::dispatchPlannedTasks(std::vector<NotifyTask> batch, Waiter& waiter)
@@ -806,6 +1261,11 @@ void ControlStream::dispatchPlannedTasks(std::vector<NotifyTask> batch, Waiter& 
             // successful outcome ends in the agent restarting.
             dispatchUpgradeTask(task, waiter);
             continue;
+        }
+
+        if (task.type == "agent_restart" || task.type == "agent_reload")
+        {
+            m_controlTaskDispatchedThisStep = true;
         }
 
         m_sink.onTask(task.id, task.type, task.payloadJson);
@@ -852,6 +1312,8 @@ void ControlStream::dispatchUpgradeTask(const NotifyTask& task, Waiter& waiter)
         m_upgradeThread.join();
     }
 
+    m_upgradeFetchActive.store(true);
+
     m_upgradeThread = std::thread(
                           [this, taskId = task.id, taskType = task.type, wpkFile, wpkSha1, installer, &waiter]()
     {
@@ -861,10 +1323,14 @@ void ControlStream::dispatchUpgradeTask(const NotifyTask& task, Waiter& waiter)
         {
             // Already logged by the fetcher (download failure or sha1 mismatch).
             m_sink.onTaskFailed(taskId, taskType, "WPK download or sha1 verification failed");
+            m_upgradeFetchActive.store(false);
             return;
         }
 
         m_sink.onUpgradeReady(taskId, wpkFile, std::move(file), installer);
+        m_upgradeHandedOffAt.store(m_clock.steadyNow().time_since_epoch().count());
+        m_upgradeHandedOff.store(true);
+        m_upgradeFetchActive.store(false);
     });
 }
 
@@ -893,6 +1359,8 @@ void ControlStream::updateConnectionInfo(const HttpResponse& response)
     // from an earlier incident.
     m_lastCurlError = response.curlError;
     m_lastCertVerificationFailed = isCertificateVerificationFailure(response);
+    m_lastHttpCode = response.httpCode;
+    m_lastForbiddenDetail = (response.httpCode == 403) ? forbiddenDetail(response.body) : std::string();
 }
 
 ControlStateMachine::Event ControlStream::eventFor(OutcomeClass outcome)

@@ -10,6 +10,7 @@
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
 #include "services_windows.hpp"
+#include "services_utils_wrapper.hpp"
 #include "encodingWindowsHelper.h"
 
 using ::testing::_;
@@ -322,4 +323,49 @@ TEST_F(ServicesProviderTest, Collect_EnumServicesStatusExWFailsToGetData)
     nlohmann::json results = servicesProvider->collect();
 
     ASSERT_TRUE(results.empty());
+}
+
+TEST(ServicesHelperTest, ServiceDllWithOddByteCount)
+{
+    auto mockWinApiWrapper = std::make_shared<MockWindowsApiWrapper>();
+    const auto fakeKey {reinterpret_cast<HKEY>(0x100)};
+    const std::wstring path {L"C:\\Windows\\System32\\wazuhsvc.dll"};
+    const DWORD oddSize {static_cast<DWORD>(path.size() * sizeof(wchar_t) + 1)};
+
+    EXPECT_CALL(*mockWinApiWrapper, RegOpenKeyExWWrapper(HKEY_LOCAL_MACHINE, _, 0, KEY_READ, _))
+    .WillOnce(DoAll(SetArgPointee<4>(fakeKey), Return(ERROR_SUCCESS)));
+
+    // The stored data has the characters plus one stray byte and no terminator.
+    EXPECT_CALL(*mockWinApiWrapper, RegQueryValueExWWrapper(fakeKey, StrEq(L"ServiceDll"), nullptr, _, _, _))
+    .WillRepeatedly(Invoke([&](HKEY, LPCWSTR, LPDWORD, LPDWORD type, LPBYTE data, LPDWORD size) -> DWORD
+    {
+        if (type)
+        {
+            *type = REG_SZ;
+        }
+
+        if (data)
+        {
+            if (*size < oddSize)
+            {
+                *size = oddSize;
+                return ERROR_MORE_DATA;
+            }
+
+            std::memcpy(data, path.c_str(), oddSize - 1);
+            data[oddSize - 1] = 'X';
+        }
+
+        *size = oddSize;
+        return ERROR_SUCCESS;
+    }));
+
+    EXPECT_CALL(*mockWinApiWrapper, RegCloseKeyWrapper(fakeKey)).WillOnce(Return(ERROR_SUCCESS));
+
+    ServicesHelper helper(mockWinApiWrapper);
+    const auto result {helper.readServiceDllFromParameters(L"WazuhSvc")};
+
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(path, result.value());
+    EXPECT_EQ(L'\0', result->c_str()[result->size()]);
 }

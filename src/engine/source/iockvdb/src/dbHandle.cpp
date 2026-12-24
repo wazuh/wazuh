@@ -9,7 +9,7 @@
 namespace ioc::kvdb
 {
 
-std::optional<json::Json> DbHandle::get(std::string_view key) const
+std::shared_ptr<DbInstance> DbHandle::readableInstance() const
 {
     // Load published instance (lock-free atomic load)
     auto inst = load();
@@ -23,28 +23,24 @@ std::optional<json::Json> DbHandle::get(std::string_view key) const
         }
         throw std::runtime_error(fmt::format("KVDB '{}': no instance available", m_name));
     }
+    return inst;
+}
 
+std::optional<json::Json> DbHandle::get(std::string_view key) const
+{
     // Read from instance (DB is open in r/w mode, reads are safe)
-    return inst->get(key);
+    return readableInstance()->get(key);
+}
+
+std::optional<json::Json> DbHandle::getForLoad(std::string_view key) const
+{
+    return readableInstance()->getForLoad(key);
 }
 
 std::vector<std::optional<json::Json>> DbHandle::multiGet(const std::vector<std::string_view>& keys) const
 {
-    // Load published instance (lock-free atomic load)
-    auto inst = load();
-
-    if (!inst)
-    {
-        auto currentState = state();
-        if (currentState == DbState::DELETING)
-        {
-            throw std::runtime_error(fmt::format("KVDB '{}': database is being deleted", m_name));
-        }
-        throw std::runtime_error(fmt::format("KVDB '{}': no instance available", m_name));
-    }
-
     // Read all keys from same instance (consistency!)
-    return inst->multiGet(keys);
+    return readableInstance()->multiGet(keys);
 }
 
 void DbHandle::putValue(std::string_view key, std::string_view value)
