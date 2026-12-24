@@ -479,6 +479,7 @@ The same table also holds module-wide markers, stored in `last_sync_time` under 
 - `first_scan_completed`: time the first inventory scan finished; the wodle waits for it before its first synchronization (query `get_first_scan_completed`)
 - `first_sync_completed`: time the first synchronization succeeded, and again when a resend under a new agent ID completes (query `get_first_sync_completed`)
 - `vd_first_sync_completed`: time the first vulnerability detection synchronization landed. While it is `0` the VD session is sent as the first one (`VDFIRST`), afterwards as `VDSYNC`; DataContext is not built until it is set. It is reset to `0` before the VD tables are resent under a new agent ID (query `get_vd_first_sync_completed`)
+- `packages_install_time_collected`: time the first packages scan of an agent that collects every install time completed. Until it is set, as after an upgrade from 5.0.x, a package `installed` that goes from unknown to a date raises no stateless event
 - `synced_agent_id`: Agent ID under which the manager holds this module's whole inventory; when the agent's current ID differs (for example, after re-enrolling), Syscollector resends every table
 - `vd_synced_agent_id`: Agent ID under which the vulnerability detection tables (OS, packages and, on Windows, hotfixes) were last resent during a resend still in progress
 - `synced_agent_id:<table>`: Agent ID under which that table was last resent during a resend still in progress, so a resend cut short by a restart or by a failed table resumes with the tables still pending

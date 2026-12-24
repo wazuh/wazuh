@@ -126,6 +126,9 @@ constexpr auto SYSCOLLECTOR_TABLE_SCAN_BASELINE_METADATA_PREFIX {"scan_baseline:
 // cannot bring them back without an alert each: the scan that follows re-enabling queues only the
 // rows that changed, so a first-scan session sent from that queue would miss the OS or the packages.
 constexpr auto SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY {"vd_lane_rearm"};
+// When the first packages scan that collects every install time completed. Before it, a package
+// install time going from unknown to a date is a value this agent now collects, not a change.
+constexpr auto SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY {"packages_install_time_collected"};
 // Values of SYSCOLLECTOR_VD_LANE_REARM_METADATA_KEY.
 // PENDING: the lane was disabled, and its inventory must be requeued and sent as a first scan. It is
 // kept until that session landed.
@@ -287,30 +290,20 @@ static void eraseVolatileFields(nlohmann::json& item, const std::string& table)
     }
 }
 
-// An install time going from unknown to a date, or from epoch seconds kept by an older agent to the
-// same date in ISO 8601, is not a change.
-static bool installTimeOnlyCollected(const nlohmann::json& oldValue, const nlohmann::json& newValue)
+// An install time going from unknown to a date: older agents collected none for dpkg, Homebrew, npm
+// and pypi packages.
+static bool installTimeNewlyCollected(const nlohmann::json& oldValue, const nlohmann::json& newValue)
 {
-    if (!oldValue.is_string() || !newValue.is_string())
-    {
-        return false;
-    }
-
-    const auto& oldTime {oldValue.get_ref<const std::string&>()};
-
-    if (UNKNOWN_VALUE == oldTime || oldTime.empty())
-    {
-        return true;
-    }
-
-    return oldTime.size() <= 10 && Utils::isNumber(oldTime) &&
-           Utils::rawTimestampToISO8601(std::string_view {oldTime}) == newValue.get_ref<const std::string&>();
+    return oldValue.is_string() && (UNKNOWN_VALUE == oldValue || oldValue.get_ref<const std::string&>().empty())
+           && newValue.is_string() && UNKNOWN_VALUE != newValue;
 }
 
 // True when no column DBSync compared moved, other than volatile counters or the checksum (a checksum
 // alone differs when its formula changed across an upgrade). "version", "sync" and the keys never count.
-// A column the scan stopped sending is not compared, so losing its value is muted too.
-static bool onlyUntrackedFieldsChanged(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table)
+// A column the scan stopped sending is not compared, so losing its value is muted too. Until the first
+// packages scan that collects every install time, an install time newly collected is not a change.
+static bool onlyUntrackedFieldsChanged(ReturnTypeCallback result, const nlohmann::json& data, const std::string& table,
+                                       bool installTimeCollected)
 {
     if (MODIFIED != result || !data.contains("old") || !data.contains("new"))
     {
@@ -330,7 +323,7 @@ static bool onlyUntrackedFieldsChanged(ReturnTypeCallback result, const nlohmann
             continue;
         }
 
-        if (PACKAGES_TABLE == table && "installed" == key && installTimeOnlyCollected(oldValue, newData.at(key)))
+        if (!installTimeCollected && PACKAGES_TABLE == table && "installed" == key && installTimeNewlyCollected(oldValue, newData.at(key)))
         {
             continue;
         }
@@ -478,7 +471,7 @@ void Syscollector::processEvent(ReturnTypeCallback result, const nlohmann::json&
     }
 
     // The state document above is still refreshed, so it carries the new counters and checksum.
-    if (m_notify && tableHasNotifiableBaseline(table) && !onlyUntrackedFieldsChanged(result, data, table))
+    if (m_notify && tableHasNotifiableBaseline(table) && !onlyUntrackedFieldsChanged(result, data, table, m_packagesInstallTimeCollected))
     {
         nlohmann::json stateless;
 
@@ -2289,6 +2282,9 @@ void Syscollector::scan()
 
     // Before any task opens a transaction: the dispatch threads read this set while one is open.
     loadTablesWithoutBaseline();
+    int64_t installTimeCollected {0};
+    m_packagesInstallTimeCollected = getMetadataValue(SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY, installTimeCollected)
+                                     && installTimeCollected != 0;
 
     // TRY_CATCH_TASK, plus the baseline of the task's tables once it has completed. Recorded only
     // for a task that ran to the end with every row written: one skipped by a stop, cut short by an
@@ -2346,6 +2342,14 @@ void Syscollector::scan()
     const bool osScanned = runScanTask(&Syscollector::scanOs, {OS_TABLE});
     runScanTask(&Syscollector::scanNetwork, {NET_IFACE_TABLE, NET_PROTOCOL_TABLE, NET_ADDRESS_TABLE});
     const bool packagesScanned = runScanTask(&Syscollector::scanPackages, {PACKAGES_TABLE});
+
+    // Only between tasks: the dispatch threads read the flag while the packages transaction is open.
+    if (packagesScanned && m_packages && !m_packagesInstallTimeCollected
+            && updateMetadataValue(SYSCOLLECTOR_PACKAGES_INSTALL_TIME_METADATA_KEY, Utils::getSecondsFromEpoch()))
+    {
+        m_packagesInstallTimeCollected = true;
+    }
+
     [[maybe_unused]] const bool hotfixesScanned = runScanTask(&Syscollector::scanHotfixes, {HOTFIXES_TABLE});
     runScanTask(&Syscollector::scanPorts, {PORTS_TABLE});
     runScanTask(&Syscollector::scanProcesses, {PROCESSES_TABLE});

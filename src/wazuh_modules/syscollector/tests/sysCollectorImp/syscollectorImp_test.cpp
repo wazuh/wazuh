@@ -2874,13 +2874,12 @@ static std::string portSummary(const nlohmann::json& doc)
            std::to_string(doc.at("process").at("pid").get<int64_t>());
 }
 
-// Lowercase hex of the SHA-1, written here rather than with a library helper so the expected IDs
+// Lowercase hex of the SHA-1, written here rather than with a library helper so the expected values
 // do not depend on the helper the code under test uses.
-static std::string portsHashId(const std::string& primaryKey)
+static std::string sha1Hex(const std::string& content)
 {
-    const std::string key {std::string {"dbsync_ports:"} + primaryKey};
     Utils::HashData hash(Utils::HashType::Sha1);
-    hash.update(key.c_str(), key.size());
+    hash.update(content.c_str(), content.size());
 
     std::string hex;
     char byteHex[3];
@@ -2892,6 +2891,11 @@ static std::string portsHashId(const std::string& primaryKey)
     }
 
     return hex;
+}
+
+static std::string portsHashId(const std::string& primaryKey)
+{
+    return sha1Hex(std::string {"dbsync_ports:"} + primaryKey);
 }
 
 TEST_F(SyscollectorImpTest, PortsWithoutInodeReportEverySessionAndProcess)
@@ -6504,26 +6508,13 @@ TEST_F(SyscollectorImpTest, colonJoinedMembersAreResentSplitAfterUpgrade)
 // Lowercase hex SHA-1 of a row's dump, the checksum formula of 5.0.x agents (size included).
 static std::string legacyRowChecksum(const nlohmann::json& row)
 {
-    const auto content {row.dump()};
-    Utils::HashData hash(Utils::HashType::Sha1);
-    hash.update(content.c_str(), content.size());
-
-    std::string hex;
-    char byteHex[3];
-
-    for (const auto byte : hash.hash())
-    {
-        std::snprintf(byteHex, sizeof(byteHex), "%02x", static_cast<unsigned int>(byte));
-        hex += byteHex;
-    }
-
-    return hex;
+    return sha1Hex(row.dump());
 }
 
 // A row stored by an older agent whose checksum was computed another way, but whose columns are
 // unchanged, must refresh its state document without a stateless event. So must an install time the
-// older agent did not collect, or kept as epoch seconds. A real change made while the agent was down
-// must still be reported.
+// older agent did not collect, but only on that first scan: later, a date lost and found again is
+// reported both ways. A real change made while the agent was down must still be reported.
 TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChangeEvent)
 {
     const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
@@ -6540,20 +6531,11 @@ TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChange
                                           R"({"architecture":"amd64","category":"libs","name":"libc6","priority":"required","size":13592576,"source":"glibc","version_":"2.39-0ubuntu8","type":"deb","path":" "})");
     auto resizedPackageAfter = resizedPackageBefore;
     resizedPackageAfter["size"] = 13600768;
-    // Install times an older agent did not collect (dpkg) or kept as epoch seconds (Homebrew).
+    // An install time the older agent did not collect (dpkg, Homebrew, npm, pypi).
     const auto untimedPackageBefore = nlohmann::json::parse(
                                           R"({"architecture":"amd64","category":"utils","name":"tree","priority":"optional","size":104448,"source":"tree","version_":"2.1.1-2ubuntu3","type":"deb","path":" ","installed":" "})");
-    auto untimedPackageAfter = untimedPackageBefore;
-    untimedPackageAfter["installed"] = "2024-03-15T08:03:41.000Z";
-    const auto epochPackageBefore = nlohmann::json::parse(
-                                        R"({"architecture":"arm64","category":" ","name":"jq","priority":" ","size":1048576,"source":" ","version_":"1.7.1","type":"brew","path":"/opt/homebrew/Cellar/jq","installed":"1710489821"})");
-    auto epochPackageAfter = epochPackageBefore;
-    epochPackageAfter["installed"] = "2024-03-15T08:03:41.000Z";
-    // Reinstalled while the agent was down: its epoch seconds no longer match the date collected now.
-    const auto reinstalledPackageBefore = nlohmann::json::parse(
-                                              R"({"architecture":"arm64","category":" ","name":"wget","priority":" ","size":2097152,"source":" ","version_":"1.24.5","type":"brew","path":"/opt/homebrew/Cellar/wget","installed":"1710489821"})");
-    auto reinstalledPackageAfter = reinstalledPackageBefore;
-    reinstalledPackageAfter["installed"] = "2024-12-20T10:00:00.000Z";
+    // Its install time as collected from the upgrade on; switched only while no instance is running.
+    std::string treeInstalled {"2024-03-15T08:03:41.000Z"};
 
     // Only read from the scan thread, and only switched while no instance is running.
     bool upgraded{false};
@@ -6567,12 +6549,14 @@ TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChange
         callback(second);
         auto third = upgraded ? resizedPackageAfter : resizedPackageBefore;
         callback(third);
-        auto fourth = upgraded ? untimedPackageAfter : untimedPackageBefore;
+        auto fourth = untimedPackageBefore;
+
+        if (upgraded)
+        {
+            fourth["installed"] = treeInstalled;
+        }
+
         callback(fourth);
-        auto fifth = upgraded ? epochPackageAfter : epochPackageBefore;
-        callback(fifth);
-        auto sixth = upgraded ? reinstalledPackageAfter : reinstalledPackageBefore;
-        callback(sixth);
     }));
 
     EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(testing::Invoke(
@@ -6700,8 +6684,8 @@ TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChange
         execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(changedPackageBefore) + "' WHERE name = 'curl';");
         execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(resizedPackageBefore) + "' WHERE name = 'libc6';");
         execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(untimedPackageBefore) + "' WHERE name = 'tree';");
-        execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(epochPackageBefore) + "' WHERE name = 'jq';");
-        execSql(db, "UPDATE dbsync_packages SET checksum = '" + legacyRowChecksum(reinstalledPackageBefore) + "' WHERE name = 'wget';");
+        // A 5.0.x agent never collected every install time.
+        execSql(db, "DELETE FROM table_metadata WHERE table_name = 'packages_install_time_collected';");
         execSql(db, "UPDATE dbsync_groups SET checksum = 'checksum-computed-by-an-older-agent';");
         sqlite3_close(db);
     }
@@ -6711,8 +6695,8 @@ TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChange
 
     // Every row is refreshed in the state document, so it carries the checksum the agent now computes.
     const auto& packageDocs = stateful["wazuh-states-inventory-packages"];
-    ASSERT_EQ(packageDocs.size(), 12u);
-    const auto unchangedDoc {std::find_if(packageDocs.begin() + 6, packageDocs.end(), [](const nlohmann::json & doc)
+    ASSERT_EQ(packageDocs.size(), 8u);
+    const auto unchangedDoc {std::find_if(packageDocs.begin() + 4, packageDocs.end(), [](const nlohmann::json & doc)
     {
         return doc["package"]["name"] == "xserver-xorg";
     })};
@@ -6721,33 +6705,40 @@ TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChange
     ASSERT_EQ(stateful["wazuh-states-inventory-groups"].size(), 2u);
 
     // notifyOnFirstScan is disabled, so the first run reports nothing. After the restart only the
-    // real change is reported; the rows whose checksum alone differs are not.
+    // real change is reported; the rows whose checksum alone differs, and the newly collected install
+    // time, are not.
     EXPECT_TRUE(stateless["dbsync_groups"].empty());
     const auto& packageEvents = stateless["dbsync_packages"];
-    ASSERT_EQ(packageEvents.size(), 2u);
-    const auto eventFor {[&packageEvents](const std::string & name)
-    {
-        return std::find_if(packageEvents.begin(), packageEvents.end(), [&name](const nlohmann::json & event)
-        {
-            return event["data"]["package"]["name"] == name;
-        });
-    }};
-    const auto curlEvent {eventFor("curl")};
-    ASSERT_NE(curlEvent, packageEvents.end());
-    EXPECT_EQ((*curlEvent)["data"]["event"]["type"], "modified");
-    EXPECT_EQ((*curlEvent)["data"]["event"]["changed_fields"], R"(["package.priority"])"_json);
-    EXPECT_EQ((*curlEvent)["data"]["package"]["previous"]["priority"], "optional");
-    const auto wgetEvent {eventFor("wget")};
-    ASSERT_NE(wgetEvent, packageEvents.end());
-    EXPECT_EQ((*wgetEvent)["data"]["event"]["type"], "modified");
-    EXPECT_EQ((*wgetEvent)["data"]["event"]["changed_fields"], R"(["package.installed"])"_json);
+    ASSERT_EQ(packageEvents.size(), 1u);
+    EXPECT_EQ(packageEvents[0]["data"]["event"]["type"], "modified");
+    EXPECT_EQ(packageEvents[0]["data"]["package"]["name"], "curl");
+    EXPECT_EQ(packageEvents[0]["data"]["event"]["changed_fields"], R"(["package.priority"])"_json);
+    EXPECT_EQ(packageEvents[0]["data"]["package"]["previous"]["priority"], "optional");
 
     // The stored checksums are now the current ones, so a further scan finds nothing to refresh or report.
     runAgent();
-    EXPECT_EQ(stateful["wazuh-states-inventory-packages"].size(), 12u);
+    EXPECT_EQ(stateful["wazuh-states-inventory-packages"].size(), 8u);
     EXPECT_EQ(stateful["wazuh-states-inventory-groups"].size(), 2u);
-    EXPECT_EQ(stateless["dbsync_packages"].size(), 2u);
+    EXPECT_EQ(stateless["dbsync_packages"].size(), 1u);
     EXPECT_TRUE(stateless["dbsync_groups"].empty());
+
+    // From then on the install time is tracked like any column: lost in one scan and found again in
+    // the next, both moves are reported.
+    treeInstalled = " ";
+    runAgent();
+    treeInstalled = "2024-03-15T08:03:41.000Z";
+    runAgent();
+    EXPECT_EQ(stateful["wazuh-states-inventory-packages"].size(), 10u);
+    ASSERT_EQ(packageEvents.size(), 3u);
+
+    for (std::size_t index = 1; index < packageEvents.size(); ++index)
+    {
+        EXPECT_EQ(packageEvents[index]["data"]["package"]["name"], "tree");
+        EXPECT_EQ(packageEvents[index]["data"]["event"]["changed_fields"], R"(["package.installed"])"_json);
+    }
+
+    EXPECT_TRUE(packageEvents[1]["data"]["package"]["installed"].is_null());
+    EXPECT_EQ(packageEvents[2]["data"]["package"]["installed"], "2024-03-15T08:03:41.000Z");
 }
 
 // Windows reports interface_mtu as 4294967295 (UINT32_MAX) when the MTU is not available;
