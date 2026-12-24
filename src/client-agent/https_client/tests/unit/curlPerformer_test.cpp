@@ -24,6 +24,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -395,6 +396,22 @@ TEST(CurlPerformerTest, AReplyOverTheCapIsReportedAsSuch)
 
     auto performer = makePerformer(makeConfig(HC_VERIFY_NONE), std::move(mock));
     EXPECT_TRUE(performer.perform(spec).sizeLimitExceeded);
+}
+
+TEST(CurlPerformerTest, AFailedWriteToTheResponseFileIsReportedWithItsReason)
+{
+    auto mock = std::make_unique<NiceMock<MockCurlHandle>>();
+    auto* handle = mock.get();
+    allowOtherOptions(*handle);
+
+    HttpRequestSpec spec;
+    spec.target = "/download";
+
+    EXPECT_CALL(*handle, perform()).WillOnce(Return(TransportStatus::OtherError));
+    EXPECT_CALL(*handle, fileWriteError()).WillOnce(Return(ENOSPC));
+
+    auto performer = makePerformer(makeConfig(HC_VERIFY_NONE), std::move(mock));
+    EXPECT_EQ(ENOSPC, performer.perform(spec).fileWriteError);
 }
 
 // curl sends an offer for any coding, then fails every reply in one it can't decode: a libcurl built

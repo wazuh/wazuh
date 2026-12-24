@@ -1109,15 +1109,21 @@ static void bridge_on_manager_config_hash(const char *config_hash, void *user_da
 }
 
 /* The module has already logged the attempt at debug level; this is what tells
- * the administrator which limit stopped it. */
-static void bridge_on_config_download_failed(const char *config_hash, int failure, void *user_data)
+ * the administrator what stopped it. */
+static void bridge_on_config_download_failed(const char *config_hash, int failure, const char *detail,
+                                             void *user_data)
 {
     (void)user_data;
 
-    const shared_config_problem_t problem =
-        failure == HC_CONFIG_DOWNLOAD_TOO_LARGE ? SHARED_CONFIG_TOO_LARGE : SHARED_CONFIG_TIMED_OUT;
+    shared_config_problem_t problem = SHARED_CONFIG_TIMED_OUT;
 
-    shared_config_warning_raise(problem, config_hash, w_get_monotonic_time());
+    if (failure == HC_CONFIG_DOWNLOAD_TOO_LARGE) {
+        problem = SHARED_CONFIG_TOO_LARGE;
+    } else if (failure == HC_CONFIG_DOWNLOAD_NOT_WRITTEN) {
+        problem = SHARED_CONFIG_NOT_WRITTEN;
+    }
+
+    shared_config_warning_raise(problem, config_hash, detail, w_get_monotonic_time());
 }
 
 /* Notify-driven groups refresh: a group-only change never re-triggers a Startup
@@ -1440,7 +1446,7 @@ static void bridge_on_config_downloaded(const char *config_hash, const char *fil
         /* Invalid remote configuration: verifyRemoteConf() already reported it
          * to the manager (AG_IN_RCON). */
         bridge_shared_restore(handle, config_hash);
-        shared_config_warning_raise(SHARED_CONFIG_INVALID, config_hash, w_get_monotonic_time());
+        shared_config_warning_raise(SHARED_CONFIG_INVALID, config_hash, NULL, w_get_monotonic_time());
         return;
     }
 

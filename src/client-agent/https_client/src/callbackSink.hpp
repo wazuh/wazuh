@@ -39,7 +39,8 @@ class ICallbackSink
                                         std::shared_ptr<SpoolFile> file) = 0;
         /// The configuration was too large or took too long to download. Fired on every such attempt.
         virtual void onConfigDownloadFailed(const std::string& configHash,
-                                            hc_config_download_failure_t failure) = 0;
+                                            hc_config_download_failure_t failure,
+                                            const std::string& detail) = 0;
         /// A remote_upgrade task's WPK was downloaded and sha1-verified; taskId's durable
         /// record already happened before this is ever called (an ordering guarantee). file
         /// lives while the callback chain holds the shared_ptr, same convention as

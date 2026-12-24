@@ -41,9 +41,11 @@ struct FileSink
     std::FILE* file {nullptr};
     uint64_t written {0};
     uint64_t max {0}; // 0 = unlimited.
+    int writeError {0}; ///< errno of the write that failed, 0 if none did.
 };
 
-/// Writes to the FileSink, or returns 0 when the piece would take it past its max.
+/// Writes to the FileSink, or returns 0 when the piece would take it past its max. A short write
+/// (a full disk) is kept in writeError, because curl reports it like any other aborted transfer.
 size_t writeToFileSink(char* data, size_t size, size_t nmemb, void* userData);
 
 #endif // _HC_RESPONSE_SINKS_HPP

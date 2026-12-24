@@ -69,9 +69,10 @@ namespace
         recordTag(std::string {"failed:"} + taskId, static_cast<Record*>(userData));
     }
 
-    void recordConfigDownloadFailed(const char* configHash, int failure, void* userData)
+    void recordConfigDownloadFailed(const char* configHash, int failure, const char* detail, void* userData)
     {
-        recordTag(std::string {"config:"} + configHash + ":" + std::to_string(failure), static_cast<Record*>(userData));
+        recordTag(std::string {"config:"} + configHash + ":" + std::to_string(failure) + ":" + detail,
+                  static_cast<Record*>(userData));
     }
 
     void recordReenroll(void* userData)
@@ -184,7 +185,7 @@ TEST(CallbackDispatcherTest, NullCallbacksAreSafe)
     dispatcher.start();
     dispatcher.onTask("x", "ar", "{}");
     dispatcher.onTaskFailed("x", "remote_upgrade", "reason");
-    dispatcher.onConfigDownloadFailed("hash", HC_CONFIG_DOWNLOAD_TOO_LARGE);
+    dispatcher.onConfigDownloadFailed("hash", HC_CONFIG_DOWNLOAD_TOO_LARGE, "");
     dispatcher.onStateChange(HC_STATE_STARTING);
     dispatcher.onSyncResponse("s", 0, "{}");
     dispatcher.onStartupResult(true, "{}");
@@ -200,7 +201,7 @@ TEST(CallbackDispatcherTest, EveryCallbackKindIsForwarded)
     dispatcher.onStartupResult(true, R"({"limits":{}})");
     dispatcher.onTask("t1", "active_response", "{}");
     dispatcher.onTaskFailed("t2", "remote_upgrade", "wpk sha1 mismatch");
-    dispatcher.onConfigDownloadFailed("hash", HC_CONFIG_DOWNLOAD_TIMED_OUT);
+    dispatcher.onConfigDownloadFailed("hash", HC_CONFIG_DOWNLOAD_NOT_WRITTEN, "reason");
     dispatcher.onReenrollRequired();
     dispatcher.onSyncResponse("sess-1", 0, R"({"ok":true})");
     dispatcher.onStateChange(HC_STATE_REGISTERED);
@@ -216,7 +217,7 @@ TEST(CallbackDispatcherTest, EveryCallbackKindIsForwarded)
               std::find(record.order.begin(), record.order.end(), "failed:t2"));
     EXPECT_NE(record.order.end(),
               std::find(record.order.begin(), record.order.end(),
-                        "config:hash:" + std::to_string(HC_CONFIG_DOWNLOAD_TIMED_OUT)));
+                        "config:hash:" + std::to_string(HC_CONFIG_DOWNLOAD_NOT_WRITTEN) + ":reason"));
     EXPECT_NE(record.order.end(),
               std::find(record.order.begin(), record.order.end(), "reenroll"));
     EXPECT_NE(record.order.end(),

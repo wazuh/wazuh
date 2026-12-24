@@ -171,6 +171,9 @@ class ICurlHandle
         /// Whether the last perform() stopped at the response cap (CURLE_FILESIZE_EXCEEDED).
         virtual bool sizeLimitExceeded() = 0;
 
+        /// errno of the write to the response file that stopped the last perform(), 0 if none did.
+        virtual int fileWriteError() = 0;
+
         /// Whether the libcurl behind this handle was built to decode `coding` ("zstd", "br", "gzip"
         /// or "deflate"). curl sends an Accept-Encoding offer for any coding, then fails every
         /// reply in one it can't decode.

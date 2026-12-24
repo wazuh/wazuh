@@ -29,6 +29,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cerrno>
+#include <system_error>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -294,6 +296,20 @@ TEST_F(ConfigDownloadLogTest, AnOversizedDownloadIsNotRetriedAndSaysSo)
 
     EXPECT_TRUE(m_waiter.requestedDelays().empty()); // No wait: no second attempt.
     EXPECT_FALSE(loggedAt(DEBUG_LEVEL, "stopped at 1073741824 bytes").empty());
+}
+
+TEST_F(ConfigDownloadLogTest, ADownloadThatCannotBeWrittenIsNotRetriedAndNamesTheFile)
+{
+    auto full = failedAttempt(TransportStatus::OtherError, "(23) Failure writing output to destination", false);
+    full.fileWriteError = ENOSPC;
+    answer(full);
+
+    const auto download = m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter);
+
+    EXPECT_EQ(ConfigDownloadFailure::NotWritten, download.failure);
+    EXPECT_EQ(0u, download.detail.find(::testing::TempDir())) << download.detail;
+    EXPECT_NE(std::string::npos, download.detail.find(std::generic_category().message(ENOSPC))) << download.detail;
+    EXPECT_TRUE(m_waiter.requestedDelays().empty());
 }
 
 // An error page over the cap says nothing about the size of the configuration.

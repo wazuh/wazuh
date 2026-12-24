@@ -147,7 +147,7 @@ class ControlStream final
         void maybeDownloadConfig(const std::string& managerHash, const std::string& resourceId,
                                  Waiter& waiter);
         /// Report a failure an administrator can act on, and wait before that hash is tried again.
-        void handleFailedConfigDownload(const std::string& hash, ConfigDownloadFailure failure);
+        void handleFailedConfigDownload(const std::string& hash, const ConfigDownload& download);
         void maybeReportAgentGroups(const std::string& csv);
         /// Rule 3 of #39321 applied to one notify: arms a refresh when the advertised
         /// publication is one this agent should adopt. std::nullopt means the field was absent.

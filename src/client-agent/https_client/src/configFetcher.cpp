@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <system_error>
 
 namespace
 {
@@ -34,7 +35,18 @@ namespace
             return ConfigDownloadFailure::Other;
         }
 
+        if (result.response.fileWriteError != 0)
+        {
+            return ConfigDownloadFailure::NotWritten;
+        }
+
         return result.response.sizeLimitExceeded ? ConfigDownloadFailure::TooLarge : ConfigDownloadFailure::TimedOut;
+    }
+
+    std::string writeErrorDetail(const std::string& path, int error)
+    {
+        return error == 0 ? std::string {} :
+               path + ": " + std::generic_category().message(error);
     }
 } // namespace
 
@@ -59,7 +71,7 @@ ConfigDownload ConfigFetcher::fetch(const std::string& expectedHash, const std::
     if (!spool)
     {
         LOGFN_WARN(m_logFn, "Config download skipped: no spool file available.");
-        return {nullptr, ConfigDownloadFailure::Other};
+        return {nullptr, ConfigDownloadFailure::Other, {}};
     }
 
     const std::string body =
@@ -89,7 +101,7 @@ ConfigDownload ConfigFetcher::fetch(const std::string& expectedHash, const std::
     if (result.outcome != OutcomeClass::Ok)
     {
         logFailedDownload(resourceId, result);
-        return {nullptr, failureOf(result)};
+        return {nullptr, failureOf(result), writeErrorDetail(spool->path(), result.response.fileWriteError)};
     }
 
     m_undecodableLimiter.reset(); // A later decoding failure is a new incident, reported at once.
@@ -103,10 +115,10 @@ ConfigDownload ConfigFetcher::fetch(const std::string& expectedHash, const std::
         LOGFN_WARN(m_logFn, "Downloaded config hash %s does not match the advertised %s; "
                    "discarding it.", actualHash ? actualHash->c_str() : "(unreadable)",
                    expectedHash.c_str());
-        return {nullptr, ConfigDownloadFailure::Other}; // RAII deletes the file.
+        return {nullptr, ConfigDownloadFailure::Other, {}}; // RAII deletes the file.
     }
 
-    return {spool, ConfigDownloadFailure::None};
+    return {spool, ConfigDownloadFailure::None, {}};
 }
 
 void ConfigFetcher::logFailedDownload(const std::string& resourceId, const RetrySender::Result& result)

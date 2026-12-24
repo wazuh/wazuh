@@ -419,6 +419,7 @@ namespace
                 m_caFileLoadFailed = false;
                 m_contentDecodingFailed = false;
                 m_sizeLimitExceeded = false;
+                m_fileSink.writeError = 0;
 
                 // Installed unconditionally, not just when trustSelfSignedRoot() is called
                 // (verify_mode=system's applyTrustAnchors() never calls it): the diagnostics
@@ -598,6 +599,11 @@ namespace
             bool sizeLimitExceeded() override
             {
                 return m_sizeLimitExceeded;
+            }
+
+            int fileWriteError() override
+            {
+                return m_fileSink.writeError;
             }
 
             bool decodes(const std::string& coding) override

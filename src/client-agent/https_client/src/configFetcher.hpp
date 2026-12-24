@@ -30,6 +30,7 @@ enum class ConfigDownloadFailure
 {
     None,
     TooLarge, ///< Over agent.https_config_max_download_bytes.
+    NotWritten, ///< The temporary file could not be written, on a full disk for example.
     TimedOut, ///< The manager took the request, but agent.https_stateful_timeout ran out.
     Other     ///< The next notify downloads it again.
 };
@@ -38,6 +39,7 @@ struct ConfigDownload
 {
     std::shared_ptr<SpoolFile> file; ///< Null on any failure.
     ConfigDownloadFailure failure {ConfigDownloadFailure::None};
+    std::string detail; ///< For NotWritten: the file and the reason.
 };
 
 /**
