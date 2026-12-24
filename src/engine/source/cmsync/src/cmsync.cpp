@@ -734,11 +734,27 @@ bool CMSync::synchronize()
 
                     if (auto err = routerPtr->deleteEntry(nsState.getRouteName()); base::isError(err))
                     {
-                        LOG_WARNING("[{}] Failed to delete route '{}' for space '{}': {}",
-                                    LOG_MODULE_NAME,
-                                    nsState.getRouteName(),
-                                    nsState.getOriginSpace(),
-                                    err->message);
+                        if (isShutdownRequested())
+                        {
+                            LOG_INFO("[{}] Synchronization aborted for space '{}' by the shutdown: Failed to delete "
+                                     "route '{}': {}",
+                                     LOG_MODULE_NAME,
+                                     nsState.getOriginSpace(),
+                                     nsState.getRouteName(),
+                                     err->message);
+                        }
+                        else
+                        {
+                            LOG_WARNING("[{}] Failed to delete route '{}' for space '{}': {}",
+                                        LOG_MODULE_NAME,
+                                        nsState.getRouteName(),
+                                        nsState.getOriginSpace(),
+                                        err->message);
+                        }
+                        // The route still serves the namespace: keep both, the next cycle retries the removal
+                        nsState.setSyncStatus(base::SyncStatus::FAILED);
+                        updateSpacesStatusSnapshot();
+                        continue;
                     }
                     try
                     {

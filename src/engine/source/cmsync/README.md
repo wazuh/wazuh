@@ -76,7 +76,7 @@ The `synchronize()` method iterates through all tracked spaces and handles four 
 
 | Case | Remote State | Local Route | Action |
 |---|---|---|---|
-| **1** | Policy **disabled**, or with no integrations or no root decoder | Route exists | Delete route and namespace, set dummy ID (no route: nothing to do) |
+| **1** | Policy **disabled**, or with no integrations or no root decoder | Route exists | Delete route, then namespace, set dummy ID (no route: nothing to do). If the route removal fails, the namespace and the stored ID are kept, the space is `FAILED` and the next cycle retries |
 | **2** | Policy enabled, hash **unchanged** | Route enabled | Skip (no-op) |
 | **3** | Policy enabled | No route exists | Download → enrich → create route |
 | **4** | Policy enabled, hash **changed** (or route not enabled) | Route exists | Download → enrich → hot-swap → delete old NS |
@@ -143,7 +143,8 @@ A cycle that fails on the indexer (for example the 3 attempts of the space check
 - `synchronize()` checks the flag at the start of each space iteration, before reading the policy hash, and before the download, and returns `false` when it is set.
 - `executeWithRetry` throws (`… aborted before attempt N`) when the flag is set.
 - An exception during `getPolicy()` (for example after `WIndexerConnector::requestShutdown()`) is raised before anything is imported; the per-space handler marks the space `FAILED` and the next iteration's flag check ends the loop.
-- Once the flag is set, a space whose synchronization fails — the per-space handler, or the route hot swap after its rollback — is logged at `INFO` as `Synchronization aborted for space '<space>' by the shutdown: <error>`, and is still marked `FAILED`. The engine stops `CMSync` before the router and the indexer connector, so a failure their shutdown causes (`Orchestrator has been shutdown`, `Hot swap aborted: orchestrator shutting down`, an aborted indexer query) is always seen after the flag (`isShutdownRequested()`). The policy is deliberate: any failure after the shutdown request is reported as an abort, so a genuine runtime failure that coincides with the shutdown is logged at `INFO` too (the engine is stopping and the space is `FAILED` either way). Without a shutdown the same failures keep their `WARNING` (`Failed to synchronize namespace for space …`) and `ERROR` (`Failed to sync namespace in route for space …`).
+- Once the flag is set, a space whose synchronization fails — the per-space handler, the route step (hot swap or route creation) after its rollback, or the route removal of a disabled policy — is logged at `INFO` as `Synchronization aborted for space '<space>' by the shutdown: <error>`, and is still marked `FAILED`. The engine stops `CMSync` before the router and the indexer connector, so a failure their shutdown causes (`Orchestrator has been shutdown`, `Hot swap aborted: orchestrator shutting down`, an aborted indexer query) is always seen after the flag (`isShutdownRequested()`). The policy is deliberate: any failure after the shutdown request is reported as an abort, so a genuine runtime failure that coincides with the shutdown is logged at `INFO` too (the engine is stopping and the space is `FAILED` either way). Without a shutdown the same failures keep their `WARNING` (`Failed to synchronize namespace for space …`, `Failed to delete route …`) and `ERROR` (`Failed to sync namespace in route for space …`).
+- A cycle that is past its last flag check still reaches the router after it has shut down. The router refuses every route mutation from then on (`Orchestrator has been shutdown`), so the cycle commits nothing: a refused hot swap or route creation rolls back the downloaded namespace and keeps the previous one and the stored state; a refused route removal keeps the namespace of the route. The stored route table and the stored sync state therefore still name a namespace that exists at the next start.
 - The module is registered in the exit handler in `main.cpp`; on SIGINT/SIGTERM, `requestShutdown()` is called and the sync cycle aborts within one batch round-trip.
 - The `RouteStatusReporter` of the `cm-sync-task` is stopped just before it (and so before the orchestrator, whose `getEntries()` returns no routes once shut down): from the return of its `requestShutdown()` on, the task logs neither `No active routes available` nor `Event processing is now active`, also for a report already querying the router.
 
@@ -177,7 +178,7 @@ cmsync/
     │   ├── cmsync_test.cpp          # Unit tests
     │   └── routeStatusReporter_test.cpp  # RouteStatusReporter unit tests
     └── src/component/
-        └── cmsync_test.cpp          # Component tests (currently disabled)
+        └── cmsync_test.cpp          # Component test with the real router
 ```
 
 ## Public Interface
@@ -317,14 +318,13 @@ return true if any space has no route and is not disabled by policy
 | `cmsync_cmsync` | STATIC | `cmsync::cmsync` | `base`, `cmsync::icmsync`, `cmcrud::icmcrud`, `store::istore`, `router::irouter`, `wIndexerConnector::iwIndexerConnector` |
 | `cmsync_mocks` | INTERFACE | `cmsync::mocks` | `GTest::gmock`, `cmsync::icmsync` |
 | `cmsync_utest` | Executable | — | `GTest::gtest_main`, `GTest::gmock`, `cmsync::cmsync`, `router::mocks`, `store::mocks`, `wIndexerConnector::mocks`, `cmcrud::mocks` |
-
-Component tests (`cmsync_ctest`) are defined but currently commented out in the CMakeLists.
+| `cmsync_ctest` | Executable | — | `GTest::gmock_main`, `base`, `cmsync::cmsync`, `router::router`, `builder::mocks`, `bk::mocks`, `fastqueue::mocks`, `fastmetrics::mocks`, `rawevtindexer::mocks`, `wIndexerConnector::mocks`, `cmcrud::mocks` |
 
 ## Testing
 
 - **Unit tests** (`test/src/unit/cmsync_test.cpp`) — test the full lifecycle with all four dependencies mocked (strict mocks): constructor initialisation (first-setup vs. restore), state serialisation to/from store, the `synchronize()` flow for each of the four cases, `requestShutdown()` abort behaviour (before loop, mid-loop, before download, hot-swap failure rollback, a route lookup or route hot swap failing because of the shutdown → `INFO` abort line, the same failures at runtime → `WARNING`/`ERROR`), the early-retry return value and `earlyRetryInterval()`, and the status snapshot.
 - **Unit tests** (`test/src/unit/routeStatusReporter_test.cpp`) — `RouteStatusReporter` against the real log lines and their level (`captureLogs()` and `countAtLevel()` of `test/src/unit/captureLogs.hpp`, shared with `cmsync_test.cpp`; the stream alone does not tell INFO from DEBUG or WARNING from ERROR): the first-start INFO vs restart WARNING, transitions only, silence after `requestShutdown()`, a report parked in the router query while `requestShutdown()` returns (thread coordination through promises, no sleeps), and callback exceptions.
-- **Component tests** (`test/src/component/cmsync_test.cpp`) — exist in the tree but are currently disabled in the build.
+- **Component test** (`test/src/component/cmsync_test.cpp`, target `cmsync_ctest`) — the real `CMSync` and the real `router::Orchestrator` over one in-memory store, with the indexer, the crud service, the builder and the controllers mocked. A synchronization is cut by the shutdown while it downloads a namespace; both objects are then rebuilt from the same store with the indexer unreachable. It checks that the cut cycle commits nothing, that the route comes back enabled on its previous namespace (the builder refuses a deleted namespace) and that an event reaches that namespace's controller exactly once. The only wait is on that delivery, bounded by a timeout that just stops a hung run.
 - **Mock** (`test/mocks/cmsync/mockCMSync.hpp`) — provides `MockCMSync` for downstream consumers that mock the `ICMSync` interface (`api/status` tests).
 
 ## Consumers
