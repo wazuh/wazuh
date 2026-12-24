@@ -39,6 +39,7 @@ constexpr auto ELEMENTS_PER_BULK {25000};
 constexpr auto MINIMAL_ELEMENTS_PER_BULK {5};
 
 constexpr auto HTTP_BAD_REQUEST {400};
+constexpr auto HTTP_FORBIDDEN {403};
 constexpr auto HTTP_NOT_FOUND {404};
 constexpr auto HTTP_CONTENT_LENGTH {413};
 constexpr auto HTTP_VERSION_CONFLICT {409};
@@ -71,6 +72,13 @@ static_assert(DEFAULT_REQUEST_TIMEOUT_SECONDS > 0, "A limit of 0 is no limit");
 constexpr auto TIMEOUT_ERROR {"Timeout was reached"};
 // Minimum time between two warnings of an initialization that has not completed.
 constexpr auto INIT_WARNING_INTERVAL {std::chrono::minutes(10)};
+// A manager that migrates an index deletes it three requests after it asks for the backup, with the limit of a step.
+constexpr auto BACKUP_SWAP_TIME {std::chrono::minutes(10)};
+// Enough for the reindex of a big index from its backup.
+constexpr auto BACKUP_COPY_TIME {std::chrono::hours(24)};
+// Documents per batch of a reindex. Its answer has a header per batch, and the HTTP client refuses more than 300 KB of
+// headers.
+constexpr auto REINDEX_BATCH_SIZE {5000};
 
 // Single thread because the events needs to be processed in order.
 constexpr auto DATABASE_WORKERS = 1;
@@ -823,7 +831,7 @@ std::string IndexerConnector::hashMappings(const std::string& mappings)
 }
 
 void IndexerConnector::validateMappings(const nlohmann::json& templateData,
-                                        const std::shared_ptr<ServerSelector>& selector,
+                                        const std::string& server,
                                         const SecureCommunication& secureCommunication)
 {
     if (templateData.contains("template") && templateData["template"].contains("mappings"))
@@ -831,76 +839,123 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
         // Get template mappings.
         auto& templateMappings = templateData["template"]["mappings"];
 
-        const auto onErrorAfter = [](const long limitMs)
+        const auto onError = [this](const std::string& error, const long statusCode, const std::string& responseBody)
         {
-            return [limitMs](const std::string& error, const long statusCode, const std::string& responseBody)
-            {
-                throw std::runtime_error(reportError(error,
-                                                     statusCode,
-                                                     responseBody,
-                                                     limitMs,
-                                                     "It is tried again later, unless the index is already deleted. "));
-            };
+            throw std::runtime_error(reportError(error,
+                                                 statusCode,
+                                                 responseBody,
+                                                 m_stepTimeoutMs,
+                                                 "It is tried again later, unless the index is already deleted. "));
         };
-        const auto onError = onErrorAfter(m_stepTimeoutMs);
-        const auto onLookupError = onErrorAfter(m_requestTimeoutMs);
 
         const auto onSuccess = [](const std::string&)
         {
             // Not used
         };
 
-        // Get current mappings.
-        nlohmann::json currentMappings;
-        HTTPRequest::instance().get(
-            RequestParameters {.url = HttpURL(selector->getNext() + "/" + m_indexName + "/_mapping"),
-                               .secureCommunication = secureCommunication},
-            PostRequestParameters {.onSuccess = [&currentMappings](const std::string& response)
-                                   { currentMappings = nlohmann::json::parse(response, nullptr, false); },
-                                   .onError = onLookupError},
-            ConfigurationParameters {.timeout = m_requestTimeoutMs});
+        // Whether the indexer refused a request. After any other failure it may have been applied, or be accepted
+        // later.
+        const auto isRefusal = [](const long statusCode)
+        {
+            return statusCode == HTTP_BAD_REQUEST || statusCode == HTTP_FORBIDDEN;
+        };
+        const auto describe =
+            [](const std::string& error, const long statusCode, const std::string& body, const long waitedMs)
+        {
+            return error == TIMEOUT_ERROR
+                       ? explainError(error, waitedMs)
+                       : error + ", status code: " + std::to_string(statusCode) + ", response body: " + body;
+        };
+        // The answer to a request that changes nothing, or null if what it asks for may not exist and does not. Unless
+        // the indexer refuses it, another manager may be migrating the index: the attempt is repeated instead of using
+        // the fallback.
+        const auto lookUp = [&](const std::string& url, const bool optional = false)
+        {
+            nlohmann::json answer;
+            HTTPRequest::instance().get(
+                RequestParameters {.url = HttpURL(url), .secureCommunication = secureCommunication},
+                PostRequestParameters {.onSuccess = [&answer](const std::string& response)
+                                       { answer = nlohmann::json::parse(response, nullptr, false); },
+                                       .onError =
+                                           [&](const std::string& error, const long statusCode, const std::string& body)
+                                       {
+                                           if (statusCode == HTTP_NOT_FOUND && optional)
+                                           {
+                                               return;
+                                           }
+                                           if (isRefusal(statusCode))
+                                           {
+                                               onError(error, statusCode, body);
+                                           }
+                                           throw PostponedElementException(
+                                               describe(error, statusCode, body, m_requestTimeoutMs));
+                                       }},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            return answer;
+        };
 
-        if (currentMappings.is_discarded())
+        const auto indexUrl = server + "/" + m_indexName;
+        // The backup is looked up by its own name, which only needs access to that index.
+        const auto backupUrl = indexUrl + "-backup";
+
+        // Get current mappings.
+        auto currentMappings = lookUp(indexUrl + "/_mapping", true);
+        if (currentMappings.is_discarded() || currentMappings.is_null())
         {
             throw std::runtime_error("Couldn't retrieve current mappings.");
         }
 
-        // The backup is looked up by its own name, which only needs access to that index.
-        const auto backupIndexUrl = [&]()
+        const auto backupAge = [&]()
         {
-            return selector->getNext() + "/" + m_indexName + "-backup";
-        };
-        const auto backupExists = [&]()
-        {
-            auto exists = true;
-            const auto onBackupError =
-                [&exists, &onLookupError](const std::string& error, const long statusCode, const std::string& body)
+            std::optional<std::chrono::milliseconds> age;
+            const auto settings = lookUp(backupUrl + "/_settings?filter_path=*.settings.index.creation_date", true);
+            if (!settings.is_null())
             {
-                if (statusCode != HTTP_NOT_FOUND)
-                {
-                    onLookupError(error, statusCode, body);
-                }
-                exists = false;
-            };
-            HTTPRequest::instance().get(
-                RequestParameters {.url = HttpURL(backupIndexUrl() + "/_settings?filter_path=*.settings.index.uuid"),
-                                   .secureCommunication = secureCommunication},
-                PostRequestParameters {.onSuccess = onSuccess, .onError = onBackupError},
-                ConfigurationParameters {.timeout = m_requestTimeoutMs});
-            return exists;
+                // By the clock of the indexer, which dated the backup.
+                const auto now = lookUp(server + "/_cat/health?h=epoch&format=json");
+                const auto& index = settings.at(m_indexName + "-backup").at("settings").at("index");
+                age = std::chrono::seconds(std::stoll(now.at(0).at("epoch").get<std::string>())) -
+                      std::chrono::milliseconds(std::stoll(index.at("creation_date").get<std::string>()));
+            }
+            return age;
+        };
+        // For the requests whose failure does not stop a migration.
+        const auto onOptionalError = [](const std::string& error, const long statusCode, const std::string& body)
+        {
+            logDebug2(IC_NAME, "%s, status code: %ld, response body: %s.", error.c_str(), statusCode, body.c_str());
+        };
+        // The indexer refuses to delete a backup while it is read-only, which is as long as its manager needs it.
+        const auto deleteBackup = [&]()
+        {
+            auto deleted {true};
+            HTTPRequest::instance().put(RequestParameters {.url = HttpURL(backupUrl + "/_settings"),
+                                                           .data = R"({"index":{"blocks":{"read_only":false}}})",
+                                                           .secureCommunication = secureCommunication},
+                                        PostRequestParameters {.onSuccess = onSuccess, .onError = onOptionalError},
+                                        ConfigurationParameters {.timeout = m_stepTimeoutMs});
+            HTTPRequest::instance().delete_(
+                RequestParameters {.url = HttpURL(backupUrl), .secureCommunication = secureCommunication},
+                PostRequestParameters {.onSuccess = onSuccess,
+                                       .onError =
+                                           [&](const std::string& error, const long statusCode, const std::string& body)
+                                       {
+                                           // Another manager may have just deleted it.
+                                           deleted = statusCode == HTTP_NOT_FOUND;
+                                           if (!deleted)
+                                           {
+                                               logWarn(IC_NAME,
+                                                       "Unable to delete the backup index '%s-backup': %s.",
+                                                       m_indexName.c_str(),
+                                                       describe(error, statusCode, body, m_stepTimeoutMs).c_str());
+                                           }
+                                       }},
+                ConfigurationParameters {.timeout = m_stepTimeoutMs});
+            return deleted;
         };
         const auto documentCount = [&](const std::string& indexName)
         {
-            nlohmann::json countResponse;
-            HTTPRequest::instance().get(
-                RequestParameters {.url = HttpURL(selector->getNext() + "/" + indexName + "/_count?filter_path=count"),
-                                   .secureCommunication = secureCommunication},
-                PostRequestParameters {.onSuccess = [&countResponse](const std::string& response)
-                                       { countResponse = nlohmann::json::parse(response, nullptr, false); },
-                                       .onError = onLookupError},
-                ConfigurationParameters {.timeout = m_requestTimeoutMs});
-
-            if (countResponse.is_discarded() || !countResponse.contains("count"))
+            const auto countResponse = lookUp(server + "/" + indexName + "/_count?filter_path=count");
+            if (!countResponse.contains("count"))
             {
                 throw std::runtime_error("Couldn't retrieve the document count of '" + indexName + "'.");
             }
@@ -924,7 +979,8 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
             // finished, so the backup is deleted only when it holds no more documents than the index.
             const auto removeOrphanBackup = [&]()
             {
-                if (!backupExists())
+                const auto age = backupAge();
+                if (!age)
                 {
                     return;
                 }
@@ -943,11 +999,14 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                     return;
                 }
 
+                // The reindex of a recent one may be running.
+                if (*age < BACKUP_COPY_TIME)
+                {
+                    return;
+                }
+
                 logInfo(IC_NAME, "Deleting orphan backup index '%s-backup'.", m_indexName.c_str());
-                HTTPRequest::instance().delete_(
-                    RequestParameters {.url = HttpURL(backupIndexUrl()), .secureCommunication = secureCommunication},
-                    PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                    ConfigurationParameters {.timeout = m_stepTimeoutMs});
+                deleteBackup();
             };
 
             // The cleanup is optional: a failure in it is not a failure of the mappings validation.
@@ -967,73 +1026,133 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                       hashCurrentMappings.c_str(),
                       hashTemplateMappings.c_str());
 
-            // Block write operations to the index.
-            logDebug2(IC_NAME, "Blocking write operations to index '%s'.", m_indexName.c_str());
-            HTTPRequest::instance().put(
-                RequestParametersJson {.url = HttpURL(selector->getNext() + "/" + m_indexName + "/_block/write"),
-                                       .secureCommunication = secureCommunication},
-                PostRequestParameters {.onSuccess = [this](const std::string& response) { m_blockedIndex = true; },
-                                       .onError = onBlockError},
-                ConfigurationParameters {.timeout = m_stepTimeoutMs});
-
             // Get settings of the index.
-            nlohmann::json currentSettings;
-            HTTPRequest::instance().get(
-                RequestParameters {.url = HttpURL(selector->getNext() + "/" + m_indexName + "/_settings"),
-                                   .secureCommunication = secureCommunication},
-                PostRequestParameters {.onSuccess = [&currentSettings](const std::string& response)
-                                       { currentSettings = nlohmann::json::parse(response, nullptr, false); },
-                                       .onError = onLookupError},
-                ConfigurationParameters {.timeout = m_requestTimeoutMs});
-
+            auto currentSettings = lookUp(indexUrl + "/_settings");
             if (currentSettings.is_discarded())
             {
                 throw std::runtime_error("Invalid current settings retrieved.");
             }
 
-            // Prepare clone settings.
+            // A manager that stopped may have left it blocked: the rollback of a failure removes that block too.
+            m_blockedIndex = m_blockedIndex || currentSettings[m_indexName]["settings"]["index"].value(
+                                                   "/blocks/write"_json_pointer, "") == "true";
+
+            // Only one manager of the cluster migrates the index. The others wait for it, and one of them does it if
+            // the first one does not finish.
+            const auto age = backupAge();
+            if (age && *age < BACKUP_SWAP_TIME)
+            {
+                throw PostponedElementException("Another manager may be migrating the index");
+            }
+            if (age && *age < BACKUP_COPY_TIME && documentCount(m_indexName + "-backup") > documentCount(m_indexName))
+            {
+                throw std::runtime_error(
+                    "The backup index has more documents than the index, so its reindex may be running");
+            }
+            if (age)
+            {
+                logDebug2(IC_NAME, "Deleting previous backup index '%s-backup'.", m_indexName.c_str());
+                if (!deleteBackup())
+                {
+                    throw std::runtime_error("The previous backup index is still there");
+                }
+            }
+
+            // Block write operations to the index.
+            logDebug2(IC_NAME, "Blocking write operations to index '%s'.", m_indexName.c_str());
+            HTTPRequest::instance().put(
+                RequestParametersJson {.url = HttpURL(indexUrl + "/_block/write"),
+                                       .secureCommunication = secureCommunication},
+                PostRequestParameters {.onSuccess = [this](const std::string& response) { m_blockedIndex = true; },
+                                       .onError = onBlockError},
+                ConfigurationParameters {.timeout = m_stepTimeoutMs});
+
+            // Prepare clone settings. The backup is hidden, so that a search on the pattern of the index does not find
+            // it.
             std::string cloneSettings =
                 R"({"settings":{"index":{"number_of_shards":)" +
                 currentSettings[m_indexName]["settings"]["index"]["number_of_shards"].get_ref<const std::string&>() +
                 R"(,"number_of_replicas":)" +
                 currentSettings[m_indexName]["settings"]["index"]["number_of_replicas"].get_ref<const std::string&>() +
-                R"(}}})";
-
-            // Remove any previous backup if exists.
-            if (backupExists())
-            {
-                logDebug2(IC_NAME, "Deleting previous backup index '%s-backup'.", m_indexName.c_str());
-                HTTPRequest::instance().delete_(
-                    RequestParameters {.url = HttpURL(backupIndexUrl()), .secureCommunication = secureCommunication},
-                    PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                    ConfigurationParameters {.timeout = m_stepTimeoutMs});
-            }
+                R"(,"hidden":true}}})";
 
             logDebug2(IC_NAME, "Cloning index '%s' to '%s-backup'.", m_indexName.c_str(), m_indexName.c_str());
-            HTTPRequest::instance().put(RequestParameters {.url = HttpURL(selector->getNext() + "/" + m_indexName +
-                                                                          "/_clone/" + m_indexName + "-backup"),
-                                                           .data = cloneSettings,
-                                                           .secureCommunication = secureCommunication},
-                                        PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+            const auto onCloneError = [&](const std::string& error, const long statusCode, const std::string& body)
+            {
+                // The second answer is the one of a backup that is already read-only.
+                if ((statusCode == HTTP_BAD_REQUEST && isResourceAlreadyExists(body)) ||
+                    (statusCode == HTTP_FORBIDDEN && body.find("cluster_block_exception") != std::string::npos))
+                {
+                    throw PostponedElementException("Another manager has just made the backup index");
+                }
+                onError(error, statusCode, body);
+            };
+            // The index is only deleted once the backup has its documents and is read-only: a manager of an earlier
+            // version deletes any backup that it finds to make its own. That is also why a backup is left when one of
+            // these requests fails: it may be the one that another manager is using.
+            auto acknowledged {false};
+            const auto onAcknowledgement = [&acknowledged](const std::string& response)
+            {
+                const auto answer = nlohmann::json::parse(response, nullptr, false);
+                acknowledged = answer.is_object() && answer.value("shards_acknowledged", false);
+            };
+            HTTPRequest::instance().put(
+                RequestParameters {.url = HttpURL(indexUrl + "/_clone/" + m_indexName + "-backup"),
+                                   .data = cloneSettings,
+                                   .secureCommunication = secureCommunication},
+                PostRequestParameters {.onSuccess = onAcknowledgement, .onError = onCloneError},
+                ConfigurationParameters {.timeout = m_stepTimeoutMs});
+            if (!acknowledged)
+            {
+                // It has no documents, as when no node has room for it.
+                deleteBackup();
+                throw std::runtime_error("The indexer did not complete the backup index");
+            }
+            HTTPRequest::instance().put(RequestParametersJson {.url = HttpURL(backupUrl + "/_block/read_only"),
+                                                               .secureCommunication = secureCommunication},
+                                        PostRequestParameters {.onSuccess = onAcknowledgement, .onError = onError},
                                         ConfigurationParameters {.timeout = m_stepTimeoutMs});
+            if (!acknowledged)
+            {
+                throw std::runtime_error("The indexer did not protect the backup index");
+            }
 
             // Delete index
             logDebug2(IC_NAME, "Deleting index '%s'.", m_indexName.c_str());
-            HTTPRequest::instance().delete_(RequestParameters {.url = HttpURL(selector->getNext() + "/" + m_indexName),
+            HTTPRequest::instance().delete_(
+                RequestParameters {.url = HttpURL(indexUrl), .secureCommunication = secureCommunication},
+                PostRequestParameters {.onSuccess =
+                                           [this](const std::string& response)
+                                       {
+                                           m_blockedIndex = false;
+                                           m_deletedIndex = true;
+                                       },
+                                       .onError =
+                                           [&](const std::string& error, const long statusCode, const std::string& body)
+                                       {
+                                           // The index stays, and the other managers would wait for its backup.
+                                           if (isRefusal(statusCode))
+                                           {
+                                               deleteBackup();
+                                           }
+                                           onError(error, statusCode, body);
+                                       }},
+                ConfigurationParameters {.timeout = m_stepTimeoutMs});
+
+            // Otherwise the reindex creates the index with the mappings of the template with the highest priority,
+            // which may be one of the user. The settings are left to that template. The documents are copied even if
+            // this fails.
+            HTTPRequest::instance().put(RequestParametersJson {.url = HttpURL(indexUrl),
+                                                               .data = {{"mappings", templateMappings}},
                                                                .secureCommunication = secureCommunication},
-                                            PostRequestParameters {.onSuccess =
-                                                                       [this](const std::string& response)
-                                                                   {
-                                                                       m_blockedIndex = false;
-                                                                       m_deletedIndex = true;
-                                                                   },
-                                                                   .onError = onError},
-                                            ConfigurationParameters {.timeout = m_stepTimeoutMs});
+                                        PostRequestParameters {.onSuccess = onSuccess, .onError = onOptionalError},
+                                        ConfigurationParameters {.timeout = m_requestTimeoutMs});
 
             // Reindex data. Only the documents the index lacks: what the managers write to it while the reindex runs is
             // newer than the backup.
             std::string reindexData = R"({"conflicts":"proceed","source":{"index":")" + m_indexName + "-backup" +
-                                      R"("},"dest":{"op_type":"create","index":")" + m_indexName + R"("}})";
+                                      R"(","size":)" + std::to_string(REINDEX_BATCH_SIZE) +
+                                      R"(},"dest":{"op_type":"create","index":")" + m_indexName + R"("}})";
             logDebug2(IC_NAME,
                       "Reindexing data from '%s-backup' to '%s'. With data: %s",
                       m_indexName.c_str(),
@@ -1065,7 +1184,7 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
 
             auto start = std::chrono::high_resolution_clock::now();
             HTTPRequest::instance().post(
-                RequestParameters {.url = HttpURL(selector->getNext() + "/_reindex"),
+                RequestParameters {.url = HttpURL(server + "/_reindex"),
                                    .data = reindexData,
                                    .secureCommunication = secureCommunication},
                 PostRequestParameters {.onSuccess = onReindexAnswer, .onError = onReindexError},
@@ -1091,11 +1210,7 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
 
             // Delete backup index.
             logDebug2(IC_NAME, "Deleting backup index '%s-backup'.", m_indexName.c_str());
-            HTTPRequest::instance().delete_(
-                RequestParameters {.url = HttpURL(selector->getNext() + "/" + m_indexName + "-backup"),
-                                   .secureCommunication = secureCommunication},
-                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                ConfigurationParameters {.timeout = m_stepTimeoutMs});
+            deleteBackup();
         }
     }
     else
@@ -1104,8 +1219,7 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
     }
 }
 
-void IndexerConnector::rollbackIndexChanges(const std::shared_ptr<ServerSelector>& selector,
-                                            const SecureCommunication& secureCommunication)
+void IndexerConnector::rollbackIndexChanges(const std::string& server, const SecureCommunication& secureCommunication)
 {
     if (m_blockedIndex)
     {
@@ -1121,14 +1235,14 @@ void IndexerConnector::rollbackIndexChanges(const std::shared_ptr<ServerSelector
 
         // Unblock write operations to the index.
         logDebug2(IC_NAME, "Unblocking write operations to index '%s'.", m_indexName.c_str());
-        HTTPRequest::instance().put(
-            RequestParameters {.url = HttpURL(selector->getNext() + "/" + m_indexName + "/_settings"),
-                               .data = R"({"index":{"blocks":{"write":false}}})",
-                               .secureCommunication = secureCommunication},
-            PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-            ConfigurationParameters {.timeout = m_stepTimeoutMs});
+        HTTPRequest::instance().put(RequestParameters {.url = HttpURL(server + "/" + m_indexName + "/_settings"),
+                                                       .data = R"({"index":{"blocks":{"write":false}}})",
+                                                       .secureCommunication = secureCommunication},
+                                    PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                                    ConfigurationParameters {.timeout = m_stepTimeoutMs});
 
         m_blockedIndex = false;
+        m_pendingRollback = false;
     }
 }
 
@@ -1235,31 +1349,49 @@ void IndexerConnector::initialize(const nlohmann::json& templateData,
         // Not used
     };
 
+    // Every request of an attempt goes to the same server: the one that confirms a step of a migration gets the next
+    // one, even if the selector runs out of servers. A backup that no node has room for does that, because the cluster
+    // turns red.
+    const auto server = selector->getNext();
+
     // Initialize template.
     HTTPRequest::instance().put(
-        RequestParametersJson {.url = HttpURL(selector->getNext() + "/_index_template/" + m_indexName + "_template"),
+        RequestParametersJson {.url = HttpURL(server + "/_index_template/" + m_indexName + "_template"),
                                .data = templateData,
                                .secureCommunication = secureCommunication},
         PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
         ConfigurationParameters {.timeout = m_requestTimeoutMs});
 
     // Initialize Index.
-    HTTPRequest::instance().put(RequestParametersJson {.url = HttpURL(selector->getNext() + "/" + m_indexName),
+    HTTPRequest::instance().put(RequestParametersJson {.url = HttpURL(server + "/" + m_indexName),
                                                        .data = templateData.at("template"),
                                                        .secureCommunication = secureCommunication},
                                 PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
                                 ConfigurationParameters {.timeout = m_requestTimeoutMs});
 
+    // The last attempt could not remove its block.
+    if (m_pendingRollback)
+    {
+        rollbackIndexChanges(server, secureCommunication);
+    }
+
     // At this point the template is already created or updated and the index initialized.
     try
     {
-        validateMappings(templateData, selector, secureCommunication);
+        validateMappings(templateData, server, secureCommunication);
+        // This manager may have blocked the index just after another one had created it again.
+        rollbackIndexChanges(server, secureCommunication);
         // Re-initialize Index in case no documents where reindexed.
-        HTTPRequest::instance().put(RequestParametersJson {.url = HttpURL(selector->getNext() + "/" + m_indexName),
+        HTTPRequest::instance().put(RequestParametersJson {.url = HttpURL(server + "/" + m_indexName),
                                                            .data = templateData.at("template"),
                                                            .secureCommunication = secureCommunication},
                                     PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
                                     ConfigurationParameters {.timeout = m_requestTimeoutMs});
+    }
+    catch (const PostponedElementException&)
+    {
+        // The initialization is tried again until the other manager finishes.
+        throw;
     }
     catch (const std::exception& e)
     {
@@ -1267,11 +1399,12 @@ void IndexerConnector::initialize(const nlohmann::json& templateData,
                 "Failed to reindex for: %s. %s. Updating mappings fallback mechanism.",
                 m_indexName.c_str(),
                 e.what());
-        rollbackIndexChanges(selector, secureCommunication);
+        m_pendingRollback = m_blockedIndex;
+        rollbackIndexChanges(server, secureCommunication);
         // Re-initialize Index if it was not recreated during reindexing.
         if (m_deletedIndex)
         {
-            HTTPRequest::instance().put(RequestParametersJson {.url = HttpURL(selector->getNext() + "/" + m_indexName),
+            HTTPRequest::instance().put(RequestParametersJson {.url = HttpURL(server + "/" + m_indexName),
                                                                .data = templateData.at("template"),
                                                                .secureCommunication = secureCommunication},
                                         PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
@@ -1280,12 +1413,11 @@ void IndexerConnector::initialize(const nlohmann::json& templateData,
         // Fallback legacy mechanism. Create new mappings after update.
         if (!updateMappingsData.empty())
         {
-            HTTPRequest::instance().put(
-                RequestParametersJson {.url = HttpURL(selector->getNext() + "/" + m_indexName + "/_mapping"),
-                                       .data = updateMappingsData,
-                                       .secureCommunication = secureCommunication},
-                PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                ConfigurationParameters {.timeout = m_requestTimeoutMs});
+            HTTPRequest::instance().put(RequestParametersJson {.url = HttpURL(server + "/" + m_indexName + "/_mapping"),
+                                                               .data = updateMappingsData,
+                                                               .secureCommunication = secureCommunication},
+                                        PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
+                                        ConfigurationParameters {.timeout = m_requestTimeoutMs});
         }
     }
 
