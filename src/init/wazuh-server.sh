@@ -22,7 +22,7 @@ LOG_FORMATS=""
 
 # Installation info
 VERSION="v5.0.1"
-REVISION="alpha0"
+REVISION="rc1"
 TYPE="manager"
 
 ###  Do not modify below here ###
