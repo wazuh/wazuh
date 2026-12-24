@@ -612,6 +612,9 @@ class EXPORTED Syscollector final
         /// open, which is why it is never modified while one is: each task's transaction is
         /// destroyed, and its dispatch drained, before the task returns.
         std::set<std::string>                                                    m_tablesWithoutBaseline;
+        /// @brief Whether a packages scan collecting every install time has completed, loaded at the
+        /// start of each scan and set only between scan tasks, like m_tablesWithoutBaseline.
+        bool                                                                     m_packagesInstallTimeCollected {false};
         /// @brief Set once a scan completes in this run with the VD lane enabled: the re-arm waits
         /// for it, so the first-scan session it sends carries the inventory that scan rebuilt.
         std::atomic<bool>                                                        m_vdLaneScanCompleted {false};
