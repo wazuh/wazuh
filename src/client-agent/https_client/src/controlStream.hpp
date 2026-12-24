@@ -120,6 +120,10 @@ class ControlStream final
         /// httpsClientFacade.hpp's member declaration order).
         void joinUpgradeWork();
 
+        /// The consumer could not apply the configuration with this hash: download it again, after
+        /// a wait. Any thread.
+        void configApplyFailed(const std::string& hash);
+
     private:
         /// One iteration's worth of work, returning what it observed so step()
         /// has a single place to feed the producer-pause decision.

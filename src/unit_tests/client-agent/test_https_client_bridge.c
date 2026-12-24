@@ -112,7 +112,7 @@ bool __wrap_hc_set_agent_identity(hc_handle *handle, const char *agent_id, const
     return mock();
 }
 
-bool __wrap_hc_set_config_hash(hc_handle *handle, const char *config_hash)
+bool __wrap_hc_config_apply_failed(hc_handle *handle, const char *config_hash)
 {
     check_expected_ptr(handle);
     check_expected(config_hash);
@@ -1966,9 +1966,9 @@ static void expect_unmerge_failure_report(void)
     expect_string(__wrap_hc_submit_event, frame, "1:wazuh-agent:wazuh: Could not unmerge shared file.");
     expect_any(__wrap_hc_submit_event, length);
     will_return(__wrap_hc_submit_event, true);
-    expect_value(__wrap_hc_set_config_hash, handle, FAKE_HANDLE);
-    expect_string(__wrap_hc_set_config_hash, config_hash, "");
-    will_return(__wrap_hc_set_config_hash, true);
+    expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+    expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+    will_return(__wrap_hc_config_apply_failed, true);
 }
 
 static void expect_keepalive(time_t now)
@@ -2102,7 +2102,7 @@ static void test_config_downloaded_blocked_gate_reloads_despite_auto_restart_dis
  * they will at runtime; on failure SHAREDCFG_DIR is rebuilt from the previous
  * SHAREDCFG_FILE, which is never replaced, and the pending mark is never set
  * (no __wrap_startup_gate_mark_download_pending expectation, so cmocka fails
- * if it is). The module keeps the adopted hash (no hc_set_config_hash): the
+ * if it is). The module keeps the adopted hash (no hc_config_apply_failed): the
  * bundle is not downloaded again until the manager advertises another one. */
 static void test_config_downloaded_invalid_config_rolls_back_without_marking(void **state)
 {
@@ -2165,9 +2165,9 @@ static void test_config_downloaded_rollback_failure_discards_merged_file(void **
                   "Could not restore '" SHAREDCFG_DIR "' from '" SHAREDCFG_FILE "'; discarding it so the "
                   "manager's configuration is downloaded and validated again.");
     expect_unlink_ok(SHAREDCFG_FILE);
-    expect_value(__wrap_hc_set_config_hash, handle, FAKE_HANDLE);
-    expect_string(__wrap_hc_set_config_hash, config_hash, "");
-    will_return(__wrap_hc_set_config_hash, true);
+    expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+    expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+    will_return(__wrap_hc_config_apply_failed, true);
     /* APPLYING stays: a restart discards the directory before anything reads it. */
     will_return(__wrap_w_get_monotonic_time, (time_t)1000);
     will_return(__wrap_startup_gate_is_ready, false);
@@ -2374,9 +2374,9 @@ static void test_config_downloaded_copy_failure_clears_mark_and_rolls_back(void 
                   "Could not write '" SHAREDCFG_FILE "'; the configuration will be downloaded again.");
     expect_function_call(__wrap_startup_gate_clear_download_pending);
     expect_rollback(true);
-    expect_value(__wrap_hc_set_config_hash, handle, FAKE_HANDLE);
-    expect_string(__wrap_hc_set_config_hash, config_hash, "");
-    will_return(__wrap_hc_set_config_hash, true);
+    expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+    expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+    will_return(__wrap_hc_config_apply_failed, true);
     /* No reloadAgent/gate-release expectation. */
 
     deliver_download(DOWNLOAD_FILE);
@@ -2400,9 +2400,9 @@ static void test_config_downloaded_rename_failure_clears_mark_and_rolls_back(voi
                   "Could not write '" SHAREDCFG_FILE "'; the configuration will be downloaded again.");
     expect_function_call(__wrap_startup_gate_clear_download_pending);
     expect_rollback(true);
-    expect_value(__wrap_hc_set_config_hash, handle, FAKE_HANDLE);
-    expect_string(__wrap_hc_set_config_hash, config_hash, "");
-    will_return(__wrap_hc_set_config_hash, true);
+    expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+    expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+    will_return(__wrap_hc_config_apply_failed, true);
 
     deliver_download(DOWNLOAD_FILE);
 
@@ -2463,9 +2463,9 @@ static void test_config_downloaded_marker_failure_does_not_touch_shared_dir(void
     expect_wfopen(APPLYING, "w", NULL);
     expect_string(__wrap__merror, formatted_msg,
                   "Could not create '" APPLYING "'; not applying the downloaded configuration.");
-    expect_value(__wrap_hc_set_config_hash, handle, FAKE_HANDLE);
-    expect_string(__wrap_hc_set_config_hash, config_hash, "");
-    will_return(__wrap_hc_set_config_hash, true);
+    expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+    expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+    will_return(__wrap_hc_config_apply_failed, true);
     /* No UnmergeFiles expectation: SHAREDCFG_DIR is not touched. */
 
     deliver_download(DOWNLOAD_FILE);
