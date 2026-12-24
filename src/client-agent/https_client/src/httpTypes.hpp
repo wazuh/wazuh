@@ -166,7 +166,7 @@ enum class HttpMethod
 
 /// Caps on the responses read into memory. Each sits far above the largest answer a manager
 /// sends, because a transfer cut at its cap is retried like a network failure, unless the request
-/// says otherwise (HttpRequestSpec::retryOversizedReply).
+/// says otherwise (HttpRequestSpec::retryStoppedReply).
 /// /control carries the task batch, which remoted's task client reads with an 11 MiB limit, plus
 /// the groups and hashes. 65 MiB also covers remoted.downstream_max_response_body_size (64 MiB at
 /// most), should the task client ever take that option.
@@ -208,7 +208,8 @@ struct HttpRequestSpec
     ///< HttpResponse::body.
     uint64_t maxResponseBytes {0};     ///< Cap on the response body, streamed or in memory (0 = unlimited);
     ///< exceeding it aborts the transfer.
-    bool retryOversizedReply {true};   ///< Whether a reply over maxResponseBytes is worth another attempt.
+    bool retryStoppedReply {true};     ///< Whether a reply this agent stopped (stoppedByAgent()) is worth
+    ///< another attempt.
     uint32_t timeoutMs {0};
     const std::atomic<bool>* abortFlag {nullptr}; ///< Optional cooperative abort.
 };
@@ -261,6 +262,15 @@ struct HttpResponse
     /// The reply was larger than HttpRequestSpec::maxResponseBytes and the transfer was stopped.
     bool sizeLimitExceeded {false};
 };
+
+/// Whether this agent gave up on a reply the manager was sending: over the size cap, or still not
+/// complete when the timeout ran out. An error reply is judged by its status instead, and without
+/// a request sent it was the connection that timed out.
+inline bool stoppedByAgent(const HttpResponse& response)
+{
+    const bool timedOut = response.status == TransportStatus::Timeout && response.requestSent;
+    return response.httpCode < 300 && (response.sizeLimitExceeded || timedOut);
+}
 
 /// Name of a TransportStatus, for the printer below and for logs, on the same reasoning as
 /// outcomeName(): an ordinal does not carry the reason to the reader.

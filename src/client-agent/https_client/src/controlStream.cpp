@@ -34,6 +34,12 @@ namespace
         return spec;
     }
 
+    /// A configuration over the size limit costs a transfer of up to that limit to find out again.
+    constexpr ConfigRetryBackoff::Waits OVERSIZED_CONFIG_WAITS {std::chrono::minutes {10}, std::chrono::hours {4}};
+
+    /// Any other failure may be short-lived, and the modules may be on hold for this configuration.
+    constexpr ConfigRetryBackoff::Waits FAILED_CONFIG_WAITS {std::chrono::seconds {30}, std::chrono::minutes {10}};
+
     std::string jsonField(const nlohmann::json& object, const char* key)
     {
         const auto it = object.find(key);
@@ -232,6 +238,7 @@ ControlStream::ControlStream(const ModuleConfig& config, IHttpPerformer& perform
     , m_fetcher(config, performer, signer, clock, random, spoolFactory, authGate, compressionGate)
     , m_wpkFetcher(config, performer, signer, clock, random, spoolFactory, authGate, compressionGate)
     , m_configHash(configHash)
+    , m_configRetry(clock)
     , m_caPublication(caPublication)
     , m_cluster(cluster)
     , m_authGate(authGate)
@@ -615,11 +622,6 @@ void ControlStream::maybeRequestVdRescan(uint64_t offset, Waiter& waiter)
 void ControlStream::maybeDownloadConfig(const std::string& managerHash, const std::string& resourceId,
                                         Waiter& waiter)
 {
-    if (managerHash != m_oversizedConfigHash)
-    {
-        m_oversizedConfigHash.clear(); // Even for a hash that needs no download: a return is a new incident.
-    }
-
     const std::string localHash = m_configHash.get();
 
     if (managerHash.empty() || managerHash == "0" || managerHash == localHash)
@@ -631,9 +633,10 @@ void ControlStream::maybeDownloadConfig(const std::string& managerHash, const st
         return; // Nothing reported, not resolved yet, or already in sync.
     }
 
-    if (managerHash == m_oversizedConfigHash)
+    if (m_configRetry.isWaiting(managerHash))
     {
-        LOGFN_DEBUG2(m_logFn, "Manager config %s is too large to download; skipping it.", managerHash.c_str());
+        LOGFN_DEBUG2(m_logFn, "Manager config %s failed recently; not downloading it again yet.",
+                     managerHash.c_str());
         return;
     }
 
@@ -642,19 +645,10 @@ void ControlStream::maybeDownloadConfig(const std::string& managerHash, const st
                  resourceId.c_str());
     auto download = m_fetcher.fetch(managerHash, resourceId, waiter);
 
-    if (download.failure == ConfigDownloadFailure::TooLarge)
-    {
-        m_oversizedConfigHash = managerHash;
-        m_sink.onConfigDownloadFailed(managerHash, HC_CONFIG_DOWNLOAD_TOO_LARGE);
-    }
-    else if (download.failure == ConfigDownloadFailure::TimedOut)
-    {
-        m_sink.onConfigDownloadFailed(managerHash, HC_CONFIG_DOWNLOAD_TIMED_OUT);
-    }
-
     if (!download.file)
     {
-        return; // Logged by the fetcher; the next notify re-triggers it unless it was too large.
+        handleFailedConfigDownload(managerHash, download.failure);
+        return;
     }
 
     // Optimistic: the module verified the bytes, so it adopts the hash before
@@ -662,6 +656,22 @@ void ControlStream::maybeDownloadConfig(const std::string& managerHash, const st
     // hc_set_config_hash and the next mismatch re-downloads.
     m_configHash.set(managerHash);
     m_sink.onConfigDownloaded(managerHash, std::move(download.file));
+}
+
+void ControlStream::handleFailedConfigDownload(const std::string& hash, ConfigDownloadFailure failure)
+{
+    if (failure == ConfigDownloadFailure::TooLarge)
+    {
+        m_configRetry.recordFailure(hash, OVERSIZED_CONFIG_WAITS);
+        m_sink.onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TOO_LARGE);
+    }
+    else if (failure == ConfigDownloadFailure::TimedOut)
+    {
+        m_configRetry.recordFailure(hash, FAILED_CONFIG_WAITS);
+        m_sink.onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TIMED_OUT);
+    }
+
+    // Any other failure was logged by the fetcher, and the next notify re-triggers the download.
 }
 
 /* agent.groups is otherwise a Startup-only fact on the C side (see

@@ -17,6 +17,7 @@
 #include "configFetcher.hpp"
 #include "caPublicationState.hpp"
 #include "configHashState.hpp"
+#include "configRetryBackoff.hpp"
 #include "controlStateMachine.hpp"
 #include "logRateLimiter.hpp"
 #include "moduleConfig.hpp"
@@ -141,6 +142,8 @@ class ControlStream final
         /// reports no token -- see handleNotifyBody().
         void maybeDownloadConfig(const std::string& managerHash, const std::string& resourceId,
                                  Waiter& waiter);
+        /// Report a failure an administrator can act on, and wait before that hash is tried again.
+        void handleFailedConfigDownload(const std::string& hash, ConfigDownloadFailure failure);
         void maybeReportAgentGroups(const std::string& csv);
         /// Rule 3 of #39321 applied to one notify: arms a refresh when the advertised
         /// publication is one this agent should adopt. std::nullopt means the field was absent.
@@ -160,8 +163,7 @@ class ControlStream final
         ConfigFetcher m_fetcher;
         WpkFetcher m_wpkFetcher;
         ConfigHashState& m_configHash;
-        /// Hash of a configuration too large to download, skipped while the manager keeps reporting it.
-        std::string m_oversizedConfigHash;
+        ConfigRetryBackoff m_configRetry;
         CaPublicationState& m_caPublication;
         ClusterIdentity& m_cluster;
         AuthGate& m_authGate;

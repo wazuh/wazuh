@@ -306,6 +306,19 @@ TEST_F(ConfigDownloadLogTest, AnOversizedErrorReplyIsNotAnOversizedConfiguration
     EXPECT_EQ(ConfigDownloadFailure::Other, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
 }
 
+// Nor does a stalled one about how long it takes. It gets its second attempt, as before.
+TEST_F(ConfigDownloadLogTest, AStalledErrorReplyIsNotASlowConfiguration)
+{
+    auto stalled = failedAttempt(TransportStatus::Timeout, "(28) Operation timed out", false);
+    stalled.httpCode = 503;
+    stalled.requestSent = true;
+    answer(stalled);
+    m_waiter.script({true});
+
+    EXPECT_EQ(ConfigDownloadFailure::Other, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
+    EXPECT_EQ(1u, m_waiter.requestedDelays().size());
+}
+
 // Only once the manager has the request does a timeout say the configuration took too long.
 TEST_F(ConfigDownloadLogTest, ATimeoutCountsOnlyAfterTheRequestWasSent)
 {

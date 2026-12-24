@@ -29,19 +29,12 @@ namespace
 
     ConfigDownloadFailure failureOf(const RetrySender::Result& result)
     {
-        if (result.outcome != OutcomeClass::Unreachable)
+        if (result.outcome != OutcomeClass::Unreachable || !stoppedByAgent(result.response))
         {
-            return ConfigDownloadFailure::Other; // An error reply is judged by its status.
+            return ConfigDownloadFailure::Other;
         }
 
-        if (result.response.sizeLimitExceeded)
-        {
-            return ConfigDownloadFailure::TooLarge;
-        }
-
-        // Without a request sent, it was the connection that timed out.
-        const bool timedOut = result.response.status == TransportStatus::Timeout && result.response.requestSent;
-        return timedOut ? ConfigDownloadFailure::TimedOut : ConfigDownloadFailure::Other;
+        return result.response.sizeLimitExceeded ? ConfigDownloadFailure::TooLarge : ConfigDownloadFailure::TimedOut;
     }
 } // namespace
 
@@ -77,7 +70,7 @@ ConfigDownload ConfigFetcher::fetch(const std::string& expectedHash, const std::
     spec.bodyLength = body.size();
     spec.responseFilePath = spool->path();
     spec.maxResponseBytes = m_config.configMaxDownloadBytes;
-    spec.retryOversizedReply = false; // The same configuration would be cut again.
+    spec.retryStoppedReply = false; // ControlStream waits before it tries the same configuration again.
     spec.timeoutMs = m_config.statefulTimeoutMs; // The large-transfer class.
     // Offer zstd (#38514): libcurl decodes the reply, so the cap above and the hash check below
     // both see the plain bytes. A manager that doesn't compress just answers plain.
@@ -129,8 +122,7 @@ void ConfigFetcher::logFailedDownload(const std::string& resourceId, const Retry
     if (failureOf(result) == ConfigDownloadFailure::TooLarge)
     {
         LOGFN_DEBUG1(m_logFn, "Config download for resource '%s' stopped at %llu bytes "
-                     "(agent.https_config_max_download_bytes); it is not downloaded again until the manager "
-                     "reports another one.", resourceId.c_str(),
+                     "(agent.https_config_max_download_bytes).", resourceId.c_str(),
                      static_cast<unsigned long long>(m_config.configMaxDownloadBytes));
         return;
     }
@@ -139,9 +131,9 @@ void ConfigFetcher::logFailedDownload(const std::string& resourceId, const Retry
     // event: it can legitimately happen whenever the manager's config_hash doesn't (yet)
     // resolve to real content -- e.g. its "0" sentinel for "nothing resolved yet for this
     // group set" right after a group membership change (confirmed with the manager team)
-    // -- and the next notify simply re-triggers it either way.
+    // -- and a later notify simply re-triggers it either way.
     LOGFN_DEBUG1(m_logFn, "Config download for resource '%s' failed (%s)%s; "
-                 "the next notify re-triggers it.", resourceId.c_str(),
+                 "a later notify re-triggers it.", resourceId.c_str(),
                  outcomeName(result.outcome),
                  transportReason(result.response.curlError).c_str());
 }
