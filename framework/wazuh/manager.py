@@ -418,6 +418,7 @@ def update_ossec_conf(new_conf: str = None) -> AffectedItemsWazuhResult:
     return result
 
 
+@expose_resources(actions=['manager:read'], resources=['*:*:*'])
 def get_update_information(installation_uid: str, update_information: dict) -> WazuhResult:
     """Process update information into a wazuh result.
 

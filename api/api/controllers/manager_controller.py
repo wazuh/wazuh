@@ -646,7 +646,8 @@ async def check_available_version(pretty: bool = False, force_query: bool = Fals
                               },
                               request_type='local_master',
                               is_async=True,
-                              logger=logger
+                              logger=logger,
+                              rbac_permissions=request.context['token_info']['rbac_policies']
                               )
         update_information = raise_if_exc(await dapi.distribute_function())
         cti_context[UPDATE_INFORMATION_KEY] = update_information.dikt
@@ -658,7 +659,8 @@ async def check_available_version(pretty: bool = False, force_query: bool = Fals
                           },
                           request_type='local_master',
                           is_async=False,
-                          logger=logger
+                          logger=logger,
+                          rbac_permissions=request.context['token_info']['rbac_policies']
                           )
     data = raise_if_exc(await dapi.distribute_function())
     return json_response(data, pretty=pretty)

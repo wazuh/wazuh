@@ -64,6 +64,33 @@ stages:
       <<: *permission_allowed
 
 ---
+test_name: GET /manager/version/check
+
+stages:
+
+  - name: Request available updates (Allow)
+    request: &version_check_request
+      verify: False
+      url: "{protocol:s}://{host:s}:{master_port:d}/manager/version/check"
+      method: GET
+      headers:
+        Authorization: "Bearer {test_login_token}"
+    response: &version_check_allowed
+      status_code: 200
+      json:
+        error: 0
+        data:
+          uuid: !anystr
+
+  - name: Request available updates forcing the query (Allow)
+    request:
+      <<: *version_check_request
+      params:
+        force_query: "true"
+    response:
+      <<: *version_check_allowed
+
+---
 test_name: GET /manager/logs
 
 stages:

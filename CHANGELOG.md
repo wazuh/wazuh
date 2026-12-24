@@ -36,6 +36,12 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed the Windows agent reading one byte before empty or blank `windows_registry` entries of the FIM configuration while removing their trailing spaces. ([#42933](https://github.com/wazuh/wazuh/pull/42933))
 
+### RESTful API
+
+#### Fixed
+
+- Fixed `GET /manager/version/check` returning the update check information, including the installation UUID, to users without the `manager:read` permission, and letting them force a query to the update check service. ([#42895](https://github.com/wazuh/wazuh/pull/42895))
+
 ## [v4.14.13]
 
 ### Manager
