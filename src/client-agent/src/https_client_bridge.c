@@ -1485,6 +1485,12 @@ static void bridge_on_config_downloaded(const char *config_hash, const char *fil
     mdebug1("Applying configuration downloaded over HTTPS (hash=%s).",
             config_hash ? config_hash : "?");
 
+    if (bridge_stopping()) {
+        /* reloadAgent() retries for longer than the agent is given to stop. */
+        mdebug1("The agent is stopping; the new configuration is used on its next start.");
+        return;
+    }
+
     /* A blocked gate means modules are still waiting in
      * startup_gate_wait_for_ready() for the configuration that just arrived:
      * they have to be started with it, so that reload runs whatever
