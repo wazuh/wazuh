@@ -180,14 +180,33 @@ An agent does not apply a `merged.mg` that is too large or takes too long to dow
 
 | Option | Default | When it is exceeded |
 |---|---|---|
-| `agent.https_config_max_download_bytes` | `1073741824` (1 GiB) | The agent does not download that configuration again until the group's files change or the agent restarts. |
-| `agent.https_stateful_timeout` | `90000` (90 seconds) | The agent tries the download again on its next keepalive. |
+| `agent.https_config_max_download_bytes` | `1073741824` (1 GiB) | The agent waits 10 minutes before it tries that configuration again, and twice as long after each new failure, up to 4 hours. |
+| `agent.https_stateful_timeout` | `90000` (90 seconds) | The agent waits 30 seconds before it tries that configuration again, and twice as long after each new failure, up to 10 minutes. |
 
 The size is that of the whole `merged.mg` once decompressed: the files of all the agent's groups, plus a
 short header for each one. A single 1 GiB file is therefore slightly over the default limit. The time
 limit depends on the network: 1 GiB in 90 seconds needs about 95 Mbit/s if the files do not compress.
 
-In both cases the agent logs a warning that names the option, and repeats it about every 10 minutes while the
-problem lasts. An agent that is already running keeps its current configuration. One that has just
-started keeps its modules on hold, because they wait for the manager's configuration: file integrity
-monitoring, log collection and the rest do not run until the configuration is applied.
+`agent.https_stateful_timeout` also applies to the inventory synchronization and to the packages of a
+remote upgrade. The agent sends no keepalives while it downloads a configuration, so keep this timeout
+well below the manager's
+[`agents_disconnection_time`](../task_manager/configuration.md#agents_disconnection_time), or the agent
+can be marked as disconnected during the download. See
+[Connection Timing Tuning](../remoted/timing-tuning.md).
+
+The agent also needs free disk space: the size of `merged.mg` in the system's temporary directory, and up
+to twice that size where the agent is installed. Without it, the agent keeps trying, with the same waits
+as for a download that takes too long.
+
+When a limit is exceeded, or the temporary file cannot be written, the agent logs a warning that names the
+option or the file, and repeats it about every 10 minutes while the problem lasts. An agent that is
+already running keeps its current configuration. One that has just started keeps its modules on hold,
+because they wait for the manager's configuration: file integrity monitoring, log collection and the rest
+do not run until the configuration is applied.
+
+In a cluster, the workers get `merged.mg` from the master, which does not send files over 1 GiB
+(`File too large to be synced` in the master's cluster log). Raising
+`agent.https_config_max_download_bytes` over that only helps the agents that connect to the master, or to
+a manager without a cluster. The files a worker is missing must also stay under 1 GiB in total once
+decompressed, counting each group's files, its `merged.mg` and the one of each combination of groups;
+otherwise the worker can reject the whole synchronization.

@@ -215,6 +215,9 @@ modules wait for the manager's configuration, the warning ends `the modules stay
 manager provides a valid one.` instead; either is repeated every 10 minutes while the manager
 keeps offering that configuration; it is not downloaded again until it changes).
 
+A configuration that is too large, or takes too long to download, is not applied either: see
+[Size limits](agent-groups.md#size-limits).
+
 ## Applying changes
 
 Changes are picked up within `remoted.shared_reload` seconds plus the agent's polling interval. A change of the agent's group **membership** (moving it to another group, or a new agent joining one) is read from `wazuh-manager-db` on the agent's next notify (`remoted.control_groups_refresh_interval`, default 1 s); on a cluster worker it first waits for the agent-groups synchronization from the master, up to 10 s. To
