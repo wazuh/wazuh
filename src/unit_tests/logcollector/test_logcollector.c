@@ -44,7 +44,7 @@ void w_logcollector_shutdown(void);
 void w_load_files_status(cJSON *global_json);
 void w_initialize_file_status();
 int w_update_hash_node(char * path, int64_t pos);
-int w_set_to_last_line_read(logreader *lf);
+int64_t w_set_to_last_line_read(logreader *lf);
 bool w_start_from_bookmark(logreader * lf);
 void w_update_delayed(logreader * lf, bool reached_eof);
 bool w_file_at_end(logreader * lf);
@@ -3602,6 +3602,40 @@ void test_w_set_to_last_line_read_same_file(void ** state) {
     assert_int_equal(ret, -1);
 }
 
+/* A position past 2 GiB is not taken as an error */
+void test_w_set_to_last_line_read_large_offset(void ** state) {
+    int mode = OS_BINARY;
+    int64_t offset = 3000000000;
+
+    os_file_status_t data = {.hash = "1234", .offset = offset};
+    logreader log_reader = {.fp = (FILE *)1, .file= "test", .diff_max_size = DIFF_DEFAULT_SIZE};
+
+    expect_status_lookup("test", &data);
+
+    expect_value(__wrap_fileno, __stream, log_reader.fp);
+    will_return(__wrap_fileno, 1);
+
+    expect_value(__wrap_fstat, __fd, 1);
+    will_return(__wrap_fstat, 0100000);
+    will_return(__wrap_fstat, offset);
+    will_return(__wrap_fstat, 0);
+
+    expect_string(__wrap_OS_SHA1_File_Nbytes, fname, "test");
+    expect_value(__wrap_OS_SHA1_File_Nbytes, mode, mode);
+    expect_value(__wrap_OS_SHA1_File_Nbytes, nbytes, offset);
+    will_return(__wrap_OS_SHA1_File_Nbytes, "1234");
+    will_return(__wrap_OS_SHA1_File_Nbytes, 0);
+
+    expect_any(__wrap_w_fseek, x);
+    expect_value(__wrap_w_fseek, pos, offset);
+    will_return(__wrap_w_fseek, 0);
+
+    expect_any(__wrap_w_ftell, x);
+    will_return(__wrap_w_ftell, offset);
+
+    assert_true(w_set_to_last_line_read(&log_reader) == offset);
+}
+
 /* A bookmark that still matches the file hands over the lines the last run left waiting */
 static void set_to_last_line_read_matching(bool saved_delayed, bool reader_delayed) {
     int mode = OS_BINARY;
@@ -5766,6 +5800,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_OS_SHA1_File_Nbytes_fail, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_diferent_file, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_same_file, setup_local_hashmap, teardown_local_hashmap),
+        cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_large_offset, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_restores_delayed, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_not_delayed, setup_local_hashmap, teardown_local_hashmap),
         cmocka_unit_test_setup_teardown(test_w_set_to_last_line_read_delayed_default_limit_resumes, setup_local_hashmap, teardown_local_hashmap),
