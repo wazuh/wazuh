@@ -33,8 +33,9 @@ _iso8601_date_time = re.compile(
     r'^([0-9]{4})-(1[0-2]|0[1-9])-(3[01]|0[1-9]|[12][0-9])[tT](2[0-3]|[01][0-9]):([0-5][0-9]):([0-5][0-9])(\.['
     r'0-9]+)?([zZ]|[+-](?:2[0-3]|[01][0-9]):[0-5][0-9])$')
 _names = re.compile(r'^[\w\-.%]+$', re.ASCII)
-_numbers = re.compile(r'^\d+$')
-_numbers_or_all = re.compile(r'^(\d+|all)$')
+# Without re.ASCII, \d also matches non-ASCII decimal digits, which int() reads as ASCII ones.
+_numbers = re.compile(r'^\d+$', re.ASCII)
+_numbers_or_all = re.compile(r'^(\d+|all)$', re.ASCII)
 _wazuh_key = re.compile(r'[a-zA-Z0-9]+$')
 _wazuh_version = re.compile(r'^(?:wazuh |)v?\d+\.\d+\.\d+$', re.IGNORECASE)
 _paths = re.compile(r'^[\w\-.\\/:]+$')
@@ -277,7 +278,8 @@ def check_exp(exp: str, regex: re.Pattern) -> bool:
     """
     if not isinstance(exp, str):
         return True
-    return regex.match(exp) is not None
+    # fullmatch, not match: with match a pattern's trailing `$` also matches before a final newline.
+    return regex.fullmatch(exp) is not None
 
 
 def check_xml(xml_string: str) -> bool:

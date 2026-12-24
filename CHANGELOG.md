@@ -17,6 +17,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the `ossec-alert` decoder in `wazuh-analysisd` keeping a copy of every `srcip` and `user` field of a forwarded alert line that repeats them, instead of only the last one. ([#42726](https://github.com/wazuh/wazuh/pull/42726))
 - Fixed the `ossec-alert` decoders of `wazuh-analysisd` keeping the predecoded program name and timestamp of an event after replacing its log. Alerts from these events no longer include the `predecoder` fields. ([#42691](https://github.com/wazuh/wazuh/pull/42691))
 - Fixed `wazuh-remoted` message handler threads using an analysis queue descriptor that another thread had closed after a failed send. ([#42993](https://github.com/wazuh/wazuh/pull/42993))
+- Fixed RBAC policies on numeric resource ids not applying to other spellings of the same id, such as `01` for role 1 or `0005` for agent 005. ([#43014](https://github.com/wazuh/wazuh/pull/43014))
 
 ### Agent
 
