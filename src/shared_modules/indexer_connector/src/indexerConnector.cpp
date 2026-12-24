@@ -43,6 +43,8 @@ constexpr auto HTTP_NOT_FOUND {404};
 constexpr auto HTTP_CONTENT_LENGTH {413};
 constexpr auto HTTP_VERSION_CONFLICT {409};
 constexpr auto HTTP_TOO_MANY_REQUESTS {429};
+constexpr auto HTTP_BAD_GATEWAY {502};
+constexpr auto HTTP_GATEWAY_TIMEOUT {504};
 // A 409 or 429 that persists this long is reported by the dispatcher instead of being retried silently.
 constexpr auto SILENT_RETRY_TIME {std::chrono::minutes(1)};
 
@@ -57,6 +59,19 @@ constexpr auto MAX_WAIT_TIME {60};
 constexpr auto START_TIME {1};
 constexpr auto DOUBLE_FACTOR {2};
 
+// Limit of a request, connection included.
+constexpr long DEFAULT_REQUEST_TIMEOUT_SECONDS {60};
+// The steps of a migration get a multiple of it: the indexer waits up to 30 seconds in each of their phases.
+constexpr long MIGRATION_STEP_TIMEOUT_FACTOR {2};
+// So do the requests that move documents: the bulks, the deletions by query and the reindex.
+constexpr long DATA_REQUEST_TIMEOUT_FACTOR {10};
+static_assert(DEFAULT_REQUEST_TIMEOUT_SECONDS > 0, "A limit of 0 is no limit");
+// What the HTTP client says of a request that reached its limit, and of a connection that is not accepted, which ends
+// before the longest limit.
+constexpr auto TIMEOUT_ERROR {"Timeout was reached"};
+// Minimum time between two warnings of an initialization that has not completed.
+constexpr auto INIT_WARNING_INTERVAL {std::chrono::minutes(10)};
+
 // Single thread because the events needs to be processed in order.
 constexpr auto DATABASE_WORKERS = 1;
 constexpr auto DATABASE_BASE_PATH = "queue/indexer/";
@@ -65,6 +80,7 @@ constexpr auto MIRROR_BASE_PATH = "queue/indexer/db/";
 // Sync configuration
 constexpr auto SYNC_WORKERS = 1;
 constexpr auto SYNC_QUEUE_LIMIT = 4096;
+constexpr auto SYNC_AGAIN {"The agent is synchronized again later. "};
 
 // Abuse control
 constexpr auto MINIMAL_SYNC_TIME {30}; // In minutes
@@ -298,6 +314,53 @@ static inline void sanitizeLogText(std::string& value) noexcept
 }
 
 /**
+ * @brief Explain the error of a request to the user. The HTTP client only says that a timeout was reached.
+ *
+ * @param error Error of the HTTP client.
+ * @param waitedMs Time waited for the answer.
+ * @param next What the connector does next.
+ * @return Explanation, or the error itself if the request did not reach its limit.
+ */
+static std::string explainError(const std::string& error, const long waitedMs, const std::string& next = "")
+{
+    if (error != TIMEOUT_ERROR)
+    {
+        return error;
+    }
+    // Rounded, because the HTTP client may give up some milliseconds before the limit.
+    return "The indexer did not answer in " + std::to_string((waitedMs + 500) / 1000) + " seconds. " + next +
+           "Check the status and the load of the indexer";
+}
+
+/**
+ * @brief Log the error of a request, unless its explanation already says everything.
+ *
+ * @param error Error of the HTTP client.
+ * @param statusCode Status code of the answer.
+ * @param errorBody Body of the answer.
+ * @param waitedMs Time waited for the answer.
+ * @param next What the connector does next.
+ * @return Explanation of the error.
+ */
+static std::string reportError(const std::string& error,
+                               const long statusCode,
+                               const std::string& errorBody,
+                               const long waitedMs,
+                               const std::string& next = "")
+{
+    if (error != TIMEOUT_ERROR)
+    {
+        logError(IC_NAME, "%s, status code: %ld, response body: %s.", error.c_str(), statusCode, errorBody.c_str());
+    }
+    return explainError(error, waitedMs, next);
+}
+
+static long elapsedMs(const std::chrono::steady_clock::time_point start)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+}
+
+/**
  * @brief Log the per-item rejections inside a `_bulk` response body that still returned HTTP 200 overall.
  *        OpenSearch reports these inside `errors`/`items[]` rather than as a transport-level error, so
  * `extractErrorInfo` (which only understands the top-level `{"error": {...}}` shape) doesn't see them.
@@ -491,7 +554,7 @@ nlohmann::json IndexerConnector::getAgentDocumentsIds(const std::string& url,
             scrollId = responseJson.at("_scroll_id").get_ref<const std::string&>();
         };
 
-        const auto onError = [](const std::string& error, const long statusCode, const std::string& errorBody)
+        const auto onError = [this](const std::string& error, const long statusCode, const std::string& errorBody)
         {
             if (statusCode >= 400 && statusCode < 500)
             {
@@ -506,7 +569,7 @@ nlohmann::json IndexerConnector::getAgentDocumentsIds(const std::string& url,
                             reason.c_str());
                 }
             }
-            throw std::runtime_error(error);
+            throw std::runtime_error(explainError(error, m_requestTimeoutMs, SYNC_AGAIN));
         };
 
         HTTPRequest::instance().post(
@@ -514,7 +577,7 @@ nlohmann::json IndexerConnector::getAgentDocumentsIds(const std::string& url,
                                    .data = postData,
                                    .secureCommunication = secureCommunication},
             PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-            ConfigurationParameters {});
+            ConfigurationParameters {.timeout = m_requestTimeoutMs});
     }
 
     // If the response have more than ELEMENTS_PER_QUERY elements, we need to scroll.
@@ -523,9 +586,9 @@ nlohmann::json IndexerConnector::getAgentDocumentsIds(const std::string& url,
         const auto scrollUrl = url + "/_search/scroll";
         const auto scrollData = R"({"scroll":"1m","scroll_id":")" + scrollId + "\"}";
 
-        const auto onError = [](const std::string& error, const long, const std::string& /*errorBody*/)
+        const auto onError = [this](const std::string& error, const long, const std::string& /*errorBody*/)
         {
-            throw std::runtime_error(error);
+            throw std::runtime_error(explainError(error, m_requestTimeoutMs, SYNC_AGAIN));
         };
 
         const auto onSuccess = [&responseJson](const std::string& response)
@@ -543,7 +606,7 @@ nlohmann::json IndexerConnector::getAgentDocumentsIds(const std::string& url,
                                                             .data = scrollData,
                                                             .secureCommunication = secureCommunication},
                                          PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                         ConfigurationParameters {});
+                                         ConfigurationParameters {.timeout = m_requestTimeoutMs});
         }
     }
 
@@ -552,6 +615,11 @@ nlohmann::json IndexerConnector::getAgentDocumentsIds(const std::string& url,
 
     const auto onError = [&](const std::string& error, const long statusCode, const std::string& errorBody)
     {
+        if (error == TIMEOUT_ERROR)
+        {
+            logDebug2(IC_NAME, "The indexer did not answer to the deletion of a scroll, which expires by itself.");
+            return;
+        }
         logError(IC_NAME, "%s, status code: %ld, response body: %s.", error.c_str(), statusCode, errorBody.c_str());
         // print payload
         logError(IC_NAME, "Url: %s", deleteScrollUrl.c_str());
@@ -564,7 +632,7 @@ nlohmann::json IndexerConnector::getAgentDocumentsIds(const std::string& url,
     HTTPRequest::instance().delete_(
         RequestParameters {.url = HttpURL(deleteScrollUrl), .secureCommunication = secureCommunication},
         PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-        ConfigurationParameters {});
+        ConfigurationParameters {.timeout = m_requestTimeoutMs});
 
     return responseJson;
 }
@@ -608,7 +676,8 @@ void IndexerConnector::sendBulkReactive(const std::vector<std::pair<std::string,
             logResponseIssues(m_indexName, response);
         };
 
-        const auto onError = [this, &actions, &url, &secureCommunication, depth](
+        const auto start = std::chrono::steady_clock::now();
+        const auto onError = [this, &actions, &url, &secureCommunication, depth, start](
                                  const std::string& error, const long statusCode, const std::string& errorBody)
         {
             // Handle 4xx errors with detailed logging
@@ -655,16 +724,14 @@ void IndexerConnector::sendBulkReactive(const std::vector<std::pair<std::string,
             }
             else
             {
-                logError(
-                    IC_NAME, "%s, status code: %ld, response body: %s.", error.c_str(), statusCode, errorBody.c_str());
-                throw std::runtime_error(error);
+                throw std::runtime_error(reportError(error, statusCode, errorBody, elapsedMs(start), SYNC_AGAIN));
             }
         };
 
         HTTPRequest::instance().post(
             RequestParameters {.url = HttpURL(url), .data = bulkData, .secureCommunication = secureCommunication},
             PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-            ConfigurationParameters {});
+            ConfigurationParameters {.timeout = m_dataRequestTimeoutMs});
     }
 }
 
@@ -764,12 +831,19 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
         // Get template mappings.
         auto& templateMappings = templateData["template"]["mappings"];
 
-        const auto onError = [](const std::string& error, const long statusCode, const std::string& responseBody)
+        const auto onErrorAfter = [](const long limitMs)
         {
-            logError(
-                IC_NAME, "%s, status code: %ld, response body: %s.", error.c_str(), statusCode, responseBody.c_str());
-            throw std::runtime_error(error);
+            return [limitMs](const std::string& error, const long statusCode, const std::string& responseBody)
+            {
+                throw std::runtime_error(reportError(error,
+                                                     statusCode,
+                                                     responseBody,
+                                                     limitMs,
+                                                     "It is tried again later, unless the index is already deleted. "));
+            };
         };
+        const auto onError = onErrorAfter(m_stepTimeoutMs);
+        const auto onLookupError = onErrorAfter(m_requestTimeoutMs);
 
         const auto onSuccess = [](const std::string&)
         {
@@ -783,8 +857,8 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                                .secureCommunication = secureCommunication},
             PostRequestParameters {.onSuccess = [&currentMappings](const std::string& response)
                                    { currentMappings = nlohmann::json::parse(response, nullptr, false); },
-                                   .onError = onError},
-            ConfigurationParameters {});
+                                   .onError = onLookupError},
+            ConfigurationParameters {.timeout = m_requestTimeoutMs});
 
         if (currentMappings.is_discarded())
         {
@@ -799,20 +873,20 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
         const auto backupExists = [&]()
         {
             auto exists = true;
-            const auto onLookupError =
-                [&exists, &onError](const std::string& error, const long statusCode, const std::string& body)
+            const auto onBackupError =
+                [&exists, &onLookupError](const std::string& error, const long statusCode, const std::string& body)
             {
                 if (statusCode != HTTP_NOT_FOUND)
                 {
-                    onError(error, statusCode, body);
+                    onLookupError(error, statusCode, body);
                 }
                 exists = false;
             };
             HTTPRequest::instance().get(
                 RequestParameters {.url = HttpURL(backupIndexUrl() + "/_settings?filter_path=*.settings.index.uuid"),
                                    .secureCommunication = secureCommunication},
-                PostRequestParameters {.onSuccess = onSuccess, .onError = onLookupError},
-                ConfigurationParameters {});
+                PostRequestParameters {.onSuccess = onSuccess, .onError = onBackupError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs});
             return exists;
         };
         const auto documentCount = [&](const std::string& indexName)
@@ -823,14 +897,22 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                                    .secureCommunication = secureCommunication},
                 PostRequestParameters {.onSuccess = [&countResponse](const std::string& response)
                                        { countResponse = nlohmann::json::parse(response, nullptr, false); },
-                                       .onError = onError},
-                ConfigurationParameters {});
+                                       .onError = onLookupError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs});
 
             if (countResponse.is_discarded() || !countResponse.contains("count"))
             {
                 throw std::runtime_error("Couldn't retrieve the document count of '" + indexName + "'.");
             }
             return countResponse.at("count").get<uint64_t>();
+        };
+
+        // Without an answer, or with a server error, the index may be blocked: the rollback of the failure removes the
+        // block.
+        const auto onBlockError = [&](const std::string& error, const long statusCode, const std::string& responseBody)
+        {
+            m_blockedIndex = m_blockedIndex || statusCode == NOT_USED || statusCode >= 500;
+            onError(error, statusCode, responseBody);
         };
 
         // Calculating hashes.
@@ -865,7 +947,7 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                 HTTPRequest::instance().delete_(
                     RequestParameters {.url = HttpURL(backupIndexUrl()), .secureCommunication = secureCommunication},
                     PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                    ConfigurationParameters {});
+                    ConfigurationParameters {.timeout = m_stepTimeoutMs});
             };
 
             // The cleanup is optional: a failure in it is not a failure of the mappings validation.
@@ -891,8 +973,8 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                 RequestParametersJson {.url = HttpURL(selector->getNext() + "/" + m_indexName + "/_block/write"),
                                        .secureCommunication = secureCommunication},
                 PostRequestParameters {.onSuccess = [this](const std::string& response) { m_blockedIndex = true; },
-                                       .onError = onError},
-                ConfigurationParameters {});
+                                       .onError = onBlockError},
+                ConfigurationParameters {.timeout = m_stepTimeoutMs});
 
             // Get settings of the index.
             nlohmann::json currentSettings;
@@ -901,8 +983,8 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                                    .secureCommunication = secureCommunication},
                 PostRequestParameters {.onSuccess = [&currentSettings](const std::string& response)
                                        { currentSettings = nlohmann::json::parse(response, nullptr, false); },
-                                       .onError = onError},
-                ConfigurationParameters {});
+                                       .onError = onLookupError},
+                ConfigurationParameters {.timeout = m_requestTimeoutMs});
 
             if (currentSettings.is_discarded())
             {
@@ -924,7 +1006,7 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                 HTTPRequest::instance().delete_(
                     RequestParameters {.url = HttpURL(backupIndexUrl()), .secureCommunication = secureCommunication},
                     PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                    ConfigurationParameters {});
+                    ConfigurationParameters {.timeout = m_stepTimeoutMs});
             }
 
             logDebug2(IC_NAME, "Cloning index '%s' to '%s-backup'.", m_indexName.c_str(), m_indexName.c_str());
@@ -933,7 +1015,7 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                                                            .data = cloneSettings,
                                                            .secureCommunication = secureCommunication},
                                         PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                        ConfigurationParameters {});
+                                        ConfigurationParameters {.timeout = m_stepTimeoutMs});
 
             // Delete index
             logDebug2(IC_NAME, "Deleting index '%s'.", m_indexName.c_str());
@@ -946,24 +1028,61 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                                                                        m_deletedIndex = true;
                                                                    },
                                                                    .onError = onError},
-                                            ConfigurationParameters {});
+                                            ConfigurationParameters {.timeout = m_stepTimeoutMs});
 
-            // Reindex data.
-            std::string reindexData = R"({"source":{"index":")" + m_indexName + "-backup" + R"("},"dest":{"index":")" +
-                                      m_indexName + R"("}})";
+            // Reindex data. Only the documents the index lacks: what the managers write to it while the reindex runs is
+            // newer than the backup.
+            std::string reindexData = R"({"conflicts":"proceed","source":{"index":")" + m_indexName + "-backup" +
+                                      R"("},"dest":{"op_type":"create","index":")" + m_indexName + R"("}})";
             logDebug2(IC_NAME,
                       "Reindexing data from '%s-backup' to '%s'. With data: %s",
                       m_indexName.c_str(),
                       m_indexName.c_str(),
                       reindexData.c_str());
 
+            // The indexer goes on with a reindex whose client leaves, and answers 200 to one that somebody cancels. The
+            // backup is kept unless the reindex finished, and a later start removes it once the index holds as many
+            // documents.
+            std::optional<std::string> unfinished;
+            const auto onReindexAnswer = [&unfinished](const std::string& response)
+            {
+                const auto answer = nlohmann::json::parse(response, nullptr, false);
+                if (!answer.is_object() || answer.contains("canceled"))
+                {
+                    unfinished = response;
+                }
+            };
+            const auto onReindexError =
+                [&](const std::string& error, const long statusCode, const std::string& responseBody)
+            {
+                // The last two are the answers of a proxy that waits less than this request.
+                if (statusCode != NOT_USED && statusCode != HTTP_BAD_GATEWAY && statusCode != HTTP_GATEWAY_TIMEOUT)
+                {
+                    onError(error, statusCode, responseBody);
+                }
+                unfinished = error == TIMEOUT_ERROR ? "it may go on in the indexer" : error;
+            };
+
             auto start = std::chrono::high_resolution_clock::now();
-            HTTPRequest::instance().post(RequestParameters {.url = HttpURL(selector->getNext() + "/_reindex"),
-                                                            .data = reindexData,
-                                                            .secureCommunication = secureCommunication},
-                                         PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                         ConfigurationParameters {});
+            HTTPRequest::instance().post(
+                RequestParameters {.url = HttpURL(selector->getNext() + "/_reindex"),
+                                   .data = reindexData,
+                                   .secureCommunication = secureCommunication},
+                PostRequestParameters {.onSuccess = onReindexAnswer, .onError = onReindexError},
+                ConfigurationParameters {.timeout = m_dataRequestTimeoutMs});
             auto end = std::chrono::high_resolution_clock::now();
+            if (unfinished)
+            {
+                logWarn(
+                    IC_NAME,
+                    "The reindex of index '%s' is not known to have finished after %ld seconds: %s. The backup index "
+                    "'%s-backup' is kept until a later start finds that no document is missing.",
+                    m_indexName.c_str(),
+                    std::chrono::round<std::chrono::seconds>(end - start).count(),
+                    unfinished->c_str(),
+                    m_indexName.c_str());
+                return;
+            }
 
             logInfo(IC_NAME,
                     "It tooks '%ld' seconds to reindex the index '%s'.",
@@ -976,7 +1095,7 @@ void IndexerConnector::validateMappings(const nlohmann::json& templateData,
                 RequestParameters {.url = HttpURL(selector->getNext() + "/" + m_indexName + "-backup"),
                                    .secureCommunication = secureCommunication},
                 PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                ConfigurationParameters {});
+                ConfigurationParameters {.timeout = m_stepTimeoutMs});
         }
     }
     else
@@ -990,10 +1109,9 @@ void IndexerConnector::rollbackIndexChanges(const std::shared_ptr<ServerSelector
 {
     if (m_blockedIndex)
     {
-        const auto onError = [](const std::string& error, const long statusCode, const std::string& errorBody)
+        const auto onError = [this](const std::string& error, const long statusCode, const std::string& errorBody)
         {
-            logError(IC_NAME, "%s, status code: %ld, response body: %s.", error.c_str(), statusCode, errorBody.c_str());
-            throw std::runtime_error(error);
+            throw std::runtime_error(reportError(error, statusCode, errorBody, m_stepTimeoutMs));
         };
 
         const auto onSuccess = [](const std::string&)
@@ -1008,7 +1126,7 @@ void IndexerConnector::rollbackIndexChanges(const std::shared_ptr<ServerSelector
                                .data = R"({"index":{"blocks":{"write":false}}})",
                                .secureCommunication = secureCommunication},
             PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-            ConfigurationParameters {});
+            ConfigurationParameters {.timeout = m_stepTimeoutMs});
 
         m_blockedIndex = false;
     }
@@ -1096,14 +1214,14 @@ void IndexerConnector::initialize(const nlohmann::json& templateData,
             // 5xx errors - server issues
             logError(IC_NAME, "Indexer server error - status: %ld, error: %s", statusCode, error.c_str());
         }
-        else
+        else if (error != TIMEOUT_ERROR)
         {
-            // Connection errors, timeouts, etc.
+            // Connection errors.
             logError(IC_NAME, "Indexer connection error: %s", error.c_str());
         }
 
         // Throw for all non-silenced errors
-        std::string errorMessage = error;
+        auto errorMessage = explainError(error, m_requestTimeoutMs);
         if (statusCode != NOT_USED)
         {
             errorMessage += " (Status code: " + std::to_string(statusCode) + ")";
@@ -1123,14 +1241,14 @@ void IndexerConnector::initialize(const nlohmann::json& templateData,
                                .data = templateData,
                                .secureCommunication = secureCommunication},
         PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-        ConfigurationParameters {});
+        ConfigurationParameters {.timeout = m_requestTimeoutMs});
 
     // Initialize Index.
     HTTPRequest::instance().put(RequestParametersJson {.url = HttpURL(selector->getNext() + "/" + m_indexName),
                                                        .data = templateData.at("template"),
                                                        .secureCommunication = secureCommunication},
                                 PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                ConfigurationParameters {});
+                                ConfigurationParameters {.timeout = m_requestTimeoutMs});
 
     // At this point the template is already created or updated and the index initialized.
     try
@@ -1141,7 +1259,7 @@ void IndexerConnector::initialize(const nlohmann::json& templateData,
                                                            .data = templateData.at("template"),
                                                            .secureCommunication = secureCommunication},
                                     PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                    ConfigurationParameters {});
+                                    ConfigurationParameters {.timeout = m_requestTimeoutMs});
     }
     catch (const std::exception& e)
     {
@@ -1157,7 +1275,7 @@ void IndexerConnector::initialize(const nlohmann::json& templateData,
                                                                .data = templateData.at("template"),
                                                                .secureCommunication = secureCommunication},
                                         PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                                        ConfigurationParameters {});
+                                        ConfigurationParameters {.timeout = m_requestTimeoutMs});
         }
         // Fallback legacy mechanism. Create new mappings after update.
         if (!updateMappingsData.empty())
@@ -1167,7 +1285,7 @@ void IndexerConnector::initialize(const nlohmann::json& templateData,
                                        .data = updateMappingsData,
                                        .secureCommunication = secureCommunication},
                 PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                ConfigurationParameters {});
+                ConfigurationParameters {.timeout = m_requestTimeoutMs});
         }
     }
 
@@ -1187,6 +1305,11 @@ void IndexerConnector::preInitialization(
 
     // Get index name.
     m_indexName = config.at("name").get_ref<const std::string&>();
+
+    // Not a user option: the <indexer> block of ossec.conf does not accept it.
+    m_requestTimeoutMs = config.value("request_timeout_seconds", DEFAULT_REQUEST_TIMEOUT_SECONDS) * 1000;
+    m_stepTimeoutMs = m_requestTimeoutMs * MIGRATION_STEP_TIMEOUT_FACTOR;
+    m_dataRequestTimeoutMs = m_requestTimeoutMs * DATA_REQUEST_TIMEOUT_FACTOR;
 
     if (Utils::haveUpperCaseCharacters(m_indexName))
     {
@@ -1416,9 +1539,11 @@ IndexerConnector::IndexerConnector(
             }
 
             // Send data to the indexer to be processed.
-            const auto processData = [this, &secureCommunication](const std::string& data, const std::string& url)
+            const auto processData =
+                [this, &secureCommunication, batchSize](const std::string& data, const std::string& url)
             {
                 const auto bulkSize = this->m_dispatcher->bulkSize();
+                const auto start = std::chrono::steady_clock::now();
                 constexpr auto SUCCESS_COUNT_TO_INCREASE_BULK_SIZE {5};
 
                 const auto onSuccess = [this, bulkSize](const std::string& response)
@@ -1460,7 +1585,7 @@ IndexerConnector::IndexerConnector(
                     }
                 };
 
-                const auto onError = [this, &data, bulkSize](
+                const auto onError = [this, &data, bulkSize, batchSize, start](
                                          const std::string& error, const long statusCode, const std::string& errorBody)
                 {
                     const auto retry = [this, &errorBody](const std::string& message)
@@ -1560,6 +1685,26 @@ IndexerConnector::IndexerConnector(
                             }
                         }
 
+                        if (error == TIMEOUT_ERROR)
+                        {
+                            // The same bulk would reach the limit again if the indexer needs longer for it.
+                            const auto reducedSize = std::min<uint64_t>(bulkSize, batchSize) / 2;
+                            if (reducedSize >= MINIMAL_ELEMENTS_PER_BULK)
+                            {
+                                m_successCount = 0;
+                                logDebug2(
+                                    IC_NAME, "Reducing the elements to be sent to the indexer: %llu.", reducedSize);
+                                this->m_dispatcher->bulkSize(reducedSize);
+                            }
+
+                            const auto explanation = explainError(error,
+                                                                  elapsedMs(start),
+                                                                  "The documents of index '" + m_indexName +
+                                                                      "' stay in the queue and will be sent again. ");
+                            logWarn(IC_NAME, "%s.", explanation.c_str());
+                            throw PostponedElementException(explanation);
+                        }
+
                         logError(IC_NAME,
                                  "%s, status code: %ld, response body: %s.",
                                  error.c_str(),
@@ -1572,7 +1717,7 @@ IndexerConnector::IndexerConnector(
                 HTTPRequest::instance().post(
                     RequestParameters {.url = HttpURL(url), .data = data, .secureCommunication = secureCommunication},
                     PostRequestParameters {.onSuccess = onSuccess, .onError = onError},
-                    {});
+                    ConfigurationParameters {.timeout = m_dataRequestTimeoutMs});
             };
 
             flushQuery();
@@ -1704,7 +1849,7 @@ IndexerConnector::IndexerConnector(
         {
             auto sleepTime = std::chrono::seconds(START_TIME);
             std::unique_lock lock(m_mutex);
-            auto warningPrinted {false};
+            std::optional<std::chrono::steady_clock::time_point> lastWarning;
             do
             {
                 try
@@ -1725,13 +1870,15 @@ IndexerConnector::IndexerConnector(
                               m_indexName.c_str(),
                               e.what(),
                               sleepTime.count());
-                    if (!warningPrinted)
+                    if (const auto now = std::chrono::steady_clock::now();
+                        !lastWarning || now - *lastWarning >= INIT_WARNING_INTERVAL)
                     {
                         logWarn(IC_NAME,
                                 "IndexerConnector initialization failed for index '%s', retrying until the connection "
-                                "is successful.",
-                                m_indexName.c_str());
-                        warningPrinted = true;
+                                "is successful. Reason: %s.",
+                                m_indexName.c_str(),
+                                e.what());
+                        lastWarning = now;
                     }
                 }
             } while (!m_initialized && !m_cv.wait_for(lock, sleepTime, [this]() { return m_stopping.load(); }));
