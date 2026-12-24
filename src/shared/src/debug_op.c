@@ -402,8 +402,11 @@ void os_logging_config(){
   if (OS_ReadXML(WAZUHCONF, &xml) < 0){
     flags.log_plain = 1;
     flags.log_json = 0;
+    char error[sizeof(xml.err)];
+    const unsigned int error_line = xml.err_line;
+    memcpy(error, xml.err, sizeof(error));
     OS_ClearXML(&xml);
-    mlerror_exit(LOGLEVEL_ERROR, XML_ERROR, WAZUHCONF, xml.err, xml.err_line);
+    mlerror_exit(LOGLEVEL_ERROR, XML_ERROR, WAZUHCONF, error, error_line);
   }
 
   logformat = OS_GetOneContentforElement(&xml, xmlf);
