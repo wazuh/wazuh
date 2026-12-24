@@ -636,6 +636,7 @@ void *audit_main(audit_data_t *audit_data) {
     char *path = NULL;
     directory_t *dir_it = NULL;
     OSListNode *node_it;
+    int realtime_started = 0;
     count_reload_retries = 0;
     atomic_int_set(&audit_thread_active,0);
 
@@ -676,10 +677,6 @@ void *audit_main(audit_data_t *audit_data) {
     close(audit_data->socket);
 
 whodata_teardown:
-    // Clean regexes used for parsing events
-    clean_regex();
-
-    int realtime_started = 0;
     w_mutex_lock(&syscheck.fim_realtime_mutex);
     if (syscheck.realtime == NULL) {
         if (realtime_start() < 0) {
@@ -746,6 +743,7 @@ void *audit_parse_thread() {
         os_free(audit_logs);
     }
     queue_free(audit_queue);
+    clean_regex();
 
     return NULL;
 }
