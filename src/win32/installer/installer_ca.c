@@ -97,13 +97,9 @@ static int set_permissions(const wchar_t *home)
         const wchar_t *name;
         const wchar_t *args;
     } commands[] = {
-        {0, L"", L" /reset /t"},
-        {0, L"", L" /inheritancelevel:r /q"},
-        {0, L"", L" /grant *S-1-5-32-544:(OI)(CI)F"},
-        {0, L"", L" /grant *S-1-5-18:(OI)(CI)F"},
+        {0, L"", L"\\* /reset /t"},
         {0, L"", L"\\* /grant *S-1-5-11:(OI)(CI)RX"},
         {0, L"", L"\\* /grant *S-1-5-11:RX"},
-        {0, L"", L" /grant *S-1-5-11:RX"},
         {1, L"*ossec.conf", L" /remove *S-1-5-11 /q"},
         {1, L"client.keys", L" /remove *S-1-5-11 /q"},
         {1, L"authd.pass", L" /remove *S-1-5-11 /q"},
@@ -135,7 +131,8 @@ static int set_permissions(const wchar_t *home)
     }
     dir[len - 1] = L'\0';
 
-    for (i = 0; i < sizeof(commands) / sizeof(commands[0]) && !rc; i++) {
+    /* The reset makes the files inherit from this folder: skip it if the folder ACL could not be set. */
+    for (i = installer_secure_folder(dir) ? 1 : 0; i < sizeof(commands) / sizeof(commands[0]) && !rc; i++) {
         wchar_t *args =
             installer_wconcat(L"\"", commands[i].in_home ? home : dir, commands[i].name, L"\"", commands[i].args, NULL);
 

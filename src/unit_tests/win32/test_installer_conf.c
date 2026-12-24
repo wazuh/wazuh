@@ -12,6 +12,7 @@
 #include <setjmp.h>
 #include <cmocka.h>
 #include <windows.h>
+#include <sddl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -393,6 +394,28 @@ static void test_is_drive_root(void **state) {
     assert_int_equal(installer_is_drive_root(L"\\\\server\\share\\"), 0);
 }
 
+static void test_secure_folder(void **state) {
+    char dir[MAX_PATH];
+    BYTE sd[1024];
+    LPWSTR sddl = NULL;
+    wchar_t *home;
+    DWORD n;
+
+    (void)state;
+    make_dir(dir, "secure");
+    home = wide(dir);
+    assert_int_equal(installer_secure_folder(home), 0);
+    assert_true(GetFileSecurityW(home, DACL_SECURITY_INFORMATION, sd, sizeof(sd), &n));
+    assert_true(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &sddl, NULL));
+    /* Wine maps the ACL to the Unix mode, so the exact entries cannot be compared. */
+    assert_non_null(wcsstr(sddl, L"(A;OICI;FA;;;SY)"));
+    assert_null(wcsstr(sddl, L";;;WD)"));
+    LocalFree(sddl);
+    assert_true(RemoveDirectoryA(dir));
+    assert_int_equal(installer_secure_folder(home), -1);
+    free(home);
+}
+
 static void test_wait_exit(void **state) {
     wchar_t self[MAX_PATH];
     STARTUPINFOW si;
@@ -438,6 +461,7 @@ int main(void) {
         cmocka_unit_test(test_remove_all),
         cmocka_unit_test(test_remove_all_drive_root),
         cmocka_unit_test(test_is_drive_root),
+        cmocka_unit_test(test_secure_folder),
         cmocka_unit_test(test_wait_exit),
     };
 
