@@ -19,6 +19,7 @@ void *read_fullcommand(logreader *lf, int *rc, int drop_it) {
     char *p;
     char str[OS_MAXSTR + 1];
     char strfinal[OS_MAXSTR + 1];
+    const size_t max_read = OS_MAXSTR - OS_LOG_HEADER - 256;
     FILE *cmd_output;
 
     str[OS_MAXSTR] = '\0';
@@ -42,12 +43,20 @@ void *read_fullcommand(logreader *lf, int *rc, int drop_it) {
              : lf->command);
     cmd_size = strlen(str);
 
-    n = fread(str + cmd_size, 1, OS_MAXSTR - OS_LOG_HEADER - 256, cmd_output);
+    /* One byte more than max_read tells a cut output from one that fills it exactly */
+    n = fread(str + cmd_size, 1, max_read + 1, cmd_output);
     if (n > 0) {
-        str[cmd_size + n] = '\0';
+        const bool cut = n > max_read;
+
+        n = cmd_size + (cut ? max_read : n);
+        str[n] = '\0';
+
+        /* Output cut by the buffer: drop the partial last line */
+        if (cut && str[n - 1] != '\n' && (p = strrchr(str + cmd_size, '\n')) != NULL) {
+            n = (size_t)(p - str);
+        }
 
         /* Trim trailing \n and \r from the output only; the header's \n stays */
-        n += cmd_size;
         while (n > cmd_size && (str[n - 1] == '\n' || str[n - 1] == '\r')) {
             n--;
         }
