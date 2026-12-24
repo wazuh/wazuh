@@ -18,7 +18,7 @@ For module overview and architecture, see [Client Module](README.md).
 
 Configures the agent's connection to the Wazuh manager.
 
-`<client>` is the 4.X name of this block and is renamed to `<agent>` in 5.0; the inner block is `<manager>`. A configuration left by a 4.X agent still starts, and two things are read out of the legacy block: the manager in `<client><server>`, an `<address>` with the port defaulting to `1517` or an `<endpoint>`, and the whole `<client><enrollment>` sub-block, so an upgraded agent keeps the identity it enrolls with. When the block names several managers the agent connects to one and names the others in a warning. Every other option directly inside `<client>` is ignored and warned about at startup; the other options nested in its `<server>` block, such as `<port>` and `<protocol>`, are dropped without a message. Rename the block to `<agent><manager>` to keep them all.
+`<client>` is the 4.X name of this block and is renamed to `<agent>` in 5.0; the inner block is `<manager>`. A configuration left by a 4.X agent still starts, and two things are read out of the legacy block: the manager in `<client><server>`, an `<address>` with the port defaulting to `1517` or an `<endpoint>`, and the whole `<client><enrollment>` sub-block, so an upgraded agent keeps the identity it enrolls with. An `<agent>` block that sets a manager wins wherever it sits in the file; otherwise the first `<client>` block naming one decides it (its last `<endpoint>`, else its last `<address>`), and every other manager is named in a warning. Every other option directly inside `<client>` is ignored and warned about at startup (`config-profile`, `notify_time`, `auto_restart` and `disable-active-response` with `Configure it under <agent>.`); the other options nested in its `<server>` block, such as `<port>` and `<protocol>`, are dropped without a message. Renaming `<client>` to `<agent>` is not enough, since `<agent>` rejects `<server>`: write the manager as `<agent><manager><endpoint>` (for a legacy `<address>`, the startup log prints the line to paste) and move the other options under `<agent>`.
 
 ### manager
 
@@ -206,7 +206,9 @@ How strictly the agent verifies the manager's TLS certificate.
 TLS 1.3 ciphersuite list to offer during the handshake.
 
 - **Default value:** None (libcurl/OpenSSL default TLS 1.3 ciphersuites)
-- **Allowed values:** Colon-separated list of TLS 1.3 ciphersuite names
+- **Allowed values:** Colon-separated list of TLS 1.3 ciphersuite names: `TLS_AES_128_GCM_SHA256`,
+  `TLS_AES_256_GCM_SHA384`, `TLS_CHACHA20_POLY1305_SHA256`, `TLS_AES_128_CCM_SHA256`, `TLS_AES_128_CCM_8_SHA256`.
+  Any other name (a TLS 1.2 cipher included) or an empty element is rejected at startup.
 - **Example:** `TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256`
 
 ### The trust anchor
@@ -298,7 +300,7 @@ changed module limits.
 
 ### enrollment
 
-Agent auto-enrollment configuration block (optional). Since 5.0.0 (#38465),
+Agent auto-enrollment configuration block (optional). Since 5.0.0,
 enrollment runs over the same HTTPS channel and TLS material as every other
 manager endpoint — it dials `<agent><manager>` and presents `<agent><ssl>`,
 instead of opening a second connection to `authd` on port 1515. There is no
@@ -499,6 +501,9 @@ for one `/stateful` session.
 
 - **`size`** — Default `1MB`. Positive byte count with the usual suffixes, up to `1GB`.
 - **`interval`** — Default `10s`. Positive duration, up to one day.
+- **Centralized configuration:** `<batch>` is the only `<agent>` option a group's `agent.conf` can set. A limit
+  it names overrides the local one; a limit it leaves out keeps the local value (see
+  [Centralized configuration](../agent-management/centralized-configuration.md)).
 - **Note:** `size` has to stay under the manager's request-body caps, which the agent cannot see.
   Up to `remoted.auth_max_body_size` (5 MiB by default) an oversized batch is answered `413` and the
   agent splits it and resends smaller without losing events. Above `<remote><https><max_body_size>`
@@ -603,15 +608,18 @@ Additional client settings can be configured in the internal options file.
 ### General Settings
 
 ```ini
-# Debug level for agentd (0=no debug, 1=basic, 2=verbose)
+# Debug level of wazuh-agentd and wazuh-agent-auth (0=no debug, 1=basic, 2=verbose; default: 0)
 agent.debug=0
 
-# Remote configuration enabled (0=no, 1=yes, default: 1)
+# Apply the group's shared agent.conf (0=no, 1=yes, default: 1)
 agent.remote_conf=1
 
-# State reporting interval in seconds (default: 5)
+# Seconds between rewrites of var/run/wazuh-agentd.state (0-86400, 0 disables the file, default: 5)
 agent.state_interval=5
 ```
+
+On Windows, `wazuh-agentd` and the modules run inside the agent service, whose debug level is
+`windows.debug` (`0`-`2`, default `0`) instead of `agent.debug`.
 
 ### HTTPS Connection Timing
 
@@ -653,6 +661,8 @@ agent.https_stateful_timeout=90000
 
 # Retry backoff, full jitter: the delay before attempt n is uniform in
 # [0, min(cap, base * 2^n)], reset on success, tracked per stream.
+# Base in milliseconds (default: 1000, range 100-60000); cap in
+# milliseconds (default: 60000, range 1000-3600000)
 agent.https_backoff_base=1000
 agent.https_backoff_cap=60000
 
@@ -672,7 +682,7 @@ agent.https_unknown_agent_retry=30000
 agent.https_compression_enabled=1
 
 # Largest WPK accepted by a remote_upgrade download, in bytes
-# (default: 209715200 = 200 MiB)
+# (default: 209715200 = 200 MiB, range 1048576-2147483647)
 agent.https_wpk_max_download_bytes=209715200
 
 # Per-stream retry budgets, total tries (range 1-64)
@@ -698,7 +708,8 @@ next talks to the manager.
 # Enrollment retry ramp, shared by the initial-enrollment loop and the
 # https_client re-enrollment loop: the delay grows by <delta> seconds after
 # each failed attempt, up to <max>. Both loops read these same two options,
-# so they cannot drift apart.
+# so they cannot drift apart. Delta in seconds (default: 5, range 1-3600);
+# max in seconds (default: 60, range 1-86400).
 agent.enrollment_retry_delta=5
 agent.enrollment_retry_max=60
 ```
@@ -729,10 +740,10 @@ value is read once, when the agent starts.
 ### Buffer Settings
 
 ```ini
-# Warning level for buffer usage percentage (default: 90)
+# Warning level for buffer usage percentage (1-100, default: 90)
 agent.warn_level=90
 
-# Normal level for buffer usage percentage (default: 70)
+# Normal level for buffer usage percentage (0 to agent.warn_level - 1, default: 70)
 agent.normal_level=70
 
 # Seconds the buffer must stay full before the agent reports flooding (1-600, 0 uses the default, default: 15)
@@ -868,6 +879,16 @@ configuration error).
   active-response timeouts. Do not set it on Windows agents.
 - **Note:** Active response behavior is controlled by the active-response module configuration, not by this client-side setting
 - **Recommendation:** Remove from configuration; use `<active-response><disabled>` in the active-response module instead
+
+### Other legacy tags under `<agent>`
+
+Accepted so an old configuration still starts:
+
+| Tag | Behavior |
+|---|---|
+| `<server-ip>`, `<server-hostname>` | Still read as a manager address (port `1517`, the default prefix), with the warning `The <server-ip> tag is deprecated, please use <manager><endpoint> instead.`. `<server-ip>` must be an IP address; a `<server-hostname>` holding `/` is rejected |
+| `<local_ip>` | No effect; warns `The <local_ip> tag has no functionality, so it will have no effect.` |
+| `<force_reconnect_interval>` | No effect; warns `Deprecated option 'force_reconnect_interval' is not longer available.` |
 
 ---
 

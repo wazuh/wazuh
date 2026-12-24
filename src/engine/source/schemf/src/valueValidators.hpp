@@ -167,29 +167,62 @@ inline ValueValidator getStringValidator()
 namespace detail
 {
 
-/**
- * @brief Checks the exact layout YYYY-MM-DDTHH:MM:SS[.fraction]Z, with two-digit fields and nothing after the zone.
- *
- * The zone is 'Z' or 'Zulu': the index mapping accepts both, and 'Zulu' is the only zone id that starts with 'Z'.
- *
- * The date library accepts single-digit fields and ignores trailing text, while the index mapping rejects both.
- * The fraction length is not capped here: parsing into nanoseconds rejects more than 9 digits, as the mapping does.
- */
-inline bool isIsoUtcLayout(std::string_view val)
+/** @brief Checks that val starts with layout, where 'D' stands for a digit and any other char for itself. */
+inline bool matchesLayout(std::string_view val, std::string_view layout)
 {
-    constexpr std::string_view LAYOUT {"DDDD-DD-DDTDD:DD:DD"};
-    if (val.size() <= LAYOUT.size())
+    if (val.size() < layout.size())
     {
         return false;
     }
 
-    for (std::size_t i = 0; i < LAYOUT.size(); ++i)
+    for (std::size_t i = 0; i < layout.size(); ++i)
     {
         const auto isDigit = std::isdigit(static_cast<unsigned char>(val[i])) != 0;
-        if (LAYOUT[i] == 'D' ? !isDigit : val[i] != LAYOUT[i])
+        if (layout[i] == 'D' ? !isDigit : val[i] != layout[i])
         {
             return false;
         }
+    }
+
+    return true;
+}
+
+/** @brief Checks a numeric zone offset of the exact form [+-]HH:MM, with hours up to 14 and minutes below 60. */
+inline bool isNumericOffset(std::string_view zone)
+{
+    if (zone.size() != 6 || (zone[0] != '+' && zone[0] != '-') || !matchesLayout(zone.substr(1), "DD:DD"))
+    {
+        return false;
+    }
+
+    const auto hours = (zone[1] - '0') * 10 + (zone[2] - '0');
+    const auto minutes = (zone[4] - '0') * 10 + (zone[5] - '0');
+    return hours <= 14 && minutes < 60;
+}
+
+/**
+ * @brief Checks the exact layout YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS[.fraction]<zone>, with two-digit fields and nothing
+ * after the zone. Returns the part without the zone, or an empty view if the layout does not match.
+ *
+ * The zone is 'Z', 'Zulu' or a numeric offset [+-]HH:MM: the index mapping accepts them, and 'Zulu' is the only zone
+ * id that starts with 'Z'. A date without time takes no zone.
+ *
+ * The date library accepts single-digit fields and ignores trailing text, while the index mapping rejects both.
+ * The fraction is capped at 9 digits here, as the mapping does: the date library would stop reading after 9 digits and
+ * ignore the rest, since the zone is not part of the parsed text.
+ */
+inline std::string_view isoDateTimePart(std::string_view val)
+{
+    constexpr std::string_view DATE_LAYOUT {"DDDD-DD-DD"};
+    constexpr std::string_view LAYOUT {"DDDD-DD-DDTDD:DD:DD"};
+    if (val.size() == DATE_LAYOUT.size())
+    {
+        return matchesLayout(val, DATE_LAYOUT) ? val : std::string_view {};
+    }
+
+    if (val.size() <= LAYOUT.size() || !matchesLayout(val, LAYOUT))
+    {
+        return {};
     }
 
     auto pos = LAYOUT.size();
@@ -201,14 +234,14 @@ inline bool isIsoUtcLayout(std::string_view val)
             ++pos;
         }
 
-        if (pos == fractionStart)
+        if (pos == fractionStart || pos - fractionStart > 9)
         {
-            return false;
+            return {};
         }
     }
 
     const auto zone = val.substr(pos);
-    return zone == "Z" || zone == "Zulu";
+    return zone == "Z" || zone == "Zulu" || isNumericOffset(zone) ? val.substr(0, pos) : std::string_view {};
 }
 
 } // namespace detail
@@ -216,37 +249,55 @@ inline bool isIsoUtcLayout(std::string_view val)
 namespace detail
 {
 
-/**
- * @brief Parses a date in the layout checked by isIsoUtcLayout, with every field in range.
- *
- * @return The parsed fields, or nothing if the value is not a valid date.
- */
-inline std::optional<date::fields<std::chrono::nanoseconds>> parseIsoUtcDate(std::string_view val)
+/** @brief A date parsed by parseIsoDate(): its fields as written and the offset of its zone from UTC. */
+struct ParsedDate
 {
-    if (!isIsoUtcLayout(val))
+    date::fields<std::chrono::nanoseconds> fields;
+    std::chrono::minutes offset;
+};
+
+/**
+ * @brief Parses a date in the layout checked by isoDateTimePart, with every field in range.
+ *
+ * @return The parsed date, or nothing if the value is not a valid date.
+ */
+inline std::optional<ParsedDate> parseIsoDate(std::string_view val)
+{
+    const auto dateTime = isoDateTimePart(val);
+    if (dateTime.empty())
     {
         return std::nullopt;
     }
 
-    std::istringstream stream {std::string(val)};
+    std::istringstream stream {std::string(dateTime)};
     stream.imbue(std::locale::classic());
-    date::fields<std::chrono::nanoseconds> fields {};
+    ParsedDate parsed {};
     std::string abbrev {};
-    std::chrono::minutes offset {0};
-    stream >> date::parse("%Y-%m-%dT%H:%M:%SZ", fields, abbrev, offset);
+    std::chrono::minutes ignored {0};
+    stream >> date::parse(dateTime.size() == 10 ? "%Y-%m-%d" : "%Y-%m-%dT%H:%M:%S", parsed.fields, abbrev, ignored);
     if (stream.fail())
     {
         return std::nullopt;
     }
 
     // The date library does not check ranges: month 13, February 31 or hour 25 parse fine
+    const auto& fields = parsed.fields;
     if (!fields.ymd.ok() || fields.tod.hours() >= std::chrono::hours {24}
         || fields.tod.minutes() >= std::chrono::minutes {60} || fields.tod.seconds() >= std::chrono::seconds {60})
     {
         return std::nullopt;
     }
 
-    return fields;
+    // isoDateTimePart() already checked the zone: 'Z', 'Zulu' or [+-]HH:MM
+    const auto zone = val.substr(dateTime.size());
+    if (isNumericOffset(zone))
+    {
+        const auto hours = (zone[1] - '0') * 10 + (zone[2] - '0');
+        const auto minutes = (zone[4] - '0') * 10 + (zone[5] - '0');
+        parsed.offset = std::chrono::minutes {(zone[0] == '-' ? -1 : 1) * (hours * 60 + minutes)};
+    }
+
+    return parsed;
 }
 
 } // namespace detail
@@ -264,7 +315,7 @@ inline ValueValidator getDateValidator()
 
         std::string_view val;
         value.getString(val);
-        if (!detail::parseIsoUtcDate(val))
+        if (!detail::parseIsoDate(val))
         {
             return base::Error {"Invalid date"};
         }
@@ -290,17 +341,22 @@ inline ValueValidator getDateNanosValidator()
 
         std::string_view val;
         value.getString(val);
-        const auto fields = detail::parseIsoUtcDate(val);
-        if (!fields)
+        const auto parsed = detail::parseIsoDate(val);
+        if (!parsed)
         {
             return base::Error {"Invalid date"};
         }
 
-        // Compared by day and time of day: the nanosecond count of a date past the maximum overflows int64
+        // Compared in whole seconds and the fraction apart: the nanosecond count of a date past the maximum
+        // overflows int64. The zone's offset moves the instant, so it is applied before comparing.
         constexpr auto MAX = std::chrono::nanoseconds::max();
-        constexpr auto MAX_DAY = std::chrono::floor<date::days>(MAX);
-        const auto day = date::sys_days {fields->ymd}.time_since_epoch();
-        if (day.count() < 0 || day > MAX_DAY || (day == MAX_DAY && fields->tod.to_duration() > MAX - MAX_DAY))
+        constexpr auto MAX_SECONDS = std::chrono::floor<std::chrono::seconds>(MAX);
+        const auto timeOfDay = parsed->fields.tod.to_duration();
+        const auto wholeSeconds = std::chrono::floor<std::chrono::seconds>(timeOfDay);
+        const auto fraction = timeOfDay - wholeSeconds;
+        const auto seconds = std::chrono::seconds {date::sys_days {parsed->fields.ymd}.time_since_epoch()}
+                             + wholeSeconds - parsed->offset;
+        if (seconds.count() < 0 || seconds > MAX_SECONDS || (seconds == MAX_SECONDS && fraction > MAX - MAX_SECONDS))
         {
             return base::Error {
                 "Date out of the date_nanos range [1970-01-01T00:00:00Z, 2262-04-11T23:47:16.854775807Z]"};
@@ -329,10 +385,23 @@ inline ValueValidator getIpValidator()
             return base::Error {"Invalid IP"};
         }
 
-        const std::string address {val};
+        std::string address {val};
+
+        // The mapping takes an IPv6 address followed by '%' and any non-empty zone, but no zone on an embedded IPv4
+        const auto zone = address.find('%');
+        if (zone != std::string::npos)
+        {
+            if (zone + 1 == address.size() || address.find('.') < zone)
+            {
+                return base::Error {"Invalid IP"};
+            }
+            address.resize(zone);
+        }
+
         in_addr ipv4 {};
         in6_addr ipv6 {};
-        if (inet_pton(AF_INET, address.c_str(), &ipv4) != 1 && inet_pton(AF_INET6, address.c_str(), &ipv6) != 1)
+        if ((zone != std::string::npos || inet_pton(AF_INET, address.c_str(), &ipv4) != 1)
+            && inet_pton(AF_INET6, address.c_str(), &ipv6) != 1)
         {
             return base::Error {"Invalid IP"};
         }

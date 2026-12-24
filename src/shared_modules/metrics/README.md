@@ -26,9 +26,7 @@ discipline) with three deliberate differences:
 
 The distinct target (`wazuh_metrics`) and namespace (`wazuh::metrics`) are
 load-bearing: the engine's `fastmetrics` targets live in the same build tree,
-and a second `Manager` under the same name would be a silent ODR trap. The
-planned unification is the engine aliasing `namespace fastmetrics =
-wazuh::metrics;` and dropping its copy — additive API changes only.
+and a second `Manager` under the same name would be a silent ODR trap.
 
 ## Requirements
 
@@ -37,7 +35,7 @@ wazuh::metrics;` and dropping its copy — additive API changes only.
 | # | Requirement | Status |
 |---|---|---|
 | RF-1 | Counter / gauge / histogram / pull types behind `IMetric` interfaces, each registered through `IManager` with optional `description`/`unit` metadata. `SlidingWindowRate` is a standalone helper: not an `IMetric`, never in the registry or the dump | kept |
-| RF-2 | Thread-safe registry: `getOrCreate*` is idempotent (same name → same instance); re-registering a name under a **different type** throws | kept |
+| RF-2 | Thread-safe registry: `getOrCreate*` is idempotent (same name → same instance); re-registering a name under a **different type** throws `std::invalid_argument`. `registerPullMetric*` on a name already registered (any type) is a silent no-op: the first registration stays | kept |
 | RF-3 | Histograms answer p50/p90/p99 snapshots with bounded relative error (~12.5%, 128 log-linear buckets: 32 octaves × 4 sub-buckets, so an observation of 2^32 or more lands in the last bucket and only the exact `max` still reports it); min/max are exact and the percentiles are clamped into `[min, max]`, so `min <= p50 <= p90 <= p99 <= max` always holds within a snapshot; percentiles are computed only on `snapshot()` | kept |
 | RF-4 | `dumpJson()` is deterministic: entries sorted by name, exact unsigned integers for counters/counts, `description`/`unit` omitted when not registered, envelope with daemon name + ISO-8601 UTC timestamp | kept |
 | RF-5 | Scalar entries carry the engine-compatible `{name, type, enabled, value}` shape so tooling treats both dumps alike | kept |

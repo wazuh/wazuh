@@ -1,6 +1,6 @@
 # Database Schema
 
-The `agent_info` module uses a local SQLite database to persist agent metadata, group memberships, and its own operational state. This enables change detection and ensures that the module can resume its functions correctly after a restart.
+The `agent_info` module uses a local SQLite database, `queue/agent_info/db/agent_info.db` under the installation directory (`/var/ossec/queue/agent_info/db/agent_info.db` on Linux), to persist agent metadata, group memberships, and its own operational state. This enables change detection and ensures that the module can resume its functions correctly after a restart.
 
 ---
 

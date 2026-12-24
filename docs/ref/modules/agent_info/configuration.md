@@ -2,7 +2,7 @@
 
 Complete configuration reference for the Agent Info module.
 
-The agent info module collects and synchronizes agent metadata including system information, network configuration, and group memberships. This module is agent-only.
+The agent info module collects and synchronizes agent metadata: the agent's identity, operating system information, group memberships and the manager cluster name. This module is agent-only.
 
 For module overview and architecture, see [Agent Info Module](README.md).
 
@@ -105,7 +105,7 @@ The agent info module collects:
 2. **Data gathering:** Collects current system and agent metadata
 3. **Change detection:** Compares with previous scan to detect changes
 4. **Synchronization:** If changes detected, initiates coordination with other modules
-5. **Update manager:** Sends updated metadata to manager (agents only)
+5. **Update manager:** Sends the updated metadata to the manager
 6. **Integrity check:** Periodically verifies consistency based on `integrity_interval`
 
 ---
@@ -190,13 +190,10 @@ tail -f /var/ossec/logs/ossec.log | grep agent-info
 
 ### View Collected Metadata
 
-**On manager (query agent info through the Server API, master node):**
-```bash
-# View agent system information
-TOKEN=$(curl -s -k -u wazuh:<WAZUH_MANAGER_API_PASSWORD> -X POST "https://localhost:55000/security/user/authenticate?raw=true")
-curl -s -k -X GET "https://localhost:55000/agents?agents_list=001&pretty=true" \
-    -H "Authorization: Bearer $TOKEN"
-```
+**On the indexer:** the module's data is not what the Server API's agent list shows. A metadata or groups
+change is written to the `wazuh.agent.*` fields of every document the agent has in the indices of the coordinated
+modules: `wazuh-states-fim-*`, `wazuh-states-sca`, `wazuh-states-inventory-*` and `wazuh-states-vulnerabilities`.
+Check `wazuh.agent.groups` or `wazuh.agent.host.os.version` on any of those documents.
 
 **On agent (check synchronization status):**
 ```bash

@@ -537,6 +537,28 @@ def test_decompress_files_aggregate_limit(get_cluster_items_mock, tmp_path):
     assert not os.path.exists(zip_path + 'dir')
 
 
+@patch('wazuh.core.cluster.cluster.get_cluster_items',
+       return_value={'intervals': {'communication': {'max_zip_size': 1073741824, 'compress_level': 0}}})
+def test_compress_decompress_files_non_utf8_name(get_cluster_items_mock, tmp_path):
+    """A file name that is not valid UTF-8 must reach the other node with the same bytes."""
+    name = os.fsdecode(b'qa5-\xff.txt')
+    wire = f'etc/shared/g/{name}'
+    os.makedirs(tmp_path / 'etc' / 'shared' / 'g')
+    with open(os.path.join(tmp_path, wire), 'wb') as f:
+        f.write(b'z')
+
+    with patch('wazuh.core.common.WAZUH_PATH', new=str(tmp_path)), \
+            patch('wazuh.core.common.CONF_PATH', new=str(tmp_path / 'etc')):
+        zip_path, logs = cluster.compress_files('worker1', [wire], {'missing': {wire: {}}, 'shared': {}})
+        assert not logs['debug']
+        ko_files, zip_dir = cluster.decompress_files(zip_path)
+
+    assert ko_files == {'missing': {wire: {}}, 'shared': {}}
+    assert os.listdir(os.fsencode(os.path.join(zip_dir, 'etc', 'shared', 'g'))) == [b'qa5-\xff.txt']
+    with open(os.path.join(zip_dir, wire), 'rb') as f:
+        assert f.read() == b'z'
+
+
 @pytest.mark.asyncio
 @patch('wazuh.core.cluster.cluster.get_cluster_items',
        return_value={'intervals': {'communication': {'max_zip_size': 1073741824}}})

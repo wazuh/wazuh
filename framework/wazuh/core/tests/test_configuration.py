@@ -395,16 +395,71 @@ def test_group_id_symlink_outside_shared(tmp_path_factory):
             configuration.upload_group_configuration('link', '<agent_config></agent_config>')
 
 
-def test_parse_internal_options():
+def test_parse_internal_options(tmp_path_factory):
     with patch('wazuh.core.common.INTERNAL_OPTIONS_CONF',
                new=os.path.join(parent_directory, tmp_path, 'configuration/noexists.conf')):
         with pytest.raises(WazuhInternalError, match=".* 1107 .*"):
             configuration.parse_internal_options('ossec', 'python')
 
-    with patch('wazuh.core.common.INTERNAL_OPTIONS_CONF',
-               new=os.path.join(parent_directory, tmp_path, 'configuration/wazuh-manager-internal-options.conf')):
+    # The file is read only when it belongs to root; the test's copy belongs to whoever runs it.
+    options = tmp_path_factory.mktemp('internal_options') / 'wazuh-manager-internal-options.conf'
+    with open(os.path.join(parent_directory, tmp_path,
+                           'configuration/wazuh-manager-internal-options.conf')) as source:
+        options.write_text(source.read() + '\nwazuh_clusterd.debug=2\n')
+    options.chmod(0o640)
+
+    with patch('wazuh.core.common.INTERNAL_OPTIONS_CONF', new=str(options)), \
+            patch('wazuh.core.configuration.INTERNAL_OPTIONS_OWNER_UID', new=os.geteuid()):
         with pytest.raises(WazuhInternalError, match=".* 1108 .*"):
             configuration.parse_internal_options('ossec', 'python')
+        assert configuration.parse_internal_options('wazuh_clusterd', 'debug') == '2'
+
+
+def test_parse_internal_options_reads_only_a_lone_file_of_its_owner(tmp_path_factory):
+    """A link, a second name, a writable mode, another owner or a FIFO is not the file to read."""
+    directory = tmp_path_factory.mktemp('internal_options')
+    target = directory / 'target.conf'
+    target.write_text('wazuh_clusterd.debug=2\n')
+    target.chmod(0o640)
+    options = directory / 'wazuh-manager-internal-options.conf'
+
+    def refused():
+        with pytest.raises(WazuhInternalError, match=".* 1107 .*"):
+            configuration.parse_internal_options('wazuh_clusterd', 'debug')
+
+    with patch('wazuh.core.common.INTERNAL_OPTIONS_CONF', new=str(options)), \
+            patch('wazuh.core.configuration.INTERNAL_OPTIONS_OWNER_UID', new=os.geteuid()):
+        options.symlink_to(target)
+        refused()
+        options.unlink()
+
+        os.link(target, options)
+        refused()
+        options.unlink()
+
+        for mode in (0o660, 0o646):
+            options.write_text('wazuh_clusterd.debug=2\n')
+            options.chmod(mode)
+            refused()
+            options.unlink()
+
+        # Returns at once: a FIFO with no writer would block a plain open
+        os.mkfifo(options, 0o640)
+        refused()
+        options.unlink()
+
+        options.mkdir()
+        refused()
+        options.rmdir()
+
+        options.write_text('wazuh_clusterd.debug=2\n')
+        options.chmod(0o640)
+        assert configuration.parse_internal_options('wazuh_clusterd', 'debug') == '2'
+
+    # The same file under another owner than the expected one
+    with patch('wazuh.core.common.INTERNAL_OPTIONS_CONF', new=str(options)), \
+            patch('wazuh.core.configuration.INTERNAL_OPTIONS_OWNER_UID', new=os.geteuid() + 1):
+        refused()
 
 
 def test_get_internal_options_value():

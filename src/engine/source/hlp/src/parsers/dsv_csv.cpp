@@ -57,6 +57,16 @@ inline Parser dsvParserFunction(std::string name,
         throw std::runtime_error(fmt::format("CSV/DSV parser needs a stop string"));
     }
 
+    for (const auto& header : headers)
+    {
+        if (hasInvalidPointerEscape(header))
+        {
+            throw std::runtime_error(fmt::format(
+                "CSV/DSV header '{}' has an invalid JSON Pointer escape ('~' must be followed by '0' or '1')",
+                header.substr(1)));
+        }
+    }
+
     const auto toStopP = syntax::parsers::toEnd(endTokens);
     // Headers come from the asset but the depth limit is enforced anyway; the closure owns the trace because a
     // failure result only keeps a view of it
@@ -92,8 +102,20 @@ inline Parser dsvParserFunction(std::string name,
             auto fValue = field.value();
 
             auto v = remaining.substr(fValue.start(), fValue.len());
-            if (!updateDoc(
-                    doc, headers[i], v, fValue.isEscaped(), std::string_view {&escapeChar, 1}, fValue.isQuoted()))
+            const std::string_view escapeView {&escapeChar, 1};
+            bool isEscaped = fValue.isEscaped();
+            std::string unescaped;
+            if (isEscaped && quoteChar != escapeChar)
+            {
+                // Only the escape characters that escape the quote or another escape character are removed. With
+                // a quote that is also the escape character, updateDoc removes the doubled quotes.
+                unescaped = v;
+                unescapeTokens(unescaped, escapeChar, {escapeView, std::string_view {&quoteChar, 1}});
+                v = unescaped;
+                isEscaped = false;
+            }
+
+            if (!updateDoc(doc, headers[i], v, isEscaped, escapeView, fValue.isQuoted()))
             {
                 return abs::makeFailure<ResultT>(txt.substr(start), depthTrace);
             }

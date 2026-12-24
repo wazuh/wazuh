@@ -578,6 +578,16 @@ def test_agent_get_agents_in_group_unbalanced_q(mock_get_groups, mock_get_agents
     mock_get_agents.assert_not_called()
 
 
+@patch('wazuh.agent.get_agents')
+@patch('wazuh.agent.get_groups', return_value=['default', 'null'])
+def test_agent_get_agents_in_group_reserved_name(mock_get_groups, mock_get_agents):
+    """A group named `null` is rejected: `group=null` would select the agents with no group."""
+    with pytest.raises(WazuhError, match='.* 1722 .*'):
+        get_agents_in_group(group_list=['null'])
+
+    mock_get_agents.assert_not_called()
+
+
 @pytest.mark.parametrize('agent_list, expected_items', [
     (['001', '002', '003'], ['001', '002', '003']),
     (['001', '400', '002', '500'], ['001', '002'])
@@ -1489,9 +1499,10 @@ async def test_agent_remove_agents_from_group_exceptions(group_mock, agents_info
         assert error == expected_error
 
 
+@patch('wazuh.agent.Wazuh')
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
 @patch('socket.socket.connect')
-def test_agent_get_outdated_agents(socket_mock, send_mock):
+def test_agent_get_outdated_agents(socket_mock, send_mock, mock_wazuh):
     """Test get_oudated_agents function from agent module.
 
     Parameters
@@ -1499,6 +1510,10 @@ def test_agent_get_outdated_agents(socket_mock, send_mock):
     outdated_agents : List of str
         List of agent ID's we expect to be outdated.
     """
+    # Mock manager version to match agent 010's version (v5.0.0)
+    # This ensures agents 001, 002, 005 with older versions are outdated, but agent 010 is up-to-date
+    mock_wazuh.return_value.to_dict.return_value = {'version': 'v5.0.0'}
+
     outdated_agents = ['001', '002', '005']
     result = get_outdated_agents(agent_list=short_agent_list)
     # Check typing
@@ -1523,10 +1538,13 @@ def test_agent_get_outdated_agents(socket_mock, send_mock):
     ('v5.0.0-alpha1', ['001', '002', '005']),
     ('Wazuh v4.14.5', ['001', '002', '005', '010']),
 ])
+@patch('wazuh.agent.Wazuh')
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
 @patch('socket.socket.connect')
-def test_agent_get_outdated_agents_compares_versions(socket_mock, send_mock, version_10, expected):
+def test_agent_get_outdated_agents_compares_versions(socket_mock, send_mock, mock_wazuh, version_10, expected):
     """An agent is outdated only when its version is older than the manager's, whatever its stored form."""
+    # The cases are relative to a v5.0.0 manager, whatever the version of this branch.
+    mock_wazuh.return_value.to_dict.return_value = {'version': 'v5.0.0'}
     test_data.cur.execute("UPDATE agent SET version = ? WHERE id = 10", (version_10,))
     try:
         result = get_outdated_agents(agent_list=short_agent_list)
@@ -1540,10 +1558,13 @@ def test_agent_get_outdated_agents_compares_versions(socket_mock, send_mock, ver
         test_data.cur.execute("UPDATE agent SET version = 'v5.0.0' WHERE id = 10")
 
 
+@patch('wazuh.agent.Wazuh')
 @patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
 @patch('socket.socket.connect')
-def test_agent_get_outdated_agents_none(socket_mock, send_mock):
+def test_agent_get_outdated_agents_none(socket_mock, send_mock, mock_wazuh):
     """Nothing is returned when no permitted agent is older than the manager."""
+    # Agent 010 runs v5.0.0, the same version as this manager.
+    mock_wazuh.return_value.to_dict.return_value = {'version': 'v5.0.0'}
     result = get_outdated_agents(agent_list=['003', '004', '010'])
     assert result.affected_items == []
     assert result.total_affected_items == 0

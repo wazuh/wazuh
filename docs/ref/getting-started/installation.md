@@ -41,6 +41,17 @@ it is installed. Upgrade the agent to 5.x first (its package no longer conflicts
 A 4.x manager is not upgraded in place: move to 5.0 as
 described in [Migrating a 4.x manager](../../guide/migration/manager-4x-to-5x.md).
 
+#### From sources
+
+`install.sh`, at the root of the source tree, builds and installs the manager the same way, and runs the same
+credential resolver at the end (`--install`, or `--upgrade` on an update; `USER_RESOLVE_CREDENTIALS="n"` skips it,
+and the manager then refuses to start until `--install` is run). It reads its answers from `USER_*` variables, in
+the environment or in `etc/preloaded-vars.conf`: `USER_INSTALL_TYPE="manager"`, `USER_DIR` for another
+installation directory, `USER_CLEANINSTALL="y"` for a clean install (it refuses an existing directory unless
+`USER_DELETE_DIR="y"`, which also deletes `/etc/wazuh-manager`, the CA's private key included), `USER_UPDATE` to
+update an existing installation in place, and `USER_AUTO_START`. The procedure and the other variables are in
+[Run from Sources](../../dev/run-sources.md#server).
+
 #### Installed layout
 
 The manager uses two directories, with no link between them:
@@ -98,7 +109,7 @@ sudo WAZUH_REMOTE_HTTPS_BIND_ADDR='0.0.0.0' WAZUH_REMOTE_HTTPS_PORT='1517' rpm -
 | `WAZUH_REMOTE_LEGACY_ENABLED` | `remote.legacy.enabled` | `yes` |
 | `WAZUH_REMOTE_LEGACY_PORT` | `remote.legacy.port` | `1514` |
 | `WAZUH_REMOTE_LEGACY_PROTOCOL` | `remote.legacy.protocol` | `tcp` |
-| `WAZUH_REMOTE_LEGACY_LOCAL_IP` | `remote.legacy.local_ip` | `0.0.0.0` (not written when `WAZUH_REMOTE_LEGACY_IPV6='yes'`, so remoted listens on `::`) |
+| `WAZUH_REMOTE_LEGACY_LOCAL_IP` | `remote.legacy.local_ip` | `0.0.0.0` (not written when `WAZUH_REMOTE_LEGACY_IPV6='yes'`, so remoted listens on `::`). An address given here must be of the family `WAZUH_REMOTE_LEGACY_IPV6` selects (`0.0.0.0` excepted): the installer validates the file it generates and stops on a mismatch |
 | `WAZUH_REMOTE_LEGACY_QUEUE_SIZE` | `remote.legacy.queue_size` | `131072` |
 | `WAZUH_REMOTE_LEGACY_IPV6` | `remote.legacy.ipv6` | not set (`no`) |
 | `WAZUH_REMOTE_LEGACY_RIDS_CLOSING_TIME` | `remote.legacy.rids_closing_time` | not set (`5m`) |
@@ -260,7 +271,8 @@ the installation directory `/var/wazuh-manager`, and the credential check refuse
 ### Start the manager
 
 On a fresh installation neither the packages nor `install.sh` start or enable the service: you start
-it when the deployment is ready. (An upgrade restarts a manager that was running before it.) An
+it when the deployment is ready. (A package upgrade restarts a manager that was running before it; an
+`install.sh` update always starts it.) An
 enablement you made earlier does not carry over a purge (`dpkg --purge`, `rpm -e`): it is removed with the
 package, so a later installation starts disabled; `dpkg --remove` keeps it. Set
 `USER_AUTO_START="y"` in `etc/preloaded-vars.conf` to have `install.sh` start it anyway. A fresh package
@@ -294,6 +306,19 @@ sudo /var/wazuh-manager/bin/wazuh-manager-control status
 `1` when any of them is down (`<daemon> not running...`, `<daemon> refused its configuration...` after a start that
 refused it, or `<daemon> failed to start...`). `wazuh-manager-apid` is listed only on a master node, and
 `wazuh-manager-authd` only when `auth.disabled` is not set.
+
+Then check that the Server API answers. It runs on the master node, and every node is one until you configure
+the cluster. Log in as `wazuh`, whose password is the `WAZUH_MANAGER_API_PASSWORD` line of
+`/etc/wazuh-manager/export/credentials.env` ([The published passwords](credentials.md#the-published-passwords)),
+and request `GET /`:
+
+```bash
+TOKEN=$(curl -s -k -u wazuh:<WAZUH_MANAGER_API_PASSWORD> -X POST "https://localhost:55000/security/user/authenticate?raw=true")
+curl -s -k -H "Authorization: Bearer $TOKEN" "https://localhost:55000/?pretty=true"
+```
+
+The answer carries the API's `title`, its `api_version` (the manager's version), `revision` and the node's
+`hostname`.
 
 If it refuses to start, `wazuh-manager-control` (and so the journal) prints one line ending in `Exiting`:
 `wazuh-manager.conf: Configuration error.` or `<daemon>: Configuration error.` for the configuration, or
@@ -534,21 +559,9 @@ Verify the agent is running:
 sudo systemctl status wazuh-agent
 ```
 
-Shortly after its first connection the agent reloads itself once. It downloads its group's shared configuration from the manager and applies it, and `/var/ossec/logs/ossec.log` records:
+Shortly after its first connection the agent reloads itself once to apply its group's shared configuration. This is expected, not a crash, and the service stays active; see [After enrollment](../modules/client/README.md#after-enrollment). To check that it reached the manager, see [Verifying the agent connected](#verifying-the-agent-connected).
 
-```
-Agent is reloading due to shared configuration changes.
-```
-
-This is expected, not a crash: `systemctl status` shows the reload, and the service stays active. With `<auto_restart>no</auto_restart>` the first reload still happens and logs `Agent is reloading to apply startup hash validated configuration.` instead. See [After enrollment](../modules/client/README.md#after-enrollment) for why, and [`auto_restart`](../modules/client/configuration.md#auto_restart).
-
-#### Controlling the agent on systemd hosts
-
-Both `systemctl` (`sudo systemctl restart wazuh-agent`) and `wazuh-control` stop, restart and reload the agent. While `wazuh-agent.service` runs the agent, `/var/ossec/bin/wazuh-control stop`, `restart` and `reload` hand the action to `systemctl` and print `wazuh-agent.service is managed by systemd: running 'systemctl <action> wazuh-agent.service'.`. That way systemd keeps tracking the daemons. Otherwise systemd would stop the agent right after `wazuh-control restart` printed `Completed.`. If the unit is still starting or reloading, `wazuh-control` first waits for it to finish, for up to 95 seconds. `wazuh-control restart` still tests the configuration first, and if the test fails it leaves the running agent untouched. `wazuh-control start` and `status` always run in `wazuh-control`, and so does every action of an agent installed in a directory other than the one the unit runs. While the unit is starting, `wazuh-control start` waits for that start to finish, then starts only the daemons that are still down.
-
-An agent started with `wazuh-control start` runs outside the unit. `systemctl start wazuh-agent` or `systemctl restart wazuh-agent`, including the restart a manager sends, stops those daemons first and starts them again under the unit, so that is also how to move such an agent under systemd.
-
-Set `WAZUH_CONTROL_SKIP_SYSTEMD=1` to keep every action in `wazuh-control`.
+To stop, restart or reload it later, use `systemctl` or `/var/ossec/bin/wazuh-control`; how the two share the agent is described in [Start/Stop Service](../modules/client/README.md#startstop-service).
 
 ### macOS
 
@@ -646,7 +659,7 @@ The agent adds the usage listed in [Requirements](requirements.md#agent) to the 
 #### Enrollment
 
 **`WAZUH_ENROLLMENT_TOKEN`**\
-The enrollment token minted on the manager. The only way to register an agent. The installer decodes it, writes the manager address it carries into `<agent><manager><endpoint>`, and stores the token at `etc/enrollment_token` (`0600`, readable only by root; SYSTEM and Administrators only on Windows). The agent consumes it on its first start: it fetches the manager's CA, checks it against the token's pin, installs it as the trust anchor at `etc/certs/root-ca.pem`, enrolls over a fully verified connection, and deletes the token file.
+The enrollment token minted on the manager. The only way to register an agent. The installer decodes it, writes the manager address it carries into `<agent><manager><endpoint>`, and stores the token for the agent, which consumes it on its first start: it installs the manager's CA as its trust anchor, enrolls over a verified connection, and deletes the token. Where the token is stored and each step of that bootstrap are described in [Enrollment token](../modules/client/configuration.md#enrollment-token).
 
 A token install needs no TLS configuration of any kind. The anchor arrives with the token.
 
@@ -670,7 +683,7 @@ The mode it writes governs the agent's connections once it is enrolled, not the 
 Sets the agent's name for identification in the Wazuh server. Writes `<enrollment><agent_name>`. Default: system hostname. Deprecated alias on Windows: `AGENT_NAME`.
 
 **`WAZUH_AGENT_GROUP`**\
-Assigns the agent to one or more groups at enrollment, comma-separated. Writes `<enrollment><groups>`. Default: `default`. Deprecated alias: `WAZUH_GROUP` (`GROUP` on Windows).
+Assigns the agent to one or more groups at enrollment, comma-separated. Writes `<enrollment><groups>`. Default: none; the request names no group and the manager assigns the agent to `default`. Deprecated alias: `WAZUH_GROUP` (`GROUP` on Windows).
 
 #### Advanced options
 
@@ -681,7 +694,7 @@ Interval in seconds between keep-alive notifications to the manager. Writes `<ag
 Targets `<agent><time-reconnect>`, an option that is deprecated and ignored. Deprecated alias on Windows: `TIME_RECONNECT`.
 
 **`ENROLLMENT_DELAY`**\
-Delay in seconds between a successful enrollment and the first connection attempt. Writes `<enrollment><delay_after_enrollment>`. Default: `20`. `0` is rejected by the agent's configuration parser.
+Delay in seconds between an enrollment the agent runs itself (an agent with no key and no token, or a re-enrollment) and its first connection with the new key. Writes `<enrollment><delay_after_enrollment>`. Default: `20`. `0` is rejected by the agent's configuration parser. It is not applied after a token bootstrap, so a token install connects at once; see [`delay_after_enrollment`](../modules/client/configuration.md#delay_after_enrollment).
 
 #### Variables removed in 5.0
 

@@ -1,6 +1,6 @@
 # Log collectors
 
-Logcollector reads events from different log sources on the monitored endpoint. Each source is configured with a `<localfile>` block in `ossec.conf`, where `<log_format>` selects the collector.
+Logcollector reads events from different log sources on the monitored endpoint. Each source is configured with a `<localfile>` block in `ossec.conf`, where `<log_format>` selects the collector. The main formats are below; every accepted value is listed under [`log_format`](configuration.md#log_format).
 
 | Format | Operating system | Description |
 |--------|-----------------|-------------|
@@ -68,7 +68,7 @@ The agent wrapped each event in a JSON object containing a human-readable messag
 
 #### Wazuh 5.0
 
-The agent now forwards the native Windows Event XML exactly as returned by `EvtRender()`, matching the export format of Windows Event Viewer:
+The agent now forwards the native Windows Event XML returned by `EvtRender()`, matching the export format of Windows Event Viewer. The only change is that line breaks, and the tabs that follow a line break or a colon, are replaced by spaces, so each event is a single line:
 
 ```xml
 <Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
@@ -91,7 +91,7 @@ Key differences from the previous format:
 
 - No `<?xml version="1.0" encoding="UTF-8"?>` declaration.
 - `<Event>` is the root element.
-- Namespaces and attributes are preserved exactly as provided by the EventChannel API.
+- Namespaces and attributes are preserved as provided by the EventChannel API.
 
 This change standardizes event data for downstream processing and makes forwarded events directly comparable to native Windows Event Viewer exports.
 
@@ -134,7 +134,7 @@ The `<query>` attribute `type` accepts a comma-separated list of `activity`, `lo
 
 ## journald — systemd journal
 
-Collects entries from the Linux systemd journal. Entries can be filtered by journal field using `<filter>` elements. Filter values are compiled as PCRE2 regular expressions; use anchors (`^`, `$`) for exact matching.
+Collects entries from the Linux systemd journal. Entries can be filtered by journal field using `<filter>` elements (see [`filter`](configuration.md#filter)). Filter values are compiled as PCRE2 regular expressions; use anchors (`^`, `$`) for exact matching.
 
 ```xml
 <localfile>

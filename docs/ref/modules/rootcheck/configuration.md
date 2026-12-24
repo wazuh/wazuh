@@ -4,7 +4,7 @@ Complete configuration reference for the Rootcheck module.
 
 The rootcheck module performs anomaly and behavior-based detection on monitored endpoints to identify potential security threats such as hidden processes, hidden network ports, unusual file system objects, and network interfaces in promiscuous mode.
 
-**Configuration file:** `/var/ossec/etc/ossec.conf`
+**Configuration file:** `/var/ossec/etc/ossec.conf`, then the `agent.conf` the agent receives through [centralized configuration](../agent-management/centralized-configuration.md)
 
 **XML Section:** `<rootcheck>`
 

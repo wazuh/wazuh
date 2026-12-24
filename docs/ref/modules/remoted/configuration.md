@@ -91,8 +91,8 @@ before issuing the `upgrade` command. The agent's installer picks it up from the
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
 - **Note:** Disable when a corporate PKI or a configuration-management tool distributes the anchor
-  by its own means. With `no`, the upgrade push is byte-for-byte what it was before this option
-  existed — no file is read and no additional command is sent.
+  by its own means. With `no`, the upgrade push carries only the WPK and the `upgrade` command — no
+  CA file is read and no additional command is sent.
 - **Note:** With `yes` and a `remote.https.ca_certificate` bundle carrying more than one CA (a
   rotation in progress), the bytes pushed are **not** the file as it sits on disk. remoted picks,
   from the bundle, the certificate the HTTPS listener's leaf is currently served under: the first
@@ -194,7 +194,9 @@ Enable IPv6 support for agent connections.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** Allows agents to connect using IPv6 addresses
+- **Note:** With `yes` the listener's socket is IPv6, so agents can connect using IPv6 addresses
+- **Note:** A [`legacy.local_ip`](#legacylocal_ip), when set, must then be an IPv6 address. `0.0.0.0` is
+  accepted and means every interface
 
 ### legacy.local_ip
 
@@ -206,6 +208,17 @@ Bind remoted to a specific local IP address.
 - **Note:** Restricts remoted to listen only on the specified interface. The installer writes the
   `0.0.0.0` default explicitly (and leaves the option out when it is told to enable `ipv6` without
   an address); set a specific address (or `127.0.0.1`) to accept agents only through that interface.
+- **Note:** The address must be of the listener's family, which [`legacy.ipv6`](#legacyipv6) selects:
+  an IPv6 address (any address containing `:`, the `::ffff:a.b.c.d` form included) needs `ipv6` set to
+  `yes`, and with `ipv6` set to `yes` an IPv4 address other than `0.0.0.0` is refused. remoted cannot
+  bind an address of the other family, so the configuration check
+  (`wazuh-manager-conf validate`, and with it the start of the manager) refuses the combination while
+  the legacy listener is enabled:
+
+  ```
+  (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv6 address needs <ipv6>yes</ipv6>: the legacy listener is IPv4.
+  (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv4 local_ip requires <ipv6>no</ipv6>; with <ipv6>yes</ipv6>, configure an IPv6 local_ip. Use 0.0.0.0 or omit local_ip only to listen on every interface.
+  ```
 
 ### legacy.rids_closing_time
 
@@ -555,7 +568,7 @@ a whole.
 - **Allowed values:** Integer from `0` to `100000`. `0` disables the limit.
 - **Note:** Short bursts of up to twice this value are absorbed before the rate paces them.
 - **Effect:** Requests over the limit are answered `429` with `Retry-After` **without reaching
-  authd**, so a peer with no usable credential can no longer turn `/enroll` into an amplifier onto
+  authd**, so a peer with no usable credential cannot turn `/enroll` into an amplifier onto
   the cluster's internal socket.
 - **When it is charged:** after the protocol version, body size and credential checks. A request
   that fails them is answered `400`/`401`/`413` and spends nothing, so a flood of them cannot starve
@@ -1214,8 +1227,7 @@ Maximum in-flight unanswered requests per connection (HTTP pipelining depth).
 
 Maximum concurrent in-progress TCP accepts for the HTTPS agent server.
 
-- **Default value:** `0` (auto: resolves to `cpp_get_nproc()`, floored at `2` so a single-core host or
-  cgroup does not regress below the previous fixed default)
+- **Default value:** `0` (auto: resolves to `cpp_get_nproc()`, at least `2`)
 - **Allowed values:** Integer from `0` to `64`
 
 #### remoted.http_buffer_size
@@ -1538,8 +1550,8 @@ frame is refused as soon as its output would cross the cap. Either way the answe
   [`remoted.auth_max_body_size`](#remotedauth_max_body_size) is raised to it, with a warning, so a
   body accepted on the wire is never refused once decoded.
 - **Note:** Without this cap, one enrolled agent could send a zstd frame of a few kilobytes that
-  decompressed into the whole in-flight budget, and every other agent was answered `503` until it
-  was released. It is larger than `auth_max_body_size` on purpose. The agent sizes its batches
+  decompresses into the whole in-flight budget, and every other agent would be answered `503` until
+  it was released. It is larger than `auth_max_body_size` on purpose. The agent sizes its batches
   before compressing them (`<agent><batch><size>`), so legitimate bodies decode well past 5 MiB.
 - **Note:** Applies to every authenticated route except `POST /stateful`, whose cap is the agent's
   whole byte share, [`remoted.max_inflight_bytes_per_agent`](#remotedmax_inflight_bytes_per_agent):
@@ -1730,6 +1742,30 @@ Concurrent connections `remoted` keeps to `authd` for enrollment.
   gains nothing. Raise it when
   [`remoted.enroll.authd.queue.depth`](metrics.md#agent-enrollment--remotedenroll) sits near
   its capacity at peak.
+
+#### remoted.enroll_deadline_tolerance
+
+Seconds a **worker's `authd`** adds to an enrollment's deadline before forwarding the request to the
+master. It is remoted's option by namespace and `authd` reads it, like
+[`remoted.jwt_max_age`](#remotedjwt_max_age): the deadline is remoted's, and only remoted's
+agent-facing `POST /enroll` stamps one. Unlike the two `jwt_*` options, **remoted itself does not
+read it**: it is validated by `wazuh-manager-authd -t`, not by `wazuh-manager-remoted -t`.
+
+- **Default value:** `0`
+- **Allowed values:** Integer from `0` to `3600`
+- **Note:** remoted stamps the deadline once an `authd` worker thread is connected to `authd` —
+  `min(connected + authd_response_timeout, arrival + http_request_timeout)`, the same instant its
+  reply wait ends —
+  and the master discards an enrollment that reaches it past that instant with `9032` (`503`, and
+  [`remoted.enroll.discarded_late`](metrics.md#agent-enrollment--remotedenroll) if the answer reaches
+  a remoted that is still waiting; otherwise only `authd`'s `INFO` line reports it).
+  The hop needs no margin, so this value only absorbs a master clock running ahead of the worker's,
+  and opens an interval of the same length in which the master can still apply a request the worker
+  already answered `503`. At defaults the master enforces 5 s for a direct enrollment and 15 s for a
+  forwarded one. It is applied only when there is a deadline to widen, and only on the forwarding
+  node. The check compares the worker's clock with the master's, so cluster nodes need synchronized
+  clocks: see [Clocks between cluster nodes](../authd/enrollment-lifecycle.md#clocks-between-cluster-nodes).
+  Full mechanism: [the deadline remoted stamps](../authd/enrollment-lifecycle.md#the-deadline-remoted-stamps).
 
 #### remoted.vd_scan_read_timeout
 

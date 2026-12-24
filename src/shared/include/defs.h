@@ -68,7 +68,7 @@
 
 /* Some global names */
 #define __wazuh_name    "Wazuh"
-#define __wazuh_version "v5.0.0"
+#define __wazuh_version "v5.0.1"
 #define __author        "Wazuh Inc."
 #define __contact       "info@wazuh.com"
 #define __site          "http://www.wazuh.com"
@@ -101,7 +101,11 @@ https://www.gnu.org/licenses/gpl.html\n"
 #endif
 
 #ifndef GROUPGLOBAL
+#ifdef CLIENT
 #define GROUPGLOBAL "wazuh"
+#else
+#define GROUPGLOBAL "wazuh-manager"
+#endif
 #endif
 
 // Standard super user UID and GID

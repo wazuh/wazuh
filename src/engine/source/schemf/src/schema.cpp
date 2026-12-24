@@ -101,7 +101,8 @@ Field Schema::get(const DotPath& name) const
         if (it != name.cend() - 1)
         {
             // Handle arrays e.g. "field/0"
-            // If the next part is the last one and a number, return a new field matching the current type
+            // If the next part is the last one and a number, the item is the array field itself: same type and,
+            // for an object, the same declared members
             if ((it + 1) == (name.cend() - 1))
             {
                 auto arrayIndex = *(it + 1);
@@ -116,7 +117,7 @@ Field Schema::get(const DotPath& name) const
                 }
                 if (isIndex)
                 {
-                    return Field({.type = entry->second.type()});
+                    return entry->second;
                 }
             }
             current = &entry->second.properties();

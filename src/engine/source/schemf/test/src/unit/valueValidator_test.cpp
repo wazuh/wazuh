@@ -278,7 +278,27 @@ TEST(ValueValidatorTest, Date_RejectsTrailingAndShortFields)
                               R"("2024-01-01T00:00:00Zul")",
                               R"("2024-01-01T00:00:00ZuluX")",
                               R"("2024-01-01T00:00:00ZULU")",
-                              R"("2024-01-01T00:00:00ZUTC")"})
+                              R"("2024-01-01T00:00:00ZUTC")",
+                              R"("2024-01-01T00:00:00+02:00x")",
+                              R"("2024-01-01T00:00:00+02:00Z")",
+                              R"("2024-01-01T00:00:00+2:00")",
+                              R"("2024-01-01T00:00:00+0200")",
+                              R"("2024-01-01T00:00:00+02")",
+                              R"("2024-01-01T00:00:00+02:0")",
+                              R"("2024-01-01T00:00:00+02:60")",
+                              R"("2024-01-01T00:00:00+15:00")",
+                              R"("2024-01-01T00:00:00 +02:00")",
+                              R"("2024-01-01T00:00:00.+02:00")",
+                              R"("2024-01-01T00:00:00.1234567890+02:00")",
+                              R"("2024-01-01x")",
+                              R"("2024-01-01Z")",
+                              R"("2024-01-01+02:00")",
+                              R"("2024-1-01")",
+                              R"("2024-01-1")",
+                              R"("2024-13-01")",
+                              R"("2024-02-30")",
+                              R"("2023-02-29")",
+                              R"("2024-01-00")"})
     {
         SCOPED_TRACE(value);
         auto res = v(json::Json {value});
@@ -294,7 +314,16 @@ TEST(ValueValidatorTest, Date_AcceptsValidForms)
                               R"("2024-01-01T00:00:00.123Z")",
                               R"("2024-01-01T00:00:00.123456789Z")",
                               R"("2024-01-01T00:00:00Zulu")",
-                              R"("2024-01-01T00:00:00.123Zulu")"})
+                              R"("2024-01-01T00:00:00.123Zulu")",
+                              R"("2024-01-01T00:00:00+02:00")",
+                              R"("2024-01-01T00:00:00-02:00")",
+                              R"("2024-01-01T00:00:00+00:00")",
+                              R"("2024-01-01T00:00:00+14:00")",
+                              R"("2024-01-01T00:00:00-12:30")",
+                              R"("2024-01-01T00:00:00.123+02:00")",
+                              R"("2024-01-01T00:00:00.123456789-05:30")",
+                              R"("2024-01-01")",
+                              R"("2024-02-29")"})
     {
         SCOPED_TRACE(value);
         EXPECT_FALSE(base::isError(v(json::Json {value})));
@@ -312,7 +341,10 @@ TEST(ValueValidatorTest, DateNanos_AcceptsTheRepresentableRange)
                               R"("2024-01-01T00:00:00.123456789Z")",
                               R"("2262-04-11T00:00:00Z")",
                               R"("2262-04-11T23:47:16.854775807Z")",
-                              R"("2262-04-11T23:47:16.854775807Zulu")"})
+                              R"("2262-04-11T23:47:16.854775807Zulu")",
+                              R"("1970-01-01")",
+                              R"("1970-01-01T01:00:00+01:00")",
+                              R"("2262-04-12T01:47:16.854775807+02:00")"})
     {
         SCOPED_TRACE(value);
         EXPECT_FALSE(base::isError(v(json::Json {value})));
@@ -326,7 +358,9 @@ TEST(ValueValidatorTest, DateNanos_RejectsOutOfRange)
                               R"("0001-01-01T00:00:00Z")",
                               R"("2262-04-11T23:47:16.854775808Z")",
                               R"("2262-04-12T00:00:00Z")",
-                              R"("9999-12-31T23:59:59Z")"})
+                              R"("9999-12-31T23:59:59Z")",
+                              R"("1970-01-01T00:59:59+01:00")",
+                              R"("2262-04-11T23:47:16.854775807-00:01")"})
     {
         SCOPED_TRACE(value);
         auto res = v(json::Json {value});
@@ -339,7 +373,7 @@ TEST(ValueValidatorTest, DateNanos_RejectsWhatTheDateValidatorRejects)
 {
     auto v = getDateNanosValidator();
     for (const auto* value :
-         {R"("not-a-date")", R"("2024-02-31T00:00:00Z")", R"("2024-01-01T00:00:00")", R"("2024-01-01T00:00:00+02:00")"})
+         {R"("not-a-date")", R"("2024-02-31T00:00:00Z")", R"("2024-01-01T00:00:00")", R"("2024-01-01T00:00:00+2:00")"})
     {
         SCOPED_TRACE(value);
         auto res = v(json::Json {value});
@@ -408,6 +442,49 @@ TEST(ValueValidatorTest, Ip_RejectsMalformed)
         SCOPED_TRACE(value);
         auto res = v(json::Json {value});
         ASSERT_TRUE(base::isError(res));
+    }
+}
+
+TEST(ValueValidatorTest, Ip_AcceptsZoneIds)
+{
+    auto v = getIpValidator();
+    for (const auto* value : {R"("fe80::1%eth0")",
+                              R"("fe80::1%0")",
+                              R"("fe80::1%15")",
+                              R"("fe80::1%ETH0")",
+                              R"("fe80::87a:f22b:64d4:824a%15")",
+                              R"("::%eth0")",
+                              R"("1:2:3:4:5:6:7:8%eth0")",
+                              R"("fe80::1%eth0%x")",
+                              R"("fe80::1%eth 0")",
+                              R"("fe80::1%a.b_c-d")"})
+    {
+        SCOPED_TRACE(value);
+        EXPECT_FALSE(base::isError(v(json::Json {value})));
+    }
+}
+
+TEST(ValueValidatorTest, Ip_RejectsMalformedZoneIds)
+{
+    auto v = getIpValidator();
+    for (const auto* value : {R"("fe80::1%")",
+                              R"("%eth0")",
+                              R"("%")",
+                              R"("1.2.3.4%eth0")",
+                              R"("1.2.3.4%")",
+                              R"("::ffff:1.2.3.4%eth0")",
+                              R"("fe80::g%eth0")",
+                              R"("fe80:::1%eth0")",
+                              R"("1:2:3:4:5:6:7:8:9%eth0")",
+                              R"("fe80::1/64%eth0")",
+                              R"("[fe80::1%eth0]")",
+                              R"(" fe80::1%eth0")",
+                              R"("fe80::1%eth0\u0000x")"})
+    {
+        SCOPED_TRACE(value);
+        auto res = v(json::Json {value});
+        ASSERT_TRUE(base::isError(res));
+        EXPECT_THAT(base::getError(res).message, HasSubstr("Invalid IP"));
     }
 }
 

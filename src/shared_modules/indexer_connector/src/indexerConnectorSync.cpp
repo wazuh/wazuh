@@ -101,6 +101,15 @@ public:
         m_impl.bulkIndex(id, index, data, version);
     }
 
+    void bulkIndex(std::string_view id,
+                   std::string_view index,
+                   std::string_view data,
+                   std::string_view version,
+                   UnchangedDocument unchanged)
+    {
+        m_impl.bulkIndex(id, index, data, version, unchanged);
+    }
+
     void flush()
     {
         m_impl.flush();
@@ -119,6 +128,16 @@ public:
     void registerNotify(std::function<void()> callback)
     {
         m_impl.registerNotify(std::move(callback));
+    }
+
+    void trackStored()
+    {
+        m_impl.trackStored();
+    }
+
+    std::unordered_set<std::string> takeStored()
+    {
+        return m_impl.takeStored();
     }
 
     void refresh(std::string_view indexPattern)
@@ -222,6 +241,15 @@ void IndexerConnectorSync::bulkIndex(std::string_view id,
     m_impl->bulkIndex(id, index, data, version);
 }
 
+void IndexerConnectorSync::bulkIndex(std::string_view id,
+                                     std::string_view index,
+                                     std::string_view data,
+                                     std::string_view version,
+                                     UnchangedDocument unchanged)
+{
+    m_impl->bulkIndex(id, index, data, version, unchanged);
+}
+
 void IndexerConnectorSync::flush()
 {
     m_impl->flush();
@@ -240,6 +268,16 @@ void IndexerConnectorSync::invokePendingCallbacks()
 void IndexerConnectorSync::registerNotify(std::function<void()> callback)
 {
     m_impl->registerNotify(std::move(callback));
+}
+
+void IndexerConnectorSync::trackStored()
+{
+    m_impl->trackStored();
+}
+
+std::unordered_set<std::string> IndexerConnectorSync::takeStored()
+{
+    return m_impl->takeStored();
 }
 
 void IndexerConnectorSync::refresh(std::string_view indexPattern)

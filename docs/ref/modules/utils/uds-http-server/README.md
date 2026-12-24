@@ -76,8 +76,8 @@ never run, so send it on a new connection.
 Each condition has its own throttle: at most one line per 90 s, reporting how many
 occurrences it stands for and the real period they cover — `so far` on the first line, then
 `in the last <s> s`, with `<s>` the time since that condition's previous line (longer than 90 s
-after a quiet stretch). `<period>` below is that text. Every line carries the consumer's tag and
-name (`<name>` below is the consumer's, for example `inventory sync`):
+after a quiet stretch). `<period>` below is that text. Every line carries the consumer's log tag;
+`<name>` below is the consumer's service name (for example `inventory sync`):
 
 | Level | Line | Meaning |
 |---|---|---|
@@ -92,7 +92,7 @@ name (`<name>` below is the consumer's, for example `inventory sync`):
 | WARN | `Closed <n> connection(s) <period> that timed out before a response was due (last phase: …).` | Slow or vanished peer while reading the request or writing the reply |
 | WARN | `Failed to accept <n> <name> connection(s) <period>: <reason>. The listener is still accepting; peers will retry.` | Transient `accept()` failure, usually descriptor exhaustion |
 | ERROR | `<n> request(s) failed while being dispatched <period> and were answered 500 (last: …).` | The handler threw |
-| ERROR | `Could not bring up <n> accepted <name> connection(s) <period> (last: …).` | An accepted connection could not be set up (allocation failure); it was closed |
+| ERROR | `Could not bring up <n> accepted <name> connection(s) <period> (last: …).` (without `(last: …)` when it fails while starting the connection's timer and first read) | An accepted connection could not be set up (allocation failure); it was closed |
 | ERROR | `The <name> server's I/O threads caught <n> exception(s) <period> and resumed (last: …).` | An I/O thread hit an exception outside any handler and re-entered its loop |
 | INFO | `Removing the existing socket at '<path>' (a leftover from an unclean shutdown) before binding.` | A stale socket file was replaced at start |
 | WARN | `Could not set mode <mode> on '<path>': <reason>. The peer may not be able to connect.` | The post-`bind()` `chmod` failed; the socket keeps the umask's mode |

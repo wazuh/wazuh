@@ -139,7 +139,7 @@ Sections that are read only from the agent's local `ossec.conf`:
 - `<agent-upgrade>`: ignored in `agent.conf`.
 - `<logging>`: ignored in `agent.conf`.
 - `<cluster>`: ignored. `<client_buffer>` (4.x event buffering, replaced by `<agent><batch>`) is ignored
-  with the info line `'client_buffer' is no longer used and will be ignored.`
+  with the info line `'client_buffer' is no longer used and will be ignored. Event batching is configured under <agent><batch>.`
 
 A manager-only section (`global`, `remote`, `auth`, `wdb`, `indexer`, `vulnerability-detection`,
 `vulnerability-detector`, `task-manager`) is skipped with the warning `<section> configuration is only set in the manager.` A

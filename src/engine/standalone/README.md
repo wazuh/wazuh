@@ -27,8 +27,8 @@ The script will:
 4. Create the standalone package structure
 5. Generate a `.tar.gz` file in the output directory
 
-Example output: `wazuh-engine-5.0.0-linux-amd64.tar.gz`, which unpacks into `wazuh-engine-standalone-5.0.0/`
-(the version comes from `VERSION.json`).
+Output: `wazuh-engine-<version>-linux-<arch>.tar.gz`, which unpacks into `wazuh-engine-standalone-<version>/`
+(the version comes from `VERSION.json`, e.g. `wazuh-engine-5.0.1-linux-amd64.tar.gz`).
 
 ## How to use the standalone engine
 
@@ -37,7 +37,7 @@ below (including `WAZUH_ENGINE_STANDALONE=true`), creates the `sockets/`, `logs/
 and `data/content/` directories if missing, and replaces itself (`exec`) with `bin/wazuh-engine -f` (foreground).
 
 ```bash
-cd wazuh-engine-standalone-5.0.0
+cd wazuh-engine-standalone-<version>
 ./run_engine.sh
 ```
 
@@ -81,6 +81,7 @@ when exported before launching the script.
 |---|---|---|
 | `WAZUH_STANDALONE_LOG_LEVEL` | `info` | Log verbosity level |
 | `WAZUH_SERVER_ENABLE_EVENT_PROCESSING` | `false` (the engine's own default is `true`) | Enable/disable event processing |
+| `WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES` | `0` (the engine's own default is `67108864`) | Capacity of the block cache shared by the IoC stores. The bundle has no event pipeline; its only IoC lookups are the tester's (`/logtest`), which without a block cache read through the OS page cache, so `0` avoids reserving a cache for them |
 | `WAZUH_SERVER_API_MAX_RESOURCE_PAYLOAD_SIZE` | `50000` | Max payload size (bytes) for API resource requests |
 | `WAZUH_SERVER_API_MAX_RESOURCE_KVDB_PAYLOAD_SIZE` | `100000` | Max payload size (bytes) for KVDB API requests |
 
@@ -91,6 +92,10 @@ The engine raises its own soft file-descriptor limit to `8192` when it starts lo
 for it), and needs the soft stack limit (`RLIMIT_STACK`) it inherits to be finite and at least `8 MiB`
 (`infinity` does not qualify), as described in
 [Process Limits](../../../docs/ref/modules/engine/configuration.md#process-limits).
+
+The bundle's engine links jemalloc and turns on its background purge threads at start-up, so memory freed after an
+IoC load goes back to the system while it is idle; the log says `jemalloc: background_thread enabled`. Setting
+`MALLOC_CONF=background_thread:true` is not needed.
 
 ### Log file and rotation
 

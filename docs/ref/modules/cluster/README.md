@@ -163,11 +163,11 @@ when the daemon cannot read the `<indexer>` section at its start does it log the
 `Error loading indexer configuration: <reason>` before it), and then it runs none of them until it
 is restarted.
 
-The indexer is checked every 300 s while it is reachable. The scheme of `<indexer><hosts>` decides
-TLS: `https://` hosts use `<ssl>`, `http://` hosts ignore it, and a list mixing both is refused. Two
-kinds of failure are told apart:
+The indexer is checked every 300 s while it is reachable. The scheme of each `<indexer><hosts>` URL
+decides TLS for that host: `https://` hosts use `<ssl>`, `http://` hosts ignore it, and a list can mix
+both. Two kinds of failure are told apart:
 
-- **A configuration that cannot work** — an `<indexer>` section that does not parse, mixed schemes, a
+- **A configuration that cannot work** — an `<indexer>` section that does not parse, a
   `<certificate>` without its `<key>`, a TLS file that cannot be loaded, or a missing indexer
   credential in the keystore — is logged once, as an error: `Indexer tasks cannot start, the indexer
   configuration is not usable: <reason>`. It is logged again only when the reason changes, and is
@@ -188,6 +188,20 @@ and the Server API (node lists, health, distributed API requests), and by `wazuh
 `wazuh-manager-remoted` on a worker to forward requests that only the master can execute (agent
 enrollment, group assignment). If the socket cannot be reached, the C daemons retry 10 times, one
 second apart.
+
+On the master, `wazuh-manager-clusterd` hands each forwarded request to its own
+`wazuh-manager-authd` or `wazuh-manager-remoted`, one request at a time, and keeps serving the rest
+of the cluster while that daemon answers. It waits for the answer for up to 600 seconds, or only
+until the enrollment's deadline when the request carries one. Past that, the worker receives an
+error (`1014`), and the forwarding daemon retries the same way. A slow daemon
+on the master delays only the forwarded requests queued behind it.
+
+Only an enrollment through `POST /enroll` carries a deadline. Past it, the master's `authd` refuses
+the request, so a retry never applies it twice. An agent removal, an enrollment through port 1515
+and a group assignment carry none. The worker gives up on those after the same 600 seconds, and
+because its wait started earlier, it may retry while the first copy is still waiting in the
+master's daemon. Once that daemon answers again it receives both copies, so the guarantee above
+does not cover these requests.
 
 ---
 

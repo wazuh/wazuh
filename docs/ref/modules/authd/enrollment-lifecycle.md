@@ -309,13 +309,48 @@ remoted owns no enrollment business logic. It validates the body — `name`, `ve
 — resolves the source IP, and sends an `add` over `queue/sockets/auth.sock`:
 
 ```json
-{"function":"add","arguments":{"name":"…","ip":"…","groups":"…","key_hash":"…","token_id":"…","source":"…"}}
+{"function":"add","arguments":{"name":"…","ip":"…","groups":"…","key_hash":"…","token_id":"…","source":"…","deadline_ms":1763385600000}}
 ```
 
 `source` is the agent's peer address, used only in authd's log line. `force`, `id` and a raw `key` are **never** sent by this route, even though the socket accepts all
 three. Fresh enrollment gets an auto-assigned id and a manager-generated key; re-enrollment instead
 sends `reenroll: {kid, bearer}` and keeps the id named there. A worker ignores a socket caller's
 `force` override and uses the master's policy.
+
+### The deadline remoted stamps
+
+`deadline_ms` is the instant — absolute, milliseconds since the Unix epoch — **after which remoted
+can no longer deliver authd's answer to the agent**. It is what lets authd refuse work nobody can
+receive instead of applying it blind, and it is the whole mechanism behind the recovery note at
+[Step 10](#recovering-an-agent-whose-enrollment-answer-was-lost).
+
+It is computed once an `authd` worker thread of remoted has picked the request off its enrollment
+queue **and connected to authd's socket**, not when the request arrived and not when it was dequeued,
+because from that instant the only wait left is the reply:
+
+```
+deadline_ms = min( connected + remoted.authd_response_timeout ,
+                   arrival   + remoted.http_request_timeout )
+```
+
+- The **first** term is the one that fires at shipped defaults: **5 s on the master**, **15 s on a
+  worker** (`remoted.authd_response_timeout`'s `0` means 5 s on the master and 15 s on a worker).
+  `remoted.authd_connect_timeout` is not part of it: by then the connect has either taken what it
+  took or failed, and a deadline that still included it would let authd apply a request for up to
+  that long after remoted stopped waiting. Stamping it on arrival instead would make the deadline
+  earlier than the instant remoted really gives up, and would refuse requests that were still
+  deliverable.
+- The **second** term is a ceiling, not the usual limit: `remoted.http_request_timeout` (30 s) bounds
+  the whole request and its clock starts at arrival, so a request that waited in the queue is capped
+  by it rather than by a fresh response budget.
+
+remoted's reply wait is bounded by the same value — its receive timeout is `deadline_ms` minus the
+instant it connected — so the instant authd is told is the instant remoted stops waiting.
+
+A request that carries **no** `deadline_ms`, or an absurd one (not a number, negative, out of
+range), is treated as having **no deadline at all** and behaves exactly as before: the field is
+fail-safe in the direction of applying the enrollment. The Server API's own `add` calls carry none,
+so an agent created through `POST /agents` is never subject to it.
 
 ## Step 6: Worker or master
 
@@ -333,6 +368,44 @@ The node that answers the agent is not always the node that decides. What a work
 So an agent may enroll against any node, with a token or a re-enrollment credential, and get the
 same answer: the master assigns the id, generates the key, consumes the token use and judges the
 re-enrollment. A transport failure while forwarding answers `9016`.
+
+A worker also **cuts an enrollment whose [deadline](#the-deadline-remoted-stamps) has already
+passed** instead of spending a cluster round trip on an answer nobody can receive: a re-enrollment
+and a first enrollment alike are refused locally with `9032`, and the worker logs the discard
+itself (see [Observability](architecture.md#observability)). It checks against its own clock with
+no tolerance — the deadline was stamped by its own remoted — and a request it already knows is
+late never reaches the master. The caller's retry carries a fresh deadline.
+
+When it does forward, the worker adds `remoted.enroll_deadline_tolerance`
+([0 s by default](../remoted/configuration.md#remotedenroll_deadline_tolerance)) to the deadline.
+The forward itself needs no margin — it only delays the master's check, which makes it stricter —
+so the option only absorbs a master clock running ahead of the worker's, and any value above `0`
+lets the master apply a request for that long after the worker answered `503` (the third case in
+[Recovering an agent whose enrollment answer was lost](#recovering-an-agent-whose-enrollment-answer-was-lost)).
+At shipped defaults the master therefore enforces **5 s** for a request an agent sent it directly and
+**15 s** for one a worker forwarded, both counted from the instant remoted connected to authd. A
+deadline of `0` — the "no deadline" case — is left at `0`, never turned into an instant after 1970.
+
+#### Clocks between cluster nodes
+
+**Cluster nodes need synchronized clocks (NTP) for the deadline to be judged correctly.** A
+forwarded request carries an instant stamped on the worker's clock and is checked against the
+master's; nothing detects or corrects a difference between the two. A single-node manager, and an
+agent enrolling directly against the master, are unaffected: the same clock stamps and checks.
+
+| The master's clock is… | What happens to enrollments a worker forwards |
+|---|---|
+| **behind** the worker's by *d* | The master accepts them for *d* longer than the worker's remoted waits, so the interval in which it can apply a request the agent was already answered `503` for grows by *d* — on a re-enrollment, a rotation the agent never receives |
+| **ahead** of the worker's by *d* | The master discards a request whose remaining budget, plus `remoted.enroll_deadline_tolerance`, is smaller than *d*. Once *d* exceeds the whole budget (15 s at defaults) it discards **every** enrollment that worker forwards, first enrollments included: the agents get `503` with `9032` (*Enrollment deadline expired*) and keep retrying, and nothing is created or rotated |
+
+What an operator sees in the second case: on the master, the throttled `INFO` lines
+`Enrollment of 'NAME' discarded: …` / `Re-enrollment of agent 'I' discarded: …`; on the worker, the
+throttled `INFO` lines `Enrollment of 'NAME' discarded by the master node: …` /
+`Re-enrollment of agent 'I' discarded by the master node: …` and
+[`remoted.enroll.discarded_late`](../remoted/metrics.md#agent-enrollment--remotedenroll) rising —
+while the same agents enroll normally against the master or any worker whose clock agrees with it.
+Fix the clocks; raising `remoted.enroll_deadline_tolerance` only trades these discards for the
+interval of the first row. A request without a deadline (the Server API's) is not affected.
 
 The authd decisions and writer work below happen **on the master**, whichever node the agent
 talked to. The response and later authenticated traffic still pass through the serving node.
@@ -380,14 +453,18 @@ If the name or the IP already belongs to another agent, the enrollment is refuse
 unless **every** `<force>` guard allows the takeover. They are evaluated in order and the first
 refusal ends the decision:
 
-| # | Guard | Refuses when |
-|---|---|---|
-| 1 | `force.enabled` | it is off |
-| 2 | agent info readable | wazuh-db cannot supply the existing agent's status, disconnection time and registration date |
-| 3 | `force.disconnected_time` | when enabled and the status is not `never_connected`: the status is anything other than `disconnected` (an `active` agent is never replaced), `disconnection_time` is zero, or the disconnection is younger than the configured interval |
-| 4 | `force.after_registration_time` | the configured threshold is positive and the existing agent is younger than it |
-| 5 | `force.key_mismatch` | when enabled and `key_hash` is supplied: **the supplied hash matches** |
-| 6 | deletion backlog | too many deletions are already in flight; this replacement failure surfaces as `9007`/`9008` (`409`), while an explicit `remove` uses `9021` |
+| # | Guard | Refuses when | Reason logged (`Agent '<id>' …`) |
+|---|---|---|---|
+| 1 | `force.enabled` | it is off | `won't be removed because the force option is disabled.` |
+| 2 | agent info readable | wazuh-db cannot supply the existing agent's status, disconnection time and registration date | the whole reason: `Failed to get agent-info for agent '<id>'` |
+| 3 | `force.disconnected_time` | when enabled and the status is not `never_connected`: the status is anything other than `disconnected` (an `active` agent is never replaced), `disconnection_time` is zero, or the disconnection is younger than the configured interval | `can't be replaced since it is not disconnected.` / `has not been disconnected long enough to be replaced.` |
+| 4 | `force.after_registration_time` | the configured threshold is positive and the existing agent is younger than it | `doesn't comply with the registration time to be removed.` |
+| 5 | `force.key_mismatch` | when enabled and `key_hash` is supplied: **the supplied hash matches** | `key already exists on the manager.` |
+| 6 | deletion backlog | too many deletions are already in flight; this replacement failure surfaces as `9007`/`9008` (`409`), while an explicit `remove` uses `9021` | `can't be replaced: too many deletions are in progress.` |
+
+The reason is the tail of the refusal line in the manager log; see
+[Duplicate handling](architecture.md#duplicate-handling-and-force-replacement) for its level and the
+answer each door gives.
 
 With [`use_source_ip`](configuration.md#use_source_ip) enabled, one more rule runs ahead of the table:
 the agent holding the requested IP can be replaced only when that IP is the address the request comes
@@ -445,11 +522,22 @@ reason it exists:
 | wazuh-db write | insert | update |
 
 The master reads the agent's `reenroll_secret` from wazuh-db *before* taking the keystore lock,
-verifies the bearer against it (`9026` no such agent or no secret on record, `9027` invalid, `9028`
-outside the window), and rotates the entry under the lock. Only one rotation per agent may be in
+verifies the bearer against it (`9026` no such agent or no valid secret on record, `9027` invalid, `9028`
+outside the window), and rotates the entry under the lock. A read that fails — wazuh-db answers an
+error or cannot be reached — is answered `9001` (`500`), not `9026`: nothing is rotated, the agent
+keeps its secret and retries, while `9026` would make it discard a secret that is still valid. Only one rotation per agent may be in
 flight; a second concurrent one is answered `9030`, which means *retry*, not *bad credential*.
 The generation must still match, the id must still exist in the keystore, the IP must be valid, and
 the requested name/IP must not belong to another agent.
+
+**The deadline is checked with the keystore lock held, just before the credential is written
+down** — after the wazuh-db read and after the wait for that lock, which is longest exactly when
+this node is the busy one whose answers get lost. A rotation refused there is answered `9032` and
+**mutates nothing**: the check sits before the identity-journal append and before the in-place
+rotation, so the agent keeps the key and secret it has and its next attempt succeeds normally. A
+**first** enrollment is guarded by the same check under the same lock, where applying it late would
+register an agent its caller never learns about; that refusal also gives the single-use token's
+reservation back, because the answer carries an error.
 
 The id and the groups are kept from the old entry: a re-enrollment does not apply, or check, the
 `groups` the request names. An operator changes an enrolled agent's groups through the server API's
@@ -463,17 +551,9 @@ generated and journalled before the in-place rotation can proceed.
 ## Step 9: The credential is written down before it is handed out
 
 Before the answer is built, authd appends the agent, the key and the re-enrollment secret to
-`queue/authd/pending-identities`. If that append fails — the directory is unwritable, or 5000
-transitions are already in flight — the operation is **refused** with `9031` and no credential is
-handed out: the newly added entry is undone in the keystore, and a rotation never starts.
-The pre-check of journal capacity does not reserve a slot or test disk writability. If force
-replacement already deleted a colliding agent before the append fails, that deletion is not undone;
-this is an implementation limitation, not an atomic rollback guarantee.
-
-This is the opposite trade-off from the deletion journal, on purpose. A lost deletion line can be
-rebuilt from `client.keys`; a lost re-enrollment secret exists nowhere else, so performing the
-transition unrecorded would produce an agent that can talk to remoted and can never re-enroll. See
-[the identity journal](architecture.md#the-identity-journal) for the replay rules.
+`queue/authd/pending-identities`; an append that fails refuses the operation with `9031`, and no
+credential is handed out. What the journal records, its bounds, its replay rules and its current
+recovery limitations are in [the identity journal](architecture.md#the-identity-journal).
 
 ## Step 10: The agent gets its answer
 
@@ -493,7 +573,20 @@ the agent receives it.
 
 ### Recovering an agent whose enrollment answer was lost
 
-The manager applies an enrollment whether or not the agent is still waiting. The agent waits
+**The manager refuses an enrollment whose [deadline](#the-deadline-remoted-stamps) has passed**, so
+what follows is the residue of this failure mode rather than its normal course: a master that goes
+unresponsive long enough for remoted to stop waiting answers `9032`, writes nothing, and the agent's
+next attempt succeeds with the credential it still holds.
+
+Three cases remain, and they are the reason the recovery below still exists:
+
+| What is still exposed | Why |
+|---|---|
+| A request that crosses the deadline **while authd is applying it** | The check is the last thing before the credential is written down, and nothing after it is rolled back. A master that answers just after remoted gave up still rotates |
+| A request that carries **no** deadline | Only remoted's agent-facing routes stamp one. An `add` from the Server API (`POST /agents`) or any other local-socket caller carries none, by design |
+| A request a worker forwarded that the master applies **within `remoted.enroll_deadline_tolerance`** of its deadline | The worker's remoted answered `503` at the deadline; the master accepts the request until the deadline **plus** the tolerance. The interval is exactly the configured value — none at the default `0` — plus or minus the difference between the two nodes' clocks (see [Clocks between cluster nodes](#clocks-between-cluster-nodes)) |
+
+In those cases the agent waits
 `agent.https_enroll_timeout` (35 s by default), longer than remoted's `http_request_timeout`, but a
 manager that stays unresponsive past remoted's own wait can still apply the request after the agent
 has been told `503` (`Enrollment outcome unknown`), a proxy has answered `504`, the
@@ -556,9 +649,8 @@ it did **not** wait. The writer then, in order:
    rotation's reservation.
 5. **Creates deletion tasks**, gated on the successful `client.keys` write.
 
-**Current implementation limitation:** credential writes, their commit and journal removal are
-not gated on `client.keys` success. A failed key-file write can therefore be followed by a
-committed credential whose journal entry is forgotten, while remoted still reads the old file.
+Steps 3 and 4 settle the identity journal; what happens when they fail, and the gaps that remain,
+are in [the identity journal](architecture.md#the-identity-journal).
 
 ### What actually lands in `global.db`
 
@@ -587,30 +679,17 @@ the existing date.
 
 ### Why the explicit commit
 
-wazuh-db opens a transaction lazily and answers `ok` from **inside** it, closing it later on a
-sweep of its own. So `ok` means *buffered*, not *durable*, and a wazuh-db crash in between would
-lose it. `global commit` ends that transaction now, which is the only thing that licenses authd to
-drop a journal line.
-
-`set-agent-credentials` also has no row-existence check — an `UPDATE` matching zero rows still
-answers `ok`. The retry pass reads the row: a matching `reenroll_secret` means no write is needed
-before commit, a row with another or a NULL secret means update, and no row means insert.
-**This does not protect the first writer pass:** an UPDATE affecting zero rows is treated as
-success there, skipped by the retry pass, and its journal entry can be removed after commit.
-The journal also carries no groups, so retries do not replay a failed group assignment.
+wazuh-db answers `ok` from inside a transaction it commits later on its own clock, so `ok` means
+*buffered*, not *durable*. `global commit` ends that transaction at once, and only then may authd drop
+the identity-journal line ([the identity journal](architecture.md#the-identity-journal)).
 
 > `get-agent-info` answers with `SELECT *`, so the agent's key and re-enrollment secret travel back
 > over the wazuh-db socket in the clear. That socket is manager-local, and the two credential-bearing
 > verbs deliberately log no arguments, but it is worth knowing before pointing a debugging tool at it.
 
-If the database is unreachable, the credential stays owed. The writer then wakes on **its own
-clock** — starting at one second and doubling toward a 60-second cap — rather than waiting for the next enrollment, so an idle
-manager still finishes the job; those retry cycles deliberately do **not** rewrite `client.keys`.
-The current backoff expression briefly reaches 64 seconds after 32, then settles at 60.
-Startup reconciliation runs before the listeners open, using the `client.keys` just read. It drops
-entries for missing ids, including a fresh enrollment whose first key-file write never landed;
-it retains the latest transition for an id still present. See the
-[recovery limitations](architecture.md#the-identity-journal).
+If the database is unreachable, the credential stays owed and the writer retries on its own clock;
+the retry schedule and startup reconciliation are in
+[the identity journal](architecture.md#the-identity-journal).
 
 The full phase ordering of the deletion half is in
 [agent removal](architecture.md#agent-removal).

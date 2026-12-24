@@ -82,7 +82,9 @@ Maximum execution time (0 = no timeout).
 - **Default value:** `0` (no timeout)
 - **Allowed values:** Non-negative integer (seconds)
 - **Note:** A command that exceeds it is stopped (on Linux and macOS: `SIGTERM` to its process group, then `SIGKILL`
-  after `wazuh_modules.kill_timeout` seconds), `Timeout overtaken.` is logged and the event reports exit code `-1`
+  after `wazuh_modules.kill_timeout` seconds), `<tag>: Timeout overtaken. You can modify your command timeout at
+  'etc/ossec.conf'. Exiting...` is logged and the event reports exit code `-1`. Despite the wording, the module keeps
+  running and the next scheduled execution still happens
 
 ### time
 
@@ -309,58 +311,14 @@ You can define multiple command wodles in the same configuration:
 
 ## Command Output Format
 
-Command output is forwarded to the manager as events. The manager can analyze the output with custom rules.
-
-**Output format:** one JSON event per execution, with the complete output (all lines, newlines preserved) in `process.io.text`. See [Event format](README.md#event-format) for the full document.
-
-**Example** (command `tag` `system-check`, output of two lines):
-```json
-{
-  "event": {"module": "wazuh-wodle-cmd", "start": "2026-05-11T12:00:00Z"},
-  "tags": ["system-check"],
-  "process": {
-    "name": "check.sh",
-    "exit_code": 0,
-    "io": {"text": "Disk usage: 75%\nMemory available: 2.5GB\n"}
-  }
-}
-```
-(Other `process.*` fields omitted for brevity.)
-
-**Processing:**
-- Each execution generates one event; multi-line output stays in a single `process.io.text` value. Output that does not fit in a single message (64 KB) is sent in several events split on line boundaries (see `wazuh_command.split_output`)
-- Events carry the configured `tag` in the `tags` array
-- Manager rules can parse and alert on the event
-- If the command details alone fill the message, an event without output is sent (empty `process.io.text`)
-- With `ignore_output` set to `yes`, no event is sent
-
----
+Each execution with `ignore_output` set to `no` sends one JSON event (several when the output does not fit in a
+64 KB message, see `wazuh_command.split_output`), with standard output and standard error together in
+`process.io.text`. The fields are described in [Event format](README.md#event-format).
 
 ## Script Execution Environment
 
-### Working Directory
-
-Commands execute in the agent's working directory:
-- Linux/Unix: `/var/ossec/`
-- Windows: `C:\Program Files (x86)\ossec-agent\`
-
-### User Privileges
-
-Commands run with the privileges of `wazuh-modulesd`:
-- Linux/Unix: `root`, with group `wazuh`
-- Windows: the account of the agent service (SYSTEM by default)
-
-### Environment Variables
-
-The command inherits the environment of `wazuh-modulesd`, with standard input from `/dev/null` on Linux/Unix. Set
-custom variables in wrapper scripts if needed.
-
-### Output Handling
-
-- **Standard output and standard error:** captured together and forwarded to the manager in `process.io.text`
-  (unless `ignore_output=yes`)
-- **Exit codes:** reported in `process.exit_code`; a non-zero code is also logged as a warning,
-  `Command '<tag>' returned exit code <N>.`
+Working directory, user, standard input, priority and exit-code handling are described in
+[How the command runs](README.md#how-the-command-runs).
 
 ---
 
@@ -375,9 +333,9 @@ Always use hash verification for production scripts:
 sha256sum /usr/local/bin/script.sh
 ```
 
-Then add to configuration:
+Then add it (all 64 hexadecimal characters) to the configuration:
 ```xml
-<verify_sha256>abc123...</verify_sha256>
+<verify_sha256>SHA256_OF_THE_SCRIPT</verify_sha256>
 ```
 
 ### File Permissions
@@ -391,88 +349,6 @@ chown root:root /usr/local/bin/script.sh
 # Set permissions (readable and executable by owner only)
 chmod 700 /usr/local/bin/script.sh
 ```
-
-### Input Validation
-
-If your script accepts parameters:
-- Validate all inputs to prevent injection attacks
-- Avoid passing user-controlled data directly to shell commands
-- Use absolute paths for all external commands
-
-### Command Injection Prevention
-
-**Vulnerable example:**
-```bash
-# DON'T DO THIS
-eval "$USER_INPUT"
-```
-
-**Secure example:**
-```bash
-# Use parameterized commands
-/usr/bin/command --option="$VALIDATED_INPUT"
-```
-
-### Best Practices
-
-- Use absolute paths for commands and scripts
-- Implement proper error handling
-- Log all script actions for audit trails
-- Test scripts in staging before production deployment
-- Regularly review and update script permissions
-- Monitor command execution logs for anomalies
-
----
-
-## Performance Considerations
-
-### Execution Frequency
-
-**High-frequency (< 1 minute):**
-- Suitable for critical service monitoring
-- Ensure scripts execute quickly (< 5 seconds)
-- Monitor resource consumption
-
-**Medium-frequency (1-30 minutes):**
-- Balanced for most use cases
-- Allows more complex script logic
-
-**Low-frequency (hourly/daily):**
-- Suitable for resource-intensive operations
-- Ideal for reporting and compliance checks
-
-### Timeout Settings
-
-Match timeouts to expected execution time:
-
-**Quick checks (< 30 seconds):**
-```xml
-<timeout>30</timeout>
-```
-
-**Complex operations (1-5 minutes):**
-```xml
-<timeout>300</timeout>
-```
-
-**Long-running tasks (> 5 minutes):**
-```xml
-<timeout>600</timeout>
-```
-
-### Resource Usage
-
-Monitor resource consumption when running multiple command wodles:
-
-```bash
-# View running command processes
-ps aux | grep -E 'wodle|command'
-
-# Monitor CPU/memory usage
-top -p $(pgrep -d',' wazuh-modulesd)
-```
-
----
 
 ## Troubleshooting
 
@@ -531,11 +407,6 @@ stat /usr/local/bin/script.sh
 time /usr/local/bin/script.sh
 ```
 
-**Optimize script performance:**
-- Remove unnecessary operations
-- Use efficient algorithms
-- Cache expensive computations
-
 ### Output Not Appearing
 
 **Verify ignore_output setting:**
@@ -552,7 +423,7 @@ time /usr/local/bin/script.sh
 ```bash
 # On manager, search for command tag
 # (requires a policy with a `file` output; see ../engine/ref-output.md)
-tail -f /var/wazuh-manager/logs/<channel>/$(date +%Y/%b)/wazuh-<channel>-$(date +%d).json | grep "command-tag"
+tail -f /var/wazuh-manager/logs/<channel>/<channel>.json | grep "command-tag"
 ```
 
 ### Permission Errors
@@ -595,7 +466,7 @@ non-zero exit code (`OUTPUT: ...`).
 ```bash
 # On manager (in alerts)
 # (requires a policy with a `file` output; see ../engine/ref-output.md)
-tail -f /var/wazuh-manager/logs/<channel>/$(date +%Y/%b)/wazuh-<channel>-$(date +%d).json | grep "command-tag"
+tail -f /var/wazuh-manager/logs/<channel>/<channel>.json | grep "command-tag"
 ```
 
 ### Monitor Execution Frequency
@@ -615,7 +486,7 @@ grep "Starting command 'system-check'" /var/ossec/logs/ossec.log | tail -1
 grep -i "error\|fail" /var/ossec/logs/ossec.log | grep command
 
 # View timeout events
-grep "timeout" /var/ossec/logs/ossec.log | grep command
+grep "Timeout overtaken" /var/ossec/logs/ossec.log
 ```
 
 ---
@@ -665,7 +536,7 @@ Enable detailed logging:
 wazuh_modules.debug=2
 ```
 
-Restart the agent to apply it.
+On Windows the modules run inside the agent service: set `windows.debug=2` instead. Restart the agent to apply it.
 
 View debug logs:
 ```bash

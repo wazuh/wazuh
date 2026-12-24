@@ -163,21 +163,28 @@ public:
             return;
         }
 
-        // Acquire lock before clearing the response
-        std::unique_lock lockResponse {m_mutexResponse};
+        {
+            // Acquire lock before clearing the response
+            std::scoped_lock lockReset {m_mutexResponse};
 
-        m_dataReady = false;
-        m_response.clear();
-        m_responsePartial.clear();
-        // coverity[missing_lock]
-        m_exceptionStr.clear();
+            m_dataReady = false;
+            m_response.clear();
+            m_responsePartial.clear();
+            m_exceptionStr.clear();
+        }
 
         if (!m_dbSocket)
         {
             throw std::runtime_error("Socket DB Wrapper not initialized");
         }
 
+        // m_mutexResponse must not be held here: the SocketClient reader thread runs the response callback while
+        // holding its socket mutex exclusively, and the callback takes m_mutexResponse. Taking them here in the
+        // opposite order would invert the lock order. A response that arrives before the lock is taken again below
+        // is not lost: the wait predicate sees m_dataReady before sleeping.
         m_dbSocket->send(query.c_str(), query.size());
+
+        std::unique_lock lockResponse {m_mutexResponse};
         m_conditionVariable.wait(lockResponse, [this] { return m_dataReady || m_teardown; });
 
         if (!m_exceptionStr.empty())

@@ -92,8 +92,9 @@ using ParserBuilder = std::function<parser::Parser(const Params&)>;
 ```
 
 The `logpar` module maintains a registry of `ParserBuilder` functions, one per type name (e.g., `"ip"` → `getIPParser`).
-`hlp::registerParsers()` (`logpar/include/logpar/registerParsers.hpp`) registers 28 of the 29 builders below;
-`getEofParser` is not a parser type: `logpar` and the builder's HLP transform append it to a whole expression.
+`hlp::registerParsers()` (`logpar/include/logpar/registerParsers.hpp`) registers 28 of the 30 builders below;
+`getEofParser` is not a parser type: `logpar` and the builder's HLP transform append it to a whole expression, and
+`getUriNumericPortParser` is selected only by the builder's `parse_uri` transform.
 
 ### Syntax Combinators
 
@@ -215,6 +216,7 @@ throws at build time. Builders declared in `hlp.hpp` live in namespace `hlp::par
 | `getDateParser` | Date/time | — | `[format]` or `[sample]`, optionally followed by a locale (default: the C/POSIX locale) |
 | `getIPParser` | IPv4 / IPv6 | — | none |
 | `getUriParser` | URI (ECS url) | Required | none |
+| `getUriNumericPortParser` | URI (ECS url), the port written as a number instead of a string (used by `parse_uri` for a target whose `port` is a numeric schema field) | Required | none |
 | `getUAParser` | User-Agent | Required | none |
 | `getFQDNParser` | Domain name | — | none |
 | `getFilePathParser` | File path | Required | none |
@@ -222,7 +224,7 @@ throws at build time. Builders declared in `hlp.hpp` live in namespace `hlp::par
 | `getXMLParser` | XML document | Required | none, or `[module]`: `default` or `windows` |
 | `getDSVParser` | Delimiter-separated | Required | `[delimiter, quote, escape, header1, header2, ...]` (at least 5; the three characters single) |
 | `getCSVParser` | Comma-separated | Required | `[header1, header2, ...]` (at least 2; delimiter `,`, quote and escape `"`) |
-| `getKVParser` | Key-value map | — | exactly `[separator, delimiter, quote, escape]` (separator ≠ delimiter, both non-empty; quote and escape single characters) |
+| `getKVParser` | Key-value map | — | exactly `[separator, delimiter, quote, escape]` (separator ≠ delimiter, both non-empty; quote and escape single characters; the separator does not start or end with the escape and the delimiter does not start with it) |
 | `getQuotedParser` | Quoted string | — | 0–2: `[quote, escape]`, single characters, defaults `"` and `\` |
 | `getBetweenParser` | Between delimiters | — | exactly `[start, end]`, not both empty |
 | `getAlphanumericParser` | Alphanumeric chars | — | 0 or 1: `[additional_chars]` also accepted |
@@ -282,7 +284,7 @@ Example flow for `getIPParser`:
 
 The JSON, XML and KV parsers (`getJSONParser`, `getXMLParser`, `getKVParser`) build JSON structure from event text, so they share one nesting cap: `json::Json::MAX_DEPTH = 256`, declared in `src/engine/source/base/include/base/json.hpp` next to `json::Json::parseBounded`, which the `json::Json` constructors from text use as well. It is a compile-time constant: it is not configurable, and it is not a size limit (the size of the input is capped by remoted, before the engine).
 
-Input nested deeper than 256 levels (json::Json::MAX_DEPTH) is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; the nesting depth exceeds the limit (256) message names the cap in test traces.
+Input nested deeper than 256 levels (`json::Json::MAX_DEPTH`) is rejected: the parser fails as on invalid input, the field is not set and nothing is logged; only a test-mode trace (`enableTrace`) carries the `nesting depth exceeds the limit (256)` message (`json::Json::DEPTH_ERROR_MSG`).
 
 The root container is level 1: 256 nested containers (objects and arrays) parse, the 257th fails. What is counted and what each parser returns:
 
@@ -319,11 +321,14 @@ XML text and CDATA are leaves (`#text`) and do not add a level. A CDATA child is
 
 ### Field Parsing (parse_field.hpp/cpp)
 
-Used by DSV/CSV and KV parsers to split delimited fields while respecting quoting and escaping:
-- `getField()` — parses a single field from input with configurable delimiter, quote, and escape characters (DSV/CSV only; the KV parser scans its keys and values itself and calls only `updateDoc()`)
+Used by the DSV/CSV, KV and quoted parsers to split delimited fields and to resolve quoting and escaping:
+- `getField()` — parses a single field from input with configurable delimiter, quote, and escape characters; when the escape differs from the quote, inside quotes it skips the escape character together with the quote or escape character it escapes, so an escaped escape does not escape the closing quote, and a field that ends inside its quotes is rejected (DSV/CSV only; the KV parser scans its keys and values itself, left to right and skipping each escape character together with what it escapes, and calls `unescapeTokens()` and `updateDoc()`)
 - `unescape()` — removes the escape characters of a value in place and in one pass: every occurrence of the escape drops its first byte and the byte after that one is kept verbatim (`a\\b` gives `a\b`), an escape at the end of the value disappears, and every occurrence is removed, not only the ones that escape a meaningful character. Both callers pass a single-character escape; only the first byte of a longer sequence is dropped
+- `escapedTokenLen()` — tells what the escape character at a position escapes: the length of the longest of the given tokens that starts right after it, or 0 when none does (the escape character is then plain data, also at the end of the text)
+- `unescapeTokens()` — removes, in place and in one pass, only the escape characters that escape one of the given tokens; the token is kept verbatim and the scan resumes after it, so an escaped escape gives one escape character that does not escape what follows (`x\\"` gives `x\"`), and an escape character before anything else is kept. Used by the quoted parser with the quote and the escape as tokens, by the DSV parser with the same two, and by the KV parser with the quote, the escape, the separator and the delimiter; the CSV parser, and the DSV and KV parsers when their quote is also their escape character, use `unescape()`
 - `updateDoc()` — adds a key-value to the JSON (`setNullAsMembers` for an empty value, `setStringAsMembers` otherwise); the dots of the key nest the value in both cases (`a.b=` maps to `{"a":{"b":null}}`); rejects destination paths deeper than the nesting cap. Every token of the key is written as an object member, never as an array index: `123=v` maps to `{"123":"v"}` and `a.5=v` to `{"a":{"5":"v"}}`, and the cost does not depend on the value of a numeric key
   `updateDoc()` has two overloads with the same contract: one takes a `json::Json&` (used by the DSV/CSV parser) and one takes a `json::PathWriter&` (used by the KV parser, which keeps one writer for the whole parse). `json::Json` scans the members of an object on every write, while the writer indexes objects with many members, so the cost of a document with many sibling members grows almost linearly instead of quadratically; see [JSON Path Writer](../base/README.md#json-path-writer).
+- `hasInvalidPointerEscape()` — true when a key has a `~` not followed by `0` or `1` (or a trailing `~`): such a key is not a valid JSON Pointer token and `updateDoc()` would throw on it. `kvmap` fails the parse on it; `dsv_csv` rejects such an output name when the parser is built
 
 ### External Libraries
 

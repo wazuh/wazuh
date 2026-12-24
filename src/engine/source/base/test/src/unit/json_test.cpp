@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 
+#include <base/dotPath.hpp>
 #include <base/json.hpp>
 #include <base/logging.hpp>
 #include <base/utils/sanitizers.hpp>
@@ -150,6 +151,36 @@ TEST_F(JsonStatic, FormatJsonPath)
     ASSERT_EQ(pointerPath, "/field.with/dot");
 }
 
+TEST_F(JsonStatic, FormatJsonPathEscapeParity)
+{
+    // An escaped backslash is a literal backslash, and the dot after it still separates
+    EXPECT_EQ(Json::formatJsonPath("a\\\\.b"), "/a\\/b");
+    EXPECT_EQ(Json::formatJsonPath("a\\\\\\.b"), "/a\\.b");
+    EXPECT_EQ(Json::formatJsonPath("a\\\\\\\\.b"), "/a\\\\/b");
+    EXPECT_EQ(Json::formatJsonPath("a\\.b\\\\.c"), "/a.b\\/c");
+    EXPECT_EQ(Json::formatJsonPath("a\\\\"), "/a\\");
+
+    // Other characters need no escape; a trailing lone backslash is dropped
+    EXPECT_EQ(Json::formatJsonPath("x.Group(s)"), "/x/Group(s)");
+    EXPECT_EQ(Json::formatJsonPath("x.key/part"), "/x/key~1part");
+    EXPECT_EQ(Json::formatJsonPath("x.nodes[0]"), "/x/nodes[0]");
+    EXPECT_EQ(Json::formatJsonPath("a\\"), "/a");
+
+    // Without dot splitting the input is a raw field name: backslashes are kept
+    EXPECT_EQ(Json::formatJsonPath("a\\\\.b", true), "/a\\\\.b");
+}
+
+TEST_F(JsonStatic, SetStringOnEscapedBackslashPath)
+{
+    Json doc {"{}"};
+    doc.setString("v", Json::formatJsonPath("a\\\\.b"));
+    EXPECT_EQ(doc.str(), R"({"a\\":{"b":"v"}})");
+
+    Json escapedDot {"{}"};
+    escapedDot.setString("v", Json::formatJsonPath("a\\.b"));
+    EXPECT_EQ(escapedDot.str(), R"({"a.b":"v"})");
+}
+
 namespace
 {
 // Verbatim copy of json::Json::formatJsonPath at 0dfa50613c, used as an oracle; do not modify
@@ -225,57 +256,182 @@ std::string toHex(std::string_view input)
     }
     return out;
 }
-} // namespace
 
-TEST_F(JsonStatic, FormatJsonPathMatchesLegacyExhaustive)
+// Reference model of formatJsonPath: JSON Pointer escaping, then a backslash escapes the next character
+std::string parityFormatJsonPath(std::string_view dotPath, bool skipDot)
 {
-    static constexpr char alphabet[] = {'a', '.', '\\', '/', '~'};
-    constexpr std::size_t alphabetSize = sizeof(alphabet);
-    constexpr std::size_t maxLen = 7;
-
-    std::size_t cases = 0;
-    std::size_t diffs = 0;
-    std::size_t reported = 0;
-
-    for (std::size_t len = 0; len <= maxLen; ++len)
+    if (!skipDot && dotPath == ".")
     {
-        std::size_t total = 1;
-        for (std::size_t i = 0; i < len; ++i)
-        {
-            total *= alphabetSize;
-        }
+        return "";
+    }
 
-        for (std::size_t n = 0; n < total; ++n)
-        {
-            std::string input(len, 'a');
-            std::size_t rest = n;
-            for (std::size_t i = 0; i < len; ++i)
-            {
-                input[i] = alphabet[rest % alphabetSize];
-                rest /= alphabetSize;
-            }
+    std::string pointerEscaped;
+    for (char c : dotPath)
+    {
+        pointerEscaped += (c == '~') ? std::string("~0") : (c == '/') ? std::string("~1") : std::string(1, c);
+    }
 
-            for (bool skipDot : {false, true})
+    std::string out = "/";
+    if (skipDot)
+    {
+        out += pointerEscaped;
+    }
+    else
+    {
+        for (std::size_t i = 0; i < pointerEscaped.size(); ++i)
+        {
+            if (pointerEscaped[i] == '\\')
             {
-                ++cases;
-                const auto expected = legacyFormatJsonPath(input, skipDot);
-                const auto obtained = Json::formatJsonPath(input, skipDot);
-                if (expected != obtained)
+                if (++i < pointerEscaped.size())
                 {
-                    ++diffs;
-                    if (reported < 5)
-                    {
-                        ++reported;
-                        ADD_FAILURE() << "input(hex)=" << toHex(input) << " skipDot=" << skipDot << " expected=["
-                                      << expected << "] obtained=[" << obtained << "]";
-                    }
+                    out += pointerEscaped[i];
                 }
+            }
+            else
+            {
+                out += (pointerEscaped[i] == '.') ? '/' : pointerEscaped[i];
             }
         }
     }
 
+    // The input may already start with a separator
+    return (out.size() > 1 && out[1] == '/') ? out.substr(1) : out;
+}
+
+bool hasDoubleBackslash(std::string_view input)
+{
+    return input.find("\\\\") != std::string_view::npos;
+}
+
+// Calls fn with every string of length 0..maxLen over the alphabet
+void forEachString(std::string_view alphabet, std::size_t maxLen, const std::function<void(const std::string&)>& fn)
+{
+    std::vector<std::string> current {""};
+    for (std::size_t len = 0; len <= maxLen; ++len)
+    {
+        std::vector<std::string> next;
+        for (const auto& input : current)
+        {
+            fn(input);
+            if (len < maxLen)
+            {
+                for (char c : alphabet)
+                {
+                    next.push_back(input + c);
+                }
+            }
+        }
+        current = std::move(next);
+    }
+}
+} // namespace
+
+TEST_F(JsonStatic, FormatJsonPathMatchesParityModelExhaustive)
+{
+    std::size_t cases = 0;
+    std::size_t diffs = 0;
+
+    forEachString("a.\\/~",
+                  7,
+                  [&](const std::string& input)
+                  {
+                      for (bool skipDot : {false, true})
+                      {
+                          ++cases;
+                          const auto expected = parityFormatJsonPath(input, skipDot);
+                          const auto obtained = Json::formatJsonPath(input, skipDot);
+                          if (expected != obtained && ++diffs <= 5)
+                          {
+                              ADD_FAILURE() << "input(hex)=" << toHex(input) << " skipDot=" << skipDot << " expected=["
+                                            << expected << "] obtained=[" << obtained << "]";
+                          }
+                      }
+                  });
+
     ASSERT_EQ(cases, 195312u);
     EXPECT_EQ(diffs, 0u);
+}
+
+TEST_F(JsonStatic, FormatJsonPathMatchesLegacyWithoutDoubleBackslash)
+{
+    std::size_t unchangedDiffs = 0;
+    std::size_t changed = 0;
+
+    forEachString("a.\\/~",
+                  7,
+                  [&](const std::string& input)
+                  {
+                      for (bool skipDot : {false, true})
+                      {
+                          if (Json::formatJsonPath(input, skipDot) == legacyFormatJsonPath(input, skipDot))
+                          {
+                              continue;
+                          }
+
+                          // Only paths with an escaped backslash may read differently than before
+                          if (hasDoubleBackslash(input) && !skipDot)
+                          {
+                              ++changed;
+                          }
+                          else if (++unchangedDiffs <= 5)
+                          {
+                              ADD_FAILURE() << "input(hex)=" << toHex(input) << " skipDot=" << skipDot;
+                          }
+                      }
+                  });
+
+    EXPECT_EQ(unchangedDiffs, 0u);
+    EXPECT_GT(changed, 0u);
+}
+
+TEST_F(JsonStatic, FormatJsonPathAgreesWithDotPath)
+{
+    std::size_t compared = 0;
+
+    forEachString("a.\\",
+                  7,
+                  [&](const std::string& input)
+                  {
+                      // Only paths written with the escapes both readers define: "\." and "\\"
+                      for (std::size_t i = 0; i < input.size(); ++i)
+                      {
+                          if (input[i] == '\\')
+                          {
+                              if (i + 1 == input.size() || (input[i + 1] != '.' && input[i + 1] != '\\'))
+                              {
+                                  return;
+                              }
+                              ++i;
+                          }
+                      }
+
+                      std::optional<DotPath> dotPath;
+                      try
+                      {
+                          dotPath.emplace(input);
+                      }
+                      catch (const std::runtime_error&)
+                      {
+                          return;
+                      }
+
+                      if (input == ".")
+                      {
+                          return;
+                      }
+
+                      std::string expected;
+                      for (const auto& part : dotPath->parts())
+                      {
+                          expected += "/" + part;
+                      }
+                      expected = expected.empty() ? "/" : expected;
+
+                      ++compared;
+                      EXPECT_EQ(Json::formatJsonPath(input), expected) << "input(hex)=" << toHex(input);
+                  });
+
+    EXPECT_GT(compared, 0u);
 }
 
 TEST_F(JsonStatic, FormatJsonPathEscapesSpecials)
@@ -4739,4 +4895,92 @@ TEST_F(JsonBase, DeepOps_StackProbe)
     EXPECT_EQ(ctx.attrRc, 0) << "pthread_getattr_np/pthread_attr_getstacksize failed";
 
     report(ctx.error.empty() && check(), ctx.error.empty() ? "check failed" : "operation threw: " + ctx.error);
+}
+
+TEST_F(JsonBase, GetUniqueStringRejectsRepeatedIdentitySteps)
+{
+    for (const auto text : {R"({"wazuh":{"agent":{"id":"001","id":"001"}}})",
+                            R"({"wazuh":{"agent":{"id":"001"},"agent":{"id":"002"}}})",
+                            R"({"wazuh":{"agent":{"id":"001"}},"wazuh":{"agent":{"id":"002"}}})",
+                            R"({"wazuh":{"agent":{"id":"001"}},"\u0077azuh":{"agent":{"id":"001"}}})",
+                            R"({"wazuh":{"agent":{"id":"001","\u0069d":"001"}}})"})
+    {
+        SCOPED_TRACE(text);
+        Json doc {text};
+        std::string_view out = "unchanged";
+        EXPECT_EQ(doc.getUniqueString(out, "/wazuh/agent/id"), RetGet::NotFound);
+        EXPECT_EQ(out, "unchanged");
+    }
+}
+
+TEST_F(JsonBase, GetUniqueStringUsesDecodedNamesAndLengths)
+{
+    Json doc {
+        R"({"\u0077azuh":{"agent":{"id":"001","name":1,"name":2}},"wazuh\u0000x":{},"wazuh/agent":{},"a/b":{"~":"ok"},"0":"numeric key"})"};
+    std::string_view out;
+    ASSERT_EQ(doc.getUniqueString(out, "/wazuh/agent/id"), RetGet::Success);
+    EXPECT_EQ(out, "001");
+    ASSERT_EQ(doc.getUniqueString(out, "/a~1b/~0"), RetGet::Success);
+    EXPECT_EQ(out, "ok");
+    ASSERT_EQ(doc.getUniqueString(out, "/0"), RetGet::Success);
+    EXPECT_EQ(out, "numeric key");
+    Json scalar {R"("a\u0000b")"};
+    ASSERT_EQ(scalar.getUniqueString(out, ""), RetGet::Success);
+    EXPECT_EQ(out, std::string_view("a\0b", 3));
+}
+
+TEST_F(JsonBase, GetUniqueStringRejectsWrongTypesAndMissingSteps)
+{
+    for (const auto text :
+         {R"([])", R"({"wazuh":null})", R"({"wazuh":{"agent":[]}})", R"({"wazuh":{"agent":{"id":123}}})"})
+    {
+        Json doc {text};
+        std::string_view out = "unchanged";
+        EXPECT_EQ(doc.getUniqueString(out, "/wazuh/agent/id"), RetGet::WrongType) << text;
+        EXPECT_EQ(out, "unchanged");
+    }
+    for (const auto text : {R"({})", R"({"wazuh":{}})", R"({"wazuh":{"agent":{}}})"})
+    {
+        Json doc {text};
+        std::string_view out = "unchanged";
+        EXPECT_EQ(doc.getUniqueString(out, "/wazuh/agent/id"), RetGet::NotFound) << text;
+        EXPECT_EQ(out, "unchanged");
+    }
+}
+
+TEST(JsonMemberNames, VisitsOnlySelectedObjectNamesWithoutTruncatingThem)
+{
+    const Json value {R"({"a.b":null,"nested":{"key":1,"key":2,"key\u0000x":3,"\u0065scaped":4},"scalar":1})"};
+    std::vector<std::string> names;
+    EXPECT_FALSE(value.anyMemberName(
+        [&](std::string_view name)
+        {
+            names.emplace_back(name);
+            return false;
+        },
+        PointerPath {"/nested"}));
+    EXPECT_EQ(names, (std::vector<std::string> {"key", "key", std::string("key\0x", 5), "escaped"}));
+    int visited = 0;
+    EXPECT_TRUE(value.anyMemberName(
+        [&](std::string_view name)
+        {
+            ++visited;
+            return name == "a.b";
+        }));
+    EXPECT_EQ(visited, 1); // Stop at the first match; do not inspect values or nested objects.
+    EXPECT_FALSE(value.anyMemberName([](std::string_view) { return true; }, PointerPath {"/missing"}));
+    EXPECT_FALSE(value.anyMemberName([](std::string_view) { return true; }, PointerPath {"/scalar"}));
+    EXPECT_FALSE(Json {R"([])"}.anyMemberName([](std::string_view) { return true; }));
+}
+
+TEST(JsonMemberNames, GetObjectReturnsNamesWithoutTruncatingThem)
+{
+    const Json value {R"({"a\u0000b":1,"plain":2,"":3})"};
+
+    const auto members = value.getObject();
+    ASSERT_TRUE(members.has_value());
+    ASSERT_EQ(members->size(), 3);
+    EXPECT_EQ(std::get<0>(members->at(0)), std::string("a\0b", 3));
+    EXPECT_EQ(std::get<0>(members->at(1)), "plain");
+    EXPECT_EQ(std::get<0>(members->at(2)), "");
 }

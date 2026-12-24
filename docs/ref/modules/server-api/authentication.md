@@ -9,7 +9,7 @@ All access to the Wazuh Server API is protected by JWT authentication and RBAC a
 - All endpoints require a JWT token, except `POST /security/user/authenticate` and `POST /security/user/authenticate/run_as`, which take HTTP basic authentication
 - Tokens are short-lived: `auth_token_exp_timeout`, **900 seconds** by default (see [Configuration](configuration.md#auth_token_exp_timeout))
 - Tokens must be included in every request: `Authorization: Bearer <JWT_TOKEN>`
-- Tokens are signed with **ES512** (an EC P-521 key pair) by `PyJWT`. The keys are `api/configuration/security/private_key.pem` and `public_key.pem`, generated when missing and regenerated whenever every token is revoked (`PUT /security/user/revoke`, `PUT` or `DELETE /security/config`)
+- Tokens are signed with **ES512** (an EC P-521 key pair) by `PyJWT`. The keys are `api/configuration/security/private_key.pem` and `public_key.pem`, generated when missing and regenerated whenever every token is revoked (`PUT /security/user/revoke`, `PUT` or `DELETE /security/config`, `bin/rbac_control factory-reset`)
 - Credentials are validated against the users in `rbac.db`
 - The API, and so authentication, runs **only on the master node**
 
@@ -210,14 +210,14 @@ mask is not served.
 
 - **Brute-force protection**: only logins that fail their credentials count towards the lockout. Every request to `POST /security/user/authenticate` or `POST /security/user/authenticate/run_as` is counted as a login attempt for its client IP and the user named in its Basic credentials before authentication runs, and the attempt is given back unless the request fails authentication (missing or wrong credentials, `401`). A successful login gives it back, and so does a login refused for any other reason: the login queue being full (`429`, `6006`), the authenticated rate limit (`429`, `6001`), a password check that timed out (`500`, `3021`), any other error after the credentials were accepted, or a request cancelled before it finished. Concurrent logins with the right password therefore never lock their user out. A failed login that the unauthenticated rate limit answers `429` (`6005`, ten unauthenticated requests per minute) instead of `401` still failed its credentials and stays counted: a burst of 50 or more wrong-password requests from one client reaches the lockout although only ten of them were answered `401`. The `403` message says "the current IP has been blocked", but only that user is blocked from that IP (below). When a user reaches `access.max_login_attempts` (50) failed attempts from one IP (an IPv6 client by its `/64`), its logins from that IP answer `403` with error `6000` until `access.block_time` (300 seconds) has passed since the first attempt counted. Other users logging in from the same IP are not affected until the IP reaches ten times `access.max_login_attempts` failed attempts across all users, which blocks it for every user. Failures for one account therefore do not lock the dashboard out; failures for `wazuh-internal-client` itself still do, from any client that shares its address. Keep untrusted processes off the dashboard host, and do not put a reverse proxy there that hides the client addresses from the API.
 - **Login queue**: password checks are bounded per API process by [`authentication_pool_size`](configuration.md#authentication_pool_size); a login that finds the queue full answers `429` with error `6006`, and one that waits in it longer than `intervals.request_timeout` answers `500` with error `3021`. Neither counts towards `access.max_login_attempts`.
-- **Request rate**: each client address may make `access.max_request_per_minute` (300) authenticated requests per minute, and `access.max_unauthenticated_request_per_minute` (10) unauthenticated or failed-authentication ones. Beyond them the API answers `429` with error `6001` or `6005`. A request whose path or method matches no API operation never reaches authentication, so it counts as unauthenticated even when it carries a valid token. See [Configuration](configuration.md#request-rate-limiting).
+- **Request rate**: each client address may make `access.max_request_per_minute` (300) authenticated requests per minute, and `access.max_unauthenticated_request_per_minute` (10) unauthenticated or failed-authentication ones. Beyond them the API answers `429` with error `6001` or `6005`. A request whose path or method matches no API operation is charged like a declared route: to `access.max_request_per_minute` with a valid token, to `access.max_unauthenticated_request_per_minute` without one. See [Configuration](configuration.md#request-rate-limiting).
 - The state is kept in memory by `api/api/middlewares.py`, so it is lost when `wazuh-manager-apid` restarts.
 
 ---
 
 ## Security Headers
 
-The API sets the following security headers on all responses:
+The API sets the following security headers on every final response, including the ones uvicorn writes itself (interim `1xx` responses excepted):
 
 | Header | Value |
 |--------|-------|
@@ -230,9 +230,17 @@ The API sets the following security headers on all responses:
 | `Referrer-Policy` | `no-referrer, strict-origin-when-cross-origin` |
 | `Cache-Control` | `no-store` |
 
-They are applied by `SecureHeadersMiddleware` in `api/api/middlewares.py` with the `secure` Python
-library (pinned at `0.3.0` in `framework/requirements.txt`): `Server`, `Content-Security-Policy` and
-`X-Frame-Options` are set explicitly, the others are that library's defaults.
+`secure_headers` in `api/api/middlewares.py` defines them with the `secure` Python library (pinned at
+`0.3.0` in `framework/requirements.txt`): `Server`, `Content-Security-Policy` and `X-Frame-Options` are
+set explicitly, the others are that library's defaults. `start()` in `api/scripts/wazuh_manager_apid.py`
+hands the list to uvicorn (`uvicorn.Config(headers=...)`), which prepends it to every response it writes:
+the application's and its own `500` when the application fails before answering. `SecureH11Protocol` in
+`api/api/middlewares.py` adds the same headers to the `400 Invalid HTTP request received.` that uvicorn
+writes when the HTTP parser rejects a request (for example a header line without `:` or oversized
+headers). The provisional `100 Continue` carries none; the final response does.
+
+Because uvicorn prepends these headers instead of replacing existing ones, an endpoint or middleware that
+set one of them would send it twice. None does.
 
 ---
 

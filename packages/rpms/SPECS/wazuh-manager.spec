@@ -773,6 +773,15 @@ if [ $1 = 0 ];then
   rm -rf %{_localstatedir}/tmp
   rm -rf %{_localstatedir}/data
 
+  # The installation files %%post deletes when it ends: a %%post that failed left them. The backup an
+  # interrupted upgrade took stays, as it holds the only copy of what it preserved.
+  for PKG_ENTRY in %{_localstatedir}/packages_files/* %{_localstatedir}/packages_files/.[!.]* %{_localstatedir}/packages_files/..?*; do
+    [ -e "${PKG_ENTRY}" ] || [ -L "${PKG_ENTRY}" ] || continue
+    [ "${PKG_ENTRY##*/}" = "manager_upgrade_preserve" ] && continue
+    rm -rf "${PKG_ENTRY}"
+  done
+  rmdir %{_localstatedir}/packages_files 2> /dev/null || true
+
   # api.yaml is kept like the DEB keeps it: back in the api/ just removed, renamed to *.save.
   if [ -f "${CONF_SAVE_DIR}/api.yaml" ] && [ ! -L "${CONF_SAVE_DIR}/api.yaml" ]; then
     mkdir -p %{_localstatedir}/api/configuration
@@ -1031,8 +1040,8 @@ rm -fr %{buildroot}
 %files -n wazuh-manager-debuginfo -f debugfiles.list
 
 %changelog
-* Mon Dec 14 2026 support <info@wazuh.com> - 5.0.0
-- More info: https://documentation.wazuh.com/current/release-notes/release-5-0-0.html
+* Tue Dec 29 2026 support <info@wazuh.com> - 5.0.1
+- More info: https://documentation.wazuh.com/current/release-notes/release-5-0-1.html
 * Thu May 14 2026 support <info@wazuh.com> - 4.14.6
 - More info: https://documentation.wazuh.com/current/release-notes/release-4-14-6.html
 * Thu Apr 23 2026 support <info@wazuh.com> - 4.14.5

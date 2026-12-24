@@ -27,6 +27,7 @@ Standard library only, so it runs on either host without installing anything.
 
 import argparse
 import contextlib
+import errno
 import getpass
 import grp
 import ipaddress
@@ -37,7 +38,9 @@ import re
 import shutil
 import sqlite3
 import ssl
+import stat
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -71,6 +74,13 @@ CREDENTIALS_KEY = "WAZUH_MANAGER_API_PASSWORD"
 # 4.x stamps PRAGMA user_version 0 and tracks its own schema in metadata.db_version. Only the
 # revisions whose agent table this reader has been checked against are accepted.
 SOURCE_DB_VERSIONS_CHECKED = (7, 8, 9, 10, 11, 12)
+
+# A 5.0.1+ manager rejects a larger id on POST /agents/insert: its counter never goes down and the ids
+# that follow must fit the 8 digits the agent accepts. Mirrors AGENT_INSERT_ID_MAX in
+# src/shared/include/agent_validate_op.h and _AGENT_INSERT_ID_MAX in api/api/validator.py.
+AGENT_INSERT_ID_MAX = 9999999
+REENROLL_GUIDE = ("https://github.com/wazuh/wazuh/blob/5.0.1/docs/guide/migration/"
+                  "manager-4x-to-5x.md#if-you-re-enroll-instead")
 
 # Group folders the target ships itself: recreating them would replace 5.0 content. The default
 # group's 4.x configuration is merged into the target's instead (see merge_default_group()).
@@ -174,6 +184,91 @@ def log(message):
 
 def warn(message):
     print("WARNING: %s" % message, file=sys.stderr)
+
+
+def open_regular_file(root, path):
+    """A read-only descriptor of path, which lies under root, or None when a component of path below
+    root is a symbolic link or path is not a regular file. The service account can write, and so
+    rename, folders under root, so every component is opened relative to the one before it."""
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        names = os.path.relpath(path, root).split(os.sep)
+        for name in names[:-1]:
+            parent, fd = fd, os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(parent)
+        # O_NONBLOCK so that a FIFO is refused below instead of blocking the open.
+        file_fd = os.open(names[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    except OSError as error:
+        if error.errno in (errno.ELOOP, errno.ENOTDIR):
+            return None
+        raise
+    finally:
+        os.close(fd)
+    if stat.S_ISREG(os.fstat(file_fd).st_mode):
+        return file_fd
+    os.close(file_fd)
+    return None
+
+
+def copy_regular_file(root, source, destination):
+    """Copies source, which lies under root, to destination with its mode. Returns False, copying
+    nothing, when open_regular_file refuses source."""
+    fd = open_regular_file(root, source)
+    if fd is None:
+        return False
+    with os.fdopen(fd, "rb") as handle:
+        mode = os.fstat(handle.fileno()).st_mode
+        with open(destination, "wb") as copy:
+            shutil.copyfileobj(handle, copy)
+    os.chmod(destination, stat.S_IMODE(mode))
+    return True
+
+
+@contextlib.contextmanager
+def acting_as(owner, group, path):
+    """Root writes as owner:group inside the block, so that what it creates is theirs and it reaches
+    nothing they cannot. Any other caller, or an account that does not exist, writes as itself."""
+    try:
+        uid, gid = pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid
+    except KeyError:
+        warn("user '%s' or group '%s' does not exist; ownership of '%s' left unchanged."
+             % (owner, group, path))
+        uid = None
+    if uid is None or os.geteuid() != 0:
+        yield
+        return
+    egid, groups = os.getegid(), os.getgroups()
+    try:
+        # Root's supplementary groups would still grant their access to the account.
+        os.setgroups([])
+        os.setegid(gid)
+        os.seteuid(uid)
+        yield
+    except PermissionError as error:
+        # main() would tell an operator who is root already to run as root.
+        raise MigrationError("%s:%s cannot reach '%s' (%s); the account must be able to write there: check "
+                             "the owner and mode of that path and that it is not a symbolic link."
+                             % (owner, group, path, error.strerror)) from error
+    finally:
+        os.seteuid(0)
+        os.setegid(egid)
+        os.setgroups(groups)
+
+
+def replace_file(destination, data, mode):
+    """Writes data to a new file beside destination and renames it over destination, so that a link
+    planted there is replaced, never written through."""
+    fd, temporary = tempfile.mkstemp(dir=os.path.dirname(destination),
+                                     prefix=".%s." % os.path.basename(destination))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(data)
+        os.rename(temporary, destination)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise
 
 
 # --------------------------------------------------------------------------------------
@@ -464,16 +559,23 @@ def sca_policy_names(policies, entries):
     return [entry for entry in entries if entry in wanted]
 
 
-def read_group_folder(folder):
-    """{agent_conf, sca_policies, extra_files} of one group folder."""
+def read_group_folder(folder, root):
+    """{agent_conf, sca_policies, extra_files} of one group folder under root."""
     agent_conf, files = None, []
     for entry in sorted(os.listdir(folder)):
         path = os.path.join(folder, entry)
         if not os.path.isfile(path) or entry == "merged.mg":
             continue  # merged.mg is compiled by the manager from everything else here
         if entry == "agent.conf":
-            with open(path, errors="replace") as handle:
+            # Leaving it out would import the group with no configuration.
+            fd = open_regular_file(root, path)
+            if fd is None:
+                raise MigrationError("'%s' is a symbolic link or lies under one; replace the link with the "
+                                     "file or folder it points to and export again." % path)
+            with os.fdopen(fd, errors="replace") as handle:
                 agent_conf = handle.read()
+        elif os.path.islink(path):
+            warn("'%s' is a symbolic link; it is not exported." % path)
         else:
             files.append(entry)
     parsed = parse_agent_conf(agent_conf) if agent_conf is not None else None
@@ -482,7 +584,7 @@ def read_group_folder(folder):
             "extra_files": [entry for entry in files if entry not in policies]}
 
 
-def read_groups(shared_dir, known_names):
+def read_groups(shared_dir, known_names, root):
     """Returns [{name, agent_conf, sca_policies, extra_files}] for every custom group folder."""
     groups = []
     if not os.path.isdir(shared_dir):
@@ -491,7 +593,7 @@ def read_groups(shared_dir, known_names):
         folder = os.path.join(shared_dir, name)
         if not os.path.isdir(folder) or os.path.islink(folder) or name in RESERVED_GROUPS:
             continue
-        groups.append(dict(name=name, **read_group_folder(folder)))
+        groups.append(dict(name=name, **read_group_folder(folder, root)))
     for name in sorted(known_names - {g["name"] for g in groups} - set(RESERVED_GROUPS)):
         # Recorded in the registry but with no folder: still a group agents belong to.
         groups.append({"name": name, "agent_conf": None, "sca_policies": [], "extra_files": []})
@@ -508,12 +610,12 @@ def is_customized(agent_conf):
     return parsed is None or bool(parsed[0])
 
 
-def read_default_group(shared_dir):
+def read_default_group(shared_dir, root):
     """The 4.x default group, or None when it holds nothing the 5.0 one lacks."""
     folder = os.path.join(shared_dir, DEFAULT_GROUP)
     if not os.path.isdir(folder) or os.path.islink(folder):
         return None
-    group = read_group_folder(folder)
+    group = read_group_folder(folder, root)
     # The rootcheck files every 4.x installation ships in default: not operator content, so not
     # reported as left behind. They are still recorded: 4.x agents read them until they are upgraded.
     group["stock_files"] = [entry for entry in group["extra_files"] if STOCK_DEFAULT_FILES.match(entry)]
@@ -635,6 +737,17 @@ def print_review(manifest):
         log("  - %s" % line)
 
 
+def warn_above_insert_cap(agents):
+    """Warns once about the agents whose id a 5.0.1+ manager refuses on POST /agents/insert."""
+    capped = [a for a in agents if a["id"] > AGENT_INSERT_ID_MAX]
+    if capped:
+        warn("agent(s) %s have ids above the insert cap of %d: a 5.0.1 or later manager refuses"
+             " them on POST /agents/insert, so import skips them. Re-enroll those agents after the"
+             " migration; they get new ids. See %s"
+             % (", ".join("%d %s" % (a["id"], a["name"]) for a in capped),
+                AGENT_INSERT_ID_MAX, REENROLL_GUIDE))
+
+
 # --------------------------------------------------------------------------------------
 # export
 # --------------------------------------------------------------------------------------
@@ -669,8 +782,8 @@ def command_export(args):
             raise MigrationError(message + " Re-run with --force to export it anyway.")
 
     shared_dir = os.path.join(source, "etc", "shared")
-    groups = read_groups(shared_dir, known_groups)
-    default_group = read_default_group(shared_dir)
+    groups = read_groups(shared_dir, known_groups, source)
+    default_group = read_default_group(shared_dir, source)
     payload = [dict(id=agent_id, **data) for agent_id, data in sorted(agents.items())]
 
     log("  agents   %d" % len(payload))
@@ -688,6 +801,8 @@ def command_export(args):
                 % (name, "password" if name == "authd.pass" else "rbac"))
         elif not os.path.isfile(path):
             log("  skip     %s (not present on the source)" % name)
+        elif os.path.islink(path):
+            warn("'%s' is a symbolic link; %s is not exported." % (path, name))
         else:
             if name == "authd.pass" and authd_pass_too_short(path):
                 warn("the 4.x enrollment password is shorter than %d bytes, the minimum the 5.0"
@@ -710,6 +825,7 @@ def command_export(args):
     }
     print_review(manifest)
 
+    warn_above_insert_cap(payload)
     if args.dry_run:
         log("")
         log("DRY RUN: nothing was written.")
@@ -720,11 +836,25 @@ def command_export(args):
     for name, path in secrets:
         destination = os.path.join(args.bundle, name)
         if name.endswith(".db"):
-            with contextlib.closing(sqlite3.connect("file:%s?mode=ro" % path, uri=True)) as src:
-                with contextlib.closing(sqlite3.connect(destination)) as dst:
-                    src.backup(dst)
-        else:
-            shutil.copy2(path, destination)
+            # sqlite opens by name, so it reads a copy taken through descriptors, journals included.
+            with tempfile.TemporaryDirectory(dir=args.bundle) as copy:
+                for suffix in ("", "-journal", "-wal"):
+                    try:
+                        copied = copy_regular_file(source, path + suffix,
+                                                   os.path.join(copy, name + suffix))
+                    except FileNotFoundError:
+                        if not suffix:
+                            raise
+                        continue
+                    if not copied:
+                        raise MigrationError("'%s' is not a regular file; %s is not exported."
+                                             % (path + suffix, name))
+                with contextlib.closing(sqlite3.connect(
+                        "file:%s?mode=ro" % os.path.join(copy, name), uri=True)) as src:
+                    with contextlib.closing(sqlite3.connect(destination)) as dst:
+                        src.backup(dst)
+        elif not copy_regular_file(source, path, destination):
+            raise MigrationError("'%s' is not a regular file; %s is not exported." % (path, name))
         os.chmod(destination, 0o600)
         log("  export   %s" % name)
 
@@ -734,7 +864,9 @@ def command_export(args):
         folder = os.path.join(args.bundle, "groups", group["name"])
         os.makedirs(folder, mode=0o700, exist_ok=True)
         for name in group["sca_policies"]:
-            shutil.copy2(os.path.join(shared_dir, group["name"], name), os.path.join(folder, name))
+            path = os.path.join(shared_dir, group["name"], name)
+            if not copy_regular_file(source, path, os.path.join(folder, name)):
+                raise MigrationError("'%s' is not a regular file; it is not exported." % path)
             os.chmod(os.path.join(folder, name), 0o600)
             log("  export   %s/%s (SCA policy)" % (group["name"], name))
 
@@ -743,8 +875,9 @@ def command_export(args):
     for relative in ("etc/ossec.conf", "etc/local_internal_options.conf",
                      "api/configuration/api.yaml"):
         path = os.path.join(source, relative)
-        if os.path.isfile(path):
-            shutil.copy2(path, os.path.join(reference, os.path.basename(relative)))
+        if os.path.isfile(path) and not copy_regular_file(
+                source, path, os.path.join(reference, os.path.basename(relative))):
+            warn("'%s' is a symbolic link, lies under one or is not a regular file; it is not exported." % path)
 
     manifest_path = os.path.join(args.bundle, "manifest.json")
     with open(manifest_path, "w") as handle:
@@ -875,13 +1008,10 @@ def install_group_files(bundle, group, target_conf_dir, dry_run):
             raise MigrationError("'%s' does not exist; is '%s' a 5.0 configuration directory?"
                                  % (os.path.dirname(destination), target_conf_dir))
         owner, group_name, mode = GROUP_FILE_OWNER
-        shutil.copyfile(source, destination)
-        os.chmod(destination, mode)
-        try:
-            os.chown(destination, pwd.getpwnam(owner).pw_uid, grp.getgrnam(group_name).gr_gid)
-        except KeyError:
-            warn("user '%s' or group '%s' does not exist; ownership of '%s' left unchanged."
-                 % (owner, group_name, destination))
+        with open(source, "rb") as handle:
+            data = handle.read()
+        with acting_as(owner, group_name, destination):
+            replace_file(destination, data, mode)
 
 
 def import_groups(api, manifest, already_present, bundle, target_conf_dir, dry_run):
@@ -980,6 +1110,11 @@ def import_agents(api, manifest, dry_run):
     """Returns (ids the manager now holds, failures). Membership follows only for the former."""
     inserted, failed = set(), []
     for agent in manifest["agents"]:
+        if agent["id"] > AGENT_INSERT_ID_MAX:
+            # Refused by 5.0.1 and later; a 5.0.0 target would accept it and raise its id counter.
+            log("  agent    %-20s id %03d skipped: above the insert cap, re-enroll it"
+                % (agent["name"], agent["id"]))
+            continue
         body = {"id": "%03d" % agent["id"], "name": agent["name"], "key": agent["key"]}
         if agent.get("ip"):
             body["ip"] = agent["ip"]
@@ -1054,15 +1189,17 @@ def install_secret(bundle, name, target_dir, target_conf_dir, dry_run):
     if dry_run:
         return
 
-    if backup:
-        shutil.copy2(destination, backup)
-    shutil.copy2(source, destination)
-    os.chmod(destination, mode)
-    try:
-        os.chown(destination, pwd.getpwnam(owner).pw_uid, grp.getgrnam(group).gr_gid)
-    except KeyError:
-        warn("user '%s' or group '%s' does not exist; ownership of '%s' left unchanged."
-             % (owner, group, destination))
+    with open(source, "rb") as handle:
+        data = handle.read()
+    with acting_as(owner, group, destination):
+        if backup:
+            fd = open_regular_file(os.path.dirname(destination), destination)
+            if fd is None:
+                raise MigrationError("'%s' is not a regular file; it is neither backed up nor"
+                                     " replaced." % destination)
+            with os.fdopen(fd, "rb") as handle:
+                replace_file(backup, handle.read(), stat.S_IMODE(os.fstat(handle.fileno()).st_mode))
+        replace_file(destination, data, mode)
 
 
 def stage_rbac(target_dir, dry_run):
@@ -1080,7 +1217,8 @@ def stage_rbac(target_dir, dry_run):
     log("  stage    rbac.db              PRAGMA user_version = 0, so the API rebuilds its defaults")
     if dry_run:
         return
-    with contextlib.closing(sqlite3.connect(path)) as connection:
+    _, _, _, owner, group, _ = SECRET_FILES["rbac.db"]
+    with acting_as(owner, group, path), contextlib.closing(sqlite3.connect(path)) as connection:
         connection.execute("PRAGMA user_version = 0")
         connection.commit()
 
@@ -1103,6 +1241,7 @@ def command_import(args):
         log("DRY RUN: nothing is written.")
     log("")
 
+    warn_above_insert_cap(manifest["agents"])
     already_present = api_preflight(api, manifest, args.force)
 
     import_groups(api, manifest, already_present, args.bundle, args.target_conf_dir, args.dry_run)
@@ -1184,12 +1323,28 @@ def command_check(args):
         if item["id"] == "000":
             continue  # the manager's own entry
         installed[int(item["id"])] = item
-    expected = {agent["id"]: agent for agent in manifest["agents"]}
+    expected = {agent["id"]: agent for agent in manifest["agents"] if agent["id"] <= AGENT_INSERT_ID_MAX}
+    # Skipped by import. They re-enroll under a new id, after the highest id the manager holds, so they
+    # are matched by name and kept out of the comparisons by id. One that landed on a bundled id the
+    # import did not insert is left to those comparisons, which report that id as renamed.
+    capped = [agent for agent in manifest["agents"] if agent["id"] > AGENT_INSERT_ID_MAX]
+    installed_by_name = {item["name"]: agent_id for agent_id, item in installed.items()}
+    re_enrolled = {}
+    for agent in capped:
+        agent_id = installed_by_name.get(agent["name"])
+        if agent_id is not None and agent_id not in expected:
+            re_enrolled[agent_id] = agent
 
-    log("agents    %d of %d present" % (len(set(expected) & set(installed)), len(expected)))
+    log("agents    %d of %d present"
+        % (len(set(expected) & set(installed)) + len(re_enrolled), len(manifest["agents"])))
+    for agent in capped:
+        if agent["name"] not in installed_by_name:
+            problems.append("agent %03d (%s) is missing: a 5.0.1 or later manager refuses ids above %d;"
+                            " re-enroll it, see %s"
+                            % (agent["id"], agent["name"], AGENT_INSERT_ID_MAX, REENROLL_GUIDE))
     for agent_id in sorted(set(expected) - set(installed)):
         problems.append("agent %03d (%s) is missing." % (agent_id, expected[agent_id]["name"]))
-    for agent_id in sorted(set(expected) & set(installed)):
+    for agent_id in sorted(set(expected) & set(installed) - set(re_enrolled)):
         if installed[agent_id]["name"] != expected[agent_id]["name"]:
             problems.append("agent %03d is named '%s', the bundle carried '%s'."
                             % (agent_id, installed[agent_id]["name"], expected[agent_id]["name"]))
@@ -1205,9 +1360,18 @@ def command_check(args):
             problems.append("agent %03d has its groups in the order %s, the bundle carried %s: the"
                             " order decides which group's setting wins."
                             % (agent_id, ", ".join(have), ", ".join(want)))
+    for agent_id, original in sorted(re_enrolled.items()):
+        log("          agent %03d (%s) re-enrolled under a new id, as a 5.0.1 or later manager"
+            " refuses ids above %d" % (original["id"], original["name"], AGENT_INSERT_ID_MAX))
+        want = {g for g in original.get("groups", []) if g not in RESERVED_GROUPS}
+        lost = want - set(installed[agent_id].get("group") or [])
+        if lost:
+            problems.append("agent %03d (%s) re-enrolled in place of %03d and is not in %s."
+                            % (agent_id, installed[agent_id]["name"], original["id"],
+                               ", ".join(sorted(lost))))
     # An id the bundle never carried is either a new agent or -- the case worth catching -- one
     # that reached the manager while the registry was still empty and enrolled again.
-    for agent_id in sorted(set(installed) - set(expected)):
+    for agent_id in sorted(set(installed) - set(expected) - set(re_enrolled)):
         problems.append(
             "agent %03d (%s) was not in the bundle. If it appeared during the migration it is an"
             " agent that re-enrolled against the empty registry and lost its original id."

@@ -11,8 +11,9 @@ agent lookup to obtain those fields. The manager builds the header only on the l
 | HTTPS agent API (`POST /stateless`, 5.x agents) | the **agent** | its own configuration and host |
 | Legacy TCP/UDP (`<remote><legacy>`, 4.x agents) | the **manager** | the metadata cache described below |
 
-On the HTTPS path remoted does not enrich anything: it verifies that the header's
-`wazuh.agent.id` matches the authenticated agent and relays the batch to the engine unchanged. A
+On the HTTPS path remoted does not enrich anything: it relays the batch to the engine unchanged,
+with the authenticated agent's id as `X-Wazuh-Agent-Id`, and the engine rejects a header whose
+`wazuh.agent.id` differs from it (see [Event Protocol](event-protocol.md#rules)). A
 5.x agent reports its host metadata separately, on `POST /control` (`notify`), and the manager
 writes that straight to wazuh-db — see
 [HTTPS Agent API](https-events-api.md#control-endpoint-post-control).

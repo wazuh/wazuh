@@ -11,19 +11,21 @@ metadata:
     - Leading whitespace is accepted, but any character after the value, a trailing space or newline
       included, makes the operation fail.
     - The parsed value replaces the target field.
+    - When the target is an `object` schema field, the parsed value is validated against the field first: a
+      value that is neither an object nor an array of objects, a member the field does not declare, or a member
+      value that is not valid for its type fails the operation and leaves the event unchanged.
 
     Build errors:
     - `input` is not a reference, or references a schema field that is not a string.
     - A number of arguments other than 1.
     - The target field is a schema field that is not an object.
 
-    Notes:
-    - A value that is not an object written into an object schema field is not rejected at runtime.
   group: parse
   fails_when:
     - The input field does not exist or is not a string.
     - The input is not valid JSON, or is nested deeper than 256 levels.
     - The input has characters after the JSON value.
+    - The target is an `object` schema field and the value to write does not fit it.
 
 helper_type: transform
 

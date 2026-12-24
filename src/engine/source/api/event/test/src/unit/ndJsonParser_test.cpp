@@ -37,7 +37,7 @@ static auto FAILURE = Expc::failure();
 enum class CaseMode
 {
     Runner,            // uses runNDJson(batch) and compares with Expc (SUCCESS/FAILURE)
-    NullHookNoThrow,   // calls parseNDJson(batch, {}) and expects no throw
+    NullHookNoThrow,   // calls parseNDJson with an explicit id and an empty hook
     HookThrowsWrapped, // calls parseNDJson with a throwing hook and checks wrapped message
     RunnerThrows       // expects runNDJson(batch) to throw
 };
@@ -249,7 +249,7 @@ static std::vector<base::Event> runNDJson(std::string_view batch)
         out.push_back(std::move(ev));
     };
 
-    parseNDJson(batch, hook, makeAgentMetadataCache());
+    parseNDJson(batch, "123", hook, makeAgentMetadataCache());
     return out;
 }
 
@@ -300,7 +300,7 @@ TEST_P(NdJsonParserTest, Parse)
         case CaseMode::NullHookNoThrow:
         {
             EventHook empty {};
-            ASSERT_NO_THROW(parseNDJson(batch, empty, makeAgentMetadataCache()));
+            ASSERT_NO_THROW(parseNDJson(batch, "123", empty, makeAgentMetadataCache()));
             break;
         }
 
@@ -313,7 +313,7 @@ TEST_P(NdJsonParserTest, Parse)
 
             try
             {
-                parseNDJson(batch, throwing, makeAgentMetadataCache());
+                parseNDJson(batch, "123", throwing, makeAgentMetadataCache());
                 FAIL() << "Expected std::runtime_error";
             }
             catch (const std::runtime_error& ex)
@@ -561,7 +561,7 @@ TEST(NdJsonParserStamp, StampsInBatchOrder)
         raws.push_back(ev.rawEvent);
     };
 
-    ASSERT_NO_THROW(parseNDJson(batch, hook, makeAgentMetadataCache(), stamp));
+    ASSERT_NO_THROW(parseNDJson(batch, "001", hook, makeAgentMetadataCache(), stamp));
 
     ASSERT_EQ(stamps, (std::vector<int64_t> {1, 2, 3, 4, 5}));
     ASSERT_EQ(headers.size(), 5u);
@@ -612,7 +612,7 @@ TEST(NdJsonParserStamp, DefaultStampIsGlobalAndUnique)
                 for (int b = 0; b < BATCHES; ++b)
                 {
                     const auto start = mine.size();
-                    parseNDJson(batch, hook, cache);
+                    parseNDJson(batch, "001", hook, cache);
                     for (std::size_t i = start + 1; i < mine.size(); ++i)
                     {
                         if (mine[i] <= mine[i - 1])
@@ -660,6 +660,6 @@ TEST(NdJsonParserStamp, NullHookNeverStamps)
     };
 
     EventHook empty {};
-    ASSERT_NO_THROW(parseNDJson(batch, empty, makeAgentMetadataCache(), stamp));
+    ASSERT_NO_THROW(parseNDJson(batch, "001", empty, makeAgentMetadataCache(), stamp));
     EXPECT_EQ(calls, 0);
 }
