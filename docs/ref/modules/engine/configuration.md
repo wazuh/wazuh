@@ -739,6 +739,28 @@ the memory cost described in [Indexer connector settings](#indexer-connector-set
    `Failed to create PIT. … Status code: 503` or `Policy download for space '<space>' ended after <n> of <total>
    documents` mean the indexer could not answer for every shard, usually because a node was restarting. Nothing
    partial was imported and the deployed route stays; the next cycle synchronizes once the node is back.
+5. An IOC type that fails three cycles in a row logs one error, then warnings again while the failures go on:
+   ```
+   [IOC::Sync] IOC type '<type>' failed to synchronize 3 times in a row; IOC detection for it uses the previous version: <error>
+   ```
+   `the previous version` means the IOCs of the last successful synchronization are still used; `no data` means
+   detection has no IOCs of that type (none was synchronized, or its local database is missing or empty).
+   Cycles skipped because the indexer content is not ready do not count. The count lives in memory and restarts
+   with the manager.
+6. `[IOC::Sync] Database '<db>' for IOC type '<type>' exists but holds no IOCs; forcing a full resync` means the
+   local IOC database holds no IOCs although a hash is stored for it: the same cycle downloads it again.
+   That forced download clears the stored hash once the download has started, so if it fails from then on,
+   `GET /status` reports the type with no hash and `available` false until a synchronization of it succeeds. A
+   failure before that (the indexer content is not ready, or its hash cannot be read) keeps the stored hash, and
+   the type stays `available` with its empty database.
+   It is also logged once after each restart for an IOC type that is empty in the indexer, which is then
+   downloaded once more, and on the first cycle after a manual synchronization from a file for every IOC type the
+   file did not include: that synchronization replaces all six databases, so those types are downloaded from the
+   indexer again.
+   An IOC database registered at start-up whose directory is missing no longer stops the engine; the next
+   synchronization, scheduled or manual, fills it. A manual synchronization of the file that is already loaded
+   (same hash) is repeated only for that case: a database that exists but holds no IOCs does not repeat it,
+   because a file with no IOCs of a type leaves that database empty.
 
 ## See also
 

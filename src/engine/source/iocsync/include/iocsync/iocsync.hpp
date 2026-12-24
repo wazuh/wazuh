@@ -67,6 +67,17 @@ public:
      */
     std::vector<IocTypeStatus> getIocStatus() const override;
 
+    /**
+     * @brief Number of consecutive sync cycles that left an IOC type without fresh data.
+     *
+     * In memory only: it starts at 0 with the process and is not part of the status snapshot. It takes the
+     * sync lock, so it must not be called from the sync thread.
+     *
+     * @param type IOC type (e.g., url_domain)
+     * @return The count, or 0 if the type is not synchronized
+     */
+    std::size_t consecutiveFailures(std::string_view type) const;
+
 private:
     /// One IOC type. `topic` is declared after `sink` so it is destroyed first: destroying it waits
     /// for an in-flight cycle, which is still using the sink.
@@ -79,6 +90,8 @@ private:
         std::string hash;                       ///< Persisted; the topic's token.
         std::uint32_t lastSuccessfulUpdate {0}; ///< Persisted.
         base::SyncStatus status {base::SyncStatus::READY};
+        std::size_t consecutiveFailures {0}; ///< Cycles in a row without fresh data; in memory only.
+        std::string knownEmptyHash;          ///< Hash whose promotion left the database empty; in memory only.
     };
 
     /**
@@ -96,9 +109,9 @@ private:
     std::weak_ptr<ioc::kvdb::IKVDBManager> m_kvdbiocManagerPtr;
     std::weak_ptr<::store::IStore> m_store;
     cmcontent::RetryPolicy m_retry;
-    std::vector<IocType> m_types; ///< Fixed at construction.
-    std::mutex m_syncMutex;       ///< One synchronize() at a time.
-    bool m_stateChanged {false};  ///< The persisted state must be written; touched under m_syncMutex.
+    std::vector<IocType> m_types;   ///< Fixed at construction.
+    mutable std::mutex m_syncMutex; ///< One synchronize() at a time; consecutiveFailures() reads under it.
+    bool m_stateChanged {false};    ///< The persisted state must be written; touched under m_syncMutex.
     std::atomic<bool> m_shutdownRequested {false};
     base::StatusSnapshot<IocTypeStatus> m_status;
 };

@@ -101,6 +101,7 @@ Collect open network ports.
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
 - **Note:** Accepts an optional `all` attribute (`yes` or `no`, default `no`). With `no`, only TCP ports in the listening state are collected; with `yes`, TCP ports in every state except `time_wait`, which only holds connections that already closed (for 60 s on Linux) and would be added and removed on every scan. UDP ports are always collected
+- **Note:** On agents deployed as a Docker container, the owning process of a port (`process.pid`, `process.name`) is not reported, because the container lacks the `CAP_SYS_PTRACE` capability needed to inspect other processes' file descriptors. To report it, add `cap_add: [SYS_PTRACE]` to the agent service in `docker-compose.yml`. Do so at your own risk: this capability lets any process in the container read and modify the memory of every other process in it, and if the container shares the host PID namespace (`pid: host`), the memory of host processes too
 
 #### processes
 

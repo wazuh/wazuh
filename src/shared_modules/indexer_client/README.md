@@ -1617,8 +1617,8 @@ with the body:
 | `pit` | `{id, keep_alive: "<ms>ms"}` on every request, which renews the PIT |
 | `search_after` | The `sort` of the previous page's last hit; absent on the cursor's first page, which sets `track_total_hits: true` instead |
 
-- **Tiebreaker.** The default `_shard_doc` is unique within a PIT. A `sort` of the consumer gets **no tiebreaker added**: if it is not
-  unique, hits that tie can be skipped or repeated across pages, and adding `_shard_doc` last is the consumer's job.
+- **Tiebreaker.** The default `_shard_doc` is unique only within one index of a PIT: documents of different indices of a multi-index PIT can tie on it, so a caller that reads such a PIT adds a tiebreak field that does not repeat across its indices. A `sort` of the consumer gets **no tiebreaker added**: if it is not
+  unique, hits that tie can be skipped or repeated across pages, and adding a unique tiebreaker last (`_shard_doc`, plus a field that does not repeat across indices on a multi-index PIT) is the consumer's job.
 - **`PitPage`.** `generation` (the PIT's, unique per process), `hits` (the `hits.hits` array), `last` and `total`. `total` is `hits.total.value` and is set
   **only on the cursor's first page**; later pages leave it empty.
 - **`last`** is true when the page has fewer hits than `pageSize`. `next()` after `last` returns `Ok` with an empty page, `last` set, and

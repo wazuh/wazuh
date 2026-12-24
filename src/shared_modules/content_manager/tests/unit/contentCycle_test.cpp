@@ -504,6 +504,76 @@ TEST(ContentCycleTest, AnAmbiguousProbeIsAConfigFailureNotATransportOne)
     EXPECT_TRUE(harness.tokens->writes.empty());
 }
 
+// A hash topic whose probe finds no hash document still announces a NoChange session, with an empty remote
+// token: that pair is how a sink tells "the source has no hash" from "the hash did not move". Both halves are
+// pinned, the empty token here and the probed one in the next test.
+TEST(ContentCycleTest, AHashTopicWithNoHashInTheSourceAnnouncesNoChangeWithAnEmptyToken)
+{
+    Harness harness;
+    harness.preflight("ready");
+    harness.tokens->token = "stored-hash";
+    harness.sink->decision = content_manager::SessionDecision::Skip;
+
+    ContentHashDetector::Config detectorConfig;
+    detectorConfig.hashDocId = "manifest";
+    detectorConfig.hashPointers = {"/hash"};
+    detectorConfig.dataQuery = nlohmann::json::object();
+
+    harness.port->state()->onSearch =
+        readyThen([](const auto&, std::size_t) { return FakeIndexerQueryPort::emptyHits(); });
+
+    ConsumerGate::resetCache();
+    ContentCycle cycle {harness.config,
+                        harness.port,
+                        std::make_unique<ContentHashDetector>(detectorConfig),
+                        harness.sink,
+                        harness.tokens,
+                        harness.stop};
+
+    const auto outcome = cycle.run({});
+
+    EXPECT_EQ(outcome.status, CycleStatus::Unchanged);
+    ASSERT_EQ(harness.sink->sessions.size(), 1U);
+    EXPECT_EQ(harness.sink->sessions.front().kind, content_manager::SessionKind::NoChange);
+    EXPECT_TRUE(harness.sink->sessions.front().remoteToken.empty());
+    EXPECT_TRUE(harness.tokens->writes.empty()) << "a source with no hash must not erase the stored one";
+}
+
+TEST(ContentCycleTest, AHashTopicWhoseHashDidNotMoveAnnouncesNoChangeWithTheProbedToken)
+{
+    Harness harness;
+    harness.preflight("ready");
+    harness.tokens->token = "stored-hash";
+    harness.sink->decision = content_manager::SessionDecision::Skip;
+
+    ContentHashDetector::Config detectorConfig;
+    detectorConfig.hashDocId = "manifest";
+    detectorConfig.hashPointers = {"/hash"};
+    detectorConfig.dataQuery = nlohmann::json::object();
+
+    harness.port->state()->onSearch = readyThen(
+        [](const auto&, std::size_t) -> nlohmann::json
+        {
+            return nlohmann::json {
+                {"hits", nlohmann::json::array({nlohmann::json {{"_source", {{"hash", "stored-hash"}}}}})}};
+        });
+
+    ConsumerGate::resetCache();
+    ContentCycle cycle {harness.config,
+                        harness.port,
+                        std::make_unique<ContentHashDetector>(detectorConfig),
+                        harness.sink,
+                        harness.tokens,
+                        harness.stop};
+
+    const auto outcome = cycle.run({});
+
+    EXPECT_EQ(outcome.status, CycleStatus::Unchanged);
+    ASSERT_EQ(harness.sink->sessions.size(), 1U);
+    EXPECT_EQ(harness.sink->sessions.front().kind, content_manager::SessionKind::NoChange);
+    EXPECT_EQ(harness.sink->sessions.front().remoteToken, "stored-hash");
+}
+
 // A full reload with slices that fails mid-way is not started over: the token it leaves is the slices'
 // low watermark, and the next cycle continues from it as an incremental, unsliced fetch. Every document
 // ends up delivered. Forced, so the reload's own clear of the token is seen too: what survives is the

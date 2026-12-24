@@ -55,6 +55,8 @@ TEST(RegistrationTest, RulesetProbeSelectsThePolicyIndexByWildcard)
     EXPECT_EQ(hash.metadata.at("enabled"), "/document/enabled");
     EXPECT_EQ(hash.metadata.at("integrations"), "/document/integrations");
     EXPECT_EQ(hash.metadata.at("root_decoder"), "/document/root_decoder");
+    // Breaks the ties of `_shard_doc` between the policy indices of the PIT.
+    EXPECT_EQ(hash.tiebreakField, "document.id");
 
     // The space's own content is selected by the source query.
     ASSERT_TRUE(spec.source.query.has_value());
@@ -94,6 +96,7 @@ TEST(RegistrationTest, IocProbeAcceptsBothManifestShapes)
               (std::vector<std::string> {"/type_hashes/url_domain/hash/sha256", "/url_domain/hash/sha256"}));
     ASSERT_TRUE(spec.source.query.has_value());
     EXPECT_EQ(spec.source.query->at("term").at("document.type"), "url_domain");
+    EXPECT_EQ(hash.tiebreakField, "document.id");
     ASSERT_TRUE(spec.readiness.has_value());
     EXPECT_EQ(spec.readiness->consumerId, "cti:catalog:consumer:iocs");
 }

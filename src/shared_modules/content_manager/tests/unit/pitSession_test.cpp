@@ -166,3 +166,19 @@ TEST(PitSessionTest, CountDocumentsReportsHowManyRequiredIdsArePresent)
     const std::vector<std::string> ids {"FEED-GLOBAL", "OSCPE-GLOBAL", "CNA-MAPPING-GLOBAL"};
     EXPECT_EQ(session.countDocuments(ids), 2U);
 }
+
+TEST(PitSessionTest, RequiredCountKeepsDocSort)
+{
+    FakeIndexerQueryPort port;
+    port.state()->onSearch = [](const auto&, std::size_t)
+    {
+        return FakeIndexerQueryPort::emptyHits();
+    };
+
+    PitSession session {port, validatingConfig()};
+    session.countDocuments({"FEED-GLOBAL"});
+
+    // `[_doc, _id]` stays for the count: it is a lookup by id on a PIT, and `_id` is the tie-break across shards.
+    ASSERT_EQ(port.state()->searches.size(), 1U);
+    EXPECT_EQ(port.state()->searches.front().sort, nlohmann::json::parse(R"([{"_doc":"asc"},{"_id":"asc"}])"));
+}
