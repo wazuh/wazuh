@@ -303,3 +303,70 @@ TEST_F(SCAPolicyTest, MetRequirementsLogNothingAtInfo)
 
     EXPECT_EQ(std::count(levels.begin(), levels.end(), LOG_INFO), 0);
 }
+
+/// @brief A check whose first rule cannot be evaluated, followed by fake rules.
+static Check MakeCheckWithUnresolvableRule(const std::string& id, const std::string& condition, std::vector<FakeRule> others)
+{
+    Check check;
+    check.id = id;
+    check.condition = condition;
+
+    PolicyEvaluationContext ctx;
+    ctx.rule = "r:HKLM\\Software\\QA";
+    ctx.source = "r:HKLM\\Software\\QA -> anything";
+    check.rules.push_back(std::make_unique<UnresolvableRuleEvaluator>(
+                              std::move(ctx), "Registry rule 'r:HKLM\\Software\\QA -> anything' can only be evaluated on Windows"));
+
+    for (auto& rule : others)
+    {
+        check.rules.push_back(std::make_unique<DeferredReasonRule>(rule.result, rule.reason, rule.source));
+    }
+
+    return check;
+}
+
+TEST_F(SCAPolicyTest, RuleThatCannotBeEvaluatedMakesAnAllCheckNotApplicableInsteadOfPassed)
+{
+    std::vector<Check> checks;
+    checks.push_back(MakeCheckWithUnresolvableRule("1011", "all", {{RuleResult::Found, "", "f:/etc/hostname"}}));
+
+    const auto reported = RunPolicy(Check {}, std::move(checks));
+
+    ASSERT_EQ(reported.size(), 1U);
+    EXPECT_EQ(reported[0].result, "Not applicable");
+    EXPECT_EQ(reported[0].reason, "Registry rule 'r:HKLM\\Software\\QA -> anything' can only be evaluated on Windows");
+}
+
+TEST_F(SCAPolicyTest, RuleThatCannotBeEvaluatedDoesNotHideAFailedRule)
+{
+    std::vector<Check> checks;
+    checks.push_back(MakeCheckWithUnresolvableRule("1012", "all", {{RuleResult::NotFound, "", "f:/etc/hostname"}}));
+
+    const auto reported = RunPolicy(Check {}, std::move(checks));
+
+    ASSERT_EQ(reported.size(), 1U);
+    EXPECT_EQ(reported[0].result, "Failed");
+}
+
+TEST_F(SCAPolicyTest, RuleThatCannotBeEvaluatedDoesNotPreventAnAnyCheckFromPassing)
+{
+    std::vector<Check> checks;
+    checks.push_back(MakeCheckWithUnresolvableRule("1013", "any", {{RuleResult::Found, "", "f:/etc/hostname"}}));
+
+    const auto reported = RunPolicy(Check {}, std::move(checks));
+
+    ASSERT_EQ(reported.size(), 1U);
+    EXPECT_EQ(reported[0].result, "Passed");
+}
+
+TEST_F(SCAPolicyTest, RequirementThatCannotBeEvaluatedSkipsThePolicy)
+{
+    std::vector<Check> checks;
+    checks.push_back(MakeCheck("1014", "all", {{RuleResult::Found, ""}}));
+
+    const auto reported = RunPolicy(MakeCheckWithUnresolvableRule("requirements", "all", {{RuleResult::Found, ""}}), std::move(checks));
+
+    ASSERT_EQ(reported.size(), 1U);
+    EXPECT_EQ(reported[0].result, "Not applicable");
+    EXPECT_EQ(reported[0].reason, "Policy requirements not met");
+}

@@ -2,6 +2,8 @@
 
 #include <sca_policy_check.hpp>
 
+#include "logging_helper.hpp"
+
 template<typename T>
 bool IsInstanceOf(const std::unique_ptr<IRuleEvaluator>& evaluator)
 {
@@ -71,28 +73,74 @@ TEST(RuleEvaluatorFactoryTest, CommandRuleWithPattern)
     EXPECT_TRUE(IsInstanceOf<CommandRuleEvaluator>(evaluator));
 }
 
+/// A rule no evaluator can be built for is kept as one that is always Invalid, with a reason and its source.
+static void ExpectUnresolvable(const std::string& input, const std::string& reason)
+{
+    LoggingHelper::setLogCallback([](const modules_log_level_t /* level */, const char* /* log */) {});
+
+    auto evaluator = RuleEvaluatorFactory::CreateEvaluator(input, 30, false, sca::RegexEngineType::PCRE2, nullptr, nullptr);
+    ASSERT_NE(evaluator, nullptr);
+    ASSERT_TRUE(IsInstanceOf<UnresolvableRuleEvaluator>(evaluator));
+    EXPECT_EQ(evaluator->GetUnresolvedReason(), reason);
+    EXPECT_EQ(evaluator->GetContext().source, input);
+    EXPECT_EQ(evaluator->Evaluate(), RuleResult::Invalid);
+    EXPECT_EQ(evaluator->GetUnresolvedReason(), reason);
+}
+
 TEST(RuleEvaluatorFactoryTest, InvalidType)
 {
-    auto evaluator = RuleEvaluatorFactory::CreateEvaluator("x:/invalid", 30, false, sca::RegexEngineType::PCRE2, nullptr, nullptr);
-    EXPECT_EQ(evaluator, nullptr);
+    ExpectUnresolvable("x:/invalid", "Rule 'x:/invalid' has a missing or unknown type");
 }
 
 TEST(RuleEvaluatorFactoryTest, MissingColon)
 {
-    auto evaluator = RuleEvaluatorFactory::CreateEvaluator("not invalid", 30, false, sca::RegexEngineType::PCRE2, nullptr, nullptr);
-    EXPECT_EQ(evaluator, nullptr);
+    ExpectUnresolvable("not invalid", "Rule 'not invalid' has a missing or unknown type");
 }
 
 TEST(RuleEvaluatorFactoryTest, IncompleteRule)
 {
-    auto evaluator = RuleEvaluatorFactory::CreateEvaluator(":", 30, false, sca::RegexEngineType::PCRE2, nullptr, nullptr);
-    EXPECT_EQ(evaluator, nullptr);
+    ExpectUnresolvable(":", "Rule ':' has a missing or unknown type");
 }
 
 TEST(RuleEvaluatorFactoryTest, EmptyInput)
 {
-    auto evaluator = RuleEvaluatorFactory::CreateEvaluator("", 30, false, sca::RegexEngineType::PCRE2, nullptr, nullptr);
-    EXPECT_EQ(evaluator, nullptr);
+    ExpectUnresolvable("", "Rule '' has a missing or unknown type");
+}
+
+TEST(RuleEvaluatorFactoryTest, RuleWithoutTarget)
+{
+    ExpectUnresolvable("f:", "Rule 'f:' has no target");
+    ExpectUnresolvable("not c: -> r:root", "Rule 'not c: -> r:root' has no target");
+}
+
+TEST(RuleEvaluatorFactoryTest, NegatedUnresolvableRuleStaysInvalid)
+{
+    ExpectUnresolvable("not x:/invalid", "Rule 'not x:/invalid' has a missing or unknown type");
+}
+
+#ifndef _WIN32
+TEST(RuleEvaluatorFactoryTest, RegistryRuleOutsideWindowsIsUnresolvable)
+{
+    ExpectUnresolvable("r:HKEY_LOCAL_MACHINE\\Software\\QA -> anything",
+                       "Registry rule 'r:HKEY_LOCAL_MACHINE\\Software\\QA -> anything' can only be evaluated on Windows");
+    ExpectUnresolvable("not r:HKEY_LOCAL_MACHINE\\Software\\QA",
+                       "Registry rule 'not r:HKEY_LOCAL_MACHINE\\Software\\QA' can only be evaluated on Windows");
+}
+#endif
+
+TEST(RuleEvaluatorFactoryTest, UppercaseNotNegatesTheRule)
+{
+    auto evaluator = RuleEvaluatorFactory::CreateEvaluator("NOT f:/etc/shadow", 30, false, sca::RegexEngineType::PCRE2, nullptr, nullptr);
+    ASSERT_NE(evaluator, nullptr);
+    ASSERT_TRUE(IsInstanceOf<FileRuleEvaluator>(evaluator));
+    EXPECT_TRUE(evaluator->GetContext().isNegated);
+    EXPECT_EQ(evaluator->GetContext().rule, "/etc/shadow");
+}
+
+TEST(RuleEvaluatorFactoryTest, MixedCaseNotIsNotANegation)
+{
+    // 4.x accepted only "not " and "NOT "
+    ExpectUnresolvable("Not f:/etc/shadow", "Rule 'Not f:/etc/shadow' has a missing or unknown type");
 }
 
 TEST(RuleEvaluatorFactoryTest, FileRuleWithoutPattern_ParsesCorrectContext)

@@ -5,7 +5,12 @@
 #include "logging_helper.hpp"
 
 #include <json.hpp>
+
+#include <algorithm>
+#include <filesystem>
+#include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace testing;
@@ -465,8 +470,160 @@ TEST_F(PolicyParserTest, InvalidRuleIsHandledGracefully)
 
     ASSERT_TRUE(policyOpt);
     ASSERT_EQ(j["checks"].size(), 1);
-    // Should contain only the valid rule
-    EXPECT_GT(j["checks"][0]["rules"].size(), 0);
+    // The rule that cannot be evaluated is stored with the others, not left out
+    EXPECT_EQ(j["checks"][0]["rules"], nlohmann::json::parse(R"(["invalid_rule", "f: /valid/file exists"])"));
+}
+
+TEST_F(PolicyParserTest, RuleThatCannotBeEvaluatedIsLoggedWithItsCheckAndPolicyFile)
+{
+    std::vector<std::pair<modules_log_level_t, std::string>> logs;
+    LoggingHelper::setLogCallback([&logs](const modules_log_level_t level, const char* log)
+    {
+        logs.emplace_back(level, log);
+    });
+
+    auto mockYamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return nlohmann::json::parse(R"({
+            "policy": {"id": "policy_id"},
+            "requirements": {"condition": "all", "rules": ["y:/bad"]},
+            "checks": [{"id": "check1", "title": "Title", "condition": "all", "rules": ["x:/bad", "f:/etc/hostname"]}]
+        })");
+    };
+
+    PolicyParser parser("policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policy = parser.ParsePolicy(j);
+    LoggingHelper::setLogCallback([](const modules_log_level_t /* level */, const char* /* log */) {});
+
+    ASSERT_TRUE(policy);
+    EXPECT_EQ(j["requirements"]["rules"], nlohmann::json::parse(R"(["y:/bad"])"));
+    EXPECT_EQ(j["checks"][0]["rules"], nlohmann::json::parse(R"(["x:/bad", "f:/etc/hostname"])"));
+
+    const auto logged = [&logs](const std::string & text)
+    {
+        return std::count_if(logs.begin(), logs.end(), [&text](const auto & log)
+        {
+            return log.first == LOG_ERROR && log.second == text;
+        });
+    };
+
+    EXPECT_EQ(logged("Failed to parse rule of the requirements in policy file 'policy.yml': Rule 'y:/bad' has a "
+                     "missing or unknown type. It is kept, and reported as not evaluable."), 1);
+    EXPECT_EQ(logged("Failed to parse rule of check 'check1' in policy file 'policy.yml': Rule 'x:/bad' has a "
+                     "missing or unknown type. It is kept, and reported as not evaluable."), 1);
+}
+
+TEST_F(PolicyParserTest, NonStringRuleIsKeptAndNotEvaluable)
+{
+    std::vector<std::string> errors;
+    LoggingHelper::setLogCallback([&errors](const modules_log_level_t level, const char* log)
+    {
+        if (level == LOG_ERROR)
+        {
+            errors.emplace_back(log);
+        }
+    });
+
+    auto mockYamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return nlohmann::json::parse(R"({
+            "policy": {"id": "policy_id"},
+            "checks": [{"id": "check1", "title": "Title", "condition": "all", "rules": [{"f": "/etc/passwd"}]}]
+        })");
+    };
+
+    PolicyParser parser("policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policy = parser.ParsePolicy(j);
+    LoggingHelper::setLogCallback([](const modules_log_level_t /* level */, const char* /* log */) {});
+
+    ASSERT_TRUE(policy);
+    EXPECT_EQ(j["checks"][0]["rules"], nlohmann::json::parse(R"(["{\"f\":\"/etc/passwd\"}"])"));
+    ASSERT_EQ(errors.size(), 1U);
+    EXPECT_NE(errors[0].find("Rule {\"f\":\"/etc/passwd\"} is not a string"), std::string::npos);
+
+    std::vector<CheckResult> reported;
+    policy->Run([&reported](const CheckResult & result)
+    {
+        reported.push_back(result);
+    });
+
+    ASSERT_EQ(reported.size(), 1U);
+    EXPECT_EQ(reported[0].result, "Not applicable");
+    EXPECT_EQ(reported[0].reason, "Rule {\"f\":\"/etc/passwd\"} is not a string");
+}
+
+TEST_F(PolicyParserTest, CheckWithARuleThatCannotBeEvaluatedDoesNotPassOnItsOtherRules)
+{
+    // The other rule is found on any system: before, the check was evaluated over it alone and passed
+    const auto existingDir = std::filesystem::temp_directory_path().string();
+
+    auto mockYamlToJson = [&existingDir](const std::string&) -> nlohmann::json
+    {
+        nlohmann::json document;
+        document["policy"]["id"] = "policy_id";
+        document["checks"] = nlohmann::json::array();
+        document["checks"].push_back({{"id", "check_all"}, {"title", "All"}, {"condition", "all"},
+            {"rules", {"x:/cannot/be/evaluated", "d:" + existingDir}}});
+        document["checks"].push_back({{"id", "check_any"}, {"title", "Any"}, {"condition", "any"},
+            {"rules", {"x:/cannot/be/evaluated", "d:" + existingDir}}});
+        document["checks"].push_back({{"id", "check_none"}, {"title", "None"}, {"condition", "none"},
+            {"rules", {"x:/cannot/be/evaluated", "not d:" + existingDir}}});
+        return document;
+    };
+
+    PolicyParser parser("policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policy = parser.ParsePolicy(j);
+
+    ASSERT_TRUE(policy);
+
+    std::map<std::string, CheckResult> reported;
+    policy->Run([&reported](const CheckResult & result)
+    {
+        reported.emplace(result.checkId, result);
+    });
+
+    ASSERT_EQ(reported.size(), 3U);
+    EXPECT_EQ(reported.at("check_all").result, "Not applicable");
+    EXPECT_EQ(reported.at("check_all").reason, "Rule 'x:/cannot/be/evaluated' has a missing or unknown type");
+    // A rule that settles the result on its own still does
+    EXPECT_EQ(reported.at("check_any").result, "Passed");
+    EXPECT_EQ(reported.at("check_none").result, "Not applicable");
+}
+
+TEST_F(PolicyParserTest, RequirementsWithARuleThatCannotBeEvaluatedSkipThePolicy)
+{
+    const auto existingDir = std::filesystem::temp_directory_path().string();
+
+    auto mockYamlToJson = [&existingDir](const std::string&) -> nlohmann::json
+    {
+        nlohmann::json document;
+        document["policy"]["id"] = "policy_id";
+        document["requirements"] = {{"title", "Requirements"}, {"condition", "all"}, {"rules", {"x:/cannot/be/evaluated"}}};
+        document["checks"] = nlohmann::json::array();
+        document["checks"].push_back({{"id", "check1"}, {"title", "Check"}, {"condition", "all"},
+            {"rules", {"d:" + existingDir}}});
+        return document;
+    };
+
+    PolicyParser parser("policy.yml", 30, false, mockYamlToJson);
+    nlohmann::json j;
+    const auto policy = parser.ParsePolicy(j);
+
+    ASSERT_TRUE(policy);
+
+    std::vector<CheckResult> reported;
+    policy->Run([&reported](const CheckResult & result)
+    {
+        reported.push_back(result);
+    });
+
+    // Before, the requirements were left with no rules and the policy ran as if they were met
+    ASSERT_EQ(reported.size(), 1U);
+    EXPECT_EQ(reported[0].result, "Not applicable");
+    EXPECT_EQ(reported[0].reason, "Policy requirements not met");
 }
 
 TEST_F(PolicyParserTest, MultipleChecksWithValidConditions)
