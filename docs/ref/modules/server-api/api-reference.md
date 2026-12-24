@@ -69,8 +69,8 @@ curl -k -X GET "https://localhost:55000/?pretty=true" \
 {
   "data": {
     "title": "Wazuh API REST",
-    "api_version": "5.0.0",
-    "revision": "rc3",
+    "api_version": "5.0.4",
+    "revision": "alpha0",
     "license_name": "GPL 2.0",
     "license_url": "https://github.com/wazuh/wazuh/blob/v5.0.0-rc3/LICENSE",
     "hostname": "wazuh-manager",
@@ -685,10 +685,12 @@ remotely. They work without `wazuh-manager-modulesd` too: when its control socke
 exist or refuses the connection, the node does what modulesd would and logs a `WARNING` naming the socket
 error. On a systemd installation it has systemd run `bin/wazuh-manager-service-control` as root through a
 request file ([Restart and reload under systemd](../control/README.md#restart-and-reload-under-systemd)) and
-answers without waiting for it; a request it cannot make (the manager not started with `systemctl`, or the file
+answers without waiting for it; a request it cannot make (the action's path unit is not active, or the file
 cannot be created) is `1903`. A refusal by the configuration and credentials
 check the helper runs first is then not an API error: the manager keeps running and the reason is in
 `wazuh-manager.log` and in the journal of `wazuh-manager-service-control@restart.service` (or `@reload`).
+A start that fails after that check passed (a daemon that does not come up) is not an API error either, and
+it can leave the manager stopped: `wazuh-manager.log` and the journal of `wazuh-manager.service` tell why.
 Otherwise (no systemd) the node runs the helper itself and waits up to 5 seconds for it to accept, then up to 4
 more for that check. A refusal in either is a failed item `1904` (*The manager service-control helper
 refused the restart request*, or *the reload request*, with its exit code and reason, such as `the manager
@@ -698,7 +700,11 @@ waits for (a longer check, or the action itself) is logged as an `ERROR` in `api
 worker): `The manager restart run by
 wazuh-manager-service-control failed (exit code 1): …`. While modulesd runs, the request goes through its
 control socket instead, which answers as soon as the request file is written (with systemd) or the helper
-accepts. See [the control module](../control/README.md#manager-restart-and-reload).
+accepts. On a systemd installation a successful answer (`Restart request sent`, `Reload request sent`) therefore
+means only that the request was handed over, on either path: the check runs after it, as `root`, and the node
+cannot run it itself beforehand, because the credentials check and the daemons' own tests need `root`. To confirm
+a restart or reload, look for the refusal in `wazuh-manager.log` (`wazuh-manager-control: ERROR: …`) or in the
+journal named above. See [the control module](../control/README.md#manager-restart-and-reload).
 
 `wazuh-manager-clusterd` is what the master reaches the other nodes through. While it is down on the
 master, `GET /cluster/status` reports `"running": "no"`, `GET /cluster/{node_id}/status` still answers for

@@ -224,6 +224,67 @@ def test_keystore_get_rejects_a_value_argument():
         assert process.returncode != 0
 
 
+def run_refused_write(args, stdin=b""):
+    """ Seeds a value, runs a write the keystore binary is expected to refuse, and reads the key back.
+
+    Args:
+        args (list[str]): Arguments that follow `-f indexer -k password`.
+        stdin (bytes): What the binary reads from its standard input.
+
+    Returns:
+        tuple[int, str, str, tuple[int, str]]: Exit status, stdout and stderr of the refused write, and
+        the exit status and value `-g` reports afterwards.
+    """
+    set_password("kept-value")
+    with Popen([KEYSTORE_BINARY, "-f", "indexer", "-k", "password"] + args,
+               stdin=PIPE, stdout=PIPE, stderr=PIPE) as process:
+        stdout, stderr = process.communicate(stdin)
+        status = process.returncode
+    stored = run_get("indexer", "password")
+    clear_password()
+
+    return status, stdout.decode(), stderr.decode(), stored
+
+
+@pytest.mark.parametrize("content", ["\nsecond-line\n", "\n"])
+def test_keystore_value_file_with_an_empty_first_line_is_refused(content, tmp_path):
+    """ `-vp` takes the first line of the file: an empty one is an error, as it is on stdin.
+
+    Storing it would leave the key unset while reporting success.
+    """
+    value_file = tmp_path / "value.txt"
+    value_file.write_text(content, encoding='utf-8')
+
+    status, stdout, stderr, stored = run_refused_write(["-vp", str(value_file)])
+
+    assert status == 1
+    assert "Error reading file." in stderr
+    assert "Usage: wazuh-manager-keystore" in stdout
+    assert stored == (0, "kept-value")
+
+
+def test_keystore_value_file_that_is_empty_is_refused(tmp_path):
+    """ `-vp` with a file that has no line at all is an error and changes nothing. """
+    value_file = tmp_path / "value.txt"
+    value_file.write_text("", encoding='utf-8')
+
+    status, stdout, stderr, stored = run_refused_write(["-vp", str(value_file)])
+
+    assert status == 1
+    assert "Error reading file." in stderr
+    assert "Usage: wazuh-manager-keystore" in stdout
+    assert stored == (0, "kept-value")
+
+
+def test_keystore_stdin_with_an_empty_first_line_is_refused():
+    """ Without `-v` and `-vp` the value is the first line of stdin: an empty one is an error. """
+    status, _, stderr, stored = run_refused_write([], stdin=b"\nsecond-line\n")
+
+    assert status == 1
+    assert "Error reading from stdin." in stderr
+    assert stored == (0, "kept-value")
+
+
 @pytest.mark.parametrize("args", [["-z"], ["-f", "indexer", "-k", "password", "-z", "-v", "something"]])
 def test_keystore_unknown_option_is_named(args):
     """ An unknown option is reported by name, before anything is read or written. """

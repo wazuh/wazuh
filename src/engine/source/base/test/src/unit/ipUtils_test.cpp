@@ -35,6 +35,34 @@ TEST(IPv4ToUInt, Valid_range)
     EXPECT_EQ(utils::ip::IPv4ToUInt("255.255.255.255"), 0xFFFFFFFF);
 }
 
+TEST(IPv4ToUInt, Rejects_octet_beyond_int_range)
+{
+    // 4294967306 is 2^32 + 10: read as an int it would wrap to 10
+    EXPECT_THROW(utils::ip::IPv4ToUInt("4294967306.0.0.1"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt("-4294967286.0.0.1"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt("2147483658.0.0.1"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt("4294967296.4294967296.4294967296.4294967297"), std::invalid_argument);
+}
+
+TEST(IPv4ToUInt, Rejects_sign_whitespace_and_leading_zeros)
+{
+    EXPECT_THROW(utils::ip::IPv4ToUInt("+10.1.2.3"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt("10.+1.2.3"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt("-0.1.2.3"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt(" 10.1.2.3"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt("\t10.1.2.3"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt("10. 1.2.3"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt("010.1.2.3"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt("0010.1.2.3"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt("10.1.2.03"), std::invalid_argument);
+}
+
+TEST(IPv4ToUInt, Rejects_embedded_nul)
+{
+    EXPECT_THROW(utils::ip::IPv4ToUInt(std::string("10.1.2.3\0junk", 13)), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4ToUInt(std::string("10.1.2.3\0", 9)), std::invalid_argument);
+}
+
 TEST(IPv4MaskUInt, Invalid_format)
 {
     EXPECT_THROW(utils::ip::IPv4MaskUInt(""), std::invalid_argument);
@@ -70,6 +98,15 @@ TEST(IPv4MaskUInt, Valid_range)
     EXPECT_EQ(utils::ip::IPv4MaskUInt("0"), 0x0);
 }
 
+TEST(IPv4MaskUInt, Rejects_non_strict_dotted_mask)
+{
+    // 4294967551 is 2^32 + 255
+    EXPECT_THROW(utils::ip::IPv4MaskUInt("4294967551.0.0.0"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4MaskUInt("+255.0.0.0"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4MaskUInt(" 255.0.0.0"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::IPv4MaskUInt("0255.0.0.0"), std::invalid_argument);
+}
+
 TEST(checkStrIsIPv4, Invalid_format)
 {
     EXPECT_FALSE(utils::ip::checkStrIsIPv4(""));
@@ -82,6 +119,13 @@ TEST(checkStrIsIPv4, Invalid_format)
     EXPECT_FALSE(utils::ip::checkStrIsIPv4(""));
     EXPECT_FALSE(utils::ip::checkStrIsIPv4("only text"));
     EXPECT_FALSE(utils::ip::checkStrIsIPv4("1233.1.1.1"));
+}
+
+TEST(checkStrIsIPv4, Rejects_embedded_nul)
+{
+    std::array<uint8_t, 4> bytes {};
+    EXPECT_FALSE(utils::ip::checkStrIsIPv4(std::string("10.1.2.3\0junk", 13)));
+    EXPECT_FALSE(utils::ip::checkStrIsIPv4(std::string("10.1.2.3\0", 9), &bytes));
 }
 
 TEST(checkStrIsIPv4, Invalid_range)
@@ -168,6 +212,13 @@ TEST(isSpecialIPv4Address, Invalid_range)
     EXPECT_THROW(utils::ip::isSpecialIPv4Address("1.256.1.1"), std::invalid_argument);
     EXPECT_THROW(utils::ip::isSpecialIPv4Address("1.1.256.1"), std::invalid_argument);
     EXPECT_THROW(utils::ip::isSpecialIPv4Address("1.1.1.256"), std::invalid_argument);
+}
+
+TEST(isSpecialIPv4Address, Rejects_non_strict_address)
+{
+    EXPECT_THROW(utils::ip::isSpecialIPv4Address("4294967306.0.0.1"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::isSpecialIPv4Address("+10.1.2.3"), std::invalid_argument);
+    EXPECT_THROW(utils::ip::isSpecialIPv4Address("010.1.2.3"), std::invalid_argument);
 }
 
 TEST(isSpecialIPv4Address, Valid_range)

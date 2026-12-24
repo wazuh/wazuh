@@ -9,7 +9,7 @@ metadata:
     - The whole input is validated with libcurl; a scheme is required (there is no default scheme).
     - These members are written into the target field as strings, keeping any other member it has, each
       one only when the URL contains it: `original` (the URL as normalized by libcurl, for example with the
-      `/` path added), `scheme`, `domain`, `port` (a string, not a number), `path`, `query`, `fragment`,
+      `/` path added), `scheme`, `domain`, `port` (a number when the target declares one, see Notes), `path`, `query`, `fragment`,
       `username` and `password`.
     - A target that is not an object becomes one.
 
@@ -19,7 +19,8 @@ metadata:
     - The target field is a schema field that is not an object.
 
     Notes:
-    - `port` is written as a string also when the target is a schema object with a numeric `port` field.
+    - `port` is written as a number when the target is a schema field that declares a numeric `port` (`url`,
+      `threat.indicator.url`), and as a string into any other target, a temporary field included.
     - `parse_fqdn` validates a bare domain name.
   group: parse
   fails_when:
@@ -72,7 +73,7 @@ test:
       fragment: f
       username: user
       password: pw
-    description: Every part present in the URL is written, the port as a string
+    description: Every part present in the URL is written, the port as a string because the target declares no numeric port
   - arguments:
       input: www.someurl.com
     target_field: any_value

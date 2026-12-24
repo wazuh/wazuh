@@ -800,6 +800,12 @@ base::OptError Orchestrator::renameTestEntry(const std::string& from, const std:
         return base::Error {"Name cannot be empty"};
     }
 
+    // Only the new name is checked: the session being renamed may carry a name given before the rule existed
+    if (auto invalid = validateEntryName(to))
+    {
+        return invalid;
+    }
+
     std::unique_lock lock {m_syncMutex};
 
     auto error = forTesterWorker([&](const auto& worker) { return worker->get()->renameEntry(from, to); });
@@ -824,6 +830,12 @@ base::RespOrError<std::optional<test::Entry>> Orchestrator::replaceTestEntry(con
     if (from == to)
     {
         return base::Error {"Names must differ"};
+    }
+
+    // Only the name the session ends up with is checked
+    if (auto invalid = validateEntryName(to))
+    {
+        return *invalid;
     }
 
     std::unique_lock lock {m_syncMutex};

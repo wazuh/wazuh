@@ -246,14 +246,21 @@ public:
     virtual void updateResourceByName(const std::string& name, ResourceType type, const json::Json& content) = 0;
 
     /**
-     * @brief Update a resource in the namespace by its UUID
+     * @brief Update a resource in the namespace by its UUID, renaming it when the name changes
+     *
+     * When `name` differs from the stored name, the resource is renamed: its file, the name index and the name lookups
+     * all move to the new name, which must be free for the resource type. Only integrations and KVDBs can be renamed;
+     * a decoder, filter or output whose name differs is refused. A failed rename leaves the stored name, file and
+     * content unchanged, except when the new name maps to the resource's own file (its content is already rewritten)
+     * or the rollback itself fails (the rename is kept); see the module README.
      *
      * @param uuid UUID of the resource to update
+     * @param name Name of the resource after the update
      * @param content New JSON content of the resource
-     * @throw std::runtime_error if the resource does not exist or any error occurs
+     * @throw std::runtime_error if the resource does not exist, the new name is taken or invalid, or any error occurs
      * @warning This method does not validate that the JSON content matches the schema for the resource type
      */
-    virtual void updateResourceByUUID(const std::string& uuid, const json::Json& content) = 0;
+    virtual void updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content) = 0;
 
     /**
      * @brief Delete a resource in the namespace by its name and type

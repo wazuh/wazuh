@@ -30,7 +30,8 @@ comes from the `WAZUH_INDEXER_HOSTS` and `WAZUH_INDEXER_SSL_*` variables instead
 ## How values are resolved
 
 - Precedence for each setting is environment variable > file value > compiled-in default. The `wazuh-manager`
-  systemd unit sets no environment, so an environment variable only reaches an engine started by hand.
+  systemd unit sets no environment, so an environment variable only reaches an engine started by hand, until a
+  `systemctl start|restart wazuh-manager` or a Server API restart or reload restarts it inside the unit.
 - The shipped `wazuh-manager-internal-options.conf` has no `analysisd.*` lines — every setting starts at its default
   until an operator adds one. Edit the file and restart the `wazuh-manager` service for a change to take effect.
 - File syntax: one `analysisd.<setting>=<value>` per line. A line starting with `#` is a comment, and an unescaped
@@ -136,8 +137,8 @@ Any of these failures ends the start with `wazuh-manager-analysisd did not start
 
 Two bounded overshoots are possible past the deadline: a probe already in flight when it expires adds at most its
 5-second socket timeout, and a launch that failed or timed out adds the cleanup above, bounded by `MAX_KILL_TRIES`. The 120 seconds
-are the engine's share of the unit's `TimeoutStartSec=180`, not the whole of it — the lock wait (up to 40 seconds),
-`testconfig` and the daemons started before `wazuh-manager-analysisd` come out of the same 180 — so a start that is
+are the engine's share of the unit's `TimeoutStartSec=210`, not the whole of it — the lock wait (up to 40 seconds),
+`testconfig`, the stop of daemons started by hand that a start in the unit takes over (up to 30 seconds) and the daemons started before `wazuh-manager-analysisd` come out of the same 210 — so a start that is
 slow in several phases at once can still be cut short by systemd, which reports its own timeout instead of the
 messages above.
 
@@ -329,7 +330,8 @@ credentials from the keystore (see [Configuration sources](#configuration-source
 > ```
 >
 > The `WAZUH_GEO_MANIFEST_URL` environment variable overrides the file, but the `wazuh-manager` systemd unit sets no
-> environment, so it only reaches an engine started by hand (or in standalone mode, where the file is not read).
+> environment, so it only reaches an engine started by hand (or in standalone mode, where the file is not read),
+> until a `systemctl start|restart wazuh-manager` or a Server API restart or reload restarts it inside the unit.
 
 ### Time-zone database
 
@@ -600,6 +602,35 @@ grep wazuh-manager-analysisd /var/wazuh-manager/logs/wazuh-manager.log | grep -E
    `Failed to create PIT. … Status code: 503` or `Policy download for space '<space>' ended after <n> of <total>
    documents` mean the indexer could not answer for every shard, usually because a node was restarting. Nothing
    partial was imported and the deployed route stays; the next cycle synchronizes once the node is back.
+5. An IOC type that fails three cycles in a row logs one error, then warnings again while the failures go on:
+   ```
+   [IOC::Sync] IOC type '<type>' failed to synchronize 3 times in a row; IOC detection for it uses the previous version: <error>
+   ```
+   `the previous version` means the IOCs of the last successful synchronization are still used; `no data` means
+   detection has no IOCs of that type (none was synchronized, or its local database is missing or empty). A
+   cycle that fails before reaching the types (for example, the IOC index is missing) logs
+   `[IOC::Sync] IOC types '<type>', ... failed to synchronize 3 times in a row: <error>`.
+   Cycles skipped because the indexer content is not ready do not count. The count lives in memory and restarts
+   with the manager.
+6. `[IOC::Sync] Database '<db>' for IOC type '<type>' exists but holds no IOCs; forcing a full resync` means the
+   local IOC database holds no IOCs while its hash still matches the indexer's: the same cycle downloads it again.
+   It is also logged once after each restart for an IOC type that is empty in the indexer, which is then
+   downloaded once more.
+   An IOC database registered at start-up whose directory is missing no longer stops the engine; the next
+   synchronization, scheduled or manual, fills it.
+7. While an IOC type downloads, a page the indexer throttles (`429`, for example its heap circuit breaker), answers
+   `502`/`503`/`504` or does not answer is asked again on the same point in time, with half the IOCs, after a
+   growing wait (about 2 s with ±50 % jitter, up to 30 s); each retry logs:
+   ```
+   [indexer-connector] Page <n> of 'wazuh-threatintel-enrichments' failed (status <status>); retrying <n> of 5 with <hits> hits in <ms> ms
+   ```
+
+   A failure without an HTTP status (a timeout, a refused connection) reads `failed (status -1: <error>)`, where `<error>` is the
+   connector's whole message (curl's reason and a bounded excerpt of the answer, if any).
+   The download goes on from where it stopped. After 5 retries of the same page, or when the next wait would end
+   more than 240 s after the last request that went through, the type fails as in item 5; a stop of the manager
+   ends the wait at once. Retries that recur on every cycle mean the indexer is short of memory for the page
+   size: lower `analysisd.ioc_indexer_connector_sync_batch_size` or give the indexer more heap.
 
 ## See also
 

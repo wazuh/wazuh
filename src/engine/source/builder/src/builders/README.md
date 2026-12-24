@@ -24,7 +24,8 @@ and the underlying schema that defines the event structure.
 10. [Type Compatibility Matrix](#type-compatibility-matrix)
 11. [Value Validators](#value-validators)
 12. [Examples by Registration Pattern](#examples-by-registration-pattern)
-13. [Naming Convention](#naming-convention)
+13. [Reference Arguments](#reference-arguments)
+14. [Naming Convention](#naming-convention)
 
 ---
 
@@ -269,7 +270,9 @@ the element validator to each element individually.
 
 Filter and transform operations do **not** get runtime type wrapping: `runType()` returns any builder that is not a
 `MapBuilder` unchanged, even when the `ValidationResult` carries a validator. So `number_eq` (a check helper),
-`parse_ip` and `array_append` (transforms) are checked only at build time.
+`parse_ip` (a transform) are checked only at build time, unless the builder runs the validator itself, as
+`array_append` and the helpers that write a whole value into an object field do (see
+[Value Validators](#value-validators)).
 
 ---
 
@@ -420,7 +423,7 @@ The map is `registerCompatibles()` in `schemf/src/validator.cpp`. Key compatibil
 | `DATE` | `KEYWORD` (yes), `TEXT` (yes), `WILDCARD` (yes), `DATE_NANOS` (yes) |
 | `DATE_NANOS` | `KEYWORD` (yes), `TEXT` (yes), `WILDCARD` (yes), `DATE` (yes) |
 | `KEYWORD`, `TEXT`, `MATCH_ONLY_TEXT`, `WILDCARD`, `CONSTANT_KEYWORD`, `COMPLETION`, `SEARCH_AS_YOU_TYPE`, `SEMANTIC` | every other string type of this row, plus `DATE`, `DATE_NANOS`, `IP`, `BINARY` (all no) |
-| `BOOLEAN`, `UNSIGNED_LONG`, `TOKEN_COUNT`, object types, `GEO_POINT` | none |
+| `BOOLEAN`, `UNSIGNED_LONG`, `TOKEN_COUNT`, object types, `GEO_POINT` | none (an `OBJECT`/`NESTED` field with properties still gets a runtime validator from a token of its own type, see below) |
 
 The "needs runtime validation" flag means that even though the types are structurally compatible,
 the value must be checked at runtime (e.g. a `KEYWORD` value stored in an `IP` field must actually
@@ -447,9 +450,35 @@ Defined in `schemf/src/valueValidators.hpp`, each validator checks the concrete 
 | `getDateNanosValidator()` | `getDateValidator()` plus the range a `date_nanos` mapping can store (nanoseconds since the epoch in an int64, the zone's offset applied): `1970-01-01T00:00:00Z` to `2262-04-11T23:47:16.854775807Z` |
 | `getIpValidator()` | Is string that `inet_pton` accepts as IPv4 or IPv6 (whole string; no embedded NUL), or an IPv6 address with no dots followed by `%` and a non-empty zone (zone not otherwise checked; none on IPv4 or an IPv4-embedded address). The `ip` parser still rejects a zone id |
 | `getBinaryValidator()` | Is string that is entirely Base64 (padding allowed, nothing after it) |
-| `getObjectValidator()` | `value.isObject()` |
+| `getObjectValidator()` | `value.isObject()` (`FLAT_OBJECT`, `JOIN`, and `OBJECT`/`NESTED` fields without properties) |
+| subtree validator (`Schema::Validator::runtimeValidator()`) | For an `OBJECT`/`NESTED` field with properties: every member of the value must be a property of the field (at every level of the schema subtree, dotted names read as paths) and pass the validator of its type; the value may be an array of such objects. Errors: `Field '<path>' is not defined in WCS schema`, `Field '<path>' of type '<type>' is not valid: <reason>` |
+
 | `getGeoValidator()` | `{"lat":n,"lon":n}` or GeoJSON Point object; `"lat,lon"`, WKT `POINT(lon lat)` or geohash string; `[lon, lat]` or an array of geo points |
 | `getIncompatibleValidator()` | Always fails (type cannot be used in helpers) |
+
+A whole value reaches a schema object field through a map by reference or a map helper (validated by the
+`runType()` wrapper), through a literal (validated at build time), or through a transform helper that writes the
+target itself. The transform helpers that can write one, `rename`, `merge` and the `parse_*` family, ask for the
+runtime validator of an `OBJECT`/`NESTED` target with `utils::objectTargetValidator()` and fail the operation with
+a `schema validation failed` trace (`rename`: `Source field '<ref>' is not valid`) when the value does not fit,
+leaving the event as it was: `merge` checks the object or the array it is about to merge, and `parse_*` parses the
+text once (`hlp::parser::parse()`), applies the mappers it gets to a document of its own, validates what they wrote
+and only then applies the same mappers to the event. What is validated is what the parser writes: a parser that
+writes its target member by member (`parse_file`, `parse_uri`) leaves the members it does not write as they were.
+Two parsers pick what they write from the schema field of the target (`schemaFieldOf()`: the target, or the field
+it is an item of when it is written by its index), so that the result fits the field; any other target keeps the
+output the assets that parse into a temporary field read. `parse_uri` writes `port` as a number when the target
+declares a numeric `port` (`url`) and as a string elsewhere. `parse_file` writes `path` (the whole path),
+`directory`, `name`, `extension` and `drive_letter` when the target declares all five as strings (`file`,
+`threat.indicator.file`), leaving out a part the path does not have, and `path` (the text before the last
+separator, the separator itself when it is the first character, the whole input without one), `name`, `ext` and
+`drive_letter` elsewhere: a field that shares only some
+of the names (`url` declares `path` and `extension`) is not a file, and the validation refuses what it lacks. The
+schema resolves an index only at the end of a path, so a target with one in the middle (`a.0.file`) is not a
+schema field for any operation: the build refuses it unless it is a temporary field. For a target without
+properties the check is only that the value is an
+object or an array of objects. A transform helper added later that writes a whole value into its target must do
+the same.
 
 ---
 
@@ -520,6 +549,35 @@ registry->template add<builders::OpBuilderEntry>("map",
     the mapped value at runtime.
 
 `map` is a `MapBuilder`, so it is the one helper in this list whose runtime validator is actually applied.
+
+---
+
+## Reference Arguments
+
+A `$reference` is parsed by `getHelperRefArgParser()` (`helperParser.hpp`) wherever it appears. The character sets live in `syntax::field` (`syntax.hpp`):
+
+| Set | Value | Meaning |
+|---|---|---|
+| name characters | letters, digits, `NAME_EXTENDED` (`_@#-/:?`) | part of a field name |
+| `SEPARATOR` | `.` | separates the levels of the path |
+| `ESCAPED_CHARS` | `.` `\` `(` `)` `[` `]` `,` | characters a backslash can make part of a field name; any other escape, or a trailing backslash, is the error `Invalid escape sequence` |
+| `STORED_ESCAPED_CHARS` | `.` `\` | escapes kept in the stored path |
+
+**Stored path.** The parser does not keep the text as written. `Reference::dotPath()` holds a path in which only `\.` and `\\` are still escaped; `\(`, `\)`, `\[`, `\]` and `\,` are stored as the plain character. That is the one form that both readers of a path understand: `json::Json::formatJsonPath` (the JSON pointer used on the event, `Reference::jsonPath()`) and `DotPath` (schema lookups, type checks and allowed-field checks, which receive `dotPath()`). So `$obj.Group\(s\)` reads the event key `Group(s)` and validates the same key. A builder must not re-split or re-escape `dotPath()` by hand.
+
+**Display.** `Reference::str()` returns `$` and the path with the `ESCAPED_CHARS` escaped again, so operation names show a reference that can be pasted back into an asset. Messages that name a reference on their own (for example `Reference '…' not found`) print the stored path, `dotPath()`.
+
+**Where a reference ends.** The parser stops at the first character that is neither a name character, a separator nor a valid escape, and succeeds: what follows belongs to the caller.
+
+| Caller | What must follow the reference |
+|---|---|
+| `map` or `check` list value (`baseHelperBuilder` over a string that starts with `$`) | the end of the value: `getEndOfInputParser(true)` allows trailing whitespace only, otherwise the build fails with `Failed to parse helper reference '<target>: <value>'` and `End of string expected at <position>` |
+| helper argument (`getHelperArgParser`) | `,` or `)`, checked by the argument separator parsers |
+| left side of a comparison in a `check` expression (`getOperationParser`) | a comparison operator |
+
+A helper call used as a whole value is stricter: `getHelperParser(true)` ends with `getEndOfInputParser(false)`, so not even whitespace may follow the closing parenthesis.
+
+The target of an operation is not parsed as a reference: it is a plain dotted path built with `Reference(targetStr)`, in which `.` separates and `\.` and `\\` are the supported escapes. A backslash before another character is not rejected and is read differently by `formatJsonPath` (dropped) and by `DotPath` (kept), so it must not be used.
 
 ---
 

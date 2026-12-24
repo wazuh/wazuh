@@ -1332,9 +1332,9 @@ class Agent:
             if group_id in agent_groups:
                 raise WazuhError(1751)
 
-        # Check multigroup limit
-        if len(agent_groups) >= common.MAX_GROUPS_PER_MULTIGROUP:
-            raise WazuhError(1737)
+            # Check multigroup limit
+            if len(agent_groups) >= common.MAX_GROUPS_PER_MULTIGROUP:
+                raise WazuhError(1737)
 
         # Update group
         Agent.set_agent_group_relationship(agent_id, group_id, override=replace)

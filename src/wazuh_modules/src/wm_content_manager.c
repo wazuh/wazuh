@@ -48,12 +48,18 @@ void* wm_content_manager_main()
         }
         else
         {
-            mtwarn(WM_CONTENT_MANAGER_LOGTAG, "Unable to start content manager.");
+            /* Fatal, like the other module shims: without the entry point no feed is ever downloaded,
+             * for the daemon's whole life, and nothing but one log line would say so. */
+            mterror_exit(WM_CONTENT_MANAGER_LOGTAG,
+                         "libcontent_manager.so does not export content_manager_start; the installation is "
+                         "broken. Not running without content updates.");
         }
     }
     else
     {
-        mtwarn(WM_CONTENT_MANAGER_LOGTAG, "Unable to load content_manager module.");
+        mterror_exit(WM_CONTENT_MANAGER_LOGTAG,
+                     "Unable to load libcontent_manager.so; the installation is broken. Not running without "
+                     "content updates.");
     }
 
     return NULL;

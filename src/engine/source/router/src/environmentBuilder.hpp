@@ -51,7 +51,8 @@ public:
      * @brief Get the Controller object for a given policy.
      *
      * @param namespaceId The namespace of the policy.
-     * @param isTestMode Whether to build the policy in test mode.
+     * @param isTestMode Whether to build the policy in test mode. Only then the policy assets are passed to the
+     * controller as traceables.
      * @return std::pair<std::shared_ptr<bk::IController>, std::string> The controller and the policy hash.
      * @throws std::runtime_error if the policy has no assets or if the backend cannot be built.
      */
@@ -76,11 +77,16 @@ public:
             throw std::runtime_error {fmt::format("Policy '{}' has no assets", namespaceId.toStr())};
         }
 
+        // Only the tester subscribes to traces. A controller built without traceables has no publisher, so its
+        // terms do not publish a result nobody listens to on every evaluation.
         std::unordered_set<std::string> assetNames;
-        std::transform(policy->assets().begin(),
-                       policy->assets().end(),
-                       std::inserter(assetNames, assetNames.begin()),
-                       [](const auto& name) { return name.toStr(); });
+        if (isTestMode)
+        {
+            std::transform(policy->assets().begin(),
+                           policy->assets().end(),
+                           std::inserter(assetNames, assetNames.begin()),
+                           [](const auto& name) { return name.toStr(); });
+        }
 
         auto controller = m_controllerMaker->create(policy->expression(), assetNames);
         if (controller == nullptr)

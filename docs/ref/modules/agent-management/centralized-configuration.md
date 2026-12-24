@@ -16,7 +16,11 @@ is added to the local ones.
    `PUT /groups/<GROUP_NAME>/configuration`).
 2. `wazuh-manager-remoted` re-reads the shared directory every
    [`remoted.shared_reload`](../remoted/configuration.md#remotedshared_reload) seconds (10 by
-   default) and, when a file changed, rebuilds the group's `merged.mg`.
+   default) and, when a file changed, rebuilds the group's `merged.mg`. A file changed when it was
+   added or removed, or when its modification time (to the nanosecond), its size or its inode
+   differs from the previous scan, so an edit is picked up even when it lands in the same second
+   as the version the previous scan saw. A rewrite that leaves the three unchanged is not detected
+   (see the note in [`remoted.shared_reload`](../remoted/configuration.md#remotedshared_reload)).
 3. On its next `POST /control` poll the agent learns that its configuration hash changed and
    downloads the new `merged.mg` with `POST /download`.
 4. The agent unpacks it into its shared directory (`etc/shared/agent.conf` and the group's other
@@ -165,11 +169,12 @@ verify-agent-conf: OK
 |--------|--------|
 | *(none)* | Check `agent.conf` in every directory under `/etc/wazuh-manager/shared/`; a directory without one is reported as `File not found` and counts as a failure |
 | `-f <file>` | Check only that file. A relative path is resolved against `/var/wazuh-manager`, so give an absolute one |
-| `-d` | Debug output. Any option turns the scan of `/etc/wazuh-manager/shared/` off, so use it with `-f` |
+| `-d` | Debug output. It does not change what is checked: without `-f`, every group is still scanned |
 | `-V` | Print the version |
 | `-h` | Print the help and exit `1` |
 
-It exits `0` when every file is valid and `1` otherwise. Errors are printed on standard error only,
+A path given without `-f` is refused with `Unexpected argument: '<arg>'`, the help and exit `1`. It
+exits `0` when every file is valid and `1` otherwise. Errors are printed on standard error only,
 never written to the manager's log; an XML
 syntax error names the line (`(1226): Error reading XML file '<file>': <error> (line <n>).`). The
 `os`, `name` and `profile` filters are not evaluated here: every block is checked.
@@ -180,8 +185,10 @@ before it replaces `agent.conf`, and refuses an invalid one with error `1113` (n
 API can parse or does not finish within the API's `intervals.request_timeout` less one second (it is then
 killed), without touching the file. A document type declaration (`<!DOCTYPE …>`, and with it any
 entity definition) is not allowed in the body: it is refused with `1113` too, as `not well-formed (invalid
-token)`, and the line and column in that message count from the API's own wrapper around the body, not
-from the body itself. The `1114` detail is the reason `verify-agent-conf` gives
+token)`. The line and column of a `1113` syntax error are those of the body as sent, counted the way the
+XML parser counts them (line from 1, column from 0): an escape such as `\<` or `&lt;` earlier on the line and a dropped
+XML declaration do not shift them, and a body that ends before its elements are closed is reported at the end of its
+last line. The `1114` detail is the reason `verify-agent-conf` gives
 (for an unknown section, `Invalid element in the configuration: '<section>'.`) and names the file as
 `<GROUP_NAME>/agent.conf`. A leading XML declaration (`<?xml version="1.0"?>`) in the body is accepted and
 dropped, so the file written has none. On disk it is the other way round: `verify-agent-conf` refuses an `agent.conf` that starts with an XML

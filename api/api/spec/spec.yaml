@@ -39,12 +39,12 @@ info:
 
     <SecurityDefinitions />
 
-  version: '5.0.1'
+  version: '5.0.4'
   x-revision: 'alpha0'
   title: 'Wazuh API REST'
   license:
     name: 'GPL 2.0'
-    url: 'https://github.com/wazuh/wazuh/blob/v5.0.1-alpha0/LICENSE'
+    url: 'https://github.com/wazuh/wazuh/blob/v5.0.4-alpha0/LICENSE'
 
 servers:
   - url: '{protocol}://{host}:{port}'
@@ -1363,7 +1363,7 @@ components:
       type: object
       properties:
         group_id:
-          description: "Group name. It can contain any of the characters between a-z, A-Z, 0-9, '_', '-' and '.'. Names '.' and '..' are restricted."
+          description: "Group name. It can contain any of the characters between a-z, A-Z, 0-9, '_', '-' and '.'. Names '.', '..', 'all' and 'null' are restricted."
           type: string
           format: group_names
           maxLength: 128
@@ -4022,7 +4022,9 @@ components:
       directly in the <code>var/upgrade/</code> directory of the installation (by default,
       <code>/var/wazuh-manager/var/upgrade/</code>), not in a subdirectory of it; a bare file name is looked up
       there, and a symbolic link that resolves outside that directory is refused. Any other path fails with
-      error 1824"
+      error 1824. The file name may contain only ASCII letters, digits, <code>.</code>, <code>_</code> and
+      <code>-</code>, must not start with a dot and has at most 255 characters: any other name is refused with
+      a 400 error, or with error 1824 when it is the name a symbolic link resolves to"
       required: True
       schema:
         type: string
@@ -4108,7 +4110,7 @@ paths:
                 api_version: "v4.5.0"
                 revision: 'alpha0'
                 license_name: "GPL 2.0"
-                license_url: "https://github.com/wazuh/wazuh/blob/v5.0.1-alpha0/LICENSE"
+                license_url: "https://github.com/wazuh/wazuh/blob/v5.0.4-alpha0/LICENSE"
                 hostname: "wazuh"
                 timestamp: "2019-04-02T08:08:11Z"
         '401':
@@ -7589,10 +7591,16 @@ paths:
         - Cluster
       summary: "Restart nodes"
       description: "Restart all nodes in the cluster or a list of them. This operation is answered while a core daemon is down (no error 1017), so a node can be
-      recovered remotely. Each node hands the action to the manager's control module; when its control
+      recovered remotely. A successful answer means the request was handed over, not that the node was
+      restarted: on a systemd installation the configuration and credentials check runs after the answer,
+      whichever way the request is made, so its refusal is never an API error: the manager keeps running
+      and the reason is in wazuh-manager.log and in the journal of
+      wazuh-manager-service-control@restart.service. A start that fails after that check passed (a daemon that
+      does not come up) is not an API error either, and it can leave the manager stopped: wazuh-manager.log and
+      the journal of wazuh-manager.service tell why. Each node hands the action to the manager's control module; when its control
       socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node does it
       itself and logs a WARNING. On a systemd installation it writes a request that systemd hands to the
-      service-control helper; a request it cannot make (the manager not started with systemctl, or the file
+      service-control helper; a request it cannot make (the action's path unit is not active, or the file
       cannot be written) is error 1903, and a refusal by the
       configuration and credentials check the helper runs first is only logged, with the manager kept running.
       Otherwise the node runs the helper: a refusal, the check included, is a failed item with error
@@ -7645,10 +7653,16 @@ paths:
       summary: "Reload Wazuh manager"
       description: "Restart Wazuh manager daemons in all nodes in the cluster or a list of them, keeping active
       agent connections. This operation is answered while a core daemon is down (no error 1017), so a node can be
-      recovered remotely. Each node hands the action to the manager's control module; when its control
+      recovered remotely. A successful answer means the request was handed over, not that the node was
+      reloaded: on a systemd installation the configuration and credentials check runs after the answer,
+      whichever way the request is made, so its refusal is never an API error: the manager keeps running
+      and the reason is in wazuh-manager.log and in the journal of
+      wazuh-manager-service-control@reload.service. A start that fails after that check passed (a daemon that
+      does not come up) is not an API error either, and it can leave the manager stopped: wazuh-manager.log and
+      the journal of wazuh-manager.service tell why. Each node hands the action to the manager's control module; when its control
       socket is missing or refuses the connection (wazuh-manager-modulesd is not running), the node does it
       itself and logs a WARNING. On a systemd installation it writes a request that systemd hands to the
-      service-control helper; a request it cannot make (the manager not started with systemctl, or the file
+      service-control helper; a request it cannot make (the action's path unit is not active, or the file
       cannot be written) is error 1903, and a refusal by the
       configuration and credentials check the helper runs first is only logged, with the manager kept running.
       Otherwise the node runs the helper: a refusal, the check included, is a failed item with error

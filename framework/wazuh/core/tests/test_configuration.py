@@ -7,9 +7,11 @@ import os
 import subprocess
 import sys
 import time
+import tracemalloc
 from types import MappingProxyType
 from unittest.mock import mock_open, ANY
 from unittest.mock import patch, MagicMock, AsyncMock
+from xml.parsers.expat import ExpatError
 
 import pytest
 from defusedxml.ElementTree import fromstring
@@ -513,13 +515,21 @@ def test_upload_group_configuration(mock_open, mock_wazuh_uid, mock_wazuh_gid):
                 with patch('wazuh.core.configuration.re.findall', return_value=[]):
                     with pytest.raises(WazuhError, match=".* 1115 .*"):
                         configuration.upload_group_configuration('default', "<agent_config>new_config</agent_config>")
-                with patch('wazuh.core.configuration.re.findall', return_value=[('1230', 'Invalid element')]):
+                with patch('wazuh.core.configuration.re.findall', return_value=[('ERROR', '1230', 'Invalid element')]):
                     with patch('os.path.exists', return_value=True):
                         with patch('wazuh.core.configuration.remove') as mock_remove:
                             with pytest.raises(WazuhError, match=".* 1114 .*"):
                                 configuration.upload_group_configuration('default',
                                                                          "<agent_config>new_config</agent_config>")
                                 mock_remove.assert_called_once()
+
+
+VERIFIER_LOG = '2026/10/27 10:00:00 verify-agent-conf: '
+OBSOLETE_WARNING = (VERIFIER_LOG + "WARNING: (1223): 'agentless' is no longer supported and will be ignored. "
+                    "The wazuh-agentlessd daemon was removed in 5.0.0.\n")
+REALTIME_WARNING = (VERIFIER_LOG + "WARNING: (6924): Invalid option 'maybe' for attribute 'realtime'. "
+                    "The paths '/etc/x' will not be monitored.\n")
+CONFIG_ERROR = VERIFIER_LOG + "ERROR: (1202): Configuration error at '{tmp}'.\n"
 
 
 @pytest.mark.parametrize('output, expected', [
@@ -535,6 +545,33 @@ def test_upload_group_configuration(mock_open, mock_wazuh_uid, mock_wazuh_gid):
      "'{tmp}'.\n"
      "2026/10/27 10:00:00 verify-agent-conf: ERROR: (1207): Syscheck remote configuration in '{tmp}' is corrupted.\n",
      "Invalid attribute 'bogus' in the configuration: 'default/agent.conf'."),
+    # The issue's output: the failing reader stops right after the warning that names the option and value, which
+    # is given with the line naming the reader; the earlier warning did not reject the file.
+    (REALTIME_WARNING + VERIFIER_LOG + "WARNING: (1235): Invalid value for element 'frequency': abc.\n" +
+     CONFIG_ERROR + VERIFIER_LOG + "ERROR: (1207): Syscheck remote configuration in '{tmp}' is corrupted.\n",
+     "Invalid value for element 'frequency': abc. Syscheck remote configuration in 'default/agent.conf' is corrupted."),
+    # A specific error is the reason: the warnings of the readers that ran before it are left out.
+    (REALTIME_WARNING + OBSOLETE_WARNING * 2 + VERIFIER_LOG + "ERROR: (1235): Invalid value for element 'log_format': "
+     "bogus.\n" + CONFIG_ERROR +
+     VERIFIER_LOG + "ERROR: (1207): Localfile remote configuration in '{tmp}' is corrupted.\n",
+     "Invalid value for element 'log_format': bogus."),
+    # A module reader logs under its own tag and gives its reason in an ERROR line without a code.
+    (REALTIME_WARNING + "2026/10/27 10:00:00 verify-agent-conf:sca: ERROR: Invalid content for tag 'enabled'\n" +
+     CONFIG_ERROR + VERIFIER_LOG + "ERROR: (1207): WModule remote configuration in '{tmp}' is corrupted.\n",
+     "Invalid content for tag 'enabled'"),
+    # Warnings printed by readers that passed are not the reason; the value is reported whole, whatever printable
+    # characters it holds.
+    (OBSOLETE_WARNING * 2 + VERIFIER_LOG + "WARNING: Invalid value for 'type': 'bo,gus (*)'.\n" + CONFIG_ERROR +
+     VERIFIER_LOG + "ERROR: (1207): Rootcheck remote configuration in '{tmp}' is corrupted.\n",
+     "Invalid value for 'type': 'bo,gus (*)'. Rootcheck remote configuration in 'default/agent.conf' is corrupted."),
+    # A reader that fails without a message after a warning printed by every reader: only the reader is named.
+    (REALTIME_WARNING + OBSOLETE_WARNING * 2 + CONFIG_ERROR +
+     VERIFIER_LOG + "ERROR: (1207): WModule remote configuration in '{tmp}' is corrupted.\n",
+     "WModule remote configuration in 'default/agent.conf' is corrupted."),
+    # Only the generic lines: the one naming the reader is kept, or else the first one.
+    (CONFIG_ERROR + VERIFIER_LOG + "ERROR: (1207): Syscheck remote configuration in '{tmp}' is corrupted.\n",
+     "Syscheck remote configuration in 'default/agent.conf' is corrupted."),
+    (CONFIG_ERROR, "Configuration error at 'default/agent.conf'."),
 ])
 def test_upload_group_configuration_reports_the_reason(output, expected):
     """A refused group configuration names its real cause and the group's file, never the temporary file."""
@@ -549,6 +586,29 @@ def test_upload_group_configuration_reports_the_reason(output, expected):
 
     assert exc.value.message == f'Wazuh syntax error: {expected}'
     assert 'api_tmp_file' not in exc.value.message
+
+
+@pytest.mark.parametrize('output, truncated, code, expected', [
+    # A verifier that ends without an ERROR line did not reject the file: its whole output is returned.
+    (REALTIME_WARNING + VERIFIER_LOG + "CRITICAL: (1103): Could not open file 'x'.\n",
+     False, 1115, "CRITICAL: (1103): Could not open file 'x'."),
+    # A truncated output says so.
+    (VERIFIER_LOG + "ERROR: (1230): Invalid element in the configuration: 'unknown'.\n",
+     True, 1114, "Invalid element in the configuration: 'unknown'. [output truncated]"),
+    (VERIFIER_LOG + "CRITICAL: (1103): Could not open file 'x'.\n", True, 1115, "[output truncated]"),
+])
+def test_upload_group_configuration_without_a_reason(output, truncated, code, expected):
+    """A verifier output without a rejection reason is returned whole, and a truncated one is marked."""
+    tmp_file = os.path.join(parent_directory, tmp_path, 'api_tmp_file_x.xml')
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', tmp_file]), \
+            patch('wazuh.core.configuration.open', mock_open()), \
+            patch('wazuh.core.configuration._run_verify_agent_conf', return_value=(1, output.encode(), truncated)), \
+            pytest.raises(WazuhError) as exc:
+        configuration.upload_group_configuration('default', '<unknown><a>x</a></unknown>')
+
+    assert exc.value.code == code
+    assert expected in exc.value.message
 
 
 def test_run_bounded_returns_exit_code_and_output():
@@ -767,6 +827,193 @@ def test_upload_group_configuration_removes_tmp_file_on_xml_error(mock_open):
         with pytest.raises(WazuhError, match=".* 1113 .*"):
             configuration.upload_group_configuration('default', "<agent_config>unclosed")
     mock_remove.assert_called_once_with('mock_tmp_file')
+
+
+STEP_2 = '<agent_config>\n  <localfile><a></b></localfile>\n</agent_config>\n'
+STEP_3 = ('<agent_config>\n<localfile>\n<log_format>syslog</log_format>\n<location>/tmp/x</location>\n</localfile>\n'
+          '</agent_config>\n<agent_config os="Linux">\n<a>\n</agent_config>\n')
+
+
+@pytest.mark.parametrize('content, expected', [
+    pytest.param(STEP_2, 'mismatched tag: line 2, column 18', id='error-inside'),
+    pytest.param(STEP_3, 'mismatched tag: line 9, column 2', id='error-on-last-line'),
+    pytest.param(STEP_2.replace('\n', '\r\n'), 'mismatched tag: line 2, column 18', id='crlf'),
+    pytest.param(STEP_2.replace('\n', '\r'), 'mismatched tag: line 2, column 18', id='lone-cr'),
+    pytest.param('<agent_config>\u2028\x85<a></b>\n</agent_config>', 'mismatched tag: line 1, column 21',
+                 id='unicode-separators-are-not-line-breaks'),
+    pytest.param('<a>\u2028\n<b></c>\n</a>', 'mismatched tag: line 2, column 5',
+                 id='unicode-separator-on-earlier-line'),
+    pytest.param('<a>ññññ</b>', 'mismatched tag: line 1, column 9', id='columns-count-characters'),
+    pytest.param('<a>\n  <b x></b>\n</a>', 'not well-formed (invalid token): line 2, column 6', id='other-reason'),
+    pytest.param('<agent_config><localfile><bogus>x', 'mismatched tag: line 1, column 33', id='unclosed-one-line'),
+    pytest.param('<agent_config>\n<a>\n', 'mismatched tag: line 2, column 3', id='unclosed-final-line-break'),
+    pytest.param('<agent_config>\r\n<a>\r\n', 'mismatched tag: line 2, column 3', id='unclosed-final-crlf'),
+    pytest.param('<agent_config>\n<a>\r', 'mismatched tag: line 2, column 3', id='unclosed-final-lone-cr'),
+    pytest.param('<a>\n   \n\t\n', 'mismatched tag: line 3, column 1', id='unclosed-blank-tail'),
+    pytest.param('<a x="\r', 'not well-formed (invalid token): line 1, column 6',
+                 id='open-attribute-final-lone-cr'),
+    pytest.param('<a>\n<b x="\n', 'not well-formed (invalid token): line 2, column 6',
+                 id='open-attribute-final-line-break'),
+    pytest.param('<agent_config>\n' r'  <a>x\<y</b></a>' '\n</agent_config>', 'mismatched tag: line 2, column 11',
+                 id='escape-before'),
+    pytest.param('<a>&lt;&gt;</b></a>', 'mismatched tag: line 1, column 13', id='entities-before'),
+    pytest.param(r'<a>\<</b>\<\<</a>', 'mismatched tag: line 1, column 7', id='escapes-after'),
+    pytest.param('<a>&lt;\x01</a>', 'not well-formed (invalid token): line 1, column 7', id='error-right-after-escape'),
+    pytest.param('<a>\n<b></c>' r'\< &gt;' '\n</a>', 'mismatched tag: line 2, column 5', id='escapes-after-same-line'),
+    pytest.param('<?xml version="1.0"?>\n' + STEP_2, 'mismatched tag: line 3, column 18', id='declaration'),
+    pytest.param('\ufeff\n\n<?xml version="1.0"?><agent_config><a></b></agent_config>',
+                 'mismatched tag: line 3, column 40', id='bom-and-line-breaks-before-declaration'),
+    pytest.param(r'<?xml v="\>"?><a>&lt;</b>', 'mismatched tag: line 1, column 23', id='escape-in-declaration'),
+    pytest.param('<?xml version="1.0" x="&gt;"?>\n<a></b>', 'mismatched tag: line 2, column 5',
+                 id='entity-in-declaration'),
+    pytest.param('<?xml\nversion="1.0"\n?><a></b>', 'mismatched tag: line 3, column 7',
+                 id='line-breaks-in-declaration'),
+])
+@patch('builtins.open')
+def test_upload_group_configuration_error_position(mock_open, content, expected):
+    """An XML syntax error is reported at the line and column of the text as uploaded."""
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', 'mock_tmp_file']), \
+            patch('wazuh.core.configuration.os.path.exists', return_value=True), \
+            patch('wazuh.core.configuration.remove') as mock_remove:
+        with pytest.raises(WazuhError) as exc:
+            configuration.upload_group_configuration('default', content)
+    assert exc.value.code == 1113
+    assert exc.value.message == f'XML syntax error: {expected}'
+    mock_remove.assert_called_once_with('mock_tmp_file')
+
+
+def _expat_error(message: str, lineno: int, offset: int) -> ExpatError:
+    error = ExpatError(message)
+    error.lineno, error.offset = lineno, offset
+    return error
+
+
+def test_upload_error_position_wrapper_first_line():
+    """An error on the wrapper's opening line holds nothing of the upload: the parser's message is kept."""
+    error = _expat_error('mismatched tag: line 1, column 18', 1, 18)
+    assert configuration._upload_error_position(error, r'\<<a>', '_custom_open_tag_<a>', 0) == \
+        'mismatched tag: line 1, column 18'
+
+
+def test_upload_error_position_inside_placeholder():
+    """A position inside an escape's placeholder is reported at the escape."""
+    error = _expat_error('mismatched tag: line 2, column 8', 2, 8)
+    assert configuration._upload_error_position(error, r'<a>\<b', '<a>_custom_open_tag_b', 0) == \
+        'mismatched tag: line 1, column 3'
+
+
+def test_upload_error_position_many_line_breaks():
+    """The line breaks before the error are walked, not collected: a body of a million lines costs little memory."""
+    original = '\n' * 1_000_000 + '<a></b>'
+    error = _expat_error('mismatched tag: line 1000002, column 5', 1_000_002, 5)
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    baseline, _ = tracemalloc.get_traced_memory()
+    try:
+        message = configuration._upload_error_position(error, original, original, 0)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    assert message == 'mismatched tag: line 1000001, column 5'
+    # Its only copy of the text is the part up to the error, about 1 MB.
+    assert peak - baseline < 8 * 1024 * 1024
+
+
+@patch('builtins.open')
+def test_upload_group_configuration_error_position_helper_failure(mock_open):
+    """Should the position not be computed, the caller still gets a 1113 with the parser's own message."""
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', 'mock_tmp_file']), \
+            patch('wazuh.core.configuration.os.path.exists', return_value=True), \
+            patch('wazuh.core.configuration._upload_error_position', side_effect=IndexError), \
+            patch('wazuh.core.configuration.remove') as mock_remove:
+        with pytest.raises(WazuhError) as exc:
+            configuration.upload_group_configuration('default', '<agent_config><localfile><bogus>x')
+    assert exc.value.message == 'XML syntax error: mismatched tag: line 3, column 2'
+    mock_remove.assert_called_once_with('mock_tmp_file')
+
+
+@pytest.mark.parametrize('content, words', [
+    (r'<a>\<\>&lt;&gt;\<&lt;</a>',
+     '<a>_custom_open_tag__custom_close_tag__custom_amp_lt__custom_amp_gt__custom_open_tag__custom_amp_lt_</a>'),
+    (r'<a k="&lt;\>">\\<&amp;lt;&lt;\<</a>', None),
+    (r'\<?xml version="1.0"?><a>&gt;&gt;\>\></a>', None),
+])
+@patch('builtins.open')
+def test_upload_group_configuration_escape_substitution_single_pass(mock_open, content, words):
+    """The escapes are replaced as one left-to-right pass, the assumption the error position relies on."""
+    parsed = []
+
+    def record_and_fail(text):
+        parsed.append(text)
+        raise ExpatError('stop')
+
+    single_pass = configuration.AGENT_CONF_ESCAPE_REGEX.sub(
+        lambda match: configuration._AGENT_CONF_PLACEHOLDER_OF[match.group()], content)
+    with patch('wazuh.core.common.SHARED_PATH', new=os.path.join(parent_directory, tmp_path, 'configuration')), \
+            patch('wazuh.core.configuration.tempfile.mkstemp', return_value=['mock_handle', 'mock_tmp_file']), \
+            patch('wazuh.core.configuration.os.path.exists', return_value=True), \
+            patch('wazuh.core.configuration.parseString', side_effect=record_and_fail), \
+            patch('wazuh.core.configuration.remove'):
+        with pytest.raises(WazuhError, match='.* 1113 .*'):
+            configuration.upload_group_configuration('default', content)
+    assert parsed == [f'<root>\n{single_pass}\n</root>']
+    if words is not None:
+        assert single_pass == words
+
+
+@pytest.mark.parametrize('content, expected', [
+    pytest.param(('<?xml version="1.0" encoding="UTF-8"?>\n'
+                  '<agent_config>\n'
+                  '  <localfile><location>/tmp/x</location></localfile>\n'
+                  '</agent_config>\n'),
+                 ('  <agent_config>\n'
+                  '    <localfile>\n'
+                  '      <location>/tmp/x</location>\n'
+                  '    </localfile>\n'
+                  '  </agent_config>\n'),
+                 id='declaration'),
+    pytest.param(('\ufeff  <?xml version="1.0"?>\n'
+                  '\n'
+                  '<agent_config><localfile><location>y</location></localfile></agent_config>'),
+                 ('  <agent_config>\n'
+                  '    <localfile>\n'
+                  '      <location>y</location>\n'
+                  '    </localfile>\n'
+                  '  </agent_config>\n'),
+                 id='bom_declaration'),
+    pytest.param(('<agent_config>\n'
+                  '  <localfile><location>x\\<y \\> &lt;z&gt; q</location></localfile>\n'
+                  '  <localfile><log_format k="&lt;v&gt;">syslog</log_format></localfile>\n'
+                  '</agent_config>\n'),
+                 ('  <agent_config>\n'
+                  '    <localfile>\n'
+                  '      <location>x\\<y \\> &lt;z&gt; q</location>\n'
+                  '    </localfile>\n'
+                  '    <localfile>\n'
+                  '      <log_format k="&lt;v&gt;">syslog</log_format>\n'
+                  '    </localfile>\n'
+                  '  </agent_config>\n'),
+                 id='escapes'),
+    pytest.param(('<agent_config>\r\n'
+                  '  <localfile>\r\n'
+                  '    <location>a</location>\r\n'
+                  '  </localfile>\r\n'
+                  '</agent_config>\r\n'),
+                 ('  <agent_config>\n'
+                  '    <localfile>\n'
+                  '      <location>a</location>\n'
+                  '    </localfile>\n'
+                  '  </agent_config>\n'),
+                 id='crlf'),
+])
+def test_upload_group_configuration_valid_output_unchanged(tmp_path, content, expected):
+    """A valid upload is written exactly as before: the expected texts come from the code before this check."""
+    assert _upload_masked(tmp_path, content, sensitive_names=()) == expected
 
 
 @patch('wazuh.core.configuration.common.wazuh_gid')

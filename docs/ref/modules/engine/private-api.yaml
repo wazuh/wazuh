@@ -76,6 +76,11 @@ paths:
                   value:
                     status: ERROR
                     error: Name cannot be empty
+                invalid_name:
+                  summary: The route name has a character other than a letter, a digit, '_' or '-', or is longer than 255 characters
+                  value:
+                    status: ERROR
+                    error: "Invalid name '<name>': only letters, digits, '_' and '-' are allowed, up to 255 characters"
                 policy_build_failed:
                   summary: The namespace's policy cannot be built (missing namespace, invalid asset, ...)
                   value:
@@ -388,6 +393,11 @@ paths:
                   value:
                     status: ERROR
                     error: Name cannot be empty
+                invalid_name:
+                  summary: The session name has a character other than a letter, a digit, '_' or '-', or is longer than 255 characters
+                  value:
+                    status: ERROR
+                    error: "Invalid name '<name>': only letters, digits, '_' and '-' are allowed, up to 255 characters"
                 invalid_namespace:
                   summary: The namespace ID is empty or malformed
                   value:
@@ -1254,7 +1264,7 @@ paths:
       tags:
       - Content
       summary: Create or replace a resource
-      description: Creates or replaces a resource in a namespace. `jsonContent` must be a JSON object.
+      description: Creates or replaces a resource in a namespace. `jsonContent` must be a JSON object. An integration or a KVDB is replaced by its `id`; a `metadata.title` other than the stored one renames it (listings, lookups by name and the stored file use the new title, and the old one becomes free), and is refused when another resource of the same type already has that title. A decoder that still calls `kvdb_lookup` with a renamed KVDB's old title no longer builds. A decoder, filter or output is replaced by its `name`; giving an existing `id` another name is refused.
       requestBody:
         required: true
         content:
@@ -1504,7 +1514,7 @@ components:
       properties:
         name:
           type: string
-          description: Name of the route
+          description: Name of the route, matched exactly as sent
     RouteGet_Request:
       type: object
       required:
@@ -1512,7 +1522,7 @@ components:
       properties:
         name:
           type: string
-          description: Name of the route
+          description: Name of the route, matched exactly as sent
     RouteGet_Response:
       allOf:
       - $ref: '#/components/schemas/Response'
@@ -1528,7 +1538,7 @@ components:
       properties:
         name:
           type: string
-          description: Name of the route
+          description: Name of the route, matched exactly as sent
         priority:
           type: integer
           minimum: 1
@@ -1548,7 +1558,9 @@ components:
           properties:
             name:
               type: string
-              description: Name of the route
+              pattern: '^[A-Za-z0-9_-]+$'
+              maxLength: 255
+              description: Name of the route (letters, digits, `_` and `-`)
             namespaceId:
               $ref: '#/components/schemas/Namespace'
             priority:
@@ -1566,7 +1578,7 @@ components:
       properties:
         name:
           type: string
-          description: Name of the route
+          description: Name of the route, matched exactly as sent
     RouteState:
       type: string
       enum:
@@ -1676,7 +1688,12 @@ components:
             $ref: '#/components/schemas/TesterSession'
     TesterSessionName:
       type: string
-      description: Name of the session
+      description: Name of the session, matched exactly as sent
+    TesterSessionNewName:
+      type: string
+      pattern: '^[A-Za-z0-9_-]+$'
+      maxLength: 255
+      description: Name of the new session (letters, digits, `_` and `-`)
     TesterSessionPost:
       type: object
       required:
@@ -1684,7 +1701,7 @@ components:
       - namespaceId
       properties:
         name:
-          $ref: '#/components/schemas/TesterSessionName'
+          $ref: '#/components/schemas/TesterSessionNewName'
         namespaceId:
           $ref: '#/components/schemas/Namespace'
         lifetime:

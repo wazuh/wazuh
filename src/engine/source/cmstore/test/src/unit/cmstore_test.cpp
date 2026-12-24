@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <unistd.h>
 
@@ -2360,7 +2362,7 @@ TEST_F(CMStoreNSTest, UpdateResourceByUUIDFailsWhenWriteFails)
     std::filesystem::create_directories(path);
 
     auto j = makeDecoderJson("decoder/upd2/0", uuid);
-    EXPECT_THROW(store->updateResourceByUUID(uuid, j), std::runtime_error);
+    EXPECT_THROW(store->updateResourceByUUID(uuid, "decoder/upd2/0", j), std::runtime_error);
 }
 
 TEST_F(CMStoreNSTest, DeleteResourceByNameFailsWhenPathIsNonEmptyDir)
@@ -2405,7 +2407,434 @@ TEST_F(CMStoreNSTest, UpdateResourceByUUIDMissingIdThrows)
         store->createResource("decoder/upd4/0", cm::store::ResourceType::DECODER, makeDecoderJson("decoder/upd4/0"));
 
     auto j = makeDecoderJson("decoder/upd4/0");
-    EXPECT_THROW(store->updateResourceByUUID(uuid, j), std::runtime_error);
+    EXPECT_THROW(store->updateResourceByUUID(uuid, "decoder/upd4/0", j), std::runtime_error);
+}
+
+// ======================== Update by UUID: rename ========================
+
+namespace
+{
+
+std::string readText(const std::filesystem::path& path)
+{
+    std::ifstream in(path);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+std::vector<std::string> collectionNames(const cm::store::CMStoreNS& store, cm::store::ResourceType type)
+{
+    std::vector<std::string> names;
+    for (const auto& [uuid, name] : store.getCollection(type))
+    {
+        names.push_back(name);
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+bool isMissing(const std::filesystem::path& path)
+{
+    return std::filesystem::symlink_status(path).type() == std::filesystem::file_type::not_found;
+}
+
+void expectRuntimeError(const std::function<void()>& call, const std::string& expected)
+{
+    try
+    {
+        call();
+        ADD_FAILURE() << "Expected std::runtime_error containing '" << expected << "'";
+    }
+    catch (const std::runtime_error& e)
+    {
+        EXPECT_THAT(e.what(), ::testing::HasSubstr(expected));
+    }
+}
+
+} // namespace
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenamesIntegration)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("int_a", cm::store::ResourceType::INTEGRATION, makeIntegrationJson("int_a", uuid));
+
+    store->updateResourceByUUID(uuid, "int_b", makeIntegrationJson("int_b", uuid));
+
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::INTEGRATION), ::testing::ElementsAre("int_b"));
+    EXPECT_EQ(store->getIntegrationByName("int_b").getUUID(), uuid);
+    EXPECT_THROW(store->getIntegrationByName("int_a"), std::runtime_error);
+
+    const auto dir = storagePath() / "integrations";
+    EXPECT_TRUE(isMissing(dir / "int_a.json"));
+    ASSERT_TRUE(std::filesystem::is_regular_file(dir / "int_b.json"));
+    EXPECT_THAT(readText(dir / "int_b.json"), ::testing::HasSubstr("\"title\":\"int_b\""));
+
+    const auto cache = readText(storagePath() / "cache_ns.json");
+    EXPECT_THAT(cache, ::testing::HasSubstr("int_b"));
+    EXPECT_THAT(cache, ::testing::Not(::testing::HasSubstr("int_a")));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenamesKVDB)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+
+    store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid));
+
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_b"));
+    EXPECT_EQ(store->getKVDBByName("kv_b").getUUID(), uuid);
+    EXPECT_THROW(store->getKVDBByName("kv_a"), std::runtime_error);
+
+    const auto dir = storagePath() / "kvdbs";
+    EXPECT_TRUE(isMissing(dir / "kv_a.json"));
+    ASSERT_TRUE(std::filesystem::is_regular_file(dir / "kv_b.json"));
+    EXPECT_THAT(readText(dir / "kv_b.json"), ::testing::HasSubstr("\"title\":\"kv_b\""));
+
+    const auto cache = readText(storagePath() / "cache_ns.json");
+    EXPECT_THAT(cache, ::testing::HasSubstr("kv_b"));
+    EXPECT_THAT(cache, ::testing::Not(::testing::HasSubstr("kv_a")));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameFreesOldName)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+    store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid));
+
+    const auto otherUUID = validUUID();
+    EXPECT_NO_THROW(store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", otherUUID)));
+
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a", "kv_b"));
+    EXPECT_EQ(store->getKVDBByName("kv_a").getUUID(), otherUUID);
+    EXPECT_EQ(store->getKVDBByName("kv_b").getUUID(), uuid);
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameToTakenNameFails)
+{
+    auto store = makeStore();
+    const auto uuidA = validUUID();
+    const auto uuidB = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuidA));
+    store->createResource("kv_b", cm::store::ResourceType::KVDB, makeKVDBJson("kv_b", uuidB));
+
+    const auto pathA = storagePath() / "kvdbs" / "kv_a.json";
+    const auto pathB = storagePath() / "kvdbs" / "kv_b.json";
+    const auto cachePath = storagePath() / "cache_ns.json";
+    const auto beforeA = readText(pathA);
+    const auto beforeB = readText(pathB);
+    const auto beforeCache = readText(cachePath);
+
+    expectRuntimeError([&]() { store->updateResourceByUUID(uuidA, "kv_b", makeKVDBJson("kv_b", uuidA)); },
+                       "already exists");
+
+    EXPECT_EQ(readText(pathA), beforeA);
+    EXPECT_EQ(readText(pathB), beforeB);
+    EXPECT_EQ(readText(cachePath), beforeCache);
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a", "kv_b"));
+    EXPECT_EQ(store->getKVDBByName("kv_a").getUUID(), uuidA);
+    EXPECT_EQ(store->getKVDBByName("kv_b").getUUID(), uuidB);
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameToCollidingFileFails)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+
+    // A file of another resource that the index does not know about
+    const auto foreignPath = storagePath() / "kvdbs" / "x_y.json";
+    writeFile(foreignPath, makeKVDBJson("x_y", validUUID()).str());
+
+    const auto pathA = storagePath() / "kvdbs" / "kv_a.json";
+    const auto cachePath = storagePath() / "cache_ns.json";
+    const auto beforeA = readText(pathA);
+    const auto beforeForeign = readText(foreignPath);
+    const auto beforeCache = readText(cachePath);
+
+    expectRuntimeError([&]() { store->updateResourceByUUID(uuid, "x/y", makeKVDBJson("x/y", uuid)); }, "collides");
+
+    EXPECT_EQ(readText(pathA), beforeA);
+    EXPECT_EQ(readText(foreignPath), beforeForeign);
+    EXPECT_EQ(readText(cachePath), beforeCache);
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a"));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameSurvivesReload)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+    store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid));
+    store.reset();
+
+    // Reload from the index on disk
+    store = makeStore();
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_b"));
+    EXPECT_EQ(store->getKVDBByName("kv_b").getUUID(), uuid);
+    EXPECT_THROW(store->getKVDBByName("kv_a"), std::runtime_error);
+    store.reset();
+
+    // Rebuild the index from the resource files
+    std::filesystem::remove(storagePath() / "cache_ns.json");
+    store = makeStore();
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_b"));
+    EXPECT_EQ(store->getKVDBByName("kv_b").getUUID(), uuid);
+    EXPECT_THROW(store->getKVDBByName("kv_a"), std::runtime_error);
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameRollsBackWhenOldFileCannotBeRemoved)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+
+    const auto pathA = storagePath() / "kvdbs" / "kv_a.json";
+    std::filesystem::remove(pathA);
+    std::filesystem::create_directories(pathA / "blocker");
+
+    expectRuntimeError([&]() { store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid)); },
+                       "Failed to rename resource");
+
+    EXPECT_TRUE(isMissing(storagePath() / "kvdbs" / "kv_b.json"));
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a"));
+
+    const auto cache = readText(storagePath() / "cache_ns.json");
+    EXPECT_THAT(cache, ::testing::HasSubstr("kv_a"));
+    EXPECT_THAT(cache, ::testing::Not(::testing::HasSubstr("kv_b")));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameToSameFileKeepsSingleFile)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("a/b", cm::store::ResourceType::KVDB, makeKVDBJson("a/b", uuid));
+
+    auto content = makeKVDBJson("a_b", uuid);
+    content.setString("renamed_value", "/content/key1");
+    store->updateResourceByUUID(uuid, "a_b", content);
+
+    const auto dir = storagePath() / "kvdbs";
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(dir), std::filesystem::directory_iterator {}), 1);
+    ASSERT_TRUE(std::filesystem::is_regular_file(dir / "a_b.json"));
+    const auto persisted = readText(dir / "a_b.json");
+    EXPECT_THAT(persisted, ::testing::HasSubstr("\"title\":\"a_b\""));
+    EXPECT_THAT(persisted, ::testing::HasSubstr("renamed_value"));
+
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("a_b"));
+    EXPECT_THROW(store->getKVDBByName("a/b"), std::runtime_error);
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameFailsWhenNewFileCannotBeWritten)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+
+    const auto pathA = storagePath() / "kvdbs" / "kv_a.json";
+    const auto pathB = storagePath() / "kvdbs" / "kv_b.json";
+    const auto beforeA = readText(pathA);
+    // A dangling link whose target directory does not exist: opening it for writing fails
+    std::filesystem::create_symlink(storagePath() / "nodir" / "x.json", pathB);
+
+    EXPECT_THROW(store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid)), std::runtime_error);
+
+    EXPECT_EQ(readText(pathA), beforeA);
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a"));
+    EXPECT_TRUE(isMissing(pathB));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameRollsBackWhenCacheFlushFails)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+
+    const auto pathA = storagePath() / "kvdbs" / "kv_a.json";
+    const auto beforeA = readText(pathA);
+    const auto cachePath = storagePath() / "cache_ns.json";
+    std::filesystem::remove(cachePath);
+    std::filesystem::create_directories(cachePath);
+
+    expectRuntimeError([&]() { store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid)); },
+                       "Failed to dump cache to disk");
+
+    EXPECT_TRUE(isMissing(storagePath() / "kvdbs" / "kv_b.json"));
+    EXPECT_EQ(readText(pathA), beforeA);
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a"));
+    EXPECT_NO_THROW(store->getKVDBByName("kv_a"));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameToSameFileKeepsFileWhenWriteFails)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("a/b", cm::store::ResourceType::KVDB, makeKVDBJson("a/b", uuid));
+
+    const auto path = storagePath() / "kvdbs" / "a_b.json";
+    std::filesystem::remove(path);
+    std::filesystem::create_directories(path);
+
+    EXPECT_THROW(store->updateResourceByUUID(uuid, "a_b", makeKVDBJson("a_b", uuid)), std::runtime_error);
+
+    EXPECT_TRUE(std::filesystem::exists(path));
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("a/b"));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameToInvalidNameFails)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+
+    const auto pathA = storagePath() / "kvdbs" / "kv_a.json";
+    const auto cachePath = storagePath() / "cache_ns.json";
+    const auto beforeA = readText(pathA);
+    const auto beforeCache = readText(cachePath);
+
+    const std::string invalidName = std::string("kv") + '\x01' + "b";
+    expectRuntimeError([&]() { store->updateResourceByUUID(uuid, invalidName, makeKVDBJson(invalidName, uuid)); },
+                       "Invalid resource name");
+
+    EXPECT_EQ(readText(pathA), beforeA);
+    EXPECT_EQ(readText(cachePath), beforeCache);
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a"));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameToUnreadableFileFails)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+
+    const auto pathA = storagePath() / "kvdbs" / "kv_a.json";
+    const auto pathB = storagePath() / "kvdbs" / "kv_b.json";
+    const auto cachePath = storagePath() / "cache_ns.json";
+    writeFile(pathB, "this is not json");
+    const auto beforeA = readText(pathA);
+    const auto beforeCache = readText(cachePath);
+
+    expectRuntimeError([&]() { store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid)); }, "collides");
+
+    EXPECT_EQ(readText(pathA), beforeA);
+    EXPECT_EQ(readText(pathB), "this is not json");
+    EXPECT_EQ(readText(cachePath), beforeCache);
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a"));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameRefusesSymlinkToOwnFile)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+
+    const auto pathA = storagePath() / "kvdbs" / "kv_a.json";
+    const auto pathB = storagePath() / "kvdbs" / "kv_b.json";
+    const auto beforeA = readText(pathA);
+    std::filesystem::create_symlink(pathA, pathB);
+
+    expectRuntimeError([&]() { store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid)); }, "collides");
+
+    EXPECT_EQ(readText(pathA), beforeA);
+    EXPECT_TRUE(std::filesystem::is_symlink(pathB));
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a"));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameToSameFileKeepsFileWhenCacheFlushFails)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("a/b", cm::store::ResourceType::KVDB, makeKVDBJson("a/b", uuid));
+
+    const auto cachePath = storagePath() / "cache_ns.json";
+    std::filesystem::remove(cachePath);
+    std::filesystem::create_directories(cachePath);
+
+    expectRuntimeError([&]() { store->updateResourceByUUID(uuid, "a_b", makeKVDBJson("a_b", uuid)); },
+                       "Failed to dump cache to disk");
+
+    EXPECT_TRUE(std::filesystem::is_regular_file(storagePath() / "kvdbs" / "a_b.json"));
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("a/b"));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameHealsInterruptedRename)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+    store.reset();
+
+    // A rename interrupted after writing the new file: the new file holds the same id, the index the old name
+    const auto pathA = storagePath() / "kvdbs" / "kv_a.json";
+    const auto pathB = storagePath() / "kvdbs" / "kv_b.json";
+    std::filesystem::copy_file(pathA, pathB);
+    store = makeStore();
+    ASSERT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a"));
+
+    EXPECT_NO_THROW(store->updateResourceByUUID(uuid, "kv_b", makeKVDBJson("kv_b", uuid)));
+
+    const auto dir = storagePath() / "kvdbs";
+    EXPECT_EQ(std::distance(std::filesystem::directory_iterator(dir), std::filesystem::directory_iterator {}), 1);
+    EXPECT_TRUE(isMissing(pathA));
+    ASSERT_TRUE(std::filesystem::is_regular_file(pathB));
+    EXPECT_THAT(readText(pathB), ::testing::HasSubstr("\"title\":\"kv_b\""));
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_b"));
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRenameToNameOfAnotherTypeSucceeds)
+{
+    auto store = makeStore();
+    const auto integrationUUID = validUUID();
+    const auto kvdbUUID = validUUID();
+    store->createResource("x", cm::store::ResourceType::INTEGRATION, makeIntegrationJson("x", integrationUUID));
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", kvdbUUID));
+
+    EXPECT_NO_THROW(store->updateResourceByUUID(kvdbUUID, "x", makeKVDBJson("x", kvdbUUID)));
+
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("x"));
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::INTEGRATION), ::testing::ElementsAre("x"));
+    EXPECT_EQ(store->getKVDBByName("x").getUUID(), kvdbUUID);
+    EXPECT_EQ(store->getIntegrationByName("x").getUUID(), integrationUUID);
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDSameNameUpdatesContent)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("kv_a", cm::store::ResourceType::KVDB, makeKVDBJson("kv_a", uuid));
+
+    auto content = makeKVDBJson("kv_a", uuid);
+    content.setString("updated_value", "/content/key1");
+    store->updateResourceByUUID(uuid, "kv_a", content);
+
+    EXPECT_THAT(collectionNames(*store, cm::store::ResourceType::KVDB), ::testing::ElementsAre("kv_a"));
+    const auto kvdb = store->getKVDBByName("kv_a");
+    std::string value;
+    EXPECT_EQ(kvdb.getData().getString(value, "/key1"), json::RetGet::Success);
+    EXPECT_EQ(value, "updated_value");
+}
+
+TEST_F(CMStoreNSTest, UpdateResourceByUUIDRefusesAssetRename)
+{
+    auto store = makeStore();
+    const auto uuid = validUUID();
+    store->createResource("decoder/a/0", cm::store::ResourceType::DECODER, makeDecoderJson("decoder/a/0", uuid));
+
+    const auto pathA = storagePath() / "decoders" / "decoder_a_0.json";
+    const auto cachePath = storagePath() / "cache_ns.json";
+    const auto beforeA = readText(pathA);
+    const auto beforeCache = readText(cachePath);
+
+    expectRuntimeError([&]()
+                       { store->updateResourceByUUID(uuid, "decoder/b/0", makeDecoderJson("decoder/b/0", uuid)); },
+                       "cannot be renamed");
+
+    EXPECT_EQ(readText(pathA), beforeA);
+    EXPECT_EQ(readText(cachePath), beforeCache);
+    EXPECT_TRUE(isMissing(storagePath() / "decoders" / "decoder_b_0.json"));
+    EXPECT_TRUE(store->assetExistsByName(base::Name("decoder/a/0")));
+    EXPECT_FALSE(store->assetExistsByName(base::Name("decoder/b/0")));
 }
 
 TEST_F(CMStoreNSTest, UpsertPolicyFailsWhenFilePathBlockedByDirectory)

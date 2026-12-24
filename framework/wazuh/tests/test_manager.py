@@ -678,6 +678,23 @@ def test_ossec_log_q(mock_exists, mock_active_logging_format, q, field, operatio
             assert all(log[field] in values for log in result.render()['data']['affected_items'])
 
 
+@pytest.mark.parametrize('level, tag, q, total_items', [
+    ('error', None, 'tag=wazuh-manager-modulesd:database,tag=wazuh-manager-modulesd:aws-s3', 1),
+    (None, 'wazuh-manager-modulesd:database', 'level=debug,level=warning', 2),
+    ('info', 'wazuh-manager-modulesd:aws-s3', 'level=info,level=warning', 2),
+])
+@patch("wazuh.core.manager.get_wazuh_active_logging_format", return_value=LoggingFormat.plain)
+@patch("wazuh.core.manager.exists", return_value=True)
+def test_ossec_log_level_tag_with_q_or(mock_exists, mock_active_logging_format, level, tag, q, total_items):
+    """Check that the level and tag parameters still apply when q contains an OR."""
+    with patch('wazuh.core.manager.tail', return_value=get_logs().splitlines()):
+        result = ossec_log(level=level, tag=tag, q=q).render()['data']
+
+    assert result['total_affected_items'] == total_items
+    assert all((level is None or log['level'] == level) and (tag is None or log['tag'] == tag)
+               for log in result['affected_items'])
+
+
 @patch("wazuh.core.manager.get_wazuh_active_logging_format", return_value=LoggingFormat.plain)
 @patch("wazuh.core.manager.exists", return_value=True)
 def test_ossec_log_summary(mock_exists, mock_active_logging_format):

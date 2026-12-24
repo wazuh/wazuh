@@ -250,8 +250,9 @@ The tracing system allows observing the execution of specific tree nodes:
 3. An external consumer calls controller.subscribe("node_name", callback)
 4. Only Term nodes publish: every Term built beneath a traceable node invokes that node's subscribers
    with (trace_message, success/failure) after it runs
-5. The router passes the policy's asset names as traceables; the tester uses them to report
-   per-asset traces
+5. The router passes the policy's asset names as traceables only for tester environments, which use
+   them to report per-asset traces; production environments are built with an empty set, so their
+   terms carry no publisher
 ```
 
 The publisher is carried in the builders' shared `BuildParams`: a traceable node replaces it for its own subtree,
@@ -319,11 +320,18 @@ The `router` module is the primary consumer of `bk`. The typical flow is:
 // 2. The Builder constructs an Expression from a policy
 auto policy = builder->buildPolicy(namespaceId, isTestMode);
 
-// 3. The Controller is created with the Expression and asset names as traceables
-auto controller = m_controllerMaker->create(policy->expression(), assetNames);
+// 3. The Controller is created with the Expression and the traceables: the names of
+//    policy->assets() in test mode, an empty set otherwise
+std::unordered_set<std::string> traceables;
+if (isTestMode)
+{
+    for (const auto& name : policy->assets()) { traceables.insert(name.toStr()); }
+}
+auto controller = m_controllerMaker->create(policy->expression(), traceables);
 
-// 4. The Controller is injected into an Environment
-auto env = std::make_unique<Environment>(std::move(controller), std::move(hash));
+// 4. Production (EnvironmentBuilder::create): the Controller and the policy hash go into an Environment.
+//    The tester keeps the controller and the hash in its own session entry instead
+auto env = std::make_unique<Environment>(std::move(controller), std::string {policy->hash()});
 
 // 5a. Production: Router::ingest feeds each enabled environment, discarding the result
 env->ingest(std::move(event));
@@ -387,10 +395,11 @@ Tests are located in `test/src/component/` (`bk_test.cpp`, `termFailureLog_test.
 - `BK/PipelineTest` — parameterized tests that **verify both implementations** (rx and taskf) with the same
   expressions and expected results (`TfProcessEvent`, `RxProcessEvent`). Its `TfProcessTraces` and
   `RxProcessTraces` cases are `GTEST_SKIP()` placeholders.
-- `BKTraceTest` — subscribe, unknown traceable, multiple subscribers, unsubscribe, a traceable's publisher not
-  leaking to its siblings (`TraceablePublisherNotLeakedToSiblings`) and a throwing Term turned into a failure
-  (`TermExceptionIsFailure`), on both backends; plus two rx-only cases pinning that Chain forces success and runs
-  the operand after a failed one.
+- `BKTraceTest` — subscribe, unknown traceable, a controller built without traceables (`NoTraceables`), the text
+  and the result of each term reaching the subscriber (`PublishesTextAndResult`), multiple subscribers,
+  unsubscribe, a traceable's publisher not leaking to its siblings (`TraceablePublisherNotLeakedToSiblings`) and a
+  throwing Term turned into a failure (`TermExceptionIsFailure`), on both backends; plus two rx-only cases pinning
+  that Chain forces success and runs the operand after a failed one.
 - `RxControllerTest.DoesNotRetainSourceExpression`.
 - `TermFailureLog` (`termFailureLog_test.cpp`) — the cut and sanitizing of the logged text, and repeated failures
   logged without throwing.

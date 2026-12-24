@@ -33,12 +33,13 @@ apt install checkpolicy semodule-utils     # optional: agent SELinux policy
 apt install libcmocka-dev lcov             # C unit tests
 ```
 
-### Installation on Rocky Linux 9
+### Installation on RHEL 9
 
 Install the required packages and enable the GCC toolset:
 
 ```bash
 dnf install make cmake gcc-toolset-13-gcc-c++ gcc-toolset-13-gcc procps
+dnf install autoconf automake libtool perl-core libxcrypt-compat   # optional: manager dependencies built from sources
 dnf install checkpolicy policycoreutils    # optional: agent SELinux policy
 scl enable gcc-toolset-13 bash
 
@@ -47,6 +48,8 @@ dnf install dnf-plugins-core
 dnf config-manager --enable crb
 dnf install libcmocka-devel
 ```
+
+The precompiled C++ dependencies of the manager are built with GCC 14 and need its `libstdc++` (`GLIBCXX_3.4.32`), which is newer than the one of RHEL 9 (`GLIBCXX_3.4.29`). `make deps` downloads that library with them (`gcc-runtime`, see [Build External Dependencies](build-external-dependencies.md)) and the build links and installs it in place of the system one, so the default manager build (`make deps`, then `make`) works with the first line of packages above. `autoconf`, `automake`, `libtool` and `perl-core` are needed only to build the dependencies [from sources](build-sources.md#build-the-dependencies-from-sources). `libxcrypt-compat` is needed only by `install.sh` after that build, not by the running manager.
 
 ### Windows Agent Build Requirements
 
@@ -286,7 +289,7 @@ If GDB is not installed:
 
 ```bash
 apt-get install gdb  # Ubuntu/Debian
-yum install gdb      # Rocky Linux/RHEL
+yum install gdb      # RHEL
 ```
 
 ### Compilation Errors

@@ -199,6 +199,38 @@ INSTANTIATE_TEST_SUITE_P(
                     "reque\n^");
             },
             [](auto&) {}),
+        // A name outside the grammar of new entries is looked up as sent
+        HandlerT(
+            []()
+            {
+                eEngine::router::RouteDelete_Request protoReq;
+                protoReq.set_name("qa5r sp");
+                return createRequest<eEngine::router::RouteDelete_Request>(protoReq);
+            },
+            [](const std::shared_ptr<::router::IRouterAPI>& router) { return routeDelete(router); },
+            []()
+            {
+                eEngine::GenericStatus_Response protoRes;
+                protoRes.set_status(eEngine::ReturnStatus::OK);
+                return userResponse<eEngine::GenericStatus_Response>(protoRes);
+            },
+            [](auto& mock)
+            { EXPECT_CALL(mock, deleteEntry(std::string {"qa5r sp"})).WillOnce(testing::Return(base::noError())); }),
+        // A trailing slash is part of the name
+        HandlerT(
+            []()
+            {
+                eEngine::router::RouteDelete_Request protoReq;
+                protoReq.set_name("cmsync_standard/");
+                return createRequest<eEngine::router::RouteDelete_Request>(protoReq);
+            },
+            [](const std::shared_ptr<::router::IRouterAPI>& router) { return routeDelete(router); },
+            []() { return userErrorResponse<eEngine::GenericStatus_Response>("The route not exist"); },
+            [](auto& mock)
+            {
+                EXPECT_CALL(mock, deleteEntry(std::string {"cmsync_standard/"}))
+                    .WillOnce(testing::Return(base::Error {"The route not exist"}));
+            }),
         // Invalid name
         HandlerT(
             []()
@@ -257,6 +289,38 @@ INSTANTIATE_TEST_SUITE_P(
                     "reque\n^");
             },
             [](auto&) {}),
+        // A name outside the grammar of new entries is looked up as sent
+        HandlerT(
+            []()
+            {
+                eEngine::router::RouteReload_Request protoReq;
+                protoReq.set_name("qa5r sp");
+                return createRequest<eEngine::router::RouteReload_Request>(protoReq);
+            },
+            [](const std::shared_ptr<::router::IRouterAPI>& router) { return routeReload(router); },
+            []()
+            {
+                eEngine::GenericStatus_Response protoRes;
+                protoRes.set_status(eEngine::ReturnStatus::OK);
+                return userResponse<eEngine::GenericStatus_Response>(protoRes);
+            },
+            [](auto& mock)
+            { EXPECT_CALL(mock, reloadEntry(std::string {"qa5r sp"})).WillOnce(testing::Return(base::noError())); }),
+        // A trailing slash is part of the name
+        HandlerT(
+            []()
+            {
+                eEngine::router::RouteReload_Request protoReq;
+                protoReq.set_name("cmsync_standard/");
+                return createRequest<eEngine::router::RouteReload_Request>(protoReq);
+            },
+            [](const std::shared_ptr<::router::IRouterAPI>& router) { return routeReload(router); },
+            []() { return userErrorResponse<eEngine::GenericStatus_Response>("The route not exist"); },
+            [](auto& mock)
+            {
+                EXPECT_CALL(mock, reloadEntry(std::string {"cmsync_standard/"}))
+                    .WillOnce(testing::Return(base::Error {"The route not exist"}));
+            }),
         // Invalid name
         HandlerT(
             []()
@@ -320,6 +384,43 @@ INSTANTIATE_TEST_SUITE_P(
                     "reque\n^");
             },
             [](auto&) {}),
+        // A name outside the grammar of new entries is looked up as sent
+        HandlerT(
+            []()
+            {
+                eEngine::router::RoutePatchPriority_Request protoReq;
+                protoReq.set_name("qa5r sp");
+                protoReq.set_priority(7);
+                return createRequest<eEngine::router::RoutePatchPriority_Request>(protoReq);
+            },
+            [](const std::shared_ptr<::router::IRouterAPI>& router) { return routePatchPriority(router); },
+            []()
+            {
+                eEngine::GenericStatus_Response protoRes;
+                protoRes.set_status(eEngine::ReturnStatus::OK);
+                return userResponse<eEngine::GenericStatus_Response>(protoRes);
+            },
+            [](auto& mock)
+            {
+                EXPECT_CALL(mock, changeEntryPriority(std::string {"qa5r sp"}, 7))
+                    .WillOnce(testing::Return(base::noError()));
+            }),
+        // A trailing slash is part of the name
+        HandlerT(
+            []()
+            {
+                eEngine::router::RoutePatchPriority_Request protoReq;
+                protoReq.set_name("cmsync_standard/");
+                protoReq.set_priority(7);
+                return createRequest<eEngine::router::RoutePatchPriority_Request>(protoReq);
+            },
+            [](const std::shared_ptr<::router::IRouterAPI>& router) { return routePatchPriority(router); },
+            []() { return userErrorResponse<eEngine::GenericStatus_Response>("The route not exist"); },
+            [](auto& mock)
+            {
+                EXPECT_CALL(mock, changeEntryPriority(std::string {"cmsync_standard/"}, 7))
+                    .WillOnce(testing::Return(base::Error {"The route not exist"}));
+            }),
         // Invalid name
         HandlerT(
             []()

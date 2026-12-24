@@ -19,6 +19,18 @@ make -C src TARGET=manager
 
 `TARGET=server` is accepted as an alias and rewritten to `manager`. Running `make server`, `make agent` or `make winagent` as a goal (without `TARGET=`) stops with an error, and `make -C src` with no `TARGET` only prints the usage and exits 0, having built nothing.
 
+### Build the dependencies from sources
+
+To build the external dependencies from their sources instead of using the precompiled ones, build them in their own step before the manager:
+
+```bash
+make -C src TARGET=manager deps EXTERNAL_SRC_ONLY=yes
+make -C src TARGET=manager build-external
+make -C src TARGET=manager
+```
+
+The default route also builds on RHEL 9, where `make deps` delivers the C++ runtime the precompiled dependencies need (see [Installation on RHEL 9](setup.md#installation-on-rhel-9)). Use this route to build every dependency with the compiler of the system; that section lists the packages it needs. `install.sh` works after it; `cpython` still comes prebuilt, and on RHEL 9 `install.sh` needs `libxcrypt-compat` for it (see [Build External Dependencies](build-external-dependencies.md)).
+
 ### Build Options
 
 You can customize the build with the following options:
@@ -28,13 +40,15 @@ make -C src TARGET=manager DEBUG=1              # Debug build type (no optimizat
 make -C src TARGET=manager TEST=1               # Unit-test build: test targets, no daemon executables
 make -C src TARGET=manager ENGINE_TEST=1        # Also build the engine tests and benchmarks
 make -C src TARGET=manager DEBUG=1 FSANITIZE=1  # AddressSanitizer, LeakSanitizer and UBSan on the C++ code (TSANITIZE=1: ThreadSanitizer)
+make -C src TARGET=manager ENGINE_TEST=1 ENGINE_TSAN=1  # The engine and its tests with ThreadSanitizer
 make -C src TARGET=manager -j4                  # Parallel build with 4 jobs
 ```
 
-Boolean flags accept only `YES`, `yes`, `y`, `Y` and `1`; any other value (`TEST=on`, `DEBUG=true`) is silently ignored. Once passed, a flag stays in the CMake cache (`src/build/CMakeCache.txt`): a later plain `make -C src TARGET=manager` still builds with it until the tree is reconfigured with the option set to `OFF` or `make -C src clean-internals` removes the tree. This holds for `TEST`, `ENGINE_TEST`, `DEBUG`, `FSANITIZE`, `TSANITIZE`, `EXTERNAL_SANITIZE` and `DISABLE_JEMALLOC`, and for `USE_INOTIFY`, `USE_AUDIT` and `USE_BIG_ENDIAN` below; only `TARGET`, `CA_NAME`, `IMAGE_TRUST_CHECKS` and, on Linux, inotify support (enabled whatever `USE_INOTIFY` says) are passed on every run.
+Boolean flags accept only `YES`, `yes`, `y`, `Y` and `1`; any other value (`TEST=on`, `DEBUG=true`) is silently ignored. Once passed, a flag stays in the CMake cache (`src/build/CMakeCache.txt`): a later plain `make -C src TARGET=manager` still builds with it until the tree is reconfigured with the option set to `OFF` or `make -C src clean-internals` removes the tree. This holds for `TEST`, `ENGINE_TEST`, `ENGINE_TSAN`, `DEBUG`, `FSANITIZE`, `TSANITIZE`, `EXTERNAL_SANITIZE` and `DISABLE_JEMALLOC`, and for `USE_INOTIFY`, `USE_AUDIT` and `USE_BIG_ENDIAN` below; only `TARGET`, `CA_NAME`, `IMAGE_TRUST_CHECKS` and, on Linux, inotify support (enabled whatever `USE_INOTIFY` says) are passed on every run.
 
 - `TEST` and `ENGINE_TEST` do not combine: with any `TEST` value set, `ENGINE_TEST` is skipped with the warning `TEST is defined; skipping CMake engine test option`. A `TEST=1` build still builds the engine tests, but with AddressSanitizer forced on; use `ENGINE_TEST=1` alone for engine work.
 - `FSANITIZE` and `TSANITIZE` change only the `Debug` C++ flags, so they have no effect without `DEBUG=1`, and C code is never instrumented. They are mutually exclusive.
+- `ENGINE_TSAN=1` passes `-DENGINE_ENABLE_TSAN=ON`: the engine, and its tests when `ENGINE_TEST=1` is given too, are compiled and linked with `-fsanitize=thread`, without needing `DEBUG=1`; the other daemons and the modules are not instrumented. The engine then links a protobuf it builds with the sanitizer into `src/external/protobuf/build-tsan`, and its own instrumented copy of the `uds_http_server` library. It cannot share a tree with the engine's AddressSanitizer: `TEST=1` forces `ENGINE_ENABLE_ASAN=ON` into the cache and nothing turns it off again, so in a tree where a `TEST=1` configure turned it on the configure stops with `ENGINE_ENABLE_ASAN and ENGINE_ENABLE_TSAN cannot be enabled at the same time`. Reconfigure with `-DENGINE_ENABLE_ASAN=OFF` (and `-DUNIT_TEST=OFF`), or run `make -C src clean-internals`, first. To leave it, reconfigure with `-DENGINE_ENABLE_TSAN=OFF`.
 - `DISABLE_JEMALLOC=yes` only stops the daemons from linking jemalloc; the library is still fetched, built and installed. The engine then also skips its jemalloc tuning (no background purge threads) and logs `jemalloc tuning not applicable in this build`, as it does under any sanitizer that interposes `malloc` (AddressSanitizer, LeakSanitizer, ThreadSanitizer, MemorySanitizer, HWASan).
 - A Linux manager or agent build is hardened: `-fstack-protector-strong` (or `-fstack-protector` where unsupported), `-D_FORTIFY_SOURCE=2`, full RELRO (`-Wl,-z,relro -Wl,-z,now`) and, except on 32-bit x86, PIE (`-fPIC`, `-pie`). It applies to the manager's and the agent's own executables and shared libraries, the engine included, and not to the external dependencies (nor `libwazuhext`), which come from the pool. `DEBUG`, `TEST`, `ENGINE_TEST`, `FSANITIZE` and `TSANITIZE` builds are not hardened, and since those options stay cached, neither is a later plain build of the same tree. The configure prints `Compiler hardening: …` when it applies; check a binary with `readelf -h` (`DYN`), `readelf -d` (`BIND_NOW`) and `readelf -s --dyn-syms` (`__stack_chk_fail`, `__*_chk`).
 - A Windows agent build has the stack protector (`-fstack-protector-strong`) in its own executables and DLLs, and not in the external dependencies (nor `libwazuhext.dll`). The runtime comes from the C runtime of mingw-w64, statically, so the build needs mingw-w64 11 or later (Ubuntu 24.04) and the configure stops with an older one. `TEST`, `FSANITIZE` and `TSANITIZE` builds are built without it. Check the binaries of a build with `.github/scripts/check_windows_agent_hardening.sh src`.

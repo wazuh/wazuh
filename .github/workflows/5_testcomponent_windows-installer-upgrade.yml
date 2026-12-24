@@ -104,7 +104,6 @@ on:
       # re-included include/)
       - "!src/**/*.md"
       - "!src/**/COPYING"
-      - "!src/shared_modules/dbsync/images/**"
       - "!src/Doxyfile"
 
 concurrency:

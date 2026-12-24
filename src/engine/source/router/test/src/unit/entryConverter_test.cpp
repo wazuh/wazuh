@@ -1,4 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <string>
+#include <vector>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
@@ -15,6 +18,23 @@ protected:
     const std::string testEntryName {"test_entry"};
     const std::string description {"Test description"};
 };
+
+namespace
+{
+/// Names a route or a tester session cannot take: a character outside letters, digits, '_' and '-', or too long.
+std::vector<std::string> namesOutsideGrammar()
+{
+    return {"a b",
+            "a.b",
+            "a/b",
+            "a/",
+            "/a",
+            "a/../b",
+            "\xC3\xB1",
+            "a\tb",
+            std::string(router::MAX_ENTRY_NAME_LENGTH + 1, 'a')};
+}
+} // namespace
 
 TEST_F(EntryConverterTestFixture, prodEntryConverter)
 {
@@ -174,6 +194,47 @@ TEST_F(EntryConverterTestFixture, TestEntryValidation)
     auto result = emptyNameEntry.validate();
     EXPECT_TRUE(result);
     EXPECT_THAT(result->message, ::testing::HasSubstr("Name cannot be empty"));
+}
+
+TEST_F(EntryConverterTestFixture, ProdEntryNameOutsideGrammar)
+{
+    for (const auto& name : namesOutsideGrammar())
+    {
+        const auto result = ::prod::EntryPost(name, prodNamespace, 100).validate();
+        ASSERT_TRUE(result) << "Accepted name: " << name;
+        EXPECT_THAT(result->message, ::testing::HasSubstr("only letters, digits, '_' and '-' are allowed"));
+    }
+}
+
+TEST_F(EntryConverterTestFixture, TestEntryNameOutsideGrammar)
+{
+    for (const auto& name : namesOutsideGrammar())
+    {
+        const auto result = ::test::EntryPost(name, testNamespace, 0).validate();
+        ASSERT_TRUE(result) << "Accepted name: " << name;
+        EXPECT_THAT(result->message, ::testing::HasSubstr("only letters, digits, '_' and '-' are allowed"));
+    }
+}
+
+TEST_F(EntryConverterTestFixture, EntryNameInsideGrammar)
+{
+    for (const auto& name : {std::string {"A-z_09"},
+                             std::string {"cmsync_standard"},
+                             std::string {"logtest_0a1b2c"},
+                             std::string(router::MAX_ENTRY_NAME_LENGTH, 'a')})
+    {
+        EXPECT_FALSE(::prod::EntryPost(name, prodNamespace, 100).validate()) << "Refused name: " << name;
+        EXPECT_FALSE(::test::EntryPost(name, testNamespace, 0).validate()) << "Refused name: " << name;
+    }
+}
+
+TEST_F(EntryConverterTestFixture, LongNameIsTruncatedInTheRefusal)
+{
+    const std::string name(5000, 'a');
+
+    const auto result = ::test::EntryPost(name, testNamespace, 0).validate();
+    ASSERT_TRUE(result);
+    EXPECT_LT(result->message.size(), name.size());
 }
 
 TEST_F(EntryConverterTestFixture, ProdEntryWithoutDescription)
