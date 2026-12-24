@@ -33,6 +33,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42630](https://github.com/wazuh/wazuh/issues/42630) | Reduced the runner time of the pull request workflows. |
 
 #### Removed
 
