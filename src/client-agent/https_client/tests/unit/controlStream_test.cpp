@@ -1002,73 +1002,118 @@ TEST_F(ControlStreamTest, FailedDownloadRetriesOnTheNextNotify)
     EXPECT_EQ("abc", m_configHash.get());
 }
 
-TEST_F(ControlStreamTest, AnOversizedConfigIsDownloadedOnceUntilTheManagerReportsAnotherHash)
+namespace
 {
-    std::string managerHash = "ffff";
-    int downloads = 0;
-    EXPECT_CALL(m_performer, perform(_))
-    .WillRepeatedly(Invoke(
-                        [&](const HttpRequestSpec & spec)
+    /// Notifies that report m_managerHash, and a /download answered by m_download.
+    class ConfigRetryTest : public ControlStreamTest
     {
-        if (spec.target == "/download")
-        {
-            downloads++;
-            auto oversized = response(TransportStatus::OtherError, 200);
-            oversized.sizeLimitExceeded = true;
-            return oversized;
-        }
+        protected:
+            void SetUp() override
+            {
+                EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Invoke([this](const HttpRequestSpec & spec)
+                {
+                    if (spec.target == "/download")
+                    {
+                        m_downloads++;
+                        return m_download(spec);
+                    }
 
-        if (bodyOf(spec).find("startup") != std::string::npos)
-        {
-            return response(TransportStatus::Ok, 200, "{}");
-        }
+                    return response(TransportStatus::Ok, 200,
+                                    bodyOf(spec).find("startup") != std::string::npos ? "{}" :
+                                    R"({"status":"ok","agent":{"config_token":"default","config_hash":")" +
+                                    m_managerHash + R"("}})");
+                }));
+                m_stream.step(m_waiter); // Startup.
+            }
 
-        return response(TransportStatus::Ok, 200, R"({"status":"ok","agent":{"groups":["default"],)"
-                        R"("config_token":"default","config_hash":")" + managerHash + R"("}})");
-    }));
+            static HttpResponse oversized(const HttpRequestSpec&)
+            {
+                auto reply = response(TransportStatus::OtherError, 200);
+                reply.sizeLimitExceeded = true;
+                return reply;
+            }
 
-    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(1);
-    EXPECT_CALL(m_sink, onConfigDownloadFailed("eeee", HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(2);
+            static HttpResponse timedOut(const HttpRequestSpec&)
+            {
+                auto reply = response(TransportStatus::Timeout, 200);
+                reply.requestSent = true;
+                return reply;
+            }
 
-    m_stream.step(m_waiter); // Startup.
-    m_stream.step(m_waiter); // Notify -> one attempt, too large.
-    m_stream.step(m_waiter); // Same hash: skipped.
-    EXPECT_EQ(1, downloads);
+            /// Downloads made by one notify that reports `hash`.
+            int downloadsOnNotify(const std::string& hash)
+            {
+                m_managerHash = hash;
+                m_downloads = 0;
+                m_stream.step(m_waiter);
+                return m_downloads;
+            }
 
-    managerHash = "eeee";
-    m_stream.step(m_waiter); // Another configuration: tried.
-    EXPECT_EQ(2, downloads);
+            std::string m_managerHash {"ffff"};
+            std::function<HttpResponse(const HttpRequestSpec&)> m_download {oversized};
+            int m_downloads {0};
+    };
+} // namespace
 
-    managerHash = "abc";     // The local one: nothing to download.
-    m_stream.step(m_waiter);
-    managerHash = "eeee";    // Back after another hash: tried again.
-    m_stream.step(m_waiter);
-    EXPECT_EQ(3, downloads);
+TEST_F(ConfigRetryTest, AnOversizedConfigIsTriedAgainAfterAGrowingWait)
+{
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(3);
+
+    EXPECT_EQ(1, downloadsOnNotify("ffff")); // One attempt.
+    m_clock.advance(std::chrono::minutes {10} - std::chrono::seconds {1});
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    m_clock.advance(std::chrono::seconds {1});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+
+    m_clock.advance(std::chrono::minutes {10});
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    m_clock.advance(std::chrono::minutes {10});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
     EXPECT_EQ("abc", m_configHash.get());
 }
 
-TEST_F(ControlStreamTest, ATimedOutConfigDownloadIsReportedAndTriedOnEveryNotify)
+// Two nodes of a cluster that hold different bundles answer the notifies in turn.
+TEST_F(ConfigRetryTest, AnotherHashDoesNotCancelTheWait)
 {
-    EXPECT_CALL(m_performer, perform(_))
-    .WillRepeatedly(Invoke(
-                        [&](const HttpRequestSpec & spec)
-    {
-        if (spec.target == "/download")
-        {
-            auto timedOut = response(TransportStatus::Timeout, 200);
-            timedOut.requestSent = true;
-            return timedOut;
-        }
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(1);
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("eeee", HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(1);
 
-        return response(TransportStatus::Ok, 200, bodyOf(spec).find("startup") != std::string::npos ? "{}" :
-                        R"({"status":"ok","agent":{"config_token":"default","config_hash":"ffff"}})");
-    }));
-    m_waiter.script({true, true});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+    EXPECT_EQ(0, downloadsOnNotify("abc")); // The local one.
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    EXPECT_EQ(1, downloadsOnNotify("eeee"));
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+}
+
+// The node that reported the hash was not the one that served the oversized bundle.
+TEST_F(ConfigRetryTest, AGoodConfigMarkedOversizedByAnotherNodeEndsUpApplied)
+{
+    const std::string merged = "#default\n!4 agent.conf\ntest";
+    const std::string hash = sha256Hex(merged.data(), merged.size());
+    EXPECT_CALL(m_sink, onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TOO_LARGE)).Times(1);
+    EXPECT_CALL(m_sink, onConfigDownloaded(hash, _)).Times(1);
+
+    EXPECT_EQ(1, downloadsOnNotify(hash));
+
+    m_download = [&merged](const HttpRequestSpec & spec)
+    {
+        std::ofstream {spec.responseFilePath, std::ios::binary} << merged;
+        return response(TransportStatus::Ok, 200);
+    };
+    m_clock.advance(std::chrono::minutes {10});
+    EXPECT_EQ(1, downloadsOnNotify(hash));
+    EXPECT_EQ(hash, m_configHash.get());
+}
+
+TEST_F(ConfigRetryTest, ATimedOutConfigIsTriedOnceAndAgainAfterAShortWait)
+{
+    m_download = timedOut;
     EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TIMED_OUT)).Times(2);
 
-    m_stream.step(m_waiter); // Startup.
-    m_stream.step(m_waiter); // Notify -> both attempts time out.
-    m_stream.step(m_waiter); // Same hash: tried again.
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    m_clock.advance(std::chrono::seconds {30});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
 }
 
 TEST_F(ControlStreamTest, DrainStepSendsBareShutdown)

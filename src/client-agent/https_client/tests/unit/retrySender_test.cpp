@@ -104,7 +104,7 @@ namespace
     };
 } // namespace
 
-TEST_F(RetrySenderTest, AnOversizedReplyIsRetriedUnlessTheRequestSaysNot)
+TEST_F(RetrySenderTest, AReplyTheAgentStoppedIsRetriedUnlessTheRequestSaysNot)
 {
     auto oversized = response(TransportStatus::OtherError, 200);
     oversized.sizeLimitExceeded = true;
@@ -114,7 +114,7 @@ TEST_F(RetrySenderTest, AnOversizedReplyIsRetriedUnlessTheRequestSaysNot)
     auto spec = makeSpec();
     EXPECT_EQ(OutcomeClass::Unreachable, m_sender.send(spec, m_waiter, 2).outcome); // Two attempts.
 
-    spec.retryOversizedReply = false;
+    spec.retryStoppedReply = false;
     EXPECT_EQ(OutcomeClass::Unreachable, m_sender.send(spec, m_waiter, 2).outcome); // One.
 }
 

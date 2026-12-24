@@ -29,7 +29,7 @@
 enum class ConfigDownloadFailure
 {
     None,
-    TooLarge, ///< Over agent.https_config_max_download_bytes: the same bytes would fail again.
+    TooLarge, ///< Over agent.https_config_max_download_bytes.
     TimedOut, ///< The manager took the request, but agent.https_stateful_timeout ran out.
     Other     ///< The next notify downloads it again.
 };
@@ -47,8 +47,10 @@ struct ConfigDownload
  *
  * Runs blocking on the control thread with few attempts: a failed fetch
  * re-arms itself for free, because the next Notify still reports the
- * mismatch (ControlStream skips only a config that was too large). If config blobs ever grow past that, lift this onto its own
- * thread with a single-flight latch keyed by the expected hash.
+ * mismatch. ControlStream waits longer after a config that was too large or
+ * too slow, so that it doesn't hold back every Notify. If config blobs ever
+ * grow past that, lift this onto its own thread with a single-flight latch
+ * keyed by the expected hash.
  */
 class ConfigFetcher final
 {
