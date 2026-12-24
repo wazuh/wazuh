@@ -7,7 +7,7 @@
 
 import logging
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from hashlib import md5
 from os.path import abspath, dirname
 from typing import Optional, Tuple
@@ -123,7 +123,7 @@ def create_new_row(table: orm.Base, md5_hash: str, query: str, offset: str) -> o
     desired_datetime = (
         offset_to_datetime(offset)
         if offset
-        else datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        else datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
     )
     desired_str = desired_datetime.strftime(DATETIME_MASK)
     item = table(

@@ -14,7 +14,7 @@ except ImportError:
     sys.exit(4)
 
 import operator
-from datetime import datetime
+from datetime import datetime, timezone
 
 sys.path.insert(0, path.dirname(path.dirname(path.abspath(__file__))))
 import aws_tools
@@ -134,7 +134,7 @@ class AWSVPCFlowBucket(AWSLogsBucket):
             for row in tsv_file:
                 for key, value in row.items():
                     if key in unix_fields and value not in unix_fields:
-                        row[key] = datetime.utcfromtimestamp(int(value)).strftime('%Y-%m-%dT%H:%M:%SZ')
+                        row[key] = datetime.fromtimestamp(int(value), tz=timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
                 result.append(dict(row, source='vpc'))
 

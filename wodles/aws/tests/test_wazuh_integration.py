@@ -60,8 +60,7 @@ def test_wazuh_integration_initializes_properly(mock_version, mock_path, mock_cl
                                    sts_endpoint=args["sts_endpoint"], service_endpoint=args["service_endpoint"],
                                    iam_role_duration=args["iam_role_duration"], external_id=args["external_id"])
 
-    assert integration.default_date == datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0,
-                                                                 tzinfo=timezone.utc)
+    assert integration.default_date == datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 @pytest.mark.parametrize('discard_regex, text, expected', [

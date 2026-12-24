@@ -471,11 +471,11 @@ def offset_to_datetime(offset: str):
     unit = offset[len(offset) - 1 :]
 
     if unit == 'h':
-        return datetime.utcnow().replace(tzinfo=timezone.utc) - timedelta(hours=value)
+        return datetime.now(timezone.utc) - timedelta(hours=value)
     if unit == 'm':
-        return datetime.utcnow().replace(tzinfo=timezone.utc) - timedelta(minutes=value)
+        return datetime.now(timezone.utc) - timedelta(minutes=value)
     if unit == 'd':
-        return datetime.utcnow().replace(tzinfo=timezone.utc) - timedelta(days=value)
+        return datetime.now(timezone.utc) - timedelta(days=value)
 
     logging.error('Invalid offset format. Use "h", "m" or "d" time unit.')
     exit(1)

@@ -537,7 +537,7 @@ def get_default_min_max_values() -> str:
     str
         Execution date as a string with format %Y-%m-%dT%H:%M:%S.%fZ
     """
-    return datetime.utcnow().replace(tzinfo=timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
 def create_pk(**kwargs: Any) -> str:
