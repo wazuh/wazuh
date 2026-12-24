@@ -1038,12 +1038,17 @@ static ssize_t recv_exact(int sock, void * buf, size_t size, __attribute__((unus
 /* Receive secure TCP message
  * This function reads a header containing message size as 4-byte little-endian unsigned integer.
  * A timeout > 0 (seconds, for the whole message) bounds the reads with poll() instead of SO_RCVTIMEO.
+ * On error, the buffer is left empty (if size > 0), so it never holds part of a message.
  * Return recvval on success or OS_SOCKTERR on error.
  */
 static int recv_secure_tcp(int sock, char * ret, uint32_t size, __attribute__((unused)) int timeout) {
     ssize_t recvval, recvb;
     uint32_t msgsize;
     time_t deadline = timeout > 0 ? w_get_monotonic_time() + timeout : 0;
+
+    if (size > 0) {
+        ret[0] = '\0';
+    }
 
     /* Get header */
     recvval = recv_exact(sock, &msgsize, sizeof(msgsize), timeout, deadline);
@@ -1068,9 +1073,15 @@ static int recv_secure_tcp(int sock, char * ret, uint32_t size, __attribute__((u
     /* Get payload */
     recvb = recv_exact(sock, ret, msgsize, timeout, deadline);
 
+    if (recvb != (ssize_t) msgsize) {
+        /* Incomplete payload: discard what was read (msgsize > 0 here, so size > 0) */
+        ret[0] = '\0';
+        return recvb;
+    }
+
     /* Terminate string if there is space left */
 
-    if (recvb == (int32_t) msgsize && msgsize < size) {
+    if (msgsize < size) {
         ret[msgsize] = '\0';
     }
 

@@ -22,6 +22,7 @@ All notable changes to this project will be documented in this file.
 - Aligned the reserved API user rules of `PUT /security/users/{user_id}` and `PUT /security/users/{user_id}/run_as` with 5.0. ([#42941](https://github.com/wazuh/wazuh/pull/42941))
 - Fixed the RBAC filtering of agent queries when the list of allowed or denied agents is very long. ([#42902](https://github.com/wazuh/wazuh/pull/42902))
 - Fixed RBAC policies on numeric resource ids not applying to other spellings of the same id, such as `01` for role 1 or `0005` for agent 005. ([#42950](https://github.com/wazuh/wazuh/pull/42950))
+- Fixed the `wazuh-authd` local socket and the `wazuh-modulesd` upgrade sockets not terminating requests of the maximum size. ([#42798](https://github.com/wazuh/wazuh/pull/42798))
 
 ### Agent
 

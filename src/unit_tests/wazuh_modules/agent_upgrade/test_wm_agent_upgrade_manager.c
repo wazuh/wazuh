@@ -518,6 +518,71 @@ void test_wm_agent_upgrade_listen_messages_parse_error(void **state)
     wm_agent_upgrade_listen_messages(config);
 }
 
+void test_wm_agent_upgrade_listen_messages_full_size_request(void **state)
+{
+    wm_manager_configs *config = *state;
+    int socket = 0;
+    int peer = 1111;
+    char *input = NULL;
+
+    // The receive fills the whole buffer with no terminator, as a request of exactly OS_MAXSTR
+    // bytes does. Without the extra byte, using it as a string reads past the buffer.
+    os_calloc(OS_MAXSTR + 1, sizeof(char), input);
+    memset(input, 'x', OS_MAXSTR);
+
+    cJSON *response_json = cJSON_CreateObject();
+
+    cJSON_AddNumberToObject(response_json, "error", WM_UPGRADE_UNKNOWN_ERROR);
+    cJSON_AddStringToObject(response_json, "message", upgrade_error_codes[WM_UPGRADE_UNKNOWN_ERROR]);
+
+    char *response = "{\"error\":26,\"message\":\"Upgrade procedure could not start\",\"data\":[{\"error\":26,\"message\":\"Upgrade procedure could not start\"}]}";
+
+    expect_string(__wrap_OS_BindUnixDomainWithPerms, path, WM_UPGRADE_SOCK);
+    expect_value(__wrap_OS_BindUnixDomainWithPerms, type, SOCK_STREAM);
+    expect_value(__wrap_OS_BindUnixDomainWithPerms, max_msg_size, OS_MAXSTR);
+    expect_value(__wrap_OS_BindUnixDomainWithPerms, uid, getuid());
+    expect_value(__wrap_OS_BindUnixDomainWithPerms, gid, 0);
+    expect_value(__wrap_OS_BindUnixDomainWithPerms, perm, 0660);
+    will_return(__wrap_OS_BindUnixDomainWithPerms, socket);
+
+    expect_value(__wrap_sleep, seconds, WM_AGENT_UPGRADE_START_WAIT_TIME);
+
+    will_return(__wrap_wm_agent_upgrade_cancel_pending_upgrades, 1);
+
+    will_return(__wrap_select, 1);
+
+    will_return(__wrap_accept, peer);
+
+    expect_value(__wrap_OS_RecvSecureTCP, sock, peer);
+    expect_value(__wrap_OS_RecvSecureTCP, size, OS_MAXSTR);
+    will_return(__wrap_OS_RecvSecureTCP, input);
+    will_return(__wrap_OS_RecvSecureTCP, OS_MAXSTR);
+
+    expect_string(__wrap__mtdebug1, tag, "wazuh-modulesd:agent-upgrade");
+    expect_any(__wrap__mtdebug1, formatted_msg);
+
+    expect_string(__wrap_wm_agent_upgrade_parse_message, buffer, input);
+    will_return(__wrap_wm_agent_upgrade_parse_message, NULL);
+    will_return(__wrap_wm_agent_upgrade_parse_message, NULL);
+    will_return(__wrap_wm_agent_upgrade_parse_message, NULL);
+    will_return(__wrap_wm_agent_upgrade_parse_message, OS_INVALID);
+
+    expect_value(__wrap_wm_agent_upgrade_parse_response, error_id, WM_UPGRADE_UNKNOWN_ERROR);
+    will_return(__wrap_wm_agent_upgrade_parse_response, response_json);
+
+    expect_string(__wrap__mtdebug1, tag, "wazuh-modulesd:agent-upgrade");
+    expect_string(__wrap__mtdebug1, formatted_msg, "(8156): Response message: '{\"error\":26,\"message\":\"Upgrade procedure could not start\",\"data\":[{\"error\":26,\"message\":\"Upgrade procedure could not start\"}]}'");
+
+    expect_value(__wrap_OS_SendSecureTCP, sock, peer);
+    expect_value(__wrap_OS_SendSecureTCP, size, strlen(response));
+    expect_string(__wrap_OS_SendSecureTCP, msg, response);
+    will_return(__wrap_OS_SendSecureTCP, 0);
+
+    wm_agent_upgrade_listen_messages(config);
+
+    os_free(input);
+}
+
 void test_wm_agent_upgrade_listen_messages_parse_error_with_message(void **state)
 {
     wm_manager_configs *config = *state;
@@ -927,6 +992,7 @@ int main(void) {
         cmocka_unit_test(test_wm_agent_upgrade_listen_messages_agent_update_status_command),
         cmocka_unit_test(test_wm_agent_upgrade_listen_messages_upgrade_result_command),
         cmocka_unit_test(test_wm_agent_upgrade_listen_messages_parse_error),
+        cmocka_unit_test(test_wm_agent_upgrade_listen_messages_full_size_request),
         cmocka_unit_test(test_wm_agent_upgrade_listen_messages_parse_error_with_message),
         cmocka_unit_test(test_wm_agent_upgrade_listen_messages_receive_empty),
         cmocka_unit_test(test_wm_agent_upgrade_listen_messages_receive_error),
