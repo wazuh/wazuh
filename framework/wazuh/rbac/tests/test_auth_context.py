@@ -290,3 +290,53 @@ def test_check_rule_requires_every_rule_key(rule, auth_context, expected):
     """MATCH$ and logical operators evaluate dictionary rules with each rule key counted once."""
     checker = _make_checker(auth_context)
     assert bool(checker.check_rule(rule)) is expected
+
+
+_MULTI_KEY_CLAUSE = {"MATCH": {"team": "x"}, "FIND": {"level": "y"}}
+
+
+@pytest.mark.parametrize('operator, auth_context, expected', [
+    ('AND', {"team": "x", "level": "y"}, True),
+    ('AND', {"team": "x"}, False),
+    ('AND', {"level": "y"}, False),
+    ('AND', {"other": "z"}, False),
+    ('OR', {"team": "x", "level": "y"}, True),
+    ('OR', {"team": "x"}, True),
+    ('OR', {"level": "y"}, True),
+    ('OR', {"other": "z"}, False),
+    ('NOT', {"team": "x", "level": "y"}, False),
+    ('NOT', {"team": "x"}, True),
+    ('NOT', {"level": "y"}, True),
+    ('NOT', {"other": "z"}, True),
+])
+def test_check_rule_multi_key_operand_one_clause_per_function(operator, auth_context, expected):
+    """Each function of an object operand is a clause of its own, as in the list of those functions."""
+    checker = _make_checker(auth_context)
+    as_object = bool(checker.check_rule({operator: _MULTI_KEY_CLAUSE}))
+    as_list = bool(checker.check_rule({operator: [{key: value} for key, value in _MULTI_KEY_CLAUSE.items()]}))
+    assert as_object is expected
+    assert as_object is as_list
+
+
+@pytest.mark.parametrize('rule', [
+    {"NOT": {}}, {"AND": {}}, {"OR": {}}, {"NOT": []}, {"AND": []}, {"OR": []},
+])
+@pytest.mark.parametrize('auth_context', [{"team": "x"}, {}])
+def test_check_rule_empty_operator_never_matches(rule, auth_context):
+    """An empty operator, which the API refuses but a migrated database can hold, never matches."""
+    checker = _make_checker(auth_context)
+    assert not checker.check_rule(rule)
+
+
+@pytest.mark.parametrize('auth_context, expected', [
+    ({"team": "x", "level": "y"}, []),
+    ({"team": "x"}, [100]),
+    ({"other": "z"}, [100]),
+])
+def test_get_user_roles_not_multi_key_operand(auth_context, expected):
+    """A user rule with NOT over an object of several functions does not grant its role to the context it excludes."""
+    checker = _make_checker(auth_context)
+    checker.user_id = 100
+    checker.roles_list = [{"id": 100, "rules": [{"id": 100, "rule": {"NOT": _MULTI_KEY_CLAUSE}}]}]
+
+    assert checker.get_user_roles() == expected

@@ -10,6 +10,7 @@
 #include <fmt/format.h>
 
 #include <conf/keys.hpp>
+#include <iockvdb/types.hpp>
 
 namespace conf
 {
@@ -49,6 +50,11 @@ Conf::Conf(std::shared_ptr<IFileLoader> fileLoader)
     // Default kvdb ioc
     addUnit<std::string>(key::KVDB_IOC_PATH, "WAZUH_KVDB_IOC_PATH", (wazuhRoot / "data/kvdb-ioc").c_str());
     addUnit<std::string>(key::KVDB_IOC_INPUT_PATH, "WAZUH_KVDB_IOC_INPUT_PATH", (wazuhRoot / "data/ioc-input").c_str());
+    // Capacity of the one block cache shared by every IoC store. 0 is legal and disables block caching.
+    addUnit<size_t>(key::IOC_KVDB_BLOCK_CACHE_BYTES,
+                    "WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES",
+                    ioc::kvdb::kDefaultBlockCacheBytes,
+                    Range {0, int64_t {4} << 30});
 
     // Content Manager
     addUnit<std::string>(key::CM_RULESET_PATH, "WAZUH_CM_RULESET_PATH", (wazuhRoot / "data/ruleset").c_str());
@@ -109,6 +115,8 @@ Conf::Conf(std::shared_ptr<IFileLoader> fileLoader)
     addUnit<size_t>(key::EVENT_QUEUE_MAX_BYTES, "WAZUH_EVENT_QUEUE_MAX_BYTES", 0x1 << 25); // 0 = unlimited
 
     // Agent Metadata Cache
+    addUnit<size_t>(key::AGENT_METADATA_CACHE_MAX_ENTRIES, "WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES", 50000);
+    addUnit<size_t>(key::AGENT_METADATA_CACHE_MAX_BYTES, "WAZUH_AGENT_METADATA_CACHE_MAX_BYTES", 134217728);
     addUnit<size_t>(key::AGENT_METADATA_CACHE_TTL,
                     "WAZUH_AGENT_METADATA_CACHE_TTL",
                     300,               // 5 minutes

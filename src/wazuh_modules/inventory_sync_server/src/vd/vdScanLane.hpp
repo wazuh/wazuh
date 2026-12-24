@@ -41,17 +41,20 @@ namespace invsync::vd
         /// Short admission queue; full => the strand answers 503 "scan capacity exhausted" (D22).
         /// 0 resolves to 2x workers.
         std::size_t queueSlots {0};
-        /// Retry-After attached to the 503 a lane worker answers when the feed became unready
-        /// between admission and dispatch (D17 re-check).
+        /// Retry-After attached to the 503 a lane worker answers while the CVE feed is not ready
+        /// (or the scanner is still starting up), after indexing the session's inventory.
         int retryAfterSeconds {10};
     };
 
     /**
      * @brief The dedicated lane for vulnerability-detection sessions (D22).
      *
-     * scan -> (ok or legitimate skip) -> index inventory + flush -> 200. A failed scan answers 500
-     * with ZERO inventory documents indexed; the re-POST redoes scan and ingest together (the
-     * whole point of the gating: the legacy module indexed even when the scan failed).
+     * index inventory + flush -> feed ready -> feed_offset -> scan -> answer. The inventory is
+     * indexed whatever the scan does; the scan decides the answer, and only its success (or a
+     * legitimate skip) answers 200 -- the answer that makes the agent stop re-sending a first-scan
+     * session. A feed that is not ready answers 503 + Retry-After, a stale offset 409, a failed
+     * scan 500; each makes the agent re-send the same session, which retries the scan and finds
+     * its documents already indexed. An indexing failure answers before any scan.
      *
      * Sessions ride the same Item shape as the pipeline; the lane keeps its own short bounded
      * queue (bytes already counted by the transport budget) and shares the AgentInFlightRegistry
@@ -120,6 +123,9 @@ namespace invsync::vd
         void workerLoop(std::size_t index);
         void respond(Item& item, int status, const std::string& body);
         void respondConnectorFailure(Item& item, indexer::IIndexerConnectorSync& connector);
+        /// The 503 + Retry-After for a CVE feed that is not ready. Counts it, samples its lane time
+        /// and releases the responder, so the caller's finish(0, "") only frees the agent.
+        void respondFeedNotReady(Item& item);
         /// One vd.lane.time sample for @p item (no-op on an unstamped enqueuedAt). Split out of
         /// respond() so the one send that cannot go through it -- the feed-not-ready 503, which
         /// carries a Retry-After header -- still lands in the histogram like every other outcome.

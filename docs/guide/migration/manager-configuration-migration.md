@@ -165,7 +165,9 @@ rejected and the manager will not start; there is no automatic migration.
 > `local_ip` keeps its 4.x effective default: an absent `<local_ip>` means `0.0.0.0` (accept agent
 > connections from any IPv4 interface; with `<ipv6>yes</ipv6>` remoted listens on every IPv6
 > interface instead). If your 4.x configuration set `<local_ip>`, move that value under `<legacy>`
-> as shown below. See
+> as shown below. The address must be of the family `<ipv6>` selects: 4.x accepted an IPv4 `<local_ip>`
+> with `<ipv6>yes</ipv6>`, or an IPv6 one without it, and listened on every interface; the
+> configuration check now refuses that combination. See
 > [`legacy.local_ip`](../../ref/modules/remoted/configuration.md#legacylocal_ip) for details.
 
 **4.x:**
@@ -685,10 +687,11 @@ A new `intervals.common` block is introduced:
 "common": {
     "active_response_polling": 30,
     "active_response_page_size": 1000,
-    "active_response_event_grace": 120
+    "active_response_event_grace": 120,
+    "active_response_lookback": 120
 }
 ```
 
-`active_response_polling` is how often, in seconds, every node reads new documents from `wazuh-active-responses*` to turn them into agent tasks; `active_response_page_size` is how many it reads at once, and `active_response_event_grace` how long a response may wait for its event to become visible. See [Active Response → Settings](../../ref/modules/active-response/architecture.md#settings).
+`active_response_polling` is how often, in seconds, every node reads new documents from `wazuh-active-responses*` to turn them into agent tasks; `active_response_page_size` is how many it reads at once, `active_response_event_grace` how long a response may wait for its event to become visible, and `active_response_lookback` how many seconds behind its bookmark each read starts, to catch documents that became searchable late. See [Active Response → Settings](../../ref/modules/active-response/architecture.md#settings).
 
 ---

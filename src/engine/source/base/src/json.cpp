@@ -314,24 +314,29 @@ std::string Json::formatJsonPath(std::string_view dotPath, bool skipDot)
             ptrPath = std::move(escaped);
         }
 
-        // Replace . with /
+        // Replace . with /, except an escaped one. A backslash escapes the next character, so "\\" is a
+        // literal backslash and a dot after it still separates. A trailing lone backslash is dropped.
         if (!skipDot)
         {
             std::string result;
             result.reserve(ptrPath.size()); // To avoid unnecessary relocations
-            bool prevCharWasSlash = false;
+            bool escaped = false;
 
             for (char c : ptrPath)
             {
-                if (c == '.' && !prevCharWasSlash)
-                {
-                    result += '/';
-                }
-                else if (c != '\\' || ((c == '.' || c == '\\') && prevCharWasSlash))
+                if (escaped)
                 {
                     result += c;
+                    escaped = false;
                 }
-                prevCharWasSlash = (c == '\\');
+                else if (c == '\\')
+                {
+                    escaped = true;
+                }
+                else
+                {
+                    result += (c == '.') ? '/' : c;
+                }
             }
             ptrPath = std::move(result);
         }
@@ -465,6 +470,62 @@ void Json::set(std::string_view basePtrPath, std::string_view referencePtrPath)
     {
         fieldPtr.Set(m_document, rapidjson::Value());
     }
+}
+
+bool Json::anyMemberName(const std::function<bool(std::string_view)>& predicate, const PointerPath& path) const
+{
+    const auto* value = path.getPointer().Get(m_document);
+    if (!value || !value->IsObject())
+    {
+        return false;
+    }
+    for (auto member = value->MemberBegin(); member != value->MemberEnd(); ++member)
+    {
+        if (predicate(std::string_view(member->name.GetString(), member->name.GetStringLength())))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+RetGet Json::getUniqueString(std::string_view& out, const PointerPath& path) const noexcept
+{
+    const auto& pointer = path.getPointer();
+    const auto* value = static_cast<const rapidjson::Value*>(&m_document);
+    for (rapidjson::SizeType i = 0; i < pointer.GetTokenCount(); ++i)
+    {
+        if (!value->IsObject())
+        {
+            return RetGet::WrongType;
+        }
+        const auto& token = pointer.GetTokens()[i];
+        const std::string_view name {token.name, token.length};
+        const rapidjson::Value* found = nullptr;
+        for (auto member = value->MemberBegin(); member != value->MemberEnd(); ++member)
+        {
+            if (std::string_view(member->name.GetString(), member->name.GetStringLength()) != name)
+            {
+                continue;
+            }
+            if (found)
+            {
+                return RetGet::NotFound;
+            }
+            found = &member->value;
+        }
+        if (!found)
+        {
+            return RetGet::NotFound;
+        }
+        value = found;
+    }
+    if (!value->IsString())
+    {
+        return RetGet::WrongType;
+    }
+    out = std::string_view(value->GetString(), value->GetStringLength());
+    return RetGet::Success;
 }
 
 std::optional<int> Json::getInt(std::string_view path) const
@@ -684,7 +745,7 @@ std::optional<std::vector<std::tuple<std::string, Json>>> Json::getObject(std::s
             result.reserve(value->MemberCount());
             for (auto& [key, value] : value->GetObject())
             {
-                result.emplace_back(std::make_tuple(key.GetString(), Json(value)));
+                result.emplace_back(std::string(key.GetString(), key.GetStringLength()), Json(value));
             }
             retval = std::move(result);
         }

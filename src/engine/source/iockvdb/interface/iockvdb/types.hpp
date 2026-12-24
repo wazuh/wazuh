@@ -9,6 +9,17 @@
 namespace ioc::kvdb
 {
 /**
+ * @brief Default capacity, in bytes, of the block cache shared by every IOC store of a manager.
+ *
+ * One LRU cache bounds the data blocks held in memory by all the stores a manager opens: the live ones,
+ * the temporary ones a load writes before a hot swap, and the ones reopened at start-up. Left to RocksDB,
+ * each store would get its own 32 MiB cache. The value comes from lookup measurements on a cold page
+ * cache: smaller shared capacities made lookups clearly slower than six separate 32 MiB caches, while
+ * 64 MiB stayed close to them.
+ */
+inline constexpr std::size_t kDefaultBlockCacheBytes = 64ULL * 1024 * 1024;
+
+/**
  * @brief DB State Machine (Simplified)
  *
  * State transitions:

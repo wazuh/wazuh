@@ -53,6 +53,29 @@ public:
     virtual bool exists(std::string_view dbName) const noexcept = 0;
 
     /**
+     * @brief Check if a name is registered, whether or not it holds an instance.
+     *
+     * A registered name is one @ref add refuses and @ref remove accepts. It can be registered with no
+     * instance when its data could not be reopened at start-up.
+     *
+     * @param dbName DB identifier
+     * @return true if the name is registered
+     */
+    virtual bool isRegistered(std::string_view dbName) const noexcept = 0;
+
+    /**
+     * @brief Check if a database holds no key.
+     *
+     * A database can exist and still be empty, e.g. when its data was lost while the state that
+     * names it survived: callers that trust a stored content hash must check this too.
+     *
+     * @param dbName DB identifier
+     * @return true if the database holds no key
+     * @throws std::runtime_error if the name is not registered, has no instance, or the read fails
+     */
+    virtual bool isEmpty(std::string_view dbName) const = 0;
+
+    /**
      * @brief Add a key-value pair to the DB.
      *
      * @param dbName DB identifier
@@ -89,6 +112,22 @@ public:
      * Use case: Query IOC database for threat intelligence lookup.
      */
     virtual std::optional<json::Json> get(std::string_view dbName, std::string_view key) const = 0;
+
+    /**
+     * @brief Get a single value while loading a database, without caching the blocks read.
+     *
+     * Same result and errors as get(). A load reads each key once (to merge a repeated IOC into the
+     * existing value), so keeping the blocks it reads would only push out of the shared block cache the
+     * blocks that serve enrichment lookups.
+     *
+     * @param dbName Database identifier
+     * @param key Key to retrieve
+     * @return Optional JSON value if key exists, std::nullopt otherwise
+     * @throws std::runtime_error if DB doesn't exist or on RocksDB errors
+     *
+     * Use case: Bulk loads that upsert every IOC of a feed.
+     */
+    virtual std::optional<json::Json> getForLoad(std::string_view dbName, std::string_view key) const = 0;
 
     /**
      * @brief Get multiple values from the database in a single operation.

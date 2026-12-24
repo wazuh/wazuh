@@ -341,9 +341,10 @@ def compress_files(name, list_path, cluster_control_json=None, max_zip_size=None
                                                             f'{local_path(file)}')
                         update_cluster_control(file, cluster_control_json)
                         continue
-                    # Compress the content of each file and surrounds it with separators.
-                    new_file = f'{file}{PATH_SEP}'.encode() + zlib.compress(new_file, level=compress_level) + \
-                               FILE_SEP.encode()
+                    # Compress the content of each file and surrounds it with separators. The path keeps the
+                    # bytes it has on disk, which need not be valid UTF-8.
+                    new_file = os.fsencode(file) + PATH_SEP.encode() + \
+                               zlib.compress(new_file, level=compress_level) + FILE_SEP.encode()
 
                 if (len(new_file) + zip_size) <= max_zip_size:
                     # Append the new compressed file to previous ones only if total size is under max allowed.
@@ -475,7 +476,7 @@ def decompress_files(compress_path, ko_files_name="files_metadata.json"):
 
                 for file in files:
                     filepath, content = file.split(PATH_SEP.encode(), 1)
-                    full_path = safe_join(decompress_dir, filepath.decode())
+                    full_path = safe_join(decompress_dir, os.fsdecode(filepath))
                     if not os.path.exists(os.path.dirname(full_path)):
                         try:
                             os.makedirs(os.path.dirname(full_path))

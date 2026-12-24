@@ -36,7 +36,7 @@ USER_AUTO_START="n" \
 ./install.sh
 ```
 
-`USER_UPDATE="y"` applies only when an installation is found: it is updated in place. Without it, an existing installation makes the script ask what to do.
+`USER_UPDATE` applies only when an installation is found (through the `wazuh-manager` service definition): `"y"` updates it in place, and the update always starts the manager at the end, whatever `USER_AUTO_START` says; `"n"` exits 0 having installed nothing. Without it, an existing installation makes the script ask what to do. A scripted clean install sets `USER_CLEANINSTALL="y"` instead (`USER_UPDATE` is then ignored): it refuses, with exit code 1, a home directory that already exists unless `USER_DELETE_DIR="y"` is also set, which deletes it first (see the warning in [Installing into a Sandbox Directory](#installing-into-a-sandbox-directory)).
 
 ### Installing into a Sandbox Directory
 

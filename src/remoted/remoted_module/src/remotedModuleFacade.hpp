@@ -642,8 +642,9 @@ private:
             /*countAgainstBudget=*/false);
 
         // /stateless: the gateway runs the full bearer-token validation and only calls this handler once
-        // auth succeeds; makeHandler() then cross-checks the payload's claimed wazuh.agent.id against
-        // the authenticated agent id (400 PayloadAgentMismatch on mismatch/malformed header), and on
+        // auth succeeds; makeHandler() then only slices the H line (400 PayloadAgentMismatch when the
+        // `H ` prefix is missing or the slice exceeds its cap; the engine rejects an id other than the
+        // authenticated one, sent as X-Wazuh-Agent-Id, and that 400 is relayed), and on
         // success the forwarder acquires a deferred-work slot (plain 503 when full), forwards the H/E
         // batch to the engine's event ingress over UDS, and replies from the downstream result (202
         // accepted / 400 bad batch / 413 / 503). The payload + byte budget are freed once the send
@@ -686,9 +687,10 @@ private:
             remoted::http::ResponseMode::Streamable);
 
         // /stateless takes the client's default response deadline (its target leaves the override
-        // at 0), so that is what gets checked against the transport's request cap.
+        // at 0), so that is what gets checked against the transport's request cap. Only the
+        // deadline of this target is read, so it is built without an agent id.
         warnIfDownstreamBudgetExceedsRequestTimeout(
-            "/stateless", downstreamConfig, config, remoted::endpoints::stateless::target(eventsSocketPath));
+            "/stateless", downstreamConfig, config, remoted::endpoints::stateless::target(eventsSocketPath, {}));
 
         // /stats and /config: same authenticated pipeline as /stateless, but forwarded to modulesd's
         // inventory sync server instead of the engine.
@@ -902,13 +904,19 @@ private:
         // /status reachability; null when enrollment is disabled, omitted from /status then.
         registerTokenKeySourceDiagnostics(enrollTokenKeySource);
 
+        // http_request_timeout bounds the WHOLE HTTP request, so it is the ceiling the AuthdClient's
+        // connect-time deadline is capped by. Widened first and narrowed once at the
+        // end, like its three siblings in this file.
+        const auto resolvedHttpRequestTimeoutMs =
+            static_cast<std::uint32_t>(static_cast<long long>(config.requestTimeoutSec) * 1000);
         m_authdClient =
             std::make_shared<remoted::enrollment::AuthdClient>(remoted::enrollment::AuthdClient::kDefaultSocketPath,
                                                                m_config.worker_node,
                                                                enrollConfig.authdConnectTimeoutMs,
                                                                enrollConfig.authdResponseTimeoutMs,
                                                                enrollConfig.authdMaxQueueSize,
-                                                               enrollConfig.authdWorkerThreads);
+                                                               enrollConfig.authdWorkerThreads,
+                                                               resolvedHttpRequestTimeoutMs);
 
         registerAuthdQueueDiagnostics(m_authdClient);
 
@@ -1294,13 +1302,12 @@ private:
     }
 
     /**
-     * @brief Bring up the LOCAL admin socket (GET / + GET /metrics + GET /status + GET /tls) -- best
-     * effort.
+     * @brief Bring up the LOCAL admin socket (GET / + GET /metrics + GET /status) -- best effort.
      *
      * Sibling of startHttpServer(), called after it: this is the module's management plane
      * (shared_modules/uds_http_server over REMOTED_MODULE_ADMIN_SOCKET_PATH), reachable only
      * from the local host -- agents can never reach it, and the public HTTPS server must never
-     * grow these routes (it is agent-facing, not an admin plane). All four routes are Liveness
+     * grow these routes (it is agent-facing, not an admin plane). All three routes are Liveness
      * class: answered inline from resident state, exempt from the byte budget, so they respond
      * under any pressure.
      *

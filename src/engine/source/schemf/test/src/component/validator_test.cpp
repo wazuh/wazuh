@@ -615,3 +615,246 @@ TEST(ValidatorFieldMappingRules, UnknownFieldAllowedOnlyForUnderscoreRoot)
 }
 
 } // namespace fieldmappingruletest
+
+namespace objectsubtreetest
+{
+class ObjectSubtree : public ::testing::Test
+{
+protected:
+    std::shared_ptr<Schema> m_schema;
+
+    void SetUp() override
+    {
+        m_schema = std::make_shared<Schema>();
+        m_schema->addField("dns.question.name", Field(Field::Parameters {.type = ST::KEYWORD}));
+        m_schema->addField("dns.resolved_ip", Field(Field::Parameters {.type = ST::IP}));
+        m_schema->addField("dns.answers", Field(Field::Parameters {.type = ST::NESTED}));
+        m_schema->addField("dns.answers.ttl", Field(Field::Parameters {.type = ST::LONG}));
+        m_schema->addField("dns.answers.data", Field(Field::Parameters {.type = ST::KEYWORD}));
+        m_schema->addField("dns.header.flags.name", Field(Field::Parameters {.type = ST::KEYWORD}));
+        m_schema->addField("labels", Field(Field::Parameters {.type = ST::OBJECT}));
+        m_schema->addField("file.imports", Field(Field::Parameters {.type = ST::FLAT_OBJECT}));
+    }
+
+    ValueValidator runtimeValidator(const std::string& field, const VT& token = runtimeValidation()) const
+    {
+        auto res = m_schema->validate(DotPath(field), token);
+        EXPECT_FALSE(base::isError(res)) << base::getError(res).message;
+        return base::getResponse(res).getValidator();
+    }
+
+    /// What errorOf() returns for a value that passes, so that an empty error message is not taken for a pass
+    static constexpr const char* VALID = "<valid>";
+
+    static std::string errorOf(const ValueValidator& validator, const std::string& value)
+    {
+        auto res = validator(json::Json {value.c_str()});
+        return base::isError(res) ? res.value().message : std::string {VALID};
+    }
+
+    /// `depth` arrays, one inside the other, around `item`
+    static std::string nestedArrays(std::size_t depth, const std::string& item)
+    {
+        return std::string(depth, '[') + item + std::string(depth, ']');
+    }
+};
+
+TEST_F(ObjectSubtree, AcceptsDeclaredMembers)
+{
+    auto validator = runtimeValidator("dns");
+    ASSERT_NE(validator, nullptr);
+
+    EXPECT_EQ(errorOf(validator, R"({})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"question":{"name":"example.com"},"resolved_ip":"192.0.2.10"})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"resolved_ip":["192.0.2.10","2001:db8::1"]})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"answers":[{"ttl":60,"data":"a"},{"ttl":30}]})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"answers":{"ttl":60}})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"question":null,"resolved_ip":null})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"([{"question":{"name":"a"}},{"resolved_ip":"192.0.2.10"}])"), VALID);
+}
+
+TEST_F(ObjectSubtree, RejectsMembersNotInSchema)
+{
+    auto validator = runtimeValidator("dns");
+
+    EXPECT_EQ(errorOf(validator, R"({"question":{"name":"a"},"resolved_data":"192.0.2.10"})"),
+              "Field 'dns.resolved_data' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({"question":{"name":"a","bogus":1}})"),
+              "Field 'dns.question.bogus' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({"answers":[{"ttl":60},{"bogus":1}]})"),
+              "Field 'dns.answers.bogus' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"([{"question":{"name":"a"}},{"bogus":1}])"),
+              "Field 'dns.bogus' is not defined in WCS schema");
+}
+
+TEST_F(ObjectSubtree, RejectsMembersOfTheWrongType)
+{
+    auto validator = runtimeValidator("dns");
+
+    EXPECT_EQ(errorOf(validator, R"({"resolved_ip":"not-an-ip"})"),
+              "Field 'dns.resolved_ip' of type 'ip' is not valid: Invalid IP");
+    EXPECT_EQ(errorOf(validator, R"({"question":{"name":12345}})"),
+              "Field 'dns.question.name' of type 'keyword' is not valid: Value is not a string");
+    EXPECT_EQ(errorOf(validator, R"({"answers":[{"ttl":"abc"}]})"),
+              "Field 'dns.answers.ttl' of type 'long' is not valid: Value is not a long");
+    EXPECT_EQ(errorOf(validator, R"({"question":"example.com"})"),
+              "Field 'dns.question' of type 'object' is not valid: Value is not an object");
+    EXPECT_EQ(errorOf(validator, R"("example.com")"), "Value is not an object");
+}
+
+TEST_F(ObjectSubtree, MemberNamesWithDotsAreSchemaPaths)
+{
+    auto validator = runtimeValidator("dns");
+
+    EXPECT_EQ(errorOf(validator, R"({"question.name":"example.com"})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"question.name":1})"),
+              "Field 'dns.question.name' of type 'keyword' is not valid: Value is not a string");
+    EXPECT_EQ(errorOf(validator, R"({"question.bogus":"a"})"),
+              "Field 'dns.question.bogus' is not defined in WCS schema");
+}
+
+TEST_F(ObjectSubtree, ObjectsWithoutDeclaredMembersAcceptAnyMember)
+{
+    EXPECT_EQ(errorOf(runtimeValidator("labels"), R"({"any":"value","other":{"deep":1}})"), VALID);
+    EXPECT_EQ(errorOf(runtimeValidator("file.imports"), R"({"any":"value","other":{"deep":1}})"), VALID);
+    EXPECT_EQ(errorOf(runtimeValidator("labels"), R"("text")"), "Value is not an object");
+}
+
+TEST_F(ObjectSubtree, EveryTokenOfAnObjectValueChecksTheMembers)
+{
+    const char* unknownMember = R"({"resolved_data":"192.0.2.10"})";
+    const char* expected = "Field 'dns.resolved_data' is not defined in WCS schema";
+
+    // A reference to another object of the schema, or a helper that returns an object
+    EXPECT_EQ(errorOf(runtimeValidator("dns", STypeToken::create(ST::OBJECT)), unknownMember), expected);
+    EXPECT_EQ(errorOf(runtimeValidator("dns", JTypeToken::create(JT::Object)), unknownMember), expected);
+    EXPECT_EQ(errorOf(runtimeValidator("dns", elementValidationToken()), unknownMember), expected);
+
+    // Same schema type on a field that has no members to check keeps needing no runtime validation
+    auto openObject = m_schema->validate(DotPath("labels"), STypeToken::create(ST::OBJECT));
+    ASSERT_FALSE(base::isError(openObject));
+    EXPECT_FALSE(base::getResponse(openObject).needsRuntimeValidation());
+    auto leaf = m_schema->validate(DotPath("dns.resolved_ip"), STypeToken::create(ST::IP));
+    ASSERT_FALSE(base::isError(leaf));
+    EXPECT_FALSE(base::getResponse(leaf).needsRuntimeValidation());
+}
+
+TEST_F(ObjectSubtree, LiteralObjectIsCheckedWhenTheAssetIsBuilt)
+{
+    auto valid = m_schema->validate(DotPath("dns"), json::Json {R"({"question":{"name":"example.com"}})"});
+    EXPECT_FALSE(base::isError(valid));
+
+    auto unknown = m_schema->validate(DotPath("dns"), json::Json {R"({"resolved_data":"192.0.2.10"})"});
+    ASSERT_TRUE(base::isError(unknown));
+    EXPECT_NE(base::getError(unknown).message.find("Field 'dns.resolved_data' is not defined in WCS schema"),
+              std::string::npos);
+
+    auto wrongType = m_schema->validate(DotPath("dns"), json::Json {R"({"resolved_ip":"not-an-ip"})"});
+    ASSERT_TRUE(base::isError(wrongType));
+    EXPECT_NE(base::getError(wrongType).message.find("Field 'dns.resolved_ip' of type 'ip' is not valid: Invalid IP"),
+              std::string::npos);
+
+    // The items of a fixed array of objects are checked too
+    auto item = m_schema->validate(DotPath("dns.answers"), json::Json {R"([{"ttl":60},{"bogus":1}])"});
+    ASSERT_TRUE(base::isError(item));
+    EXPECT_NE(base::getError(item).message.find("Field 'dns.answers.bogus' is not defined in WCS schema"),
+              std::string::npos);
+    EXPECT_FALSE(base::isError(m_schema->validate(DotPath("dns.answers"), json::Json {R"([{"ttl":60}])"})));
+}
+
+TEST_F(ObjectSubtree, ItemOfAnArrayOfObjectsIsCheckedLikeTheField)
+{
+    auto validator = runtimeValidator("dns.answers.0");
+    ASSERT_NE(validator, nullptr);
+
+    EXPECT_EQ(errorOf(validator, R"({})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"ttl":60,"data":"a"})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"bogus":1})"), "Field 'dns.answers.0.bogus' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({"ttl":60,"bogus":1})"),
+              "Field 'dns.answers.0.bogus' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({"ttl":"abc"})"),
+              "Field 'dns.answers.0.ttl' of type 'long' is not valid: Value is not a long");
+    EXPECT_EQ(errorOf(validator, R"("text")"), "Value is not an object");
+
+    // Any index, and a literal object too
+    EXPECT_EQ(errorOf(runtimeValidator("dns.answers.12"), R"({"bogus":1})"),
+              "Field 'dns.answers.12.bogus' is not defined in WCS schema");
+    auto literal = m_schema->validate(DotPath("dns.answers.0"), json::Json {R"({"bogus":1})"});
+    ASSERT_TRUE(base::isError(literal));
+    EXPECT_NE(base::getError(literal).message.find("Field 'dns.answers.0.bogus' is not defined in WCS schema"),
+              std::string::npos);
+    EXPECT_FALSE(base::isError(m_schema->validate(DotPath("dns.answers.0"), json::Json {R"({"ttl":60})"})));
+
+    // An item of an object field without declared members takes any member, as the field does
+    EXPECT_EQ(errorOf(runtimeValidator("labels.0"), R"({"anything":1})"), VALID);
+}
+
+TEST_F(ObjectSubtree, EmptyAndNullValues)
+{
+    auto validator = runtimeValidator("dns");
+
+    EXPECT_EQ(errorOf(validator, R"(null)"), VALID);
+    EXPECT_EQ(errorOf(validator, R"([])"), VALID);
+    EXPECT_EQ(errorOf(validator, R"([{}, null])"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"answers":[]})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"question":{}})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"([1])"), "Value is not an object");
+    EXPECT_EQ(errorOf(validator, R"({"answers":[1]})"),
+              "Field 'dns.answers' of type 'nested' is not valid: Value is not an object");
+}
+
+TEST_F(ObjectSubtree, MembersBelowSeveralLevels)
+{
+    auto validator = runtimeValidator("dns");
+
+    EXPECT_EQ(errorOf(validator, R"({"header":{"flags":{"name":"a"}}})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"header.flags.name":"a"})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"header.flags":{"name":"a"}})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"header":{"flags.name":"a"}})"), VALID);
+    EXPECT_EQ(errorOf(validator, R"({"header":{"flags":{"name":1}}})"),
+              "Field 'dns.header.flags.name' of type 'keyword' is not valid: Value is not a string");
+    EXPECT_EQ(errorOf(validator, R"({"header":{"flags":{"bogus":1}}})"),
+              "Field 'dns.header.flags.bogus' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({"header.flags.bogus":1})"),
+              "Field 'dns.header.flags.bogus' is not defined in WCS schema");
+    // The same member twice: both are checked
+    EXPECT_EQ(errorOf(validator, R"({"resolved_ip":"192.0.2.10","resolved_ip":"not-an-ip"})"),
+              "Field 'dns.resolved_ip' of type 'ip' is not valid: Invalid IP");
+    EXPECT_EQ(errorOf(validator, R"({"resolved_ip":"not-an-ip","resolved_ip":"192.0.2.10"})"),
+              "Field 'dns.resolved_ip' of type 'ip' is not valid: Invalid IP");
+}
+
+TEST_F(ObjectSubtree, MemberNamesThatAreNotSchemaPaths)
+{
+    auto validator = runtimeValidator("dns");
+
+    EXPECT_EQ(errorOf(validator, R"({"":1})"), "Field 'dns.' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({"question":{"":1}})"), "Field 'dns.question.' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({".question":{}})"), "Field 'dns..question' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({"question.":{}})"), "Field 'dns.question.' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, R"({"question..name":"a"})"),
+              "Field 'dns.question..name' is not defined in WCS schema");
+
+    // A name is compared whole, a NUL character in it included
+    EXPECT_EQ(errorOf(validator, R"({"resolved_ip\u0000bogus":"192.0.2.10"})"),
+              std::string("Field 'dns.resolved_ip") + '\0' + "bogus' is not defined in WCS schema");
+}
+
+TEST_F(ObjectSubtree, ArraysInsideArraysAreWalkedUpToTheLimit)
+{
+    constexpr std::size_t LIMIT = 16;
+    auto validator = runtimeValidator("dns");
+
+    EXPECT_EQ(errorOf(validator, nestedArrays(LIMIT, R"({"resolved_ip":"192.0.2.10"})")), VALID);
+    EXPECT_EQ(errorOf(validator, nestedArrays(LIMIT, R"({"bogus":1})")),
+              "Field 'dns.bogus' is not defined in WCS schema");
+    EXPECT_EQ(errorOf(validator, nestedArrays(LIMIT + 1, R"({"resolved_ip":"192.0.2.10"})")),
+              "Arrays nested deeper than 16 levels");
+
+    // The limit is counted for each member on its own
+    EXPECT_EQ(errorOf(validator, nestedArrays(LIMIT, R"({"answers":)" + nestedArrays(LIMIT, R"({"ttl":1})") + "}")),
+              VALID);
+    EXPECT_EQ(errorOf(validator, R"({"answers":)" + nestedArrays(LIMIT + 1, R"({"ttl":1})") + "}"),
+              "Field 'dns.answers' of type 'nested' is not valid: Arrays nested deeper than 16 levels");
+}
+} // namespace objectsubtreetest

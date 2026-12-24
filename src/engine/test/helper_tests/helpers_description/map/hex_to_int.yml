@@ -8,6 +8,7 @@ metadata:
     Behavior:
     - The digits can be in either case and a `0x` prefix is optional: `0xBC763516` gives `3161863446`
       and `48656C` gives `4744556`.
+    - Leading whitespace and a sign before the digits are accepted: `-1A` gives `-26`.
     - The whole string must be consumed: trailing characters, whitespace included, fail.
 
     Build errors:

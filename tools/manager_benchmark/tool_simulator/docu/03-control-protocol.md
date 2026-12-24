@@ -66,8 +66,8 @@ mismatch is answered `403` and the value belongs to the environment. There is no
 the reply or in `Start` — see [05-flatbuffers-messages.md](05-flatbuffers-messages.md).
 
 The sender **MUST** send a version the manager accepts so that `startup` failures are never mistaken
-for load effects. It is `defaults.control.startup_version` in the scenario, `5.0.0` when absent (the
-manager's own version on this branch, `VERSION.json`).
+for load effects. It is `defaults.control.startup_version` in the scenario, `5.0.0` when absent (not higher
+than the manager's version in `VERSION.json`, so it is accepted).
 
 ### `notify` — the keepalive
 

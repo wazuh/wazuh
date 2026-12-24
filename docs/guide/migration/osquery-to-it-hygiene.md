@@ -95,10 +95,10 @@ the agent's `ossec.conf`:
 | Option | Default | Description |
 |---|---|---|
 | `run_daemon` | `yes` | Run `osqueryd` as a subprocess. Set to `no` to only monitor an existing results log. |
-| `bin_path` | (system PATH) | Full path to the folder containing the `osqueryd` executable. |
+| `bin_path` | (system `PATH`; on Windows `C:\Program Files\osquery\osqueryd`) | Full path to the folder containing the `osqueryd` executable. |
 | `log_path` | `/var/log/osquery/osqueryd.results.log` | Path to the results log written by OSquery. |
 | `config_path` | `/etc/osquery/osquery.conf` | Path to the OSquery configuration file. |
-| `add_labels` | `yes` | Add the agent labels as OSquery decorators. |
+| `add_labels` | `no` (the default `ossec.conf` set `yes`) | Add the agent labels as OSquery decorators. |
 | `pack` | — | Add a query pack. Repeatable. |
 
 Queries and packs were defined in `/etc/osquery/osquery.conf` using the standard

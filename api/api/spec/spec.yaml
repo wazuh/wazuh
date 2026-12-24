@@ -1284,7 +1284,8 @@ components:
     AgentInsertID:
       type: string
       minLength: 3
-      description: "Agent ID. Must be a positive integer of at most eight digits (no greater than 99999999), and other than 0, which is reserved for the manager"
+      maxLength: 32
+      description: "Agent ID. Must be a positive integer no greater than 9999999 (seven digits), and other than 0, which is reserved for the manager"
       format: agent_id
 
     NodeID:
@@ -1361,7 +1362,7 @@ components:
       type: object
       properties:
         group_id:
-          description: "Group name. It can contain any of the characters between a-z, A-Z, 0-9, '_', '-' and '.'. Names '.' and '..' are restricted."
+          description: "Group name. It can contain any of the characters between a-z, A-Z, 0-9, '_', '-' and '.'. Names '.', '..', 'all' and 'null' are restricted."
           type: string
           format: group_names
           maxLength: 128
@@ -2206,7 +2207,7 @@ components:
                     payload_mismatch:
                       type: integer
                       format: int64
-                      description: "The request body does not match what its authenticated header declares"
+                      description: "The request body has no valid H line for this endpoint: it does not start with 'H ', or its header line exceeds the size limit. Identity mismatches between the H line and the authenticated agent are rejected by the engine and are counted in the engine's agent.cache.rejected.identity metric, not here"
                     body_too_large:
                       type: integer
                       format: int64
@@ -3975,7 +3976,7 @@ components:
       in: query
       name: use_http
       description: "Use http protocol. Accepted only when the repository the manager is configured to use
-        (`task-manager.wpk_repository`) is already an `http://` URL, where it changes nothing; otherwise the
+        (`task-manager.wpk_repository`) already names its scheme (`http://` or `https://`), where it changes nothing; otherwise the
         agents are reported as failed (error 1829). The scheme is set by the manager configuration. By default
         the value is set to false"
       schema:
@@ -4011,7 +4012,9 @@ components:
       directly in the <code>var/upgrade/</code> directory of the installation (by default,
       <code>/var/wazuh-manager/var/upgrade/</code>), not in a subdirectory of it; a bare file name is looked up
       there, and a symbolic link that resolves outside that directory is refused. Any other path fails with
-      error 1824"
+      error 1824. The file name may contain only ASCII letters, digits, <code>.</code>, <code>_</code> and
+      <code>-</code>, must not start with a dot and has at most 255 characters: any other name is refused with
+      a 400 error, or with error 1824 when it is the name a symbolic link resolves to"
       required: True
       schema:
         type: string
@@ -4987,7 +4990,7 @@ paths:
       an ID that belongs to an existing agent is rejected with error 1708, and an ID whose previous
       owner still has documents pending deletion in the indexer is rejected with error 1763 - delete
       the agent and let its deletion complete before reusing its ID. An explicit ID outside
-      `[1, 99999999]` (at most eight digits), or `0`, fails the request validation (400)"
+      `[1, 9999999]` (at most seven digits), or `0`, fails the request validation (400)"
       operationId: api.controllers.agent_controller.insert_agent
       x-rbac-actions:
         - $ref: '#/x-rbac-catalog/actions/agent:create'
@@ -5650,11 +5653,12 @@ paths:
                       - error:
                           code: 1701
                           message: "Agent does not exist"
+                          remediation: "Please, use `GET /agents?select=id,name` to find all available agents"
                         id:
                           - '002'
                       - error:
                           code: 8005
-                          message: "Vulnerability scan queue is full, please retry later"
+                          message: "Vulnerability scan queue is full, please retry later: scan_queue_full"
                         id:
                           - '004'
                       - error:

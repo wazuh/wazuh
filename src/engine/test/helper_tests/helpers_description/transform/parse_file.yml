@@ -16,6 +16,9 @@ metadata:
       - `ext`: the lowercased text after the last `.` of the name, or an empty string.
       - `drive_letter`: only in backslash mode, the first character when it is an uppercase letter from `B`
         to `Y` (`A` and `Z` are not recognized, and the `:` is not checked).
+    - When the target is an `object` schema field, what the parser would write is validated against the field
+      first: a member the field does not declare, or a member value that is not valid for its type, fails the
+      operation and leaves the event unchanged.
 
     Build errors:
     - `input` is not a reference, or references a schema field that is not a string.
@@ -28,6 +31,7 @@ metadata:
   fails_when:
     - The input field does not exist or is not a string.
     - The input is empty.
+    - The target is an `object` schema field and the value to write does not fit it.
 
 helper_type: transform
 

@@ -1208,4 +1208,102 @@ TEST_F(BuildPolicyAdvancedTest, DecoderTemporaryVariableIsRemovedAtPipelineEnd)
     EXPECT_FALSE(event->exists("/_tmp/cleanup_only"));
 }
 
+TEST_F(BuildPolicyAdvancedTest, EscapedReferencesReadLiteralKeys)
+{
+    NamespaceId namespaceId("policy_escaped_references");
+
+    auto policy = dataType::Policy("test-policy-escaped-references",
+                                   true,
+                                   "550e8400-e29b-41d4-a716-446655440020",
+                                   {"550e8400-e29b-41d4-a716-446655440002"},
+                                   {},
+                                   {},
+                                   {},
+                                   "UNDEFINED",
+                                   "",
+                                   false,
+                                   false,
+                                   true);
+
+    auto integration =
+        dataType::Integration("550e8400-e29b-41d4-a716-446655440002",
+                              "integration-with-escaped-references",
+                              true,
+                              "security",
+                              std::nullopt,
+                              {},
+                              {"550e8400-e29b-41d4-a716-446655440020", "550e8400-e29b-41d4-a716-446655440021"},
+                              false);
+
+    auto rootDecoder = json::Json(R"({
+        "name": "decoder/root/0",
+        "enabled": true
+    })");
+
+    // Keys with characters of the helper syntax are written with escapes; "/" needs none
+    auto escapedDecoder = json::Json(R"json({
+        "name": "decoder/escaped/0",
+        "enabled": true,
+        "parents": ["decoder/root/0"],
+        "check": "$obj.Group\\(s\\) == 'admins'",
+        "normalize": [{"map": [
+            {"event.reason": "$obj.Group\\(s\\)"},
+            {"event.code": "$obj.nodes.0.name"},
+            {"event.action": "$obj.nodes\\[0\\].name"},
+            {"event.provider": "$obj.key/part"}
+        ]}]
+    })json");
+
+    EXPECT_CALL(*m_mocks->m_spStore, getNSReader(testing::_)).WillRepeatedly(testing::Return(m_mocks->m_spNSReader));
+    EXPECT_CALL(*m_mocks->m_spNSReader, getPolicy()).WillRepeatedly(testing::Return(policy));
+    EXPECT_CALL(*m_mocks->m_spNSReader, getNamespaceId()).WillRepeatedly(testing::ReturnRef(namespaceId));
+    EXPECT_CALL(*m_mocks->m_spNSReader, getIntegrationByUUID("550e8400-e29b-41d4-a716-446655440002"))
+        .WillRepeatedly(testing::Return(integration));
+    EXPECT_CALL(*m_mocks->m_spNSReader, resolveNameFromUUID("550e8400-e29b-41d4-a716-446655440020"))
+        .WillRepeatedly(testing::Return(std::make_tuple("decoder/root/0", ResourceType::DECODER)));
+    EXPECT_CALL(*m_mocks->m_spNSReader, resolveNameFromUUID("550e8400-e29b-41d4-a716-446655440021"))
+        .WillRepeatedly(testing::Return(std::make_tuple("decoder/escaped/0", ResourceType::DECODER)));
+    EXPECT_CALL(*m_mocks->m_spNSReader, getAssetByUUID(testing::_))
+        .WillRepeatedly(testing::Invoke(
+            [&](const std::string& uuid) -> json::Json
+            {
+                if (uuid == "550e8400-e29b-41d4-a716-446655440020")
+                    return rootDecoder;
+                if (uuid == "550e8400-e29b-41d4-a716-446655440021")
+                    return escapedDecoder;
+                return json::Json("{}");
+            }));
+    EXPECT_CALL(*m_mocks->m_spNSReader, assetExistsByUUID(testing::_)).WillRepeatedly(testing::Return(true));
+    EXPECT_CALL(*m_mocks->m_spNSReader, assetExistsByName(testing::_)).WillRepeatedly(testing::Return(true));
+    EXPECT_CALL(*m_mocks->m_spNSReader, getOutputsForSpace(testing::_))
+        .WillRepeatedly(testing::Return(std::vector<json::Json> {}));
+
+    // The decoder has no definitions: references are fields and check expressions are used as written
+    EXPECT_CALL(*m_mocks->m_spDefBuilder, build(testing::_)).WillRepeatedly(testing::Return(m_mocks->m_spDef));
+    EXPECT_CALL(*m_mocks->m_spDef, contains(testing::_)).WillRepeatedly(testing::Return(false));
+    EXPECT_CALL(*m_mocks->m_spDef, replace(testing::_))
+        .WillRepeatedly(testing::Invoke([](std::string_view input) { return std::string(input); }));
+
+    auto builtPolicy = m_builder->buildPolicy(namespaceId, true);
+    ASSERT_NE(builtPolicy, nullptr);
+
+    auto event = std::make_shared<json::Json>(R"json({"obj": {
+        "Group(s)": "admins",
+        "nodes": [{"name": "index"}],
+        "nodes[0]": {"name": "literal"},
+        "key/part": "slash"
+    }})json");
+    EXPECT_TRUE(evalExpression(builtPolicy->expression(), event));
+
+    for (const auto& [path, expected] : std::vector<std::pair<std::string, std::string>> {{"/event/reason", "admins"},
+                                                                                          {"/event/code", "index"},
+                                                                                          {"/event/action", "literal"},
+                                                                                          {"/event/provider", "slash"}})
+    {
+        std::string got;
+        ASSERT_EQ(json::RetGet::Success, event->getString(got, path)) << path;
+        EXPECT_EQ(got, expected) << path;
+    }
+}
+
 } // namespace builder

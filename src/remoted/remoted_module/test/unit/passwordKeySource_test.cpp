@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include "auth/passwordKeySource.hpp"
+#include "inotifyTestHelper.hpp"
 #include "jwt/testVectors.hpp"
 
 using namespace remoted::auth;
@@ -281,6 +282,25 @@ namespace
 
         writeFile("SomeOtherSecret456\n");
 
+        EXPECT_TRUE(waitFor(
+            [&]
+            {
+                const auto key = source.currentKey();
+                return key.has_value() && *key != *originalKey;
+            }));
+    }
+
+    TEST_F(PasswordKeySourceTest, WatcherRestsAfterARearm)
+    {
+        writeFile("MyEnrollmentSecret123\n");
+        // An interval longer than the test: only a working watch can pick up the rewrite.
+        PasswordKeySource source(m_path, /*refreshIntervalSeconds=*/60);
+        const auto originalKey = source.currentKey();
+        ASSERT_TRUE(originalKey.has_value());
+
+        ASSERT_NO_FATAL_FAILURE(remoted::test::expectSingleRearmAfterMoveSelf(m_path));
+
+        writeFile("SomeOtherSecret456\n");
         EXPECT_TRUE(waitFor(
             [&]
             {

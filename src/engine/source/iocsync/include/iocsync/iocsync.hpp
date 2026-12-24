@@ -102,6 +102,30 @@ private:
                                const std::unordered_map<std::string, std::string>& remoteTypeHashes,
                                const std::shared_ptr<ioc::kvdb::IKVDBManager>& kvdbiocPtr);
 
+    /**
+     * @brief Count a sync attempt of one IOC type that left it without fresh data.
+     *
+     * Does nothing while a shutdown is requested. When the count reaches the escalation threshold it logs the ERROR
+     * that names what IOC detection for the type uses meanwhile; the caller logs its usual WARNING otherwise.
+     *
+     * @param dbState State of the IOC type that failed
+     * @param kvdbiocPtr KVDB IOC manager, to tell whether a previous version is still served
+     * @param error Short reason of the failure, quoted in the ERROR
+     * @return true if the ERROR was logged (the caller skips its WARNING)
+     */
+    bool countTypeFailure(SyncedIOCDatabase& dbState,
+                          const std::shared_ptr<ioc::kvdb::IKVDBManager>& kvdbiocPtr,
+                          std::string_view error);
+
+    /**
+     * @brief Count a sync cycle that failed before reaching any IOC type, for every type.
+     *
+     * Logs one ERROR naming the types whose count reaches the escalation threshold, if any.
+     *
+     * @param error Short reason of the failure, quoted in the ERROR
+     */
+    void countCycleFailure(std::string_view error);
+
     void addIOCTypeToSync(std::string_view iocType);      ///< Add an IOC type to the sync list
     void removeIOCTypeFromSync(std::string_view iocType); ///< Remove an IOC type from the sync list
 
@@ -144,6 +168,17 @@ public:
      * @copydoc IIocSync::getIocStatus
      */
     std::vector<IocTypeStatus> getIocStatus() const override;
+
+    /**
+     * @brief Number of consecutive sync cycles that left an IOC type without fresh data.
+     *
+     * In memory only: it starts at 0 with the process and is not part of the status snapshot. It takes the
+     * sync lock, so it must not be called from the sync thread.
+     *
+     * @param type IOC type (e.g., url_domain)
+     * @return The count, or 0 if the type is not synchronized
+     */
+    std::size_t consecutiveFailures(std::string_view type) const;
 };
 
 } // namespace ioc::sync

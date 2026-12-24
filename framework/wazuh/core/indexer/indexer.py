@@ -221,55 +221,36 @@ class Indexer:
 
     Parameters
     ----------
-    hosts : List[str]
-        List of hostnames or IP addresses of the Wazuh Indexer nodes.
-    ports : List[int]
-        List of ports corresponding to the hosts.
+    hosts : List[dict]
+        opensearch-py nodes of the Wazuh Indexer: "host" and "port", plus "use_ssl"
+        (True when absent) and "url_prefix" for each node that needs them.
     user : str, optional
         Username for authentication. Defaults to an empty string.
     password : str, optional
         Password for authentication. Defaults to an empty string.
-    use_ssl : bool, optional
-        Whether to use SSL for the connection. Defaults to True.
     ssl_context : ssl.SSLContext, optional
-        Pre-configured SSL context with certificates. Required when use_ssl is True.
+        Pre-configured SSL context with certificates. Required when a node uses SSL.
         The SSL context should already have verification settings configured.
 
     Attributes
     ----------
-    hosts : List[str]
-        The list of configured hosts.
-    ports : List[int]
-        The list of configured ports.
+    hosts : List[dict]
+        The list of configured nodes.
     states : StatesIndex
         Component to manage index versioning.
     metrics : MetricsIndex
         Component to handle metrics snapshot bulk indexing.
-
-    Raises
-    ------
-    WazuhIndexerError
-        If the number of hosts does not match the number of ports.
     """
     def __init__(
         self,
-        hosts: List[str],
-        ports: List[int],
+        hosts: List[dict],
         user: str = "",
         password: str = "", # nosec B107
-        use_ssl: bool = True,
         ssl_context: Optional[ssl.SSLContext] = None,
     ) -> None:
-        if len(hosts) != len(ports):
-            raise WazuhIndexerError(
-                2001, None, "Hosts and ports lists must have the same length"
-            )
-
         self.hosts = hosts
         self.user = user
         self.password = password
-        self.ports = ports
-        self.use_ssl = use_ssl
         self.ssl_context = ssl_context
 
         self._client = self._get_opensearch_client()
@@ -290,13 +271,13 @@ class Indexer:
         WazuhIndexerError
             If credentials ('user' and 'password') are missing.
         WazuhIndexerError
-            If SSL is enabled but SSL context is missing.
+            If a node uses SSL but SSL context is missing.
         """
-        nodes = [{"host": h, "port": p} for h, p in zip(self.hosts, self.ports)]
         parameters = {
-            "hosts": nodes,
+            "hosts": self.hosts,
             "http_compress": True,
-            "use_ssl": self.use_ssl,
+            # Default for every node; a node's own "use_ssl" overrides it.
+            "use_ssl": True,
             "timeout": 30,
         }
 
@@ -307,7 +288,7 @@ class Indexer:
                 2201, None, "'user' and 'password' are required"
             )
 
-        if self.use_ssl:
+        if any(node.get("use_ssl", True) for node in self.hosts):
             # Use cached SSL context (verification settings are already configured in the context)
             if self.ssl_context:
                 parameters["ssl_context"] = self.ssl_context
@@ -430,7 +411,7 @@ async def create_indexer(retries: int = MAX_RETRIES, backoff: int = BACKOFF_TIME
         Base wait time in seconds for exponential backoff, by default 60.
     **kwargs : dict
         Arguments passed directly to the `Indexer` constructor
-        (hosts, ports, user, password, etc.).
+        (hosts, user, password, etc.).
 
     Returns
     -------
@@ -571,8 +552,7 @@ async def get_indexer_client() -> AsyncIterator[Indexer]:
 
     try:
         parsed_urls = [urlparse(h) for h in hosts_raw]
-        list_of_hosts = []
-        list_of_ports = []
+        nodes = []
         schemes = set()
 
         for i, p in enumerate(parsed_urls):
@@ -581,37 +561,38 @@ async def get_indexer_client() -> AsyncIterator[Indexer]:
                     code=2200,
                     extra_message=f"Invalid host URL at position {i}: {hosts_raw[i]}",
                 )
-            list_of_hosts.append(p.hostname)
-            list_of_ports.append(p.port)
-            schemes.add(p.scheme.lower())
+            scheme = p.scheme.lower()
+            # Without a port, the scheme's own port, as curl uses for the C++ indexer connector;
+            # opensearch-py would otherwise default a node to 9200.
+            node = {
+                "host": p.hostname,
+                "port": p.port if p.port is not None else (443 if scheme == "https" else 80),
+                "use_ssl": scheme == "https",
+            }
+            # A bare "/" is no prefix: opensearch-py would keep it and request "//<path>".
+            if p.path.strip("/"):
+                node["url_prefix"] = p.path
+            nodes.append(node)
+            schemes.add(scheme)
     except Exception as e:
         raise IndexerConfigurationError(code=2200, extra_message=f"Failed to parse host URLs: {e}")
 
-    # The scheme of the configured hosts decides TLS, as it does for the C++ indexer connector.
-    # The client has a single TLS setting for every node, so the hosts must agree on it.
+    # The scheme of each host decides TLS for that host, as it does for the C++ indexer connector.
     if schemes - {"http", "https"}:
         raise IndexerConfigurationError(
             code=2200,
             extra_message=f"Unsupported indexer host scheme: {', '.join(sorted(schemes - {'http', 'https'}))}",
         )
-    if len(schemes) > 1:
-        raise IndexerConfigurationError(
-            code=2200,
-            extra_message="indexer.hosts mixes http:// and https:// URLs; every host must use the same scheme",
-        )
-    use_ssl = schemes == {"https"}
 
-    # Plain HTTP: indexer.ssl does not apply, so it is neither validated nor loaded.
-    ssl_context = _build_ssl_context(ssl_config) if use_ssl else None
+    # No https:// host: indexer.ssl does not apply, so it is neither validated nor loaded.
+    ssl_context = _build_ssl_context(ssl_config) if "https" in schemes else None
 
     # Create indexer client with cached SSL context
     try:
         client = await create_indexer(
-            hosts=list_of_hosts,
-            ports=list_of_ports,
+            hosts=nodes,
             user=indexer_user,
             password=indexer_pass,
-            use_ssl=use_ssl,
             ssl_context=ssl_context,
         )
     except IndexerUnavailableError:

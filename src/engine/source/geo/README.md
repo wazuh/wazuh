@@ -19,7 +19,7 @@ The **geo** module provides GeoIP enrichment capabilities for the Wazuh engine u
               │              Manager (IManager)                           │
               │                                                           │
               │  remoteUpsert(manifestUrl, cityPath, asnPath)             │
-              │       ◄── scheduler "geo-sync-task" (default 360 s)       │
+              │       ◄── scheduler "geo-sync-task" (default 86400 s)     │
               │                                                           │
               │  ┌─────────────────────────────────────────────────┐      │
               │  │  m_dbs: map<name, shared_ptr<DbHandle>>        │      │

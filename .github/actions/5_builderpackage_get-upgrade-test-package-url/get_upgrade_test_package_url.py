@@ -68,6 +68,8 @@ def get_release_package_url(component: str, os: str, system: str,
                 f"{release_architecture}.{system}"
             )
         case "agent":
+            # 5.x packages are published under production/ and their names carry no -1 revision.
+            repository = f"https://packages.wazuh.com/production/{wazuh_major}.x"
             match os:
                 case "linux":
                     architecture = architecture or "amd64"
@@ -77,20 +79,20 @@ def get_release_package_url(component: str, os: str, system: str,
                     release_architecture = _get_release_architecture(system,
                                                              architecture)
                     url = (
-                        f"https://packages.wazuh.com/{wazuh_major}.x/{system_url}"
-                        f"/wazuh-{component}{version_separator}{wazuh_version}-1"
+                        f"{repository}/{system_url}"
+                        f"/wazuh-{component}{version_separator}{wazuh_version}"
                         f"{architecture_separator}{release_architecture}.{system}"
                     )
                 case "windows":
                     url = (
-                        f"https://packages.wazuh.com/{wazuh_major}.x/windows/"
-                        f"wazuh-{component}-{wazuh_version}-1.msi"
+                        f"{repository}/windows/"
+                        f"wazuh-{component}-{wazuh_version}.msi"
                     )
                 case "macos":
                     architecture = "arm64" if architecture == "arm64" else "intel64"
                     url = (
-                        f"https://packages.wazuh.com/{wazuh_major}.x/macos/"
-                        f"wazuh-{component}-{wazuh_version}-1.{architecture}.pkg"
+                        f"{repository}/macos/"
+                        f"wazuh-{component}-{wazuh_version}.{architecture}.pkg"
                     )
         case _:
             return None

@@ -242,7 +242,6 @@ void *bridge_reenroll_thread(void *arg)
         return NULL;
     }
 
-    minfo("https_client: re-enrollment succeeded; reloading the signing identity.");
     /* #38465: /enroll can hand back a different numeric id along with the new
      * key (the manager is expected to preserve it for an already-known
      * identity, but the module must not assume that -- signing with a stale
@@ -259,7 +258,9 @@ void *bridge_reenroll_thread(void *arg)
         bridge_copy_agent_identity(reloaded_id, sizeof(reloaded_id), reloaded_key, sizeof(reloaded_key));
     const bool identity_ok = identity_copied && hc_set_agent_identity(handle, reloaded_id, reloaded_key);
 
-    if (!identity_ok) {
+    if (identity_ok) {
+        minfo("https_client: re-enrollment succeeded; the agent now uses its new key.");
+    } else {
         merror("https_client: re-enrolled, but the new identity failed validation; traffic stays paused.");
     }
 
@@ -439,6 +440,233 @@ static void bridge_apply_agent_groups(const cJSON *root)
     }
 }
 
+/* Every reload or restart this bridge asks for goes through these, so the
+ * startup gate knows the daemons are being restarted and holds /control tasks
+ * until they are back (startup_gate_tasks_ready()). */
+static bool bridge_reload_agent(void)
+{
+    startup_gate_note_reload_dispatched();
+
+    if (!reloadAgent()) {
+        startup_gate_note_reload_not_dispatched();
+        return false;
+    }
+
+    return true;
+}
+
+static bool bridge_restart_agent(void)
+{
+    startup_gate_note_reload_dispatched();
+
+    if (!restartAgent()) {
+        startup_gate_note_reload_not_dispatched();
+        return false;
+    }
+
+    return true;
+}
+
+/* Task work that outlives its callback: the worker threads behind
+ * agent_restart/agent_reload and remote_upgrade. The module asks about it on
+ * its control thread (bridge_config_apply_blocker(), bridge_task_readiness())
+ * before applying a new shared configuration or dispatching more tasks, since
+ * the reload that configuration drives would restart the daemons that work is
+ * talking to. A mutex rather than C11 atomics, for the same mingw reason as
+ * g_https_client_stopping.
+ *
+ * Not static, like g_https_client_stopping: the unit tests run the worker
+ * threads directly (or never, where thread creation is mocked) and reset these
+ * between cases; they run single-threaded, so they assign them without the
+ * lock. */
+static pthread_mutex_t g_bridge_task_work_lock = PTHREAD_MUTEX_INITIALIZER;
+int g_bridge_control_tasks_running = 0;
+int g_bridge_upgrades_running = 0;
+time_t g_bridge_upgrade_handed_off_at = 0;
+
+/* An upgrade module that accepted the WPK starts the installer through a
+ * launcher that sleeps a few seconds first, and the installer only then
+ * writes its lock file. The upgrade counts as in progress for this long after
+ * the hand-off, to cover that gap. */
+#define BRIDGE_UPGRADE_HANDOFF_GRACE 30
+
+/* A lock file older than this is taken as left behind by an installer that
+ * died without removing it, not as an upgrade still running. */
+#define BRIDGE_UPGRADE_LOCK_MAX_AGE 3600
+
+static void bridge_task_work_begin(bool upgrade)
+{
+    w_mutex_lock(&g_bridge_task_work_lock);
+
+    if (upgrade) {
+        g_bridge_upgrades_running++;
+    } else {
+        g_bridge_control_tasks_running++;
+    }
+
+    w_mutex_unlock(&g_bridge_task_work_lock);
+}
+
+/* handed_off: the upgrade module accepted the upgrade, so its installer is
+ * about to run. The counters never go below zero: the unit tests run the
+ * worker threads directly, without the begin call the dispatch makes. */
+static void bridge_task_work_end(bool upgrade, bool handed_off)
+{
+    w_mutex_lock(&g_bridge_task_work_lock);
+
+    if (upgrade) {
+        if (g_bridge_upgrades_running > 0) {
+            g_bridge_upgrades_running--;
+        }
+
+        if (handed_off) {
+            g_bridge_upgrade_handed_off_at = w_get_monotonic_time();
+        }
+    } else if (g_bridge_control_tasks_running > 0) {
+        g_bridge_control_tasks_running--;
+    }
+
+    w_mutex_unlock(&g_bridge_task_work_lock);
+}
+
+/* Whether an upgrade installer (pkg_installer.sh, do_upgrade.ps1) holds its
+ * lock file. On Linux/macOS the file holds the installer's PID, and a PID that
+ * no longer exists means the installer died without removing it. The
+ * installer runs as root, so EPERM from kill() still means it is alive.
+ * do_upgrade.ps1 writes no PID; a lock file older than the last boot was left
+ * by an installer the reboot ended. The age is taken from the wall clock,
+ * since that is what stamped the file: one in the future (the clock was set
+ * back since) cannot be aged at all and is not trusted either. */
+static bool bridge_upgrade_lock_held(void)
+{
+    struct stat lock_stat;
+
+    if (w_stat(WM_AGENT_UPGRADE_LOCK_FILE, &lock_stat) != 0) {
+        return false;
+    }
+
+    const time_t now = time(NULL);
+    const time_t age = now - lock_stat.st_mtime;
+
+    if (age < 0 || age >= BRIDGE_UPGRADE_LOCK_MAX_AGE) {
+        return false;
+    }
+
+#ifndef WIN32
+    FILE *lock_file = wfopen(WM_AGENT_UPGRADE_LOCK_FILE, "r");
+    long pid = 0;
+
+    if (!lock_file) {
+        return false;
+    }
+
+    if (fscanf(lock_file, "%ld", &pid) != 1) {
+        pid = 0;
+    }
+
+    fclose(lock_file);
+
+    if (pid <= 0) {
+        return false;
+    }
+
+    return kill((pid_t)pid, 0) == 0 || errno == EPERM;
+#else
+    /* The machine has been up for w_get_monotonic_time() seconds. */
+    return lock_stat.st_mtime >= now - w_get_monotonic_time();
+#endif
+}
+
+/* An upgrade is in progress from its WPK hand-off to the upgrade module until
+ * its installer finishes. A restart or a reload in that window could leave the
+ * agent half upgraded, so neither a new shared configuration nor an
+ * agent_restart/agent_reload/remote_upgrade task is applied meanwhile. */
+static bool bridge_upgrade_in_progress(void)
+{
+    w_mutex_lock(&g_bridge_task_work_lock);
+    const bool running = g_bridge_upgrades_running > 0;
+    const time_t handed_off_at = g_bridge_upgrade_handed_off_at;
+    w_mutex_unlock(&g_bridge_task_work_lock);
+
+    if (running) {
+        return true;
+    }
+
+    if (handed_off_at != 0 && w_get_monotonic_time() - handed_off_at < BRIDGE_UPGRADE_HANDOFF_GRACE) {
+        return true;
+    }
+
+    return bridge_upgrade_lock_held();
+}
+
+/* hc_task_readiness_fn: called on the module's control thread before each
+ * pending /control task is recorded and dispatched. */
+static int bridge_task_readiness(const char *task_type, void *user_data)
+{
+    (void)user_data;
+
+    if (!startup_gate_tasks_ready()) {
+        return 0;
+    }
+
+    if (task_type && strcmp(task_type, "active_response") == 0) {
+#ifndef WIN32
+        /* agentd connects to the execd queue on its own loop after start and
+         * after every reload, and until its first attempt the descriptor is
+         * still the 0 it was initialized to: an active response sent then
+         * would go nowhere. Once agentd has tried, the answer is final for
+         * this task -- -1 means execd has no queue (active response disabled
+         * there, or execd not running) and the dispatch reports it at once
+         * rather than holding the task, and any configuration behind it,
+         * for https_config_defer_max. */
+        return agt->execdq != 0 ? 1 : 0;
+#else
+        return 1;
+#endif
+    }
+
+    return bridge_upgrade_in_progress() ? 0 : 1;
+}
+
+/* hc_config_apply_blocker_fn: called on the module's control thread before a
+ * new shared configuration is downloaded and applied. While the startup gate
+ * is closed the daemons are waiting for that very configuration, and no task
+ * has been dispatched to them yet: nothing running can be disturbed. That
+ * includes an agent started by an upgrade installer that still holds its lock
+ * file -- it only waits for the agent to connect before it reports. */
+static int bridge_config_apply_blocker(void *user_data)
+{
+    (void)user_data;
+
+    if (!startup_gate_is_ready()) {
+        return HC_CONFIG_APPLY_FREE;
+    }
+
+    if (bridge_upgrade_in_progress()) {
+        return HC_CONFIG_APPLY_BLOCKED_BY_UPGRADE;
+    }
+
+    w_mutex_lock(&g_bridge_task_work_lock);
+    const bool running = g_bridge_control_tasks_running > 0;
+    w_mutex_unlock(&g_bridge_task_work_lock);
+
+    /* The worker of an agent_reload ends as soon as the reload is sent, while
+     * the daemons are still restarting; so does the one a previous
+     * configuration started. */
+    if (running || startup_gate_reload_in_progress()) {
+        return HC_CONFIG_APPLY_BLOCKED_BY_TASKS;
+    }
+
+    return HC_CONFIG_APPLY_FREE;
+}
+
+/* hc_release_gate_for_tasks_fn: see startup_gate_release_for_tasks(). */
+static int bridge_release_gate_for_tasks(const char *config_hash, void *user_data)
+{
+    (void)user_data;
+    return startup_gate_release_for_tasks(config_hash) ? 1 : 0;
+}
+
 /* Received-work callbacks: real routing for the four /control
  * task_types (active_response/agent_restart/agent_reload/remote_upgrade),
  * durable dedup via agent-info (task_registry_client.c), and the
@@ -474,7 +702,7 @@ static void bridge_on_startup_result(bool accepted, const char *metadata_json, v
         if (previous_limits.limits_received && module_limits_changed(&previous_limits, &agent_module_limits)) {
             if (agt->flags.auto_restart) {
                 minfo("Agent is reloading due to module limits changes.");
-                reloadAgent();
+                bridge_reload_agent();
             } else {
                 mdebug1("Module limits have been updated.");
             }
@@ -542,16 +770,20 @@ static agent_status_t bridge_map_agent_status(int hc_state)
 }
 
 /* Synchronous ITaskIdStore backing: fires on the CONTROL thread
- * (collectFreshTasks, controlStream.cpp), once per fresh task_id, BEFORE
- * batch planning/dispatch. The round trip to agent-info (task_registry_
+ * (drainPendingTasks, controlStream.cpp), once per task_id about to be
+ * dispatched, BEFORE batch planning/dispatch. The round trip to agent-info (task_registry_
  * client.c: a local socket hop to wazuh-modulesd on Linux/macOS, in-process
  * on Windows) is bounded (a few seconds at most) and judged an acceptable,
  * brief delay to the next Notify -- unlike task EXECUTION, which always
  * happens off this thread (inline for the fast AR-forward case, or a
  * dedicated worker thread for restart/reload/remote_upgrade, all below).
- * Fails closed both for a genuine duplicate and a registry error (do not
- * dispatch either way), but counts them separately -- a real registry failure
- * must never be miscounted as a duplicate. */
+ * Neither a duplicate nor a registry error is dispatched. A duplicate is
+ * dropped and counted as one; on an error the module keeps the task and asks
+ * again later, so it is not counted at all here -- it is counted as failed
+ * only if the module finally gives up on it (bridge_on_task_failed()).
+ * One error is not what it seems: an answer that arrives after the receive
+ * timeout may still have recorded the id, and asking again then finds it
+ * already seen, so the task is dropped and counted as a duplicate. */
 static int bridge_check_and_record_task(const char *task_id, void *user_data)
 {
     (void)user_data;
@@ -568,8 +800,7 @@ static int bridge_check_and_record_task(const char *task_id, void *user_data)
         return 0;
     case TASK_REGISTRY_RESULT_ERROR:
     default:
-        w_agentd_state_update(INCREMENT_TASK_FAILED, NULL);
-        return 0;
+        return -1;
     }
 }
 
@@ -666,10 +897,22 @@ static void bridge_dispatch_active_response(const char *task_id, const char *pay
     }
 #endif
 
-    if (agt->execdq >= 0) {
+#ifndef WIN32
+    /* 0 is the descriptor agentd starts with, before it ever connects
+     * (agentd.c tests the same way). */
+    const bool queue_available = agt->execdq > 0;
+#else
+    const bool queue_available = agt->execdq >= 0;
+#endif
+
+    if (!queue_available) {
+        mwarn("https_client: active_response task %s dropped: the active response queue is not "
+              "available (active response disabled, or wazuh-execd not running).", task_id);
+    } else {
 #ifndef WIN32
         if (OS_SendUnix(agt->execdq, msg_str, 0) < 0) {
-            mdebug1("https_client: active_response task %s: error communicating with execd.", task_id);
+            mwarn("https_client: active_response task %s dropped: error communicating with wazuh-execd.",
+                  task_id);
         } else {
             sent = true;
         }
@@ -677,8 +920,6 @@ static void bridge_dispatch_active_response(const char *task_id, const char *pay
         queue_push_ex(winexec_queue, strdup(msg_str));
         sent = true;
 #endif
-    } else {
-        mdebug1("https_client: active_response task %s dropped: execd queue not available.", task_id);
     }
 
     os_free(msg_str);
@@ -704,7 +945,7 @@ void *bridge_control_task_thread(void *arg)
 {
     struct bridge_control_task_ctx *ctx = (struct bridge_control_task_ctx *)arg;
     const char *type_name = ctx->restart ? "agent_restart" : "agent_reload";
-    bool ok = ctx->restart ? restartAgent() : reloadAgent();
+    bool ok = ctx->restart ? bridge_restart_agent() : bridge_reload_agent();
 
     if (ok) {
         minfo("https_client: task %s (%s) dispatched.", ctx->task_id, type_name);
@@ -716,6 +957,7 @@ void *bridge_control_task_thread(void *arg)
 
     os_free(ctx->task_id);
     os_free(ctx);
+    bridge_task_work_end(false, false);
     return NULL;
 }
 
@@ -733,6 +975,8 @@ static void bridge_dispatch_control_task(const char *task_id, bool restart)
     os_malloc(sizeof(*ctx), ctx);
     os_strdup(task_id ? task_id : "", ctx->task_id);
     ctx->restart = restart;
+
+    bridge_task_work_begin(false);
 
 #ifdef WIN32
     w_create_thread(NULL, 0, bridge_control_task_thread_win, ctx, 0, NULL);
@@ -958,6 +1202,7 @@ done:
     os_free(ctx->wpk_file);
     os_free(ctx->installer);
     os_free(ctx);
+    bridge_task_work_end(true, ok);
     return NULL;
 }
 
@@ -1075,6 +1320,8 @@ static void bridge_on_remote_upgrade_ready(const char *task_id, const char *wpk_
     os_strdup(task_id, ctx->task_id);
     os_strdup(wpk_file, ctx->wpk_file);
     os_strdup(installer, ctx->installer);
+
+    bridge_task_work_begin(true);
 
 #ifdef WIN32
     w_create_thread(NULL, 0, bridge_upgrade_thread_win, ctx, 0, NULL);
@@ -1534,7 +1781,7 @@ static void bridge_on_config_downloaded(const char *config_hash, const char *fil
      * and could report the still-running old configuration under a falsely fresh timestamp. The
      * real "new config is live" signal is agentd.c's needs_config_reload (set from the SIGUSR1
      * wazuh-control sends once reloaded), so that's where the forced report belongs instead. */
-    if (!reloadAgent()) {
+    if (!bridge_reload_agent()) {
         mdebug1("Could not dispatch the reload chain; releasing "
                 "the startup gate directly instead (no restart will arrive to do it).");
         startup_gate_release_from_https_apply();
@@ -1777,20 +2024,92 @@ static bool bridge_create_and_start(const hc_config_t *config, const hc_callback
     return true;
 }
 
-static void bridge_on_producer_pause(bool paused, const char *reason, void *user_data)
+/* The pause line for each cause: only HC_PAUSE_UNREACHABLE means the manager
+ * did not answer, so the answered refusals must not be logged as "unreachable". */
+static const char *bridge_pause_message(hc_pause_cause_t cause)
+{
+    switch (cause) {
+    case HC_PAUSE_CREDENTIAL_REJECTED:
+        return SERVER_CRED_REJECTED;
+    case HC_PAUSE_VERSION_REJECTED:
+        return SERVER_VERSION_REJECTED;
+    case HC_PAUSE_FORBIDDEN:
+        return SERVER_FORBIDDEN;
+    case HC_PAUSE_UNREACHABLE:
+    case HC_PAUSE_NONE:
+    default:
+        return SERVER_UNAV;
+    }
+}
+
+/* The cause of the pause being lifted, for the release line: the manager answered all along in
+ * every pause but an unreachable one, so "reachable again" would be wrong there. Written and read
+ * only on the module's dispatcher thread, which runs these callbacks one at a time. */
+static hc_pause_cause_t g_bridge_pause_cause = HC_PAUSE_NONE;
+
+/* An hour between two WARNINGs for the same cause within one pause. */
+#define BRIDGE_PAUSE_REMINDER_SECONDS 3600
+
+/* When each cause of the current pause was last logged as a WARNING. One slot per cause, so two
+ * that alternate (managers in different states behind a load balancer) are each logged once an hour
+ * rather than every time the other one comes back. Same thread as g_bridge_pause_cause; cleared with
+ * it, so a new pause is always reported at once. */
+static struct {
+    bool logged;
+    time_t at;
+} g_bridge_pause_note[HC_PAUSE_FORBIDDEN + 1];
+
+static void bridge_pause_reset(void)
+{
+    g_bridge_pause_cause = HC_PAUSE_NONE;
+    memset(g_bridge_pause_note, 0, sizeof(g_bridge_pause_note));
+}
+
+/* Whether this cause is due a WARNING now, taking its slot if so. */
+static bool bridge_pause_is_due(hc_pause_cause_t cause)
+{
+    if ((int)cause <= HC_PAUSE_NONE || (int)cause > HC_PAUSE_FORBIDDEN) {
+        return true;
+    }
+
+    const time_t now = time(NULL);
+
+    /* A clock that went back counts as an hour gone by rather than holding the reminder off. */
+    if (g_bridge_pause_note[cause].logged && now >= g_bridge_pause_note[cause].at &&
+        now - g_bridge_pause_note[cause].at < BRIDGE_PAUSE_REMINDER_SECONDS) {
+        return false;
+    }
+
+    g_bridge_pause_note[cause].logged = true;
+    g_bridge_pause_note[cause].at = now;
+    return true;
+}
+
+static void bridge_on_producer_pause(bool paused, hc_pause_cause_t cause, const char *reason, void *user_data)
 {
     (void)user_data;
 
     if (paused) {
-        if (reason && *reason) {
-            mwarn(SERVER_UNAV " Reason: %s", reason);
+        const char *message = bridge_pause_message(cause);
+
+        g_bridge_pause_cause = cause;
+
+        const bool has_reason = reason && *reason;
+
+        if (bridge_pause_is_due(cause)) {
+            mwarn("%s%s%s", message, has_reason ? " Reason: " : "", has_reason ? reason : "");
         } else {
-            mwarn(SERVER_UNAV);
+            mdebug1("%s%s%s", message, has_reason ? " Reason: " : "", has_reason ? reason : "");
         }
         os_setwait();
         w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_NACTIVE);
     } else {
-        minfo(SERVER_UP);
+        const bool answered = g_bridge_pause_cause == HC_PAUSE_CREDENTIAL_REJECTED ||
+                              g_bridge_pause_cause == HC_PAUSE_VERSION_REJECTED ||
+                              g_bridge_pause_cause == HC_PAUSE_FORBIDDEN;
+
+        bridge_pause_reset();
+        minfo("%s", answered ? SERVER_ACCEPTED : SERVER_UP);
         os_delwait();
         w_agentd_state_update(UPDATE_STATUS, (void *) GA_STATUS_ACTIVE);
     }
@@ -2247,6 +2566,14 @@ static bool bridge_build_config(hc_config_t *config)
     config->producer_pause_threshold =
         (uint32_t)getDefine_Int_default("agent", "https_producer_pause_threshold", 1, 1000, 2);
 
+    /* How long /control tasks wait for the agent to be ready for them, and how
+     * long a new shared configuration waits for them before it is applied
+     * anyway. The default covers a remote_upgrade's WPK download at its worst
+     * (download attempts x stateful timeout, plus backoff) and the upgrade
+     * module's own reply. */
+    config->config_defer_max_s =
+        (uint32_t)getDefine_Int_default("agent", "https_config_defer_max", 60, 3600, 300);
+
     /* Occupancy ladder: the same internal options the legacy client buffer
      * read, so tuned thresholds keep working. */
     g_buffer_warn_level = getDefine_Int("agent", "warn_level", 1, 100);
@@ -2397,6 +2724,9 @@ bool w_https_client_start(void)
     callbacks.on_reenroll_required = bridge_on_reenroll_required;
     callbacks.on_task = bridge_on_task;
     callbacks.check_and_record_task = bridge_check_and_record_task;
+    callbacks.task_readiness = bridge_task_readiness;
+    callbacks.config_apply_blocker = bridge_config_apply_blocker;
+    callbacks.release_gate_for_tasks = bridge_release_gate_for_tasks;
     callbacks.vd_offset_observe = bridge_vd_offset_observe;
     callbacks.vd_offset_clear_pending = bridge_vd_offset_clear_pending;
     callbacks.on_remote_upgrade_ready = bridge_on_remote_upgrade_ready;
@@ -2470,6 +2800,9 @@ void w_https_client_stop(void)
         hc_destroy(g_https_client); /* Implies stop + join. */
         g_https_client = NULL;
     }
+
+    /* After the join: no callback is left to race. A client started again starts unpaused. */
+    bridge_pause_reset();
 }
 
 void w_https_client_notify_config_reload_completed(void)
