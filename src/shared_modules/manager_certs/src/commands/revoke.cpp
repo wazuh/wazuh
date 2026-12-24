@@ -451,19 +451,15 @@ namespace manager_certs
                 return cannotBuild("cannot sort its entries");
             }
 
-            // SHA-256, unless the key leaves no choice: Ed25519/Ed448 sign the message itself and
-            // refuse a digest, and a restricted key (RSA-PSS bound to one hash) signs with its own.
-            const int keyType = EVP_PKEY_get_base_id(key.get());
+            // SHA-256, unless the key leaves no choice (2 is "mandatory"): a key that signs the
+            // message itself (Ed25519, Ed448, ML-DSA) names "UNDEF", which is no digest at all, and
+            // a restricted key (RSA-PSS bound to one hash) names its own. By name, not by NID:
+            // the NID form reports a mandatory "no digest" as a failure.
             const EVP_MD* digest = EVP_sha256();
-            int mandatoryNid = NID_undef;
-            if (keyType == EVP_PKEY_ED25519 || keyType == EVP_PKEY_ED448)
+            char mandatory[80] = "";
+            if (EVP_PKEY_get_default_digest_name(key.get(), mandatory, sizeof(mandatory)) == 2)
             {
-                digest = nullptr;
-            }
-            else if (EVP_PKEY_get_default_digest_nid(key.get(), &mandatoryNid) == 2)
-            {
-                // A mandatory "no digest" is any other key that signs the message itself.
-                digest = mandatoryNid == NID_undef ? nullptr : EVP_get_digestbynid(mandatoryNid);
+                digest = EVP_get_digestbyname(mandatory);
             }
             const int signedBytes = X509_CRL_sign(newCrl.get(), key.get(), digest);
 

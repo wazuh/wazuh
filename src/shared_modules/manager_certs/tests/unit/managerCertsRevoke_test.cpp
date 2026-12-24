@@ -646,7 +646,8 @@ TEST(Revoke, SignsWithSha256WhereTheKeyLeavesTheChoice)
     };
     for (const Row& row : {Row {"EC CA", pki::KeyType::ec, NID_ecdsa_with_SHA256},
                            Row {"RSA CA", pki::KeyType::rsa, NID_sha256WithRSAEncryption},
-                           Row {"Ed25519 CA", pki::KeyType::ed25519, NID_ED25519}})
+                           Row {"Ed25519 CA", pki::KeyType::ed25519, NID_ED25519},
+                           Row {"ML-DSA-65 CA", pki::KeyType::mlDsa65, NID_ML_DSA_65}})
     {
         RevokeFixture fx {row.type};
         TestClock clock = clockAtNow();

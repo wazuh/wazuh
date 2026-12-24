@@ -647,8 +647,9 @@ namespace manager_certs
      *
      * The new CRL keeps the issuer's previous entries with their dates and adds (serial, now);
      * CRL number max(previous + 1, now); thisUpdate now; nextUpdate the CA's notAfter; AKI key id
-     * keyIdOf(CA); SHA-256 for RSA/EC keys, no digest for Ed25519/Ed448, the key's own digest when
-     * it makes one mandatory (RSA-PSS bound to one hash). CRLs of other issuers are
+     * keyIdOf(CA); SHA-256 for RSA/EC keys, no digest for a key that signs the message itself
+     * (Ed25519, Ed448, ML-DSA), the key's own digest when it makes one mandatory (RSA-PSS bound to
+     * one hash). CRLs of other issuers are
      * kept byte for byte unless dropped as above; the one being written is never dropped.
      */
     int runRevoke(const RevokeRequest& request, std::ostream& out, std::ostream& err);

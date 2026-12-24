@@ -50,7 +50,8 @@ namespace manager_certs::test::revoke
         ec,
         rsa,
         ed25519,
-        rsaPssSha384 ///< RSA-PSS restricted to SHA-384: the key refuses any other digest.
+        rsaPssSha384, ///< RSA-PSS restricted to SHA-384: the key refuses any other digest.
+        mlDsa65       ///< Signs the message itself, like Ed25519, and is neither Ed25519 nor Ed448.
     };
 
     /// An RSA-PSS key whose parameters fix SHA-384 as its only digest.
@@ -76,6 +77,7 @@ namespace manager_certs::test::revoke
             case KeyType::rsa: raw = EVP_PKEY_Q_keygen(nullptr, nullptr, "RSA", static_cast<size_t>(2048)); break;
             case KeyType::ed25519: raw = EVP_PKEY_Q_keygen(nullptr, nullptr, "ED25519"); break;
             case KeyType::rsaPssSha384: raw = makeRestrictedPssKey(); break;
+            case KeyType::mlDsa65: raw = EVP_PKEY_Q_keygen(nullptr, nullptr, "ML-DSA-65"); break;
         }
         EvpPkeyPtr key {raw, &EVP_PKEY_free};
         if (!key)
@@ -85,14 +87,18 @@ namespace manager_certs::test::revoke
         return key;
     }
 
-    /// The digest a certificate or CRL is signed with: none for Ed25519/Ed448, SHA-384 for the
-    /// restricted RSA-PSS key of makeKey(), SHA-256 otherwise.
+    /// The digest a certificate or CRL is signed with: none for Ed25519/Ed448 and ML-DSA, SHA-384
+    /// for the restricted RSA-PSS key of makeKey(), SHA-256 otherwise.
     inline const EVP_MD* digestFor(EVP_PKEY* key)
     {
         const int type = EVP_PKEY_get_base_id(key);
         if (type == EVP_PKEY_RSA_PSS)
         {
             return EVP_sha384();
+        }
+        if (EVP_PKEY_is_a(key, "ML-DSA-65") == 1)
+        {
+            return nullptr;
         }
         return (type == EVP_PKEY_ED25519 || type == EVP_PKEY_ED448) ? nullptr : EVP_sha256();
     }
