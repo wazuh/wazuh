@@ -168,7 +168,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
             "architecture": "amd64",
             "category": "x11",
             "description": null,
-            "installed": null,
+            "installed": "2026-07-28T14:05:31.000Z",
             "multiarch": null,
             "name": "xserver-xorg",
             "path": null,
@@ -699,7 +699,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
 | `package_autoupdate` | `package.autoupdate` (boolean) |
 | `package_persistent` | `package.persistent` (boolean) |
 | `package_from_webstore` | `package.from_webstore` (boolean) |
-| `package_installed` | `package.installed` (epoch integer) |
+| `package_installed` | `package.installed` (ISO 8601 date) |
 | `file_hash_sha256` | `file.hash.sha256` |
 
 ```json
@@ -732,7 +732,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
             "enabled": true,
             "from_webstore": true,
             "id": "cjpalhdlnbpafiamejdnhcphjbkeiagm",
-            "installed": 1710489821000,
+            "installed": "2024-03-15T08:03:41.000Z",
             "name": "uBlock Origin",
             "path": "/home/user/.config/google-chrome/Default/Extensions/cjpalhdlnbpafiamejdnhcphjbkeiagm/1.52.2_0",
             "permissions": [
@@ -785,7 +785,7 @@ On Linux, `user.last_login` is the newest of the `lastlog` record, the `lastlog2
 Syscollector produces two kinds of events from each detected change:
 
 - **Stateful documents** (the ECS documents described above, without the `collector`/`module`/`event` wrapper) are validated against the index schema, subject to the manager's document limits, and queued in the local sync database. They reach the manager in Agent Sync Protocol sessions sent over the agent's HTTPS connection to remoted, which forwards them to the [Inventory Sync Server](../inventory-sync-server/README.md). It writes them directly to the `wazuh-states-inventory-*` indices of the Wazuh Indexer without going through the engine's rule processing, since they represent inventory state rather than security events. Syscollector's VD sessions (packages, OS and hotfixes) also drive the vulnerability scan.
-- **Stateless events** (the structure shown in [Event Structure](#event-structure)) are written to the agent's local message queue as they are detected, at most `max_eps` per second, with no persistence or retry. They are not subject to document limits. They are not generated for an agent's very first scan when `notify_first_scan` is `no`, nor for a modification where only volatile counters changed (`host.memory.free`/`used`, process `utime`/`stime`, interface packet, byte, error and drop counters).
+- **Stateless events** (the structure shown in [Event Structure](#event-structure)) are written to the agent's local message queue as they are detected, at most `max_eps` per second, with no persistence or retry. They are not subject to document limits. They are not generated for an agent's very first scan when `notify_first_scan` is `no`, nor for a modification where only volatile counters changed (`host.memory.free`/`used`, process `utime`/`stime`, interface packet, byte, error and drop counters), nor for a modification that leaves every event field as it was, such as an install time stored as epoch seconds by an older agent and now as the same ISO 8601 date.
 
 ## Integration
 

@@ -657,6 +657,8 @@ TEST_F(PYPITest, getPackages_SingleFileEggInfoSizeIsAbsent)
     // The lone file is the metadata itself, there is no list to read
     EXPECT_CALL(*mockFileIO, readLineByLine(eggInfo, _)).WillOnce(feedLines({"Name: pkg", "Version: 1.0.0"}));
     EXPECT_CALL(*mockFileSystem, file_size(_)).Times(0);
+    // The file's own time is when it was built, not installed
+    EXPECT_CALL(*mockFileSystem, last_write_time(_)).Times(0);
 
     nlohmann::json capturedJson;
     pypi->getPackages({SITE_PACKAGES.string()}, [&](nlohmann::json & j)
@@ -666,6 +668,7 @@ TEST_F(PYPITest, getPackages_SingleFileEggInfoSizeIsAbsent)
 
     EXPECT_EQ(capturedJson.at("name"), "pkg");
     EXPECT_FALSE(capturedJson.contains("size"));
+    EXPECT_EQ(capturedJson.at("installed"), UNKNOWN_VALUE);
 }
 
 namespace
@@ -860,4 +863,43 @@ TEST_F(PYPITest, getPackages_ScriptsInThePrefixBinAreMeasured)
     });
 
     EXPECT_EQ(capturedJson.at("size"), 7);
+}
+
+TEST_F(PYPITest, getPackages_InstallTimeIsTheMetadataDirectoryTime)
+{
+    const auto distInfo {SITE_PACKAGES / "pkg-1.0.0.dist-info"};
+    expectDistInfo(*mockFileSystem, distInfo, false);
+
+    EXPECT_CALL(*mockFileIO, readLineByLine(distInfo / "METADATA", _))
+    .WillOnce(feedLines({"Name: pkg", "Version: 1.0.0"}));
+    EXPECT_CALL(*mockFileIO, readLineByLine(distInfo / "RECORD", _)).WillOnce(feedLines({}));
+    EXPECT_CALL(*mockFileSystem, last_write_time(distInfo)).WillOnce(Return(std::optional<int64_t> {1700000000}));
+
+    nlohmann::json capturedJson;
+    pypi->getPackages({SITE_PACKAGES.string()}, [&](nlohmann::json & j)
+    {
+        capturedJson = j;
+    });
+
+    EXPECT_EQ(capturedJson.at("installed"), "2023-11-14T22:13:20.000Z");
+}
+
+TEST_F(PYPITest, getPackages_UnknownMetadataDirectoryTimeLeavesInstallTimeUnknown)
+{
+    const auto distInfo {SITE_PACKAGES / "pkg-1.0.0.dist-info"};
+    expectDistInfo(*mockFileSystem, distInfo, false);
+
+    EXPECT_CALL(*mockFileIO, readLineByLine(distInfo / "METADATA", _))
+    .WillOnce(feedLines({"Name: pkg", "Version: 1.0.0"}));
+    EXPECT_CALL(*mockFileIO, readLineByLine(distInfo / "RECORD", _)).WillOnce(feedLines({}));
+    EXPECT_CALL(*mockFileSystem, last_write_time(distInfo)).WillOnce(Return(std::nullopt));
+
+    nlohmann::json capturedJson;
+    pypi->getPackages({SITE_PACKAGES.string()}, [&](nlohmann::json & j)
+    {
+        capturedJson = j;
+    });
+
+    EXPECT_EQ(capturedJson.at("name"), "pkg");
+    EXPECT_EQ(capturedJson.at("installed"), UNKNOWN_VALUE);
 }

@@ -130,7 +130,7 @@ void populateTestDb()
 #define EXPECT_CALL_GROUPS_JSON R"([{"group_description": null, "group_id": 1, "group_id_signed": 1, "group_is_hidden": 0, "group_name": "daemon", "group_users": "daemon,pollinate,vboxadd", "group_uuid": null }])"
 #define EXPECT_CALL_USERS_JSON R"([{"host_ip":"192.168.0.84","login_status":0,"login_tty":"pts/0","login_type":"user","process_pid":"129870","user_auth_failed_count":0,"user_auth_failed_timestamp":0,"user_created":0,"user_full_name":"root","user_group_id":0,"user_group_id_signed":0,"user_groups":"root,adm,sudo","user_home":"/root","user_id":0,"user_is_hidden":0,"user_is_remote":1,"user_last_login":"1749605216","user_name":"root","user_password_expiration_date":-1,"user_password_hash_algorithm":"y","user_password_inactive_days":-1,"user_password_last_change":1745971200.0,"user_password_max_days_between_changes":99999,"user_password_min_days_between_changes":0,"user_password_status":"active","user_password_warning_days_before_expiration":7,"user_roles":"sudo","user_shell":"/bin/bash","user_type":null,"user_uid_signed":0,"user_uuid":null}])"
 #define EXPECT_CALL_SERVICES_JSON R"([{"service_id":"wazuh-agent","service_name":"Wazuh Agent","service_description":"Monitors system activity","service_state":"running","service_sub_state":"subState","service_start_type":"auto","service_type":"type","process_pid":1234,"service_exit_code":0,"service_win32_exit_code":0,"process_executable":"/usr/bin/wazuh-agent","service_address":"/lib/systemd/system/wazuh-agent.service","user_name":"root","service_enabled":"enabled","service_following":"following","service_object_path":"objectPath","service_target_ephemeral_id":0,"service_target_type":"jobType","service_target_address":"jobPath","file_path":"sourcePath"}])"
-#define EXPECT_CALL_BROWSER_EXTENSIONS_JSON R"([{"browser_name":"chrome","user_id":"S-1-5-21-1234567890-987654321-1122334455-1001","package_name":"uBlock Origin","package_id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","package_version_":"1.52.2","package_description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","package_vendor":"Raymond Hill","package_build_version":"","package_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","browser_profile_name":"Default","browser_profile_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","package_reference":"https://clients2.google.com/service/update2/crx","package_permissions":"[\\\"activeTab\\\",\\\"storage\\\",\\\"tabs\\\",\\\"webNavigation\\\"]","package_type":"extension","package_enabled":1,"package_visible":0,"package_autoupdate":1,"package_persistent":0,"package_from_webstore":1,"browser_profile_referenced":1,"package_installed":"1710489821000","file_hash_sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234","scan_time":"2020/12/28 21:49:50"}])"
+#define EXPECT_CALL_BROWSER_EXTENSIONS_JSON R"([{"browser_name":"chrome","user_id":"S-1-5-21-1234567890-987654321-1122334455-1001","package_name":"uBlock Origin","package_id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","package_version_":"1.52.2","package_description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","package_vendor":"Raymond Hill","package_build_version":"","package_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","browser_profile_name":"Default","browser_profile_path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","package_reference":"https://clients2.google.com/service/update2/crx","package_permissions":"[\\\"activeTab\\\",\\\"storage\\\",\\\"tabs\\\",\\\"webNavigation\\\"]","package_type":"extension","package_enabled":1,"package_visible":0,"package_autoupdate":1,"package_persistent":0,"package_from_webstore":1,"browser_profile_referenced":1,"package_installed":"2024-03-15T08:03:41.000Z","file_hash_sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234","scan_time":"2020/12/28 21:49:50"}])"
 
 const auto expected_dbsync_hwinfo
 {
@@ -194,7 +194,7 @@ const auto expected_dbsync_services
 };
 const auto expected_dbsync_browser_extensions
 {
-    R"({"collector":"dbsync_browser_extensions","data":{"browser":{"name":"chrome","profile":{"name":"Default","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","referenced":true}},"event":{"changed_fields":[],"type":"created"},"file":{"hash":{"sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234"}},"package":{"autoupdate":true,"build_version":null,"description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","enabled":true,"from_webstore":true,"id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","installed":1710489821000,"name":"uBlock Origin","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","permissions":["[\\\"activeTab\\\"","\\\"storage\\\"","\\\"tabs\\\"","\\\"webNavigation\\\"]"],"persistent":false,"reference":"https://clients2.google.com/service/update2/crx","type":"extension","vendor":"Raymond Hill","version":"1.52.2","visible":false},"user":{"id":"S-1-5-21-1234567890-987654321-1122334455-1001"}},"module":"inventory"})"
+    R"({"collector":"dbsync_browser_extensions","data":{"browser":{"name":"chrome","profile":{"name":"Default","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","referenced":true}},"event":{"changed_fields":[],"type":"created"},"file":{"hash":{"sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234"}},"package":{"autoupdate":true,"build_version":null,"description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","enabled":true,"from_webstore":true,"id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","installed":"2024-03-15T08:03:41.000Z","name":"uBlock Origin","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","permissions":["[\\\"activeTab\\\"","\\\"storage\\\"","\\\"tabs\\\"","\\\"webNavigation\\\"]"],"persistent":false,"reference":"https://clients2.google.com/service/update2/crx","type":"extension","vendor":"Raymond Hill","version":"1.52.2","visible":false},"user":{"id":"S-1-5-21-1234567890-987654321-1122334455-1001"}},"module":"inventory"})"
 };
 
 void SyscollectorImpTest::SetUp()
@@ -419,7 +419,7 @@ static const auto expectedPersistService
 };
 static const auto expectedPersistBrowserExtension
 {
-    R"({"browser":{"name":"chrome","profile":{"name":"Default","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","referenced":true}},"checksum":{"hash":{"sha1":"5c01aa0a10c0347b5373039e38518a506515ba58"}},"file":{"hash":{"sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234"}},"package":{"autoupdate":true,"build_version":null,"description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","enabled":true,"from_webstore":true,"id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","installed":1710489821000,"name":"uBlock Origin","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","permissions":["[\\\"activeTab\\\"","\\\"storage\\\"","\\\"tabs\\\"","\\\"webNavigation\\\"]"],"persistent":false,"reference":"https://clients2.google.com/service/update2/crx","type":"extension","vendor":"Raymond Hill","version":"1.52.2","visible":false},"user":{"id":"S-1-5-21-1234567890-987654321-1122334455-1001"}})"
+    R"({"browser":{"name":"chrome","profile":{"name":"Default","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default","referenced":true}},"checksum":{"hash":{"sha1":"b70caf57029c4baac73477f9210b15baf57d8112"}},"file":{"hash":{"sha256":"a1b2c3d4e5f6789012345678901234567890abcdef123456789012345678901234"}},"package":{"autoupdate":true,"build_version":null,"description":"Finally, an efficient wide-spectrum content blocker. Easy on CPU and memory.","enabled":true,"from_webstore":true,"id":"cjpalhdlnbpafiamejdnhcphjbkeiagm","installed":"2024-03-15T08:03:41.000Z","name":"uBlock Origin","path":"C:\\Users\\john.doe\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Extensions\\cjpalhdlnbpafiamejdnhcphjbkeiagm\\1.52.2_0","permissions":["[\\\"activeTab\\\"","\\\"storage\\\"","\\\"tabs\\\"","\\\"webNavigation\\\"]"],"persistent":false,"reference":"https://clients2.google.com/service/update2/crx","type":"extension","vendor":"Raymond Hill","version":"1.52.2","visible":false},"user":{"id":"S-1-5-21-1234567890-987654321-1122334455-1001"}})"
 };
 
 TEST_F(SyscollectorImpTest, defaultCtor)
@@ -5734,6 +5734,258 @@ TEST_F(SyscollectorImpTest, packageSizeZeroIsReportedAsNull)
 
     // Reset factory after test
     SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+TEST_F(SyscollectorImpTest, browserExtensionEpochInstallTimeIsReportedAsISO8601)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // Older agents stored epoch seconds, which the index reads as milliseconds (a 1970 date).
+    // A value that is neither epoch seconds nor ISO 8601 (including milliseconds) is sent as null.
+    auto extensionsJson = nlohmann::json::parse(EXPECT_CALL_BROWSER_EXTENSIONS_JSON);
+    extensionsJson.at(0)["package_installed"] = "1710489821";
+    auto malformed = extensionsJson.at(0);
+    // Each row needs its own primary key (browser, user, profile, name, version)
+    malformed["package_name"] = "Malformed install time";
+    malformed["package_id"] = "malformedinstalltime";
+    malformed["package_path"] = "C:\\malformed";
+    malformed["package_installed"] = "abc";
+    extensionsJson.push_back(malformed);
+    auto milliseconds = extensionsJson.at(0);
+    milliseconds["package_name"] = "Milliseconds install time";
+    milliseconds["package_id"] = "millisecondsinstalltime";
+    milliseconds["package_path"] = "C:\\milliseconds";
+    milliseconds["package_installed"] = "1710489821000";
+    extensionsJson.push_back(milliseconds);
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, os()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, networks()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, users()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, services()).WillRepeatedly(Return(nlohmann::json{}));
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(Return(extensionsJson));
+
+    CallbackMock wrapperDelta;
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&wrapperDelta](const std::string & data)
+        {
+            wrapperDelta.callbackMock(data);
+        }
+    };
+
+    CallbackMockPersist wrapperPersist;
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&wrapperPersist](const std::string & id, Operation_t operation, const std::string & index, const std::string & data, uint64_t version)
+        {
+            if (index == "wazuh-states-inventory-browser-extensions")
+            {
+                auto jsonData = nlohmann::json::parse(data);
+
+                if (jsonData["package"]["id"] == "malformedinstalltime" || jsonData["package"]["id"] == "millisecondsinstalltime")
+                {
+                    EXPECT_TRUE(jsonData["package"]["installed"].is_null());
+                }
+                else
+                {
+                    EXPECT_EQ(jsonData["package"]["installed"], "2024-03-15T08:03:41.000Z");
+                }
+            }
+
+            wrapperPersist.callbackMock(id, operation, index, data, version);
+        }
+    };
+
+    EXPECT_CALL(wrapperPersist, callbackMock(testing::_, testing::_, testing::Eq("wazuh-states-inventory-browser-extensions"), testing::_, testing::_)).Times(3);
+
+    std::thread t
+    {
+        [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist]()
+        {
+            Syscollector::instance().init(spInfoWrapper,
+                                          callbackDataDelta,
+                                          callbackDataPersist,
+                                          logFunction,
+                                          SYSCOLLECTOR_DB_PATH,
+                                          "",
+                                          "",
+                                          3600, true, false, false, false, false, false, false, false, false, false, false, false, true, false);
+
+            // Initialize sync protocol to enable schema validation
+            Syscollector::instance().initSyncProtocol("syscollector", ":memory:", ":memory:", 86400
+                                                     );
+
+            Syscollector::instance().start();
+        }
+    };
+
+    std::this_thread::sleep_for(std::chrono::seconds(5));
+    Syscollector::instance().destroy();
+
+    if (t.joinable())
+    {
+        t.join();
+    }
+
+    // Reset factory after test
+    SchemaValidator::SchemaValidatorFactory::getInstance().reset();
+}
+
+// An older agent stored the extension install time as epoch seconds. The same date collected now in
+// ISO 8601 refreshes the state document without a stateless event; a real change is still reported.
+TEST_F(SyscollectorImpTest, extensionInstallTimeStoredAsEpochRaisesNoChangeEventAfterUpgrade)
+{
+    const auto spInfoWrapper{std::make_shared<MockSysInfo>()};
+    EXPECT_CALL(*spInfoWrapper, releaseThreadResources()).Times(testing::AnyNumber());
+
+    // Only read from the scan thread, and only switched while no instance is running.
+    bool upgraded{false};
+
+    EXPECT_CALL(*spInfoWrapper, browserExtensions()).WillRepeatedly(testing::Invoke(
+                                                                        [&upgraded]()
+    {
+        auto unchanged = nlohmann::json::parse(EXPECT_CALL_BROWSER_EXTENSIONS_JSON)[0];
+        unchanged["package_installed"] = upgraded ? "2024-03-15T08:03:41.000Z" : "1710489821";
+
+        // Also disabled while the agent was down.
+        auto disabled = unchanged;
+        disabled["package_name"] = "Disabled extension";
+        disabled["package_enabled"] = upgraded ? 0 : 1;
+
+        return nlohmann::json::array({unchanged, disabled});
+    }));
+
+    EXPECT_CALL(*spInfoWrapper, hardware()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, os()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, networks()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, ports()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, packages(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, processes(_)).Times(0);
+    EXPECT_CALL(*spInfoWrapper, hotfixes()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, groups()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, users()).Times(0);
+    EXPECT_CALL(*spInfoWrapper, services()).Times(0);
+
+    std::mutex eventsMutex;
+    std::map<std::string, std::vector<nlohmann::json>> stateful;
+    std::map<std::string, std::vector<nlohmann::json>> stateless;
+
+    std::function<void(const std::string&, Operation_t, const std::string&, const std::string&, uint64_t)> callbackDataPersist
+    {
+        [&eventsMutex, &stateful](const std::string&, Operation_t, const std::string & index, const std::string & data, uint64_t)
+        {
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateful[index].push_back(nlohmann::json::parse(data));
+        }
+    };
+
+    std::function<void(const std::string&)> callbackDataDelta
+    {
+        [&eventsMutex, &stateless](const std::string & payload)
+        {
+            const auto parsed = nlohmann::json::parse(payload);
+            std::lock_guard<std::mutex> lock{eventsMutex};
+            stateless[parsed.at("collector").get<std::string>()].push_back(parsed);
+        }
+    };
+
+    // One agent run on the on-disk database: a single scan, then stop once it has ended.
+    const auto runAgent
+    {
+        [&]()
+        {
+            std::mutex endedMutex;
+            std::condition_variable endedCv;
+            bool ended {false};
+            std::function<void(const modules_log_level_t, const std::string&)> logCallback
+            {
+                [&endedMutex, &endedCv, &ended](const modules_log_level_t, const std::string & log)
+                {
+                    if (log == "Ending browser extensions scan")
+                    {
+                        {
+                            std::lock_guard<std::mutex> lock{endedMutex};
+                            ended = true;
+                        }
+                        endedCv.notify_all();
+                    }
+                }
+            };
+
+            std::thread t
+            {
+                [&spInfoWrapper, &callbackDataDelta, &callbackDataPersist, &logCallback]()
+                {
+                    Syscollector::instance().init(spInfoWrapper,
+                                                  callbackDataDelta,
+                                                  callbackDataPersist,
+                                                  logCallback,
+                                                  SYSCOLLECTOR_TEST_DB_PATH,
+                                                  "",
+                                                  "",
+                                                  3600, true, false, false, false, false, false, false, false, false, false, false, false, true, false);
+
+                    Syscollector::instance().start();
+                }
+            };
+
+            bool scanEnded {false};
+            {
+                std::unique_lock<std::mutex> lock{endedMutex};
+                scanEnded = endedCv.wait_for(lock, std::chrono::seconds(30), [&ended]()
+                {
+                    return ended;
+                });
+            }
+
+            // The scan thread keeps the scan mutex until it waits on the interval, so this stop cannot be missed.
+            if (scanEnded)
+            {
+                Syscollector::instance().lockScanMutex();
+                Syscollector::instance().unlockScanMutex();
+            }
+
+            Syscollector::instance().destroy();
+
+            if (t.joinable())
+            {
+                t.join();
+            }
+
+            // The first destroy() can skip closing the database while a scan holds its mutex.
+            Syscollector::instance().destroy();
+
+            EXPECT_TRUE(scanEnded);
+        }
+    };
+
+    runAgent();
+    upgraded = true;
+    runAgent();
+
+    // Both rows are refreshed in the state document, now with the ISO 8601 value stored.
+    const auto& docs = stateful["wazuh-states-inventory-browser-extensions"];
+    ASSERT_EQ(docs.size(), 4u);
+
+    for (const auto& doc : docs)
+    {
+        EXPECT_EQ(doc["package"]["installed"], "2024-03-15T08:03:41.000Z");
+    }
+
+    // notifyOnFirstScan is disabled, so the first run reports nothing. After the restart only the
+    // disabled extension is reported, and its install time is not among the changes.
+    const auto& events = stateless["dbsync_browser_extensions"];
+    ASSERT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0]["data"]["package"]["name"], "Disabled extension");
+    EXPECT_EQ(events[0]["data"]["event"]["type"], "modified");
+    EXPECT_EQ(events[0]["data"]["event"]["changed_fields"], R"(["package.enabled"])"_json);
 }
 
 TEST_F(SyscollectorImpTest, serviceArrayFieldsDecodeJsonArrayStrings)

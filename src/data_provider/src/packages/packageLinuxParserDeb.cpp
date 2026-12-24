@@ -24,7 +24,7 @@
 #include <utility>
 #include <vector>
 
-void getDpkgInfo(const std::string& fileName, const std::function<void(nlohmann::json&)>& callback)
+void getDpkgInfo(const std::string& fileName, const std::function<void(nlohmann::json&)>& callback, const std::string& infoDir)
 {
     std::fstream file{fileName, std::ios_base::in};
 
@@ -54,6 +54,9 @@ void getDpkgInfo(const std::string& fileName, const std::function<void(nlohmann:
 
             if (!packageInfo.empty())
             {
+                packageInfo["installed"] = PackageLinuxHelper::dpkgInstallTime(infoDir,
+                                                                               packageInfo.at("name").get_ref<const std::string&>(),
+                                                                               packageInfo.at("architecture").get_ref<const std::string&>());
                 callback(packageInfo);
             }
         }

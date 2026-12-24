@@ -302,6 +302,7 @@ if (m_notify && !onlyVolatileFieldsChanged(result, data, table)) {
 - Sent immediately when changes detected
 - Not sent for the first scan of an agent when `notify_first_scan` is `no`
 - Not sent when only volatile counters changed (memory free/used, process `utime`/`stime`, interface traffic counters)
+- Not sent when the modified row gives the same event fields as the stored one, as when an older agent stored a value in another format
 - Not subject to document limits
 - Contain essential inventory change information
 - No persistence or retry mechanism
