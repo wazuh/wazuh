@@ -308,6 +308,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
   message(STATUS "Compiler hardening: stack protector, _FORTIFY_SOURCE=2, full RELRO${WAZUH_HARDENING_PIE}")
 endif()
 
+# musl gives a new thread 128 KiB of stack, glibc 8 MiB: the agent overflows it as soon as the
+# manager answers. musl takes the executable's PT_GNU_STACK size as the default (capped at 8 MiB).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  include(CheckSymbolExists)
+  check_symbol_exists(__GLIBC__ "features.h" WAZUH_HAVE_GLIBC)
+  if(NOT WAZUH_HAVE_GLIBC)
+    string(APPEND CMAKE_EXE_LINKER_FLAGS " -Wl,-z,stack-size=8388608")
+  endif()
+endif()
+
 # Stack protector for the Windows agent's own binaries.
 #
 # - Compile option only. On the link line GCC adds -lssp and every binary imports libssp-0.dll, which the MSI does

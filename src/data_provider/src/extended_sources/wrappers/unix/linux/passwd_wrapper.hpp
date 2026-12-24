@@ -10,6 +10,7 @@
 #pragma once
 
 #include "file_entry_reader.hpp"
+#include "musl_compat.hpp"
 #include "ipasswd_wrapper.hpp"
 
 /// @brief Wrapper class for functions related to the passwd database.
@@ -38,6 +39,9 @@ class PasswdWrapperLinux : public IPasswdWrapperLinux
         /// @brief Rewinds the passwd database to the beginning.
         void setpwent() override
         {
+#ifndef __GLIBC__
+            musl_compat::pendingPasswd = nullptr;
+#endif
             ::setpwent();
         }
 

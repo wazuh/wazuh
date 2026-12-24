@@ -17,6 +17,7 @@
 #include "json.hpp"
 #include "sharedDefs.h"
 #include "utilsWrapperLinux.hpp"
+#include "packageLinuxApk.hpp"
 
 /**
  * @brief Fills a JSON object with all available rpm-related information
@@ -71,6 +72,9 @@ class FactoryPackagesCreator final
             {
                 getSnapInfo(callback);
             }
+
+            // No-op where the apk database does not exist.
+            getApkInfo(callback);
         }
 
         static void getPythonPackages(std::unordered_set<std::string>& pythonPackages)
