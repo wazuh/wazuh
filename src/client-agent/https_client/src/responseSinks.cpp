@@ -10,6 +10,8 @@
 
 #include "responseSinks.hpp"
 
+#include <cerrno>
+
 size_t writeToBodySink(char* data, size_t size, size_t nmemb, void* userData)
 {
     auto* sink = static_cast<BodySink*>(userData);
@@ -51,7 +53,14 @@ size_t writeToFileSink(char* data, size_t size, size_t nmemb, void* userData)
     }
 
     // A short fwrite (write error / disk full) also aborts.
+    errno = 0;
     const size_t wrote = std::fwrite(data, 1, total, sink->file);
     sink->written += wrote;
+
+    if (wrote < total)
+    {
+        sink->writeError = errno != 0 ? errno : EIO;
+    }
+
     return wrote;
 }

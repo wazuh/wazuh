@@ -112,11 +112,16 @@ bool __wrap_hc_set_agent_identity(hc_handle *handle, const char *agent_id, const
     return mock();
 }
 
-bool __wrap_hc_set_config_hash(hc_handle *handle, const char *config_hash)
+bool __wrap_hc_config_apply_failed(hc_handle *handle, const char *config_hash)
 {
     check_expected_ptr(handle);
     check_expected(config_hash);
     return mock();
+}
+
+time_t __wrap_w_get_monotonic_time(void)
+{
+    return mock_type(time_t);
 }
 
 bool __wrap_hc_submit_event(hc_handle *handle, const uint8_t *frame, size_t length)
@@ -1961,14 +1966,15 @@ static void expect_unmerge_failure_report(void)
     expect_string(__wrap_hc_submit_event, frame, "1:wazuh-agent:wazuh: Could not unmerge shared file.");
     expect_any(__wrap_hc_submit_event, length);
     will_return(__wrap_hc_submit_event, true);
-    expect_value(__wrap_hc_set_config_hash, handle, FAKE_HANDLE);
-    expect_string(__wrap_hc_set_config_hash, config_hash, "");
-    will_return(__wrap_hc_set_config_hash, true);
+    expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+    expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+    will_return(__wrap_hc_config_apply_failed, true);
 }
 
 static void expect_keepalive(time_t now)
 {
-    will_return(__wrap_time, now);
+    will_return(__wrap_time, (time_t)1700000000); /* The wall clock only dates the keepalive. */
+    will_return(__wrap_w_get_monotonic_time, now);
     expect_value(__wrap_w_agentd_state_update, type, UPDATE_KEEPALIVE);
     expect_any(__wrap_w_agentd_state_update, data);
 }
@@ -2096,7 +2102,7 @@ static void test_config_downloaded_blocked_gate_reloads_despite_auto_restart_dis
  * they will at runtime; on failure SHAREDCFG_DIR is rebuilt from the previous
  * SHAREDCFG_FILE, which is never replaced, and the pending mark is never set
  * (no __wrap_startup_gate_mark_download_pending expectation, so cmocka fails
- * if it is). The module keeps the adopted hash (no hc_set_config_hash): the
+ * if it is). The module keeps the adopted hash (no hc_config_apply_failed): the
  * bundle is not downloaded again until the manager advertises another one. */
 static void test_config_downloaded_invalid_config_rolls_back_without_marking(void **state)
 {
@@ -2109,7 +2115,7 @@ static void test_config_downloaded_invalid_config_rolls_back_without_marking(voi
     expect_unmerge_into_shared(DOWNLOAD_FILE, 1, 0);
     will_return(__wrap_verifyRemoteConf, -1); /* invalid */
     expect_rollback(true);
-    will_return(__wrap_time, (time_t)1000);
+    will_return(__wrap_w_get_monotonic_time, (time_t)1000);
     will_return(__wrap_startup_gate_is_ready, false);
     expect_rejected_config_warning(DOWNLOAD_HASH, false);
 
@@ -2131,7 +2137,7 @@ static void test_config_downloaded_invalid_config_on_fresh_agent_empties_shared_
     expect_unmerge_into_shared(DOWNLOAD_FILE, 1, 0);
     will_return(__wrap_verifyRemoteConf, -1);
     expect_rollback(false);
-    will_return(__wrap_time, (time_t)1000);
+    will_return(__wrap_w_get_monotonic_time, (time_t)1000);
     will_return(__wrap_startup_gate_is_ready, false);
     expect_rejected_config_warning(DOWNLOAD_HASH, false);
 
@@ -2159,11 +2165,11 @@ static void test_config_downloaded_rollback_failure_discards_merged_file(void **
                   "Could not restore '" SHAREDCFG_DIR "' from '" SHAREDCFG_FILE "'; discarding it so the "
                   "manager's configuration is downloaded and validated again.");
     expect_unlink_ok(SHAREDCFG_FILE);
-    expect_value(__wrap_hc_set_config_hash, handle, FAKE_HANDLE);
-    expect_string(__wrap_hc_set_config_hash, config_hash, "");
-    will_return(__wrap_hc_set_config_hash, true);
+    expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+    expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+    will_return(__wrap_hc_config_apply_failed, true);
     /* APPLYING stays: a restart discards the directory before anything reads it. */
-    will_return(__wrap_time, (time_t)1000);
+    will_return(__wrap_w_get_monotonic_time, (time_t)1000);
     will_return(__wrap_startup_gate_is_ready, false);
     expect_rejected_config_warning(DOWNLOAD_HASH, false);
 
@@ -2173,12 +2179,65 @@ static void test_config_downloaded_rollback_failure_discards_merged_file(void **
     w_https_client_stop();
 }
 
+/* Downloaded again after a failed rollback and rejected again: reported once per
+ * interval, not once per download. */
+static void test_config_rejected_twice_after_a_failed_rollback_warns_once(void **state)
+{
+    (void)state;
+    agt->flags.remote_conf = 1;
+    start_client_successfully();
+    will_return(__wrap_startup_gate_is_ready, false);
+    expect_rejected_config_warning(DOWNLOAD_HASH, false);
+
+    for (int i = 0; i < 2; i++) {
+        expect_config_downloaded_log(DOWNLOAD_HASH, DOWNLOAD_FILE);
+        expect_begin_apply();
+        expect_unmerge_into_shared(DOWNLOAD_FILE, 1, 0);
+        will_return(__wrap_verifyRemoteConf, -1);
+        expect_string(__wrap_cldir_ex_ignore, name, SHAREDCFG_DIR);
+        will_return(__wrap_cldir_ex_ignore, -1); /* rollback sweep fails */
+        expect_string(__wrap__merror, formatted_msg,
+                      "Could not restore '" SHAREDCFG_DIR "' from '" SHAREDCFG_FILE "'; discarding it so the "
+                      "manager's configuration is downloaded and validated again.");
+        expect_unlink_ok(SHAREDCFG_FILE);
+        expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+        expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+        will_return(__wrap_hc_config_apply_failed, true);
+        will_return(__wrap_w_get_monotonic_time, (time_t)(1000 + 30 * i));
+        deliver_download(DOWNLOAD_FILE);
+    }
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* The agent is going away: the files are stored for its next start, and nothing reloads
+ * (no __wrap_reloadAgent expectation). */
+static void test_config_downloaded_while_stopping_does_not_reload(void **state)
+{
+    (void)state;
+    agt->flags.remote_conf = 1;
+    start_client_successfully();
+
+    expect_config_downloaded_log(DOWNLOAD_HASH, DOWNLOAD_FILE);
+    expect_apply_ok();
+    expect_applying_config_log();
+    expect_string(__wrap__mdebug1, formatted_msg,
+                  "The agent is stopping; the new configuration is used on its next start.");
+
+    g_https_client_stopping = true;
+    deliver_download(DOWNLOAD_FILE);
+    g_https_client_stopping = false;
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
 /* Not downloaded again while the manager advertises the same rejected hash, so
  * the WARNING is what keeps it from going unnoticed: issued with the failure,
- * repeated once BRIDGE_REJECTED_CONFIG_WARN_INTERVAL has elapsed while the
- * manager keeps advertising that hash, and dropped as soon as it advertises
- * another. */
-static void test_rejected_config_warning_repeats_after_interval_and_clears_on_new_hash(void **state)
+ * repeated once SHARED_CONFIG_WARN_INTERVAL has elapsed while the
+ * manager keeps advertising that hash. */
+static void test_rejected_config_warning_repeats_after_interval(void **state)
 {
     (void)state;
     agt->flags.remote_conf = 1;
@@ -2189,7 +2248,7 @@ static void test_rejected_config_warning_repeats_after_interval_and_clears_on_ne
     expect_unmerge_into_shared(DOWNLOAD_FILE, 1, 0);
     will_return(__wrap_verifyRemoteConf, -1);
     expect_rollback(true);
-    will_return(__wrap_time, (time_t)1000);
+    will_return(__wrap_w_get_monotonic_time, (time_t)1000);
     will_return(__wrap_startup_gate_is_ready, true); /* Already running: keeps its configuration. */
     expect_rejected_config_warning(DOWNLOAD_HASH, true);
     deliver_download(DOWNLOAD_FILE);
@@ -2205,14 +2264,147 @@ static void test_rejected_config_warning_repeats_after_interval_and_clears_on_ne
     expect_rejected_config_warning(DOWNLOAD_HASH, true);
     g_captured_callbacks.on_manager_config_hash(DOWNLOAD_HASH, g_captured_callbacks.user_data);
 
-    /* The manager advertises another configuration: the rejection is dropped... */
-    expect_keepalive((time_t)1700);
+    /* The manager advertises another configuration: nothing to say about it... */
+    expect_keepalive((time_t)5000);
     g_captured_callbacks.on_manager_config_hash(OTHER_DOWNLOAD_HASH, g_captured_callbacks.user_data);
 
-    /* ...so even the old hash coming back much later is not reported until a
-     * download of it fails again. */
-    expect_keepalive((time_t)5000);
+    /* ...but the rejected one is still rejected if it comes back. */
+    expect_keepalive((time_t)5010);
+    will_return(__wrap_startup_gate_is_ready, true);
+    expect_rejected_config_warning(DOWNLOAD_HASH, true);
     g_captured_callbacks.on_manager_config_hash(DOWNLOAD_HASH, g_captured_callbacks.user_data);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+static void expect_oversized_config_warning(const char *hash, bool gate_open)
+{
+    static char expected[2][400];
+    char *buf = expected[gate_open ? 1 : 0];
+
+    snprintf(buf, sizeof(expected[0]),
+             "The shared configuration the manager provides (hash=%s) is larger than "
+             "agent.https_config_max_download_bytes (1073741824 bytes); %s until the manager provides a "
+             "smaller one, or the limit is raised and the agent restarted.",
+             hash, gate_open ? "the agent keeps its current configuration" : "the modules stay on hold");
+    will_return(__wrap_startup_gate_is_ready, gate_open);
+    expect_string(__wrap__mwarn, formatted_msg, buf);
+}
+
+static void expect_timed_out_config_warning(const char *hash, bool gate_open)
+{
+    static char expected[2][400];
+    char *buf = expected[gate_open ? 1 : 0];
+
+    snprintf(buf, sizeof(expected[0]),
+             "The shared configuration the manager provides (hash=%s) could not be downloaded within "
+             "agent.https_stateful_timeout (90000 ms); %s and the download will be tried again.",
+             hash, gate_open ? "the agent keeps its current configuration" : "the modules stay on hold");
+    will_return(__wrap_startup_gate_is_ready, gate_open);
+    expect_string(__wrap__mwarn, formatted_msg, buf);
+}
+
+static void fail_download(const char *hash, int failure, time_t now)
+{
+    will_return(__wrap_w_get_monotonic_time, now);
+    g_captured_callbacks.on_config_download_failed(hash, failure, "/tmp/hc_sync_1: No space left on device",
+                                                   g_captured_callbacks.user_data);
+}
+
+static void test_config_that_cannot_be_written_warns_with_the_reason(void **state)
+{
+    (void)state;
+    char expected[400];
+    start_client_successfully();
+
+    snprintf(expected, sizeof(expected),
+             "The shared configuration the manager provides (hash=%s) could not be written to a temporary "
+             "file (/tmp/hc_sync_1: No space left on device); the modules stay on hold and the download "
+             "will be tried again.", DOWNLOAD_HASH);
+    will_return(__wrap_startup_gate_is_ready, false);
+    expect_string(__wrap__mwarn, formatted_msg, expected);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_NOT_WRITTEN, 1000);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_NOT_WRITTEN, 1030);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* With remote_conf off, so that nothing reloads. */
+static void apply_download(void)
+{
+    agt->flags.remote_conf = 0;
+    expect_config_downloaded_log(DOWNLOAD_HASH, DOWNLOAD_FILE);
+    expect_begin_apply();
+    expect_unmerge_into_shared(DOWNLOAD_FILE, 1, 0);
+    expect_commit(0, 0);
+    deliver_download(DOWNLOAD_FILE);
+}
+
+static void notify_hash(const char *hash, time_t now)
+{
+    expect_keepalive(now);
+    g_captured_callbacks.on_manager_config_hash(hash, g_captured_callbacks.user_data);
+}
+
+/* It is not downloaded again for hours, so the Notify is what repeats the warning. */
+static void test_oversized_config_warning_repeats_until_applied(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_oversized_config_warning(DOWNLOAD_HASH, false);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TOO_LARGE, 1000);
+
+    notify_hash(DOWNLOAD_HASH, 1599);
+
+    expect_oversized_config_warning(DOWNLOAD_HASH, true); /* The gate opened meanwhile. */
+    notify_hash(DOWNLOAD_HASH, 1600);
+
+    /* A later try got a configuration under the limit. */
+    apply_download();
+    notify_hash(DOWNLOAD_HASH, 5000);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* Two nodes of a cluster can advertise different configurations in turn. */
+static void test_oversized_config_warning_is_not_restarted_by_another_hash(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_oversized_config_warning(DOWNLOAD_HASH, false);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TOO_LARGE, 1000);
+
+    notify_hash(OTHER_DOWNLOAD_HASH, 1010);
+    notify_hash(DOWNLOAD_HASH, 1020);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TOO_LARGE, 1021);
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
+/* It is downloaded again within minutes, so its failures repeat the warning, at the same pace. */
+static void test_timed_out_config_warning_repeats_only_with_a_new_failure(void **state)
+{
+    (void)state;
+    start_client_successfully();
+
+    expect_timed_out_config_warning(DOWNLOAD_HASH, false);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TIMED_OUT, 1000);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TIMED_OUT, 1190);
+
+    notify_hash(DOWNLOAD_HASH, 1700);
+
+    expect_timed_out_config_warning(DOWNLOAD_HASH, true);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TIMED_OUT, 1890);
+
+    /* Another problem with the same configuration is reported at once. */
+    expect_oversized_config_warning(DOWNLOAD_HASH, true);
+    fail_download(DOWNLOAD_HASH, HC_CONFIG_DOWNLOAD_TOO_LARGE, 1900);
 
     expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
     w_https_client_stop();
@@ -2256,9 +2448,9 @@ static void test_config_downloaded_copy_failure_clears_mark_and_rolls_back(void 
                   "Could not write '" SHAREDCFG_FILE "'; the configuration will be downloaded again.");
     expect_function_call(__wrap_startup_gate_clear_download_pending);
     expect_rollback(true);
-    expect_value(__wrap_hc_set_config_hash, handle, FAKE_HANDLE);
-    expect_string(__wrap_hc_set_config_hash, config_hash, "");
-    will_return(__wrap_hc_set_config_hash, true);
+    expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+    expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+    will_return(__wrap_hc_config_apply_failed, true);
     /* No reloadAgent/gate-release expectation. */
 
     deliver_download(DOWNLOAD_FILE);
@@ -2282,9 +2474,9 @@ static void test_config_downloaded_rename_failure_clears_mark_and_rolls_back(voi
                   "Could not write '" SHAREDCFG_FILE "'; the configuration will be downloaded again.");
     expect_function_call(__wrap_startup_gate_clear_download_pending);
     expect_rollback(true);
-    expect_value(__wrap_hc_set_config_hash, handle, FAKE_HANDLE);
-    expect_string(__wrap_hc_set_config_hash, config_hash, "");
-    will_return(__wrap_hc_set_config_hash, true);
+    expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+    expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+    will_return(__wrap_hc_config_apply_failed, true);
 
     deliver_download(DOWNLOAD_FILE);
 
@@ -2345,9 +2537,9 @@ static void test_config_downloaded_marker_failure_does_not_touch_shared_dir(void
     expect_wfopen(APPLYING, "w", NULL);
     expect_string(__wrap__merror, formatted_msg,
                   "Could not create '" APPLYING "'; not applying the downloaded configuration.");
-    expect_value(__wrap_hc_set_config_hash, handle, FAKE_HANDLE);
-    expect_string(__wrap_hc_set_config_hash, config_hash, "");
-    will_return(__wrap_hc_set_config_hash, true);
+    expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+    expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+    will_return(__wrap_hc_config_apply_failed, true);
     /* No UnmergeFiles expectation: SHAREDCFG_DIR is not touched. */
 
     deliver_download(DOWNLOAD_FILE);
@@ -3747,7 +3939,13 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_config_downloaded_invalid_config_rolls_back_without_marking, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_invalid_config_on_fresh_agent_empties_shared_dir, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_rollback_failure_discards_merged_file, setup_test, teardown_test),
-        cmocka_unit_test_setup_teardown(test_rejected_config_warning_repeats_after_interval_and_clears_on_new_hash, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_rejected_config_warning_repeats_after_interval, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_config_rejected_twice_after_a_failed_rollback_warns_once, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_config_downloaded_while_stopping_does_not_reload, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_config_that_cannot_be_written_warns_with_the_reason, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_oversized_config_warning_repeats_until_applied, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_oversized_config_warning_is_not_restarted_by_another_hash, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_timed_out_config_warning_repeats_only_with_a_new_failure, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_remote_conf_disabled_applies_without_validating, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_copy_failure_clears_mark_and_rolls_back, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_rename_failure_clears_mark_and_rolls_back, setup_test, teardown_test),

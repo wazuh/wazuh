@@ -66,7 +66,7 @@ void hc_notify_now(void *handle)
     (void)handle;
 }
 
-bool hc_set_config_hash(void *handle, const char *config_hash)
+bool hc_config_apply_failed(void *handle, const char *config_hash)
 {
     (void)handle;
     (void)config_hash;

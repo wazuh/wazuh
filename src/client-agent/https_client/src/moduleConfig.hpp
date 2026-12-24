@@ -72,9 +72,12 @@ struct ModuleConfig
         uint32_t rejectedRetryIntervalS {60};
 
         /// Safety bound for a remote_upgrade WPK download: stops a
-        /// hostile or faulty manager exhausting disk. WPKs are tens of MB,
-        /// much larger than merged.mg, hence the bigger default than config's.
+        /// hostile or faulty manager exhausting disk. WPKs are tens of MB.
         uint64_t wpkMaxDownloadBytes {200ULL * 1024 * 1024};
+
+        /// Same bound for the shared configuration: merged.mg carries every file of the
+        /// agent's groups.
+        uint64_t configMaxDownloadBytes {1024ULL * 1024 * 1024};
 
         std::string version;
         std::string configChecksum;

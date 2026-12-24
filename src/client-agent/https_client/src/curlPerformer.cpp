@@ -202,6 +202,8 @@ HttpResponse CurlPerformer::attemptOnce(const HttpRequestSpec& spec, bool useFal
     response.tlsFailure = handle->tlsFailureDetail();
     response.caFileLoadFailed = handle->caFileLoadFailed();
     response.contentDecodingFailed = handle->contentDecodingFailed() || contentCoding.refused();
+    response.sizeLimitExceeded = handle->sizeLimitExceeded();
+    response.fileWriteError = handle->fileWriteError();
     response.curlError += contentCoding.refusalNote(); // curl's own text only says the header write failed.
     return response;
 }

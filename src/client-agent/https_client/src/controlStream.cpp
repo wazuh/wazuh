@@ -34,6 +34,12 @@ namespace
         return spec;
     }
 
+    /// A configuration over the size limit costs a transfer of up to that limit to find out again.
+    constexpr ConfigRetryBackoff::Waits OVERSIZED_CONFIG_WAITS {std::chrono::minutes {10}, std::chrono::hours {4}};
+
+    /// Any other failure may be short-lived, and the modules may be on hold for this configuration.
+    constexpr ConfigRetryBackoff::Waits FAILED_CONFIG_WAITS {std::chrono::seconds {30}, std::chrono::minutes {10}};
+
     std::string jsonField(const nlohmann::json& object, const char* key)
     {
         const auto it = object.find(key);
@@ -232,6 +238,7 @@ ControlStream::ControlStream(const ModuleConfig& config, IHttpPerformer& perform
     , m_fetcher(config, performer, signer, clock, random, spoolFactory, authGate, compressionGate)
     , m_wpkFetcher(config, performer, signer, clock, random, spoolFactory, authGate, compressionGate)
     , m_configHash(configHash)
+    , m_configRetry(clock)
     , m_caPublication(caPublication)
     , m_cluster(cluster)
     , m_authGate(authGate)
@@ -626,21 +633,61 @@ void ControlStream::maybeDownloadConfig(const std::string& managerHash, const st
         return; // Nothing reported, not resolved yet, or already in sync.
     }
 
+    if (m_configRetry.isWaiting(managerHash))
+    {
+        LOGFN_DEBUG2(m_logFn, "Manager config %s failed recently; not downloading it again yet.",
+                     managerHash.c_str());
+        return;
+    }
+
     LOGFN_DEBUG1(m_logFn, "Manager config hash %s differs from the local one (%s); downloading "
                  "the new configuration (resource '%s').", managerHash.c_str(), localHash.c_str(),
                  resourceId.c_str());
-    auto file = m_fetcher.fetch(managerHash, resourceId, waiter);
+    auto download = m_fetcher.fetch(managerHash, resourceId, waiter);
 
-    if (!file)
+    if (!download.file)
     {
-        return; // Logged by the fetcher; the next notify re-triggers it.
+        handleFailedConfigDownload(managerHash, download);
+        return;
     }
 
     // Optimistic: the module verified the bytes, so it adopts the hash before
-    // delivery. A consumer whose apply fails corrects it via
-    // hc_set_config_hash and the next mismatch re-downloads.
+    // delivery. A consumer whose apply fails says so with
+    // hc_config_apply_failed() and it is downloaded again after a wait.
     m_configHash.set(managerHash);
-    m_sink.onConfigDownloaded(managerHash, std::move(file));
+    m_sink.onConfigDownloaded(managerHash, std::move(download.file));
+}
+
+void ControlStream::configApplyFailed(const std::string& hash)
+{
+    // The wait first: once the hash is cleared, the next notify may download it.
+    m_configRetry.recordFailure(hash, FAILED_CONFIG_WAITS);
+    m_configHash.clearIf(hash);
+}
+
+void ControlStream::handleFailedConfigDownload(const std::string& hash, const ConfigDownload& download)
+{
+    switch (download.failure)
+    {
+        case ConfigDownloadFailure::TooLarge:
+            m_configRetry.recordFailure(hash, OVERSIZED_CONFIG_WAITS);
+            m_sink.onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TOO_LARGE, download.detail);
+            break;
+
+        case ConfigDownloadFailure::TimedOut:
+            m_configRetry.recordFailure(hash, FAILED_CONFIG_WAITS);
+            m_sink.onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TIMED_OUT, download.detail);
+            break;
+
+        case ConfigDownloadFailure::NotWritten:
+            m_configRetry.recordFailure(hash, FAILED_CONFIG_WAITS);
+            m_sink.onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_NOT_WRITTEN, download.detail);
+            break;
+
+        case ConfigDownloadFailure::None:
+        case ConfigDownloadFailure::Other:
+            break; // Logged by the fetcher; the next notify re-triggers the download.
+    }
 }
 
 /* agent.groups is otherwise a Startup-only fact on the C side (see

@@ -50,6 +50,9 @@ namespace
     /// Two zstd blocks, so half a frame still decodes to something.
     constexpr size_t CONFIG_BYTES = 256 * 1024;
 
+    /// agent.https_config_max_download_bytes for these tests: above CONFIG_BYTES, small enough to exceed quickly.
+    constexpr size_t CONFIG_CAP = 1024 * 1024;
+
     /// FakeManager takes fourteen positional arguments before the one this suite cares about.
     FakeManager downloadManager(uint16_t port, const std::string& blob, const DownloadOptions& download)
     {
@@ -74,6 +77,7 @@ namespace
         config.stateful_timeout_ms = 20000;  // The /download timeout class.
         config.backoff_base_ms = 1;          // A retry only has to happen, not wait.
         config.backoff_cap_ms = 5;
+        config.config_max_download_bytes = CONFIG_CAP;
         return ModuleConfig::fromC(config);
     }
 
@@ -157,7 +161,7 @@ namespace
 
             std::shared_ptr<SpoolFile> fetchConfig(const std::string& blob)
             {
-                return m_configFetcher.fetch(sha256Hex(blob.data(), blob.size()), FAKE_MANAGER_CONFIG_TOKEN, m_waiter);
+                return m_configFetcher.fetch(sha256Hex(blob.data(), blob.size()), FAKE_MANAGER_CONFIG_TOKEN, m_waiter).file;
             }
 
             std::shared_ptr<SpoolFile> fetchWpk()
@@ -371,23 +375,19 @@ TEST(ConfigDownloadComponentTest, AStreamCutBeforeItsLastChunkIsDiscarded)
     EXPECT_EQ(0u, downloader.filesLeft());
 }
 
-// A decompression bomb: a few KiB of zstd that expand past the 64 MiB config cap
-// (CONFIG_MAX_DOWNLOAD_BYTES). The cap counts decoded bytes, and it's curl's own (63) that stops
-// the transfer, before the file sink's backstop would (23).
+// A decompression bomb: a few KiB of zstd that expand past the config cap. The cap counts decoded
+// bytes, and it's curl's own (63) that stops the transfer, before the file sink's backstop would (23).
 TEST(ConfigDownloadComponentTest, AFrameThatExpandsPastTheCapIsStoppedThere)
 {
-    const std::string blob(64ULL * 1024 * 1024 + 1, 'x');
+    const std::string blob(CONFIG_CAP + 1, 'x');
     const uint16_t port = DOWNLOAD_PORT + 6;
     auto manager = downloadManager(port, blob, DownloadReply::Zstd);
     Downloader downloader {port};
 
     EXPECT_EQ(nullptr, downloader.fetchConfig(blob));
-    ASSERT_EQ(2u, downloader.attempts().size());
-
-    for (const auto& attempt : downloader.attempts())
-    {
-        EXPECT_TRUE(curlErrorIs(attempt, "63")) << attempt.curlError;
-    }
+    ASSERT_EQ(1u, downloader.attempts().size()); // It would be cut at the same byte again.
+    EXPECT_TRUE(curlErrorIs(downloader.attempts().front(), "63")) << downloader.attempts().front().curlError;
+    EXPECT_TRUE(downloader.attempts().front().sizeLimitExceeded);
 
     EXPECT_EQ(0u, downloader.filesLeft());
 }

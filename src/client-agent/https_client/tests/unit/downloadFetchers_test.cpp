@@ -29,6 +29,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cerrno>
+#include <system_error>
 #include <algorithm>
 #include <chrono>
 #include <cstring>
@@ -109,11 +111,23 @@ TEST_F(DownloadFetchersTest, TheConfigDownloadOffersZstd)
 {
     const auto sent = sentBy([this]
     {
-        return m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter);
+        return m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).file;
     });
 
     EXPECT_EQ("/download", sent.target);
     EXPECT_EQ("zstd", sent.acceptEncoding);
+}
+
+TEST_F(DownloadFetchersTest, TheConfigDownloadIsCappedByItsOwnOption)
+{
+    m_config.configMaxDownloadBytes = 12345;
+
+    const auto sent = sentBy([this]
+    {
+        return m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).file;
+    });
+
+    EXPECT_EQ(12345u, sent.maxResponseBytes);
 }
 
 TEST_F(DownloadFetchersTest, TheWpkDownloadOffersNoEncoding)
@@ -185,7 +199,7 @@ namespace
             std::shared_ptr<SpoolFile> fetch(const std::string& expectedHash = "0123abcd")
             {
                 m_waiter.script({true});
-                return m_configFetcher.fetch(expectedHash, "cfg-token", m_waiter);
+                return m_configFetcher.fetch(expectedHash, "cfg-token", m_waiter).file;
             }
 
             std::function<HttpResponse(const HttpRequestSpec&)> m_reply;
@@ -270,6 +284,68 @@ TEST_F(ConfigDownloadLogTest, AnUndecodable503StillDefersTheRetryByItsRetryAfter
 
     ASSERT_FALSE(m_waiter.requestedDelays().empty());
     EXPECT_EQ(std::chrono::milliseconds {120000}, m_waiter.requestedDelays().front());
+}
+
+TEST_F(ConfigDownloadLogTest, AnOversizedDownloadIsNotRetriedAndSaysSo)
+{
+    auto oversized = failedAttempt(TransportStatus::OtherError, "(63) Maximum file size exceeded", false);
+    oversized.sizeLimitExceeded = true;
+    answer(oversized);
+
+    EXPECT_EQ(ConfigDownloadFailure::TooLarge, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
+
+    EXPECT_TRUE(m_waiter.requestedDelays().empty()); // No wait: no second attempt.
+    EXPECT_FALSE(loggedAt(DEBUG_LEVEL, "stopped at 1073741824 bytes").empty());
+}
+
+TEST_F(ConfigDownloadLogTest, ADownloadThatCannotBeWrittenIsNotRetriedAndNamesTheFile)
+{
+    auto full = failedAttempt(TransportStatus::OtherError, "(23) Failure writing output to destination", false);
+    full.fileWriteError = ENOSPC;
+    answer(full);
+
+    const auto download = m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter);
+
+    EXPECT_EQ(ConfigDownloadFailure::NotWritten, download.failure);
+    EXPECT_EQ(0u, download.detail.find(::testing::TempDir())) << download.detail;
+    EXPECT_NE(std::string::npos, download.detail.find(std::generic_category().message(ENOSPC))) << download.detail;
+    EXPECT_TRUE(m_waiter.requestedDelays().empty());
+}
+
+// An error page over the cap says nothing about the size of the configuration.
+TEST_F(ConfigDownloadLogTest, AnOversizedErrorReplyIsNotAnOversizedConfiguration)
+{
+    HttpResponse oversized = notFound();
+    oversized.sizeLimitExceeded = true;
+    answer(oversized);
+
+    EXPECT_EQ(ConfigDownloadFailure::Other, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
+}
+
+// Nor does a stalled one about how long it takes. It gets its second attempt, as before.
+TEST_F(ConfigDownloadLogTest, AStalledErrorReplyIsNotASlowConfiguration)
+{
+    auto stalled = failedAttempt(TransportStatus::Timeout, "(28) Operation timed out", false);
+    stalled.httpCode = 503;
+    stalled.requestSent = true;
+    answer(stalled);
+    m_waiter.script({true});
+
+    EXPECT_EQ(ConfigDownloadFailure::Other, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
+    EXPECT_EQ(1u, m_waiter.requestedDelays().size());
+}
+
+// Only once the manager has the request does a timeout say the configuration took too long.
+TEST_F(ConfigDownloadLogTest, ATimeoutCountsOnlyAfterTheRequestWasSent)
+{
+    auto timeout = failedAttempt(TransportStatus::Timeout, "(28) Operation timed out", false);
+    answer(timeout);
+    m_waiter.script({true, true});
+    EXPECT_EQ(ConfigDownloadFailure::Other, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
+
+    timeout.requestSent = true;
+    answer(timeout);
+    EXPECT_EQ(ConfigDownloadFailure::TimedOut, m_configFetcher.fetch("0123abcd", "cfg-token", m_waiter).failure);
 }
 
 // The next notify usually fixes these, so they stay out of the default log level.
