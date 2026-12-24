@@ -1,5 +1,6 @@
 import pytest
 import docker
+import threading
 import time
 import requests
 import logging
@@ -1173,3 +1174,49 @@ def test_reindex_with_stale_template(opensearch):
     log = run_connector_until_initialized(test_name, "log2.out")
     assert "Blocking write operations" not in log
     assert document_count(VD_INDEX) == 5
+
+
+@pytest.mark.parametrize('opensearch', [False], indirect=True)
+def test_reindex_with_user_template(opensearch):
+    os.chdir(Path(__file__).parent.parent.parent.parent)
+    test_name = 'test_reindex_with_stale_template'  # The same configuration.
+
+    # The indexer creates the index from this template and not from the shipped one: its settings apply, but it has no
+    # mappings.
+    response = requests.put(f'http://{GLOBAL_URL}/_index_template/user_template', json={
+        'index_patterns': ['wazuh-states-*'], 'priority': 500,
+        'template': {'settings': {'index': {'number_of_replicas': 1}}}})
+    assert response.status_code == 200, response.text
+    create_old_index(VD_INDEX, [vd_document(f'CVE-2024-000{position}') for position in range(5)])
+
+    log = run_connector_until_initialized(test_name, "log.out")
+    assert "Blocking write operations" in log, "The index was not migrated"
+    properties = assert_shipped_vulnerability_fields(VD_INDEX)
+    assert properties['agent']['properties']['id']['type'] == 'keyword'
+    settings = requests.get(f'http://{GLOBAL_URL}/{VD_INDEX}/_settings').json()[VD_INDEX]['settings']['index']
+    assert settings['number_of_replicas'] == '1'
+    assert document_count(VD_INDEX) == 5
+
+    # The index has the shipped mappings, so the next start does not migrate it again.
+    log = run_connector_until_initialized(test_name, "log2.out")
+    assert "Blocking write operations" not in log
+
+
+@pytest.mark.parametrize('opensearch', [False], indirect=True)
+def test_wait_for_another_manager(opensearch):
+    os.chdir(Path(__file__).parent.parent.parent.parent)
+    test_name = 'test_reindex_with_stale_template'  # The same configuration.
+
+    # Another manager of the cluster migrates the index: it has made the backup and deletes the index 5 seconds later.
+    create_old_index(VD_INDEX, [vd_document(f'CVE-2024-000{position}') for position in range(5)])
+    index_url = f'http://{GLOBAL_URL}/{VD_INDEX}'
+    for step in ('_block/write', f'_clone/{VD_INDEX}-backup'):
+        response = requests.put(f'{index_url}/{step}')
+        assert response.status_code == 200, response.text
+    threading.Timer(5, requests.delete, [index_url]).start()
+
+    log = run_connector_until_initialized(test_name, "log.out")
+    assert "Another manager may be migrating the index" in log
+    assert "Blocking write operations" not in log
+    assert_shipped_vulnerability_fields(VD_INDEX)
+    assert document_count(f'{VD_INDEX}-backup') == 5
