@@ -35,7 +35,7 @@ static void warn_too_large(const char *effect)
 {
     mwarn("The shared configuration the manager provides (hash=%s) is larger than "
           "agent.https_config_max_download_bytes (%" PRIu64 " bytes); %s until the manager provides a "
-          "smaller one or the limit is raised.", pending.hash, max_bytes, effect);
+          "smaller one, or the limit is raised and the agent restarted.", pending.hash, max_bytes, effect);
 }
 
 static void warn_timed_out(const char *effect)
@@ -65,6 +65,11 @@ static void warn_pending(time_t now)
     pending.warned_at = now;
 }
 
+static bool is_pending(const char *hash)
+{
+    return pending.hash[0] && hash && strcmp(hash, pending.hash) == 0;
+}
+
 static bool interval_elapsed(time_t now)
 {
     return now - pending.warned_at >= SHARED_CONFIG_WARN_INTERVAL;
@@ -79,32 +84,26 @@ void shared_config_warning_reset(uint64_t max_download_bytes, uint32_t download_
 
 void shared_config_warning_raise(shared_config_problem_t problem, const char *hash, time_t now)
 {
-    const char *reported = hash ? hash : "?";
-
-    if (pending.problem == problem && strcmp(pending.hash, reported) == 0 && !interval_elapsed(now)) {
+    if (pending.problem == problem && is_pending(hash) && !interval_elapsed(now)) {
         return;
     }
 
     pending.problem = problem;
-    snprintf(pending.hash, sizeof(pending.hash), "%s", reported);
+    snprintf(pending.hash, sizeof(pending.hash), "%s", hash ? hash : "?");
     warn_pending(now);
 }
 
 void shared_config_warning_on_manager_hash(const char *manager_hash, time_t now)
 {
-    if (!pending.hash[0]) {
-        return;
-    }
-
-    if (!manager_hash || strcmp(manager_hash, pending.hash) != 0) {
-        // The manager moved on; whatever it advertises now is downloaded
-        // and validated on its own.
-        pending.hash[0] = '\0';
-        return;
-    }
-
-    // A timed out download is tried again right after this, and reports itself if it fails.
-    if (pending.problem != SHARED_CONFIG_TIMED_OUT && interval_elapsed(now)) {
+    // A download that timed out is tried again on its own, and reports itself if it fails.
+    if (is_pending(manager_hash) && pending.problem != SHARED_CONFIG_TIMED_OUT && interval_elapsed(now)) {
         warn_pending(now);
+    }
+}
+
+void shared_config_warning_on_applied(const char *hash)
+{
+    if (is_pending(hash)) {
+        pending.hash[0] = '\0';
     }
 }

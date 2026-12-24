@@ -1105,7 +1105,7 @@ static void bridge_on_manager_config_hash(const char *config_hash, void *user_da
 
     startup_gate_check_manager_config_hash(config_hash);
 
-    shared_config_warning_on_manager_hash(config_hash, now);
+    shared_config_warning_on_manager_hash(config_hash, w_get_monotonic_time());
 }
 
 /* The module has already logged the attempt at debug level; this is what tells
@@ -1117,7 +1117,7 @@ static void bridge_on_config_download_failed(const char *config_hash, int failur
     const shared_config_problem_t problem =
         failure == HC_CONFIG_DOWNLOAD_TOO_LARGE ? SHARED_CONFIG_TOO_LARGE : SHARED_CONFIG_TIMED_OUT;
 
-    shared_config_warning_raise(problem, config_hash, time(NULL));
+    shared_config_warning_raise(problem, config_hash, w_get_monotonic_time());
 }
 
 /* Notify-driven groups refresh: a group-only change never re-triggers a Startup
@@ -1440,7 +1440,7 @@ static void bridge_on_config_downloaded(const char *config_hash, const char *fil
         /* Invalid remote configuration: verifyRemoteConf() already reported it
          * to the manager (AG_IN_RCON). */
         bridge_shared_restore(handle);
-        shared_config_warning_raise(SHARED_CONFIG_INVALID, config_hash, time(NULL));
+        shared_config_warning_raise(SHARED_CONFIG_INVALID, config_hash, w_get_monotonic_time());
         return;
     }
 
@@ -1467,6 +1467,8 @@ static void bridge_on_config_downloaded(const char *config_hash, const char *fil
         }
         return;
     }
+
+    shared_config_warning_on_applied(config_hash);
 
     if (!agt->flags.remote_conf) {
         /* The files are in place either way, but nothing reloads or gates on

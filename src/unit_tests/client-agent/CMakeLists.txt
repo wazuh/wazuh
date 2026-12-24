@@ -229,6 +229,7 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
                                 -Wl,--wrap,getDefine_Int_default \
                                 -Wl,--wrap,w_copy_file -Wl,--wrap,UnmergeFiles -Wl,--wrap,cldir_ex_ignore \
                                 -Wl,--wrap,IsFile -Wl,--wrap,rename_ex -Wl,--wrap,time \
+                                -Wl,--wrap,w_get_monotonic_time \
                                 -Wl,--wrap,startup_gate_mark_download_pending \
                                 -Wl,--wrap,startup_gate_clear_download_pending \
                                 -Wl,--wrap,wfopen -Wl,--wrap,w_fopen_nofollow -Wl,--wrap,unlink \
