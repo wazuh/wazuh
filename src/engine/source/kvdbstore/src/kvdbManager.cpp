@@ -19,6 +19,7 @@ std::shared_ptr<IKVDBHandler> KVDBManager::getKVDBHandler(const cm::store::ICMSt
 {
     const auto& nsId = nsReader.getNamespaceId();
 
+    std::uint64_t invalidationsAtRead {0};
     {
         // Fast path: read lock + cache hit
         std::shared_lock<std::shared_mutex> rlk(m_mutex);
@@ -32,6 +33,7 @@ std::shared_ptr<IKVDBHandler> KVDBManager::getKVDBHandler(const cm::store::ICMSt
                 }
             }
         }
+        invalidationsAtRead = m_invalidations;
     }
 
     json::Json j = nsReader.getResourceByName<cm::store::dataType::KVDB>(dbName).getData();
@@ -55,6 +57,12 @@ std::shared_ptr<IKVDBHandler> KVDBManager::getKVDBHandler(const cm::store::ICMSt
     {
         // Publish to cache (write lock)
         std::unique_lock<std::shared_mutex> wlk(m_mutex);
+        if (invalidationsAtRead != m_invalidations)
+        {
+            // The store may have changed after this copy was read: hand it out without caching it
+            return std::make_shared<KVDBHandler>(std::move(cstore));
+        }
+
         auto& dbMap = m_registry[nsId];
         auto it = dbMap.find(dbName);
         if (it != dbMap.end())
@@ -78,6 +86,24 @@ std::shared_ptr<IKVDBHandler> KVDBManager::getKVDBHandler(const cm::store::ICMSt
     }
 
     return std::make_shared<KVDBHandler>(std::move(cstore));
+}
+
+void KVDBManager::invalidate(const cm::store::NamespaceId& nsId, const std::string& dbName) noexcept
+{
+    std::unique_lock<std::shared_mutex> wlk(m_mutex);
+    ++m_invalidations;
+
+    if (auto nsIt = m_registry.find(nsId); nsIt != m_registry.end())
+    {
+        nsIt->second.erase(dbName);
+    }
+}
+
+void KVDBManager::invalidateNamespace(const cm::store::NamespaceId& nsId) noexcept
+{
+    std::unique_lock<std::shared_mutex> wlk(m_mutex);
+    ++m_invalidations;
+    m_registry.erase(nsId);
 }
 
 } // namespace kvdbstore

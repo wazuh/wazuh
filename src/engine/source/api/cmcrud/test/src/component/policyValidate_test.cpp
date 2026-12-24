@@ -25,6 +25,7 @@
 #include <cmstore/cmstore.hpp>
 #include <fastmetrics/mockCounter.hpp>
 #include <fastmetrics/mockManager.hpp>
+#include <kvdbstore/kvdbManager.hpp>
 #include <queue/mockQueue.hpp>
 #include <rawevtindexer/mockraweventindexer.hpp>
 #include <router/orchestrator.hpp>
@@ -99,6 +100,7 @@ protected:
     std::unique_ptr<TempDir> m_outputsDir;
     std::shared_ptr<cm::store::CMStore> m_store;
     std::shared_ptr<builder::mocks::MockValidator> m_validator;
+    std::shared_ptr<kvdbstore::KVDBManager> m_kvdbManager;
     std::shared_ptr<cm::crud::CrudService> m_crud;
 
     std::shared_ptr<builder::mocks::MockBuilder> m_mockBuilder;
@@ -132,7 +134,8 @@ protected:
             .WillByDefault(testing::Return(builder::mocks::validateOk()));
         ON_CALL(*m_validator, softPolicyValidate(testing::_, testing::_))
             .WillByDefault(testing::Return(builder::mocks::validateOk()));
-        m_crud = std::make_shared<cm::crud::CrudService>(m_store, m_validator);
+        m_kvdbManager = std::make_shared<kvdbstore::KVDBManager>();
+        m_crud = std::make_shared<cm::crud::CrudService>(m_store, m_validator, m_kvdbManager);
 
         SingletonLocator::registerManager<fastmetrics::IManager,
                                           base::PtrSingleton<fastmetrics::IManager, fastmetrics::MockManager>>();

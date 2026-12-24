@@ -22,6 +22,11 @@ public:
                 getKVDBHandler,
                 (const cm::store::ICMStoreNSReader& nsReader, const std::string& dbName),
                 (override));
+    MOCK_METHOD(void,
+                invalidate,
+                (const cm::store::NamespaceId& nsId, const std::string& dbName),
+                (noexcept, override));
+    MOCK_METHOD(void, invalidateNamespace, (const cm::store::NamespaceId& nsId), (noexcept, override));
 };
 
 } // namespace kvdbstore::mocks

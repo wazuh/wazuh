@@ -24,14 +24,15 @@ The routes that reach this module (`/_internal/content/*` and the public `/conte
   │  • Asset adaptation (canonical ordering) │
   │  • Validation delegation                 │
   │  • Import orchestration with rollback    │
-  └──────┬─────────────────────┬─────────────┘
-         │ ICMStore            │ IValidator
-         ▼                     ▼
-  ┌──────────────┐     ┌─────────────────┐
-  │   cmstore    │     │ builder module  │
-  │ (persistent  │     │ (structural     │
-  │  content)    │     │  validation)    │
-  └──────────────┘     └─────────────────┘
+  │  • KVDB cache invalidation               │
+  └──────┬───────────────┬───────────────┬───┘
+         │ ICMStore      │ IValidator    │ IKVDBManager
+         ▼               ▼               ▼
+  ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
+  │   cmstore    │ │   builder    │ │  kvdbstore   │
+  │ (persistent  │ │ (structural  │ │ (loaded KVDB │
+  │  content)    │ │  validation) │ │  copies)     │
+  └──────────────┘ └──────────────┘ └──────────────┘
 ```
 
 ## Key Concepts
@@ -178,11 +179,13 @@ class CrudService final : public ICrudService
 {
 public:
     CrudService(const std::shared_ptr<cm::store::ICMStore>& store,
-                const std::shared_ptr<builder::IValidator>& validator);
+                const std::shared_ptr<builder::IValidator>& validator,
+                const std::shared_ptr<kvdbstore::IKVDBManager>& kvdbManager);
     // ...
 private:
     std::weak_ptr<cm::store::ICMStore> m_store;
     std::weak_ptr<builder::IValidator> m_validator;
+    std::weak_ptr<kvdbstore::IKVDBManager> m_kvdbManager;
 
     std::shared_ptr<cm::store::ICMStore> getStore() const;
     std::shared_ptr<builder::IValidator> getValidator() const;
@@ -193,10 +196,15 @@ private:
 
     std::shared_ptr<cm::store::ICMStoreNSReader> getNamespaceStoreView(nsId) const;
     std::shared_ptr<cm::store::ICMstoreNS>       getNamespaceStore(nsId) const;
+
+    auto changeStore(nsId, change) const;
+    void updateByUUID(nsId, ns, uuid, name, content) const;
+    void forgetLoadedKvdb(nsId, name) const noexcept;
+    void forgetLoadedKvdbs(nsId) const noexcept;
 };
 ```
 
-The constructor throws `std::invalid_argument` on a null store or validator. Dependencies are held as `std::weak_ptr`; `getStore()` / `getValidator()` lock them and throw `std::runtime_error` (`CMStore is no longer available`, `Validator is no longer available`) once the owner has released them. `getNamespaceStore*()` throw `Namespace '<ns>' does not exist` when the store returns no handle; the production `CMStore` throws `Namespace does not exist: <ns>` itself first.
+The constructor throws `std::invalid_argument` on a null store, validator or KVDB manager. Dependencies are held as `std::weak_ptr`; `getStore()` / `getValidator()` lock them and throw `std::runtime_error` (`CMStore is no longer available`, `Validator is no longer available`) once the owner has released them. `forgetLoadedKvdb()` / `forgetLoadedKvdbs()` do nothing once the KVDB manager is gone: it has no loaded copy left. `getNamespaceStore*()` throw `Namespace '<ns>' does not exist` when the store returns no handle; the production `CMStore` throws `Namespace does not exist: <ns>` itself first.
 
 ### Anonymous-Namespace Helpers (`cmcrudservice.cpp`)
 
@@ -217,9 +225,30 @@ The constructor throws `std::invalid_argument` on a null store or validator. Dep
 1. Resolve the namespace (`getNamespaceStore`).
 2. Branch by `ResourceType`:
    - **INTEGRATION** — `integrationFromDocument(…, requireUUID=false)`, `validateIntegration()`, then `updateResourceByUUID(uuid, name, …)` if `existsByUUIDWithType()` else `createResource`. A title (`/metadata/title`) that differs from the stored name renames the integration: the store moves its file, its name index entry and the lookups by name to the new title, and refuses a title another integration already has.
-   - **KVDB** — `kvdbFromDocument(…, requireUUID=false)` (no validator call), then update by UUID or create, same rule; a new title renames the KVDB the same way. A decoder that still calls `kvdb_lookup` with the old name no longer builds.
+   - **KVDB** — `kvdbFromDocument(…, requireUUID=false)` (no validator call), then update by UUID or create, same rule; a new title renames the KVDB the same way. A decoder that still calls `kvdb_lookup` with the old name no longer builds. After the store call the loaded copy of the KVDB is invalidated in `kvdbstore` (the name the store reports it had, and the new name after a rename), so the next build of a route or tester session reads the stored content; see [KVDB cache invalidation](#kvdb-cache-invalidation).
    - **DECODER / FILTER / OUTPUT** — adapt via `adaptDecoder/Filter/Output()`, check the name prefix matches the type, `validateAsset()`, then `updateResourceByName` if `assetExistsByName()` else `createResource`.
 3. On any failure, throw `std::runtime_error`.
+
+#### KVDB cache invalidation
+
+`kvdbstore::KVDBManager` keeps one loaded copy per namespace and KVDB name for as long as an environment uses it and nothing invalidates it, and a reload builds the new environment while the old one still runs. `CrudService` therefore tells the manager, after the store call and never before:
+
+| Operation | Call |
+|---|---|
+| `upsertResource` that creates a KVDB | `invalidate(nsId, name)` |
+| `upsertResource` that updates a KVDB or an integration by UUID | If the store reports that the resource it updated is a KVDB: `invalidate(nsId, previousName)`, and `invalidate(nsId, name)` when the update renamed it. Nothing for an integration |
+| `deleteResourceByUUID` | If the store reports that it deleted a KVDB: `invalidate(nsId, name)`. Nothing for another type |
+| `deleteNamespace`, and the rollback of a failed `importNamespace` | `invalidateNamespace(nsId)` |
+| Any of the store calls above throws | `invalidateNamespace(nsId)`, and the exception continues |
+
+Two rules decide what is invalidated:
+
+- **The store says what it changed.** `updateResourceByUUID` and `deleteResourceByUUID` return the name and type the resource had, resolved under the same lock as the change. `CrudService` invalidates from that answer (`updateByUUID`, `deleteResourceByUUID`) and not from the lookup it makes before the call, which only chooses between update and create and rejects a UUID of another type. Between that lookup and the store call another request can rename or delete the resource, or delete it and create a resource of another type with the same UUID; the answer of the store is still the resource that was changed. No lock of `CrudService` is involved.
+- **A store call that throws invalidates the whole namespace.** The store writes or removes the resource file before the index of the namespace, so a call that fails may have been applied in part, and the exception does not say to which resource. The helper `changeStore(nsId, change)` calls `invalidateNamespace` and rethrows. A call the store refuses without changing anything (an unknown UUID, a name that is taken) takes the same path. It costs one more read of the store for the next build of each KVDB of that namespace, and, as every invalidation does, a build that was reading any KVDB at that moment keeps a copy no other build shares. An operation refused before any store call (an invalid payload, a UUID that belongs to another type) invalidates nothing.
+
+Both calls of `IKVDBManager` are `noexcept`, so an invalidation never replaces the exception of the store call. If the KVDB manager is gone the invalidation is skipped and the operation still succeeds.
+
+Environments already built keep the copy they have: the change reaches a tester session or a route when it is reloaded (`/_internal/tester/session/reload`, `/_internal/router/route/reload`).
 
 #### `importNamespace` (JSON document)
 
@@ -250,16 +279,16 @@ No namespace is involved.
 | Target | Type | Alias | Links |
 |---|---|---|---|
 | `cmcrud_icmcrud` | INTERFACE | `cmcrud::icmcrud` | `base`, `cmstore::icmstore` |
-| `cmcrud_cmcrud` | STATIC | `cmcrud::cmcrud` | `cmcrud::icmcrud`, `builder::ibuilder` (public); `yml` (private) |
+| `cmcrud_cmcrud` | STATIC | `cmcrud::cmcrud` | `cmcrud::icmcrud`, `builder::ibuilder`, `kvdbstore::ikvdb` (public); `yml` (private) |
 | `cmcrud_mocks` | INTERFACE | `cmcrud::mocks` | `cmcrud::icmcrud`, `GTest::gmock` |
-| `cmcrud_utest` | Executable | — | `cmcrud::cmcrud`, `cmcrud::mocks`, `cmstore::mocks`, `builder::mocks`, `GTest::gtest_main`, `GTest::gmock` |
+| `cmcrud_utest` | Executable | — | `cmcrud::cmcrud`, `cmcrud::mocks`, `cmstore::mocks`, `builder::mocks`, `kvdbstore::mocks`, `GTest::gtest_main`, `GTest::gmock` |
 | `cmcrud_ctest` | Executable | — | same as `cmcrud_utest` |
 
 The mocks and test executables exist only when `ENGINE_BUILD_TEST` is on.
 
 ## Testing
 
-- **Unit tests** (`test/src/unit/cmcrudservice_test.cpp`) — `CrudService` methods with mocked `ICMStore` and `IValidator`.
+- **Unit tests** (`test/src/unit/cmcrudservice_test.cpp`) — `CrudService` methods with mocked `ICMStore`, `IValidator` and `IKVDBManager`, including which changes invalidate a loaded KVDB: the name the store reports and not the one looked up before, both names after a rename, nothing for another resource type, and the whole namespace when the store call throws.
 - **Component tests** (`test/src/component/cmcrud_test.cpp`) — import flows and resource lifecycle, still over the mocks.
 - **Mock** (`test/mocks/cmcrud/mockcmcrud.hpp`) — `MockCrudService` implements `ICrudService` with GMock macros for downstream consumers' tests (`api/cmcrud`, `cmsync`).
 
@@ -269,4 +298,4 @@ The mocks and test executables exist only when `ENGINE_BUILD_TEST` is on.
 |---|---|---|
 | `api/cmcrud` | `cmcrud::icmcrud` | API handlers that expose namespace and resource CRUD, namespace import and resource validation |
 | `cmsync` | `cmcrud::icmcrud` | Content synchronization service that imports each space downloaded from `wazuh-indexer` |
-| `main.cpp` | `cmcrud::cmcrud` | Creates the `CrudService` with `cmStore` and the `builder::Builder` as validator, and hands it to `cmsync` and the API handlers |
+| `main.cpp` | `cmcrud::cmcrud` | Creates the `CrudService` with `cmStore`, the `builder::Builder` as validator and the `kvdbstore::KVDBManager`, and hands it to `cmsync` and the API handlers |

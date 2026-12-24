@@ -3,6 +3,7 @@
 #ifndef _KVDB_STORE_MANAGER_H
 #define _KVDB_STORE_MANAGER_H
 
+#include <cstdint>
 #include <memory>
 #include <shared_mutex>
 #include <string>
@@ -36,9 +37,14 @@ public:
     std::shared_ptr<IKVDBHandler> getKVDBHandler(const cm::store::ICMStoreNSReader& nsReader,
                                                  const std::string& dbName) override;
 
+    void invalidate(const cm::store::NamespaceId& nsId, const std::string& dbName) noexcept override;
+
+    void invalidateNamespace(const cm::store::NamespaceId& nsId) noexcept override;
+
 private:
     std::shared_mutex m_mutex;
     Registry m_registry;
+    std::uint64_t m_invalidations {0}; ///< Invalidations so far: a copy read across one of them is not cached
 };
 
 } // namespace kvdbstore
