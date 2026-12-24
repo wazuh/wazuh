@@ -118,4 +118,6 @@ Any other `type` makes the configuration fail to load. A `<wodle name="aws-s3">`
 `<service>` or `<subscriber>` also fails to load. The old module name `aws-cloudtrail` is still
 accepted, with a deprecation warning, and so is the old `<bucket>` form without a `type` attribute,
 whose text is the bucket name: it is read as a `cloudtrail` bucket and logs `Deprecated config defined;
-please use current config definition at module 'aws-s3'.`
+please use current config definition at module 'aws-s3'.` For that form only, `remove_from_bucket`, `access_key` and `secret_key`
+set directly under `<wodle name="aws-s3">` apply to that bucket; without a legacy `<bucket>` they are
+accepted and ignored.

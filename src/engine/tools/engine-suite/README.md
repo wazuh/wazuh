@@ -34,14 +34,8 @@ engine-suite/
 
 ## Engine router
 
-Route management on the engine's router (`_internal/router/*` endpoints):
-
-- `list`: Get the routes table.
-- `get <route>`: Get a route's details.
-- `add <route> <priority> <policy> [-d DESCRIPTION]`: Create a route.
-- `update <route> --priority PRIORITY`: Change a route's priority (the only field it can update).
-- `reload <route>`: Rebuild a route.
-- `delete <route>`: Delete a route.
+Route management on the engine's router (`_internal/router/*` endpoints): `list`, `get`, `add`, `update`
+(priority only), `reload` and `delete`.
 
 For more details, refer to [src/engine_router/README.md](src/engine_router/README.md).
 
@@ -77,11 +71,16 @@ For more details, refer to [src/engine_public/README.md](src/engine_public/READM
 
 ## Engine private
 
-- **Namespace Management** (`ns`): `list`, `create`, `delete` and `import` namespaces.
-- **Content Manager CRUD** (`cm -n SPACE`): `list`, `get`, `upsert` and `delete` resources, and
-  `policy-upsert`/`policy-delete` the policy, within a namespace.
-- **Geo** (`geo`): `get` the GeoIP/ASN data of an IP, and `list` the loaded databases.
-- **Raw Event Indexer** (`rawevt`): `status` of the raw event indexer.
+`engine-private [--api-socket API_SOCKET] {cm,ns,geo,rawevt} ...` (`src/engine_private/__main__.py`,
+`src/engine_private/cmds/`); `--api-socket` goes before the subcommand.
+
+- **Namespace Management** (`ns`): `list`; `create <space>`; `delete <space>`; `import <space> [-c JSON]
+  [--force]` (the namespace JSON from `-c/--jsonContent` or, when omitted, standard input).
+- **Content Manager CRUD** (`cm -n SPACE`, `-n/--space` required): `list <type>`; `get <uuid>`;
+  `upsert <type> [-c CONTENT]`; `delete <uuid>`; `policy-upsert [-c CONTENT]`; `policy-delete`. `-c/--content`
+  takes the JSON or YAML text itself; when omitted it is read from standard input.
+- **Geo** (`geo`): `get <ip>` prints the GeoIP/ASN data of an IP as JSON; `list` prints the databases in use.
+- **Raw Event Indexer** (`rawevt`): `status` prints `enabled` or `disabled`.
 
 These are internal-only operations (`_internal/*` endpoints), not intended for use outside development and
 testing.

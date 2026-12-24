@@ -179,7 +179,7 @@ options:
                         Absolute or relative path where the description of the helper function is located
   --input-dir INPUT_DIR
                         Absolute or relative path where the directory that contains the descriptions of the auxiliary functions is located
-  --exporter EXPORTER   Absolute or relative path of the directory where the generated test files will be located
+  --exporter EXPORTER   Output format: mark_down (default), html or pdf
   -o OUTPUT_PATH, --output-path OUTPUT_PATH
                         Absolute or relative path of the directory where the generated documentation files will be located
 ```

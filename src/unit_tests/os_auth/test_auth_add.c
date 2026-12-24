@@ -134,10 +134,31 @@ static void test_w_auth_add_agent_limit_reached(void **state) {
     assert_null(new_key);
 }
 
+static void test_w_auth_add_agent_no_id_left(void **state) {
+    char response[2048] = {0};
+    w_err_t err;
+
+    config.max_agents = 0;
+    keys.id_counter = AGENT_ID_MAX;
+
+    new_id = NULL;
+    new_key = NULL;
+
+    expect_string(__wrap__merror, formatted_msg,
+                  "Unable to add agent: agent1. No automatic agent ID is left (the last one is 99999999).");
+
+    err = w_auth_add_agent(response, "192.0.0.0", "agent1", &new_id, &new_key);
+    assert_int_equal(err, OS_INVALID);
+    assert_string_equal(response, "ERROR: No agent ID left");
+    assert_null(new_id);
+    assert_null(new_key);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_teardown(test_w_auth_add_agent, teardown_add_agent),
         cmocka_unit_test_teardown(test_w_auth_add_agent_limit_reached, teardown_add_agent),
+        cmocka_unit_test_teardown(test_w_auth_add_agent_no_id_left, teardown_add_agent),
     };
 
     return cmocka_run_group_tests(tests, setup_group, teardown_group);

@@ -88,15 +88,15 @@ wazuh-manager-analysisd [-f] [-t] [-d [-d]] [-h] [-V]
 | Option | Effect |
 |--------|--------|
 | `-f` | Run in the foreground instead of daemonizing. |
-| `-t` | Test the configuration and exit. In manager mode it validates `/etc/wazuh-manager/wazuh-manager.conf`, including the files it references, then loads the internal options file as a start does (types and [ranges](#how-values-are-resolved)), then checks the local [output files](ref-output.md) under `analysisd.output_path` (read as the `wazuh-manager` user with the reader a start uses: `default/` present, every file of every folder valid YAML with an `output/<name>/<version>` `name` and a boolean `enabled`, and no folder without an output file; they are not built), and exits `0`, or prints `Error loading configuration: <reason>` or `Error loading the outputs: <reason>` to stderr and exits `1`. In standalone mode it exits `0` without checking anything. |
+| `-t` | Test the configuration and exit. In manager mode it validates `/etc/wazuh-manager/wazuh-manager.conf`, including the files it references, then loads the internal options file as a start does (types and [ranges](#how-values-are-resolved)), then checks the local [output files](ref-output.md#output-files) under `analysisd.output_path` (read as the `wazuh-manager` user with the reader a start uses: `default/` present, every `.yml`/`.yaml` file of every folder valid YAML with an `output/<name>/<version>` `name` and a boolean `enabled`, and no folder without an output file; they are not built), and exits `0`, or prints `Error loading configuration: <reason>` or `Error loading the outputs: <reason>` to stderr and exits `1`. In standalone mode it exits `0` without checking anything. |
 | `-d` | Debug logging for this run: once for debug, twice or more for trace. It takes priority over `analysisd.debug` (`analysisd.logging_level` in standalone mode). |
 | `-h` | Print the usage to stdout and exit `0`. An unknown option prints the error and the usage to stderr and exits `1`. |
 | `-V` | Print the version (`Wazuh v<version> - Wazuh Inc.`) to stderr, as the other manager daemons do, and exit `0`. |
 
-`wazuh-manager-control start` runs `wazuh-manager-analysisd -t` (with `-d` while debug is enabled with
-`wazuh-manager-control enable debug`) as one of its start checks, then launches the daemon **without any option**.
-The debug level of the running engine is therefore set only by `analysisd.debug`, not by
-`wazuh-manager-control enable debug`.
+`wazuh-manager-control start` runs `wazuh-manager-analysisd -t` as one of its start checks, then launches the
+daemon; while debug is enabled with `wazuh-manager-control enable debug`, both get `-d`. The running engine then
+logs at debug level whatever `analysisd.debug` says, `2` included: the one `-d` takes priority, so trace
+needs the switch disabled and `analysisd.debug=2`. Without the switch, `analysisd.debug` alone sets the level.
 
 After launching it, `start` waits up to 10 seconds for the PID file
 `/var/wazuh-manager/var/run/wazuh-manager-analysisd-<pid>.pid`, then sends `GET /status` to
@@ -193,10 +193,23 @@ which it only reads); they must remain owned by `wazuh-manager` (see [Process pr
 
 ### Agent metadata cache
 
+The cache keeps one parsed agent header per agent for the batches of `POST /events/enriched`, so a header repeated
+batch after batch is parsed once. It exists only while `analysisd.server_enable_event_processing` is `true`. A
+header that does not fit the entry or byte limit is still parsed and processed, only not kept (see
+[Agent cache metrics](README.md#agent-cache-metrics) for the bypass counters and the warning).
+
 | Setting | Env var | Description | Default | Mode |
 |:--|:--|:--|:--:|:--:|
-| `analysisd.agent_metadata_cache_ttl` | `WAZUH_AGENT_METADATA_CACHE_TTL` | Time-to-live in seconds for cached agent metadata. Allowed range: `1` to `86400`, else the engine fails to start. | `300` | both |
-| `analysisd.agent_metadata_cache_clean_interval` | `WAZUH_AGENT_METADATA_CACHE_CLEAN_INTERVAL` | Interval in seconds between best-effort evictions of stale agent metadata cache entries. | `60` | both |
+| `analysisd.agent_metadata_cache_max_entries` | `WAZUH_AGENT_METADATA_CACHE_MAX_ENTRIES` | Maximum number of agents whose header the cache keeps. `0` means unlimited. Allowed range: `0` to `4294967296`. | `50000` | both |
+| `analysisd.agent_metadata_cache_max_bytes` | `WAZUH_AGENT_METADATA_CACHE_MAX_BYTES` | Maximum accounted bytes the cache keeps (header and agent id lengths, parsed-document memory and a fixed per-entry overhead; not a bound on process memory). `0` means unlimited. Allowed range: `0` to `1099511627776`. | `134217728` (128 MiB) | both |
+| `analysisd.agent_metadata_cache_ttl` | `WAZUH_AGENT_METADATA_CACHE_TTL` | Seconds an entry can go unused before the periodic cleanup evicts it. Allowed range: `1` to `86400`, else the engine fails to start. | `300` | both |
+| `analysisd.agent_metadata_cache_clean_interval` | `WAZUH_AGENT_METADATA_CACHE_CLEAN_INTERVAL` | Interval in seconds between best-effort evictions of stale agent metadata cache entries. Allowed range: `1` to `86400`. | `60` | both |
+
+The ranges of `analysisd.agent_metadata_cache_max_entries`, `analysisd.agent_metadata_cache_max_bytes` and
+`analysisd.agent_metadata_cache_clean_interval` are checked when the cache is built, not when the file is loaded:
+`wazuh-manager-analysisd -t` and `wazuh-manager-control check` accept an out-of-range value, and the start then
+fails with `An error occurred while initializing the modules: analysisd.agent_metadata_cache_<setting> must be between <min> and <max>…`
+in `wazuh-manager.log`. They are not checked while event processing is disabled.
 
 ### Orchestrator
 
@@ -246,6 +259,7 @@ credentials from the keystore (see [Configuration sources](#configuration-source
 | `analysisd.ioc_indexer_connector_max_retries` | `WAZUH_IOC_INDEXER_CONNECTOR_MAX_RETRIES` | Maximum retry attempts for IoC synchronization requests to the Wazuh Indexer. | `3` | both |
 | `analysisd.ioc_indexer_connector_retry_interval` | `WAZUH_IOC_INDEXER_CONNECTOR_RETRY_INTERVAL` | Seconds between retry attempts for IoC synchronization. | `5` | both |
 | `analysisd.ioc_indexer_connector_sync_batch_size` | `WAZUH_IOC_INDEXER_CONNECTOR_SYNC_BATCH_SIZE` | Maximum number of IoC documents streamed per Wazuh Indexer page while synchronizing IoC databases. | `1000` | both |
+| `analysisd.ioc_kvdb_block_cache_bytes` | `WAZUH_IOC_KVDB_BLOCK_CACHE_BYTES` | Capacity in bytes of the one RocksDB block cache shared by all IoC stores; it bounds the data blocks they keep in memory, loads included (a load reads without filling the cache). `0` disables block caching: lookups then read through the operating system page cache. Allowed range: `0` to `4294967296`, else the engine fails to start. | `67108864` | both |
 
 ### Geo
 
@@ -340,6 +354,7 @@ analysisd.cm_sync_interval=120
 
 # Database updates
 analysisd.ioc_sync_interval=360
+analysisd.ioc_kvdb_block_cache_bytes=67108864
 analysisd.geo_sync_interval=86400
 ```
 
@@ -513,6 +528,35 @@ grep wazuh-manager-analysisd /var/wazuh-manager/logs/wazuh-manager.log | grep -E
    `Failed to create PIT. … Status code: 503` or `Policy download for space '<space>' ended after <n> of <total>
    documents` mean the indexer could not answer for every shard, usually because a node was restarting. Nothing
    partial was imported and the deployed route stays; the next cycle synchronizes once the node is back.
+5. An IOC type that fails three cycles in a row logs one error, then warnings again while the failures go on:
+   ```
+   [IOC::Sync] IOC type '<type>' failed to synchronize 3 times in a row; IOC detection for it uses the previous version: <error>
+   ```
+   `the previous version` means the IOCs of the last successful synchronization are still used; `no data` means
+   detection has no IOCs of that type (none was synchronized, or its local database is missing or empty). A
+   cycle that fails before reaching the types (for example, the IOC index is missing) logs
+   `[IOC::Sync] IOC types '<type>', ... failed to synchronize 3 times in a row: <error>`.
+   Cycles skipped because the indexer content is not ready do not count. The count lives in memory and restarts
+   with the manager.
+6. `[IOC::Sync] Database '<db>' for IOC type '<type>' exists but holds no IOCs; forcing a full resync` means the
+   local IOC database holds no IOCs while its hash still matches the indexer's: the same cycle downloads it again.
+   It is also logged once after each restart for an IOC type that is empty in the indexer, which is then
+   downloaded once more.
+   An IOC database registered at start-up whose directory is missing no longer stops the engine; the next
+   synchronization, scheduled or manual, fills it.
+7. While an IOC type downloads, a page the indexer throttles (`429`, for example its heap circuit breaker), answers
+   `502`/`503`/`504` or does not answer is asked again on the same point in time, with half the IOCs, after a
+   growing wait (about 2 s with ±50 % jitter, up to 30 s); each retry logs:
+   ```
+   [indexer-connector] Page <n> of 'wazuh-threatintel-enrichments' failed (status <status>); retrying <n> of 5 with <hits> hits in <ms> ms
+   ```
+
+   A failure without an HTTP status (a timeout, a refused connection) reads `failed (status -1: <error>)`, where `<error>` is the
+   connector's whole message (curl's reason and a bounded excerpt of the answer, if any).
+   The download goes on from where it stopped. After 5 retries of the same page, or when the next wait would end
+   more than 240 s after the last request that went through, the type fails as in item 5; a stop of the manager
+   ends the wait at once. Retries that recur on every cycle mean the indexer is short of memory for the page
+   size: lower `analysisd.ioc_indexer_connector_sync_batch_size` or give the indexer more heap.
 
 ## See also
 

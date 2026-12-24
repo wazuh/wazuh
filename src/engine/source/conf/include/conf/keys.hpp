@@ -14,6 +14,7 @@ constexpr std::string_view STORE_PATH = "analysisd.store_path";
 
 constexpr std::string_view KVDB_IOC_PATH = "analysisd.kvdb_ioc_path";
 constexpr std::string_view KVDB_IOC_INPUT_PATH = "analysisd.kvdb_ioc_input_path";
+constexpr std::string_view IOC_KVDB_BLOCK_CACHE_BYTES = "analysisd.ioc_kvdb_block_cache_bytes";
 
 constexpr std::string_view OUTPUTS_PATH = "analysisd.output_path";
 
@@ -60,6 +61,8 @@ constexpr std::string_view EVENT_QUEUE_SIZE = "analysisd.event_queue_size";
 constexpr std::string_view EVENT_QUEUE_EPS = "analysisd.event_queue_eps";
 constexpr std::string_view EVENT_QUEUE_MAX_BYTES = "analysisd.event_queue_max_bytes";
 
+constexpr std::string_view AGENT_METADATA_CACHE_MAX_ENTRIES = "analysisd.agent_metadata_cache_max_entries";
+constexpr std::string_view AGENT_METADATA_CACHE_MAX_BYTES = "analysisd.agent_metadata_cache_max_bytes";
 constexpr std::string_view AGENT_METADATA_CACHE_TTL = "analysisd.agent_metadata_cache_ttl";
 constexpr std::string_view AGENT_METADATA_CACHE_CLEAN_INTERVAL = "analysisd.agent_metadata_cache_clean_interval";
 

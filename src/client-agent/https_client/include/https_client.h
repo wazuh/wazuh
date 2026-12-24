@@ -77,6 +77,18 @@ typedef enum hc_buffer_level_t
     HC_BUFFER_FLOOD
 } hc_buffer_level_t;
 
+/* Why on_producer_pause paused the producers, so the consumer's log line can
+ * say what is actually happening: only HC_PAUSE_UNREACHABLE means the manager
+ * did not answer; the others are answers that refuse what the agent sends. */
+typedef enum hc_pause_cause_t
+{
+    HC_PAUSE_NONE = 0,              ///< Not a pause: the release (paused=false).
+    HC_PAUSE_UNREACHABLE,           ///< No answer at the transport level.
+    HC_PAUSE_CREDENTIAL_REJECTED,   ///< HTTP 401: the manager refuses the agent's key.
+    HC_PAUSE_VERSION_REJECTED,      ///< HTTP 409: the manager refuses the agent's version.
+    HC_PAUSE_FORBIDDEN              ///< HTTP 403: the manager refuses the agent's connections.
+} hc_pause_cause_t;
+
 /* Outcome classes of a request/submission (D9 classification), part of the
  * stable ABI surface. on_sync_response no longer carries this type (see its
  * own doc comment): the /stateful contract needs the real HTTP status code,
@@ -209,6 +221,13 @@ typedef struct hc_config_t
     /// paused; a single deliverable step resets the streak. 0 -> 2.
     uint32_t producer_pause_threshold;
 
+    /// Longest a /control task waits for the agent to be ready to dispatch it,
+    /// and longest a new shared configuration waits for pending or running
+    /// tasks before it is applied anyway (pending tasks are then given up as
+    /// failed). An upgrade in progress holds the configuration regardless.
+    /// Seconds; 0 -> 300.
+    uint32_t config_defer_max_s;
+
     char spool_dir[HC_MAX_PATH];  ///< Spool dir for temp files; empty -> system tmp.
 
     /// Local STREAM socket for the stateful sync intake (large sessions bypass
@@ -249,9 +268,44 @@ typedef struct hc_config_t
 /// normally-responsive process) -- unlike task EXECUTION, which stays off
 /// this thread via on_task/on_remote_upgrade_ready.
 /// @return 1 the id is new (now durably recorded); 0 it is a duplicate;
-///         -1 the registry could not be reached/confirmed (treat as
-///         non-dispatchable -- fail closed).
+///         -1 the registry could not be reached/confirmed: the task is not
+///         dispatched now, and the module asks again on a later step.
 typedef int (*hc_check_and_record_task_fn)(const char* task_id, void* user_data);
+
+/// Whether a /control task of task_type can be recorded and dispatched now.
+/// Called on the CONTROL thread, synchronously, before check_and_record_task;
+/// must be a fast, non-blocking read. A task the consumer is not ready for
+/// (its daemons have not started yet, are being restarted, or an upgrade is
+/// running) stays pending in the module and is asked about again on every
+/// control step, for at most config_defer_max_s.
+/// @return 1 ready; 0 not yet.
+typedef int (*hc_task_readiness_fn)(const char* task_type, void* user_data);
+
+/// What hc_config_apply_blocker_fn reports.
+typedef enum
+{
+    HC_CONFIG_APPLY_FREE = 0,              ///< Nothing holds a new shared configuration back.
+    HC_CONFIG_APPLY_BLOCKED_BY_TASKS = 1,  ///< Dispatched tasks are still running; held for at most config_defer_max_s.
+    HC_CONFIG_APPLY_BLOCKED_BY_UPGRADE = 2 ///< An upgrade is in progress; held for as long as it lasts.
+} hc_config_apply_blocker_t;
+
+/// Whether work the consumer is still doing for dispatched tasks would be
+/// disturbed by applying a new shared configuration now (its reload restarts
+/// the daemons that work talks to). Called on the CONTROL thread,
+/// synchronously, when a Notify reports a configuration change; must be a
+/// fast, non-blocking read.
+/// @return an hc_config_apply_blocker_t value.
+typedef int (*hc_config_apply_blocker_fn)(void* user_data);
+
+/// A Notify delivered /control tasks together with a configuration change, and
+/// the consumer holds a gate on the manager-validated configuration. Asks the
+/// consumer to open it with the configuration already on disk, so the tasks
+/// run first and the new configuration is applied after them. Called on the
+/// CONTROL thread, synchronously.
+/// @return 1 the gate is open on return (the configuration is downloaded only
+///         once the tasks are dispatched); 0 it stays closed (the configuration
+///         is downloaded now and the tasks wait for the gate it opens).
+typedef int (*hc_release_gate_for_tasks_fn)(const char* config_hash, void* user_data);
 
 /// Observe a VD feed offset reported by the manager (a /control Notify's
 /// vd_feed_offset field), persisting it in agent-info's durable `vd_feed_state`
@@ -312,6 +366,13 @@ typedef struct hc_callbacks_t
     /// failing, on a build/config where agent-info's VD support isn't wired up.
     hc_vd_offset_observe_fn vd_offset_observe;
     hc_vd_offset_clear_pending_fn vd_offset_clear_pending;
+    /// See hc_task_readiness_fn / hc_config_apply_blocker_fn /
+    /// hc_release_gate_for_tasks_fn. Optional: when null, every task is ready,
+    /// nothing blocks a configuration apply and there is no gate to open --
+    /// tasks are dispatched on the Notify that delivers them.
+    hc_task_readiness_fn task_readiness;
+    hc_config_apply_blocker_fn config_apply_blocker;
+    hc_release_gate_for_tasks_fn release_gate_for_tasks;
     /// A remote_upgrade task's WPK was downloaded via /download and its
     /// wpk_sha1 verified: wpk_path is ready to hand to the upgrade
     /// module together with installer. Fires from the dispatcher thread,
@@ -324,11 +385,12 @@ typedef struct hc_callbacks_t
     /// upstream and never reaches here again.
     void (*on_remote_upgrade_ready)(const char* task_id, const char* wpk_file,
                                     const char* wpk_path, const char* installer, void* user_data);
-    /// A task's durable record already happened (check_and_record_task), but it will NEVER
-    /// reach on_task/on_remote_upgrade_ready: its payload was malformed, or (remote_upgrade
-    /// only) the WPK download/sha1 verification failed. Distinct from a duplicate, so a
-    /// consumer can count it as a real failure. Optional: a null value just means this
-    /// category of failure goes uncounted.
+    /// A task will NEVER reach on_task/on_remote_upgrade_ready: its payload was malformed,
+    /// (remote_upgrade only) the WPK download/sha1 verification failed, or the module gave up
+    /// waiting for the consumer to be ready for it (task_readiness, check_and_record_task)
+    /// within config_defer_max_s. Distinct from a duplicate, so a consumer can count it as a
+    /// real failure. Optional: a null value just means this category of failure goes
+    /// uncounted.
     void (*on_task_failed)(const char* task_id, const char* task_type, const char* reason,
                            void* user_data);
     /// A Notify reported a merged-config hash differing from the local one;
@@ -432,14 +494,18 @@ typedef struct hc_callbacks_t
     /// the reports carry no "agent" object.
     void (*on_collect_stateless_host)(char* json_out, size_t cap, void* user_data);
 
-    /// /control has been unreachable at the TRANSPORT level for a threshold
-    /// number of consecutive attempts (paused=true), or has succeeded again
-    /// (paused=false). The consumer arms/disarms its producer lock so modules
-    /// stop generating events they cannot deliver.
-    /// reason: why the transport failed, in libcurl's own words. Empty when
-    /// there is none to give -- always on paused=false, and whenever the manager
-    /// answered and refused rather than going silent.
-    void (*on_producer_pause)(bool paused, const char* reason, void* user_data);
+    /// /control has been undeliverable for a threshold number of consecutive
+    /// attempts (paused=true), or has succeeded again (paused=false). The
+    /// consumer arms/disarms its producer lock so modules stop generating events
+    /// they cannot deliver. While paused, paused=true comes again whenever the
+    /// cause changes, so arming must be idempotent.
+    /// cause: what made it undeliverable (hc_pause_cause_t); HC_PAUSE_NONE on
+    /// paused=false.
+    /// reason: the detail behind the cause, for the consumer's own log line:
+    /// libcurl's words for HC_PAUSE_UNREACHABLE, the manager's own (sanitized)
+    /// for HC_PAUSE_FORBIDDEN. Empty when there is none to give -- always on
+    /// paused=false, and for the other answered refusals.
+    void (*on_producer_pause)(bool paused, hc_pause_cause_t cause, const char* reason, void* user_data);
     void* user_data;
 } hc_callbacks_t;
 

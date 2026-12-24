@@ -148,7 +148,7 @@ normalize:
 
 With a CDB allowlist such as:
 
-```
+```text
 alice:
 bob:
 carol:
@@ -192,7 +192,7 @@ The decoder only accepts the event when `user.name` is **not** a key in the `aut
 
 With CDB entries such as:
 
-```
+```text
 1.2.3.4:malware
 5.6.7.8:botnet
 ```

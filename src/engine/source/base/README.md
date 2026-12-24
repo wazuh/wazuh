@@ -29,7 +29,7 @@ base/
 │   └── utils/                  # stringUtils, ipUtils, timeUtils, generator, communityId, singletonLocator, ...
 ├── src/                        # Implementations (managerLogSink.cpp, process.cpp, logging.cpp, ...)
 │   └── jsonNameCompare.hpp     # Internal header: member-name comparison shared by the path writer, the merge and the bulk erase (not installed)
-├── test/include/               # base::test INTERFACE include directory (test helpers)
+├── test/include/               # base::test INTERFACE include directory (test helpers, incl. logCapture.hpp)
 ├── test/src/unit/              # GoogleTest unit tests
 └── benchmark/                  # base_benchmark (eventParser, json, jsonSet), built with ENGINE_BUILD_BENCHMARK
 ```
@@ -48,6 +48,14 @@ A process-wide, read-only wrapper over `src/shared_modules/manager_config` (link
 
 Tests: `ManagerConfigTest.*` in [managerConfig_test.cpp](test/src/unit/managerConfig_test.cpp) (`base_utest`).
 
+## Object member inspection
+
+`Json::anyMemberName(predicate, path)` checks decoded, length-aware names of the selected object's
+immediate members without copying values or descending into them. It preserves repeated names and
+stops at the first match. Missing paths and non-objects return false. Predicate views borrow the
+immutable document; predicate exceptions propagate. The agent metadata cache
+([agentcache](../agentcache/README.md)) uses it to reject dotted aliases of its identity path while leaving generic JSON Pointer and merge semantics unchanged.
+
 ## Manager Log Sink
 
 Header: [include/base/managerLogSink.hpp](include/base/managerLogSink.hpp). Implementation: [src/managerLogSink.cpp](src/managerLogSink.cpp).
@@ -58,7 +66,7 @@ Behaviour:
 
 - **One `write()` per destination.** Each line is composed in memory and written with a single `write()` per destination, under one process-wide mutex. A short write drops the rest of that line; it is not retried.
 - **Files opened per line with `O_APPEND`.** A rotation (rename) of the file is picked up by the next line.
-- **Only a lone regular file is written.** `logs/` is writable by the `wazuh-manager` account and the engine logs as root until it drops privileges, so the name is opened with `O_NOFOLLOW | O_NONBLOCK` and the descriptor must be a regular file with one link, the rule the C logger applies through `w_openat_nofollow_vetted()`. A symlink, hard link, FIFO or device at the name drops the line for that destination.
+- **Only a lone regular file is written.** `logs/` is writable by the `wazuh-manager` account and the engine logs as root until it drops privileges, so the name is opened with `O_NOFOLLOW | O_NONBLOCK` and the descriptor must be a regular file with one link, the rule the C logger applies through `w_openat_nofollow_vetted()`. A symlink, hard link, FIFO or device at the name drops the line for that destination; the first hard link, FIFO or device refused after it opened prints one warning to stderr per process (a symlink, or a FIFO without a reader, fails the open itself and prints none).
 - **New files.** Created with mode 0660. The group is set to `wazuh-manager` (via `base::process::lookupGid`) only when running as root; if the lookup fails, the file keeps the group of its creator. A failing `fchmod` or `fchown` does not prevent the line from being written.
 - **Never throws, preserves `errno`.** The caller's `errno` is restored after every call.
 - **No-op before `initManager()`.** Unit tests and `main()` before the call write nothing and touch no file.
@@ -232,4 +240,14 @@ To run the unprivileged pass:
 
 ```bash
 cd /tmp && setpriv --reuid 65534 --regid 65534 --clear-groups env TMPDIR=/tmp <binary>
+```
+
+### Asserting on log output
+
+[test/include/base/logCapture.hpp](test/include/base/logCapture.hpp) gives any test linking `base::test` a `base::test::LogCapture`: it adds a sink to the logger `logging::testInit()` starts, holds the level it is built with while it lives, and hands back the records (level plus message, no header) with `records()` or `records(level)`. It takes the sink off again and restores the level on destruction, so production logging is untouched and a test that builds no capture logs as before. Only standalone mode reaches that logger, so a test that forces manager mode has to read the manager sink instead; the constructor throws there rather than hand back a capture that would stay silently empty.
+
+```cpp
+base::test::LogCapture capture {logging::Level::Debug};
+somethingThatLogs();
+ASSERT_EQ(capture.records(logging::Level::Warn).size(), 1);
 ```

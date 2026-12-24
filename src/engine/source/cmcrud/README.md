@@ -51,13 +51,7 @@ A failed `base::OptError` from the validator is turned into `std::runtime_error`
 
 ### Asset Adaptation
 
-Before storing an asset, its JSON representation is run through a type-specific *adapter* from `cmstore/detail.hpp`:
-
-- `cm::store::detail::adaptDecoder()` — decoders
-- `cm::store::detail::adaptFilter()` — filters
-- `cm::store::detail::adaptOutput()` — outputs
-
-Each adapter rebuilds the document with its known keys in a fixed order and drops every key it does not know, without an error: for a decoder it keeps `name`, `parents`, `definitions`, `check`, one `parse|<field>` key, `normalize` (each block reduced to `check`, one `parse|<field>` and `map`), `enabled` and `id`, so a decoder's `metadata` is not stored; a filter keeps `name`, `parents`, `definitions`, `type` (a required string), `check`, `enabled` and `id`; an output keeps `name`, `parents`, `definitions`, `outputs` (a `first_of` element reduced to its `check`/`then` entries), `enabled` and `id`. Every adapter requires a boolean `enabled`, refuses a second `parse|` key at the top level or in a normalize block, and checks a `name`, when present, has exactly three parts `<type>/<name>/<version>` with the matching prefix (`CrudService` then requires the name through `assetNameFromJson`). This gives a deterministic serialisation regardless of the order in which the caller supplied the fields. The silent drop is what the code does today; whether `metadata` should survive is unresolved (see [cmstore Asset Adaptation](../cmstore/README.md#asset-adaptation)).
+Before storing an asset, `CrudService` runs its JSON document through the type-specific adapter of `cmstore/detail.hpp` (`adaptDecoder()`, `adaptFilter()`, `adaptOutput()`): the document is rebuilt with its known keys in a canonical order, so the serialisation is deterministic whatever the caller's field order; a boolean `enabled` is required and a `name`, when present, must be `<type>/<name>/<version>` with the matching prefix (`CrudService` then requires the name through `assetNameFromJson`). **Unknown keys, a decoder's `metadata` included, are dropped without an error.** The key order per type, the refused inputs and the open question about `metadata` are described once, in [cmstore Asset Adaptation](../cmstore/README.md#asset-adaptation).
 
 ### Namespace Import
 

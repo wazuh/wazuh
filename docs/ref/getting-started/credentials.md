@@ -226,7 +226,7 @@ A mode is required: without one the resolver prints its usage and exits `2`.
 
 | Mode | Called by | Does | Exit |
 |------|-----------|------|------|
-| `--install` | DEB `postinst` and RPM `%post` on a fresh install, `install.sh` on a fresh install | seeds the passwords, stores the indexer password, mints the CA when nothing is there, issues the two server pairs, imports the indexer trust | `0` whatever it reports; `2` only for the cases below |
+| `--install` | DEB `postinst` and RPM `%post` on a fresh install, `install.sh` on a fresh install (not with `USER_RESOLVE_CREDENTIALS="n"`: nothing is issued, and the start is refused until you run it) | seeds the passwords, stores the indexer password, mints the CA when nothing is there, issues the two server pairs, imports the indexer trust | `0` whatever it reports; `2` only for the cases below |
 | `--upgrade` | DEB `postinst` and RPM `%post` on an upgrade, `install.sh` on an update | completes passwords, keystore and indexer trust; publishes the CA in `export/ca.pem` when the copy there is absent or differs; validates the CA and the server pairs, never mints a CA or issues a server pair | `0` whatever it reports; `2` only for the cases below |
 | `--prestart` | `wazuh-manager-control` before the daemons start, on `start`, `restart` and `reload` (skipped while `wazuh-manager-modulesd` is running) | every `--check` test, then what `--upgrade` does, then the `--check` tests again on the result; refuses the start when anything is missing, invalid or unsafe | `0` or `1` |
 | `--check` | `wazuh-manager-control` on `start`, `restart`, `reload` and `check`, once the configuration file itself has been validated | read-only: no lock, nothing written, and no subprocess but `wazuh-manager-conf --skip-file-checks dump`, which reads the [configured file names](#configured-file-names); reports `UNSAFE` and `INVALID`, and `MISSING` only for what `--prestart` could not complete either (the CA, the bundle and the server pairs, created at `--install` only, and indexer files with nothing in the export to import) | `0` or `1` |
@@ -345,10 +345,16 @@ executable, step 2 and `--prestart` are skipped and the start goes on with no cr
 All of it happens on `wazuh-manager-control restart` (and on an API restart, whose helper runs `check` first)
 before anything is stopped. A refused `restart` therefore leaves the running daemons as they are. A plain
 `systemctl restart` is different: systemd stops the manager before the start runs any check, so a refusal leaves
-the manager down. Run `wazuh-manager-control check` before `systemctl restart`. `--prestart` runs after the stop and completes what it can (the Server API database, the keystore, an
-import from the indexer's export). What it can still refuse that `--check` does not look for is what lives outside
-the files: the indexer password, kept in the keystore, which is not read while the daemons are running, and a
-Server API database that could not be created.
+the manager down. Run `wazuh-manager-control check` before `systemctl restart`.
+
+`--prestart` is the last step. `check` never runs it, and on `restart` and `reload` it runs **after** the stop,
+completing what it can (the Server API database, the keystore, an import from the indexer's export). What it can
+still refuse that `--check` does not look for is what lives outside the files: the indexer password, kept in the
+keystore, which is not read while the daemons are running, and a Server API database that could not be created.
+Such a refusal passes `check`, then leaves the manager stopped after a `restart` or `reload` (on `reload`,
+`wazuh-manager-remoted` alone keeps running), printing `Unresolved credentials. Exiting` (`-j` error `21`) with the
+resolver's `MISSING` or `INVALID` line in `logs/wazuh-manager.log`. The whole start sequence is in
+[wazuh-manager-control](../architecture.md#wazuh-manager-control).
 
 A `WARNING` refuses nothing: the start goes on, and each warning is also written to `logs/wazuh-manager.log` as
 `wazuh-manager-control: WARNING: <path>: …`. Only the indexer material's validity window is treated this way.

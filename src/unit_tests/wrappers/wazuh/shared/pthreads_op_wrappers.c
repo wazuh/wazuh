@@ -13,7 +13,11 @@
 #include <setjmp.h>
 #include <cmocka.h>
 
-int __wrap_CreateThread(__attribute__((unused)) void * (*function_pointer)(void *),
-                        __attribute__((unused))  void *data) {
+void * (*__wrap_CreateThread_last_function)(void *) = NULL;
+void *__wrap_CreateThread_last_data = NULL;
+
+int __wrap_CreateThread(void * (*function_pointer)(void *), void *data) {
+    __wrap_CreateThread_last_function = function_pointer;
+    __wrap_CreateThread_last_data = data;
     return 1;
 }

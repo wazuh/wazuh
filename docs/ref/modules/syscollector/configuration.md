@@ -58,9 +58,11 @@ Generate events during the initial inventory scan.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** When `no`, suppresses events during first scan and only reports changes after baseline establishment. Applies only to the agent's very first scan ever, since installation — it does not reoccur on later restarts.
+- **Note:** When `no`, suppresses events during first scan and only reports changes after baseline establishment. It applies to the agent's very first scan since installation (not to later restarts), and to each table whose collector was disabled until then: the first scan that completes after the collector is enabled fills the table without events, and later scans report changes
 
 ### Inventory Categories
+
+If every category is disabled, the module logs `All collectors are disabled. Exiting...` and does not run. The vulnerability-detection synchronization (`syscollector_vd`) needs `os` and `packages` (and `hotfixes` on Windows) enabled; otherwise it is off and the module logs `Vulnerability Detector synchronization is disabled. OS and packages are required to be enabled.` (on Windows, `OS, packages, and hotfixes are required to be enabled.`): the remaining tables of that group are still sent (as plain inventory, with no vulnerability scan), and no DataContext is built.
 
 #### hardware
 

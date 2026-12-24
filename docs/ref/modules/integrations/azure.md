@@ -128,14 +128,21 @@ as an error (`… Skipping block...` / `… Skipping request block...`) and skip
 | `auth_path` | Yes | — | Path to the [authentication file](#authentication-files) with `account_name` and `account_key`. |
 | `tag` | No | random | Added to each event as `azure_storage_tag`. Without it a random `storage_<n>` is used and an info message is logged. |
 | `container` | Yes | — | A blob container to read; the `name` attribute is required. Several may be given. A container without a valid `name` is skipped. |
-| `blobs` | No | all blobs | Blob name filter, by extension (for example `.json`). |
+| `blobs` | No | all blobs | Only read blobs whose name contains this text (for example `.json`). |
 | `content_type` | No | `text` | Blob content format: `json_file` (a JSON object with a `records` array), `json_inline` (one JSON object per line) or `text` (one plain-text event per line). Any other value skips the container. |
-| `path` | No | — | Only read blobs whose name starts with this prefix. Cannot be empty. |
+| `path` | No | — | Only read blobs whose name starts with this prefix; blobs nested in subfolders of the folder it names are skipped. Cannot be empty. It may include the UTC date fields `%Y`, `%y`, `%m`, `%d`, `%j` and `%H` (`%%` for a literal `%`), for example `logs/%Y/%m/%d/`: then only the date folders of each run's time window are listed. |
+| `path_lookback` | No | `1d` | With date fields in `path`: how late a blob can still be written to its date folder and be read, as a number followed by `m`, `h` or `d`, up to `3650d`. Listing starts this long before the time window, so a longer value lists more folders on each run. |
+| `path_max_folders` | No | `1000` | With date fields in `path`: most date folders listed on each run (the most recent ones), from `1` to `100000`. When older folders of the window are left out, the script logs `Storage: Listing only the last <n> folders of path "<path>", the older folders of the time window are not read.` |
 | `time_offset` | No | — | How far back each run reads, as in Log Analytics. |
 | `timeout` | No | general `timeout` | Maximum run time of this container's scan, in seconds. |
 
 A `<storage>` block without `auth_path` or without a valid container is logged as an error and
 skipped.
+
+An invalid `path_lookback` or `path_max_folders` skips the container. Setting either without date
+fields in `path` only logs a warning (`The tags <path_lookback> and <path_max_folders> only apply to a <path>
+with date fields.`), and a `path` with date fields but no `time_offset` logs `Set <time_offset> for a <path>
+with date fields. Without it, the folders listed grow while no new blobs arrive.`
 
 The `application_id`, `application_key`, `account_name` and `account_key` elements are no longer
 accepted: credentials are read only from the `auth_path` file, and a block that sets one of them is

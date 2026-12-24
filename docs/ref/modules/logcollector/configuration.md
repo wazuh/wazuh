@@ -35,7 +35,7 @@ The `<localfile>` section configures file-based log collection. Multiple `<local
 
 Specifies the path to the log file or log source to monitor.
 
-- **Default value:** None (required)
+- **Default value:** None (required, except with `command` and `full_command`, which use [`command`](#command), and with `macos` and `journald`, where a missing or different value is replaced by the format name with a warning)
 - **Allowed values:**
   - Static file paths (e.g., `/var/log/syslog`)
   - Date-based patterns using `strftime` format (e.g., `/var/log/app-%y-%m-%d.log`)
@@ -103,7 +103,10 @@ Filter journal entries by field (journald only).
 - **Default value:** None (optional)
 - **Allowed values:** Journal field name with PCRE2 regex pattern
 - **Format:** `<filter field="FIELD_NAME">^regex_pattern$</filter>`
-- **Note:** Multiple `<filter>` elements can be used. Use anchors (`^`, `$`) for exact matching
+- **Attributes:**
+  - `field` (required) - the journal field the expression is matched against
+  - `ignore_if_missing` - `yes` or `no` (default). By default an entry that lacks the field does not match; with `yes` the filter is skipped for that entry. Any other value logs a warning and keeps `no`
+- **Note:** Several `<filter>` elements in one block must all match (logical AND); several `journald` blocks are combined with OR (see [journald](collectors.md#journald--systemd-journal)). Use anchors (`^`, `$`) for exact matching. A filter with no `field`, an empty expression or an expression that does not compile logs a warning and the whole `<localfile>` block is ignored. Ignored with a warning for any `log_format` other than `journald`
 - **Example:** `<filter field="SYSLOG_IDENTIFIER">^sshd$</filter>`
 
 ### only-future-events
@@ -464,7 +467,7 @@ Interval for refreshing the list of excluded files.
 Interval for updating the Logcollector state file.
 
 - **Default value:** `60` (seconds)
-- **Allowed values:** Integer from `0` to `3600`, or `0` to disable
+- **Allowed values:** Integer from `0` to `3600`; `0` disables the state file
 - **Format:** `logcollector.state_interval=60`
 - **Note:** Set to `0` to disable state file creation and updating
 
@@ -651,13 +654,13 @@ Monitor Docker container logs through systemd journal:
 </localfile>
 ```
 
-Monitor all Docker containers:
+Monitor all Docker containers (every entry that carries a `CONTAINER_NAME` field):
 
 ```xml
 <localfile>
   <location>journald</location>
   <log_format>journald</log_format>
-  <filter field="_TRANSPORT">^journal$</filter>
+  <filter field="CONTAINER_NAME">.</filter>
 </localfile>
 ```
 

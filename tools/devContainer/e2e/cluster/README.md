@@ -44,7 +44,7 @@ cd tools/devContainer/e2e
 ./init.sh && docker compose up -d      # base stack: certs, credentials, indexer, dashboard
 ./cluster/init.sh                      # worker manager artifact + cluster key (cluster/.env)
 sudo ./cluster/setup-master.sh         # turn the host manager into the cluster master
-./cluster/cluster.sh up                # one worker; -n 3 for three
+./cluster/cluster.sh up                # one worker; -n 3 (or --workers 3) for three, at most 9
 ./cluster/cluster.sh ports             # host ports of each running worker
 ./cluster/cluster.sh down              # remove the workers
 ```

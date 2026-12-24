@@ -313,7 +313,7 @@ if [ $1 = 2 ]; then
       if [ -f ${AUTHD_PASS} ] && [ ! -L ${AUTHD_PASS} ] && [ -n "$(find ${AUTHD_PASS} -links 1)" ] && [ -s ${AUTHD_PASS} ]; then
         dd if=/dev/zero of=${AUTHD_PASS} bs=1 count=$(wc -c < ${AUTHD_PASS}) conv=notrunc > /dev/null 2>&1 || true
       fi
-      echo "wazuh-agent: removed the fleet-wide enrollment password at %{_localstatedir}/etc/authd.pass. 5.0 enrols with an enrollment token (WAZUH_ENROLLMENT_TOKEN); an agent enrolled before the upgrade holds no re-enrollment secret and must be re-pointed with a token if the manager stops recognising its key."
+      echo "wazuh-agent: removed the shared enrollment password at %{_localstatedir}/etc/authd.pass. Wazuh 5.0 agents enroll with an enrollment token (WAZUH_ENROLLMENT_TOKEN). An agent enrolled before this upgrade has no re-enrollment secret: if the manager stops recognizing its key, enroll it again with a token."
     fi
     rm -rf ${AUTHD_PASS_STAGE}
   fi

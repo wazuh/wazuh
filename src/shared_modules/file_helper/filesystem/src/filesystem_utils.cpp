@@ -26,7 +26,7 @@ namespace
         }
         catch (const std::filesystem::filesystem_error&)
         {
-            return fallback;
+            return std::forward<Fallback>(fallback);
         }
     }
 

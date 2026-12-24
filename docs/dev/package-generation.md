@@ -116,7 +116,7 @@ gh workflow run 5_builderprecompiled_docker-images-upload-manager.yml --ref <bra
 
 `docker_image_tag` is `auto` (the version in `VERSION.json`), `developer` (the branch name) or a literal tag.
 
-**Packages.** `5_builderpackage_manager.yml` builds the manager package and `5_builderpackage_agent-linux.yml` the Linux agent package:
+**Packages.** `5_builderpackage_manager.yml` builds the manager package and `5_builderpackage_agent-linux.yml` the amd64 Linux agent package (`5_builderpackage_agent-linux-arm64.yml` the arm64 one, with the same inputs):
 
 ```bash
 gh workflow run 5_builderpackage_manager.yml --ref <branch> \
