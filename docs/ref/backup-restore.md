@@ -24,6 +24,7 @@ The following components should be included in your Wazuh manager backup strateg
 - **SSL/TLS certificates**: `/etc/wazuh-manager/certs/`
   - Manager certificates and keys, the agents' CA bundle, the indexer's CA (and a client pair, when the configuration names one)
   - The import markers `.indexer-ca.imported` and `.indexer-connector.imported` (keep them with the files). They exist only when the manager imported the files from a co-located indexer's export; with credentials staged by hand or from `local.env` they are absent, which is normal
+  - `crl.pem`, the list of revoked leaf certificates, travels with this directory. Restoring a backup taken before a revocation un-revokes it: revoke those leaves again from the PEMs you kept ([Revoking a leaf certificate](modules/remoted/ca-rotation.md#revoking-a-leaf-certificate))
 
 - **Credentials**: `/etc/wazuh-manager/ca/`, `/etc/wazuh-manager/export/`, `/etc/wazuh-manager/local.env`
   - `ca/root-ca.key` is the manager's CA private key: protect the backup accordingly

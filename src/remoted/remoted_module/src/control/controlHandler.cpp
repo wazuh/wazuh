@@ -750,6 +750,16 @@ namespace remoted::control
                         response["ca_generation"] = generation ? nlohmann::json(*generation) : nlohmann::json(nullptr);
                     }
 
+                    // The digest of the CRL set GET /crl serves, so an agent learns about a new
+                    // revocation on the notify it was already making: the digest string, `null`
+                    // when no CRL is served. Absent only for a handler built without a provider.
+                    // Costs no read here: the provider goes to a cache reread at most once a second.
+                    if (m_config.crlGenerationProvider)
+                    {
+                        const auto digest = m_config.crlGenerationProvider();
+                        response["crl_generation"] = digest ? nlohmann::json(*digest) : nlohmann::json(nullptr);
+                    }
+
                     nlohmann::json tasksJson = nlohmann::json::array();
                     for (const auto& task : tasks)
                     {

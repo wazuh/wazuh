@@ -24,11 +24,16 @@ add_library(manager_certs_core STATIC
   src/commands/check.cpp
   src/commands/writeLock.cpp
   src/commands/atomicWrite.cpp
+  src/commands/crlLocks.cpp
   src/commands/add.cpp
   src/commands/remove.cpp
   src/commands/pruneExpired.cpp
   src/commands/stamp.cpp
   src/commands/masterTransport.cpp
+  src/commands/revoke.cpp
+  src/commands/crlFile.cpp
+  src/commands/fromMasterCrl.cpp
+  src/commands/importCrl.cpp
   src/commands/fromMaster.cpp)
 
 target_include_directories(manager_certs_core

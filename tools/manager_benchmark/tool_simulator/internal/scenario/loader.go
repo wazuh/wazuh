@@ -19,7 +19,7 @@ var validKinds = map[string]bool{
 	"delta": true, "cleans": true, "checksum": true,
 	"metadata": true, "groups": true, "full_resync": true,
 	"delete_agent": true, "engine": true, "raw": true,
-	"scan_vd": true, "cacerts": true, "enroll_https": true,
+	"scan_vd": true, "cacerts": true, "enroll_https": true, "crl": true,
 }
 
 // Known session options (Start.option), in the schema's spelling and lower
@@ -275,6 +275,20 @@ func (s *Scenario) validateStep(fleet, lane string, i int, step Step) error {
 			step.Checksum != "" || step.Raw != "" || step.GlobalVer != 0 || step.FeedOffset != nil {
 			return fmt.Errorf("%s: cacerts only takes the timing fields "+
 				"(it sends a body-less GET /cacerts, nothing else)", where)
+		}
+	}
+	if step.Kind == "crl" {
+		// GET /crl is a remoted route (the revocation lists of the listener's TLS
+		// leaves); the module's Unix socket has nothing of the sort.
+		if s.Mode != "agent" {
+			return fmt.Errorf("%s: crl is agent-mode only (GET /crl is a remoted route)", where)
+		}
+		// No body, no parameters: only the timing fields make sense on this step.
+		if step.Documents != nil || step.Contexts != nil || step.Dump != "" ||
+			step.Module != "" || step.Option != "" || len(step.Indices) > 0 ||
+			step.Checksum != "" || step.Raw != "" || step.GlobalVer != 0 || step.FeedOffset != nil {
+			return fmt.Errorf("%s: crl only takes the timing fields "+
+				"(it sends a body-less GET /crl, nothing else)", where)
 		}
 	}
 	if step.Kind == "enroll_https" {

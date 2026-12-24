@@ -1890,3 +1890,93 @@ TEST(ControlHandlerTest, NotifyWithMalformedHostReturns400WithoutWriting)
     std::this_thread::sleep_for(50ms);
     EXPECT_TRUE(wdb->commands().empty());
 }
+
+// -----------------------------------------------------------------------------
+// crl_generation: what m_config.crlGenerationProvider hands back on every notify, next to
+// ca_generation. Each case runs the same notify twice -- with only the CA provider, and with both --
+// so "nothing else changed" is a comparison against a real response, not a restated shape.
+// -----------------------------------------------------------------------------
+
+namespace
+{
+    constexpr std::int64_t kCaGeneration {1758000000};
+
+    /// The parsed body of one notify through a fresh handler, the CA provider always installed and
+    /// @p crlProvider installed when non-empty.
+    nlohmann::json notifyBody(std::function<std::optional<std::string>()> crlProvider)
+    {
+        auto wdb = std::make_shared<WdbRouter>();
+        wdb->onSelectAgentGroup([](const std::string&) { return "ok [{\"group\":\"default\"}]"; });
+        HandlerFixture h(
+            wdb,
+            [](const std::string&) -> std::string
+            {
+                nlohmann::json j;
+                j["tasks"] = nlohmann::json::array();
+                j["tasks"].push_back({{"task_id", "T1"}, {"task_type", "upgrade"}, {"payload", {{"v", "5.1"}}}});
+                return j.dump();
+            },
+            [crlProvider](Config& c)
+            {
+                c.caGenerationProvider = []() -> std::optional<std::int64_t>
+                {
+                    return kCaGeneration;
+                };
+                c.crlGenerationProvider = crlProvider;
+            });
+
+        Waiter<HttpResponse> w;
+        h.handler->handleNotify(7, notifyWithHost(), [&](const HttpResponse& r) { w.complete(r); });
+        EXPECT_TRUE(w.wait(3000ms));
+        EXPECT_EQ(w.value.status, 200);
+        return nlohmann::json::parse(w.value.body);
+    }
+
+    /// Everything but crl_generation is what the notify answers without a CRL provider.
+    void expectTheRestUnchanged(const nlohmann::json& withCrl, const nlohmann::json& withoutCrl)
+    {
+        ASSERT_TRUE(withCrl.contains("ca_generation"));
+        EXPECT_EQ(withCrl["ca_generation"], kCaGeneration);
+        EXPECT_EQ(withCrl["ca_generation"], withoutCrl["ca_generation"]);
+        EXPECT_EQ(withCrl["settings_hash"], withoutCrl["settings_hash"]);
+        EXPECT_EQ(withCrl["settings_hash"].get<std::string>().size(), 64U);
+        EXPECT_EQ(withCrl["agent"], withoutCrl["agent"]);
+        EXPECT_EQ(withCrl["agent"]["groups"][0], "default");
+        EXPECT_EQ(withCrl["tasks"], withoutCrl["tasks"]);
+        ASSERT_EQ(withCrl["tasks"].size(), 1U);
+        EXPECT_EQ(withCrl["tasks"][0]["task_id"], "T1");
+    }
+} // namespace
+
+TEST(ControlHandlerTest, NotifyReportsCrlGenerationFromProvider)
+{
+    const std::string digest = "3f1c0d6e5b2a49788c1e0f2d3b4a59687766554433221100ffeeddccbbaa9988";
+    const auto withCrl = notifyBody([digest]() -> std::optional<std::string> { return digest; });
+    const auto withoutCrl = notifyBody({});
+
+    ASSERT_TRUE(withCrl.contains("crl_generation"));
+    ASSERT_TRUE(withCrl["crl_generation"].is_string());
+    EXPECT_EQ(withCrl["crl_generation"].get<std::string>(), digest);
+    expectTheRestUnchanged(withCrl, withoutCrl);
+}
+
+TEST(ControlHandlerTest, NotifyReportsCrlGenerationNullWithoutServedCrls)
+{
+    const auto withCrl = notifyBody([]() -> std::optional<std::string> { return std::nullopt; });
+    const auto withoutCrl = notifyBody({});
+
+    // A provider that serves no CRL puts `null` on the wire; an absent key means no provider.
+    ASSERT_TRUE(withCrl.contains("crl_generation"));
+    EXPECT_TRUE(withCrl["crl_generation"].is_null());
+    expectTheRestUnchanged(withCrl, withoutCrl);
+}
+
+TEST(ControlHandlerTest, NotifyOmitsCrlGenerationWithoutProvider)
+{
+    const auto withoutCrl = notifyBody({});
+    const auto again = notifyBody({});
+
+    EXPECT_FALSE(withoutCrl.contains("crl_generation"));
+    EXPECT_FALSE(again.contains("crl_generation"));
+    expectTheRestUnchanged(withoutCrl, again);
+}

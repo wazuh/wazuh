@@ -89,6 +89,14 @@ namespace remoted::control
         /// carries no `ca_generation` at all, which is exactly what a build without the listener
         /// (buildControlConfig() never sets this) and the tests' bare Config do.
         std::function<std::optional<std::int64_t>()> caGenerationProvider;
+
+        /// Where the served CRL set's digest comes from on the notify path: the facade binds it
+        /// with remoted::http::makeCrlGenerationProvider(m_httpServer), which reads
+        /// IHttpServer::crlDescriptor() (one reread a second at most). Only the notify response
+        /// carries it, as `crl_generation`: the digest string, or `null` when the provider returns
+        /// nullopt (no CRL served, listener or server gone). An EMPTY function means the response
+        /// carries no `crl_generation` at all; nothing else of the body depends on it.
+        std::function<std::optional<std::string>()> crlGenerationProvider;
     };
 
     Config buildControlConfig(const remoted_module_config_t& c);

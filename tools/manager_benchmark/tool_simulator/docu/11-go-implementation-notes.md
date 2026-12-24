@@ -30,6 +30,7 @@ tool_simulator/
 │   ├── control/     # startup / notify / shutdown: build, send, validate-and-discard
 │   ├── scanvd/      # POST /scan/vd request and its answer classification
 │   ├── cacerts/     # GET /cacerts request and its answer classification
+│   ├── crl/         # GET /crl request and its answer classification
 │   ├── enrollhttps/ # POST /enroll with an enrollment-token bearer (bootstrap and measured step)
 │   ├── fbbuild/     # scenario step -> Message{FullSession} bytes
 │   ├── fb/          # GENERATED bindings (flatc --go); gitignored

@@ -398,7 +398,7 @@ int Read_Remote_JSON(const struct cJSON *remote, void *d1)
             logr->https.dual_stack = cJSON_IsTrue(item) ? REMOTED_HTTPS_DUAL_STACK_YES : REMOTED_HTTPS_DUAL_STACK_UNSET;
         }
 
-        /* Rate limits of the two unauthenticated routes (POST /enroll, GET /cacerts). */
+        /* Rate limits of the unauthenticated routes (POST /enroll; GET /cacerts and GET /crl, one setting, a bucket each). */
         if (w_remoted_json_https_rate(https, "enroll_rate_limit", REMOTED_HTTPS_RATE_LIMIT_MAX, &logr->https.enroll_rate_limit) == OS_INVALID ||
             w_remoted_json_https_rate(https, "cacerts_rate_limit", REMOTED_HTTPS_RATE_LIMIT_MAX, &logr->https.cacerts_rate_limit) == OS_INVALID) {
             return (OS_INVALID);
