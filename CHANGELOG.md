@@ -51,6 +51,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42577](https://github.com/wazuh/wazuh/pull/42577) | Removed the unused `unmerge` and `uncompress` requests from the `wazuh-execd` local socket. |
 
 #### Fixed
 
