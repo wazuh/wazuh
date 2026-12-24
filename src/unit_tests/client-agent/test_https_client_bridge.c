@@ -2179,6 +2179,38 @@ static void test_config_downloaded_rollback_failure_discards_merged_file(void **
     w_https_client_stop();
 }
 
+/* Downloaded again after a failed rollback and rejected again: reported once per
+ * interval, not once per download. */
+static void test_config_rejected_twice_after_a_failed_rollback_warns_once(void **state)
+{
+    (void)state;
+    agt->flags.remote_conf = 1;
+    start_client_successfully();
+    will_return(__wrap_startup_gate_is_ready, false);
+    expect_rejected_config_warning(DOWNLOAD_HASH, false);
+
+    for (int i = 0; i < 2; i++) {
+        expect_config_downloaded_log(DOWNLOAD_HASH, DOWNLOAD_FILE);
+        expect_begin_apply();
+        expect_unmerge_into_shared(DOWNLOAD_FILE, 1, 0);
+        will_return(__wrap_verifyRemoteConf, -1);
+        expect_string(__wrap_cldir_ex_ignore, name, SHAREDCFG_DIR);
+        will_return(__wrap_cldir_ex_ignore, -1); /* rollback sweep fails */
+        expect_string(__wrap__merror, formatted_msg,
+                      "Could not restore '" SHAREDCFG_DIR "' from '" SHAREDCFG_FILE "'; discarding it so the "
+                      "manager's configuration is downloaded and validated again.");
+        expect_unlink_ok(SHAREDCFG_FILE);
+        expect_value(__wrap_hc_config_apply_failed, handle, FAKE_HANDLE);
+        expect_string(__wrap_hc_config_apply_failed, config_hash, DOWNLOAD_HASH);
+        will_return(__wrap_hc_config_apply_failed, true);
+        will_return(__wrap_w_get_monotonic_time, (time_t)(1000 + 30 * i));
+        deliver_download(DOWNLOAD_FILE);
+    }
+
+    expect_value(__wrap_hc_destroy, handle, FAKE_HANDLE);
+    w_https_client_stop();
+}
+
 /* The agent is going away: the files are stored for its next start, and nothing reloads
  * (no __wrap_reloadAgent expectation). */
 static void test_config_downloaded_while_stopping_does_not_reload(void **state)
@@ -3908,6 +3940,7 @@ int main(void)
         cmocka_unit_test_setup_teardown(test_config_downloaded_invalid_config_on_fresh_agent_empties_shared_dir, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_rollback_failure_discards_merged_file, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_rejected_config_warning_repeats_after_interval, setup_test, teardown_test),
+        cmocka_unit_test_setup_teardown(test_config_rejected_twice_after_a_failed_rollback_warns_once, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_downloaded_while_stopping_does_not_reload, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_config_that_cannot_be_written_warns_with_the_reason, setup_test, teardown_test),
         cmocka_unit_test_setup_teardown(test_oversized_config_warning_repeats_until_applied, setup_test, teardown_test),
