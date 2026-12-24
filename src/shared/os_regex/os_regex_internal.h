@@ -33,6 +33,9 @@ int _os_strmatch(const char *pattern, const char *str, size_t str_len, size_t si
 #define BEGIN_SET   0000200
 #define END_SET     0000400
 
+/* Matching steps allowed for one pattern on one string */
+#define OS_REGEX_MAX_STEPS  10000000
+
 /* uchar */
 typedef unsigned char uchar;
 

@@ -435,8 +435,12 @@ class WazuhIntegration:
                 return check_regex(expression_to_evaluate)
             return _check_recursive(expression_to_evaluate, field_list[1], regex=regex)
 
-        return self.discard_field and self.discard_regex \
-            and _check_recursive(event_, nested_field=self.discard_field, regex=self.discard_regex)
+        try:
+            return self.discard_field and self.discard_regex \
+                and _check_recursive(event_, nested_field=self.discard_field, regex=self.discard_regex)
+        except RecursionError:
+            # Nested too deeply to check: keep the event, as when the field cannot be found
+            return False
 
     def text_event_should_be_skipped(self, text: str) -> bool:
         """Check whether a plain-text event matches the configured discard regex.

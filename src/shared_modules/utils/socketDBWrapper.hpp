@@ -17,8 +17,10 @@
 #include "singleton.hpp"
 #include "socketClient.hpp"
 #include "socketDBWrapperException.hpp"
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -52,15 +54,20 @@ private:
     DbQueryStatus m_queryStatus {DbQueryStatus::UNKNOWN};
     std::mutex m_mutexMessage;
     std::mutex m_mutexResponse;
+    // Guards m_dbSocket between a reconnection and the teardown.
+    std::mutex m_mutexSocket;
     std::condition_variable m_conditionVariable;
+    std::string m_socketPath;
     bool m_teardown {false};
     bool m_dataReady {false};
 
-public:
-    void init(const std::string& socketPath = WDB_SOCKET)
+    // Caller holds m_mutexSocket and not m_mutexResponse: destroying the client joins its reader thread, which
+    // may be inside the response callback.
+    void connect()
     {
-        m_teardown = false;
-        m_dbSocket = std::make_unique<SocketClient<Socket<OSPrimitives, SizeHeaderProtocol>, EpollWrapper>>(socketPath);
+        m_dbSocket.reset();
+        m_dbSocket =
+            std::make_unique<SocketClient<Socket<OSPrimitives, SizeHeaderProtocol>, EpollWrapper>>(m_socketPath);
         m_dbSocket->connect(
             [&](const char* body, uint32_t bodySize, const char*, uint32_t)
             {
@@ -153,7 +160,25 @@ public:
             });
     }
 
-    void query(const std::string& query, nlohmann::json& response)
+public:
+    void init(const std::string& socketPath = WDB_SOCKET)
+    {
+        std::scoped_lock lockSocket {m_mutexSocket};
+        m_socketPath = socketPath;
+        m_teardown = false;
+        connect();
+    }
+
+    /**
+     * @brief Send a query to wazuh-db and wait for its answer.
+     *
+     * @param query Query.
+     * @param response Parsed answer.
+     * @param timeout Maximum wait for the answer; without it the wait only ends with the answer or the teardown.
+     */
+    void query(const std::string& query,
+               nlohmann::json& response,
+               const std::optional<std::chrono::milliseconds>& timeout = std::nullopt)
     {
         // Acquire lock to avoid multiple threads sending queries at the same time
         std::scoped_lock lockMessage {m_mutexMessage};
@@ -163,29 +188,65 @@ public:
             return;
         }
 
-        {
-            // Acquire lock before clearing the response
-            std::scoped_lock lockReset {m_mutexResponse};
-
-            m_dataReady = false;
-            m_response.clear();
-            m_responsePartial.clear();
-            m_exceptionStr.clear();
-        }
-
         if (!m_dbSocket)
         {
-            throw std::runtime_error("Socket DB Wrapper not initialized");
+            if (m_socketPath.empty())
+            {
+                throw std::runtime_error("Socket DB Wrapper not initialized");
+            }
+            // A reconnection after a timeout failed to build its client: try again now rather than fail every
+            // query until the module restarts.
+            std::scoped_lock lockSocket {m_mutexSocket};
+            if (m_teardown)
+            {
+                return;
+            }
+            connect();
         }
 
-        // m_mutexResponse must not be held here: the SocketClient reader thread runs the response callback while
-        // holding its socket mutex exclusively, and the callback takes m_mutexResponse. Taking them here in the
-        // opposite order would invert the lock order. A response that arrives before the lock is taken again below
-        // is not lost: the wait predicate sees m_dataReady before sleeping.
+        // The state is cleared under the response lock, but the send happens outside it: the client's reader
+        // holds the socket lock while it runs the response callback, which takes the response lock, so sending
+        // under the response lock inverts that order.
+        std::unique_lock lockResponse {m_mutexResponse};
+        m_dataReady = false;
+        m_response.clear();
+        m_responsePartial.clear();
+        // coverity[missing_lock]
+        m_exceptionStr.clear();
+        lockResponse.unlock();
+
         m_dbSocket->send(query.c_str(), query.size());
 
-        std::unique_lock lockResponse {m_mutexResponse};
-        m_conditionVariable.wait(lockResponse, [this] { return m_dataReady || m_teardown; });
+        lockResponse.lock();
+        const auto answered = [this]
+        {
+            return m_dataReady || m_teardown;
+        };
+        if (timeout.has_value())
+        {
+            if (!m_conditionVariable.wait_for(lockResponse, *timeout, answered))
+            {
+                // The answer may still arrive and would be taken for the next query's: drop the connection.
+                lockResponse.unlock();
+                std::scoped_lock lockSocket {m_mutexSocket};
+                if (!m_teardown)
+                {
+                    connect();
+                }
+                throw std::runtime_error("DB query timed out");
+            }
+        }
+        else
+        {
+            m_conditionVariable.wait(lockResponse, answered);
+        }
+
+        // Woken by teardown(), not by an answer: the response stays untouched, as when the client was already closed
+        // on entry, instead of handing out the emptied previous answer.
+        if (m_teardown)
+        {
+            return;
+        }
 
         if (!m_exceptionStr.empty())
         {
@@ -213,8 +274,14 @@ public:
      */
     void teardown()
     {
-        m_teardown = true;
+        {
+            // Under the lock the waiter checks its predicate with, so the wake-up cannot slip between its
+            // check and its wait.
+            std::scoped_lock lockResponse {m_mutexResponse};
+            m_teardown = true;
+        }
         m_conditionVariable.notify_all();
+        std::scoped_lock lockSocket {m_mutexSocket};
         if (m_dbSocket)
         {
             m_dbSocket->stop();
