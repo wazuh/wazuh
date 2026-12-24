@@ -16,3 +16,7 @@
 void __wrap_audit_parse(__attribute__((unused)) char *buffer) {
     function_called();
 }
+
+void __wrap_clean_regex() {
+    function_called();
+}

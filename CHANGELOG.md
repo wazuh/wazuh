@@ -56,6 +56,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#40844](https://github.com/wazuh/wazuh/issues/40844) | Fixed `wazuh-syscheckd` crashing on Linux when the audit rules are reloaded while who-data uses the Audit provider. |
 | [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
 
 ## Prior versions
