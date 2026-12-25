@@ -59,6 +59,7 @@
 |-------|---------|
 | [#42783](https://github.com/wazuh/wazuh/issues/42783) | Fixed Logcollector on Windows sending a whole file again after a file check could not open it, for example while its read permission was removed. The agent now keeps the read position of a file that still exists and resumes from it when the file can be opened again. |
 | [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
+| [#43039](https://github.com/wazuh/wazuh/issues/43039) | Replaced the revoked MITRE ATT&CK IDs `T1562`, `T1562.001`, `T1562.002` and `T1070.001` in 659 checks of the Windows SCA policies with their current ones (`T1685`, `T1685.001`, `T1685.005`) and added the tactic `TA0112`. |
 
 ## Prior versions
 

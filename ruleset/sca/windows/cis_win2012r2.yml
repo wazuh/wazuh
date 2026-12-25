@@ -738,27 +738,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -793,27 +795,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: any
     rules:
@@ -5052,27 +5056,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5103,27 +5109,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5154,27 +5162,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5207,27 +5217,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5258,27 +5270,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5309,27 +5323,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5360,27 +5376,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5413,27 +5431,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5466,27 +5486,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5519,27 +5541,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5570,27 +5594,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5621,27 +5647,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5674,27 +5702,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5727,27 +5757,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5780,27 +5812,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5833,27 +5867,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -5886,27 +5922,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6045,27 +6083,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6098,27 +6138,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6151,27 +6193,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6204,27 +6248,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6257,27 +6303,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6310,27 +6358,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6363,27 +6413,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6416,27 +6468,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6469,27 +6523,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6522,27 +6578,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6575,27 +6633,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6628,27 +6688,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -6681,27 +6743,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -7305,28 +7369,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -7736,28 +7800,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -8722,27 +8786,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -8875,28 +8941,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -10341,27 +10407,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -10398,27 +10466,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: any
     rules:
@@ -10513,28 +10583,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -10570,28 +10640,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -10627,28 +10697,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -10767,28 +10837,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -10822,28 +10892,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -10885,28 +10955,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -10942,28 +11012,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -11029,28 +11099,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -11102,28 +11172,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -11159,28 +11229,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -11216,28 +11286,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -11276,27 +11346,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -11335,27 +11407,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -11394,27 +11468,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -11453,27 +11529,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -11512,27 +11590,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -11571,27 +11651,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -11630,27 +11712,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -11689,27 +11773,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
@@ -11745,28 +11831,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -11802,9 +11888,11 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
           - "T1189"
@@ -11816,7 +11904,7 @@ checks:
           - "T1210"
           - "T1080"
           - "T1003"
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
@@ -11830,18 +11918,16 @@ checks:
           - "Exploitation of Remote Services"
           - "Taint Shared Content"
           - "OS Credential Dumping"
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -11877,9 +11963,11 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
           - "T1189"
@@ -11891,7 +11979,7 @@ checks:
           - "T1210"
           - "T1080"
           - "T1003"
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
@@ -11905,18 +11993,16 @@ checks:
           - "Exploitation of Remote Services"
           - "Taint Shared Content"
           - "OS Credential Dumping"
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -12119,28 +12205,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -12187,28 +12273,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -12266,32 +12352,32 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
           - "T1027"
           - "T1221"
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
           - "Obfuscated Files or Information"
           - "Template Injection"
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -12329,32 +12415,32 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
           - "T1027"
           - "T1221"
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
           - "Obfuscated Files or Information"
           - "Template Injection"
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: any
     rules:
@@ -12390,28 +12476,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -12449,28 +12535,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -12563,28 +12649,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -12620,32 +12706,32 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
           - "T1027"
           - "T1221"
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
           - "Obfuscated Files or Information"
           - "Template Injection"
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -12683,28 +12769,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: any
     rules:
@@ -13859,28 +13945,28 @@ checks:
         id:
           - "TA0002"
           - "TA0005"
+          - "TA0112"
         name:
           - "Execution"
           - "Stealth"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1105"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Ingress Tool Transfer"
       subtechnique:
         id:
-          - "T1562.001"
-          - "T1562.002"
+          - "T1685.001"
           - "T1070.004"
         name:
-          - "Disable or Modify Tools"
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "File Deletion"
     condition: all
     rules:
@@ -14231,27 +14317,29 @@ checks:
           - "TA0005"
           - "TA0006"
           - "TA0007"
+          - "TA0112"
         name:
           - "Stealth"
           - "Credential Access"
           - "Discovery"
+          - "Defense Impairment"
       technique:
         id:
-          - "T1562"
+          - "T1685"
           - "T1070"
           - "T1059"
           - "T1040"
         name:
-          - "Impair Defenses"
+          - "Disable or Modify Tools"
           - "Indicator Removal"
           - "Command and Scripting Interpreter"
           - "Network Sniffing"
       subtechnique:
         id:
-          - "T1562.002"
-          - "T1070.001"
+          - "T1685.001"
+          - "T1685.005"
         name:
-          - "Disable Windows Event Logging"
+          - "Disable or Modify Windows Event Log"
           - "Clear Windows Event Logs"
     condition: all
     rules:
