@@ -117,15 +117,17 @@ class DockerListener:
             return False
 
     def listen(self):
-        """
-        Listens Docker events
+        """Read newline-delimited Docker events across HTTP chunk boundaries."""
+        pending = bytearray()
+        for chunk in self.client.events():
+            for part in chunk.splitlines(keepends=True):
+                pending.extend(part)
+                if part.endswith(b'\n'):
+                    self.process(bytes(pending))
+                    pending.clear()
+        if pending:
+            self.process(bytes(pending))
 
-        """
-        try:
-            for event in self.client.events():
-                self.process(event)
-        except Exception as e:
-            raise e
         log("Docker service was stopped.\n")
         self.connect()
 
@@ -135,7 +137,12 @@ class DockerListener:
 
         :param event: Docker event.
         """
-        self.send_msg(event.decode("utf-8"))
+        if not event.strip():
+            return
+        try:
+            self.send_msg(event.decode('utf-8'))
+        except ValueError as exc:
+            sys.stderr.write(f"WARNING: Skipping invalid Docker event: {exc}\n")
 
     def format_msg(self, msg):
         """
@@ -152,8 +159,8 @@ class DockerListener:
 
         :param msg: message to be sent.
         """
+        json_msg = json.dumps(self.format_msg(msg))
         try:
-            json_msg = json.dumps(self.format_msg(msg))
             s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             s.connect(self.wazuh_queue)
 

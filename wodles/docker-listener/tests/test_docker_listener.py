@@ -119,13 +119,59 @@ def test_DockerListener_check_docker_service_ko():
 @patch('DockerListener.DockerListener.process')
 def test_DockerListener_listen(mock_process, mock_log, mock_connect):
     """Test listen function process every event received from the client."""
-    event_list = [1, 2, 3]
+    event_list = [b'{}\n', b'{"a":1}\n', b'{"a":2}\n']
     dl = docker_listener.DockerListener()
     dl.client = MagicMock()
     dl.client.events.return_value = event_list
     dl.listen()
     mock_process.assert_has_calls([call(x) for x in event_list])
     mock_log.assert_called_once()
+    mock_connect.assert_called_once()
+
+
+@patch('DockerListener.DockerListener.connect')
+@patch('DockerListener.socket.socket')
+def test_listener_reassembles_events(mock_socket, mock_connect):
+    """Chunk boundaries can split a UTF-8 character or contain more than one event."""
+    dl = docker_listener.DockerListener()
+    dl.client = MagicMock()
+    first = {'Action': 'start', 'label': 'x' * 6000 + 'ü'}
+    data = json.dumps(first, ensure_ascii=False).encode() + b'\n'
+    split = data.index('ü'.encode()) + 1
+
+    def chunks():
+        yield data[:4096]
+        yield data[4096:split]
+        mock_socket.return_value.send.assert_not_called()
+        yield data[split:] + b'{"Action":"stop"}\n'
+        # The stream normally stays open. Do not wait for EOF to forward events.
+        assert mock_socket.return_value.send.call_count == 2
+
+    dl.client.events.return_value = chunks()
+    dl.listen()
+
+    expected = [first, {'Action': 'stop'}]
+    assert mock_socket.return_value.send.call_args_list == [
+        call((dl.msg_header + json.dumps({'integration': 'docker', 'docker': event})).encode())
+        for event in expected
+    ]
+    mock_connect.assert_called_once()
+
+
+@pytest.mark.parametrize('bad_event', [b'{"broken":', b'{"label":"\xff"}'])
+@patch('DockerListener.DockerListener.connect')
+@patch('DockerListener.socket.socket')
+def test_listener_skips_invalid_event(mock_socket, mock_connect, bad_event, capsys):
+    """A malformed line must not hide the next event, even at EOF without a newline."""
+    dl = docker_listener.DockerListener()
+    dl.client = MagicMock()
+    dl.client.events.return_value = [bad_event + b'\n{"Action":"stop"}']
+
+    dl.listen()
+
+    assert 'Skipping invalid Docker event' in capsys.readouterr().err
+    expected = json.dumps({'integration': 'docker', 'docker': {'Action': 'stop'}})
+    mock_socket.return_value.send.assert_called_once_with((dl.msg_header + expected).encode())
     mock_connect.assert_called_once()
 
 
