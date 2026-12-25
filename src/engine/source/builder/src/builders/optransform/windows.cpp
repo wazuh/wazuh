@@ -13,9 +13,9 @@ namespace
  *
  * '%{sid1} %{sid2} %{sid3} ... ' // TODO: Check the format
  *
- * Ths function will return a vector with the sids in the same order as the input
+ * This function will return a vector with the sids in the same order as the input
  * or return an empty vector if the input is not valid
- * @param listSrt String with the list of sids
+ * @param listStr String with the list of sids
  * @return std::vector<std::string>
  */
 std::vector<std::string> parserListSID(const std::string& listStr)
@@ -175,13 +175,13 @@ TransformBuilder getWindowsSidListDescHelperBuilder(const std::shared_ptr<kvdbMa
             }
 
             // Iterate over the sids and get the mappings
-            // Parse de sid list
+            // Parse the sid list
             for (const auto& sid : sidList)
             {
 
                 auto asdIt = asdMap.find(sid);
                 bool hasDesc = false;
-                // Check if is a account sid
+                // Check if it is an account sid
                 if (asdIt != asdMap.end())
                 {
                     event->appendString(asdIt->second, targetField);
@@ -189,12 +189,12 @@ TransformBuilder getWindowsSidListDescHelperBuilder(const std::shared_ptr<kvdbMa
                 }
                 else if (base::utils::string::startsWith(sid, "S-1-5-21")) // If not found and check if is a domain
                 {
-                    // Che if sid end with a number between 1 and 5 digits
+                    // Check if sid ends with a number between 1 and 5 digits
                     std::smatch matches;
 
                     if (std::regex_search(sid, matches, endRegex)) // If the regex matches
                     {
-                        // Extraxt string from the regex match
+                        // Extract string from the regex match
                         auto match = matches[0].str();
                         auto dssIt = dssMap.find(match);
                         if (dssIt != dssMap.end())
