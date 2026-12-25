@@ -110,7 +110,7 @@ private:
             // A failed read leaves the stream out of sync with the framing, so the client is dropped as well.
             const auto readFailed {(event & EPOLLIN) && !processRead(std::move(client), onRead)};
 
-            // If EPOLLERR or EPOLLHUP is set, then remove the client(Close the connection). This removes is in the end
+            // If EPOLLERR or EPOLLHUP is set, then remove the client(Close the connection). This removal is at the end
             // to process the max number of events.
             if (readFailed || event & EPOLLERR || event & EPOLLHUP)
             {
