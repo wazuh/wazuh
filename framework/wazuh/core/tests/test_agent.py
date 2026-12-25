@@ -389,6 +389,23 @@ VERSION_ROWS = [('000', 'Wazuh v5.0.0'), ('001', 'v5.0.0'), ('002', 'Wazuh v4.14
                 ('004', 'Wazuh v4.9.0'), ('005', None), ('006', 'N/A'), ('007', 'v5.0.0-rc2')]
 
 
+@pytest.mark.parametrize('order', ['asc', 'desc'])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_version_sort(mock_socket_conn, order):
+    """Missing versions sort together and pre-releases precede the corresponding release."""
+    query = WazuhDBQueryAgents(sort={'fields': ['version', 'id'], 'order': order})
+    query.query = 'SELECT id FROM agent'
+    query._add_sort_to_query()
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE agent (id TEXT, version TEXT)')
+    conn.executemany('INSERT INTO agent VALUES (?, ?)', VERSION_ROWS + [
+        ('008', '5.0.0-beta1'), ('009', 'v5.0.0-alpha1'), ('010', 'Wazuh v5.0.0-rc1'),
+        ('011', ''), ('012', 'unknown'), ('013', 'v5.9.0')
+    ])
+    expected = ['005', '006', '011', '012', '004', '002', '009', '008', '010', '007', '000', '001', '013', '003']
+    assert [row[0] for row in conn.execute(query.query)] == (expected if order == 'asc' else expected[::-1])
+
+
 @pytest.mark.parametrize('q, expected', [
     ('version<v5.0.0', ['002', '004']),
     ('version<5.0.0', ['002', '004']),

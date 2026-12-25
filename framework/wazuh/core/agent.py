@@ -280,6 +280,20 @@ class WazuhDBQueryAgents(WazuhDBQuery):
         str
             String corresponding to the sort part of the query.
         """
+        if field == "version":
+            column = self.fields[field]
+            valid, key = version_order_sql(column)
+            order = self.sort["order"]
+            # Unlike q comparisons, sorting distinguishes pre-releases. WazuhVersion
+            # compares the suffix as text, with alpha < beta < rc < stable.
+            suffix = " ".join(
+                f"WHEN INSTR({column}, '{tag}') THEN SUBSTR({column}, INSTR({column}, '{tag}'))"
+                for tag in ("alpha", "beta", "rc")
+            )
+            return (
+                f"CASE WHEN {valid} THEN {key} END {order}, "
+                f"CASE WHEN {valid} THEN CASE {suffix} ELSE 'stable' END END {order}"
+            )
         if field == "os.version":
             # Order by os major version and os minor version
             return (

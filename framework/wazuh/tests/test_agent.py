@@ -61,6 +61,33 @@ def send_msg_to_wdb(msg, raw=False):
     return ['ok', dumps(result)] if raw else result
 
 
+@pytest.mark.parametrize('order', ['asc', 'desc'])
+@pytest.mark.parametrize('select', [['id'], ['id', 'version']])
+@patch('wazuh.core.common.CLIENT_KEYS', new=os.path.join(test_agent_path, 'client.keys'))
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_get_agents_version_pages(socket_mock, send_mock, select, order, monkeypatch):
+    """Page boundaries must follow numeric version order, even when version is omitted."""
+    data = InitAgent(data_path=test_data_path)
+    monkeypatch.setattr(sys.modules[__name__], 'test_data', data)
+    versions = ['Wazuh v4.9.2', 'Wazuh v4.14.10', None, 'v4.14.2', '4.9.2', 'v5.0.0']
+    data.cur.executemany('UPDATE agent SET version = ? WHERE id = ?', [(v, i) for i, v in enumerate(versions, 1)])
+    agents = full_agent_list[:len(versions)]
+    sort = {'fields': ['version'], 'order': order}
+    expected = ['003', '001', '005', '004', '002', '006']
+    ids = []
+    for offset in range(0, len(agents), 2):
+        page = get_agents(agent_list=agents, select=select, sort=sort, offset=offset, limit=2)
+        assert page.total_affected_items == len(agents)
+        ids.extend(item['id'] for item in page.affected_items)
+    assert sort['fields'] == ['version']
+    assert ids == (expected if order == 'asc' else expected[::-1])
+
+    # A secondary version sort must not override the primary field.
+    result = get_agents(agent_list=agents, select=select, sort={'fields': ['id', 'version'], 'order': order})
+    assert [item['id'] for item in result.affected_items] == (agents if order == 'asc' else agents[::-1])
+
+
 @pytest.mark.parametrize('fields, expected_items', [
     (
             ['os.platform'],

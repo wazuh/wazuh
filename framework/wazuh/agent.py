@@ -607,13 +607,14 @@ def get_agents(agent_list: list = None, offset: int = 0, limit: int = common.DAT
 
         rbac_filters = get_rbac_filters(system_resources=system_agents, permitted_resources=agent_list, filters=filters)
 
+        # Break version ties only after all requested sort fields, before pagination.
+        if sort and 'version' in sort['fields'] and 'id' not in sort['fields'] and not distinct:
+            sort = {**sort, 'fields': [*sort['fields'], 'id']}
+
         with WazuhDBQueryAgents(offset=offset, limit=limit, sort=sort, search=search, select=select,
                                 query=q, **rbac_filters, distinct=distinct) as db_query:
             data = db_query.run()
 
-        if sort and 'version' in sort['fields']:
-            data["items"].sort(key=lambda item: WazuhVersion(item.get("version"), treat_as_empty=[None, 'N/A']),
-                               reverse=sort["order"] != "asc")
         result.affected_items.extend(data['items'])
         result.total_affected_items = data['totalItems']
 

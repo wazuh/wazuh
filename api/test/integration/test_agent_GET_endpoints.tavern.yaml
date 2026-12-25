@@ -150,6 +150,50 @@ stages:
           total_affected_items: 12
           total_failed_items: 0
 
+  - name: Get the first two reported versions after agents without a version
+    request:
+      verify: False
+      <<: *get_agents
+      params:
+        sort: version,id
+        select: id,version
+        offset: 2
+        limit: 2
+    response:
+      status_code: 200
+      json:
+        error: 0
+        data:
+          affected_items:
+            - id: '009'
+              version: 'v4.9.2'
+            - id: '010'
+              version: 'v4.9.2'
+          failed_items: []
+          total_affected_items: 12
+          total_failed_items: 0
+
+  - name: Get the next two agent IDs after the latest version in descending order
+    request:
+      verify: False
+      <<: *get_agents
+      params:
+        sort: -version,id
+        select: id
+        offset: 4
+        limit: 2
+    response:
+      status_code: 200
+      json:
+        error: 0
+        data:
+          affected_items:
+            - id: '008'
+            - id: '007'
+          failed_items: []
+          total_affected_items: 12
+          total_failed_items: 0
+
   - name: Get all agents sorted by status
     request:
       verify: False
