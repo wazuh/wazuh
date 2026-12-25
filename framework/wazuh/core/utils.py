@@ -1442,6 +1442,10 @@ class WazuhDBBackend(AbstractDatabaseBackend):
         pattern = re.compile(r':\b(' + '|'.join(re.escape(k) for k in sorted(rendered, key=len, reverse=True)) + r')\b')
         return pattern.sub(lambda m: rendered[m.group(1)], query)
 
+    def query_size_bytes(self, query: str, request: dict) -> int:
+        """Return the UTF-8 size of the SQL after parameter substitution, excluding the WDB prefix."""
+        return len(self._substitute_params(query, request).encode('utf-8'))
+
     def _render_query(self, query):
         """Render query attending the format."""
         return f'{self.query_format} sql {query}'

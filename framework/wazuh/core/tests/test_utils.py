@@ -1703,6 +1703,15 @@ def test_WazuhDBQuery_protected_get_total_items_mitre(mock_socket_conn, mock_con
 
 
 @patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
+def test_WazuhDBBackend_query_size_bytes(mock_connect):
+    """Count encoded bytes including expanded lists and doubled quotes."""
+    backend = utils.WazuhDBBackend(query_format='global')
+    query = "SELECT version FROM agent WHERE name = :name AND id IN (:ids)"
+    expected = "SELECT version FROM agent WHERE name = 'Müller''s PC' AND id IN (1,12)"
+    assert backend.query_size_bytes(query, {'name': "Müller's PC", 'ids': [1, 12]}) == len(expected.encode('utf-8'))
+
+
+@patch('wazuh.core.utils.WazuhDBBackend.connect_to_db')
 @patch('socket.socket.connect')
 def test_WazuhDBQuery_substitute_params(mock_socket_conn, mock_conn_db):
     """Test utils.WazuhDBQuery._get_total_items function."""

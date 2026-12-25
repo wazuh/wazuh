@@ -61,6 +61,75 @@ def send_msg_to_wdb(msg, raw=False):
     return ['ok', dumps(result)] if raw else result
 
 
+@pytest.fixture
+def version_db(monkeypatch):
+    """Keep the synthetic versions local to each query test."""
+    data = InitAgent(data_path=test_data_path)
+    monkeypatch.setattr(sys.modules[__name__], 'test_data', data)
+    yield data.cur
+    data.global_db.close()
+
+
+@pytest.mark.parametrize('order', ['asc', 'desc'])
+@pytest.mark.parametrize('select', [['id'], ['id', 'version']])
+@patch('wazuh.core.common.CLIENT_KEYS', new=os.path.join(test_agent_path, 'client.keys'))
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_get_agents_version_pages(socket_mock, send_mock, select, order, version_db):
+    """Page boundaries must follow numeric version order, even when version is omitted."""
+    versions = ['Wazuh v4.9.2', 'Wazuh v4.14.10', None, 'v4.14.2', '4.9.2', 'v5.0.0']
+    version_db.executemany('UPDATE agent SET version = ? WHERE id = ?', [(v, i) for i, v in enumerate(versions, 1)])
+    agents = full_agent_list[:len(versions)]
+    sort = {'fields': ['version'], 'order': order}
+    expected = ['003', '001', '005', '004', '002', '006']
+    ids = []
+    for offset in range(0, len(agents), 2):
+        page = get_agents(agent_list=agents, select=select, sort=sort, offset=offset, limit=2)
+        assert page.total_affected_items == len(agents)
+        ids.extend(item['id'] for item in page.affected_items)
+    assert sort['fields'] == ['version']
+    assert ids == (expected if order == 'asc' else expected[::-1])
+
+    # A secondary version sort must not override the primary field.
+    result = get_agents(agent_list=agents, select=select, sort={'fields': ['id', 'version'], 'order': order})
+    assert [item['id'] for item in result.affected_items] == (agents if order == 'asc' else agents[::-1])
+
+
+@pytest.mark.parametrize('order', ['asc', 'desc'])
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_get_agents_version_normalization(socket_mock, send_mock, monkeypatch, order, version_db):
+    """Unparseable values returned as N/A must not sort among valid releases."""
+    monkeypatch.setattr(wazuh_agent, 'get_agents_info', lambda: set(full_agent_list))
+    versions = ['v4.2.7', 'V6.0.0', ' 4.12.0', 'v4.1x.2', 'v4.14.10', 'v0.0.0',
+                'v5.0.0-rc1+build', 'v5.0.0-rc1', None, 'N/A']
+    version_db.executemany('UPDATE agent SET version = ? WHERE id = ?', [(v, i) for i, v in enumerate(versions, 1)])
+    page = get_agents(agent_list=full_agent_list, select=['id', 'version'], sort={'fields': ['version'], 'order': order})
+    expected = ['002', '003', '004', '006', '009', '010', '001', '005', '007', '008']
+    assert [item['id'] for item in page.affected_items] == (expected if order == 'asc' else expected[::-1])
+
+
+@pytest.mark.parametrize('budget', [common.MAX_QUERY_FILTERS_RESERVED_SIZE, 2048, 1024])
+@patch('wazuh.core.wdb.WazuhDBConnection._send', side_effect=send_msg_to_wdb)
+@patch('socket.socket.connect')
+def test_get_agents_version_filtered_page(socket_mock, send_mock, monkeypatch, version_db, budget):
+    """Apply both the permitted agent set and q before taking a page near the end."""
+    # Exercise the normal, single-copy and oversized RBAC query paths.
+    monkeypatch.setattr(common, 'MAX_QUERY_FILTERS_RESERVED_SIZE', budget)
+    system_ids = {str(i) for i in range(100, 1300)} | set(full_agent_list)
+    monkeypatch.setattr(wazuh_agent, 'get_agents_info', lambda: system_ids)
+    version_db.executemany(
+        'INSERT INTO agent (id, name, version, date_add) VALUES (?, ?, ?, 1)',
+        [(i, f'node-{i}', f'v4.{i % 15}.0') for i in range(100, 1300)]
+    )
+    permitted = [i for i in range(100, 1300) if i % 4]
+    expected = sorted((i for i in permitted if i > 150), key=lambda i: (i % 15, i), reverse=True)
+    page = get_agents(agent_list=[str(i) for i in permitted], q='id>150', select=['id'],
+                      sort={'fields': ['version', 'id'], 'order': 'desc'}, limit=20, offset=850)
+    assert page.total_affected_items == len(expected)
+    assert [int(item['id']) for item in page.affected_items] == expected[850:870]
+
+
 @pytest.mark.parametrize('fields, expected_items', [
     (
             ['os.platform'],
