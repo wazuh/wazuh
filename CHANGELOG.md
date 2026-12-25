@@ -27,7 +27,6 @@
 
 | Issue | Comment |
 |-------|---------|
-| [#42567](https://github.com/wazuh/wazuh/issues/42567) | Fixed the Docker listener stopping when an event spanned multiple HTTP chunks. It now warns and skips malformed events and events exceeding 65,535 bytes before or after queue encoding, then continues reading the stream. |
 | [#41991](https://github.com/wazuh/wazuh/issues/41991) | Fixed the Task Manager stop waiting for the HTTP request a worker had in flight: a consumer that did not answer held the `wazuh-manager-modulesd` shutdown until the request timed out. The request is now aborted within about a second of the stop and the task is deferred without spending a retry attempt. |
 | [#42046](https://github.com/wazuh/wazuh/issues/42046) | Fixed an IoC database that exists but holds no IoC being taken as synchronized when a content hash was stored for it, which left IoC enrichment without data and without a warning. The sync now forces a full download of an empty database (`Database '…' for IOC type '…' exists but holds no IOCs; forcing a full resync`), and a type whose last download was itself empty is not downloaded again while its hash does not change. |
 | [#42046](https://github.com/wazuh/wazuh/issues/42046) | Fixed the engine refusing to start (`KVDB '…': already exists, cannot add again`) when an IoC database was registered in its state but its directory was missing or could not be opened. Such a database is now left registered and the next IoC sync, scheduled or manual, fills it. |
@@ -63,6 +62,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#42567](https://github.com/wazuh/wazuh/issues/42567) | Fixed the Docker listener stopping when an event spanned multiple HTTP chunks. The listener now warns and skips malformed events, input records over 393,210 bytes and messages that still exceed the 65,535-byte queue limit after compact UTF-8 encoding. |
 | [#39179](https://github.com/wazuh/wazuh/issues/39179) | Reported a network interface type on macOS for tunnel and virtual interfaces (gif, stf, utun, VLAN, bridge, cellular) instead of leaving them blank. |
 | [#39169](https://github.com/wazuh/wazuh/issues/39169) | Reported per-process CPU time (`utime`, `stime`) and process state on macOS instead of leaving them empty or `unknown`. |
 | [#39182](https://github.com/wazuh/wazuh/issues/39182) | Reported launchd `ProgramArguments`, `WatchPaths` and `QueueDirectories` on macOS as one array element per plist entry instead of a single space-joined string. |
