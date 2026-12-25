@@ -119,12 +119,28 @@ class DockerListener:
     def listen(self):
         """Read newline-delimited Docker events across HTTP chunk boundaries."""
         pending = bytearray()
+        discarding = False
         for chunk in self.client.events():
-            for part in chunk.splitlines(keepends=True):
-                pending.extend(part)
-                if part.endswith(b'\n'):
+            start = 0
+            while start < len(chunk):
+                newline = chunk.find(b'\n', start)
+                end = len(chunk) if newline == -1 else newline
+                # Check before copying, even if a single chunk contains a very long line.
+                if not discarding:
+                    if len(pending) + (end - start) > MAX_EVENT_SIZE:
+                        sys.stderr.write(f"WARNING: Skipping Docker event larger than {MAX_EVENT_SIZE} input bytes.\n")
+                        pending.clear()
+                        discarding = True
+                    else:
+                        pending.extend(chunk[start:end])
+                if newline == -1:
+                    break
+                if pending:
                     self.process(bytes(pending))
                     pending.clear()
+                # Resume at the next record, which may start in this same chunk.
+                discarding = False
+                start = newline + 1
         if pending:
             self.process(bytes(pending))
 
@@ -160,16 +176,16 @@ class DockerListener:
         :param msg: message to be sent.
         """
         json_msg = json.dumps(self.format_msg(msg))
+        encoded_msg = (self.msg_header + json_msg).encode()
+        # The header and JSON escaping can push a valid input over the queue limit.
+        if len(encoded_msg) > MAX_EVENT_SIZE:
+            sys.stderr.write(f"WARNING: Event size exceeds the maximum allowed limit of {MAX_EVENT_SIZE} bytes. "
+                             "Skipping Docker event.\n")
+            return
+
         try:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             s.connect(self.wazuh_queue)
-
-            encoded_msg = "{header}{msg}".format(header=self.msg_header,
-                                                 msg=json_msg).encode()
-            # Logs warning if event is bigger than max size
-            if len(encoded_msg) > MAX_EVENT_SIZE:
-                sys.stderr.write(f"WARNING: Event size exceeds the maximum allowed limit of {MAX_EVENT_SIZE} bytes.")
-
             s.send(encoded_msg)
             s.close()
         except socket.error as e:

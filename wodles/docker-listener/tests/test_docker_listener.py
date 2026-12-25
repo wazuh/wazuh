@@ -124,7 +124,7 @@ def test_DockerListener_listen(mock_process, mock_log, mock_connect):
     dl.client = MagicMock()
     dl.client.events.return_value = event_list
     dl.listen()
-    mock_process.assert_has_calls([call(x) for x in event_list])
+    assert mock_process.call_args_list == [call(x.rstrip(b'\n')) for x in event_list]
     mock_log.assert_called_once()
     mock_connect.assert_called_once()
 
@@ -173,6 +173,66 @@ def test_listener_skips_invalid_event(mock_socket, mock_connect, bad_event, caps
     expected = json.dumps({'integration': 'docker', 'docker': {'Action': 'stop'}})
     mock_socket.return_value.send.assert_called_once_with((dl.msg_header + expected).encode())
     mock_connect.assert_called_once()
+
+
+@patch('DockerListener.DockerListener.connect')
+@patch('DockerListener.DockerListener.process')
+def test_listener_bounds_unfinished_event(mock_process, mock_connect, capsys):
+    """Discard the whole oversized line, including fragments that look like valid events."""
+    dl = docker_listener.DockerListener()
+    dl.client = MagicMock()
+    limit = docker_listener.MAX_EVENT_SIZE
+    exact = b'{}' + b' ' * (limit - 2)
+
+    def chunks():
+        yield exact
+        yield b'\n' + exact
+        mock_process.assert_called_once()
+        yield b'x'
+        assert capsys.readouterr().err.count('WARNING') == 1
+        yield b'y' * limit
+        yield b'{}\n{"next":true}\n'
+        assert mock_process.call_args_list == [call(exact), call(b'{"next":true}')]
+
+    dl.client.events.return_value = chunks()
+    dl.listen()
+    assert 'WARNING' not in capsys.readouterr().err
+    mock_connect.assert_called_once()
+
+
+@patch('DockerListener.DockerListener.connect')
+@patch('DockerListener.socket.socket')
+def test_listener_skips_oversized_unicode_event(mock_socket, mock_connect, capsys):
+    """JSON escaping can expand a small UTF-8 input beyond the queue limit."""
+    dl = docker_listener.DockerListener()
+    dl.client = MagicMock()
+    raw = json.dumps({'label': 'ü' * 11000}, ensure_ascii=False).encode()
+    assert len(raw) < docker_listener.MAX_EVENT_SIZE
+    dl.client.events.return_value = [raw + b'\n{"next":true}\n']
+
+    dl.listen()
+
+    assert capsys.readouterr().err.count('WARNING') == 1
+    expected = json.dumps({'integration': 'docker', 'docker': {'next': True}})
+    mock_socket.return_value.send.assert_called_once_with((dl.msg_header + expected).encode())
+    mock_connect.assert_called_once()
+
+
+@pytest.mark.parametrize('delta', [-1, 0, 1])
+@patch('DockerListener.socket.socket')
+def test_queue_limit_includes_header(mock_socket, delta, capsys):
+    dl = docker_listener.DockerListener()
+    overhead = len((dl.msg_header + json.dumps(dl.format_msg('{"label":""}'))).encode())
+    size = docker_listener.MAX_EVENT_SIZE + delta
+    dl.send_msg(json.dumps({'label': 'x' * (size - overhead)}))
+
+    if delta > 0:
+        mock_socket.assert_not_called()
+        assert 'WARNING' in capsys.readouterr().err
+    else:
+        mock_socket.return_value.send.assert_called_once()
+        assert len(mock_socket.return_value.send.call_args.args[0]) == size
+        assert 'WARNING' not in capsys.readouterr().err
 
 
 @patch('DockerListener.DockerListener.connect')
