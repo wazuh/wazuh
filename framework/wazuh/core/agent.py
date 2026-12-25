@@ -280,20 +280,6 @@ class WazuhDBQueryAgents(WazuhDBQuery):
         str
             String corresponding to the sort part of the query.
         """
-        if field == "version":
-            column = self.fields[field]
-            valid, key = version_order_sql(column)
-            order = self.sort["order"]
-            # Unlike q comparisons, sorting distinguishes pre-releases. WazuhVersion
-            # compares the suffix as text, with alpha < beta < rc < stable.
-            suffix = " ".join(
-                f"WHEN INSTR({column}, '{tag}') THEN SUBSTR({column}, INSTR({column}, '{tag}'))"
-                for tag in ("alpha", "beta", "rc")
-            )
-            return (
-                f"CASE WHEN {valid} THEN {key} END {order}, "
-                f"CASE WHEN {valid} THEN CASE {suffix} ELSE 'stable' END END {order}"
-            )
         if field == "os.version":
             # Order by os major version and os minor version
             return (
@@ -466,6 +452,78 @@ class WazuhDBQueryAgents(WazuhDBQuery):
                 )
         else:
             WazuhDBQuery._process_filter(self, field_name, field_filter, q_filter)
+
+
+class WazuhDBQueryAgentList(WazuhDBQueryAgents):
+    """Sort GET /agents and group members before pagination, without changing aggregate queries."""
+
+    def _sort_query(self, field: str) -> str:
+        if field != "version":
+            return super()._sort_query(field)
+
+        # At this point the query includes all filters but no ORDER BY or LIMIT.
+        # Reuse those filters for selective lookups. A long RBAC list may already
+        # fill the WDB request, so avoid sending it twice. The outer query always
+        # enforces permissions, and unused ranks cannot change the relative order.
+        source = self.query.format("version")
+        source_size = len(self.backend._substitute_params(source, self.request).encode())
+        if source_size * 2 > common.MAX_QUERY_FILTERS_RESERVED_SIZE:
+            source = "SELECT version FROM agent"
+
+        # Rank distinct stored strings once. Equal versions share a rank so the
+        # remaining ORDER BY fields still decide ties. Keep the lookup inside
+        # ORDER BY so the WDB count query does not have to build the ranks.
+        # Materialize before parsing so SQLite cannot push string operations
+        # below DISTINCT and repeat them for every matching agent.
+        # Match WazuhVersion's case-sensitive prefix and three numeric components.
+        # LTRIM removes a run of digits, leaving the next separator or suffix.
+        sql = """
+            WITH versions AS MATERIALIZED (SELECT DISTINCT version AS raw FROM ({source})),
+            prefixes AS (
+                SELECT raw, CASE WHEN raw GLOB 'Wazuh *' THEN SUBSTR(raw, 7) ELSE raw END AS label
+                FROM versions
+            ),
+            majors AS (
+                SELECT raw, CASE WHEN label GLOB 'v*' THEN SUBSTR(label, 2) ELSE label END AS major
+                FROM prefixes
+            ),
+            minors AS (
+                SELECT raw, major, SUBSTR(LTRIM(major, '0123456789'), 2) AS minor
+                FROM majors WHERE major GLOB '[0-9]*' AND LTRIM(major, '0123456789') GLOB '.*'
+            ),
+            patches AS (
+                SELECT raw, major, minor, SUBSTR(LTRIM(minor, '0123456789'), 2) AS patch
+                FROM minors WHERE minor GLOB '[0-9]*' AND LTRIM(minor, '0123456789') GLOB '.*'
+            ),
+            releases AS (
+                SELECT raw, CAST(major AS INTEGER) AS x, CAST(minor AS INTEGER) AS y,
+                       CAST(patch AS INTEGER) AS z, LTRIM(patch, '0123456789') AS tail
+                FROM patches WHERE patch GLOB '[0-9]*'
+            ),
+            tags AS MATERIALIZED (
+                SELECT raw, x, y, z, CASE WHEN tail GLOB '-*' THEN SUBSTR(tail, 2) ELSE tail END AS tag
+                FROM releases WHERE (x, y, z) != (0, 0, 0)
+            ),
+            prereleases AS (
+                SELECT raw, x, y, z,
+                       CASE WHEN tag GLOB 'alpha*' THEN 'alpha' WHEN tag GLOB 'beta*' THEN 'beta'
+                            WHEN tag GLOB 'rc*' THEN 'rc' ELSE 'stable' END AS stage, tag
+                FROM tags
+            ),
+            numbers AS MATERIALIZED (
+                SELECT raw, x, y, z, stage, SUBSTR(tag, LENGTH(stage) + 1) AS number FROM prereleases
+            ),
+            ranks AS (
+                SELECT raw, DENSE_RANK() OVER (ORDER BY x, y, z, stage,
+                    CASE WHEN stage != 'stable' THEN
+                        SUBSTR(number, 1, LENGTH(number) - LENGTH(LTRIM(number, '0123456789')))
+                    END
+                ) AS position FROM numbers
+            )
+            SELECT position FROM ranks WHERE raw = agent.version
+        """
+        lookup = " ".join(sql.split()).format(source=source)
+        return f"({lookup}) {self.sort['order']}"
 
 
 class WazuhDBQueryGroup(WazuhDBQuery):

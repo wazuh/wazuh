@@ -14,7 +14,7 @@ from uuid import uuid4
 from wazuh import Wazuh
 from wazuh.core import common, configuration
 from wazuh.core.InputValidator import InputValidator
-from wazuh.core.agent import WazuhDBQueryAgents, WazuhDBQueryGroupByAgents, Agent, \
+from wazuh.core.agent import WazuhDBQueryAgentList, WazuhDBQueryAgents, WazuhDBQueryGroupByAgents, Agent, \
     WazuhDBQueryGroup, create_upgrade_tasks, get_agents_info, get_groups, get_rbac_filters, \
     GROUP_FIELDS, GROUP_REQUIRED_FIELDS, GROUP_FILES_FIELDS, GROUP_FILES_REQUIRED_FIELDS, \
     batches_registry_invalidations
@@ -611,7 +611,7 @@ def get_agents(agent_list: list = None, offset: int = 0, limit: int = common.DAT
         if sort and 'version' in sort['fields'] and 'id' not in sort['fields'] and not distinct:
             sort = {**sort, 'fields': [*sort['fields'], 'id']}
 
-        with WazuhDBQueryAgents(offset=offset, limit=limit, sort=sort, search=search, select=select,
+        with WazuhDBQueryAgentList(offset=offset, limit=limit, sort=sort, search=search, select=select,
                                 query=q, **rbac_filters, distinct=distinct) as db_query:
             data = db_query.run()
 
