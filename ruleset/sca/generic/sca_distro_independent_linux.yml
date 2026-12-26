@@ -4616,10 +4616,10 @@ checks:
           - "Internal Proxy"
           - "External Proxy"
           - "SSH"
-    condition: any
+    condition: all
     rules:
-      - 'c:ss -lntu -> r:.*:25.* && !r:\s*127\.0\.0\.1:25\s*|\s*::1:25\s*'
-      - 'not c:ss -lntu -> r::25\s|:465\s|:587\s && r:\s+127\.0\.0\.\d+:|\s+\[::1\]:'
+      - 'not c:ss -lntu -> r::25\s && !r:\s127\.\d+\.\d+\.\d+:25\s|\s\[::ffff:127\.\d+\.\d+\.\d+\]:25\s|\s\[::1\]:25\s|\s::1:25\s'
+      - 'not c:ss -lntu -> r::25\s|:465\s|:587\s && !r:\s+127\.\d+\.\d+\.\d+:|\s+\[::ffff:127\.\d+\.\d+\.\d+\]:|\s+\[::1\]:'
 
   # 2.2.16 Ensure rsync service is not enabled. (Scored)
   - id: 36075
