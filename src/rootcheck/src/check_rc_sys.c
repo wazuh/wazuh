@@ -331,6 +331,9 @@ static void rc_verify_suspects(const char *dir_name, char **suspects,
                          dir_name, suspects[s]);
             }
         }
+    } else if (lstat(dir_name, &(struct stat){0}) < 0 && errno == ENOENT) {
+        mtdebug2(ARGV0, "Directory '%s' no longer exists. Skipping %zu suspects.",
+                 dir_name, suspect_count);
     } else {
         mtwarn(ARGV0, "Could not reopen '%s' for readdir verification. "
                "Alerting all %zu suspects.", dir_name, suspect_count);
