@@ -422,6 +422,16 @@ ifneq (,$(shell curl --help all 2>/dev/null | grep -F -- '--retry-all-errors'))
 	FETCH_CURL_FLAGS += --retry-all-errors
 endif
 FETCH_CURL := curl $(FETCH_CURL_FLAGS) -o
+# Retry all failures except a missing ref. curl --retry-all-errors also retries 404s.
+define fetch_ref
+( attempts=0; while :; do \
+  code=$$(curl -fsS --connect-timeout 20 --max-time 300 -w '%{http_code}' -o $(1) $(CACERT_OPT) "$(2)"); rc=$$?; \
+  [ $$rc -eq 0 ] && exit 0; \
+  [ $$rc -eq 22 ] && [ "$$code" = 404 ] && exit $$rc; \
+  [ $$attempts -ge 5 ] && exit $$rc; \
+  attempts=$$((attempts + 1)); sleep 2; \
+done )
+endef
 # Curl for the dependency pool: it retries transient errors but not a 403/404, which is how a missing
 # precompiled tarball looks, so the fallback to the sources is immediate. A stalled transfer, not a
 # slow one, is what fails: the cpython sources are about 175 MB.
@@ -742,8 +752,8 @@ $(INDEXER_TEMPLATES_SERVER_STREAMS:%=$(INDEXER_PLUGINS_DIR)/%): | $(INDEXER_PLUG
 	@success=0; \
 	for ref in $(GIT_REFS_LIST); do \
 		url="$(INDEXER_PLUGINS_BASE_URL)/$$ref/$(INDEXER_PLUGINS_STREAMS_PATH)/$(notdir $@)"; \
-		echo "$(FETCH_CURL) $@ $(CACERT_OPT) -f $$url"; \
-		if $(FETCH_CURL) $@ $(CACERT_OPT) -f "$$url"; then \
+		echo "Downloading $$url"; \
+		if $(call fetch_ref,$@,$$url); then \
 			success=1; \
 			break; \
 		fi; \
@@ -759,8 +769,8 @@ $(INDEXER_PLUGINS_DIR)/%.json: | $(INDEXER_PLUGINS_DIR)
 	 @success=0; \
 	for ref in $(GIT_REFS_LIST); do \
 		url="$(INDEXER_PLUGINS_BASE_URL)/$$ref/$(INDEXER_PLUGINS_STATES_PATH)/$(notdir $@)"; \
-		echo "$(FETCH_CURL) $@ $(CACERT_OPT) -f $$url"; \
-		if $(FETCH_CURL) $@ $(CACERT_OPT) -f "$$url"; then \
+		echo "Downloading $$url"; \
+		if $(call fetch_ref,$@,$$url); then \
 			success=1; \
 			break; \
 		fi; \
@@ -781,8 +791,8 @@ $(WCS_FLAT_DIR)/wcs_flat.yml: | $(WCS_FLAT_DIR)
 	 @success=0; \
 	for ref in $(GIT_REFS_LIST); do \
 		url="$(INDEXER_PLUGINS_BASE_URL)/$$ref/$(WCS_FLAT_STATELESS_PATH)/$(notdir $@)"; \
-		echo "$(FETCH_CURL) $@ $(CACERT_OPT) -f $$url"; \
-		if $(FETCH_CURL) $@ $(CACERT_OPT) -f "$$url"; then \
+		echo "Downloading $$url"; \
+		if $(call fetch_ref,$@,$$url); then \
 			success=1; \
 			break; \
 		fi; \
