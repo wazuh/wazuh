@@ -36,6 +36,8 @@ import utils
 
 DEPRECATED_TABLES = {'log_progress', 'trail_progress'}
 DEFAULT_GOV_REGIONS = {'us-gov-east-1', 'us-gov-west-1'}
+# Keep Wazuh service names in configuration and scan history, and translate only for boto3.
+BOTO3_SERVICE_NAMES = {'cloudwatchlogs': 'logs', 'inspector': 'inspector2'}
 SERVICES_REQUIRING_REGION = {'inspector', 'inspector2', 'cloudwatchlogs', 'ec2'}
 WAZUH_DEFAULT_RETRY_CONFIGURATION = {aws_tools.RETRY_ATTEMPTS_KEY: 10, aws_tools.RETRY_MODE_BOTO_KEY: 'standard'}
 MESSAGE_HEADER = "1:Wazuh-AWS:"
@@ -363,7 +365,7 @@ class WazuhIntegration:
             conn_args['region_name'] = region if region in DEFAULT_GOV_REGIONS else None
 
         boto_session = boto3.Session(**conn_args)
-        service_name = "logs" if service_name == "cloudwatchlogs" else service_name
+        service_name = BOTO3_SERVICE_NAMES.get(service_name, service_name)
         # If using a role, create session using that
         try:
             if iam_role_arn:

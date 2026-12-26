@@ -47,6 +47,49 @@ def test_aws_inspector_initializes_properly(mock_aws_service, mock_sts_client):
     assert instance.sent_events == 0
 
 
+@pytest.mark.parametrize('reparse, only_logs_after, expected_start', [
+    (False, '20220101', '2022-08-26T00:00:00'),
+    (False, '20220901', '2022-09-01T00:00:00'),
+    (True, '20220101', '2022-01-01T00:00:00'),
+])
+@patch('wazuh_integration.WazuhAWSDatabase.close_db')
+@patch('wazuh_integration.WazuhIntegration.get_sts_client')
+@patch('wazuh_integration.boto3.Session')
+def test_inspector_reuses_v2_client_and_scan_history(mock_session, mock_sts, mock_close_db, custom_database,
+                                                    reparse, only_logs_after, expected_start):
+    """Use one v2 client for both pages and keep the existing inspector database key."""
+    utils.database_execute_script(custom_database, TEST_SERVICES_SCHEMA)
+    mock_sts.return_value.get_caller_identity.return_value = {'Account': utils.TEST_ACCOUNT_ID}
+    client = mock_session.return_value.client
+    client.return_value.list_findings.side_effect = [{'findings': [], 'nextToken': 'page2'}, {'findings': []}]
+    params = utils.get_aws_service_parameters(region=utils.TEST_REGION, reparse=reparse,
+                                              only_logs_after=only_logs_after, service_endpoint=utils.TEST_SERVICE_ENDPOINT)
+
+    # get_mocked_service patches get_client, which would hide the SDK service name.
+    with patch('wazuh_integration.sqlite3.connect', return_value=custom_database), \
+            patch('wazuh_integration.utils.find_wazuh_path', return_value=utils.TEST_WAZUH_PATH), \
+            patch('wazuh_integration.utils.get_wazuh_version', return_value=utils.WAZUH_VERSION):
+        instance = inspector.AWSInspector(**params)
+        instance.get_alerts()
+
+    client.assert_called_once_with(service_name='inspector2', endpoint_url=utils.TEST_SERVICE_ENDPOINT,
+                                   **instance.connection_config)
+    assert mock_session.call_args.kwargs['region_name'] == utils.TEST_REGION
+    first, second = client.return_value.list_findings.call_args_list
+    window = first.kwargs['filterCriteria']['updatedAt'][0]
+    assert window['startInclusive'] == expected_start
+    assert second.kwargs['filterCriteria'] == first.kwargs['filterCriteria']
+    assert second.kwargs['nextToken'] == 'page2'
+
+    rows = custom_database.execute(
+        'SELECT service_name, scan_date FROM aws_services WHERE aws_account_id = ? AND aws_region = ? '
+        'ORDER BY scan_date DESC', (utils.TEST_ACCOUNT_ID, utils.TEST_REGION)
+    ).fetchall()
+    assert len(rows) == instance.retain_db_records
+    assert {name for name, _ in rows} == {'inspector'}
+    assert datetime.fromisoformat(rows[0][1]) == datetime.fromisoformat(window['endInclusive'])
+
+
 @pytest.mark.parametrize('reparse', [True, False])
 @pytest.mark.parametrize('only_logs_after', [utils.TEST_ONLY_LOGS_AFTER, None])
 @patch('wazuh_integration.WazuhAWSDatabase.init_db')
@@ -130,11 +173,8 @@ def test_aws_inspector_v2_get_alerts_logs_no_findings_when_sent_events_v2_is_zer
     instance.db_connector = custom_database
     instance.db_cursor = instance.db_connector.cursor()
 
-    v2_client = MagicMock()
-    v2_client.list_findings.return_value = {'findings': []}
-
-    with patch.object(instance, 'get_client', return_value=v2_client):
-        instance.get_alerts()
+    instance.client.list_findings.return_value = {'findings': []}
+    instance.get_alerts()
 
     mock_debug.assert_any_call(
         f"+++ [InspectorV2] No findings with recent updates in the specified time range", 1)
@@ -156,11 +196,8 @@ def test_aws_inspector_get_alerts_logs_no_new_events_when_nothing_sent(
     instance.db_connector = custom_database
     instance.db_cursor = instance.db_connector.cursor()
 
-    v2_client = MagicMock()
-    v2_client.list_findings.return_value = {'findings': []}
-
-    with patch.object(instance, 'get_client', return_value=v2_client):
-        instance.get_alerts()
+    instance.client.list_findings.return_value = {'findings': []}
+    instance.get_alerts()
 
     mock_debug.assert_any_call(
         f'+++ There are no new events in the "{region}" region', 1)
@@ -179,14 +216,12 @@ def test_aws_inspector_v2_get_alerts_inspector_v2_skips_event_matching_discard_f
         discard_regex='LOW'
     )
 
-    v2_client = MagicMock()
-    v2_client.list_findings.return_value = {
+    instance.client.list_findings.return_value = {
         'findings': [{'severity': 'LOW', 'findingArn': 'arn:low'}]
     }
 
-    with patch.object(instance, 'get_client', return_value=v2_client):
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
-        instance.get_alerts_inspector_v2(now, now)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    instance.get_alerts_inspector_v2(now, now)
 
     mock_send_msg.assert_not_called()
     mock_debug.assert_any_call(
