@@ -595,9 +595,8 @@ static void test_multiple_suspects_mixed(void **state)
  * all suspects.
  * =================================================================== */
 
-static void test_wopendir_fail_fallback_alerts_all(void **state)
+static void run_wopendir_fail_test(int dir_errno)
 {
-    (void)state;
     init_dot_entries();
 
     static struct dirent suspect_entry;
@@ -640,8 +639,11 @@ static void test_wopendir_fail_fallback_alerts_all(void **state)
     /* -- Second wopendir FAILS (returns NULL) -- */
     expect_wopendir("/", NULL);
 
-    /* -- Fallback: alert fires for suspect (conservative) -- */
-    expect_notify_rk(ALERT_ROOTKIT_FOUND);
+    /* A missing directory is skipped; other failures remain conservative. */
+    expect_lstat("/", dir_errno ? NULL : &dir_stat, dir_errno, dir_errno ? -1 : 0);
+    if (dir_errno != ENOENT) {
+        expect_notify_rk(ALERT_ROOTKIT_FOUND);
+    }
 
     /* -- skipFS -- */
     expect_skipFS("/", 0);
@@ -656,9 +658,29 @@ static void test_wopendir_fail_fallback_alerts_all(void **state)
     /* -- closedir on main handle -- */
     expect_closedir(fake_dp);
 
-    /* _sys_errors > 0, no ALERT_OK */
+    if (dir_errno == ENOENT) {
+        expect_notify_rk(ALERT_OK);
+    }
 
     check_rc_sys("/");
+}
+
+static void test_wopendir_fail_fallback_alerts_all(void **state)
+{
+    (void)state;
+    run_wopendir_fail_test(0);
+}
+
+static void test_deleted_directory_no_alert(void **state)
+{
+    (void)state;
+    run_wopendir_fail_test(ENOENT);
+}
+
+static void test_directory_stat_error_alerts(void **state)
+{
+    (void)state;
+    run_wopendir_fail_test(EACCES);
 }
 
 /* ===================================================================
@@ -1072,6 +1094,8 @@ int main(void)
         cmocka_unit_test_setup(test_existing_file_no_alert, setup),
         cmocka_unit_test_setup(test_multiple_suspects_mixed, setup),
         cmocka_unit_test_setup(test_wopendir_fail_fallback_alerts_all, setup),
+        cmocka_unit_test_setup(test_deleted_directory_no_alert, setup),
+        cmocka_unit_test_setup(test_directory_stat_error_alerts, setup),
         cmocka_unit_test_setup(test_subdir_path_building, setup),
         cmocka_unit_test_setup(test_max_depth_not_exceeded, setup),
         cmocka_unit_test_setup(test_read_size_mismatch_alerts, setup),
