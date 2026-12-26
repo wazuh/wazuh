@@ -59,6 +59,7 @@
 |-------|---------|
 | [#42783](https://github.com/wazuh/wazuh/issues/42783) | Fixed Logcollector on Windows sending a whole file again after a file check could not open it, for example while its read permission was removed. The agent now keeps the read position of a file that still exists and resumes from it when the file can be opened again. |
 | [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
+| [#42953](https://github.com/wazuh/wazuh/issues/42953) | Fixed the CIS SCA local-only mail server check so loopback-only servers pass and servers listening on all interfaces fail. This affects Ubuntu 22.04, 24.04, and 26.04, RHEL 8, and the distribution-independent Linux policy. |
 
 ## Prior versions
 
