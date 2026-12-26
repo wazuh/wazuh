@@ -1,9 +1,14 @@
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from json import dumps, loads
 from unittest.mock import patch, MagicMock
 
+import boto3
 import pytest
+from botocore.awsrequest import AWSResponse
+from botocore.exceptions import ClientError
+from freezegun import freeze_time
 
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), '.'))
 import aws_utils as utils
@@ -88,6 +93,76 @@ def test_inspector_reuses_v2_client_and_scan_history(mock_session, mock_sts, moc
     assert len(rows) == instance.retain_db_records
     assert {name for name, _ in rows} == {'inspector'}
     assert datetime.fromisoformat(rows[0][1]) == datetime.fromisoformat(window['endInclusive'])
+
+
+@pytest.mark.parametrize('errors, expected_tokens', [
+    ((), ['TOKEN1', 'TOKEN2']),
+    (('ExpiredToken',), ['TOKEN1', 'TOKEN1', 'TOKEN2']),
+    (('ExpiredTokenException',), ['TOKEN1', 'TOKEN1', 'TOKEN2']),
+    (('ExpiredToken', 'ExpiredToken'), ['TOKEN1', 'TOKEN1', 'TOKEN2']),
+    (('AccessDenied',), ['TOKEN1', 'TOKEN1']),
+])
+@patch('wazuh_integration.WazuhAWSDatabase.close_db')
+@patch('wazuh_integration.WazuhIntegration.send_msg')
+def test_inspector_role_refresh_during_pagination(mock_send, mock_close, custom_database, errors, expected_tokens):
+    """Refresh the role on the same client and advance the scan only after both pages succeed."""
+    utils.database_execute_script(custom_database, TEST_SERVICES_SCHEMA)
+    history = 'SELECT * FROM aws_services ORDER BY service_name, aws_account_id, aws_region, scan_date'
+    before = custom_database.execute(history).fetchall()
+    params = utils.get_aws_service_parameters(region=utils.TEST_REGION, iam_role_arn=utils.TEST_IAM_ROLE_ARN,
+                                              iam_role_duration=900, only_logs_after='20220101')
+    session = boto3.Session
+    base_session = MagicMock()
+    sts = base_session.client.return_value
+    sts.get_caller_identity.return_value = {'Account': utils.TEST_ACCOUNT_ID}
+    requests = []
+    page_errors = iter(errors)
+
+    def send(request, **kwargs):
+        page = loads(request.body).get('nextToken')
+        requests.append((page, request.headers['X-Amz-Security-Token'].decode()))
+        if len(requests) == 1:
+            if not errors:
+                # Enter the advisory refresh window of the 900-second session.
+                clock.tick(timedelta(seconds=700))
+            body = {'findings': [{'findingArn': 'first'}], 'nextToken': 'page2'}
+        elif code := next(page_errors, None):
+            return AWSResponse(request.url, 403, {'x-amzn-errortype': code},
+                               MagicMock(stream=lambda: iter([dumps({'message': code}).encode()])))
+        else:
+            body = {'findings': [{'findingArn': 'second'}]}
+        return AWSResponse(request.url, 200, {}, MagicMock(stream=lambda: iter([dumps(body).encode()])))
+
+    # Keep botocore signing and retry handlers active, replacing STS and the HTTP transport.
+    with freeze_time('2023-01-01') as clock, \
+            patch('wazuh_integration.sqlite3.connect', return_value=custom_database), \
+            patch('wazuh_integration.utils.find_wazuh_path', return_value=utils.TEST_WAZUH_PATH), \
+            patch('wazuh_integration.utils.get_wazuh_version', return_value=utils.WAZUH_VERSION), \
+            patch('botocore.httpsession.URLLib3Session.send', side_effect=send), \
+            patch('wazuh_integration.WazuhIntegration.default_config', return_value={}), \
+            patch('wazuh_integration.boto3.Session',
+                  side_effect=lambda **kw: session(**kw) if 'botocore_session' in kw else base_session):
+        sts.assume_role.side_effect = [
+            {'Credentials': {'AccessKeyId': f'AK{i}', 'SecretAccessKey': f'SK{i}', 'SessionToken': f'TOKEN{i}',
+                             'Expiration': datetime.now(timezone.utc) + timedelta(seconds=900 * i)}}
+            for i in (1, 2)
+        ]
+        instance = inspector.AWSInspector(**params)
+        failed = len(errors) == 2 or errors == ('AccessDenied',)
+        if failed:
+            with pytest.raises(ClientError) as exc:
+                instance.get_alerts()
+            assert exc.value.response['Error']['Code'] == errors[-1]
+            assert custom_database.execute(history).fetchall() == before
+        else:
+            instance.get_alerts()
+            assert custom_database.execute(history).fetchall() != before
+
+    assert sts.assume_role.call_count == len(set(expected_tokens))
+    assert requests == [(None, expected_tokens[0])] + [('page2', token) for token in expected_tokens[1:]]
+    events = [call.args[0]['aws'] for call in mock_send.call_args_list]
+    assert [event['findingArn'] for event in events] == (['first'] if failed else ['first', 'second'])
+    assert all(event['source'] == 'inspector2' for event in events)
 
 
 @pytest.mark.parametrize('reparse', [True, False])
