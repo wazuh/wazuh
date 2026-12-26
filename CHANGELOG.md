@@ -36,6 +36,12 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed the Windows agent reading one byte before empty or blank `windows_registry` entries of the FIM configuration while removing their trailing spaces. ([#42933](https://github.com/wazuh/wazuh/pull/42933))
 
+### Ruleset
+
+#### Fixed
+
+- Fixed the CIS SCA local-only mail server check so loopback-only servers pass and servers listening on all interfaces fail. This affects Ubuntu 22.04 and 24.04, RHEL 8, and the distribution-independent Linux policy. ([#43051](https://github.com/wazuh/wazuh/pull/43051))
+
 ## [v4.14.13]
 
 ### Manager
