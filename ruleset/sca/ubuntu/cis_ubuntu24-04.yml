@@ -12016,7 +12016,7 @@ checks:
     rules:
       - 'f:/etc/login.defs -> n:^\s*\t*PASS_MAX_DAYS\s*\t*(\d+) compare <= 365'
       - 'f:/etc/login.defs -> n:^\s*\t*PASS_MAX_DAYS\s*\t*(\d+) compare > 0'
-      - 'not f:/etc/shadow -> !r:^[\w@-]+:[*!+-]: && n:^[\w@-]+:\S*:\d*:\d*:(\d+) compare > 365'
+      - 'not f:/etc/shadow -> n:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:(\d+): compare > 365'
 
   # 5.4.1.2 Ensure minimum password days is configured. (Manual)
   - id: 35695

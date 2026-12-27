@@ -59,6 +59,7 @@
 |-------|---------|
 | [#42783](https://github.com/wazuh/wazuh/issues/42783) | Fixed Logcollector on Windows sending a whole file again after a file check could not open it, for example while its read permission was removed. The agent now keeps the read position of a file that still exists and resumes from it when the file can be opened again. |
 | [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
+| [#43053](https://github.com/wazuh/wazuh/issues/43053) | Fixed the SCA password aging checks (minimum, maximum and warning days, and inactive lock) reading the wrong field of `/etc/shadow`, or never matching an account with a password, in the CIS policies for AlmaLinux 8, 9 and 10, Amazon Linux 2 and 2023, CentOS 8, 9 and 10, Debian 10 to 13, SLES 15 and 16, and Ubuntu 20.04 to 26.04. Accounts whose own settings did not comply passed. |
 
 ## Prior versions
 
