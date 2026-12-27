@@ -8248,7 +8248,7 @@ checks:
     rules:
       - 'c:useradd -D -> n:^\s*INACTIVE\s*=\s*\t*(\d+) compare <= 30'
       - 'not f:/etc/shadow -> n:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:[^:]*:[^:]*:(\d+): compare > 30'
-      - 'not f:/etc/shadow -> !r:^[\w@-]+:!|^[\w@-]+:[*!+-]: && r:^[\w@-]+:\S*:\S*:\S*:\S*:\S*::\S*:\S*'
+      - 'not f:/etc/shadow -> r:^[\w@-]+:\$[^:]+:[^:]*:[^:]*:[^:]*:[^:]*::'
 
   # 5.6.1.5 Ensure all users last password change date is in the past (Automated) - Not implemented
   # 5.6.2 Ensure system accounts are secured (Automated) - Not implemented
