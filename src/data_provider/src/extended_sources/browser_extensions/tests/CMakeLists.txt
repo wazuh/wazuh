@@ -22,7 +22,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   list(APPEND TEST_SRC test_chrome_linux.cpp test_firefox_linux.cpp)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
   list(APPEND TEST_SRC test_chrome_windows.cpp test_firefox_windows.cpp
-       test_ie_explorer_windows.cpp)
+       test_ie_explorer_windows.cpp test_safe_file_reader_windows.cpp)
 endif()
 
 add_executable(extended_sources_browser_extensions_unit_test ${TEST_SRC})

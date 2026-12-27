@@ -30,7 +30,7 @@ elseif(CMAKE_SYSTEM_NAME STREQUAL "Windows")
   add_library(browser_extensions STATIC ${SRC_FILES})
   target_link_libraries(
     browser_extensions PRIVATE openssl_crypto
-    ws2_32 crypt32 version)
+    ws2_32 crypt32 version netapi32 advapi32)
 endif()
 
 if(UNIT_TEST)

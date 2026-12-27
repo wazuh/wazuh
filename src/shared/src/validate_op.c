@@ -28,8 +28,10 @@
 
 
 static char *_read_file(const char *high_name, const char *low_name, const char *defines_file) __attribute__((nonnull(3)));
+static char *read_define(const char *high_name, const char *low_name, const char *defines_file, int exit_on_empty) __attribute__((nonnull(3)));
 static void _init_masks(void);
 static const char *__gethour(const char *str, char *ossec_hour, const size_t ossec_hour_len) __attribute__((nonnull));
+static int define_int_value(const char *value, int min, int max, int *out) __attribute__((nonnull));
 static int parse_define_int_value(const char *high_name, const char *low_name, char *value, int min, int max) __attribute__((nonnull));
 
 /**
@@ -153,6 +155,13 @@ static FILE *open_defines_file(const char *defines_file)
 
 static char *_read_file(const char *high_name, const char *low_name, const char *defines_file)
 {
+    return read_define(high_name, low_name, defines_file, 1);
+}
+
+/* Read a definition. A key written with no value exits when exit_on_empty is set; otherwise it is
+ * returned as an empty string, which the caller treats as an invalid value. */
+static char *read_define(const char *high_name, const char *low_name, const char *defines_file, int exit_on_empty)
+{
     FILE *fp;
     char buf[OS_SIZE_1024 + 1];
     char *buf_pt;
@@ -264,7 +273,7 @@ static char *_read_file(const char *high_name, const char *low_name, const char 
         /* A key written with no value is an unfinished edit, not an unset option. Left through, it
          * reaches atoi() as 0, which the range check accepts on every option whose minimum is 0 and
          * rejects on the rest. Refused here, before anything is allocated. */
-        if (*buf_pt == '\0') {
+        if (*buf_pt == '\0' && exit_on_empty) {
             fclose(fp);
             merror_exit(INV_DEF, high_name, low_name, buf_pt);
         }
@@ -376,7 +385,8 @@ int getDefine_Int(const char *high_name, const char *low_name, int min, int max)
     return (ret);
 }
 
-static int parse_define_int_value(const char *high_name, const char *low_name, char *value, int min, int max)
+/* Check an integer definition. Returns 0 and sets *out, or -1 on a non-numeric or out of range value */
+static int define_int_value(const char *value, int min, int max, int *out)
 {
     long long parsed = 0;
     int valid = 1;
@@ -411,6 +421,19 @@ static int parse_define_int_value(const char *high_name, const char *low_name, c
     }
 
     if (!valid || (parsed < min) || (parsed > max)) {
+        return -1;
+    }
+
+    *out = (int)parsed;
+    return 0;
+}
+
+/* Parse an integer definition. On a non-numeric or out of range value, frees it and exits */
+static int parse_define_int_value(const char *high_name, const char *low_name, char *value, int min, int max)
+{
+    int ret = 0;
+
+    if (define_int_value(value, min, max, &ret) < 0) {
         /* Free the value before exiting: the message needs a copy of it. */
         char shown[OS_SIZE_256];
         snprintf(shown, sizeof(shown), "%s", value);
@@ -418,7 +441,7 @@ static int parse_define_int_value(const char *high_name, const char *low_name, c
         merror_exit(INV_DEF, high_name, low_name, shown);
     }
 
-    return (int)parsed;
+    return ret;
 }
 
 /* Get an integer definition with a fallback default value.
@@ -444,6 +467,32 @@ int getDefine_Int_default(const char *high_name, const char *low_name, int min, 
     ret = parse_define_int_value(high_name, low_name, value, min, max);
 
     /* Clear memory */
+    free(value);
+
+    return (ret);
+}
+
+/* Get an integer definition, or default_val when it is absent, non-numeric or out of range. Never exits */
+int getDefine_Int_noexit(const char *high_name, const char *low_name, int min, int max, int default_val)
+{
+    int ret = default_val;
+    char *value;
+
+    /* Try to read from the local define file */
+    value = read_define(high_name, low_name, WAZUH_LDEFINES, 0);
+#ifdef WAZUH_DEFINES
+    if (!value) {
+        value = read_define(high_name, low_name, WAZUH_DEFINES, 0);
+    }
+#endif
+    if (!value) {
+        return default_val;
+    }
+
+    if (define_int_value(value, min, max, &ret) < 0) {
+        ret = default_val;
+    }
+
     free(value);
 
     return (ret);
