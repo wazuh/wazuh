@@ -59,6 +59,7 @@
 |-------|---------|
 | [#42783](https://github.com/wazuh/wazuh/issues/42783) | Fixed Logcollector on Windows sending a whole file again after a file check could not open it, for example while its read permission was removed. The agent now keeps the read position of a file that still exists and resumes from it when the file can be opened again. |
 | [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
+| [#43057](https://github.com/wazuh/wazuh/issues/43057) | Fixed 30 SCA checks in the CIS policies for RHEL 7, SLES 16 and AlmaLinux 8 that kept the 4.x wildcards `\.+` and `\.*`, which PCRE2 reads as literal dots. Checks such as audit rules, chrony and PAM failed on compliant hosts, and checks such as password expiration on SLES 16 passed on hosts that did not comply. |
 
 ## Prior versions
 
