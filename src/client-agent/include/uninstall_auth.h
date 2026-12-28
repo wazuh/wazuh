@@ -28,7 +28,7 @@ typedef struct {
  * They come from a stream and never from an argument, because any local user can read the
  * arguments of a running process.
  *
- * @param in Stream to read. A terminal is refused.
+ * @param in Stream to read, not read from before: it becomes unbuffered. A terminal is refused.
  * @param auth Receives the credentials. The caller must release them with w_uninstall_auth_free().
  * @return true if at least one credential was read, false otherwise (the reason is logged).
  */

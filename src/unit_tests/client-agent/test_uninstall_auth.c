@@ -12,6 +12,7 @@
 #include <setjmp.h>
 #include <cmocka.h>
 #include <stdio.h>
+#include <stdio_ext.h>
 #include <string.h>
 
 #include "shared.h"
@@ -159,6 +160,19 @@ static void test_read_extra_line(void **state) {
     assert_refused(stream_of("abc.def\n\n\n"), EXTRA_LINE);
 }
 
+/* The stream must keep no copy of the credentials in a buffer */
+static void test_read_leaves_the_stream_unbuffered(void **state) {
+    (void) state;
+    w_uninstall_auth_t auth;
+    FILE *in = stream_of("abc.def\nuser:pass\n");
+
+    assert_true(w_uninstall_auth_read(in, &auth));
+    assert_true(__fbufsize(in) <= 1);
+
+    w_uninstall_auth_free(&auth);
+    fclose(in);
+}
+
 static void test_read_nothing(void **state) {
     (void) state;
     assert_refused(stream_of("\n\n"), NO_CREDENTIALS);
@@ -222,6 +236,7 @@ int main(void) {
         cmocka_unit_test(test_read_login_too_long),
         cmocka_unit_test(test_read_nul_byte),
         cmocka_unit_test(test_read_extra_line),
+        cmocka_unit_test(test_read_leaves_the_stream_unbuffered),
         cmocka_unit_test(test_read_nothing),
         cmocka_unit_test(test_read_error),
         cmocka_unit_test(test_read_terminal),

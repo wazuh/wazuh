@@ -67,6 +67,9 @@ bool w_uninstall_auth_read(FILE *in, w_uninstall_auth_t *auth) {
         return false;
     }
 
+    /* The buffer of the stream would keep a copy of the credentials that nobody wipes */
+    setvbuf(in, NULL, _IONBF, 0);
+
     if (!w_uninstall_auth_read_line(in, &auth->token) || !w_uninstall_auth_read_line(in, &auth->login)) {
         merror("Could not read the uninstall credentials: read error, NUL byte or line longer than %d bytes.",
                MAX_LINE_LENGTH);
