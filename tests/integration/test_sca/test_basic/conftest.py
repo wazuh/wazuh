@@ -5,9 +5,11 @@
 """
 import os
 import pytest
+import shutil
 import sqlite3
 import sys
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -152,3 +154,24 @@ def prepare_remediation_test(folder_path='/testfile', mode=0o666):
         subprocess.call('net accounts /lockoutduration:' + duration, shell=True)
     else:
         delete_path_recursively(folder_path)
+
+
+@pytest.fixture()
+def isolate_sca_ruleset(test_metadata):
+    '''
+    Leaves only the policy named by the metadata in the agent's ruleset folder, so it is the only policy the agent
+    loads by default. Moves the shipped policies aside and puts them back after the test.
+    Args:
+        test_metadata (dict): contains the test metadata. Must contain policy_file key with file name.
+    '''
+    ruleset_path = Path(CIS_RULESET_PATH)
+    policy_path = Path(ruleset_path, test_metadata['policy_file'])
+    shipped_policies = tempfile.mkdtemp()
+    for policy in ruleset_path.iterdir():
+        shutil.move(str(policy), shipped_policies)
+    copy(Path(TEST_DATA_PATH, 'policies_samples', test_metadata['policy_file']), ruleset_path)
+    yield policy_path
+    remove_file(policy_path)
+    for policy in Path(shipped_policies).iterdir():
+        shutil.move(str(policy), str(ruleset_path))
+    delete_path_recursively(shipped_policies)

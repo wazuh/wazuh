@@ -1,0 +1,10 @@
+- name: Policy file broken between two scans
+  description: Scan a policy, break its file for two scans, then restore it
+  configuration_parameters:
+    ENABLED: 'yes'
+    INTERVAL: 5
+    POLICY_FILE: ruleset/sca/single_check.yaml
+    POLICY_ENABLED: 'yes'
+  metadata:
+    policy_file: single_check.yaml
+    policy_id: single_check
