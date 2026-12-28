@@ -2615,6 +2615,8 @@ checks:
       # apt install apparmor-utils
       ```
 
+      **Warning:** The next command also removes the `unconfined` flag from the profiles of applications that need it. For example, with the profile of `runc` or `crun` in enforce mode, containers do not start. Keep a copy of the profiles (`cp -a /etc/apparmor.d /root/apparmor.d.bak`). If the host uses such an application, run `aa-enforce` only on the files of the profiles in complain mode, which the list command below shows.
+
       Run the following command to set all profiles to enforce mode:
 
       ```
@@ -2627,7 +2629,11 @@ checks:
       # aa-status --filter.mode=complain --show=profiles
       ```
 
-      A name such as `snap.<snap-name>.<app>` in the list is the profile of a snap with classic or devmode confinement. `snapd` writes it, so `aa-enforce` does not change it. If local site policy does not need the snap, remove it and reboot the system to unload its profiles:
+      A name such as `snap.<snap-name>.<app>` in the list is the profile of a snap with classic or devmode confinement. `snapd` writes it, so `aa-enforce` does not change it.
+
+      **Warning:** Do not remove a snap that you use to connect to the system. For example, `amazon-ssm-agent` gives remote access to cloud instances.
+
+      If local site policy does not need the snap, remove it and reboot the system to unload its profiles:
 
       ```
       # snap remove <snap-name>
@@ -4180,8 +4186,8 @@ checks:
       fedramp: ["CM-6"]
     condition: all
     rules:
-      - 'c:sh -c "{ ! command -v sshd >/dev/null 2>&1 && echo banner absent; } || { [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>/dev/null" -> r:^banner\s'
-      - 'not c:sh -c "export LC_ALL=C; { [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>/dev/null | grep -Pio -- ''^banner\\h+\\K/\\S+'' | xargs -r -I{} find -L {} -maxdepth 0 ''('' -perm /0133 -o ! -user root -o ! -group root '')'' -print 2>/dev/null" -> r:^/'
+      - 'c:sh -c "{ ! command -v sshd >/dev/null 2>&1 && echo banner absent; } || { [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>/dev/null" -> r:^banner\s'
+      - 'not c:sh -c "export LC_ALL=C; { [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>/dev/null | grep -Pio -- ''^banner\\h+\\K/\\S+'' | xargs -r -I{} find -L {} -maxdepth 0 ''('' -perm /0133 -o ! -user root -o ! -group root '')'' -print 2>/dev/null" -> r:^/'
 
   # 1.7.1 Ensure GDM login banner is configured
   - id: 35553
@@ -10056,6 +10062,14 @@ checks:
     rationale: |
       The ufw service must be enabled and running in order for ufw to protect the system
     remediation: |
+      Run the following command to allow SSH before `ufw` starts. The default for incoming traffic is `deny`: without this rule a remote session is lost and the host cannot be reached. Use the port of `sshd` if it is not 22:
+
+      ```
+      # ufw allow proto tcp from any to any port 22
+      ```
+
+      **Note:** If this command prints `ERROR: problem running`, `ufw` was enabled before and is now stopped. Run `ufw disable`, then run the command again before you continue.
+
       Run the following command to unmask the `ufw.service`:
 
       ```
@@ -10066,12 +10080,6 @@ checks:
 
       ```
       # systemctl --now enable ufw.service
-      ```
-
-      Run the following command to allow SSH before `ufw` is enabled. The default for incoming traffic is `deny`: without this rule a remote session is lost and the host cannot be reached. Use the port of `sshd` if it is not 22:
-
-      ```
-      # ufw allow proto tcp from any to any port 22
       ```
 
       Run the following command to enable `ufw`:
@@ -10422,8 +10430,8 @@ checks:
           - "Credentials In Files"
     condition: any
     rules:
-      - 'c:sh -c "{ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; }" -> r:^\h*(?:allowusers|allowgroups|denyusers|denygroups)\h+.+$'
-      - 'c:sh -c "{ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; }" -> r:^\h*(?:allowusers|allowgroups|denyusers|denygroups)\h+.+$'
+      - 'c:sh -c "{ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; }" -> r:^\h*(?:allowusers|allowgroups|denyusers|denygroups)\h+.+$'
+      - 'c:sh -c "{ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; }" -> r:^\h*(?:allowusers|allowgroups|denyusers|denygroups)\h+.+$'
       - 'not c:dpkg-query -W -f=${Status} openssh-server -> r:^[a-z]+ ok installed$'
 
   # 5.1.5 Ensure sshd Banner is configured
@@ -10485,7 +10493,7 @@ checks:
           - "Valid Accounts"
     condition: all
     rules:
-      - 'c:sh -c "export LC_ALL=C; { ! dpkg-query -W ''-f=${Status}'' openssh-server 2>/dev/null | grep -q '' ok installed'' || { { [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>/dev/null | awk ''$1==\"banner\" && $2 ~ /^\\// {print $2}'' | xargs -r -d ''\\n'' ls -lLd 2>/dev/null | grep -q ''^-'' && ! { [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>/dev/null | awk ''$1==\"banner\" && $2 ~ /^\\// {print $2}'' | xargs -r -d ''\\n'' grep -Psi -- ''(\\\\v|\\\\r|\\\\m|\\\\s|\\bubuntu\\b)'' 2>/dev/null | grep -q . && { [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>/dev/null | awk ''$1==\"banner\" && $2 ~ /^\\// {print $2}'' | xargs -r -d ''\\n'' ls -lLd 2>/dev/null | grep -q ''^-'' && ! { [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>/dev/null | awk ''$1==\"banner\" && $2 ~ /^\\// {print $2}'' | xargs -r -d ''\\n'' grep -Psi -- ''(\\\\v|\\\\r|\\\\m|\\\\s|\\bubuntu\\b)'' 2>/dev/null | grep -q . && ! awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"banner\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; print \"match-block banner \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | grep -Pvq ''^match-block banner /''; }; } && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
+      - 'c:sh -c "export LC_ALL=C; { ! dpkg-query -W ''-f=${Status}'' openssh-server 2>/dev/null | grep -q '' ok installed'' || { { [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>/dev/null | awk ''$1==\"banner\" && $2 ~ /^\\// {print $2}'' | xargs -r -d ''\\n'' ls -lLd 2>/dev/null | grep -q ''^-'' && ! { [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>/dev/null | awk ''$1==\"banner\" && $2 ~ /^\\// {print $2}'' | xargs -r -d ''\\n'' grep -Psi -- ''(\\\\v|\\\\r|\\\\m|\\\\s|\\bubuntu\\b)'' 2>/dev/null | grep -q . && { [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>/dev/null | awk ''$1==\"banner\" && $2 ~ /^\\// {print $2}'' | xargs -r -d ''\\n'' ls -lLd 2>/dev/null | grep -q ''^-'' && ! { [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>/dev/null | awk ''$1==\"banner\" && $2 ~ /^\\// {print $2}'' | xargs -r -d ''\\n'' grep -Psi -- ''(\\\\v|\\\\r|\\\\m|\\\\s|\\bubuntu\\b)'' 2>/dev/null | grep -q . && ! awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"banner\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; print \"match-block banner \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | grep -Pvq ''^match-block banner /''; }; } && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
 
   # 5.1.6 Ensure sshd Ciphers are configured
   - id: 35645
@@ -10641,7 +10649,7 @@ checks:
           - "Service Exhaustion Flood"
     condition: all
     rules:
-      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*clientalivecountmax\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$'') && ({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*clientaliveinterval\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*clientalivecountmax\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"clientalivecountmax\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block clientalivecountmax \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block clientalivecountmax\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$'')) && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*clientaliveinterval\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"clientaliveinterval\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block clientaliveinterval \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block clientaliveinterval\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
+      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>&1 | grep -Piq -- ''^\\h*clientalivecountmax\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$'') && ({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>&1 | grep -Piq -- ''^\\h*clientaliveinterval\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>&1 | grep -Piq -- ''^\\h*clientalivecountmax\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"clientalivecountmax\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block clientalivecountmax \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block clientalivecountmax\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$'')) && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>&1 | grep -Piq -- ''^\\h*clientaliveinterval\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"clientaliveinterval\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block clientaliveinterval \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block clientaliveinterval\\h+0*(?:[1-9]\\d{1,}|9|8|7|6|5|4|3|2|1)$''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
 
   # 5.1.8 Ensure sshd DisableForwarding is enabled
   - id: 35647
@@ -10771,7 +10779,7 @@ checks:
           - "Pluggable Authentication Modules"
     condition: all
     rules:
-      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*gssapiauthentication\\h+(?:no)(?=\\h|$)'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*gssapiauthentication\\h+(?:no)(?=\\h|$)'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"gssapiauthentication\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block gssapiauthentication \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block gssapiauthentication\\h+(?:no)(?=\\h|$)''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
+      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>&1 | grep -Piq -- ''^\\h*gssapiauthentication\\h+(?:no)(?=\\h|$)'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>&1 | grep -Piq -- ''^\\h*gssapiauthentication\\h+(?:no)(?=\\h|$)'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"gssapiauthentication\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block gssapiauthentication \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block gssapiauthentication\\h+(?:no)(?=\\h|$)''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
 
   # 5.1.10 Ensure sshd HostbasedAuthentication is disabled
   - id: 35649
@@ -10822,7 +10830,7 @@ checks:
           - "Valid Accounts"
     condition: all
     rules:
-      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*hostbasedauthentication\\h+(?:no)(?=\\h|$)'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*hostbasedauthentication\\h+(?:no)(?=\\h|$)'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"hostbasedauthentication\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block hostbasedauthentication \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block hostbasedauthentication\\h+(?:no)(?=\\h|$)''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
+      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>&1 | grep -Piq -- ''^\\h*hostbasedauthentication\\h+(?:no)(?=\\h|$)'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>&1 | grep -Piq -- ''^\\h*hostbasedauthentication\\h+(?:no)(?=\\h|$)'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"hostbasedauthentication\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block hostbasedauthentication \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block hostbasedauthentication\\h+(?:no)(?=\\h|$)''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
 
   # 5.1.11 Ensure sshd IgnoreRhosts is enabled
   - id: 35650
@@ -11086,7 +11094,7 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*loglevel\\h+(?:verbose|info)(?=\\h|$)'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*loglevel\\h+(?:verbose|info)(?=\\h|$)'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"loglevel\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block loglevel \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block loglevel\\h+(?:verbose|info)(?=\\h|$)''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
+      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>&1 | grep -Piq -- ''^\\h*loglevel\\h+(?:verbose|info)(?=\\h|$)'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>&1 | grep -Piq -- ''^\\h*loglevel\\h+(?:verbose|info)(?=\\h|$)'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"loglevel\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block loglevel \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block loglevel\\h+(?:verbose|info)(?=\\h|$)''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
 
   # 5.1.15 Ensure sshd MACs are configured
   - id: 35654
@@ -11231,7 +11239,7 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*maxauthtries\\h+0*(?:4|3|2|1|0)$'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*maxauthtries\\h+0*(?:4|3|2|1|0)$'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"maxauthtries\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block maxauthtries \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block maxauthtries\\h+0*(?:4|3|2|1|0)$''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
+      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>&1 | grep -Piq -- ''^\\h*maxauthtries\\h+0*(?:4|3|2|1|0)$'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>&1 | grep -Piq -- ''^\\h*maxauthtries\\h+0*(?:4|3|2|1|0)$'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"maxauthtries\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block maxauthtries \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block maxauthtries\\h+0*(?:4|3|2|1|0)$''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
 
   # 5.1.17 Ensure sshd MaxStartups is configured
   - id: 35657
@@ -11334,7 +11342,7 @@ checks:
           - "Service Exhaustion Flood"
     condition: all
     rules:
-      - 'c:sh -c "export LC_ALL=C; { ! dpkg-query -W ''-f=${Status}'' openssh-server 2>/dev/null | grep -q '' ok installed'' || { { [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>/dev/null | grep -Piq -- ''^maxsessions\\h+0*(?:10|[1-9]|0)$'' && { [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>/dev/null | grep -Piq -- ''^maxsessions\\h+0*(?:10|[1-9]|0)$'' && ! grep -Psiq -- ''^\\h*MaxSessions\\h+\\x22?(?:1[1-9]|[2-9][0-9]|[1-9][0-9][0-9]+)\\b'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; }; } && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
+      - 'c:sh -c "export LC_ALL=C; { ! dpkg-query -W ''-f=${Status}'' openssh-server 2>/dev/null | grep -q '' ok installed'' || { { [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>/dev/null | grep -Piq -- ''^maxsessions\\h+0*(?:10|[1-9]|0)$'' && { [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>/dev/null | grep -Piq -- ''^maxsessions\\h+0*(?:10|[1-9]|0)$'' && ! grep -Psiq -- ''^\\h*MaxSessions\\h+\\x22?(?:1[1-9]|[2-9][0-9]|[1-9][0-9][0-9]+)\\b'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf; }; } && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
 
   # 5.1.19 Ensure sshd PermitEmptyPasswords is disabled
   - id: 35658
@@ -11402,7 +11410,7 @@ checks:
           - "Pluggable Authentication Modules"
     condition: all
     rules:
-      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*permitemptypasswords\\h+(?:no)(?=\\h|$)'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*permitemptypasswords\\h+(?:no)(?=\\h|$)'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"permitemptypasswords\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block permitemptypasswords \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block permitemptypasswords\\h+(?:no)(?=\\h|$)''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
+      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>&1 | grep -Piq -- ''^\\h*permitemptypasswords\\h+(?:no)(?=\\h|$)'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>&1 | grep -Piq -- ''^\\h*permitemptypasswords\\h+(?:no)(?=\\h|$)'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"permitemptypasswords\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block permitemptypasswords \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block permitemptypasswords\\h+(?:no)(?=\\h|$)''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
 
   # 5.1.20 Ensure sshd PermitRootLogin is disabled
   - id: 35659
@@ -11470,7 +11478,7 @@ checks:
           - "Pluggable Authentication Modules"
     condition: all
     rules:
-      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*permitrootlogin\\h+(?:no)(?=\\h|$)'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || { LC_ALL=C grep -RPiaqs ''^(?!(?-i:Include /etc/ssh/sshd_config[.]d/[*][.]conf)$)[^a-z#]*(match|include)'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d; [ $? -eq 1 ] && sshd -G; }; } 2>&1 | grep -Piq -- ''^\\h*permitrootlogin\\h+(?:no)(?=\\h|$)'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"permitrootlogin\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block permitrootlogin \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block permitrootlogin\\h+(?:no)(?=\\h|$)''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
+      - 'c:sh -c "export LC_ALL=C; ((({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>&1 | grep -Piq -- ''^\\h*permitrootlogin\\h+(?:no)(?=\\h|$)'') && (({ [ ! -d /run/sshd ] || sshd -T -C user=root,host=localhost,addr=127.0.0.1; [ -d /run/sshd ] || sshd -T -G -C user=root,host=localhost,addr=127.0.0.1; } 2>&1 | grep -Piq -- ''^\\h*permitrootlogin\\h+(?:no)(?=\\h|$)'') && (! (awk ''FNR==1{m=0} {gsub(/\"/,\"\"); sub(/^[ \\t]+/,\"\"); sub(/[ \\t]*=[ \\t]*/,\" \"); sub(/[ \\t]#.*$/,\"\")} tolower($1)==\"match\"{m=1; next} m && tolower($1)==\"permitrootlogin\"{v=$2; for (i=3; i<=NF; i++) v=v \" \" $i; if (v ~ /^[0-9]+[mM]$/) v=v*60; if (v ~ /^[0-9]+[hH]$/) v=v*3600; if (v ~ /^[0-9]+[sS]$/) v=v*1; print \"match-block permitrootlogin \" v}'' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null) 2>&1 | grep -Pi -- ''^match-block '' | grep -Pivq -- ''^match-block permitrootlogin\\h+(?:no)(?=\\h|$)''))) || (! dpkg-query -W ''-f=${Status}'' openssh-server 2>&1 | grep -Piq -- ''^[a-z]+ ok installed$'')) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
 
   # 5.1.21 Ensure sshd PermitUserEnvironment is disabled
   - id: 35660
@@ -11630,7 +11638,7 @@ checks:
     compliance: {}
     condition: all
     rules:
-      - 'c:sh -c "export LC_ALL=C; (({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>/dev/null | grep -Piq -- ''^kexalgorithms\\h+\\H*sntrup761x25519-sha512'') && (! (dpkg-query -W -f=''${Version}'' openssh-server 2>/dev/null | awk ''END{v=$0; sub(/^[0-9]+:/, \"\", v); split(v, a, /[.p]/); exit !(a[1]+0 > 9 || (a[1]+0 == 9 && a[2]+0 >= 9))}'') || ({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>/dev/null | grep -Piq -- ''^kexalgorithms\\h+\\H*mlkem768x25519-sha256''))) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
+      - 'c:sh -c "export LC_ALL=C; ((! (dpkg-query -W -f=''${Status}'' openssh-server 2>/dev/null | grep -q '' ok installed'')) || (({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>/dev/null | grep -Piq -- ''^kexalgorithms\\h+\\H*sntrup761x25519-sha512'') && (! (dpkg-query -W -f=''${Version}'' openssh-server 2>/dev/null | awk ''END{v=$0; sub(/^[0-9]+:/, \"\", v); split(v, a, /[.p]/); exit !(a[1]+0 > 9 || (a[1]+0 == 9 && a[2]+0 >= 9))}'') || ({ [ ! -d /run/sshd ] || sshd -T; [ -d /run/sshd ] || sshd -G; } 2>/dev/null | grep -Piq -- ''^kexalgorithms\\h+\\H*mlkem768x25519-sha256'')))) && echo cis-check-pass || echo cis-check-fail" -> r:^cis-check-pass$'
 
   # 5.1.24 Ensure sshd ListenAddress is configured
   - id: 35839
@@ -16540,6 +16548,13 @@ checks:
     rationale: |
       It is important that log files have the correct permissions to ensure that sensitive data is protected and that only the appropriate users / groups have access to them.
     remediation: |
+      Run the following commands first. `logrotate` and `sysstat` create new log files with mode `0644`, and these commands change it to `0640`:
+
+      ```
+      # sed -i -E 's/^(\s*create\s+)0?644\b/\10640/' /etc/logrotate.conf /etc/logrotate.d/*
+      # [ ! -f /etc/sysstat/sysstat ] || sed -i -E 's/^UMASK=0?022$/UMASK=0027/' /etc/sysstat/sysstat
+      ```
+
       Run the following script to update permissions and ownership on files in `/var/log`.
 
       Although the script is not destructive, ensure that the output is captured in the event that the remediation causes issues.
