@@ -241,14 +241,16 @@ int main(int argc, char **argv)
     }
 
     /* Anti tampering functionality */
-    if (uninstall_auth_stdin) {
+    if (uninstall_auth_stdin || uninstall_auth_token || uninstall_auth_login) {
         if (!uninstall_auth_host) {
-            merror_exit("--uninstall-auth-stdin needs --uninstall-auth-host");
+            merror_exit("The uninstall credentials need --uninstall-auth-host");
         }
-        exit(w_uninstall_auth_run(stdin, uninstall_auth_host, ssl_verify));
-    }
-
-    if ((uninstall_auth_token || uninstall_auth_login) && uninstall_auth_host) {
+        if (uninstall_auth_stdin) {
+            exit(w_uninstall_auth_run(stdin, uninstall_auth_host, ssl_verify));
+        }
+        /* The script of an older package also gets here, when an rpm upgrade was interrupted */
+        mwarn("--uninstall-auth-token and --uninstall-auth-login are deprecated, use --uninstall-auth-stdin: "
+              "any local user can read the arguments of a running process.");
         exit(package_uninstall_validation(uninstall_auth_token, uninstall_auth_login, uninstall_auth_host, ssl_verify));
     }
 
