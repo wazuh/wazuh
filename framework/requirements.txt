@@ -30,7 +30,7 @@ MarkupSafe==2.1.5
 multidict==6.9.1
 opensearch-protobufs==0.19.0
 opensearch-py==3.1.0
-pip==26.2.1
+pip==26.2.2
 propcache==0.4.1
 protobuf==6.33.5
 psutil==6.1.1
