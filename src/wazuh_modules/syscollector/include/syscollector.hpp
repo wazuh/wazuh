@@ -1217,7 +1217,9 @@ class EXPORTED Syscollector final
         // first seed" behavior now that scanContainerBaseline() runs every
         // interval instead of once. Like the sibling memos below, forgotten
         // whenever the database they describe is closed, deleted or replaced.
-        std::set<std::string>                                                    m_knownContainerIds;
+        // The value holds the CB_CLASS_* tables no walk has read yet, which stay
+        // quiet until one does.
+        std::map<std::string, unsigned>                                          m_knownContainerIds;
 
         // Memo for containerContextBlock(), so a container's context is read
         // once per flush instead of once per row. Rows reach ecsData() grouped

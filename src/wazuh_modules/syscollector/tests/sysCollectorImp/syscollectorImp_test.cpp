@@ -8364,14 +8364,14 @@ TEST_F(SyscollectorImpTest, ForgettingContainerContextsRestoresFirstSync)
 {
     auto& module = Syscollector::instance();
     module.m_knownContainerIds.clear();
-    EXPECT_TRUE(module.m_knownContainerIds.insert("seen").second);
-    EXPECT_FALSE(module.m_knownContainerIds.insert("seen").second);
+    EXPECT_TRUE(module.m_knownContainerIds.emplace("seen", 0u).second);
+    EXPECT_FALSE(module.m_knownContainerIds.emplace("seen", 0u).second);
 
     module.forgetContainerContexts();
 
     // The baseline uses insertion's result to force a first sync quiet.
-    EXPECT_TRUE(module.m_knownContainerIds.insert("seen").second);
-    EXPECT_FALSE(module.m_knownContainerIds.insert("seen").second);
+    EXPECT_TRUE(module.m_knownContainerIds.emplace("seen", 0u).second);
+    EXPECT_FALSE(module.m_knownContainerIds.emplace("seen", 0u).second);
 }
 
 TEST_F(SyscollectorImpTest, FailedSweepsKeepContextAndBudgetUntilRetrySucceeds)
@@ -9619,6 +9619,86 @@ TEST_F(SyscollectorImpTest, RefreshRequestsCoalesceAndSurviveAPassThatDidNotRun)
     EXPECT_EQ(module.takeRefreshPending(), (ContainerTables {{"x", 1u}}));
 #else
     EXPECT_TRUE(module.takeRefreshPending().empty()) << "refreshes are Linux-only";
+#endif
+}
+
+// The first rows of a table are not news, even when an earlier walk could not
+// read them; the container's other tables report changes meanwhile.
+TEST_F(SyscollectorImpTest, ATableFirstReadOnALaterWalkIsSeededQuietly)
+{
+#if defined(__linux__)
+    struct ResetHooks
+    {
+        ~ResetHooks()
+        {
+            containerScanHook = {};
+            containerListHook = {};
+        }
+    } resetHooks;
+    const auto info = std::make_shared<MockSysInfo>();
+    EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+    auto& module = Syscollector::instance();
+    int alerts = 0;
+    module.init(info, [&alerts](const std::string&)
+    {
+        ++alerts;
+    },
+    [](const std::string&, Operation_t, const std::string&, const std::string&, uint64_t) {},
+    logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    module.m_containerBaseline = true;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+    module.m_notify = true;
+
+    containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+    {
+        sink("c1", 1, ctx);
+        return 1;
+    };
+    const auto walk = [&](const std::vector<std::string>& users, const std::vector<std::string>& packages, unsigned unreadable)
+    {
+        containerScanHook = [&](cb_dbsync_row_sink_t sink, cb_container_status_sink_t status, void* ctx)
+        {
+            for (const auto& user : users)
+            {
+                sink("c1", USERS_TABLE, nlohmann::json {{"container_id", "c1"}, {"user_name", user}}.dump().c_str(), ctx);
+            }
+
+            for (const auto& name : packages)
+            {
+                const nlohmann::json row = {{"container_id", "c1"}, {"name", name}, {"version_", "1"},
+                    {"architecture", "amd64"}, {"type", "rpm"}, {"path", " "}
+                };
+                sink("c1", PACKAGES_TABLE, row.dump().c_str(), ctx);
+            }
+
+            cb_container_status_t outcome {};
+            outcome.container_id = "c1";
+            outcome.unreadable_tables = unreadable;
+            status(&outcome, ctx);
+            return 1;
+        };
+        alerts = 0;
+        module.runContainerBaselinePass();
+        return alerts;
+    };
+
+    EXPECT_EQ(walk({"root"}, {}, CB_CLASS_PACKAGES), 0) << "the first walk is quiet";
+    EXPECT_EQ(walk({"root", "eve"}, {}, CB_CLASS_PACKAGES), 1) << "the tables it read are not";
+    EXPECT_EQ(walk({"root", "eve"}, {"a", "b"}, 0), 0) << "packages are read for the first time";
+    EXPECT_EQ(walk({"root", "eve"}, {"a", "b", "c"}, 0), 1);
+
+    module.destroy();
+    module.m_notify = false;
+    module.m_containerRowsPurged = false;
+    module.m_knownContainerIds.clear();
+    module.m_admittedContainers.clear();
+    module.m_admissionKnown = false;
+#else
+    GTEST_SKIP() << "Container baseline transport is Linux-only";
 #endif
 }
 

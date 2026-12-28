@@ -3943,21 +3943,23 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             // alert), matching the original one-shot baseline's seed
             // behaviour; every sync after that follows m_notify normally. Only
             // a walk of every table makes it known: the tables a partial one
-            // skipped would otherwise be seeded loudly later.
-            bool isFirstSync {false};
+            // skipped would otherwise be seeded loudly later. The same goes
+            // for each table that could not be read.
+            unsigned quietTables {CB_CLASS_ALL};
             {
                 std::lock_guard<std::mutex> lock {self->m_containerContextMutex};
-                isFirstSync = self->m_knownContainerIds.count(current) == 0;
+                const auto known = self->m_knownContainerIds.find(current);
 
-                if (isFirstSync && classes == CB_CLASS_ALL)
+                if (known != self->m_knownContainerIds.end())
                 {
-                    self->m_knownContainerIds.insert(current);
+                    quietTables = known->second;
+                    known->second &= ~classes | absence.unreadableTables;
+                }
+                else if (classes == CB_CLASS_ALL)
+                {
+                    self->m_knownContainerIds.emplace(current, absence.unreadableTables);
                 }
             }
-
-            const std::optional<bool> notifyOverride =
-                isFirstSync ? std::optional<bool> {false} :
-                std::nullopt;
 
             for (const auto& table : CONTAINER_BASELINE_TABLES)
             {
@@ -3975,6 +3977,10 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                     sanitizeJsonValue(row);
                     row["checksum"] = getRowChecksum(row);
                 }
+
+                const std::optional<bool> notifyOverride =
+                    (containerTableClass(table) & quietTables) != 0 ? std::optional<bool> {false} :
+                    std::nullopt;
 
                 self->updateChanges(table, tableRows, current, notifyOverride,
                                     detectDeletionsFor(table, absence));
