@@ -23,6 +23,8 @@ typedef struct {
  * @brief Reads the credentials from a stream: the token on the first line and the login on the
  *        second one. An empty or missing line is a credential that was not given.
  *
+ * Anything after the second line is refused, so a value cannot hold a line feed.
+ *
  * They come from a stream and never from an argument, because any local user can read the
  * arguments of a running process.
  *

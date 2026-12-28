@@ -13,30 +13,36 @@
 
 #include <openssl/crypto.h>
 
+/* Longest line accepted, without its line feed */
+#define MAX_LINE_LENGTH (OS_SIZE_8192 - 2)
+
 /* Reads one line into a new string, without its line feed; NULL when the line is empty or missing.
- * Returns false if the stream fails or the line does not fit: it is never truncated. */
+ * Returns false if the stream fails, the line does not fit or it holds a NUL: it is never truncated. */
 static bool w_uninstall_auth_read_line(FILE *in, char **value) {
-    char line[OS_SIZE_8192];
-    bool complete = true;
+    char line[MAX_LINE_LENGTH + 1];
+    size_t length = 0;
+    bool valid = true;
+    int c;
 
     *value = NULL;
 
-    if (fgets(line, sizeof(line), in) == NULL) {
-        return !ferror(in);
+    while (valid && (c = fgetc(in)) != EOF && c != '\n') {
+        if (c == '\0' || length == MAX_LINE_LENGTH) {
+            valid = false;
+        } else {
+            line[length++] = (char)c;
+        }
     }
+    valid = valid && !ferror(in);
 
-    const size_t length = strcspn(line, "\n");
-
-    if (line[length] != '\n' && !feof(in)) {
-        complete = false;
-    } else if (length > 0) {
+    if (valid && length > 0) {
         line[length] = '\0';
         os_strdup(line, *value);
     }
 
     OPENSSL_cleanse(line, sizeof(line));
 
-    return complete;
+    return valid;
 }
 
 static void w_uninstall_auth_wipe(char **value) {
@@ -62,8 +68,15 @@ bool w_uninstall_auth_read(FILE *in, w_uninstall_auth_t *auth) {
     }
 
     if (!w_uninstall_auth_read_line(in, &auth->token) || !w_uninstall_auth_read_line(in, &auth->login)) {
-        merror("Could not read the uninstall credentials: read error or line longer than %d bytes.",
-               OS_SIZE_8192 - 2);
+        merror("Could not read the uninstall credentials: read error, NUL byte or line longer than %d bytes.",
+               MAX_LINE_LENGTH);
+        w_uninstall_auth_free(auth);
+        return false;
+    }
+
+    /* A line feed inside a value would shift or cut the credentials */
+    if (fgetc(in) != EOF) {
+        merror("The uninstall credentials must be two lines at most: the token and the login.");
         w_uninstall_auth_free(auth);
         return false;
     }

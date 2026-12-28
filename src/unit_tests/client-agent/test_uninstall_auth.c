@@ -20,7 +20,8 @@
 
 #define HOST           "localhost:55000"
 #define NO_CREDENTIALS "No uninstall credentials in the standard input."
-#define NOT_READ       "Could not read the uninstall credentials: read error or line longer than 8190 bytes."
+#define NOT_READ       "Could not read the uninstall credentials: read error, NUL byte or line longer than 8190 bytes."
+#define EXTRA_LINE     "The uninstall credentials must be two lines at most: the token and the login."
 #define TERMINAL       "The uninstall credentials must be piped or redirected to the standard input."
 
 static bool g_stream_is_a_tty;
@@ -37,10 +38,14 @@ bool __wrap_package_uninstall_validation(const char *token, const char *login, c
     return mock_type(bool);
 }
 
-static FILE *stream_of(char *input) {
-    FILE *in = fmemopen(input, strlen(input), "r");
+static FILE *stream_of_bytes(char *input, size_t size) {
+    FILE *in = fmemopen(input, size, "r");
     assert_non_null(in);
     return in;
+}
+
+static FILE *stream_of(char *input) {
+    return stream_of_bytes(input, strlen(input));
 }
 
 static void assert_read(char *input, const char *token, const char *login) {
@@ -134,6 +139,26 @@ static void test_read_login_too_long(void **state) {
     assert_refused(stream_of(input), NOT_READ);
 }
 
+/* The line must not be cut at the NUL, whether or not a line feed follows */
+static void test_read_nul_byte(void **state) {
+    (void) state;
+    char unterminated[] = "abc.def\0junk";
+    char terminated[] = "abc.def\0junk\n";
+    char in_login[] = "abc.def\nuser:pa\0ss";
+
+    assert_refused(stream_of_bytes(unterminated, sizeof(unterminated) - 1), NOT_READ);
+    assert_refused(stream_of_bytes(terminated, sizeof(terminated) - 1), NOT_READ);
+    assert_refused(stream_of_bytes(in_login, sizeof(in_login) - 1), NOT_READ);
+}
+
+/* What the package scripts send when a value holds a line feed */
+static void test_read_extra_line(void **state) {
+    (void) state;
+    assert_refused(stream_of("abc.def\nuser:pa\nss\n"), EXTRA_LINE);
+    assert_refused(stream_of("abc.def\n\nuser:pass\n"), EXTRA_LINE);
+    assert_refused(stream_of("abc.def\n\n\n"), EXTRA_LINE);
+}
+
 static void test_read_nothing(void **state) {
     (void) state;
     assert_refused(stream_of("\n\n"), NO_CREDENTIALS);
@@ -195,6 +220,8 @@ int main(void) {
         cmocka_unit_test(test_read_longest_line),
         cmocka_unit_test(test_read_line_too_long),
         cmocka_unit_test(test_read_login_too_long),
+        cmocka_unit_test(test_read_nul_byte),
+        cmocka_unit_test(test_read_extra_line),
         cmocka_unit_test(test_read_nothing),
         cmocka_unit_test(test_read_error),
         cmocka_unit_test(test_read_terminal),
