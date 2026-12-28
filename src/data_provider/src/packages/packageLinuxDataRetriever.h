@@ -32,12 +32,10 @@ void getRpmPythonPackages(std::unordered_set<std::string>& pythonPackages);
 
 /**
  * @brief Fills a JSON object with all available dpkg-related information
- * @param libPath  Path to dpkg's status file
  * @param callback Callback to be called for every single element being found
- * @param infoDir  dpkg's info directory, whose .list files give the install time
+ * @param adminDir dpkg's administrative directory, or empty for the default one
  */
-void getDpkgInfo(const std::string& libPath, const std::function<void(nlohmann::json&)>& callback,
-                 const std::string& infoDir = DPKG_INFO_PATH);
+void getDpkgInfo(const std::function<void(nlohmann::json&)>& callback, const std::string& adminDir = "");
 
 /**
  * @brief Get all python packages installed by dpkg
@@ -59,9 +57,9 @@ class FactoryPackagesCreator final
         {
             const file_system::FileSystemWrapper fs;
 
-            if (fs.is_directory(DPKG_PATH))
+            if (fs.exists(DPKG_QUERY_PATH))
             {
-                getDpkgInfo(DPKG_STATUS_PATH, callback);
+                getDpkgInfo(callback);
             }
 
             if (fs.is_directory(RPM_PATH))
@@ -79,7 +77,7 @@ class FactoryPackagesCreator final
         {
             const file_system::FileSystemWrapper fs;
 
-            if (fs.is_directory(DPKG_PATH))
+            if (fs.exists(DPKG_QUERY_PATH))
             {
                 getDpkgPythonPackages(pythonPackages);
             }
