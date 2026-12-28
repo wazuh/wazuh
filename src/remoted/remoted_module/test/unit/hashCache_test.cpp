@@ -14,9 +14,14 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
+#include <string_view>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -80,6 +85,100 @@ namespace
         std::ofstream f(p, std::ios::binary);
         f << content;
     }
+
+    int openFifoWriterWithRetry(const fs::path& p)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            const int fd = ::open(p.c_str(), O_WRONLY | O_NONBLOCK);
+            if (fd >= 0)
+            {
+                return fd;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return -1;
+    }
+
+    // Starts getConfigHash() on a FIFO so a test can deterministically pause
+    // sha256File() mid-read, replace target via rename + invalidateConfigHash(),
+    // and then unblock the in-flight reader via finish().
+    class InFlightFifoHash
+    {
+    public:
+        InFlightFifoHash(HashCache& cache, const TempDirs& dirs, std::string_view initialPayload)
+            : m_target(fs::path(dirs.outside()) / "config.txt")
+            , m_replacement(fs::path(dirs.outside()) / "config.txt.new")
+        {
+            if (::mkfifo(m_target.c_str(), 0600) != 0)
+            {
+                return;
+            }
+            m_future = m_promise.get_future();
+            m_reader = std::thread([this, &cache]() { m_promise.set_value(cache.getConfigHash(m_target.string())); });
+
+            m_writeFd = openFifoWriterWithRetry(m_target);
+            if (m_writeFd < 0)
+            {
+                return;
+            }
+            const auto written = ::write(m_writeFd, initialPayload.data(), initialPayload.size());
+            m_ready = (written == static_cast<ssize_t>(initialPayload.size()));
+        }
+
+        ~InFlightFifoHash()
+        {
+            if (m_writeFd >= 0)
+            {
+                ::close(m_writeFd);
+            }
+            if (m_reader.joinable())
+            {
+                m_reader.join();
+            }
+        }
+
+        bool ready() const
+        {
+            return m_ready;
+        }
+
+        const fs::path& target() const
+        {
+            return m_target;
+        }
+
+        void replaceAndInvalidate(HashCache& cache, const std::string& newPayload)
+        {
+            writeFile(m_replacement, newPayload);
+            fs::rename(m_replacement, m_target);
+            cache.invalidateConfigHash(m_target.string());
+        }
+
+        std::string finish()
+        {
+            if (m_writeFd >= 0)
+            {
+                ::close(m_writeFd);
+                m_writeFd = -1;
+            }
+            if (m_reader.joinable())
+            {
+                m_reader.join();
+            }
+            return m_future.get();
+        }
+
+    private:
+        fs::path m_target;
+        fs::path m_replacement;
+        std::promise<std::string> m_promise;
+        std::future<std::string> m_future;
+        std::thread m_reader;
+        int m_writeFd {-1};
+        bool m_ready {false};
+    };
 } // namespace
 
 // -----------------------------------------------------------------------------
@@ -271,6 +370,44 @@ TEST(HashCacheTest, InvalidateConfigHashOnEmptyPathIsNoOp)
     // Should not throw / crash. The internal map isn't touched.
     cache.invalidateConfigHash("");
     SUCCEED();
+}
+
+// Reproduces #43027: an in-flight getConfigHash() hashes the old bytes outside
+// m_configMutex, meanwhile the file is replaced by rename and invalidated.
+// The stale hash must NOT be stored after invalidation.
+TEST(HashCacheTest, InvalidateDuringHashDoesNotStoreStaleHash)
+{
+    TempDirs dirs;
+    HashCache cache(makeConfig(dirs));
+
+    InFlightFifoHash inFlight(cache, dirs, "hello");
+    ASSERT_TRUE(inFlight.ready());
+
+    inFlight.replaceAndInvalidate(cache, "world");
+
+    EXPECT_EQ(inFlight.finish(), "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+    EXPECT_EQ(cache.getConfigHash(inFlight.target().string()),
+              "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7");
+}
+
+// A newer hash cached after invalidation must not be overwritten by an older
+// in-flight hash finishing later.
+TEST(HashCacheTest, ConcurrentRefreshNotOverwrittenByStaleHash)
+{
+    TempDirs dirs;
+    HashCache cache(makeConfig(dirs));
+
+    InFlightFifoHash inFlight(cache, dirs, "hello");
+    ASSERT_TRUE(inFlight.ready());
+
+    inFlight.replaceAndInvalidate(cache, "world");
+
+    // A fresh reader computes and caches the new hash while the stale reader is still mid-hash.
+    const auto refreshedHash = cache.getConfigHash(inFlight.target().string());
+    EXPECT_EQ(refreshedHash, "486ea46224d1bb4fb680f34f7c9ad96a8f24ec88be73ea8e5a6c65260e9cb8a7");
+
+    EXPECT_EQ(inFlight.finish(), refreshedHash);
+    EXPECT_EQ(cache.getConfigHash(inFlight.target().string()), refreshedHash);
 }
 
 // -----------------------------------------------------------------------------
