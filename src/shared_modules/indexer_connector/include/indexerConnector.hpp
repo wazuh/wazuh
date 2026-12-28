@@ -84,6 +84,7 @@ class EXPORTED IndexerConnector final
     std::optional<std::chrono::steady_clock::time_point> m_retryingSince;
     const bool m_useSeekDelete;
     bool m_blockedIndex {false};
+    bool m_pendingRollback {false};
     bool m_deletedIndex {false};
     bool m_exclusiveTemplate {false};
     long m_requestTimeoutMs {0};
@@ -254,21 +255,20 @@ public:
      * @brief Validate mappings.
      *
      * @param templateData Template data.
-     * @param selector Server selector.
+     * @param server Address of the server that gets every request.
      * @param secureCommunication Secure communication.
      */
     void validateMappings(const nlohmann::json& templateData,
-                          const std::shared_ptr<ServerSelector>& selector,
+                          const std::string& server,
                           const SecureCommunication& secureCommunication);
 
     /**
      * @brief Rollback index changes in case of failure during reindexing.
      *
-     * @param selector Server selector.
+     * @param server Address of the server that gets the request.
      * @param secureCommunication Secure communication.
      */
-    void rollbackIndexChanges(const std::shared_ptr<ServerSelector>& selector,
-                              const SecureCommunication& secureCommunication);
+    void rollbackIndexChanges(const std::string& server, const SecureCommunication& secureCommunication);
 };
 
 #endif // _INDEXER_CONNECTOR_HPP
