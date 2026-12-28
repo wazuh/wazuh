@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 
 ### Manager
 
+#### Changed
+
+- Updated the embedded Python dependency `pip` to 26.2.2. ([#42987](https://github.com/wazuh/wazuh/pull/42987))
+
 #### Fixed
 
 - Fixed the vulnerability scanner replacing the variables found in the OS values of an agent when it builds the OS CPE. ([#42972](https://github.com/wazuh/wazuh/pull/42972))
