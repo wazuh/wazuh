@@ -1023,3 +1023,22 @@ def test_mask_xml_by_path_three_level_path_missing_middle_tag_is_fast(db_setup):
 
     assert elapsed < 2.0
     assert result == payload
+
+
+@pytest.mark.parametrize('spelling', ['5', '05', '5\n', ' 5 ', '\u0665', '\uff15', '+5', '0_5',
+                                      pytest.param('0' * 4300 + '5', id='4300-zeros')])
+def test_canonicalize_dynamic_ids_maps_every_int_spelling_to_the_same_id(db_setup, spelling):
+    """Every spelling int() reads as 5 must reach the matcher as '5', so a policy on user:id:5 applies to it."""
+    kwargs = {'user_ids': [spelling, '6'], 'user_id': spelling}
+    db_setup._canonicalize_dynamic_ids(['user:id:{user_ids}', 'user:id:{user_id}'], kwargs)
+
+    assert kwargs == {'user_ids': ['5', '6'], 'user_id': '5'}
+
+
+def test_canonicalize_dynamic_ids_pads_agent_ids_and_keeps_other_resources(db_setup):
+    """Agent ids get the three-digit padding; non-numeric resources and missing parameters are left alone."""
+    kwargs = {'agent_list': ['5', '0005', '1000', '*'], 'group_list': ['007'], 'node_id': '01'}
+    db_setup._canonicalize_dynamic_ids(['agent:id:{agent_list}', 'group:id:{group_list}',
+                                        'node:id:{node_id}&file:path:{path}', '*:*:*'], kwargs)
+
+    assert kwargs == {'agent_list': ['005', '1000', '*'], 'group_list': ['007'], 'node_id': '01'}
