@@ -17,7 +17,7 @@ from wazuh_testing.utils.db_queries.aws_db import (get_multiple_service_db_row, 
 # Local module imports
 from . import event_monitor
 from .configurator import configurator
-from .utils import ERROR_MESSAGE, TIMEOUT, ALL_REGIONS, local_internal_options
+from .utils import FETCHING_LOGS_FINISHED, ERROR_MESSAGE, TIMEOUT, ALL_REGIONS, local_internal_options
 
 pytestmark = [pytest.mark.agent, pytest.mark.linux]
 
@@ -180,6 +180,10 @@ def test_regions(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
     assert log_monitor.callback_result is None, ERROR_MESSAGE['error_found']
@@ -325,6 +329,10 @@ def test_cloudwatch_regions(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
@@ -483,6 +491,10 @@ def test_inspector_regions(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
@@ -491,6 +503,10 @@ def test_inspector_regions(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 

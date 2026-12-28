@@ -12,7 +12,7 @@ import time
 
 # Local module imports
 from . import event_monitor
-from .utils import ERROR_MESSAGE, TIMEOUT, local_internal_options
+from .utils import FETCHING_LOGS_FINISHED, ERROR_MESSAGE, TIMEOUT, local_internal_options
 from .configurator import configurator
 
 pytestmark = [pytest.mark.agent, pytest.mark.linux]
@@ -118,6 +118,10 @@ def test_custom_bucket_defaults(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
@@ -257,6 +261,10 @@ def test_custom_bucket_logs(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 

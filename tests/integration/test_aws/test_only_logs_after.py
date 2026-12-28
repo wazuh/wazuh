@@ -160,6 +160,10 @@ def test_bucket_without_only_logs_after(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
@@ -287,6 +291,10 @@ def test_service_without_only_logs_after(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
@@ -419,6 +427,10 @@ def test_bucket_with_only_logs_after(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
@@ -551,6 +563,10 @@ def test_cloudwatch_with_only_logs_after(
     # Detect any ERROR message
     log_monitor.start(
         timeout=TIMEOUT[20],
+        callback=event_monitor.make_aws_callback(pattern=FETCHING_LOGS_FINISHED)
+    )
+    log_monitor.start(
+        timeout=0,
         callback=event_monitor.callback_detect_all_aws_err
     )
 
