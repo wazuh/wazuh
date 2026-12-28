@@ -244,8 +244,9 @@ database while it writes it (dpkg and apt, apk, and rpm with dnf, yum and
 microdnf), and the container is refreshed as soon as the process that took the
 lock exits: for apt, `apt-get` itself rather than the `dpkg` runs it starts.
 Each transaction is read once it is complete and its changes are
-reported right away, including each install in a script that runs several in
-a row, and a process that keeps a lock open holds back no other install.
+reported right away, and a process that keeps a lock open holds back no other
+install. A script that runs several installs in a row can have some of them read
+together, as described below.
 Read-only queries (`dpkg -l`, `rpm -q`, `apk info`) take no lock and cause no
 refresh. The new inventory state reaches the indexer on the next
 synchronization cycle.
@@ -301,6 +302,11 @@ is not tracked is read when they are next read. A process that renames itself or
 rewrites its command line without running a new program (a PostgreSQL backend
 showing its current query), and one that a process outside the container moves
 into it without running a new program, are read at the `interval`.
+
+However often a container changes, at least 2 seconds pass between the end of
+one of these refreshes and its next one, and the changes made meanwhile are read
+by that next one. A container that keeps rewriting a large package database is
+therefore not read without pause. Other containers do not wait for it.
 
 A change to a container's CPU or memory limit, which the runtime makes on the
 host (`docker update --cpus` or `--memory`, or an in-place resize of a

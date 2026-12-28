@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace wazuh::container_baseline {
@@ -36,10 +37,16 @@ struct HashSelection
 /// exactly as host FIM does with syscheck.file_max_size; they do not ask for a
 /// partial digest.
 ///
+/// The container can replace the file at any time, so it is opened without
+/// following a link or waiting on a pipe, and only a regular file is read.
+///
 /// @param path Host-side path to read (for containers, under /proc/<pid>/root).
 /// @param out Receives the hex digests; requested-but-uncomputable digests stay empty.
 /// @param selection Which digests to compute.
-/// @return false if the file could not be opened, or no digest was requested.
-bool HashFile(const std::string& path, FileHashes& out, const HashSelection& selection = {});
+/// @param maxBytes A file that turns out larger gets no digest; 0 for no limit.
+/// @return false if the file could not be read, is over the limit, or no digest
+///         was requested.
+bool HashFile(const std::string& path, FileHashes& out, const HashSelection& selection = {},
+              std::uint64_t maxBytes = 0);
 
 } // namespace wazuh::container_baseline

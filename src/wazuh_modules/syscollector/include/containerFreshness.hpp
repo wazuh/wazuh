@@ -230,6 +230,10 @@ using ContainerTables = std::map<std::string, unsigned>;
 /// passes. A process change makes the container's processes due after the
 /// file wait, but no sooner than the gap after the last refresh a process change
 /// caused, so a server that keeps replacing its workers is walked once per gap.
+///
+/// A container taken for a refresh is not due again until the read gap after
+/// that refresh has finished, whatever changes in it: one with large files that
+/// keeps changing them would otherwise be read without pause.
 class LockHolders
 {
     public:
@@ -267,6 +271,35 @@ class LockHolders
         void setFileWait(Clock::duration wait)
         {
             m_fileWait = wait;
+        }
+
+        /// Every container taken must then be passed to readFinished(). Without
+        /// a gap, containers are due whatever was read before.
+        void setReadGap(Clock::duration gap)
+        {
+            m_readGap = gap;
+        }
+
+        /// The refresh that takeDue() returned for these containers ended.
+        /// True when one of them has something waiting, so whoever sleeps until
+        /// nextDeadline() must wake.
+        bool readFinished(const ContainerTables& containers, Clock::time_point currentTime)
+        {
+            bool waiting = false;
+
+            for (const auto& container : containers)
+            {
+                const auto it = m_entries.find(container.first);
+
+                if (it != m_entries.end() && it->second.reading)
+                {
+                    it->second.reading = false;
+                    it->second.lastRead = currentTime;
+                    waiting = waiting || it->second.pending != 0 || it->second.due || it->second.processesAt;
+                }
+            }
+
+            return waiting;
         }
 
         void setProcessTimes(Clock::duration settle, Clock::duration gap)
@@ -438,6 +471,14 @@ class LockHolders
                     entry.waiting = 0;
                 }
 
+                const bool inReadGap = entry.lastRead && currentTime - *entry.lastRead < m_readGap;
+
+                if (admitted && (entry.reading || inReadGap))
+                {
+                    ++it;
+                    continue;
+                }
+
                 unsigned classes = entry.pending | (entry.due ? m_holderClasses : 0u);
                 entry.pending = 0;
                 entry.due = false;
@@ -465,11 +506,13 @@ class LockHolders
                 if (classes != 0 && admitted)
                 {
                     due[it->first] = classes;
+                    entry.reading = m_readGap > Clock::duration::zero();
                 }
 
                 const bool inGap = entry.lastProcesses && currentTime - *entry.lastProcesses < m_processGap;
 
-                if (entry.holders.empty() && !entry.changeAt && entry.settling.empty() && !entry.processesAt && !inGap)
+                if (entry.holders.empty() && !entry.changeAt && entry.settling.empty() && !entry.processesAt && !inGap &&
+                        !entry.reading && !inReadGap)
                 {
                     it = m_entries.erase(it);
                 }
@@ -495,8 +538,9 @@ class LockHolders
             return false;
         }
 
-        /// When the earliest file wait, settle time or processes wait ends, if
-        /// any.
+        /// When the earliest file wait, settle time, processes wait or read gap
+        /// something waits for ends, if any. A container being read has no end
+        /// yet: readFinished() tells.
         [[nodiscard]] std::optional<Clock::time_point> nextDeadline() const
         {
             std::optional<Clock::time_point> next;
@@ -512,7 +556,24 @@ class LockHolders
             for (const auto& entry : m_entries)
             {
                 consider(entry.second.changeAt);
-                consider(entry.second.processesAt);
+
+                if (!entry.second.reading)
+                {
+                    const auto& lastRead = entry.second.lastRead;
+                    auto processesAt = entry.second.processesAt;
+
+                    if (processesAt && lastRead && *lastRead + m_readGap > *processesAt)
+                    {
+                        processesAt = *lastRead + m_readGap;
+                    }
+
+                    consider(processesAt);
+
+                    if (lastRead && (entry.second.pending != 0 || entry.second.due))
+                    {
+                        consider(*lastRead + m_readGap);
+                    }
+                }
 
                 for (const auto& settling : entry.second.settling)
                 {
@@ -562,6 +623,10 @@ class LockHolders
             std::optional<Clock::time_point>        processesAt;
             /// When a refresh last read them.
             std::optional<Clock::time_point>        lastProcesses;
+            /// Taken for a refresh that has not finished.
+            bool                                    reading {false};
+            /// When its last refresh finished.
+            std::optional<Clock::time_point>        lastRead;
         };
 
         /// Sets the processes due the file wait after `changedAt`, unless they
@@ -588,6 +653,7 @@ class LockHolders
         std::vector<SettledProcess>  m_settled;
         unsigned                     m_holderClasses {~0u};
         Clock::duration              m_fileWait {std::chrono::seconds {2}};
+        Clock::duration              m_readGap {Clock::duration::zero()};
         Clock::duration              m_processSettle {std::chrono::seconds {5}};
         Clock::duration              m_processGap {std::chrono::seconds {30}};
 };

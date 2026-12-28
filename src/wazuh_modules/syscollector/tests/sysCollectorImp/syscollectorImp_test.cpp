@@ -9604,7 +9604,7 @@ TEST_F(SyscollectorImpTest, RefreshRequestsCoalesceAndSurviveAPassThatDidNotRun)
     module.requestContainerRefresh({});
     EXPECT_FALSE(module.m_refreshRequested.load());
 
-    module.restoreRefreshPending(taken);
+    module.finishRefresh(taken, false);
     EXPECT_TRUE(module.m_refreshRequested.load());
     EXPECT_EQ(module.takeRefreshPending(), taken);
 
@@ -9938,6 +9938,8 @@ TEST_F(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersEx
     const auto info = std::make_shared<MockSysInfo>();
     EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
     auto& module = Syscollector::instance();
+    // No pass runs here to end the requests taken.
+    module.m_freshnessReadGap = std::chrono::seconds{0};
     module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
                 false, false, false, false, true, false, false, false, false, false, false, false, false, false,
                 true, 0);
@@ -10011,6 +10013,7 @@ TEST_F(SyscollectorImpTest, AFreshnessTickRequestsAContainerOnceItsLockHoldersEx
 
     module.destroy();
     module.m_processStartTime = processStartTime;
+    module.m_freshnessReadGap = std::chrono::seconds{2};
     module.m_admittedContainers.clear();
     module.m_pendingRetractions.clear();
     module.m_admissionKnown = false;
@@ -10117,6 +10120,8 @@ TEST_F(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds)
     EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
     auto& module = Syscollector::instance();
     module.m_freshnessFileWait = std::chrono::milliseconds{100};
+    // No pass runs here to end the requests taken.
+    module.m_freshnessReadGap = std::chrono::seconds{0};
     module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
                 false, false, false, false, true, false, false, false, false, false, true, false, false, false,
                 true, 0);
@@ -10160,6 +10165,7 @@ TEST_F(SyscollectorImpTest, AnAccountFileChangeIsRequestedOnceItsWaitEnds)
 
     module.destroy();
     module.m_processStartTime = processStartTime;
+    module.m_freshnessReadGap = std::chrono::seconds{2};
     module.m_freshnessFileWait = std::chrono::seconds{2};
 #else
     GTEST_SKIP() << "Container freshness is Linux-only";
@@ -10211,6 +10217,8 @@ TEST_F(SyscollectorImpTest, AProcessIsRequestedOnceItHasRunForTheSettleTime)
     EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
     auto& module = Syscollector::instance();
     module.m_freshnessFileWait = std::chrono::milliseconds{50};
+    // No pass runs here to end the requests taken.
+    module.m_freshnessReadGap = std::chrono::seconds{0};
     // Processes only: enough for container freshness.
     module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
                 false, false, false, false, false, false, false, true, false, false, false, false, false, false,
@@ -10269,6 +10277,7 @@ TEST_F(SyscollectorImpTest, AProcessIsRequestedOnceItHasRunForTheSettleTime)
 
     module.destroy();
     module.m_freshnessFileWait = std::chrono::seconds{2};
+    module.m_freshnessReadGap = std::chrono::seconds{2};
 #else
     GTEST_SKIP() << "Container freshness is Linux-only";
 #endif
@@ -10349,6 +10358,7 @@ TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitE
     auto& module = Syscollector::instance();
     // With no holders the thread sleeps until the wait ends.
     module.m_freshnessFileWait = std::chrono::milliseconds{300};
+    module.m_freshnessReadGap = std::chrono::milliseconds{300};
     module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 100,
                 false, false, false, false, false, false, false, false, false, false, true, false, false, false,
                 true, 100);
@@ -10370,6 +10380,18 @@ TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitE
     }
 
     std::this_thread::sleep_for(std::chrono::milliseconds{550});
+
+    // Read at once, then held until the gap after that read.
+    module.noteContainerChanged("abc");
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    module.noteContainerChanged("abc");
+    std::this_thread::sleep_for(std::chrono::milliseconds{100});
+    {
+        std::lock_guard<std::mutex> lock(walkedMutex);
+        EXPECT_EQ(walked.size(), 2u) << "not before the gap ends";
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{500});
     module.destroy();
 
     if (worker.joinable())
@@ -10378,9 +10400,10 @@ TEST_F(SyscollectorImpTest, TheFreshnessThreadWalksAContainerOnceItsAccountWaitE
     }
 
     std::lock_guard<std::mutex> lock(walkedMutex);
-    EXPECT_EQ(walked, (std::vector<std::vector<std::string>> {{"abc"}}));
+    EXPECT_EQ(walked, (std::vector<std::vector<std::string>> {{"abc"}, {"abc"}, {"abc"}}));
     module.m_freshnessPollerEnabled = true;
     module.m_freshnessFileWait = std::chrono::seconds{2};
+    module.m_freshnessReadGap = std::chrono::seconds{2};
 #else
     GTEST_SKIP() << "Container freshness is Linux-only";
 #endif

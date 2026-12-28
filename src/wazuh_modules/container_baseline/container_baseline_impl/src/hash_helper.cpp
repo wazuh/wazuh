@@ -1,8 +1,13 @@
 #include "hash_helper.hpp"
 
-#include <openssl/evp.h>
+#include "uniqueFD.hpp"
 
-#include <cstdio>
+#include <fcntl.h>
+#include <openssl/evp.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <memory>
 #include <vector>
 
@@ -46,17 +51,9 @@ EvpCtxPtr MakeCtx(const EVP_MD* md)
     return ctx;
 }
 
-struct FileCloser
-{
-    void operator()(std::FILE* fp) const noexcept
-    {
-        if (fp) std::fclose(fp);
-    }
-};
-
 } // namespace
 
-bool HashFile(const std::string& path, FileHashes& out, const HashSelection& selection)
+bool HashFile(const std::string& path, FileHashes& out, const HashSelection& selection, std::uint64_t maxBytes)
 {
     out.md5.clear();
     out.sha1.clear();
@@ -64,8 +61,9 @@ bool HashFile(const std::string& path, FileHashes& out, const HashSelection& sel
 
     if (!selection.any()) return false;
 
-    std::unique_ptr<std::FILE, FileCloser> fp{std::fopen(path.c_str(), "rb")};
-    if (!fp) return false;
+    const Utils::UniqueFD fd{::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY | O_CLOEXEC)};
+    struct stat st{};
+    if (fd.get() < 0 || ::fstat(fd.get(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
 
     std::vector<Digest> digests;
     digests.reserve(3);
@@ -85,17 +83,23 @@ bool HashFile(const std::string& path, FileHashes& out, const HashSelection& sel
 
     constexpr size_t kChunkSize = 65536;
     unsigned char    buf[kChunkSize];
-    size_t           n;
+    std::uint64_t    total = 0;
 
-    while ((n = std::fread(buf, 1, sizeof(buf), fp.get())) > 0) {
+    while (true) {
+        const ssize_t n = ::read(fd.get(), buf, sizeof(buf));
+        if (n == 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false; // not a digest of the part that was read.
+        }
+
+        total += static_cast<std::uint64_t>(n);
+        if (maxBytes != 0 && total > maxBytes) return false;
+
         for (auto& digest : digests) {
-            if (EVP_DigestUpdate(digest.ctx.get(), buf, n) != 1) return false;
+            if (EVP_DigestUpdate(digest.ctx.get(), buf, static_cast<size_t>(n)) != 1) return false;
         }
     }
-
-    // A short read caused by an I/O error would otherwise produce a digest of a
-    // truncated read and present it as the file's hash.
-    if (std::ferror(fp.get()) != 0) return false;
 
     for (auto& digest : digests) {
         unsigned char value[EVP_MAX_MD_SIZE];

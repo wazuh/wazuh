@@ -6,6 +6,9 @@
 
 #include <gtest/gtest.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
+
 using wazuh::container_baseline::FileHashes;
 using wazuh::container_baseline::HashFile;
 using wazuh::container_baseline::HashSelection;
@@ -44,6 +47,29 @@ TEST_F(HashFileTest, MissingFileFails)
 {
     FileHashes hashes;
     EXPECT_FALSE(HashFile("/tmp/cbaseline_hash_test_file_does_not_exist", hashes));
+}
+
+TEST_F(HashFileTest, AFileOverTheLimitGetsNoDigest)
+{
+    FileHashes hashes;
+    EXPECT_TRUE(HashFile(path_, hashes, {}, 3));
+    EXPECT_FALSE(HashFile(path_, hashes, {}, 2));
+    EXPECT_TRUE(hashes.md5.empty());
+}
+
+TEST_F(HashFileTest, ALinkOrAPipeIsNotRead)
+{
+    const std::string other = path_ + "_other";
+    FileHashes hashes;
+
+    std::remove(other.c_str());
+    ASSERT_EQ(0, ::symlink(path_.c_str(), other.c_str()));
+    EXPECT_FALSE(HashFile(other, hashes));
+
+    std::remove(other.c_str());
+    ASSERT_EQ(0, ::mkfifo(other.c_str(), 0600));
+    EXPECT_FALSE(HashFile(other, hashes));
+    std::remove(other.c_str());
 }
 
 TEST_F(HashFileTest, SelectionComputesOnlyRequestedDigests)

@@ -463,8 +463,8 @@ class EXPORTED Syscollector final
         bool scan();
         /// Takes the refresh requests for a pass about to run.
         ContainerTables takeRefreshPending();
-        /// Puts back requests a pass that did not run was handed.
-        void restoreRefreshPending(const ContainerTables& containers);
+        /// Ends the requests a pass was handed, or puts them back if it did not run.
+        void finishRefresh(const ContainerTables& containers, bool ran);
         /// Hands the containers that are due to the scan thread.
         void freshnessTick();
         /// Runs freshnessTick() every m_freshnessBusyTick while a lock has
@@ -1071,6 +1071,7 @@ class EXPORTED Syscollector final
         std::optional<LockHolders::Clock::time_point>                            m_freshnessSleepUntil;
         LockHolders::Clock::duration                                             m_freshnessBusyTick;
         LockHolders::Clock::duration                                             m_freshnessFileWait;
+        LockHolders::Clock::duration                                             m_freshnessReadGap;
         // Reads a process's start time from /proc; unit tests replace it.
         std::function<std::optional<std::uint64_t>(int)>                         m_processStartTime;
         std::thread                                                              m_freshnessThread;

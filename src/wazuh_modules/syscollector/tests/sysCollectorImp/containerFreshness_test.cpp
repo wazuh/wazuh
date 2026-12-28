@@ -432,6 +432,47 @@ TEST(ContainerFreshnessAccountWaitTest, AnEventAfterTheWaitArmsANewOne)
     EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(5)), dueFor({"a"}));
 }
 
+TEST(ContainerFreshnessReadGapTest, AContainerIsHeldFromItsReadUntilTheGapAfterItEnds)
+{
+    LockHolders holders;
+    Processes processes;
+    holders.setReadGap(std::chrono::seconds {2});
+
+    holders.markChanged("a", ALL);
+    ASSERT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, T0), dueFor({"a"})) << "the first is immediate";
+
+    // A long read, during which the container changes again.
+    holders.markChanged("a", ALL);
+    holders.markChanged("b", ALL);
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(10)), dueFor({"b"})) << "others do not wait";
+    EXPECT_FALSE(holders.nextDeadline()) << "nothing to wake for until the read ends";
+
+    EXPECT_TRUE(holders.readFinished(dueFor({"a"}), at(20)));
+    EXPECT_EQ(holders.nextDeadline(), at(22));
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(21.9)).empty());
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(22)), dueFor({"a"}));
+    EXPECT_FALSE(holders.readFinished(dueFor({"a"}), at(23))) << "nothing changed since";
+}
+
+TEST(ContainerFreshnessReadGapTest, AHeldInstallAndProcessChangeAreReadTogetherAfterTheGap)
+{
+    LockHolders holders;
+    Processes processes;
+    holders.setReadGap(std::chrono::seconds {2});
+    holders.setProcessTimes(std::chrono::seconds {0}, std::chrono::seconds {0});
+
+    holders.markChanged("a", ALL);
+    ASSERT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, T0), dueFor({"a"}));
+    holders.note("a", 10, std::nullopt);
+    holders.processStarted("a", 11, std::chrono::seconds {1}, "p", T0);
+    EXPECT_TRUE(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(5)).empty());
+
+    EXPECT_TRUE(holders.readFinished(dueFor({"a"}), at(6)));
+    EXPECT_EQ(holders.nextDeadline(), at(8));
+    EXPECT_EQ(holders.takeDue(processes.isAlive(), ADMIT_ALL, at(8)), dueFor({"a"}));
+    EXPECT_FALSE(holders.nextDeadline());
+}
+
 TEST(ContainerFreshnessAccountWaitTest, AChangeDuringAnInstallIsReadWithoutWaitingForIt)
 {
     constexpr unsigned HOLDER = 1u << 3;

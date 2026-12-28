@@ -92,6 +92,9 @@ constexpr std::chrono::milliseconds FRESHNESS_BUSY_TICK {250};
 // read this long after the first one.
 constexpr std::chrono::seconds FRESHNESS_FILE_WAIT {2};
 
+// The least time between the end of a container's refresh and its next one.
+constexpr std::chrono::seconds FRESHNESS_READ_GAP {2};
+
 // A process that runs this long is read; a health check or a probe ends sooner.
 constexpr std::chrono::seconds FRESHNESS_PROCESS_SETTLE {5};
 
@@ -640,6 +643,7 @@ Syscollector::Syscollector()
     , m_freshnessWake { false }
     , m_freshnessBusyTick { FRESHNESS_BUSY_TICK }
     , m_freshnessFileWait { FRESHNESS_FILE_WAIT }
+    , m_freshnessReadGap { FRESHNESS_READ_GAP }
     , m_processStartTime { processStartTime }
     , m_freshnessListRefresh { false }
     , m_freshnessPollerEnabled { true }
@@ -1210,6 +1214,7 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
         m_lockHolders.setHolderClasses(CB_CLASS_PACKAGES | CB_CLASS_SERVICES);
 #endif
         m_lockHolders.setFileWait(m_freshnessFileWait);
+        m_lockHolders.setReadGap(m_freshnessReadGap);
         m_lockHolders.setProcessTimes(FRESHNESS_PROCESS_SETTLE, FRESHNESS_PROCESS_GAP);
         m_freshnessAdmission.reset();
         m_freshnessWake = false;
@@ -4527,16 +4532,28 @@ ContainerTables Syscollector::takeRefreshPending()
     return containers;
 }
 
-void Syscollector::restoreRefreshPending(const ContainerTables& containers)
+void Syscollector::finishRefresh(const ContainerTables& containers, bool ran)
 {
     if (containers.empty())
     {
         return;
     }
 
-    std::lock_guard<std::mutex> refreshLock{m_refreshMutex};
-    mergeContainerTables(m_refreshPending, containers);
-    m_refreshRequested = true;
+    if (!ran)
+    {
+        std::lock_guard<std::mutex> refreshLock{m_refreshMutex};
+        mergeContainerTables(m_refreshPending, containers);
+        m_refreshRequested = true;
+        return;
+    }
+
+    std::lock_guard<std::mutex> freshnessLock{m_freshnessMutex};
+
+    if (m_lockHolders.readFinished(containers, LockHolders::Clock::now()))
+    {
+        m_freshnessWake = true;
+        m_freshnessCv.notify_all();
+    }
 }
 
 void Syscollector::setFreshnessAdmission(std::set<std::string> admitted)
@@ -4841,10 +4858,7 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
             // refresh already requested -- if it runs.
             const auto covered = takeRefreshPending();
 
-            if (!scan())
-            {
-                restoreRefreshPending(covered);
-            }
+            finishRefresh(covered, scan());
         }
 
         auto nextHostScan = std::chrono::steady_clock::now() + std::chrono::seconds{m_intervalValue};
@@ -4890,10 +4904,7 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
                 // Runs the full container baseline itself in this mode.
                 const auto covered = takeRefreshPending();
 
-                if (!scan())
-                {
-                    restoreRefreshPending(covered);
-                }
+                finishRefresh(covered, scan());
 
                 nextHostScan = now + std::chrono::seconds{m_intervalValue};
             }
@@ -4901,10 +4912,7 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
             {
                 const auto refresh = pass.refresh ? takeRefreshPending() : ContainerTables {};
 
-                if (!tryContainerBaselinePass(pass.delta_only, refresh))
-                {
-                    restoreRefreshPending(refresh);
-                }
+                finishRefresh(refresh, tryContainerBaselinePass(pass.delta_only, refresh));
             }
         }
 
@@ -4922,10 +4930,7 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
         // A whole-node pass serves any refresh already requested -- if it runs.
         const auto covered = takeRefreshPending();
 
-        if (!tryContainerBaselinePass())
-        {
-            restoreRefreshPending(covered);
-        }
+        finishRefresh(covered, tryContainerBaselinePass());
     }
 
     // Local, not members: their lifetime never outlives this loop.
@@ -4996,10 +5001,7 @@ void Syscollector::syncLoop(std::unique_lock<std::mutex>& scan_lock)
             // every container.
             const auto pending = takeRefreshPending();
 
-            if (!tryContainerBaselinePass(pass.delta_only, pass.refresh ? pending : ContainerTables {}))
-            {
-                restoreRefreshPending(pending);
-            }
+            finishRefresh(pending, tryContainerBaselinePass(pass.delta_only, pass.refresh ? pending : ContainerTables {}));
         }
 
         if (pass.advance_deadline)

@@ -219,7 +219,7 @@ WalkResult WalkContainerPath(pid_t                      pid,
         if (S_ISREG(st.st_mode) && hashes.any() &&
             (max_hash_bytes == 0 || static_cast<size_t>(st.st_size) <= max_hash_bytes)) {
             FileHashes digests;
-            if (HashFile(host_path, digests, hashes)) {
+            if (HashFile(host_path, digests, hashes, max_hash_bytes)) {
                 row.hash_md5    = digests.md5;
                 row.hash_sha1   = digests.sha1;
                 row.hash_sha256 = digests.sha256;
