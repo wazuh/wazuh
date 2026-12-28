@@ -692,6 +692,8 @@ checks:
   - id: 35509
     name: '1.1.1.11 Ensure unused filesystems kernel modules are not available (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       Filesystem kernel modules are pieces of code that can be dynamically loaded into the Linux kernel to extend its filesystem capabilities, or so-called base kernel, of an operating system. Filesystem kernel modules are typically used to add support for new hardware (as device drivers), or for adding system calls.
     rationale: |
       While loadable filesystem kernel modules are a convenient method of modifying the running kernel, this can be abused by attackers on a compromised system to prevent detection of their processes or files, allowing them to maintain control over the system. Many rootkits make use of loadable filesystem kernel modules in this way.
@@ -2255,6 +2257,8 @@ checks:
   - id: 35783
     name: '1.2.1.1 Ensure the source.list and .source files use the Signed-By option (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       `sources.list` - List of configured APT data sources
 
       The source list `/etc/apt/sources.list` and the files contained in `/etc/apt/sources.list.d/` are designed to support any number of active sources and a variety of source media.
@@ -2503,6 +2507,8 @@ checks:
   - id: 35788
     name: '1.2.2.1 Ensure updates, patches, and additional security software are installed (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       Periodically patches are released for included software either due to security flaws or to include additional functionality.
     rationale: |
       Newer patches may contain security enhancements that would not be available through the latest full update. As a result, it is recommended that the latest software patches be used to take advantage of the latest functionality. As with any software installation, organizations need to determine if a given update meets their requirements and verify the compatibility and supportability of any additional software against the update revision that is selected.
@@ -5133,6 +5139,8 @@ checks:
   - id: 35800
     name: '2.1.4 Ensure only approved services are listening on a network interface (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       A network port is identified by its number, the associated IP address, and the type of the communication protocol such as TCP or UDP.
 
       A listening port is a network port on which an application or process listens on, acting as a communication endpoint.
@@ -7487,6 +7495,8 @@ checks:
   - id: 35810
     name: '3.1.1 Ensure IPv6 status is identified (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       Internet Protocol Version 6 (IPv6) is the most recent version of Internet Protocol (IP). It's designed to supply IP addressing and additional security to support the predicted growth of connected devices. IPv6 is based on 128-bit addressing and can support 340 undecillion, which is 340,282,366,920,938,463,463,374,607,431,768,211,456 unique addresses.
 
       Features of IPv6
@@ -13062,6 +13072,8 @@ checks:
   - id: 35681
     name: '5.3.3.2.3 Ensure password complexity is configured (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       Password complexity can be set through:
 
       - `minclass` - The minimum number of classes of characters required in a new password. (digits, uppercase, lowercase, others). e.g. `minclass = 4` requires digits, uppercase, lower case, and special characters.
@@ -14462,6 +14474,8 @@ checks:
   - id: 35695
     name: '5.4.1.2 Ensure minimum password days is configured (Manual) (L2)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       `PASS_MIN_DAYS` `<`N`>` - The minimum number of days allowed between password changes. Any password changes attempted sooner than this will be rejected. If not specified, 0 will be assumed (which disables the restriction).
     rationale: |
       Users may have favorite passwords that they like to use because they are easy to remember and they believe that their password choice is secure from compromise. Unfortunately, passwords are compromised and if an attacker is targeting a specific individual user account, with foreknowledge of data about that user, reuse of old, potentially compromised passwords, may cause a security breach.
@@ -15101,6 +15115,8 @@ checks:
   - id: 35912
     name: '5.4.2.5 Ensure root path integrity (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Automated, but no safe command can check it, so Wazuh shows it as Manual: review it by hand with the steps in the remediation.
+
       The `root` user can execute any command on the system and could be fooled into executing programs unintentionally if the `PATH` is not set correctly.
     rationale: |
       Including the current working directory (.) or other writable directory in `root`'s executable path makes it likely that an attacker can gain superuser access by forcing an administrator operating as `root` to execute a Trojan horse program.
@@ -15765,6 +15781,8 @@ checks:
   - id: 35843
     name: '6.1.1.1.4 Ensure journald log file access is configured (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       Journald will create logfiles that do not already exist on the system. This setting controls what permissions will be applied to these newly created files.
     rationale: |
       It is important to ensure that log files have the correct permissions to ensure that sensitive data is archived and protected.
@@ -15784,6 +15802,8 @@ checks:
   - id: 35708
     name: '6.1.1.1.5 Ensure journald log file rotation is configured (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       Journald includes the capability of rotating log files regularly to avoid filling up the system with logs or making the logs unmanageably large. The file `/etc/systemd/journald.conf` is the configuration file used to specify how logs generated by Journald should be rotated.
     rationale: |
       By keeping the log files smaller and more manageable, a system administrator can easily archive these files to another system and spend less time looking through inordinately large log files.
@@ -16237,6 +16257,8 @@ checks:
   - id: 35844
     name: '6.1.2.4 Ensure rsyslog logging is configured (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       The `/etc/rsyslog.conf` and `/etc/rsyslog.d/*.conf` files specifies rules for logging and which files are to be used to log certain classes of messages.
     rationale: |
       A great deal of important security-related information is sent via `rsyslog` (e.g., successful and failed su attempts, failed login attempts, root login attempts, etc.).
@@ -16281,6 +16303,8 @@ checks:
   - id: 35720
     name: '6.1.2.5 Ensure rsyslog is configured to send logs to a remote log host (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       `rsyslog` supports the ability to send log events it gathers to a remote log host or to receive messages from remote hosts, thus enabling centralized log management.
     rationale: |
       Storing log data on a remote host protects log integrity from local attacks. If an attacker gains root access on the local system, they could tamper with or remove log data that is stored on the local system.
@@ -16421,6 +16445,8 @@ checks:
   - id: 35845
     name: '6.1.2.7 Ensure logrotate is configured (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       The system includes the capability of rotating log files regularly to avoid filling up the system with logs or making the logs unmanageably large. The file `/etc/logrotate.d/syslog` is the configuration file used to rotate log files created by `syslog` or `rsyslog`.
     rationale: |
       By keeping the log files smaller and more manageable, a system administrator can easily archive these files to another system and spend less time looking through inordinately large log files.
@@ -16504,6 +16530,8 @@ checks:
   - id: 35847
     name: '6.1.2.10 Ensure rsyslog CA certificates are configured (Manual) (L2)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       When rsyslog forwards log data to a remote host over TLS, it uses a Certificate Authority (CA) certificate to verify the authenticity of the remote server's TLS certificate. The CA certificate is specified using the `DefaultNetstreamDriverCAFile` global option in rsyslog configuration.
     rationale: |
       Configuring a trusted CA certificate ensures that rsyslog only connects to log servers whose TLS certificates are signed by a known, trusted authority. Without a properly configured CA certificate, log forwarding may proceed without server identity verification, exposing the system to man-in-the-middle attacks that could intercept, tamper with, or silently discard forwarded log data. This could result in undetected data leakage or loss of audit trail integrity.
@@ -19472,6 +19500,8 @@ checks:
   - id: 35750
     name: '6.2.3.30 Ensure the running and on disk configuration is the same (Manual) (L2)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       The Audit system have both on disk and running configuration. It is possible for these configuration settings to differ.
 
       **Note:** Due to the limitations of `augenrules` and `auditctl`, it is not absolutely guaranteed that loading the rule sets via `augenrules --load` will result in all rules being loaded or even that the user will be informed if there was a problem loading the rules.
@@ -20766,6 +20796,8 @@ checks:
   - id: 35868
     name: '7.1.13 Ensure SUID and SGID files are reviewed (Manual) (L1)'
     description: |
+      Wazuh does not assess this recommendation automatically. CIS marks it as Manual: review it by hand with the steps in the remediation.
+
       The owner of a file can set the file's permissions to run with the owner's or group's permissions, even if the user running the program is not the owner or a member of the group. The most common reason for a SUID or SGID program is to enable users to perform functions (such as changing their password) that require root privileges.
     rationale: |
       There are valid reasons for SUID and SGID programs, but it is important to identify and review such programs to ensure they are legitimate. Review the files returned by the action in the audit section and check to see if system binaries have a different checksum than what from the package. This is an indication that the binary may have been replaced.
