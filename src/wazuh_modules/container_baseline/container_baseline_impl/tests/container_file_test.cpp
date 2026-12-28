@@ -154,7 +154,7 @@ TEST_F(ContainerFileTest, ListsADirectoryInOrderUpToTheLimit)
     EXPECT_TRUE(names.empty());
 }
 
-TEST_F(ContainerFileTest, UsrLibOsReleaseIsReadOnlyWhenEtcHasNone)
+TEST_F(ContainerFileTest, AnEtcOsReleaseThatIsNotAFileStopsTheScan)
 {
     ReadProblems problems;
     write("/usr/lib/os-release", "ID=lib\n");
@@ -163,7 +163,7 @@ TEST_F(ContainerFileTest, UsrLibOsReleaseIsReadOnlyWhenEtcHasNone)
     EXPECT_EQ(fallback[0].platform, "lib");
 
     write("/etc/os-release", "");
-    EXPECT_TRUE(ScanContainerOs(m_root, problems).empty());
+    EXPECT_EQ(ScanContainerOs(m_root, problems).size(), 1u);
 
     std::filesystem::remove(m_root + "/etc/os-release");
     ASSERT_EQ(0, ::mkfifo((m_root + "/etc/os-release").c_str(), 0600));

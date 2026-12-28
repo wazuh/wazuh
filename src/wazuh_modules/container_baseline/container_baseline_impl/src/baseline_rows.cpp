@@ -274,7 +274,7 @@ std::pair<std::string, std::string> BuildOsJson(const OsBaselineRow& row)
 {
     nlohmann::json data;
     // schema: wazuh-states-inventory-system nests the OS under host.os (no top-level
-    // "os", and no "family" slot — ID_LIKE is dropped). Kernel release -> host.os.kernel.release.
+    // "os"). Kernel release -> host.os.kernel.release.
     nlohmann::json os;
     os["name"]     = row.name;
     os["full"]     = row.full;
@@ -552,6 +552,10 @@ std::string BuildOsDbsyncRow(const OsBaselineRow& row)
     data["os_name"]           = row.name;
     data["os_full"]           = row.full;
     data["os_version"]        = row.version;
+    data["os_major"]          = row.major;
+    data["os_minor"]          = row.minor;
+    data["os_patch"]          = row.patch;
+    data["os_build"]          = row.build;
     data["os_codename"]       = row.codename;
     data["os_platform"]       = row.platform;
     data["os_type"]           = "linux";

@@ -37,6 +37,13 @@ class UnixOsParser : public ISysOsParser
         UnixOsParser() = default;
         ~UnixOsParser() = default;
         bool parseFile(std::istream& in, nlohmann::json& output) override;
+
+        /**
+         * @brief Reads one KEY=value line of an os-release file, whose value may be quoted as in a shell.
+         *
+         * @return false for a comment, a blank line or a line without a key.
+         */
+        static bool parseLine(const std::string& line, std::string& key, std::string& value);
 };
 
 class UbuntuOsParser : public ISysOsParser

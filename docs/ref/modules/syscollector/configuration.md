@@ -168,6 +168,13 @@ runtime in use. Rows are written to the same tables as the host's own,
 distinguished by `container_id`, through one scoped DBSync transaction per
 container — so change detection and deletion are per container, not per node.
 
+A container's operating system is read from its own `/etc/os-release`,
+`/usr/lib/os-release` and `/etc/centos-release` files, with the same rules as on
+the host. The version is `VERSION`, or `VERSION_ID` when there is no `VERSION`,
+and the major, minor and patch numbers are split from it. A version longer than
+256 characters is not split. An image without an `os-release` file has no
+operating system record.
+
 A container's users and groups are read from its own `/etc/passwd` and
 `/etc/group`, and their membership is reported as on the host: a group's users
 include those whose primary group it is, and a user's groups start with its

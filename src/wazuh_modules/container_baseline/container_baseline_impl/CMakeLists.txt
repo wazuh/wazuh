@@ -41,6 +41,9 @@ link_directories(${SRC_FOLDER}/external/openssl/)
 # failures until someone re-ran cmake by hand.
 file(GLOB CONTAINER_BASELINE_IMPL_SRC CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
 
+# The host's os-release parser, compiled in rather than linking libsysinfo.
+list(APPEND CONTAINER_BASELINE_IMPL_SRC "${SRC_FOLDER}/data_provider/src/osinfo/sysOsParsers.cpp")
+
 add_library(CONTAINER_BASELINE_IMPL STATIC ${CONTAINER_BASELINE_IMPL_SRC})
 
 target_include_directories(CONTAINER_BASELINE_IMPL PUBLIC

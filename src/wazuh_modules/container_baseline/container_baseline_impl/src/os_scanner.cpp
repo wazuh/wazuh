@@ -1,92 +1,62 @@
 #include "os_scanner.hpp"
 
 #include "container_file.hpp"
+#include "osinfo/sysOsParsers.h"
 
 #include <sys/utsname.h>
 
 #include <sstream>
 #include <string>
-#include <unordered_map>
 
 namespace wazuh::container_baseline {
 
 namespace {
 
-std::string Unquote(std::string_view value)
-{
-    if (value.size() >= 2 && (value.front() == '"' || value.front() == '\''))
-    {
-        const char quote = value.front();
-        if (value.back() == quote)
-        {
-            value.remove_prefix(1);
-            value.remove_suffix(1);
-            if (quote == '\'') return std::string{value};
-
-            std::string out;
-            out.reserve(value.size());
-            for (size_t i = 0; i < value.size(); ++i)
-            {
-                if (value[i] == '\\' && i + 1 < value.size()) ++i;
-                out.push_back(value[i]);
-            }
-            return out;
-        }
-    }
-    return std::string{value};
-}
-
-std::string FirstToken(const std::string& space_separated)
-{
-    const auto pos = space_separated.find(' ');
-    return pos == std::string::npos ? space_separated : space_separated.substr(0, pos);
-}
+// One short line, matched with std::regex, which overflows the stack on a long one.
+constexpr std::uint64_t MAX_CENTOS_RELEASE_BYTES = 256;
 
 } // namespace
-
-bool ParseOsReleaseLine(std::string_view line, std::string& key, std::string& value)
-{
-    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
-    if (line.empty() || line.front() == '#') return false;
-
-    const auto eq = line.find('=');
-    if (eq == std::string_view::npos || eq == 0) return false;
-
-    key   = std::string{line.substr(0, eq)};
-    value = Unquote(line.substr(eq + 1));
-    return true;
-}
 
 std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, ReadProblems& problems)
 {
     std::vector<OsBaselineRow> out;
     std::string content;
+    nlohmann::json os;
+    bool found = false;
 
-    // os-release(5) precedence: /etc/os-release, then /usr/lib/os-release.
-    auto state = ReadContainerFile(rootfs, "/etc/os-release", MAX_OS_RELEASE_BYTES, content);
-    if (state == FileState::Absent)
+    // The files and order the host uses: each one only adds the keys still missing.
+    for (const char* path : {"/etc/os-release", "/usr/lib/os-release"})
     {
-        state = ReadContainerFile(rootfs, "/usr/lib/os-release", MAX_OS_RELEASE_BYTES, content);
-    }
-    problems.note(state);
-    if (state != FileState::Ok) return out;
+        const FileState state = ReadContainerFile(rootfs, path, MAX_OS_RELEASE_BYTES, content);
+        problems.note(state);
+        if (state == FileState::Absent) continue;
+        if (state != FileState::Ok) return out;
 
-    std::istringstream file{content};
-    std::unordered_map<std::string, std::string> kv;
-    std::string line, key, value;
-    while (std::getline(file, line))
+        std::istringstream file{content};
+        found = UnixOsParser{}.parseFile(file, os) || found;
+    }
+    if (!found) return out;
+
+    const FileState centos = ReadContainerFile(rootfs, "/etc/centos-release", MAX_CENTOS_RELEASE_BYTES, content);
+    problems.note(centos);
+    if (centos == FileState::Ok)
     {
-        if (ParseOsReleaseLine(line, key, value)) kv[key] = value;
+        std::istringstream file{content};
+        CentosOsParser{}.parseFile(file, os);
     }
-    if (kv.empty()) return out;
+    setOsFull(os);
 
+    const std::string none;
     OsBaselineRow row;
-    row.name     = kv["NAME"];
-    row.full     = kv["PRETTY_NAME"];
-    row.version  = kv["VERSION_ID"];
-    row.codename = kv["VERSION_CODENAME"];
-    row.platform = kv["ID"];
-    row.family   = FirstToken(kv["ID_LIKE"]);
+    row.name     = os.value("os_name", none);
+    row.full     = os.value("os_full", none);
+    row.version  = os.value("os_version", none);
+    row.major    = os.value("os_major", none);
+    row.minor    = os.value("os_minor", none);
+    row.patch    = os.value("os_patch", none);
+    row.build    = os.value("os_build", none);
+    row.codename = os.value("os_codename", none);
+    row.platform = os.value("os_platform", none);
 
     struct utsname u;
     if (uname(&u) == 0) row.kernel = u.release;

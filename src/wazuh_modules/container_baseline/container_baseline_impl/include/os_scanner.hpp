@@ -20,25 +20,19 @@ namespace wazuh::container_baseline {
 struct OsBaselineRow : ContainerScoped
 {
     std::string name;      ///< NAME= ("Debian GNU/Linux").
-    std::string full;      ///< PRETTY_NAME= ("Debian GNU/Linux 12 (bookworm)").
-    std::string version;   ///< VERSION_ID= ("12").
+    std::string full;      ///< Name and version ("Debian GNU/Linux 12 (bookworm)").
+    std::string version;   ///< VERSION=, else VERSION_ID= ("12 (bookworm)").
+    std::string major;     ///< Split from the version ("12").
+    std::string minor;
+    std::string patch;
+    std::string build;     ///< BUILD_ID= ("rolling" on Arch Linux).
     std::string codename;  ///< VERSION_CODENAME= ("bookworm").
     std::string platform;  ///< ID= ("debian").
-    std::string family;    ///< ID_LIKE= first token ("debian" on ubuntu).
     std::string kernel;    ///< Host kernel release (shared with the container).
 };
 
-/// @brief Parse one os-release(5) "KEY=value" line. Values may be bare or
-/// single/double quoted; double-quoted values un-escape \" \\ \$ \`.
-/// Exposed for unit testing.
-/// @return false for comments, blank lines, or lines without KEY=.
-[[nodiscard]] bool ParseOsReleaseLine(std::string_view line, std::string& key, std::string& value);
-
-/// @brief Read /etc/os-release, or /usr/lib/os-release when it does not exist
-/// (the documented precedence), from the container whose root is `rootfs`
-/// ("/proc/<pid>/root"). A scratch image has neither file — empty result, not
-/// an error, same semantics as the other rootfs scanners.
-/// @return 0 or 1 rows.
+/// @brief Read the container's os-release files and /etc/centos-release, with
+/// the host's parsers. Returns at most one row, or none without an os-release.
 [[nodiscard]] std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, ReadProblems& problems);
 
 } // namespace wazuh::container_baseline
