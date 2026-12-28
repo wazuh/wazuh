@@ -30,6 +30,7 @@ namespace PackageWindowsHelper
     constexpr auto VISTA_REG_HOTFIX {"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\HotFix"};
     constexpr auto WIN_REG_PRODUCT_HOTFIX {"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Products"};
     constexpr auto WIN_REG_WOW_HOTFIX {"SOFTWARE\\WOW6432Node\\Microsoft\\Updates"};
+    constexpr auto WIN_REG_DOTNET_FRAMEWORK {"SOFTWARE\\Microsoft\\NET Framework Setup\\NDP"};
 
     static std::string extractHFValue(std::string input)
     {
@@ -403,6 +404,136 @@ namespace PackageWindowsHelper
         getHotFixFromRegWOW(key, keys.wow, hotfixes, skipInboxDotNet4);
         getHotFixFromRegProduct(key, keys.product, hotfixes);
         removeCbsUnappliedHotfixes(cbsStates, hotfixes);
+    }
+
+    // A classic .NET Framework, which Windows does not list under the Uninstall key.
+    struct DotNetFramework
+    {
+        std::string name;
+        std::string version;
+        std::string installTime;
+        std::string location;
+    };
+
+    // .NET Framework version for the Release value of NDP\v4\Full, empty if it is older than 4.5.
+    static std::string dotNetReleaseToVersion(const DWORD release)
+    {
+        // Minimum Release of each version, as documented by Microsoft.
+        static const std::map<DWORD, std::string, std::greater<DWORD>> VERSIONS
+        {
+            {533320, "4.8.1"}, {528040, "4.8"},
+            {461808, "4.7.2"}, {461308, "4.7.1"}, {460798, "4.7"},
+            {394802, "4.6.2"}, {394254, "4.6.1"}, {393295, "4.6"},
+            {379893, "4.5.2"}, {378675, "4.5.1"}, {378389, "4.5"}
+        };
+        const auto it {VERSIONS.lower_bound(release)};
+        return it == VERSIONS.end() ? std::string {} :
+               it->second;
+    }
+
+    // Version of an installed .NET Framework 4.x with the build of its last cumulative update, such as
+    // 4.8.4803.2. The Version value of the registry (4.8.04161) does not change with these updates.
+    static std::string getDotNetPatchedVersion(const HKEY key, const std::string& cbsSubKey, const std::string& version)
+    {
+        constexpr auto ROLLUP_PREFIX {"Package_for_DotNetRollup"};
+        constexpr uint32_t FIRST_BUILD_481 {9000};
+        std::string ret {version};
+
+        try
+        {
+            const auto base {Utils::splitToNumbers(version, '.')};
+            std::pair<uint32_t, uint32_t> last {base.at(2), 0};
+
+            for (const auto& package : Utils::Registry{key, cbsSubKey, KEY_WOW64_64KEY | KEY_READ}.enumerate())
+            {
+                if (!Utils::startsWith(package, ROLLUP_PREFIX))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    DWORD state {CBS_STATE_ABSENT};
+                    const Utils::Registry packageReg{key, cbsSubKey + "\\" + package, KEY_WOW64_64KEY | KEY_READ};
+
+                    // A superseded package may belong to the .NET Framework version installed before this one.
+                    if (!packageReg.dword("CurrentState", state) || !isCbsPackageApplied(state) || state == CBS_STATE_SUPERSEDED)
+                    {
+                        continue;
+                    }
+
+                    // Package_for_DotNetRollup~<token>~<arch>~~10.0.<build>.<revision>
+                    const auto numbers {Utils::splitToNumbers(package.substr(package.rfind('~') + 1), '.')};
+                    const std::pair<uint32_t, uint32_t> current {numbers.at(2), numbers.at(3)};
+
+                    if (current >= last && (current.first >= FIRST_BUILD_481) == (base[2] >= FIRST_BUILD_481))
+                    {
+                        last = current;
+                        ret = std::to_string(base[0]) + "." + std::to_string(base[1]) + "." +
+                              std::to_string(current.first) + "." + std::to_string(current.second);
+                    }
+                }
+                catch (...)
+                {
+                    // One unreadable package must not hide the others.
+                }
+            }
+        }
+        catch (...)
+        {
+        }
+
+        return ret;
+    }
+
+    // Installed versions of the classic .NET Framework: the 4.x one, which replaces any previous 4.x, and
+    // 3.5, 3.0 and 2.0, which are installed next to it.
+    static std::vector<DotNetFramework> getDotNetFrameworks(const HKEY key,
+                                                            const std::string& ndpSubKey = WIN_REG_DOTNET_FRAMEWORK,
+                                                            const std::string& cbsSubKey = WIN_REG_HOTFIX)
+    {
+        static const std::vector<std::pair<std::string, std::string>> SOURCES
+        {
+            {"v4\\Full", "4.0"}, {"v3.5", "3.5"}, {"v3.0", "3.0"}, {"v2.0.50727", "2.0"}
+        };
+        std::vector<DotNetFramework> frameworks;
+
+        for (const auto& [source, sourceVersion] : SOURCES)
+        {
+            try
+            {
+                Utils::Registry framework{key, ndpSubKey + "\\" + source, KEY_WOW64_64KEY | KEY_READ};
+                DWORD install {0};
+                DWORD release {0};
+                std::string version;
+                std::string location;
+
+                if (!framework.dword("Install", install) || install != 1 || !framework.string("Version", version))
+                {
+                    continue;
+                }
+
+                auto productVersion {sourceVersion};
+
+                if (framework.dword("Release", release))
+                {
+                    if (auto releaseVersion {dotNetReleaseToVersion(release)}; !releaseVersion.empty())
+                    {
+                        productVersion = std::move(releaseVersion);
+                        version = getDotNetPatchedVersion(key, cbsSubKey, version);
+                    }
+                }
+
+                framework.string("InstallPath", location);
+                frameworks.push_back({"Microsoft .NET Framework " + productVersion, version, framework.keyModificationDate(), location});
+            }
+            catch (...)
+            {
+                // This version is not installed.
+            }
+        }
+
+        return frameworks;
     }
 
     /*

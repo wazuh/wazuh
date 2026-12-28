@@ -747,6 +747,7 @@ namespace
     {
         public:
             static constexpr auto ROOT {"Software\\WazuhSysInfoTest\\CbsPackages"};
+            static constexpr auto NDP_ROOT {"Software\\WazuhSysInfoTest\\Ndp"};
 
             FakeCbsRegistry()
             {
@@ -800,6 +801,37 @@ namespace
                 ASSERT_EQ(ERROR_SUCCESS, RegCreateKeyExA(HKEY_CURRENT_USER, (std::string {"Software\\WazuhSysInfoTest\\"} + path).c_str(),
                                                          0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key, nullptr));
                 RegCloseKey(key);
+            }
+
+            // Creates a .NET Framework key under Software\\WazuhSysInfoTest\\Ndp.
+            void addDotNet(const std::string& path, const std::string& version, const DWORD install = 1, const DWORD release = 0)
+            {
+                HKEY key {};
+                ASSERT_EQ(ERROR_SUCCESS, RegCreateKeyExA(HKEY_CURRENT_USER, (std::string {NDP_ROOT} + "\\" + path).c_str(),
+                                                         0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &key, nullptr));
+                RegSetValueExA(key, "Install", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&install), sizeof(install));
+                RegSetValueExA(key, "Version", 0, REG_SZ, reinterpret_cast<const BYTE*>(version.c_str()), static_cast<DWORD>(version.size() + 1));
+
+                if (release)
+                {
+                    RegSetValueExA(key, "Release", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&release), sizeof(release));
+                }
+
+                RegCloseKey(key);
+            }
+
+            // "name|version" of every .NET Framework found.
+            std::vector<std::string> dotNetFrameworks() const
+            {
+                std::vector<std::string> ret;
+
+                for (const auto& framework : PackageWindowsHelper::getDotNetFrameworks(HKEY_CURRENT_USER, NDP_ROOT, ROOT))
+                {
+                    EXPECT_FALSE(framework.installTime.empty());
+                    ret.push_back(framework.name + "|" + framework.version);
+                }
+
+                return ret;
             }
 
             // Denies reading the package key. Returns false where the DACL is not enforced (Wine).
@@ -865,6 +897,97 @@ namespace
     constexpr DWORD CBS_UNINSTALL_PENDING {0x05};
     constexpr DWORD CBS_INSTALL_PENDING {0x60};
     constexpr DWORD CBS_INSTALLED {0x70};
+}
+
+TEST_F(SysInfoWinTest, DotNetReleaseToVersion)
+{
+    EXPECT_EQ("", PackageWindowsHelper::dotNetReleaseToVersion(378388));
+    EXPECT_EQ("4.5", PackageWindowsHelper::dotNetReleaseToVersion(378389));
+    EXPECT_EQ("4.6.2", PackageWindowsHelper::dotNetReleaseToVersion(394802));
+    EXPECT_EQ("4.7.2", PackageWindowsHelper::dotNetReleaseToVersion(461814));
+    EXPECT_EQ("4.8", PackageWindowsHelper::dotNetReleaseToVersion(528449));
+    EXPECT_EQ("4.8.1", PackageWindowsHelper::dotNetReleaseToVersion(533320));
+    EXPECT_EQ("4.8.1", PackageWindowsHelper::dotNetReleaseToVersion(533509));
+}
+
+TEST_F(SysInfoWinTest, DotNetFrameworkNotInstalled)
+{
+    FakeCbsRegistry registry;
+    EXPECT_TRUE(registry.dotNetFrameworks().empty());
+
+    registry.addDotNet("v4\\Full", "4.8.04161", 0, 528449);
+    registry.addDotNet("v4.0\\Client", "4.0.0.0");
+    EXPECT_TRUE(registry.dotNetFrameworks().empty());
+}
+
+TEST_F(SysInfoWinTest, DotNetFrameworkWithoutRollupKeepsTheRegistryVersion)
+{
+    FakeCbsRegistry registry;
+    registry.addDotNet("v4\\Full", "4.7.03190", 1, 461814);
+    registry.addDotNet("v3.5", "3.5.30729.4926");
+    registry.addDotNet("v3.0", "3.0.30729.4926");
+    registry.addDotNet("v2.0.50727", "2.0.50727.4927");
+
+    EXPECT_EQ(registry.dotNetFrameworks(), (std::vector<std::string>
+    {
+        "Microsoft .NET Framework 4.7.2|4.7.03190",
+        "Microsoft .NET Framework 3.5|3.5.30729.4926",
+        "Microsoft .NET Framework 3.0|3.0.30729.4926",
+        "Microsoft .NET Framework 2.0|2.0.50727.4927"
+    }));
+}
+
+TEST_F(SysInfoWinTest, DotNetFramework40HasNoRelease)
+{
+    FakeCbsRegistry registry;
+    registry.addDotNet("v4\\Full", "4.0.30319");
+    EXPECT_EQ(registry.dotNetFrameworks(), (std::vector<std::string> {"Microsoft .NET Framework 4.0|4.0.30319"}));
+}
+
+TEST_F(SysInfoWinTest, DotNetFrameworkReportsTheBuildOfTheLastAppliedRollup)
+{
+    constexpr DWORD superseded {0x50};
+    FakeCbsRegistry registry;
+    registry.addDotNet("v4\\Full", "4.8.09221", 1, 533509);
+    registry.add("Package_for_DotNetRollup_481~31bf3856ad364e35~amd64~~10.0.9344.1", &superseded);
+    registry.add("Package_for_DotNetRollup_481~31bf3856ad364e35~amd64~~10.0.9363.3", &CBS_INSTALLED);
+    registry.add("Package_for_DotNetRollup_481~31bf3856ad364e35~amd64~~10.0.9366.1", &CBS_STAGED);
+    registry.add("Package_for_DotNetRollup_481~31bf3856ad364e35~amd64~~10.0.9370.1", &CBS_INSTALL_PENDING);
+    registry.add("Package_for_DotNetRollup_481~31bf3856ad364e35~amd64~~10.0.9380.1", nullptr);
+    registry.add("Package_for_RollupFix~31bf3856ad364e35~amd64~~26100.4061.1.9", &CBS_INSTALLED);
+
+    EXPECT_EQ(registry.dotNetFrameworks(), (std::vector<std::string> {"Microsoft .NET Framework 4.8.1|4.8.9363.3"}));
+}
+
+TEST_F(SysInfoWinTest, DotNetFrameworkIgnoresRollupsOfOtherVersions)
+{
+    constexpr DWORD superseded {0x50};
+    FakeCbsRegistry registry;
+
+    // 4.8 installed over a patched 4.7.2.
+    registry.addDotNet("v4\\Full", "4.8.03761", 1, 528049);
+    registry.add("Package_for_DotNetRollup~31bf3856ad364e35~amd64~~10.0.3620.1", &CBS_INSTALLED);
+    registry.add("Package_for_DotNetRollup~31bf3856ad364e35~amd64~~10.0.4115.1", &superseded);
+    registry.add("Package_for_DotNetRollup_481~31bf3856ad364e35~amd64~~10.0.9363.3", &CBS_INSTALLED);
+    EXPECT_EQ(registry.dotNetFrameworks(), (std::vector<std::string> {"Microsoft .NET Framework 4.8|4.8.03761"}));
+
+    // 4.8.1 installed over a patched 4.8.
+    registry.addDotNet("v4\\Full", "4.8.09037", 1, 533325);
+    registry.add("Package_for_DotNetRollup~31bf3856ad364e35~amd64~~10.0.4803.2", &CBS_INSTALLED);
+    EXPECT_EQ(registry.dotNetFrameworks(), (std::vector<std::string> {"Microsoft .NET Framework 4.8.1|4.8.9363.3"}));
+}
+
+TEST_F(SysInfoWinTest, DotNetFrameworkUnexpectedValuesAreKept)
+{
+    FakeCbsRegistry registry;
+    registry.addDotNet("v4\\Full", "4.8.x", 1, 528449);
+    registry.add("Package_for_DotNetRollup~31bf3856ad364e35~amd64~~10.0.4803.2", &CBS_INSTALLED);
+    EXPECT_EQ(registry.dotNetFrameworks(), (std::vector<std::string> {"Microsoft .NET Framework 4.8|4.8.x"}));
+
+    registry.addDotNet("v4\\Full", "4.8.04161", 1, 528449);
+    registry.add("Package_for_DotNetRollup", &CBS_INSTALLED);
+    registry.add("Package_for_DotNetRollup~31bf3856ad364e35~amd64~~10.0", &CBS_INSTALLED);
+    EXPECT_EQ(registry.dotNetFrameworks(), (std::vector<std::string> {"Microsoft .NET Framework 4.8|4.8.4803.2"}));
 }
 
 TEST_F(SysInfoWinTest, CbsRegistryReportsOnlyInstalledPackages)
