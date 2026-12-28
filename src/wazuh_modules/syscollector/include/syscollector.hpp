@@ -119,9 +119,10 @@ class EXPORTED Syscollector final
         bool notifyDisableCollectorsDataClean();
         void deleteDisableCollectorsData();
 
-        /// @brief Which package install times this build collects beyond what 5.0.x did: 0 for none.
+        /// @brief Which package install times this build collects beyond what 5.0.x did: 0 for none,
+        /// 1 for those of dpkg, Homebrew, npm and pypi packages.
         /// A change that collects more raises it, so its first packages scan mutes the new dates.
-        static constexpr int64_t PACKAGES_INSTALL_TIME_VERSION {0};
+        static constexpr int64_t PACKAGES_INSTALL_TIME_VERSION {1};
 
         /// @brief Tests only: overrides PACKAGES_INSTALL_TIME_VERSION. Set while no instance runs.
         void setPackagesInstallTimeVersion(int64_t version)

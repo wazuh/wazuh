@@ -7341,10 +7341,6 @@ static std::string legacyRowChecksum(const nlohmann::json& row)
     return sha1Hex(row.dump());
 }
 
-// A row stored by an older agent whose checksum was computed another way, but whose columns are
-// unchanged, must refresh its state document without a stateless event. So must an install time the
-// older agent did not collect, but only on that first scan: later, a date lost and found again is
-// reported both ways. A real change made while the agent was down must still be reported.
 // Sets the install time version for one test, and restores the build's own when the test ends.
 struct PackagesInstallTimeVersionGuard
 {
@@ -7359,6 +7355,10 @@ struct PackagesInstallTimeVersionGuard
     }
 };
 
+// A row stored by an older agent whose checksum was computed another way, but whose columns are
+// unchanged, must refresh its state document without a stateless event. So must an install time the
+// older agent did not collect, but only on that first scan: later, a date lost and found again is
+// reported both ways. A real change made while the agent was down must still be reported.
 TEST_F(SyscollectorImpTest, rowsDifferingOnlyInChecksumAfterUpgradeRaiseNoChangeEvent)
 {
     // A build that collects install times 5.0.x did not.
@@ -7598,12 +7598,9 @@ TEST_F(SyscollectorImpTest, installTimeMuteEndsAfterPackagesScanWithRowError)
 
     const auto untimedPackage = nlohmann::json::parse(
                                     R"({"architecture":"amd64","category":"utils","name":"tree","priority":"optional","size":104448,"source":"tree","version_":"2.1.1-2ubuntu3","type":"deb","path":" ","installed":" "})");
-    // DBSync cannot bind a text where the table holds a number.
-    const auto unwritablePackage = nlohmann::json::parse(
-                                       R"({"architecture":"amd64","category":"utils","name":"broken","priority":"optional","size":"not-a-number","source":"broken","version_":"1.0","type":"deb","path":" "})");
     // Switched only while no instance is running.
     std::string treeInstalled {" "};
-    bool withUnwritableRow {false};
+    bool withRowError {false};
 
     EXPECT_CALL(*spInfoWrapper, packages(_)).WillRepeatedly(testing::Invoke(
                                                                 [&](std::function<void(nlohmann::json&)> callback)
@@ -7612,10 +7609,11 @@ TEST_F(SyscollectorImpTest, installTimeMuteEndsAfterPackagesScanWithRowError)
         tree["installed"] = treeInstalled;
         callback(tree);
 
-        if (withUnwritableRow)
+        if (withRowError)
         {
-            auto broken = unwritablePackage;
-            callback(broken);
+            // What DBSync's pipeline reports for a row whose write threw. Not a row it really fails
+            // to write: an exception thrown through the scan aborts this binary on Windows.
+            Syscollector::instance().notifyChange(DB_ERROR, nlohmann::json {{"exception", "disk I/O error"}}, PACKAGES_TABLE);
         }
     }));
 
@@ -7664,7 +7662,7 @@ TEST_F(SyscollectorImpTest, installTimeMuteEndsAfterPackagesScanWithRowError)
             {
                 [&endedMutex, &endedCv, &ended, &rowErrors](const modules_log_level_t level, const std::string & log)
                 {
-                    if (LOG_ERROR == level && log.find("not-a-number") != std::string::npos)
+                    if (LOG_ERROR == level && log.find("disk I/O error") != std::string::npos)
                     {
                         ++rowErrors;
                     }
@@ -7740,7 +7738,7 @@ TEST_F(SyscollectorImpTest, installTimeMuteEndsAfterPackagesScanWithRowError)
 
     // The upgraded agent collects the install time while one row fails on every scan.
     Syscollector::instance().setPackagesInstallTimeVersion(1);
-    withUnwritableRow = true;
+    withRowError = true;
     treeInstalled = "2024-03-15T08:03:41.000Z";
     runAgent();
     EXPECT_GT(rowErrors.load(), 0);

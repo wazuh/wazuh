@@ -304,6 +304,7 @@ if (m_notify && tableHasNotifiableBaseline(table) && !onlyUntrackedFieldsChanged
 - Not sent when only volatile counters changed (memory free/used, process `utime`/`stime`, interface traffic counters, package `size`)
 - Not sent when only the row checksum changed, as after an upgrade that computes it differently; the stateful document is still refreshed
 - Not sent, on the first packages scan after an upgrade from an agent that did not collect them, when only a package install time changed from unknown to a date
+- Not sent when the only difference is a column the scan no longer returns, such as `os_codename`; the stateful document then carries it as null
 - Not sent when the modified row gives the same event fields as the stored one, as when an older agent stored a value in another format
 - Not subject to document limits
 - Contain essential inventory change information
