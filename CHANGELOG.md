@@ -18,6 +18,8 @@ All notable changes to this project will be documented in this file.
 - Fixed the `ossec-alert` decoders of `wazuh-analysisd` keeping the predecoded program name and timestamp of an event after replacing its log. Alerts from these events no longer include the `predecoder` fields. ([#42691](https://github.com/wazuh/wazuh/pull/42691))
 - Fixed `wazuh-remoted` message handler threads using an analysis queue descriptor that another thread had closed after a failed send. ([#42993](https://github.com/wazuh/wazuh/pull/42993))
 - Fixed the RBAC filtering of agent queries when the list of allowed or denied agents is very long. ([#43013](https://github.com/wazuh/wazuh/pull/43013))
+- Aligned the reserved API user rules of `PUT /security/users/{user_id}` and `PUT /security/users/{user_id}/run_as` with 5.0. ([#42994](https://github.com/wazuh/wazuh/pull/42994))
+- Fixed password validation not being enforced for empty passwords in the `update_user` API endpoint. ([#42994](https://github.com/wazuh/wazuh/pull/42994))
 
 ### Agent
 
