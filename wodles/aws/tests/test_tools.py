@@ -8,7 +8,9 @@ import sys
 import io
 from unittest.mock import MagicMock, patch
 
+import boto3
 import pytest
+from botocore.config import Config
 
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), '..'))
 import aws_tools
@@ -261,7 +263,6 @@ def test_handler_exits_with_code_2():
 
 def test_set_profile_dict_config_sets_s3_config_when_profile_has_s3_section():
     """set_profile_dict_config sets boto_config['config'].s3 when the profile has an s3 section."""
-    from botocore.config import Config
     boto_config = {'config': Config()}
     profile = 'myprofile'
     profile_config = {
@@ -293,44 +294,86 @@ def test_set_profile_dict_config_sets_s3_config_when_profile_has_s3_section():
     assert s3['addressing_style'] == 'path'
 
 
-def test_set_profile_dict_config_sets_proxy_config_when_profile_has_proxy_section():
-    """set_profile_dict_config sets proxies and proxies_config when the profile has a proxy section."""
-    from botocore.config import Config
-    boto_config = {'config': Config()}
-    profile = 'myprofile'
-    profile_config = {
-        f'{profile}.proxy.host': 'proxy.example.com',
-        f'{profile}.proxy.port': '8080',
-        f'{profile}.proxy.username': 'user',
-        f'{profile}.proxy.password': 'pass',
-        f'{profile}.proxy.ca_bundle': '/etc/ssl/ca.pem',
-        f'{profile}.proxy.client_cert': '/etc/ssl/client.pem',
-        f'{profile}.proxy.use_forwarding_for_https': 'true',
+@pytest.mark.parametrize('profile, name', [('profile dev', 'dev'), ('default', 'default')])
+def test_profile_proxy_settings(profile, name):
+    """Use botocore's proxy keys and encode each credential separately."""
+    config = Config()
+    options = {
+        f'{name}.proxy.host': 'proxy.example.com',
+        f'{name}.proxy.port': '8080',
+        f'{name}.proxy.username': 'user@example.com',
+        f'{name}.proxy.password': 'p:/#% ?',
+        f'{name}.proxy.ca_bundle': '/etc/ssl/ca.pem',
+        f'{name}.proxy.client_cert': '/etc/ssl/client.pem',
+        f'{name}.proxy.use_forwarding_for_https': 'true',
+    }
+    aws_tools.set_profile_dict_config({'config': config}, profile, options)
+
+    url = 'http://user%40example.com:p%3A%2F%23%25%20%3F@proxy.example.com:8080'
+    assert config.proxies == {'http': url, 'https': url}
+    assert config.proxies_config == {
+        'proxy_ca_bundle': '/etc/ssl/ca.pem',
+        'proxy_client_cert': '/etc/ssl/client.pem',
+        'proxy_use_forwarding_for_https': True,
     }
 
-    mock_config = MagicMock()
-    mock_config.__str__ = lambda self: str(profile_config)
 
-    def mock_get(key, default=None):
-        return profile_config.get(key, default)
+@pytest.mark.parametrize('options, expected', [
+    ({'dev.proxy.host': 'proxy.example.com'}, 'http://proxy.example.com'),
+    ({'dev.proxy.host': 'proxy.example.com', 'dev.proxy.port': '3128'}, 'http://proxy.example.com:3128'),
+    ({'dev.proxy.host': 'https://proxy.example.com', 'dev.proxy.port': '443'}, 'https://proxy.example.com:443'),
+    ({'dev.proxy.ca_bundle': '/etc/ssl/ca.pem'}, None),
+    ({'dev.proxy.port': '3128'}, None),
+    ({'otherdev.proxy.host': 'other.example.com'}, None),
+    ({}, None),
+])
+def test_profile_proxy_selection(monkeypatch, options, expected):
+    """Check botocore's selected proxy without sending any requests."""
+    monkeypatch.setenv('HTTP_PROXY', 'http://http-env.invalid:8080')
+    monkeypatch.setenv('HTTPS_PROXY', 'http://https-env.invalid:8080')
+    for key in ('http_proxy', 'https_proxy', 'no_proxy', 'NO_PROXY', 'REQUEST_METHOD'):
+        monkeypatch.delenv(key, raising=False)
 
-    mock_config.get = mock_get
+    monkeypatch.setenv('AWS_CONFIG_FILE', os.devnull)
+    monkeypatch.setenv('AWS_SHARED_CREDENTIALS_FILE', os.devnull)
+    monkeypatch.delenv('AWS_PROFILE', raising=False)
+    config = Config()
+    aws_tools.set_profile_dict_config({'config': config}, 'profile dev', options)
+    if expected is None:
+        assert config.proxies is None
+    if 'dev.proxy.ca_bundle' in options:
+        assert config.proxies_config['proxy_ca_bundle'] == options['dev.proxy.ca_bundle']
 
-    aws_tools.set_profile_dict_config(boto_config, profile, mock_config)
+    session = boto3.Session(aws_access_key_id='example', aws_secret_access_key='example', region_name='us-east-1')
+    for scheme in ('http', 'https'):
+        endpoint = f'{scheme}://service.invalid'
+        client = session.client('sts', endpoint_url=endpoint, config=config)
+        try:
+            proxy = client._endpoint.http_session._proxy_config
+            assert proxy.proxy_url_for(endpoint) == (expected or f'http://{scheme}-env.invalid:8080')
+        finally:
+            client.close()
 
-    proxies = boto_config['config'].proxies
-    assert proxies['host'] == 'proxy.example.com'
-    assert proxies['port'] == 8080
-    assert proxies['username'] == 'user'
 
-    proxies_config = boto_config['config'].proxies_config
-    assert proxies_config['ca_bundle'] == '/etc/ssl/ca.pem'
-    assert proxies_config['use_forwarding_for_https'] is True
+@pytest.mark.parametrize('host', ['ftp://proxy.invalid', 'proxy.invalid/path', 'user@proxy.invalid',
+                                  'proxy.invalid:8080', 'proxy invalid'])
+def test_profile_proxy_invalid_host(host):
+    """The host must not contain credentials, a path or a separate port."""
+    with pytest.raises(ValueError, match='Invalid proxy host'):
+        aws_tools.set_profile_dict_config({'config': Config()}, 'dev', {'dev.proxy.host': host})
+
+
+@pytest.mark.parametrize('port', ['0', '-1', '65536', 'abc'])
+def test_profile_proxy_invalid_port(port):
+    """Reject invalid ports without including credentials in the error."""
+    options = {'dev.proxy.host': 'proxy.example.com', 'dev.proxy.port': port, 'dev.proxy.password': 'example'}
+    with pytest.raises(ValueError) as exc:
+        aws_tools.set_profile_dict_config({'config': Config()}, 'dev', options)
+    assert 'example' not in str(exc.value)
 
 
 def test_set_profile_dict_config_strips_profile_prefix():
     """set_profile_dict_config strips the 'profile ' prefix from the profile name before lookups."""
-    from botocore.config import Config
     boto_config = {'config': Config()}
     # Profile name with 'profile ' prefix as it appears in some AWS config files
     profile_with_prefix = 'profile myprofile'
@@ -357,7 +400,6 @@ def test_set_profile_dict_config_strips_profile_prefix():
 
 def test_set_profile_dict_config_does_not_set_s3_or_proxy_when_absent():
     """set_profile_dict_config leaves boto_config unchanged when neither s3 nor proxy sections exist."""
-    from botocore.config import Config
     cfg = Config()
     boto_config = {'config': cfg}
 

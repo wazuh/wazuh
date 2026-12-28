@@ -13,6 +13,7 @@ import os
 from os import path
 from datetime import datetime
 from typing import Optional
+from urllib.parse import quote, urlsplit
 import sys
 import re
 
@@ -80,24 +81,37 @@ def set_profile_dict_config(boto_config: dict, profile: str, profile_config: dic
         }
         boto_config['config'].s3 = s3_config
 
-    # Set Proxies configuration
-    if f'{profile}.proxy' in str(profile_config):
-        proxy_config = {
-            "host": profile_config.get(f'{profile}.proxy.host'),
-            "port": int(profile_config.get(f'{profile}.proxy.port')),
-            "username": profile_config.get(f'{profile}.proxy.username'),
-            "password": profile_config.get(f'{profile}.proxy.password'),
-        }
-        boto_config['config'].proxies = proxy_config
+    # Leave proxies unset without a host so botocore can use the environment.
+    prefix = f'{profile.lower()}.proxy.'
+    proxy = {key[len(prefix):]: value for key, value in profile_config.items() if key.startswith(prefix)}
+    host = proxy.get('host')
+    if host:
+        if any(char.isspace() for char in host) or host.endswith(':'):
+            raise ValueError('Invalid proxy host')
+        address = urlsplit(host if '://' in host else f'http://{host}')
+        if (address.scheme not in ('http', 'https') or not address.hostname or address.username is not None
+                or address.path or address.query or address.fragment or address.port is not None):
+            raise ValueError('Invalid proxy host')
+        host = address.netloc
+        port = proxy.get('port')
+        if port is not None:
+            if not port.isdecimal() or not 1 <= int(port) <= 65535:
+                raise ValueError('Invalid proxy port')
+            host = f'{host}:{int(port)}'
 
-        proxies_config = {
-            "ca_bundle": profile_config.get(f'{profile}.proxy.ca_bundle'),
-            "client_cert": profile_config.get(f'{profile}.proxy.client_cert'),
-            "use_forwarding_for_https": (
-                True if profile_config.get(f'{profile}.proxy.use_forwarding_for_https') == 'true' else False
-            )
+        user = proxy.get('username')
+        auth = ''
+        if user:
+            auth = f"{quote(user, safe='')}:{quote(proxy.get('password', ''), safe='')}@"
+        url = f'{address.scheme}://{auth}{host}'
+        boto_config['config'].proxies = {'http': url, 'https': url}
+
+    if proxy:
+        boto_config['config'].proxies_config = {
+            'proxy_ca_bundle': proxy.get('ca_bundle'),
+            'proxy_client_cert': proxy.get('client_cert'),
+            'proxy_use_forwarding_for_https': proxy.get('use_forwarding_for_https', '').lower() == 'true',
         }
-        boto_config['config'].proxies_config = proxies_config
 
 
 def remove_prefix(text: str, prefix: str) -> str:
