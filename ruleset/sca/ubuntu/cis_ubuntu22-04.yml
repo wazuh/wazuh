@@ -2301,9 +2301,9 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - 'c:iptables -L -> r:Chain INPUT \(policy && r:DROP\)|REJECT\)'
-      - 'c:iptables -L -> r:Chain FORWARD \(policy && r:DROP\)|REJECT\)'
-      - 'c:iptables -L -> r:Chain OUTPUT \(policy && r:DROP\)|REJECT\)'
+      - 'c:iptables -nL -> r:Chain INPUT \(policy && r:DROP\)|REJECT\)'
+      - 'c:iptables -nL -> r:Chain FORWARD \(policy && r:DROP\)|REJECT\)'
+      - 'c:iptables -nL -> r:Chain OUTPUT \(policy && r:DROP\)|REJECT\)'
 
   # 4.3.2.2 Ensure iptables loopback traffic is configured. (Automated)
   - id: 28587
@@ -2354,9 +2354,9 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - "c:ip6tables -L -> r:^Chain INPUT && r:policy DROP"
-      - "c:ip6tables -L -> r:^Chain FORWARD && r:policy DROP"
-      - "c:ip6tables -L -> r:^Chain OUTPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain INPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain FORWARD && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain OUTPUT && r:policy DROP"
 
   # 4.3.3.2 Ensure ip6tables loopback traffic is configured. (Automated)
   - id: 28589

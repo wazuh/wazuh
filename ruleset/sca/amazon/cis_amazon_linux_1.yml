@@ -1900,9 +1900,9 @@ checks:
       - tsc: ["CC8.1"]
     condition: all
     rules:
-      - 'c:iptables -L -> r:Chain INPUT \(policy DROP\)'
-      - 'c:iptables -L -> r:Chain FORWARD \(policy DROP\)'
-      - 'c:iptables -L -> r:Chain OUTPUT \(policy DROP\)'
+      - 'c:iptables -nL -> r:Chain INPUT \(policy DROP\)'
+      - 'c:iptables -nL -> r:Chain FORWARD \(policy DROP\)'
+      - 'c:iptables -nL -> r:Chain OUTPUT \(policy DROP\)'
 
   # 3.6.3 Ensure loopback traffic is configured (Scored)
   - id: 20106

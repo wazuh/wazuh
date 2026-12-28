@@ -1552,9 +1552,9 @@ checks:
       - tsc: ["CC8.1"]
     condition: all
     rules:
-      - "c:iptables -L -> r:^Chain INPUT && r:policy DROP"
-      - "c:iptables -L -> r:^Chain FORWARD && r:policy DROP"
-      - "c:iptables -L -> r:^Chain OUTPUT && r:policy DROP"
+      - "c:iptables -nL -> r:^Chain INPUT && r:policy DROP"
+      - "c:iptables -nL -> r:^Chain FORWARD && r:policy DROP"
+      - "c:iptables -nL -> r:^Chain OUTPUT && r:policy DROP"
 
   - id: 1594
     title: "Ensure loopback traffic is configured"
@@ -1584,9 +1584,9 @@ checks:
       - tsc: ["CC8.1"]
     condition: all
     rules:
-      - "c:ip6tables -L -> r:^Chain INPUT && r:policy DROP"
-      - "c:ip6tables -L -> r:^Chain FORWARD && r:policy DROP"
-      - "c:ip6tables -L -> r:^Chain OUTPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain INPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain FORWARD && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain OUTPUT && r:policy DROP"
 
   - id: 1596
     title: "Ensure IPv6 loopback traffic is configured"

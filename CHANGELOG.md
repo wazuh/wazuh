@@ -36,6 +36,7 @@ All notable changes to this project will be documented in this file.
 - Fixed the Linux packages inventory dropping every package read after a malformed `/var/lib/dpkg/status` entry or snap. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed the Windows agent reading one byte before empty or blank `windows_registry` entries of the FIM configuration while removing their trailing spaces. ([#42933](https://github.com/wazuh/wazuh/pull/42933))
+- Fixed the SCA policies running `iptables -L` and `ip6tables -L` without `-n`, which sent a reverse DNS query for each address in the firewall rules. ([#43091](https://github.com/wazuh/wazuh/pull/43091))
 
 ## [v4.14.13]
 

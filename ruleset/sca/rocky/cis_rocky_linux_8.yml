@@ -2142,8 +2142,8 @@ checks:
       - soc_2: ["CC6.6"]
     condition: none
     rules:
-      - "not c:iptables -L --state -> r:w*"
-      - "not c:ip6tables -L --state -> r:w*"
+      - "not c:iptables -nL --state -> r:w*"
+      - "not c:ip6tables -nL --state -> r:w*"
   # 3.4.2.5 Ensure an nftables table exists. (Automated)
   - id: 30598
     title: "Ensure an nftables table exists."
@@ -2368,9 +2368,9 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - "c:iptables -L -> r:INPUT && r:policy DROP"
-      - "c:iptables -L -> r:FORWARD && r:policy DROP"
-      - "c:iptables -L -> r:OUTPUT && r:policy DROP"
+      - "c:iptables -nL -> r:INPUT && r:policy DROP"
+      - "c:iptables -nL -> r:FORWARD && r:policy DROP"
+      - "c:iptables -nL -> r:OUTPUT && r:policy DROP"
 
   # 3.4.3.2.5 Ensure iptables rules are saved. (Automated) - Not Implemented
   # 3.4.3.2.6 Ensure iptables is enabled and active. (Automated)
@@ -2439,9 +2439,9 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - "c:ip6tables -L -> r:INPUT && r:policy DROP"
-      - "c:ip6tables -L -> r:FORWARD && r:policy DROP"
-      - "c:ip6tables -L -> r:OUTPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:INPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:FORWARD && r:policy DROP"
+      - "c:ip6tables -nL -> r:OUTPUT && r:policy DROP"
 
   # 3.4.3.3.5 Ensure ip6tables rules are saved. (Automated) - Not Implemented
   # 3.4.3.3.6 Ensure ip6tables is enabled and active. (Automated)

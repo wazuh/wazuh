@@ -2177,8 +2177,8 @@ checks:
       - soc_2: ["CC6.6"]
     condition: none
     rules:
-      - 'c:iptables -L -> !r:^\s*Chain|^\s*target && r:\s*\S+'
-      - 'c:ip6tables -L -> !r:^\s*Chain|^\s*target && r:\s*\S+'
+      - 'c:iptables -nL -> !r:^\s*Chain|^\s*target && r:\s*\S+'
+      - 'c:ip6tables -nL -> !r:^\s*Chain|^\s*target && r:\s*\S+'
 
   # 3.4.2.5 Ensure an nftables table exists. (Automated)
   - id: 5102
@@ -2404,9 +2404,9 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - 'c:iptables -L -> r:Chain INPUT \(policy DROP\)'
-      - 'c:iptables -L -> r:Chain FORWARD \(policy DROP\)'
-      - 'c:iptables -L -> r:Chain OUTPUT \(policy DROP\)'
+      - 'c:iptables -nL -> r:Chain INPUT \(policy DROP\)'
+      - 'c:iptables -nL -> r:Chain FORWARD \(policy DROP\)'
+      - 'c:iptables -nL -> r:Chain OUTPUT \(policy DROP\)'
 
   # 3.4.3.2.5 Ensure iptables rules are saved. (Automated) - Not Implemented
   # 3.4.3.2.6 Ensure iptables is enabled and active. (Automated)
@@ -2476,9 +2476,9 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - 'c:ip6tables -L -> r:Chain INPUT \(policy DROP\)'
-      - 'c:ip6tables -L -> r:Chain FORWARD \(policy DROP\)'
-      - 'c:ip6tables -L -> r:Chain OUTPUT \(policy DROP\)'
+      - 'c:ip6tables -nL -> r:Chain INPUT \(policy DROP\)'
+      - 'c:ip6tables -nL -> r:Chain FORWARD \(policy DROP\)'
+      - 'c:ip6tables -nL -> r:Chain OUTPUT \(policy DROP\)'
 
   # 3.4.3.3.5 Ensure ip6tables rules are saved. (Automated) - Not Implemented
 

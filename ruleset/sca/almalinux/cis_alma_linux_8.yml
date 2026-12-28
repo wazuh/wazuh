@@ -2155,8 +2155,8 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - "not c:iptables -L -> r:^Chain|^Accept|^Reject|^target"
-      - "not c:ip6tables -L -> r:^Chain|^Accept|^Reject|^target"
+      - "not c:iptables -nL -> r:^Chain|^Accept|^Reject|^target"
+      - "not c:ip6tables -nL -> r:^Chain|^Accept|^Reject|^target"
 
   # 3.4.2.5 Ensure an nftables table exists. (Automated)
   - id: 32098
@@ -2375,9 +2375,9 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - "c:iptables -L -> r:INPUT && r:policy DROP"
-      - "c:iptables -L -> r:FORWARD && r:policy DROP"
-      - "c:iptables -L -> r:OUTPUT && r:policy DROP"
+      - "c:iptables -nL -> r:INPUT && r:policy DROP"
+      - "c:iptables -nL -> r:FORWARD && r:policy DROP"
+      - "c:iptables -nL -> r:OUTPUT && r:policy DROP"
 
   # 3.4.3.2.5 Ensure iptables rules are saved. (Automated) - Not Impemented
 
@@ -2445,9 +2445,9 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - "c:ip6tables -L -> r:INPUT && r:policy DROP"
-      - "c:ip6tables -L -> r:FORWARD && r:policy DROP"
-      - "c:ip6tables -L -> r:OUTPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:INPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:FORWARD && r:policy DROP"
+      - "c:ip6tables -nL -> r:OUTPUT && r:policy DROP"
 
   # 3.4.3.3.5 Ensure ip6tables rules are saved. (Automated) - Not Implemented
 

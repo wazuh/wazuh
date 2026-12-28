@@ -1879,9 +1879,9 @@ checks:
       - pci_dss_v3.2.1: ["1.4"]
     condition: all
     rules:
-      - "c:ip6tables -L -> r:^Chain INPUT && r:policy DROP"
-      - "c:ip6tables -L -> r:^Chain FORWARD && r:policy DROP"
-      - "c:ip6tables -L -> r:^Chain OUTPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain INPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain FORWARD && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain OUTPUT && r:policy DROP"
 
   # 3.5.1.2 Ensure IPv6 loopback traffic is configured. (Scored)
   - id: 36102
@@ -1918,9 +1918,9 @@ checks:
       - pci_dss_v3.2.1: ["1.4"]
     condition: all
     rules:
-      - 'c:iptables -L -> r:Chain INPUT \(policy && r:DROP\)|REJECT\)'
-      - 'c:iptables -L -> r:Chain FORWARD \(policy && r:DROP\)|REJECT\)'
-      - 'c:iptables -L -> r:Chain OUTPUT \(policy && r:DROP\)|REJECT\)'
+      - 'c:iptables -nL -> r:Chain INPUT \(policy && r:DROP\)|REJECT\)'
+      - 'c:iptables -nL -> r:Chain FORWARD \(policy && r:DROP\)|REJECT\)'
+      - 'c:iptables -nL -> r:Chain OUTPUT \(policy && r:DROP\)|REJECT\)'
 
   # 3.5.2.2 Ensure loopback traffic is configured. (Scored)
   - id: 36104
