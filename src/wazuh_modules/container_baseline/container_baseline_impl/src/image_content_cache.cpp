@@ -71,12 +71,19 @@ void AppendDirectory(std::string& out, const std::string& rootfs, const std::str
 // An empty WAL holds nothing the database lacks, and readers create it, or
 // copy it up, separately in each container. So missing and empty read the
 // same, and a non-empty one contributes no inode or ctime: replicas of one image must
-// keep agreeing on their fingerprint.
+// keep agreeing on their fingerprint. One the scanner refuses, such as a pipe,
+// makes it refuse the database, so it reads as neither.
 void AppendWal(std::string& out, const std::string& rootfs, const std::string& path)
 {
     const auto found = FindContainerPath(rootfs, path);
 
-    if (found.state != FileState::Ok || found.st.st_size == 0)
+    if (found.state != FileState::Absent && (found.state != FileState::Ok || !S_ISREG(found.st.st_mode)))
+    {
+        out += "!;";
+        return;
+    }
+
+    if (found.state == FileState::Absent || found.st.st_size == 0)
     {
         out += "-;";
         return;

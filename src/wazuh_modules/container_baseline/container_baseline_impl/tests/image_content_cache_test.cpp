@@ -286,6 +286,20 @@ TEST(FingerprintImageSources, AnEmptyWalReadsAsNoWal)
     EXPECT_EQ(before, root.fingerprint());
 }
 
+TEST(FingerprintImageSources, AWalThatIsNotAFileIsNotAnEmptyOne)
+{
+    TempRootfs root;
+    root.write(kRpmDb, "db");
+    const auto before = root.fingerprint();
+
+    ASSERT_EQ(0, ::mkfifo(root.at(kRpmWal).c_str(), 0600));
+    EXPECT_NE(before, root.fingerprint());
+
+    ASSERT_EQ(0, ::unlink(root.at(kRpmWal).c_str()));
+    ASSERT_EQ(0, ::symlink("rpmdb.sqlite-wal", root.at(kRpmWal).c_str()));
+    EXPECT_NE(before, root.fingerprint());
+}
+
 TEST(FingerprintImageSources, CommittedRowsInTheWalChangeIt)
 {
     TempRootfs root;
