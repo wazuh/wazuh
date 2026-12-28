@@ -372,7 +372,7 @@ def test_compress_files_ko(mock_path_exists, mock_path_dirname, mock_mkdir_with_
         assert logs['warning']['some/path'] == [f'File too large to be synced: '
                                                 f'{os.path.join(common.WAZUH_PATH, "some/path")}']
 
-        mock_get_cluster_items.return_value = {'intervals': {'communication': {'max_zip_size': 15, 'compress_level': 0}}
+        mock_get_cluster_items.return_value = {'intervals': {'communication': {'max_zip_size': 40, 'compress_level': 0}}
                                                }
         with patch('zlib.compress', side_effect=zlib.error):
             with pytest.raises(WazuhError, match=r'.* 3001 .*'):
@@ -488,6 +488,38 @@ def test_decompress_files_aggregate_limit(get_cluster_items_mock, tmp_path):
 
     # On rejection, decompress_files must remove the partial decompressed output.
     assert not os.path.exists(zip_path + 'dir')
+
+
+@pytest.mark.parametrize('sizes, limit, zip_limit, expected_rounds', [
+    # The files fit in the archive compressed, but not decompressed.
+    ((1000, 1000), 1500, None, [['a'], ['b']]),
+    # They fit decompressed only without counting files_metadata.json.
+    ((1000, 1000), 2000, None, [['a'], ['b']]),
+    ((1000, 1000), 2100, None, [['a', 'b']]),
+    # A lower limit for the archive does not lower the decompressed one.
+    ((1000, 1000), 2100, 1000, [['a', 'b']]),
+    # A file that never fits along with files_metadata.json does not hold back the others.
+    ((1000, 10), 1000, None, [['b']]),
+])
+@patch('wazuh.core.cluster.cluster.get_cluster_items')
+def test_compress_files_decompressed_limit(get_cluster_items_mock, sizes, limit, zip_limit, expected_rounds, tmp_path):
+    """Every archive must be accepted by decompress_files, leaving what does not fit for the next one."""
+    get_cluster_items_mock.return_value = {'intervals': {'communication': {'max_zip_size': limit, 'compress_level': 1}}}
+    os.makedirs(tmp_path / 'etc' / 'shared' / 'g')
+    pending = {}
+    for name, size in zip('ab', sizes):
+        pending[f'etc/shared/g/{name}'] = {}
+        (tmp_path / 'etc' / 'shared' / 'g' / name).write_bytes(b'A' * size)
+
+    with patch('wazuh.core.common.WAZUH_PATH', new=str(tmp_path)):
+        for expected in expected_rounds:
+            zip_path, _ = cluster.compress_files('worker1', list(pending), {'missing': dict(pending), 'shared': {}},
+                                                 zip_limit)
+            ko_files, zip_dir = cluster.decompress_files(zip_path)
+            assert list(ko_files['missing']) == [f'etc/shared/g/{name}' for name in expected]
+            assert sorted(os.listdir(os.path.join(zip_dir, 'etc', 'shared', 'g'))) == expected
+            for file in ko_files['missing']:
+                pending.pop(file)
 
 
 @pytest.mark.asyncio

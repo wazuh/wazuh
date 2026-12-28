@@ -405,11 +405,19 @@ def compress_files(name, list_path, cluster_control_json=None, max_zip_size=None
         Dict containing warning and debug messages emitted in the process.
     """
     zip_size = 0
+    decompressed_size = 0
     exceeded_size = False
     result_logs = {'warning': defaultdict(list), 'debug': defaultdict(list)}
     compress_level = get_cluster_items()['intervals']['communication']['compress_level']
+    # The receiver applies this limit to the decompressed size of the whole archive, files_metadata.json included.
+    max_decompressed_size = get_cluster_items()['intervals']['communication']['max_zip_size']
     if max_zip_size is None:
-        max_zip_size = get_cluster_items()['intervals']['communication']['max_zip_size']
+        max_zip_size = max_decompressed_size
+    if list_path:
+        try:
+            max_decompressed_size -= len(json.dumps(cluster_control_json))
+        except Exception as e:
+            raise WazuhError(3001, str(e))
     zip_file_path = path.join(common.WAZUH_PATH, 'queue', 'cluster', name,
                               f'{name}-{get_utc_now().timestamp()}-{uuid4().hex}.zip')
 
@@ -425,7 +433,8 @@ def compress_files(name, list_path, cluster_control_json=None, max_zip_size=None
             try:
                 with open(path.join(common.WAZUH_PATH, file), 'rb') as rf:
                     new_file = rf.read()
-                    if len(new_file) > max_zip_size:
+                    file_size = len(new_file)
+                    if file_size > min(max_zip_size, max_decompressed_size):
                         result_logs['warning'][file].append(f'File too large to be synced: '
                                                             f'{path.join(common.WAZUH_PATH, file)}')
                         update_cluster_control(file, cluster_control_json)
@@ -434,9 +443,11 @@ def compress_files(name, list_path, cluster_control_json=None, max_zip_size=None
                     new_file = f'{file}{PATH_SEP}'.encode() + zlib.compress(new_file, level=compress_level) + \
                                FILE_SEP.encode()
 
-                if (len(new_file) + zip_size) <= max_zip_size:
-                    # Append the new compressed file to previous ones only if total size is under max allowed.
+                if (len(new_file) + zip_size) <= max_zip_size and \
+                        (file_size + decompressed_size) <= max_decompressed_size:
+                    # Append the new compressed file to previous ones only if both total sizes are under max allowed.
                     zip_size += len(new_file)
+                    decompressed_size += file_size
                     wf.write(new_file)
                 else:
                     # Otherwise, remove it from cluster_control_json.
