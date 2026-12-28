@@ -1,0 +1,62 @@
+run-name: Build Wazuh agent Linux legacy - ${{ github.event_name == 'pull_request' && github.event.pull_request.head.ref || github.ref_name }}
+name: 5.X - Build Wazuh agent Linux legacy (RPM)
+
+# Agent for the systems whose glibc is older than the one the regular package needs (RHEL, CentOS and Oracle Linux 5,
+# and SLES 11). It is built against musl in an Alpine container, and shares nothing with the builds of the supported
+# systems.
+on:
+  pull_request:
+    types: [synchronize, opened, reopened, ready_for_review]
+    paths:
+      - "packages/legacy-linux/**"
+      - ".github/workflows/5_builderpackage_agent-linux-legacy.yml"
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: "Package revision"
+        type: string
+        default: "0"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  build:
+    name: Build and check the RPM package
+    if: github.event_name == 'workflow_dispatch' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build the package
+        id: build
+        env:
+          REVISION: ${{ inputs.revision || '0' }}
+        run: |
+          docker run --rm -e REVISION -v "${PWD}:/wazuh" alpine:3.22 \
+            sh -c "apk add --quiet bash && /wazuh/packages/legacy-linux/build.sh"
+          package="$(ls packages/legacy-linux/work/RPMS/wazuh-agent-*.rpm)"
+          echo "path=${package}" >> "${GITHUB_OUTPUT}"
+          echo "name=$(basename "${package}")" >> "${GITHUB_OUTPUT}"
+
+      # The container has the glibc and the rpm of the target, but not its kernel
+      - name: Install and start the package on CentOS 5
+        run: |
+          docker run --rm -i -v "${PWD}/${{ steps.build.outputs.path }}:/agent.rpm:ro" centos:5.11 bash -s < packages/legacy-linux/smoke-test.sh
+
+      - name: Upload the package
+        uses: ./.github/actions/upload_s3_artifact
+        with:
+          name: ${{ steps.build.outputs.name }}
+          path: ${{ steps.build.outputs.path }}
+          if_no_files_found: error
+          bucket: ${{ secrets.CI_INTERNAL_S3_BUCKET }}
+          aws_role: ${{ secrets.CI_OIDC_ROLE_ARN }}
+          aws_region: ${{ secrets.CI_AWS_REGION }}
