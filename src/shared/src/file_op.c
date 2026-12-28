@@ -6124,6 +6124,8 @@ int is_ascii_utf8(const char * file, unsigned int max_lines_ascii, unsigned int 
     unsigned char b[4] = {0};
     size_t nbytes = 0;
 
+    // Each step checks the character at the start of b and seeks back to the byte after it. The last reads of a
+    // file return fewer than 4 bytes, so the distance comes from nbytes.
     while (nbytes = fread(b, sizeof(char), 4, fp), nbytes) {
 
         if (chars_read_utf8 >= max_chars_utf8) {
@@ -6134,7 +6136,7 @@ int is_ascii_utf8(const char * file, unsigned int max_lines_ascii, unsigned int 
 
         /* Check for UTF-8 BOM */
         if (b[0] == 0xEF && b[1] == 0xBB && b[2] == 0xBF) {
-            if (fseek(fp, -1, SEEK_CUR) != 0) {
+            if (fseek(fp, 3L - (long)nbytes, SEEK_CUR) != 0) {
                 merror(FSEEK_ERROR, file, errno, strerror(errno));
             }
             goto next;
@@ -6151,7 +6153,7 @@ int is_ascii_utf8(const char * file, unsigned int max_lines_ascii, unsigned int 
         /* Two bytes UTF-8 */
         if (b[0] >= 0xC2 && b[0] <= 0xDF) {
             if (b[1] >= 0x80 && b[1] <= 0xBF) {
-                if (fseek(fp, -2, SEEK_CUR) != 0) {
+                if (fseek(fp, 2L - (long)nbytes, SEEK_CUR) != 0) {
                     merror(FSEEK_ERROR, file, errno, strerror(errno));
                 }
                 goto next;
@@ -6162,7 +6164,7 @@ int is_ascii_utf8(const char * file, unsigned int max_lines_ascii, unsigned int 
         if ( b[0] == 0xE0 ) {
             if ( b[1] >= 0xA0 && b[1] <= 0xBF) {
                 if ( b[2] >= 0x80 && b[2] <= 0xBF ) {
-                    if (fseek(fp, -1, SEEK_CUR) != 0 ) {
+                    if (fseek(fp, 3L - (long)nbytes, SEEK_CUR) != 0 ) {
                         merror(FSEEK_ERROR, file, errno, strerror(errno));
                     }
                     goto next;
@@ -6174,7 +6176,7 @@ int is_ascii_utf8(const char * file, unsigned int max_lines_ascii, unsigned int 
         if ((b[0] >= 0xE1 && b[0] <= 0xEC) || b[0] == 0xEE || b[0] == 0xEF) {
             if (b[1] >= 0x80 && b[1] <= 0xBF) {
                 if (b[2] >= 0x80 && b[2] <= 0xBF) {
-                    if (fseek(fp, -1, SEEK_CUR) != 0 ) {
+                    if (fseek(fp, 3L - (long)nbytes, SEEK_CUR) != 0 ) {
                         merror(FSEEK_ERROR, file, errno, strerror(errno));
                     }
                     goto next;
@@ -6186,7 +6188,7 @@ int is_ascii_utf8(const char * file, unsigned int max_lines_ascii, unsigned int 
         if (b[0] == 0xED) {
             if ( b[1] >= 0x80 && b[1] <= 0x9F) {
                 if ( b[2] >= 0x80 && b[2] <= 0xBF) {
-                    if (fseek(fp, -1, SEEK_CUR) != 0 ) {
+                    if (fseek(fp, 3L - (long)nbytes, SEEK_CUR) != 0 ) {
                         merror(FSEEK_ERROR, file, errno, strerror(errno));
                     }
                     goto next;
