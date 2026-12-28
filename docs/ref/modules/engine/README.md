@@ -2273,9 +2273,16 @@ because a path goes through only one of the groups. A conjunction can also be wr
 `Expression nesting depth exceeds the limit (256)`. The limit is a compile-time constant, not a setting.
 
 An asset that was stored before the limit existed is not rejected again when it is read: if it is over the limit,
-the routes and tester sessions of its namespace are listed as `DISABLED` once the engine starts, and nothing in the
-log names them. Reloading one of them (`/_internal/router/route/reload`, `/_internal/tester/session/reload`) returns
-the build error with the asset and the expression.
+the routes and tester sessions of its namespace are listed as `DISABLED` once the engine starts.
+
+- In a space that the [content synchronization](#synchronization-process) manages, such as `custom`, the log names
+  the asset and the reason. The synchronization finds that the route is not enabled and retries periodically (every
+  30 seconds by default; see [Synchronization](configuration.md#synchronization)). Each attempt to build the
+  over-limit policy logs `[CM::Sync] Failed to sync namespace in route for space '<space>': …` at `ERROR`, ending
+  with the build error. None of the content of that space processes events until the asset is corrected in the
+  indexer; the next cycle that downloads the space then enables its route, with no reload.
+- In any other namespace nothing in the log names them. Reloading one of them (`/_internal/router/route/reload`,
+  `/_internal/tester/session/reload`) returns the build error with the asset and the expression.
 
 Examples of conditional expressions:
 ```yaml
