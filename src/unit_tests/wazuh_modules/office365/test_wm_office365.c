@@ -1268,6 +1268,7 @@ void test_wm_office365_get_access_token_with_auth_secret(void **state) {
     data->response = NULL;
     char *access_token = NULL;
     char *error_msg = NULL;
+    time_t expiration = 1;
 
     os_calloc(1, sizeof(wm_office365_auth), data->office365_config->auth);
     os_strdup("test_tenant_id", data->office365_config->auth->tenant_id);
@@ -1290,7 +1291,8 @@ void test_wm_office365_get_access_token_with_auth_secret(void **state) {
     expect_string(__wrap__mtdebug1, tag, "wazuh-modulesd:office365");
     expect_string(__wrap__mtdebug1, formatted_msg, "Unknown error while getting access token.");
 
-    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg);
+    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg, &expiration);
+    assert_int_equal(expiration, 0);
 
     assert_null(access_token);
     assert_null(error_msg);
@@ -1302,6 +1304,7 @@ void test_wm_office365_get_access_token_with_auth_secret_path(void **state) {
     data->response = NULL;
     char *access_token = NULL;
     char *error_msg = NULL;
+    time_t expiration = 1;
 
     const char *filename = "test_client_secret_path";
     FILE *outfile;
@@ -1329,7 +1332,8 @@ void test_wm_office365_get_access_token_with_auth_secret_path(void **state) {
     expect_string(__wrap__mtdebug1, formatted_msg, "Unknown error while getting access token.");
 
     test_mode = 0;
-    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg);
+    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg, &expiration);
+    assert_int_equal(expiration, 0);
     test_mode = 1;
 
     fclose(outfile);
@@ -1343,6 +1347,7 @@ void test_wm_office365_get_access_token_with_auth_secret_response_400(void **sta
     char *access_token = NULL;
     size_t max_size = OS_SIZE_8192;
     char *error_msg = NULL;
+    time_t expiration = 1;
 
     os_calloc(1, sizeof(wm_office365_auth), data->office365_config->auth);
     os_strdup("test_tenant_id", data->office365_config->auth->tenant_id);
@@ -1372,7 +1377,8 @@ void test_wm_office365_get_access_token_with_auth_secret_response_400(void **sta
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg);
+    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg, &expiration);
+    assert_int_equal(expiration, 0);
 
     assert_null(access_token);
     assert_string_equal(error_msg, data->response->body);
@@ -1388,6 +1394,7 @@ void test_wm_office365_get_access_token_with_auth_secret_response_null(void **st
     char *access_token = NULL;
     size_t max_size = OS_SIZE_8192;
     char *error_msg = NULL;
+    time_t expiration = 1;
 
     os_calloc(1, sizeof(wm_office365_auth), data->office365_config->auth);
     os_strdup("test_tenant_id", data->office365_config->auth->tenant_id);
@@ -1415,7 +1422,8 @@ void test_wm_office365_get_access_token_with_auth_secret_response_null(void **st
     expect_string(__wrap__mtdebug1, tag, "wazuh-modulesd:office365");
     expect_string(__wrap__mtdebug1, formatted_msg, "Unknown error while getting access token.");
 
-    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg);
+    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg, &expiration);
+    assert_int_equal(expiration, 0);
 
     assert_null(access_token);
     assert_null(error_msg);
@@ -1430,6 +1438,7 @@ void test_wm_office365_get_access_token_with_auth_secret_response_max_size_reach
     char *access_token = NULL;
     size_t max_size = OS_SIZE_8192;
     char *error_msg = NULL;
+    time_t expiration = 1;
 
     os_calloc(1, sizeof(wm_office365_auth), data->office365_config->auth);
     os_strdup("test_tenant_id", data->office365_config->auth->tenant_id);
@@ -1460,7 +1469,8 @@ void test_wm_office365_get_access_token_with_auth_secret_response_max_size_reach
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg);
+    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg, &expiration);
+    assert_int_equal(expiration, 0);
 
     assert_null(access_token);
     assert_null(error_msg);
@@ -1475,6 +1485,7 @@ void test_wm_office365_get_access_token_with_auth_secret_error_json_response(voi
     char *access_token = NULL;
     size_t max_size = OS_SIZE_8192;
     char *error_msg = NULL;
+    time_t expiration = 1;
 
     os_calloc(1, sizeof(wm_office365_auth), data->office365_config->auth);
     os_strdup("test_tenant_id", data->office365_config->auth->tenant_id);
@@ -1504,7 +1515,8 @@ void test_wm_office365_get_access_token_with_auth_secret_error_json_response(voi
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg);
+    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg, &expiration);
+    assert_int_equal(expiration, 0);
 
     assert_null(access_token);
     assert_null(error_msg);
@@ -1519,6 +1531,7 @@ void test_wm_office365_get_access_token_with_auth_secret_response_200(void **sta
     char *access_token = NULL;
     size_t max_size = OS_SIZE_8192;
     char *error_msg = NULL;
+    time_t expiration = 1;
 
     os_calloc(1, sizeof(wm_office365_auth), data->office365_config->auth);
     os_strdup("test_tenant_id", data->office365_config->auth->tenant_id);
@@ -1546,7 +1559,8 @@ void test_wm_office365_get_access_token_with_auth_secret_response_200(void **sta
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg);
+    access_token = wm_office365_get_access_token(data->office365_config->auth, max_size, &error_msg, &expiration);
+    assert_int_equal(expiration, 0);
 
     assert_string_equal(access_token, "wazuh");
     assert_null(error_msg);
@@ -1602,7 +1616,7 @@ void test_wm_office365_manage_subscription_start_response_null(void **state) {
     expect_string(__wrap__mtdebug1, tag, "wazuh-modulesd:office365");
     expect_string(__wrap__mtdebug1, formatted_msg, "Unknown error while managing subscription.");
 
-    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg);
+    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg, NULL);
 
     assert_int_equal(value, OS_INVALID);
     assert_null(error_msg);
@@ -1657,7 +1671,7 @@ void test_wm_office365_manage_subscription_start_code_200(void **state) {
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg);
+    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg, NULL);
 
     assert_int_equal(value, OS_SUCCESS);
     assert_null(error_msg);
@@ -1714,7 +1728,7 @@ void test_wm_office365_manage_subscription_stop_error_json_response(void **state
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg);
+    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg, NULL);
 
     assert_int_equal(value, OS_INVALID);
     assert_null(error_msg);
@@ -1772,7 +1786,7 @@ void test_wm_office365_manage_subscription_stop_error_max_size_reached(void **st
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg);
+    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg, NULL);
 
     assert_int_equal(value, OS_INVALID);
     assert_null(error_msg);
@@ -1827,7 +1841,7 @@ void test_wm_office365_manage_subscription_stop_code_400_error_AF20024(void **st
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg);
+    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg, NULL);
 
     assert_int_equal(value, OS_SUCCESS);
     assert_null(error_msg);
@@ -1884,7 +1898,7 @@ void test_wm_office365_manage_subscription_stop_code_400_error_different_AF20024
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg);
+    value = wm_office365_manage_subscription(data->office365_config->subscription, management_fqdn, client_id, token, start, max_size, &error_msg, NULL);
 
     assert_int_equal(value, OS_INVALID);
     assert_string_equal(error_msg, data->response->body);
@@ -1959,7 +1973,7 @@ void test_wm_office365_get_content_blobs_response_null(void **state) {
     expect_string(__wrap__mtdebug1, tag, "wazuh-modulesd:office365");
     expect_string(__wrap__mtdebug1, formatted_msg, "Unknown error while getting content blobs.");
 
-    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg);
+    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg, NULL);
     assert_null(blob);
     assert_null(error_msg);
     cJSON_Delete(blob);
@@ -2003,7 +2017,7 @@ void test_wm_office365_get_content_blobs_response_max_size_reached(void **state)
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg);
+    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg, NULL);
     assert_null(blob);
     assert_null(error_msg);
     assert_int_equal(buffer_size_reached, 1);
@@ -2051,7 +2065,7 @@ void test_wm_office365_get_content_blobs_error_json_response(void **state) {
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg);
+    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg, NULL);
     assert_null(blob);
     assert_null(error_msg);
     cJSON_Delete(blob);
@@ -2098,7 +2112,7 @@ void test_wm_office365_get_content_blobs_bad_response(void **state) {
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg);
+    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg, NULL);
     assert_null(blob);
     assert_string_equal(error_msg, data->response->body);
     cJSON_Delete(blob);
@@ -2144,7 +2158,7 @@ void test_wm_office365_get_content_blobs_400_code_AF20055(void **state) {
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg);
+    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg, NULL);
     assert_non_null(blob);
     assert_null(error_msg);
     cJSON_Delete(blob);
@@ -2191,7 +2205,7 @@ void test_wm_office365_get_content_blobs_next_page_with_multi_line_header(void *
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg);
+    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg, NULL);
     assert_non_null(blob);
     assert_null(error_msg);
     assert_non_null(next_page_value);
@@ -2241,7 +2255,7 @@ void test_wm_office365_get_content_blobs_no_next_page_header(void **state) {
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg);
+    cJSON *blob = wm_office365_get_content_blobs(url, token, next_page, max_size, &buffer_size_reached, &error_msg, NULL);
     assert_non_null(blob);
     assert_null(error_msg);
     assert_null(next_page_value);
@@ -2419,7 +2433,7 @@ void test_wm_office365_get_logs_from_blob_response_null(void **state) {
     expect_string(__wrap__mtdebug1, tag, "wazuh-modulesd:office365");
     expect_string(__wrap__mtdebug1, formatted_msg, "Unknown error while getting logs from blob.");
 
-    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg);
+    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg, NULL);
 
     assert_null(logs_array);
     assert_null(error_msg);
@@ -2464,7 +2478,7 @@ void test_wm_office365_get_logs_from_blob_response_max_size_reached(void **state
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg);
+    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg, NULL);
 
     assert_null(logs_array);
     assert_null(error_msg);
@@ -2513,7 +2527,7 @@ void test_wm_office365_get_logs_from_blob_response_parsing_error(void **state) {
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg);
+    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg, NULL);
 
     assert_null(logs_array);
     assert_null(error_msg);
@@ -2562,7 +2576,7 @@ void test_wm_office365_get_logs_from_blob_response_code_400(void **state) {
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg);
+    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg, NULL);
 
     assert_null(logs_array);
     assert_string_equal(error_msg, data->response->body);
@@ -2612,7 +2626,7 @@ void test_wm_office365_get_logs_from_blob_response_no_array(void **state) {
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg);
+    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg, NULL);
 
     assert_null(logs_array);
     assert_string_equal(error_msg, data->response->body);
@@ -2660,7 +2674,7 @@ void test_wm_office365_get_logs_from_blob_ok(void **state) {
 
     expect_value(__wrap_wurl_free_response, response, data->response);
 
-    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg);
+    logs_array = wm_office365_get_logs_from_blob(url, token, max_size, &buffer_size_reached, &error_msg, NULL);
 
     assert_non_null(logs_array);
     assert_null(error_msg);
@@ -3152,6 +3166,728 @@ void test_wm_office365_execute_scan_next_page_out_of_host(void **state) {
     os_free(get_content_blobs_response);
 }
 
+// cmocka keeps the pointers of expect_string: pass only literals to these helpers
+#define O365_TEST_TIME "2021-05-07 12:24:56"
+#define O365_DEBUG_TOKEN_URL "Office 365 API access token URL: 'https://" WM_OFFICE365_DEFAULT_API_LOGIN_FQDN "/test_tenant_id/oauth2/v2.0/token'"
+#define O365_DEBUG_TOKEN_RENEWED "Access token renewed for tenant 'test_tenant_id'."
+#define O365_DEBUG_START_URL(subscription) "Office 365 API subscription URL: 'https://" WM_OFFICE365_DEFAULT_API_MANAGEMENT_FQDN \
+    "/api/v1.0/test_client_id/activity/feed/subscriptions/start?contentType=" subscription "'"
+#define O365_DEBUG_CONTENT_URL(subscription, start, end) "Office 365 API content blobs URL: 'https://" WM_OFFICE365_DEFAULT_API_MANAGEMENT_FQDN \
+    "/api/v1.0/test_client_id/activity/feed/subscriptions/content?contentType=" subscription "&startTime=" start "&endTime=" end "'"
+#define O365_DEBUG_CONTENT_URI(n) "Office 365 API content URI: 'https://manage.office.com/contentUri" n "'"
+#define O365_DEBUG_BOOKMARK(end, subscription) "Bookmark updated to '" end "' for tenant 'test_tenant_id' and subscription '" subscription \
+    "', waiting '10' seconds to run next scan."
+#define O365_EVENT(id, subscription) "{\"integration\":\"office365\",\"office365\":{\"Id\":\"" id "\",\"Subscription\":\"" subscription "\"}}"
+#define O365_TOKEN_ERROR "{\"error\":\"invalid_client\"}"
+#define O365_DEBUG_TOKEN_ERROR "Error while getting access token: '" O365_TOKEN_ERROR "'"
+
+static time_t o365_clock_step;
+
+// Sending the event takes o365_clock_step seconds, so the token can expire in the middle of a window
+static int o365_send_and_advance_clock(const LargestIntegralType value, const LargestIntegralType check_value_data) {
+    current_time += o365_clock_step;
+    return !strcmp((const char *)(uintptr_t)value, (const char *)(uintptr_t)check_value_data);
+}
+
+static int o365_check_bookmark(const LargestIntegralType value, const LargestIntegralType check_value_data) {
+    return ((const wm_office365_state *)(uintptr_t)value)->last_log_time == (time_t)check_value_data;
+}
+
+static void o365_setup_auth(wm_office365 *config) {
+    os_calloc(1, sizeof(wm_office365_auth), config->auth);
+    os_strdup("test_tenant_id", config->auth->tenant_id);
+    os_strdup("test_client_id", config->auth->client_id);
+    os_strdup("test_client_secret", config->auth->client_secret);
+    os_strdup(WM_OFFICE365_DEFAULT_API_LOGIN_FQDN, config->auth->login_fqdn);
+    os_strdup(WM_OFFICE365_DEFAULT_API_MANAGEMENT_FQDN, config->auth->management_fqdn);
+    config->interval = 10;
+}
+
+static void o365_add_subscription(wm_office365 *config, const char *name) {
+    wm_office365_subscription **last = &config->subscription;
+
+    while (*last) {
+        last = &(*last)->next;
+    }
+    os_calloc(1, sizeof(wm_office365_subscription), *last);
+    os_strdup(name, (*last)->subscription_name);
+}
+
+static curl_response *o365_response(long status_code, const char *body) {
+    curl_response *resp = NULL;
+    os_calloc(1, sizeof(curl_response), resp);
+    resp->status_code = status_code;
+    os_strdup(body, resp->body);
+    os_strdup("test", resp->header);
+    return resp;
+}
+
+static void o365_response_free(curl_response *resp) {
+    os_free(resp->body);
+    os_free(resp->header);
+    os_free(resp);
+}
+
+static void expect_o365_debug(const char *msg) {
+    expect_string(__wrap__mtdebug1, tag, "wazuh-modulesd:office365");
+    expect_string(__wrap__mtdebug1, formatted_msg, msg);
+}
+
+// A request with the token, or the token request itself when auth_header is NULL
+static void expect_o365_request(const char *auth_header, curl_response *resp) {
+    expect_any(__wrap_wurl_http_request, method);
+    if (auth_header) {
+        expect_string(__wrap_wurl_http_request, header, "Content-Type: application/json");
+        expect_string(__wrap_wurl_http_request, header, auth_header);
+    } else {
+        expect_string(__wrap_wurl_http_request, header, "Content-Type: application/x-www-form-urlencoded");
+    }
+    expect_any(__wrap_wurl_http_request, url);
+    expect_any(__wrap_wurl_http_request, payload);
+    expect_any(__wrap_wurl_http_request, max_size);
+    expect_value(__wrap_wurl_http_request, timeout, WM_OFFICE365_DEFAULT_CURL_REQUEST_TIMEOUT);
+    expect_any(__wrap_wurl_http_request, ssl_verify);
+    will_return(__wrap_wurl_http_request, resp);
+    expect_value(__wrap_wurl_free_response, response, resp);
+}
+
+static void expect_o365_token(curl_response *resp) {
+    expect_o365_debug(O365_DEBUG_TOKEN_URL);
+    expect_o365_request(NULL, resp);
+}
+
+static void expect_o365_token_renewal(curl_response *resp) {
+    expect_o365_token(resp);
+    expect_o365_debug(O365_DEBUG_TOKEN_RENEWED);
+}
+
+static void expect_o365_token_error(curl_response *resp) {
+    expect_o365_token(resp);
+    expect_o365_debug(O365_DEBUG_TOKEN_ERROR);
+}
+
+static void expect_o365_state_read(const char *state_tag, wm_office365_state *tenant_state) {
+    expect_string(__wrap_wm_state_io, tag, state_tag);
+    expect_value(__wrap_wm_state_io, op, WM_IO_READ);
+    expect_any(__wrap_wm_state_io, state);
+    expect_any(__wrap_wm_state_io, size);
+    will_return(__wrap_wm_state_io, 0);
+    will_return(__wrap_wm_state_io, (void *)tenant_state);
+}
+
+static void expect_o365_bookmark(const char *state_tag, time_t bookmark, const char *debug_msg) {
+    expect_string(__wrap_wm_state_io, tag, state_tag);
+    expect_value(__wrap_wm_state_io, op, WM_IO_WRITE);
+    expect_check(__wrap_wm_state_io, state, o365_check_bookmark, cast_to_largest_integral_type(bookmark));
+    expect_any(__wrap_wm_state_io, size);
+    will_return(__wrap_wm_state_io, 1);
+    expect_o365_debug(debug_msg);
+}
+
+static void expect_o365_start(const char *auth_header, curl_response *resp, const char *debug_url) {
+    expect_o365_debug(debug_url);
+    expect_o365_request(auth_header, resp);
+}
+
+static void expect_o365_window(const char *start, const char *end) {
+    #ifndef WIN32
+        will_return(__wrap_gmtime_r, 1);
+        will_return(__wrap_gmtime_r, 1);
+    #endif
+    will_return(__wrap_strftime, start);
+    will_return(__wrap_strftime, strlen(start));
+    will_return(__wrap_strftime, end);
+    will_return(__wrap_strftime, strlen(end));
+}
+
+// no_next_page: the response has blobs and no NextPageUri header, which is logged
+static void expect_o365_content(const char *auth_header, curl_response *resp, const char *debug_url, bool no_next_page) {
+    expect_o365_debug(debug_url);
+    expect_o365_request(auth_header, resp);
+    if (no_next_page) {
+        expect_string(__wrap__mdebug1, formatted_msg, "No match regex.");
+    }
+}
+
+static void expect_o365_blob(const char *auth_header, curl_response *resp, const char *debug_uri) {
+    expect_o365_debug(debug_uri);
+    expect_o365_request(auth_header, resp);
+}
+
+static void expect_o365_event(const char *debug_msg, const char *event, bool advance_clock) {
+    expect_string(__wrap__mtdebug2, tag, "wazuh-modulesd:office365");
+    expect_string(__wrap__mtdebug2, formatted_msg, debug_msg);
+    expect_value(__wrap_wm_sendmsg, usec, 1000000);
+    expect_value(__wrap_wm_sendmsg, queue, 0);
+    if (advance_clock) {
+        expect_check(__wrap_wm_sendmsg, message, o365_send_and_advance_clock, cast_ptr_to_largest_integral_type(event));
+    } else {
+        expect_string(__wrap_wm_sendmsg, message, event);
+    }
+    expect_string(__wrap_wm_sendmsg, locmsg, "office365");
+    expect_value(__wrap_wm_sendmsg, loc, LOCALFILE_MQ);
+    will_return(__wrap_wm_sendmsg, 1);
+}
+
+void test_wm_office365_get_access_token_expires_in(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    char *error_msg = NULL;
+    time_t expiration = 0;
+    current_time = 1000;
+
+    o365_setup_auth(data->office365_config);
+    curl_response *token = o365_response(200, "{\"token_type\":\"Bearer\",\"expires_in\":3599,\"access_token\":\"wazuh\"}");
+    expect_o365_token(token);
+
+    char *access_token = wm_office365_get_access_token(data->office365_config->auth, OS_SIZE_8192, &error_msg, &expiration);
+
+    assert_string_equal(access_token, "wazuh");
+    assert_int_equal(expiration, 1000 + 3599);
+    assert_null(error_msg);
+
+    os_free(access_token);
+    o365_response_free(token);
+}
+
+void test_wm_office365_get_access_token_expires_in_not_number(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    char *error_msg = NULL;
+    time_t expiration = 1;
+    current_time = 1000;
+
+    o365_setup_auth(data->office365_config);
+    curl_response *token = o365_response(200, "{\"expires_in\":\"3599\",\"access_token\":\"wazuh\"}");
+    expect_o365_token(token);
+
+    char *access_token = wm_office365_get_access_token(data->office365_config->auth, OS_SIZE_8192, &error_msg, &expiration);
+
+    // The token is used, without renewal
+    assert_string_equal(access_token, "wazuh");
+    assert_int_equal(expiration, 0);
+
+    os_free(access_token);
+    o365_response_free(token);
+}
+
+void test_wm_office365_get_access_token_expires_in_out_of_range(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    const char *bodies[] = {
+        "{\"expires_in\":0,\"access_token\":\"wazuh\"}",
+        "{\"expires_in\":-3599,\"access_token\":\"wazuh\"}",
+        "{\"expires_in\":604801,\"access_token\":\"wazuh\"}",
+        "{\"expires_in\":1e19,\"access_token\":\"wazuh\"}",
+        "{\"expires_in\":1e999,\"access_token\":\"wazuh\"}",
+    };
+    current_time = 1000;
+
+    o365_setup_auth(data->office365_config);
+
+    for (size_t i = 0; i < sizeof(bodies) / sizeof(bodies[0]); i++) {
+        char *error_msg = NULL;
+        time_t expiration = 1;
+        curl_response *token = o365_response(200, bodies[i]);
+        expect_o365_token(token);
+
+        char *access_token = wm_office365_get_access_token(data->office365_config->auth, OS_SIZE_8192, &error_msg, &expiration);
+
+        // Ignored as a missing expires_in: the token is used, without renewal
+        assert_string_equal(access_token, "wazuh");
+        assert_int_equal(expiration, 0);
+
+        os_free(access_token);
+        o365_response_free(token);
+    }
+}
+
+void test_wm_office365_get_access_token_expires_in_max(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    char *error_msg = NULL;
+    time_t expiration = 0;
+    current_time = 1000;
+
+    o365_setup_auth(data->office365_config);
+    curl_response *token = o365_response(200, "{\"expires_in\":604800,\"access_token\":\"wazuh\"}");
+    expect_o365_token(token);
+
+    char *access_token = wm_office365_get_access_token(data->office365_config->auth, OS_SIZE_8192, &error_msg, &expiration);
+
+    assert_string_equal(access_token, "wazuh");
+    assert_int_equal(expiration, 1000 + WEEK_SEC);
+
+    os_free(access_token);
+    o365_response_free(token);
+}
+
+void test_wm_office365_renew_access_token_without_expiration(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    char *access_token = NULL;
+    char *error_msg = NULL;
+    time_t expiration = 0;
+    current_time = 1000;
+
+    o365_setup_auth(data->office365_config);
+    os_strdup("old", access_token);
+
+    assert_int_equal(wm_office365_renew_access_token(data->office365_config->auth, OS_SIZE_8192, &access_token, &expiration, &error_msg), OS_SUCCESS);
+    assert_string_equal(access_token, "old");
+    assert_int_equal(expiration, 0);
+
+    os_free(access_token);
+}
+
+void test_wm_office365_renew_access_token_not_expiring(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    char *access_token = NULL;
+    char *error_msg = NULL;
+    current_time = 1000;
+    time_t expiration = 1000 + WM_OFFICE365_DEFAULT_CURL_REQUEST_TIMEOUT + 1;
+
+    o365_setup_auth(data->office365_config);
+    os_strdup("old", access_token);
+
+    assert_int_equal(wm_office365_renew_access_token(data->office365_config->auth, OS_SIZE_8192, &access_token, &expiration, &error_msg), OS_SUCCESS);
+    assert_string_equal(access_token, "old");
+    assert_int_equal(expiration, 1000 + WM_OFFICE365_DEFAULT_CURL_REQUEST_TIMEOUT + 1);
+
+    os_free(access_token);
+}
+
+void test_wm_office365_renew_access_token_expiring(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    char *access_token = NULL;
+    char *error_msg = NULL;
+    current_time = 1000;
+    time_t expiration = 1000 + WM_OFFICE365_DEFAULT_CURL_REQUEST_TIMEOUT;
+
+    o365_setup_auth(data->office365_config);
+    os_strdup("old", access_token);
+    curl_response *token = o365_response(200, "{\"access_token\":\"new\",\"expires_in\":3599}");
+    expect_o365_token_renewal(token);
+
+    assert_int_equal(wm_office365_renew_access_token(data->office365_config->auth, OS_SIZE_8192, &access_token, &expiration, &error_msg), OS_SUCCESS);
+    assert_string_equal(access_token, "new");
+    assert_int_equal(expiration, 1000 + 3599);
+    assert_null(error_msg);
+
+    os_free(access_token);
+    o365_response_free(token);
+}
+
+void test_wm_office365_renew_access_token_fail(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    char *access_token = NULL;
+    char *error_msg = NULL;
+    current_time = 1000;
+    time_t expiration = 1000 + 10;
+
+    o365_setup_auth(data->office365_config);
+    os_strdup("old", access_token);
+    curl_response *token = o365_response(400, O365_TOKEN_ERROR);
+    expect_o365_token_error(token);
+
+    assert_int_equal(wm_office365_renew_access_token(data->office365_config->auth, OS_SIZE_8192, &access_token, &expiration, &error_msg), OS_INVALID);
+    assert_string_equal(access_token, "old");
+    assert_int_equal(expiration, 1000 + 10);
+    assert_string_equal(error_msg, O365_TOKEN_ERROR);
+
+    os_free(error_msg);
+    os_free(access_token);
+    o365_response_free(token);
+}
+
+#define O365_TEST_CONTENT_URL "https://manage.office.com/api/v1.0/test_client_id/activity/feed/subscriptions/content"
+// The module only looks at the status code; the body is a placeholder
+#define O365_UNAUTHORIZED "{\"error\":\"unauthorized\"}"
+
+void test_wm_office365_manage_subscription_unauthorized(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    char *error_msg = NULL;
+    time_t expiration = 0;
+    current_time = 1000;
+
+    o365_add_subscription(data->office365_config, "Audit.Exchange");
+    curl_response *unauthorized = o365_response(401, O365_UNAUTHORIZED);
+    expect_o365_start("Authorization: Bearer wazuh", unauthorized, O365_DEBUG_START_URL("Audit.Exchange"));
+    expect_o365_debug("Error while managing subscription: '" O365_UNAUTHORIZED "'");
+
+    assert_int_equal(wm_office365_manage_subscription(data->office365_config->subscription, WM_OFFICE365_DEFAULT_API_MANAGEMENT_FQDN,
+        "test_client_id", "wazuh", 1, OS_SIZE_8192, &error_msg, &expiration), OS_INVALID);
+
+    // Marked as expired: the next request renews it
+    assert_int_equal(expiration, 1000);
+    assert_string_equal(error_msg, O365_UNAUTHORIZED);
+
+    os_free(error_msg);
+    o365_response_free(unauthorized);
+}
+
+void test_wm_office365_get_content_blobs_unauthorized(void **state) {
+    char *error_msg = NULL;
+    char *next_page = NULL;
+    bool buffer_size_reached = false;
+    time_t expiration = 0;
+    current_time = 1000;
+
+    curl_response *unauthorized = o365_response(401, O365_UNAUTHORIZED);
+    expect_o365_content("Authorization: Bearer wazuh", unauthorized, "Office 365 API content blobs URL: '" O365_TEST_CONTENT_URL "'", false);
+    expect_o365_debug("Error while getting content blobs: '" O365_UNAUTHORIZED "'");
+
+    assert_null(wm_office365_get_content_blobs(O365_TEST_CONTENT_URL, "wazuh", &next_page, OS_SIZE_8192, &buffer_size_reached, &error_msg, &expiration));
+    assert_int_equal(expiration, 1000);
+    assert_null(next_page);
+
+    os_free(error_msg);
+    o365_response_free(unauthorized);
+}
+
+void test_wm_office365_get_logs_from_blob_unauthorized(void **state) {
+    char *error_msg = NULL;
+    bool buffer_size_reached = false;
+    time_t expiration = 0;
+    current_time = 1000;
+
+    curl_response *unauthorized = o365_response(401, O365_UNAUTHORIZED);
+    curl_response *server_error = o365_response(500, "{\"error\":\"internal\"}");
+
+    expect_o365_blob("Authorization: Bearer wazuh", unauthorized, O365_DEBUG_CONTENT_URI("1"));
+    expect_o365_debug("Error while getting logs from blob: '" O365_UNAUTHORIZED "'");
+
+    assert_null(wm_office365_get_logs_from_blob("https://manage.office.com/contentUri1", "wazuh", OS_SIZE_8192, &buffer_size_reached, &error_msg, &expiration));
+    assert_int_equal(expiration, 1000);
+    os_free(error_msg);
+
+    // Other errors keep the token
+    expiration = 5;
+    expect_o365_blob("Authorization: Bearer wazuh", server_error, O365_DEBUG_CONTENT_URI("1"));
+    expect_o365_debug("Error while getting logs from blob: '{\"error\":\"internal\"}'");
+
+    assert_null(wm_office365_get_logs_from_blob("https://manage.office.com/contentUri1", "wazuh", OS_SIZE_8192, &buffer_size_reached, &error_msg, &expiration));
+    assert_int_equal(expiration, 5);
+    os_free(error_msg);
+
+    o365_response_free(unauthorized);
+    o365_response_free(server_error);
+}
+
+/*
+ * The API rejects a token without expires_in in the middle of an Exchange window.
+ * SharePoint gets a new token instead of the rejected one.
+ */
+void test_wm_office365_execute_scan_unauthorized_renews_token(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    wm_office365_state tenant_state_struc;
+    memset(&tenant_state_struc, 0, sizeof(tenant_state_struc));
+    tenant_state_struc.last_log_time = 160;
+    current_time = 161;
+    wm_max_eps = 1;
+
+    o365_setup_auth(data->office365_config);
+    o365_add_subscription(data->office365_config, "Audit.Exchange");
+    o365_add_subscription(data->office365_config, "Audit.SharePoint");
+
+    curl_response *token_1 = o365_response(200, "{\"access_token\":\"token-1\"}");
+    curl_response *token_2 = o365_response(200, "{\"access_token\":\"token-2\",\"expires_in\":3599}");
+    curl_response *subscription_ok = o365_response(200, "{}");
+    curl_response *content_blobs = o365_response(200, "[{\"contentUri\":\"https://manage.office.com/contentUri1\"},"
+                                                      "{\"contentUri\":\"https://manage.office.com/contentUri2\"}]");
+    curl_response *no_content = o365_response(200, "[]");
+    curl_response *blob_1 = o365_response(200, "[{\"Id\":\"event-1\"}]");
+    curl_response *unauthorized = o365_response(401, O365_UNAUTHORIZED);
+
+    expect_o365_debug("Scanning tenant: 'test_tenant_id'");
+    expect_o365_token(token_1);
+
+    expect_o365_state_read("office365-test_tenant_id-Audit.Exchange", &tenant_state_struc);
+    expect_o365_start("Authorization: Bearer token-1", subscription_ok, O365_DEBUG_START_URL("Audit.Exchange"));
+    expect_o365_window(O365_TEST_TIME, O365_TEST_TIME);
+    expect_o365_content("Authorization: Bearer token-1", content_blobs, O365_DEBUG_CONTENT_URL("Audit.Exchange", O365_TEST_TIME, O365_TEST_TIME), true);
+    expect_o365_blob("Authorization: Bearer token-1", blob_1, O365_DEBUG_CONTENT_URI("1"));
+    expect_o365_event("Sending Office365 log: '" O365_EVENT("event-1", "Audit.Exchange") "'", O365_EVENT("event-1", "Audit.Exchange"), false);
+
+    // The token is rejected: the window fails and is not saved
+    expect_o365_blob("Authorization: Bearer token-1", unauthorized, O365_DEBUG_CONTENT_URI("2"));
+    expect_o365_debug("Error while getting logs from blob: '" O365_UNAUTHORIZED "'");
+
+    // SharePoint renews it before starting
+    expect_o365_state_read("office365-test_tenant_id-Audit.SharePoint", &tenant_state_struc);
+    expect_o365_token_renewal(token_2);
+    expect_o365_start("Authorization: Bearer token-2", subscription_ok, O365_DEBUG_START_URL("Audit.SharePoint"));
+    expect_o365_window(O365_TEST_TIME, O365_TEST_TIME);
+    expect_o365_content("Authorization: Bearer token-2", no_content, O365_DEBUG_CONTENT_URL("Audit.SharePoint", O365_TEST_TIME, O365_TEST_TIME), false);
+    expect_o365_bookmark("office365-test_tenant_id-Audit.SharePoint", 161, O365_DEBUG_BOOKMARK(O365_TEST_TIME, "Audit.SharePoint"));
+
+    wm_office365_execute_scan(data->office365_config, 0);
+
+    wm_office365_fail *exchange_fail = wm_office365_get_fail_by_tenant_and_subscription(data->office365_config->fails, "test_tenant_id", "Audit.Exchange");
+    assert_non_null(exchange_fail);
+    assert_int_equal(exchange_fail->fails, 1);
+    assert_null(wm_office365_get_fail_by_tenant_and_subscription(data->office365_config->fails, "test_tenant_id", "Audit.SharePoint"));
+
+    o365_response_free(token_1);
+    o365_response_free(token_2);
+    o365_response_free(subscription_ok);
+    o365_response_free(content_blobs);
+    o365_response_free(no_content);
+    o365_response_free(blob_1);
+    o365_response_free(unauthorized);
+}
+
+/*
+ * external-devel-requests#7000: the access token expires in the middle of an Exchange window.
+ * A new one is requested before the next blob, the window is saved and SharePoint gets a valid token.
+ */
+void test_wm_office365_execute_scan_token_renewed_mid_window(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    wm_office365_state tenant_state_struc;
+    memset(&tenant_state_struc, 0, sizeof(tenant_state_struc));
+    tenant_state_struc.last_log_time = 160;
+    current_time = 161;
+    wm_max_eps = 1;
+
+    o365_setup_auth(data->office365_config);
+    o365_add_subscription(data->office365_config, "Audit.Exchange");
+    o365_add_subscription(data->office365_config, "Audit.SharePoint");
+
+    // Valid until 161 + 3599 = 3760, renewed from 3760 - WM_OFFICE365_DEFAULT_CURL_REQUEST_TIMEOUT = 3700
+    curl_response *token_1 = o365_response(200, "{\"access_token\":\"token-1\",\"expires_in\":3599}");
+    curl_response *token_2 = o365_response(200, "{\"access_token\":\"token-2\",\"expires_in\":3599}");
+    curl_response *subscription_ok = o365_response(200, "{}");
+    curl_response *content_blobs = o365_response(200, "[{\"contentUri\":\"https://manage.office.com/contentUri1\"},"
+                                                      "{\"contentUri\":\"https://manage.office.com/contentUri2\"}]");
+    curl_response *no_content = o365_response(200, "[]");
+    curl_response *blob_1 = o365_response(200, "[{\"Id\":\"event-1\"}]");
+    curl_response *blob_2 = o365_response(200, "[{\"Id\":\"event-2\"}]");
+
+    expect_o365_debug("Scanning tenant: 'test_tenant_id'");
+    expect_o365_token(token_1);
+
+    expect_o365_state_read("office365-test_tenant_id-Audit.Exchange", &tenant_state_struc);
+    expect_o365_start("Authorization: Bearer token-1", subscription_ok, O365_DEBUG_START_URL("Audit.Exchange"));
+    expect_o365_window(O365_TEST_TIME, O365_TEST_TIME);
+    expect_o365_content("Authorization: Bearer token-1", content_blobs, O365_DEBUG_CONTENT_URL("Audit.Exchange", O365_TEST_TIME, O365_TEST_TIME), true);
+
+    // Sending the first blob takes until 3711, inside the renewal margin
+    o365_clock_step = 3550;
+    expect_o365_blob("Authorization: Bearer token-1", blob_1, O365_DEBUG_CONTENT_URI("1"));
+    expect_o365_event("Sending Office365 log: '" O365_EVENT("event-1", "Audit.Exchange") "'", O365_EVENT("event-1", "Audit.Exchange"), true);
+
+    // A new token before the second blob
+    expect_o365_token_renewal(token_2);
+    expect_o365_blob("Authorization: Bearer token-2", blob_2, O365_DEBUG_CONTENT_URI("2"));
+    expect_o365_event("Sending Office365 log: '" O365_EVENT("event-2", "Audit.Exchange") "'", O365_EVENT("event-2", "Audit.Exchange"), false);
+
+    expect_o365_bookmark("office365-test_tenant_id-Audit.Exchange", 161, O365_DEBUG_BOOKMARK(O365_TEST_TIME, "Audit.Exchange"));
+
+    // SharePoint starts with the renewed token
+    expect_o365_state_read("office365-test_tenant_id-Audit.SharePoint", &tenant_state_struc);
+    expect_o365_start("Authorization: Bearer token-2", subscription_ok, O365_DEBUG_START_URL("Audit.SharePoint"));
+    expect_o365_window(O365_TEST_TIME, O365_TEST_TIME);
+    expect_o365_content("Authorization: Bearer token-2", no_content, O365_DEBUG_CONTENT_URL("Audit.SharePoint", O365_TEST_TIME, O365_TEST_TIME), false);
+    expect_o365_bookmark("office365-test_tenant_id-Audit.SharePoint", 3711, O365_DEBUG_BOOKMARK(O365_TEST_TIME, "Audit.SharePoint"));
+
+    wm_office365_execute_scan(data->office365_config, 0);
+    o365_clock_step = 0;
+
+    assert_null(data->office365_config->fails);
+
+    o365_response_free(token_1);
+    o365_response_free(token_2);
+    o365_response_free(subscription_ok);
+    o365_response_free(content_blobs);
+    o365_response_free(no_content);
+    o365_response_free(blob_1);
+    o365_response_free(blob_2);
+}
+
+/*
+ * Tokens of 30 seconds are inside the renewal margin, so a new one is requested before every request.
+ * The renewal fails before starting Exchange, before listing SharePoint content and before the General blob.
+ */
+void test_wm_office365_execute_scan_token_renewal_fail(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    wm_office365_state tenant_state_struc;
+    memset(&tenant_state_struc, 0, sizeof(tenant_state_struc));
+    tenant_state_struc.last_log_time = 160;
+    current_time = 161;
+    wm_max_eps = 1;
+
+    o365_setup_auth(data->office365_config);
+    o365_add_subscription(data->office365_config, "Audit.Exchange");
+    o365_add_subscription(data->office365_config, "Audit.SharePoint");
+    o365_add_subscription(data->office365_config, "Audit.General");
+
+    curl_response *token_1 = o365_response(200, "{\"access_token\":\"token-1\",\"expires_in\":30}");
+    curl_response *token_2 = o365_response(200, "{\"access_token\":\"token-2\",\"expires_in\":30}");
+    curl_response *token_3 = o365_response(200, "{\"access_token\":\"token-3\",\"expires_in\":30}");
+    curl_response *token_4 = o365_response(200, "{\"access_token\":\"token-4\",\"expires_in\":30}");
+    curl_response *token_error = o365_response(400, O365_TOKEN_ERROR);
+    curl_response *subscription_ok = o365_response(200, "{}");
+    curl_response *content_blobs = o365_response(200, "[{\"contentUri\":\"https://manage.office.com/contentUri1\"}]");
+
+    expect_o365_debug("Scanning tenant: 'test_tenant_id'");
+    expect_o365_token(token_1);
+
+    // Exchange: no token to start the subscription
+    expect_o365_state_read("office365-test_tenant_id-Audit.Exchange", &tenant_state_struc);
+    expect_o365_token_error(token_error);
+
+    // SharePoint: no token to list the content
+    expect_o365_state_read("office365-test_tenant_id-Audit.SharePoint", &tenant_state_struc);
+    expect_o365_token_renewal(token_2);
+    expect_o365_start("Authorization: Bearer token-2", subscription_ok, O365_DEBUG_START_URL("Audit.SharePoint"));
+    expect_o365_window(O365_TEST_TIME, O365_TEST_TIME);
+    expect_o365_token_error(token_error);
+
+    // General: no token to get the blob
+    expect_o365_state_read("office365-test_tenant_id-Audit.General", &tenant_state_struc);
+    expect_o365_token_renewal(token_3);
+    expect_o365_start("Authorization: Bearer token-3", subscription_ok, O365_DEBUG_START_URL("Audit.General"));
+    expect_o365_window(O365_TEST_TIME, O365_TEST_TIME);
+    expect_o365_token_renewal(token_4);
+    expect_o365_content("Authorization: Bearer token-4", content_blobs, O365_DEBUG_CONTENT_URL("Audit.General", O365_TEST_TIME, O365_TEST_TIME), true);
+    expect_o365_token_error(token_error);
+
+    // No bookmark is saved
+    wm_office365_execute_scan(data->office365_config, 0);
+
+    const char *subscriptions[] = { "Audit.Exchange", "Audit.SharePoint", "Audit.General" };
+    for (int i = 0; i < 3; i++) {
+        wm_office365_fail *fail = wm_office365_get_fail_by_tenant_and_subscription(data->office365_config->fails, "test_tenant_id", (char *)subscriptions[i]);
+        assert_non_null(fail);
+        assert_int_equal(fail->fails, 1);
+    }
+
+    o365_response_free(token_1);
+    o365_response_free(token_2);
+    o365_response_free(token_3);
+    o365_response_free(token_4);
+    o365_response_free(token_error);
+    o365_response_free(subscription_ok);
+    o365_response_free(content_blobs);
+}
+
+/*
+ * Exchange stops before following its next page, because a blob fails or exceeds curl_max_size.
+ * SharePoint then gets a list without blobs, which has no next page: it must not follow the Exchange one.
+ */
+static void o365_check_next_page_not_reused(void **state, bool blob_fails) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    wm_office365_state tenant_state_struc;
+    memset(&tenant_state_struc, 0, sizeof(tenant_state_struc));
+    tenant_state_struc.last_log_time = 160;
+    current_time = 161;
+    wm_max_eps = 1;
+
+    o365_setup_auth(data->office365_config);
+    o365_add_subscription(data->office365_config, "Audit.Exchange");
+    o365_add_subscription(data->office365_config, "Audit.SharePoint");
+
+    curl_response *token = o365_response(200, "{\"access_token\":\"wazuh\"}");
+    curl_response *subscription_ok = o365_response(200, "{}");
+    curl_response *exchange_page_1 = o365_response(200, "[{\"contentUri\":\"https://manage.office.com/contentUri1\"}]");
+    os_free(exchange_page_1->header);
+    os_strdup("NextPageUri: https://manage.office.com/api/v1.0/test_client_id/activity/feed/subscriptions/content?contentType=Audit.Exchange&nextPage=2",
+        exchange_page_1->header);
+    curl_response *no_content = o365_response(200, "[]");
+    curl_response *blob_1 = blob_fails ? o365_response(500, "{\"error\":\"internal\"}") : o365_response(200, "[]");
+    blob_1->max_size_reached = !blob_fails;
+
+    expect_o365_debug("Scanning tenant: 'test_tenant_id'");
+    expect_o365_token(token);
+
+    expect_o365_state_read("office365-test_tenant_id-Audit.Exchange", &tenant_state_struc);
+    expect_o365_start("Authorization: Bearer wazuh", subscription_ok, O365_DEBUG_START_URL("Audit.Exchange"));
+    expect_o365_window(O365_TEST_TIME, O365_TEST_TIME);
+    expect_o365_content("Authorization: Bearer wazuh", exchange_page_1, O365_DEBUG_CONTENT_URL("Audit.Exchange", O365_TEST_TIME, O365_TEST_TIME), false);
+    expect_o365_blob("Authorization: Bearer wazuh", blob_1, O365_DEBUG_CONTENT_URI("1"));
+
+    if (blob_fails) {
+        expect_o365_debug("Error while getting logs from blob: '{\"error\":\"internal\"}'");
+    } else {
+        // Not a failure: the bookmark moves on
+        expect_o365_debug("Libcurl error, reached maximum response size.");
+        expect_o365_bookmark("office365-test_tenant_id-Audit.Exchange", 161, O365_DEBUG_BOOKMARK(O365_TEST_TIME, "Audit.Exchange"));
+    }
+
+    // Only the SharePoint list is requested
+    expect_o365_state_read("office365-test_tenant_id-Audit.SharePoint", &tenant_state_struc);
+    expect_o365_start("Authorization: Bearer wazuh", subscription_ok, O365_DEBUG_START_URL("Audit.SharePoint"));
+    expect_o365_window(O365_TEST_TIME, O365_TEST_TIME);
+    expect_o365_content("Authorization: Bearer wazuh", no_content, O365_DEBUG_CONTENT_URL("Audit.SharePoint", O365_TEST_TIME, O365_TEST_TIME), false);
+    expect_o365_bookmark("office365-test_tenant_id-Audit.SharePoint", 161, O365_DEBUG_BOOKMARK(O365_TEST_TIME, "Audit.SharePoint"));
+
+    wm_office365_execute_scan(data->office365_config, 0);
+
+    o365_response_free(token);
+    o365_response_free(subscription_ok);
+    o365_response_free(exchange_page_1);
+    o365_response_free(no_content);
+    o365_response_free(blob_1);
+}
+
+void test_wm_office365_execute_scan_next_page_not_reused_after_blob_fail(void **state) {
+    o365_check_next_page_not_reused(state, true);
+}
+
+void test_wm_office365_execute_scan_next_page_not_reused_after_blob_max_size(void **state) {
+    o365_check_next_page_not_reused(state, false);
+}
+
+/*
+ * Two hours of content: the first window is saved before the second one fails,
+ * so the next scan only repeats the second hour.
+ */
+void test_wm_office365_execute_scan_bookmark_per_window(void **state) {
+    test_struct_t *data  = (test_struct_t *)*state;
+    wm_office365_state tenant_state_struc;
+    memset(&tenant_state_struc, 0, sizeof(tenant_state_struc));
+    tenant_state_struc.last_log_time = 160;
+    current_time = 160 + 2 * WM_OFFICE365_SCAN_WINDOW;
+    wm_max_eps = 1;
+
+    o365_setup_auth(data->office365_config);
+    o365_add_subscription(data->office365_config, "Audit.Exchange");
+
+    curl_response *token = o365_response(200, "{\"access_token\":\"wazuh\"}");
+    curl_response *subscription_ok = o365_response(200, "{}");
+    curl_response *content_blobs_1 = o365_response(200, "[{\"contentUri\":\"https://manage.office.com/contentUri1\"}]");
+    curl_response *content_blobs_2 = o365_response(200, "[{\"contentUri\":\"https://manage.office.com/contentUri2\"}]");
+    curl_response *blob_1 = o365_response(200, "[{\"Id\":\"event-1\"}]");
+    curl_response *blob_error = o365_response(500, "{\"error\":\"internal\"}");
+
+    expect_o365_debug("Scanning tenant: 'test_tenant_id'");
+    expect_o365_token(token);
+
+    expect_o365_state_read("office365-test_tenant_id-Audit.Exchange", &tenant_state_struc);
+    expect_o365_start("Authorization: Bearer wazuh", subscription_ok, O365_DEBUG_START_URL("Audit.Exchange"));
+
+    // First hour: complete
+    expect_o365_window("2021-05-07T00:00:00Z", "2021-05-07T01:00:00Z");
+    expect_o365_content("Authorization: Bearer wazuh", content_blobs_1, O365_DEBUG_CONTENT_URL("Audit.Exchange", "2021-05-07T00:00:00Z", "2021-05-07T01:00:00Z"), true);
+    expect_o365_blob("Authorization: Bearer wazuh", blob_1, O365_DEBUG_CONTENT_URI("1"));
+    expect_o365_event("Sending Office365 log: '" O365_EVENT("event-1", "Audit.Exchange") "'", O365_EVENT("event-1", "Audit.Exchange"), false);
+    expect_o365_bookmark("office365-test_tenant_id-Audit.Exchange", 160 + WM_OFFICE365_SCAN_WINDOW,
+        O365_DEBUG_BOOKMARK("2021-05-07T01:00:00Z", "Audit.Exchange"));
+
+    // Second hour: the blob fails and its bookmark is not saved
+    expect_o365_window("2021-05-07T01:00:00Z", "2021-05-07T02:00:00Z");
+    expect_o365_content("Authorization: Bearer wazuh", content_blobs_2, O365_DEBUG_CONTENT_URL("Audit.Exchange", "2021-05-07T01:00:00Z", "2021-05-07T02:00:00Z"), true);
+    expect_o365_blob("Authorization: Bearer wazuh", blob_error, O365_DEBUG_CONTENT_URI("2"));
+    expect_o365_debug("Error while getting logs from blob: '{\"error\":\"internal\"}'");
+
+    wm_office365_execute_scan(data->office365_config, 0);
+
+    wm_office365_fail *fail = wm_office365_get_fail_by_tenant_and_subscription(data->office365_config->fails, "test_tenant_id", "Audit.Exchange");
+    assert_non_null(fail);
+    assert_int_equal(fail->fails, 1);
+
+    o365_response_free(token);
+    o365_response_free(subscription_ok);
+    o365_response_free(content_blobs_1);
+    o365_response_free(content_blobs_2);
+    o365_response_free(blob_1);
+    o365_response_free(blob_error);
+}
 
 void test_wm_office365_execute_scan_initial_scan_only_future_events(void **state) {
     test_struct_t *data  = (test_struct_t *)*state;
@@ -3709,6 +4445,23 @@ int main(void) {
             cmocka_unit_test_setup_teardown(test_wm_office365_execute_scan_all, setup_conf, teardown_conf),
         cmocka_unit_test_setup_teardown(test_wm_office365_execute_scan_content_uri_out_of_host, setup_conf, teardown_conf),
         cmocka_unit_test_setup_teardown(test_wm_office365_execute_scan_next_page_out_of_host, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_get_access_token_expires_in, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_get_access_token_expires_in_not_number, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_get_access_token_expires_in_out_of_range, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_get_access_token_expires_in_max, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_renew_access_token_without_expiration, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_renew_access_token_not_expiring, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_renew_access_token_expiring, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_renew_access_token_fail, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_manage_subscription_unauthorized, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_get_content_blobs_unauthorized, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_get_logs_from_blob_unauthorized, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_execute_scan_unauthorized_renews_token, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_execute_scan_token_renewed_mid_window, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_execute_scan_token_renewal_fail, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_execute_scan_bookmark_per_window, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_execute_scan_next_page_not_reused_after_blob_fail, setup_conf, teardown_conf),
+        cmocka_unit_test_setup_teardown(test_wm_office365_execute_scan_next_page_not_reused_after_blob_max_size, setup_conf, teardown_conf),
         #endif
     };
 
