@@ -428,6 +428,48 @@ static void expect_alert_file(const char *file, const char *written_msg) {
     expect_fclose((FILE *)1, 0);
 }
 
+void test_OS_IntegratorD_exec_errors_hide_arguments(void **state) {
+    (void) state;
+    IntegratorConfig noexec = { .name = "custom-noexec", .apikey = "CANARY_API_KEY",
+                                .hookurl = "https://custom.example/CANARY_HOOK", .alert_format = "json" };
+    IntegratorConfig killed = { .name = "custom-killed", .apikey = "CANARY_API_KEY",
+                                .hookurl = "https://custom.example/CANARY_HOOK", .alert_format = "json" };
+    IntegratorConfig *integrator_config[] = { &noexec, &killed, NULL };
+    wfd_t wfd = { .file_out = (FILE *)1 };
+
+    will_return(__wrap_jqueue_open, 0);
+    expect_string(__wrap__mdebug1, formatted_msg, "JSON file queue connected.");
+    expect_enable_integration("integrations/custom-noexec", "Enabling integration for: 'custom-noexec'.");
+    expect_enable_integration("integrations/custom-killed", "Enabling integration for: 'custom-killed'.");
+
+    expect_read_alert();
+
+    expect_alert_file("/tmp/custom-noexec-1111-2222.alert", "File /tmp/custom-noexec-1111-2222.alert was written.");
+    will_return(__wrap_wpopenv, &wfd);
+    expect_value(__wrap_fgets, __stream, (FILE *)1);
+    will_return(__wrap_fgets, 0);
+    will_return(__wrap_wpclose, 127 << 8);
+    expect_string(__wrap__merror, formatted_msg, "Couldn't execute command (integrations/custom-noexec). Check file and permissions.");
+    expect_string(__wrap_unlink, file, "/tmp/custom-noexec-1111-2222.alert");
+    will_return(__wrap_unlink, 0);
+
+    expect_alert_file("/tmp/custom-killed-1111-2222.alert", "File /tmp/custom-killed-1111-2222.alert was written.");
+    will_return(__wrap_wpopenv, &wfd);
+    expect_value(__wrap_fgets, __stream, (FILE *)1);
+    will_return(__wrap_fgets, 0);
+    will_return(__wrap_wpclose, SIGKILL);
+    expect_string(__wrap__merror, formatted_msg, "Command (integrations/custom-killed) execution exited abnormally.");
+    expect_string(__wrap_unlink, file, "/tmp/custom-killed-1111-2222.alert");
+    will_return(__wrap_unlink, 0);
+
+    will_return(__wrap_FOREVER, 0);
+
+    OS_IntegratorD(integrator_config);
+
+    os_free(noexec.path);
+    os_free(killed.path);
+}
+
 void test_OS_IntegratorD_file_not_created(void **state) {
     (void) state;
     IntegratorConfig custom = { .name = "custom-file", .alert_format = "json", .options = "{}" };
@@ -483,6 +525,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_OS_IntegratorD, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_OS_IntegratorD_shell_format_sanitized, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_OS_IntegratorD_shell_format_keeps_alert, test_setup, test_teardown),
+        cmocka_unit_test_setup_teardown(test_OS_IntegratorD_exec_errors_hide_arguments, setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_OS_IntegratorD_file_not_created, setup_test_mode, teardown_test_mode),
         cmocka_unit_test(test_integrator_take_credentials),
     };

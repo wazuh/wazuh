@@ -529,7 +529,7 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
                         int wstatus = WEXITSTATUS(wp_closefd);
                         if (wstatus == 127) {
                             // 127 means error in exec
-                            merror("Couldn't execute command (%s). Check file and permissions.", exec_full_cmd);
+                            merror("Couldn't execute command (%s). Check file and permissions.", integrator_config[s]->path);
                         } else if(wstatus != 0){
                             merror("Unable to run integration for %s -> %s",  integrator_config[s]->name, INTEGRATORDIR);
                             merror("While running %s -> %s. Output: %s ",  integrator_config[s]->name, INTEGRATORDIR, buffer);
@@ -538,7 +538,7 @@ void OS_IntegratorD(IntegratorConfig **integrator_config)
                             mdebug1("Command ran successfully.");
                         }
                     } else {
-                        merror("Command (%s) execution exited abnormally.", exec_full_cmd);
+                        merror("Command (%s) execution exited abnormally.", integrator_config[s]->path);
                     }
 
                 } else {
