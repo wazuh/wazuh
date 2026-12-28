@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <string>
 #include <thread>
 #include <unordered_set>
 #include <utility>
@@ -33,6 +34,101 @@ namespace indexer_client::detail::write
     namespace
     {
         constexpr const char* TAG = "indexer-client";
+        /// Bytes of a caller's index or `_id` shown by the preserving fallback WARN (notePreservingFallback).
+        constexpr std::size_t FALLBACK_SHOWN_MAX = 64;
+
+        /// Bytes of the UTF-8 sequence `text` starts with, or 0 when it does not start with a well-formed one (a stray
+        /// continuation byte, a cut sequence, an overlong form, a surrogate or a value past U+10FFFF).
+        std::size_t utf8SequenceLength(std::string_view text) noexcept
+        {
+            const auto in = [text](std::size_t at, unsigned low, unsigned high)
+            {
+                return at < text.size() && static_cast<unsigned char>(text[at]) >= low &&
+                       static_cast<unsigned char>(text[at]) <= high;
+            };
+            const auto lead = static_cast<unsigned char>(text.front());
+            if (lead < 0x80U)
+            {
+                return 1;
+            }
+            if (lead >= 0xC2U && lead <= 0xDFU)
+            {
+                return in(1, 0x80U, 0xBFU) ? 2 : 0;
+            }
+            if (lead >= 0xE0U && lead <= 0xEFU)
+            {
+                return in(1, lead == 0xE0U ? 0xA0U : 0x80U, lead == 0xEDU ? 0x9FU : 0xBFU) && in(2, 0x80U, 0xBFU) ? 3
+                                                                                                                  : 0;
+            }
+            if (lead >= 0xF0U && lead <= 0xF4U)
+            {
+                return in(1, lead == 0xF0U ? 0x90U : 0x80U, lead == 0xF4U ? 0x8FU : 0xBFU) && in(2, 0x80U, 0xBFU) &&
+                               in(3, 0x80U, 0xBFU)
+                           ? 4
+                           : 0;
+            }
+            return 0;
+        }
+
+        /// Code point of the well-formed UTF-8 sequence of `length` bytes (utf8SequenceLength) that `text` starts with.
+        char32_t utf8CodePoint(std::string_view text, std::size_t length) noexcept
+        {
+            const auto bits = [text](std::size_t at, unsigned mask)
+            {
+                return static_cast<char32_t>(static_cast<unsigned char>(text[at]) & mask);
+            };
+            switch (length)
+            {
+                case 1: return bits(0, 0x7FU);
+                case 2: return bits(0, 0x1FU) << 6U | bits(1, 0x3FU);
+                case 3: return bits(0, 0x0FU) << 12U | bits(1, 0x3FU) << 6U | bits(2, 0x3FU);
+                default: return bits(0, 0x07U) << 18U | bits(1, 0x3FU) << 12U | bits(2, 0x3FU) << 6U | bits(3, 0x3FU);
+            }
+        }
+
+        /// True for a character a log line must not carry as given: a C0 or C1 control or DEL (a terminal or a log
+        /// viewer may act on it), a line or paragraph separator (U+2028, U+2029: the line would stop being one line),
+        /// a character that changes the direction of the text around it (U+061C, U+200E, U+200F, U+202A to U+202E,
+        /// U+2066 to U+2069: the line would be shown in another order than it was written), and the quote that
+        /// delimits the field.
+        constexpr bool hiddenInLog(char32_t character) noexcept
+        {
+            return character < 0x20U || (character >= 0x7FU && character <= 0x9FU) || character == U'\'' ||
+                   character == 0x061CU || character == 0x200EU || character == 0x200FU ||
+                   (character >= 0x2028U && character <= 0x202EU) || (character >= 0x2066U && character <= 0x2069U);
+        }
+
+        /// A caller's field for the fallback WARN, quoted: whole characters up to FALLBACK_SHOWN_MAX bytes, with '?'
+        /// for each character hiddenInLog() names and each byte that is not well-formed UTF-8, then marked truncated
+        /// with its full size. What it returns is always valid UTF-8 with no quote inside the quotes.
+        std::string shownField(std::string_view text)
+        {
+            std::string shown = "'";
+            for (std::size_t at = 0; at < text.size();)
+            {
+                const auto length = utf8SequenceLength(text.substr(at));
+                const auto taken = length == 0 ? 1 : length;
+                if (at + taken > FALLBACK_SHOWN_MAX)
+                {
+                    break;
+                }
+                if (length == 0 || hiddenInLog(utf8CodePoint(text.substr(at), length)))
+                {
+                    shown += '?';
+                }
+                else
+                {
+                    shown.append(text, at, length);
+                }
+                at += taken;
+            }
+            shown += '\'';
+            if (text.size() > FALLBACK_SHOWN_MAX)
+            {
+                shown += " (truncated, " + std::to_string(text.size()) + " bytes)";
+            }
+            return shown;
+        }
 
         /// `percent` % of `value`, rounded down, without overflow.
         constexpr std::uint64_t percentOf(std::uint64_t value, std::uint64_t percent) noexcept
@@ -704,17 +800,19 @@ namespace indexer_client::detail::write
         }
     }
 
-    void Bucket::pushEdgeLocked(const EdgeLine& line) noexcept
+    bool Bucket::pushEdgeLocked(const EdgeLine& line) noexcept
     {
         // Queued under the mutex, after a charge already moved: a failed allocation loses the line, never the
-        // accounting (admit and the stripe flush stay all-or-nothing per op,.
+        // accounting (admit and the stripe flush stay all-or-nothing per op).
         try
         {
             m_edgeLines.push_back(line);
             m_edgePending.store(true);
+            return true;
         }
         catch (...)
         {
+            return false;
         }
     }
 
@@ -763,6 +861,18 @@ namespace indexer_client::detail::write
                                 m_consumer.c_str(),
                                 m_spec.name.c_str(),
                                 static_cast<unsigned long long>(line.charge));
+                    }
+                    else if (line.edge == Edge::PreservingFallback)
+                    {
+                        logWarn(TAG,
+                                "Indexer client bucket '%s/%s': %llu preserving write(s) did not fit bulk.maxBytes as "
+                                "a script and were admitted as a plain index, without keeping their preserved paths "
+                                "(the latest: index %s, _id %s).",
+                                m_consumer.c_str(),
+                                m_spec.name.c_str(),
+                                static_cast<unsigned long long>(line.charge),
+                                line.index.c_str(),
+                                line.id.c_str());
                     }
                     else if (line.edge == Edge::Quota80)
                     {
@@ -1999,6 +2109,42 @@ namespace indexer_client::detail::write
         m_lastDedup = m_lastDedup ? std::max(*m_lastDedup, now) : now;
     }
 
+    void Bucket::notePreservingFallback(std::string_view index, std::string_view id)
+    {
+        // The interval and the clock are read before the mutex (the runtime is reached through the client).
+        Duration interval {Duration {60000}};
+        if (auto client = m_client.lock())
+        {
+            if (const auto sources = runtimeLogSummarySources(client->runtime))
+            {
+                interval = sources->interval;
+            }
+        }
+        const auto now = std::chrono::steady_clock::now();
+        EmitPendingOnExit emit {*this}; // Declared before the lock: the line is written once the mutex is dropped.
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ++m_stats.preservingFallbacks;
+        ++m_fallbacksSinceWarn;
+        if (!m_lastFallbackWarn || now - *m_lastFallbackWarn >= interval)
+        {
+            try
+            {
+                // Neither is trusted text: both bounded (shownField), so one log line stays one bounded line.
+                if (pushEdgeLocked(EdgeLine {
+                        Edge::PreservingFallback, m_fallbacksSinceWarn, 0, false, shownField(index), shownField(id)}))
+                {
+                    m_fallbacksSinceWarn = 0;
+                    m_lastFallbackWarn = now;
+                }
+            }
+            catch (...)
+            {
+                // The line could not be built or queued: the counter moved, the WARN (with the whole pending count)
+                // waits for the next fallback.
+            }
+        }
+    }
+
     CancelResult Bucket::cancel(const std::string& tag, const std::shared_ptr<CancelState>& ticket)
     {
         CancelResult result;
@@ -2137,6 +2283,7 @@ namespace indexer_client::detail::write
         metrics.dropped = s.dropped;
         metrics.ok = s.resolvedOk;
         metrics.deduplicated = s.deduplicated;
+        metrics.preservingFallbacks = s.preservingFallbacks;
         metrics.failed = s.failed;
         metrics.retries = s.retries;
         metrics.lateResults = s.lateResults;
@@ -2259,12 +2406,19 @@ namespace indexer_client::detail::write
             const bool attemptsSpent = retry.maxAttempts && op->attempts >= *retry.maxAttempts;
             const bool durationSpent =
                 retry.maxDuration && op->firstAttempt != TimePoint {} && now - op->firstAttempt >= *retry.maxDuration;
-            if (attemptsSpent || durationSpent)
+            // ConflictPolicy::maxConflictRequeues: a surviving 409 past the op's cap ends it like the RetryPolicy.
+            const bool conflictsSpent =
+                entry.conflict && op->maxConflictRequeues && op->conflictRequeues >= *op->maxConflictRequeues;
+            if (attemptsSpent || durationSpent || conflictsSpent)
             {
                 result.exhaustedErrors.push_back(
                     LastError {op->lastCause, op->lastHttpStatus, op->lastItemErrorType, op->lastReason});
                 result.exhausted.push_back(std::move(op)); // Stays delivered until resolved.
                 continue;
+            }
+            if (entry.conflict)
+            {
+                ++op->conflictRequeues;
             }
             switch (spec.delay)
             {

@@ -180,6 +180,10 @@
     "category": "indexer events bucket",
     "unit": "total"
   },
+  "indexer_client.bucket.analysisd.events.preserving_fallbacks": {
+    "category": "indexer events bucket",
+    "unit": "total"
+  },
   "indexer_client.bucket.analysisd.events.failed.item_permanent": {
     "category": "indexer events bucket",
     "unit": "total"
@@ -385,6 +389,10 @@
     "unit": "total"
   },
   "indexer_client.bucket.analysisd.raw.deduplicated": {
+    "category": "indexer raw bucket",
+    "unit": "total"
+  },
+  "indexer_client.bucket.analysisd.raw.preserving_fallbacks": {
     "category": "indexer raw bucket",
     "unit": "total"
   },

@@ -655,15 +655,17 @@ namespace indexer_client::detail::write
                 {
                     case ItemVerdict::Conflict:
                         // The op's effective ConflictPolicy (OpState::conflictRetry). Retry ⇒ back to the lane
-                        // with the 409 as its last error (exhausted ⇒ Failed(RetryExhausted) with it); Success ⇒ Ok
-                        // keeping the 409 and its type, as below.
+                        // with the 409 as its last error, counted against maxConflictRequeues (exhausted or past
+                        // that cap ⇒ Failed(RetryExhausted) with it); Success ⇒ Ok keeping the 409 and its type, as
+                        // below.
                         if (op->conflictRetry)
                         {
                             retry.push_back(RequeueOp {op,
                                                        LastError {Cause::VersionConflict,
                                                                   item.httpStatus,
                                                                   std::move(item.itemErrorType),
-                                                                  item.reason}});
+                                                                  item.reason},
+                                                       true});
                             break;
                         }
                         if (op->dedupOnConflict)

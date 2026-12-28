@@ -23,6 +23,7 @@
 
 #include <simdjson.h>
 
+#include "indexer_client/chunking.hpp"
 #include "runtime/runtimeInternal.hpp"
 #include "transport/seams.hpp"
 
@@ -50,9 +51,13 @@ namespace indexer_client::detail::write
         constexpr std::string_view SCRIPT_OPEN = R"({"script":{"source":")";
         constexpr std::string_view SCRIPT_PARAMS = R"(","lang":"painless","params":{)";
         constexpr std::string_view SCRIPT_VERSION = R"("doc_version":)";
+        constexpr std::string_view SCRIPT_SKIP = R"(,"skip":true)";
         constexpr std::string_view SCRIPT_PATHS = R"("paths":)";
         constexpr std::string_view SCRIPT_DOC = R"(,"doc":)";
         constexpr std::string_view SCRIPT_UPSERT = R"(}},"upsert":)";
+        /// The upsert of the preserving writes: their script builds the new source from params.doc, so with
+        /// scripted_upsert a missing document is created from params.doc and the body travels once.
+        constexpr std::string_view EMPTY_UPSERT = "{}";
         constexpr std::string_view SCRIPT_TAIL = ",\"scripted_upsert\":true}\n";
 
         /// The sources go into a JSON string verbatim: none of them may need escaping.
@@ -339,11 +344,20 @@ namespace indexer_client::detail::write
                 {
                     return "mode: preservedPaths requires ReplacePreserving";
                 }
+                if (op.mode.skipUnchanged)
+                {
+                    return "mode: skipUnchanged requires ReplacePreserving (Kind::SkipUnchanged without "
+                           "preservedPaths)";
+                }
                 if (op.mode.kind == WriteMode::Kind::SkipUnchanged && op.kind != Op::Kind::IndexVersionedScript)
                 {
                     return std::string("mode: SkipUnchanged applies to IndexVersionedScript, not ") + kindName(op.kind);
                 }
                 return {};
+            }
+            if (op.mode.skipUnchanged && op.kind != Op::Kind::IndexVersionedScript)
+            {
+                return std::string("mode: skipUnchanged applies to IndexVersionedScript, not ") + kindName(op.kind);
             }
             if (op.kind != Op::Kind::Index && op.kind != Op::Kind::IndexVersionedScript)
             {
@@ -662,8 +676,9 @@ namespace indexer_client::detail::write
         }
 
         // Exact size first: one allocation for `head`. The kinds without a script keep only their action line in it
-        // and take the document by move (no copy, no reserve); the update actions copy it twice into `head`,
-        // which is their wire format (params.doc and the upsert).
+        // and take the document by move (no copy, no reserve); the update actions copy it into `head`: twice for
+        // IndexVersionedScript + Replace (params.doc and the upsert, the v1's wire), once for the preserving writes
+        // (params.doc; their upsert is EMPTY_UPSERT).
         std::size_t size = prefix.size() + op.index.size();
         if (withId)
         {
@@ -674,10 +689,10 @@ namespace indexer_client::detail::write
         if (scripted)
         {
             size += SCRIPT_OPEN.size() + source.size() + SCRIPT_PARAMS.size() + SCRIPT_DOC.size() + op.body.size() +
-                    SCRIPT_UPSERT.size() + op.body.size() + SCRIPT_TAIL.size();
+                    SCRIPT_UPSERT.size() + (preserving ? EMPTY_UPSERT.size() : op.body.size()) + SCRIPT_TAIL.size();
             if (versioned)
             {
-                size += SCRIPT_VERSION.size() + op.version.size();
+                size += SCRIPT_VERSION.size() + op.version.size() + (op.mode.skipUnchanged ? SCRIPT_SKIP.size() : 0);
             }
             if (preserving)
             {
@@ -717,6 +732,10 @@ namespace indexer_client::detail::write
             {
                 lines.append(SCRIPT_VERSION);
                 lines.append(op.version);
+                if (op.mode.skipUnchanged)
+                {
+                    lines.append(SCRIPT_SKIP);
+                }
             }
             if (preserving)
             {
@@ -730,7 +749,7 @@ namespace indexer_client::detail::write
             lines.append(SCRIPT_DOC);
             lines.append(op.body);
             lines.append(SCRIPT_UPSERT);
-            lines.append(op.body);
+            lines.append(preserving ? EMPTY_UPSERT : std::string_view(op.body));
             lines.append(SCRIPT_TAIL);
         }
         if (lines.size() != size)
@@ -789,4 +808,31 @@ namespace indexer_client::detail::write
         }
         return Outcome<Encoded>::success(std::move(encoded));
     }
+} // namespace indexer_client::detail::write
+
+namespace indexer_client::detail::write
+{
+    // The consumers' charge estimate (indexer_client/chunking.hpp) must never fall below the lines encode() builds.
+    namespace
+    {
+        static_assert(MAX_RETRY_ON_CONFLICT < 1000, "retry_on_conflict is bounded at 3 digits below");
+        static_assert(
+            std::max({INDEX_PREFIX.size(), CREATE_PREFIX.size(), DELETE_PREFIX.size(), UPDATE_PREFIX.size()}) +
+                    ID_INFIX.size() + ID_CLOSE.size() + RETRY_INFIX.size() + 3 + RETRY_ACTION_SUFFIX.size() <=
+                CHUNK_ACTION_FRAME_BYTES,
+            "CHUNK_ACTION_FRAME_BYTES is below the widest action line frame");
+        static_assert(SCRIPT_OPEN.size() + std::max(V1_GUARD_SOURCE.size(), SKIP_UNCHANGED_SOURCE.size()) +
+                              SCRIPT_PARAMS.size() + SCRIPT_VERSION.size() + SCRIPT_DOC.size() + SCRIPT_UPSERT.size() +
+                              SCRIPT_TAIL.size() <=
+                          CHUNK_VERSIONED_FRAME_BYTES,
+                      "CHUNK_VERSIONED_FRAME_BYTES is below the longest versioned frame without preserved paths");
+        // The preserving writes send the document once, as params.doc, and an empty upsert `{}`.
+        static_assert(SCRIPT_SKIP.size() == CHUNK_SKIP_BYTES,
+                      "estimateCharge adds another size than the skip request's");
+        static_assert(SCRIPT_OPEN.size() + std::max(PRESERVE_SOURCE.size(), PRESERVE_VERSIONED_SOURCE.size()) +
+                              SCRIPT_PARAMS.size() + SCRIPT_VERSION.size() + 1 + SCRIPT_PATHS.size() +
+                              SCRIPT_DOC.size() + SCRIPT_UPSERT.size() + EMPTY_UPSERT.size() + SCRIPT_TAIL.size() <=
+                          CHUNK_PRESERVING_FRAME_BYTES,
+                      "CHUNK_PRESERVING_FRAME_BYTES is below the longest preserving frame");
+    } // namespace
 } // namespace indexer_client::detail::write

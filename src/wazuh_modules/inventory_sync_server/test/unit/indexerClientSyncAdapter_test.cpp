@@ -16,6 +16,7 @@
 #include "indexer/indexerClientSyncAdapter.hpp"
 #include "inventory_sync_server.h"
 
+#include <indexer_client/chunking.hpp>
 #include <indexer_client/keyValueConfigSource.hpp>
 #include <indexer_client/runtime.hpp>
 
@@ -36,6 +37,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <memory>
 #include <optional>
@@ -104,6 +106,64 @@ namespace
     std::string document(char tag, std::size_t size = 64)
     {
         return std::string {R"({"v":")"} + std::string(size, tag) + "\"}";
+    }
+
+    /// Frozen copy of the library's preserving Painless sources (IC src/write/encoding.hpp PRESERVE_SOURCE and
+    /// PRESERVE_VERSIONED_SOURCE). OpenSearch caches one compiled script per source, so any byte that changes here is
+    /// a wire change this module must notice; the literals are copied, never included.
+    constexpr auto PRESERVE_SOURCE {
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "ctx._source = new HashMap(params.doc); "
+        "for (def k : kept) { def p = k[0]; def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); }"};
+    constexpr auto PRESERVE_VERSIONED_SOURCE {
+        "def t = ctx._source?.state; def v = t instanceof Map ? t.document_version : null; "
+        "if (!(v instanceof Number) || v <= params.doc_version) { "
+        "def kept = []; for (def p : params.paths) { def cur = ctx._source; int last = p.size() - 1; "
+        "for (int i = 0; i < last && cur instanceof Map; ++i) { cur = cur.get(p[i]); } "
+        "if (cur instanceof Map && cur.containsKey(p[last])) { kept.add([p, cur.get(p[last])]); } } "
+        "def o = new HashMap(params.doc); "
+        "for (def k : kept) { def p = k[0]; def cur = o; int last = p.size() - 1; "
+        "for (int i = 0; i < last; ++i) { def next = cur.get(p[i]); "
+        "next = next instanceof Map ? new HashMap(next) : new HashMap(); cur.put(p[i], next); cur = next; } "
+        "cur.put(p[last], k[1]); } "
+        "if (params.skip == true && ctx.op != 'create' && ctx._source.equals(o)) { ctx.op = 'none' } "
+        "else { ctx._source = o } "
+        "} else { ctx.op = 'none' }"};
+
+    /// The source line of an inventory upsert of `doc` (`version` empty = unversioned): the annotation path travels
+    /// in params.paths, the document once in params.doc, with an empty upsert.
+    std::string preservingSource(const std::string& doc, const std::string& version = {})
+    {
+        return std::string {R"({"script":{"source":")"} +
+               (version.empty() ? PRESERVE_SOURCE : PRESERVE_VERSIONED_SOURCE) + R"(","lang":"painless","params":{)" +
+               (version.empty() ? "" : R"("doc_version":)" + version + ",") + R"("paths":[["wazuh","case"]],"doc":)" +
+               doc + R"(}},"upsert":{},"scripted_upsert":true})";
+    }
+
+    /// The two NDJSON lines of an inventory upsert: an `update` that the indexer retries 5 times on a conflict.
+    std::string preservingLines(const std::string& id, const std::string& doc, const std::string& version = {})
+    {
+        return std::string {R"({"update":{"_index":")"} + INDEX + R"(","_id":")" + id + R"(","retry_on_conflict":5}})" +
+               "\n" + preservingSource(doc, version) + "\n";
+    }
+
+    /// The op the adapter builds for an upsert, for its charge estimate.
+    indexer_client::Op upsertOp(const std::string& id, const std::string& doc, const std::string& version = {})
+    {
+        indexer_client::Op op;
+        op.kind = version.empty() ? indexer_client::Op::Kind::Index : indexer_client::Op::Kind::IndexVersionedScript;
+        op.index = INDEX;
+        op.id = id;
+        op.body = doc;
+        op.version = version;
+        op.mode.kind = indexer_client::WriteMode::Kind::ReplacePreserving;
+        op.mode.preservedPaths = {"wazuh.case"};
+        return op;
     }
 
     /// The module's options with every retry knob at its "no opinion" value (< 0), i.e. the defaults.
@@ -182,11 +242,12 @@ class IndexerClientSyncAdapter : public ::testing::Test
 {
 protected:
     /// A fake indexer node: green (or throttled) health, `_bulk` answered by `script`, and a
-    /// `_delete_by_query` that answers `dbq`.
+    /// `_delete_by_query` that answers `dbq`; `onDbq`, when set, runs as each by-query arrives.
     Node startNode(BulkScript script = BulkScript::items(),
                    bool throttled = false,
                    std::string dbq = DBQ_OK,
-                   std::chrono::milliseconds dbqLatency = 0ms)
+                   std::chrono::milliseconds dbqLatency = 0ms,
+                   std::function<void()> onDbq = {})
     {
         FakeIndexerOptions options;
         options.recordBodies = true;
@@ -199,6 +260,13 @@ protected:
         node.fake->addRule(indexer_client::testing::bulkRule(node.bulk));
         auto dbqRule = queryRule("_delete_by_query", std::move(dbq));
         dbqRule.latency = dbqLatency;
+        if (onDbq)
+        {
+            dbqRule.dynamic = [onDbq = std::move(onDbq)](const httplib::Request&, Rule&)
+            {
+                onDbq();
+            };
+        }
         node.dbqRule = node.fake->addRule(std::move(dbqRule));
         node.fake->addRule(queryRule("_update_by_query", R"({"updated":0,"version_conflicts":0,"failures":[]})"));
         node.fake->start();
@@ -281,6 +349,23 @@ protected:
         result.capBytes = capBytes;
         result.budgets = invsync::indexer::budgets(config);
         return result;
+    }
+
+    /// Closes the client (and its adapters) and opens a fresh one with `spec` on the same runtime.
+    void remakeClient(const indexer_client::BucketSpec& spec)
+    {
+        m_adapters.clear();
+        m_client->requestClose();
+        const auto closed = m_client->awaitClosed(Clock::now() + 3s);
+        ASSERT_TRUE(closed.ok()) << indexer_client::toString(closed.cause) << ": " << closed.reason;
+        m_client.reset();
+        makeClient(spec);
+    }
+
+    std::uint64_t preservingFallbacks() const
+    {
+        const auto metrics = m_client->metrics();
+        return metrics.buckets.empty() ? 0 : metrics.buckets.front().preservingFallbacks;
     }
 
     std::uint64_t charge() const
@@ -589,11 +674,13 @@ TEST_F(IndexerClientSyncAdapter, SessionRangesMapToResults)
 TEST_F(IndexerClientSyncAdapter, SessionRangesMapToResultsWhenASessionSpansChunks)
 {
     // Chunks of two ops: [a, b0] [b1, b2] [c]; the second session is split between the first two chunks
-    // and the indexer rejects the first op of the SECOND chunk, which is the second session's.
+    // and the indexer rejects the first op of the SECOND chunk, which is the second session's. Each upsert of a
+    // 1008-byte body is estimated at 4196 B (3186 + _id + body, the preserving form), so a 10000-byte cap holds
+    // two (8392) and never three (12588).
     auto node = startNode();
     node.bulk->push(BulkScript::items());
     node.bulk->push(BulkScript::items({{0, BulkItem::failed(400, "mapper_parsing_exception", "bad field")}}));
-    auto& adapter = startAll(testSpec(), options(8000));
+    auto& adapter = startAll(testSpec(), options(10000));
 
     stage(adapter, "a", document('a', 1000));
     adapter.endSession();
@@ -611,10 +698,15 @@ TEST_F(IndexerClientSyncAdapter, SessionRangesMapToResultsWhenASessionSpansChunk
     EXPECT_FALSE(outcomes[1].ok);
     EXPECT_EQ(ConnectorError::Cause::DocumentRejected, outcomes[1].cause);
     EXPECT_TRUE(outcomes[2].ok) << outcomes[2].reason;
-    EXPECT_GE(node.bulk->received().size(), 2U) << "the second session really spanned chunks";
+    std::vector<std::size_t> cuts;
+    for (const auto& request : node.bulk->received())
+    {
+        cuts.push_back(request.size());
+    }
+    EXPECT_EQ((std::vector<std::size_t> {2, 2, 1}), cuts) << "the second session really spanned chunks";
 }
 
-// ---- Version conflicts of the versioned upsert: the update op retries ------------------------------------
+// ---- Version conflicts of the upserts, plain and versioned: the update op retries -----------------------
 
 namespace
 {
@@ -633,11 +725,12 @@ namespace
     }
 } // namespace
 
-TEST_F(IndexerClientSyncAdapter, OnlyAVersionedUpsertAskedToSkipCarriesTheSkippingScript)
+TEST_F(IndexerClientSyncAdapter, OnlyAVersionedUpsertAskedToSkipCarriesTheSkipRequest)
 {
     auto node = startNode();
     auto& adapter = startAll(testSpec(), options(1 * MIB));
-    const std::string skipping {"ctx.op == 'create'"}; // Only the skipping script decides the creation first.
+    // The write keeps the stored annotation either way; only the one asked to skip tells the script so.
+    const std::string skipping {R"("skip":true)"};
 
     adapter.bulkIndex("w", INDEX, document('w'), "7", UnchangedDocument::Write);
     adapter.endSession();
@@ -650,9 +743,11 @@ TEST_F(IndexerClientSyncAdapter, OnlyAVersionedUpsertAskedToSkipCarriesTheSkippi
     ASSERT_EQ(2U, bodies.size());
     EXPECT_EQ(std::string::npos, bodies[0].find(skipping)) << bodies[0];
     EXPECT_NE(std::string::npos, bodies[1].find(skipping)) << bodies[1];
+    EXPECT_NE(std::string::npos, bodies[1].find(R"("paths":[["wazuh","case"]])")) << bodies[1];
 }
 
-TEST_F(IndexerClientSyncAdapter, OnlyTheVersionedUpsertCarriesRetryOnConflict)
+// Both upserts are scripted updates carrying retry_on_conflict 5; the delete keeps its plain line.
+TEST_F(IndexerClientSyncAdapter, EveryUpsertCarriesRetryOnConflict)
 {
     auto node = startNode();
     auto& adapter = startAll(testSpec(), options(1 * MIB));
@@ -667,11 +762,13 @@ TEST_F(IndexerClientSyncAdapter, OnlyTheVersionedUpsertCarriesRetryOnConflict)
     EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
     const auto bodies = bulkBodies(*node.fake);
     ASSERT_EQ(1U, bodies.size());
-    const std::string update = std::string(R"({"update":{"_index":")") + INDEX + R"(","_id":"v","retry_on_conflict":)" +
-                               std::to_string(invsync::indexer::UPDATE_RETRY_ON_CONFLICT) + "}}\n";
-    EXPECT_NE(std::string::npos, bodies[0].find(update)) << bodies[0];
-    EXPECT_NE(std::string::npos, bodies[0].find(std::string(R"({"index":{"_index":")") + INDEX + R"(","_id":"i"}})"))
-        << bodies[0];
+    for (const auto* id : {"v", "i"})
+    {
+        const std::string update = std::string(R"({"update":{"_index":")") + INDEX + R"(","_id":")" + id +
+                                   R"(","retry_on_conflict":5}})" + "\n";
+        EXPECT_NE(std::string::npos, bodies[0].find(update)) << bodies[0];
+    }
+    EXPECT_EQ(std::string::npos, bodies[0].find(R"({"index":)")) << bodies[0];
     EXPECT_NE(std::string::npos, bodies[0].find(std::string(R"({"delete":{"_index":")") + INDEX + R"(","_id":"d"}})"))
         << bodies[0];
     std::size_t carriers {0};
@@ -680,7 +777,7 @@ TEST_F(IndexerClientSyncAdapter, OnlyTheVersionedUpsertCarriesRetryOnConflict)
     {
         ++carriers;
     }
-    EXPECT_EQ(1U, carriers) << "only the update line carries retry_on_conflict: " << bodies[0];
+    EXPECT_EQ(2U, carriers) << "both update lines and only them carry retry_on_conflict: " << bodies[0];
 }
 
 TEST_F(IndexerClientSyncAdapter, ConflictOnTheVersionedUpsertIsSentAgain)
@@ -701,8 +798,9 @@ TEST_F(IndexerClientSyncAdapter, ConflictOnTheVersionedUpsertIsSentAgain)
 
 TEST_F(IndexerClientSyncAdapter, PersistentConflictOnTheVersionedUpsertFailsTheSession)
 {
-    // Every attempt conflicts: once the bucket's retry budget is spent the session fails (the agent re-sends it)
-    // instead of being answered as stored.
+    // Every attempt conflicts: the conflict-requeue cap (CONFLICT_REQUEUE_CAP, 3) ends it before the bucket's
+    // default 5 attempts, so at the defaults the upsert is sent 4 times and the session fails (the agent re-sends
+    // it) instead of being answered as stored.
     auto node = startNode(BulkScript::all(BulkItem::conflict()));
     auto& adapter = startAll(testSpec(), options(1 * MIB));
 
@@ -713,23 +811,360 @@ TEST_F(IndexerClientSyncAdapter, PersistentConflictOnTheVersionedUpsertFailsTheS
     ASSERT_EQ(1U, outcomes.size());
     EXPECT_FALSE(outcomes[0].ok);
     EXPECT_EQ(ConnectorError::Cause::RetryExhausted, outcomes[0].cause) << outcomes[0].reason;
-    EXPECT_GE(sourcesOf(node, "K").size(), 2U);
+    EXPECT_EQ(4U, sourcesOf(node, "K").size()) << "one send and 3 conflict requeues";
 }
 
-TEST_F(IndexerClientSyncAdapter, ConflictOnIndexOrDeleteStaysSuccess)
+TEST_F(IndexerClientSyncAdapter, DeleteStaysPlainAndSuccess)
 {
-    // An `index` or `delete` answered 409 keeps the bucket's Success policy: stored as it was, sent once.
+    // A `delete` stays a plain line and answered 409 keeps the bucket's Success policy: done, sent once.
     auto node = startNode(BulkScript::all(BulkItem::conflict()));
     auto& adapter = startAll(testSpec(), options(1 * MIB));
 
-    stage(adapter, "i", document('i'));
     adapter.bulkDelete("d", INDEX);
     adapter.endSession();
     const auto outcomes = adapter.flushSessions(1);
 
     ASSERT_EQ(1U, outcomes.size());
     EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
-    EXPECT_EQ(2U, receivedOps(node).size());
+    const auto bodies = bulkBodies(*node.fake);
+    ASSERT_EQ(1U, bodies.size());
+    EXPECT_EQ(std::string(R"({"delete":{"_index":")") + INDEX + R"(","_id":"d"}})" + "\n", bodies[0]);
+    EXPECT_EQ(1U, receivedOps(node).size());
+}
+
+// ---- Every upsert keeps the stored annotation: the preserving wire ------------------------------------------------
+
+TEST_F(IndexerClientSyncAdapter, PlainUpsertIsPreservingUpdate)
+{
+    // The whole request, byte for byte: an `update` retried 5 times by the indexer on a conflict, the closed
+    // preserving script (frozen copy), the one path it keeps, the document once and an empty upsert.
+    auto node = startNode();
+    auto& adapter = startAll(testSpec(), options(1 * MIB));
+    const std::string doc {R"({"package":{"name":"vim"},"wazuh":{"agent":{"id":"001"}}})"};
+
+    stage(adapter, "p", doc);
+    adapter.endSession();
+    const auto outcomes = adapter.flushSessions(1);
+
+    ASSERT_EQ(1U, outcomes.size());
+    EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+    const auto bodies = bulkBodies(*node.fake);
+    ASSERT_EQ(1U, bodies.size());
+    EXPECT_EQ(preservingLines("p", doc), bodies[0]);
+}
+
+TEST_F(IndexerClientSyncAdapter, VersionedUpsertIsPreservingUpdate)
+{
+    // The versioned form: the guarded preserving script with the envelope version as params.doc_version.
+    auto node = startNode();
+    auto& adapter = startAll(testSpec(), options(1 * MIB));
+    const std::string doc {R"({"package":{"name":"vim"},"state":{"document_version":7}})"};
+
+    adapter.bulkIndex("v", INDEX, doc, "7", UnchangedDocument::Write);
+    adapter.endSession();
+    const auto outcomes = adapter.flushSessions(1);
+
+    ASSERT_EQ(1U, outcomes.size());
+    EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+    const auto bodies = bulkBodies(*node.fake);
+    ASSERT_EQ(1U, bodies.size());
+    EXPECT_EQ(preservingLines("v", doc, "7"), bodies[0]);
+}
+
+TEST_F(IndexerClientSyncAdapter, PlainPreservingEstimateMatchesCharge)
+{
+    startNode();
+    startRuntime();
+    makeClient(testSpec());
+    const auto doc = document('p', 2000);
+
+    // What the library charges for one plain upsert, read while its group is still open.
+    std::uint64_t perOp {0};
+    {
+        auto& lone = makeAdapter(options(1 * MIB));
+        lone.bulkIndex("g0", INDEX, doc);
+        ASSERT_TRUE(waitFor([this] { return charge() > 0; }));
+        perOp = charge();
+        lone.discard();
+        m_adapters.clear();
+        ASSERT_TRUE(waitFor([this] { return charge() == 0; })) << "the abandoned group never returned its reserve";
+    }
+    auto plainOp = upsertOp("g0", doc);
+    plainOp.mode = indexer_client::WriteMode {};
+    const auto plainEstimate = indexer_client::estimateCharge(plainOp, invsync::indexer::RESULT_RESERVE_BYTES);
+    const auto preservingEstimate =
+        indexer_client::estimateCharge(upsertOp("g0", doc), invsync::indexer::RESULT_RESERVE_BYTES);
+    EXPECT_GE(preservingEstimate, perOp) << "the estimate is below what the library charges";
+    EXPECT_GT(perOp, plainEstimate) << "a plain upsert is charged as a script, above a plain `index`";
+
+    // The adapter cuts by the preserving estimate: with a cap between two plain and two preserving estimates (wire
+    // and quota far away) two equal upserts take a chunk each. Estimated as plain `index` lines they would share one.
+    auto node = m_nodes.front();
+    auto& adapter = makeAdapter(options(plainEstimate + preservingEstimate));
+    stage(adapter, "g1", doc);
+    stage(adapter, "g2", doc);
+    adapter.endSession();
+    const auto outcomes = adapter.flushSessions(1);
+
+    ASSERT_EQ(1U, outcomes.size());
+    EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+    std::vector<std::size_t> cuts;
+    for (const auto& request : node.bulk->received())
+    {
+        cuts.push_back(request.size());
+    }
+    EXPECT_EQ((std::vector<std::size_t> {1, 1}), cuts) << "the chunk was cut by a plain `index` estimate";
+}
+
+TEST_F(IndexerClientSyncAdapter, ConflictOnPlainUpsertIsSentAgain)
+{
+    // An unversioned upsert answered 409 after the indexer's own retries is sent again, never reported stored.
+    auto node = startNode();
+    node.bulk->push(BulkScript::items({{0, BulkItem::conflict()}}));
+    auto& adapter = startAll(testSpec(), options(1 * MIB));
+
+    stage(adapter, "K", R"({"v":"A"})");
+    adapter.endSession();
+    const auto outcomes = adapter.flushSessions(1);
+
+    ASSERT_EQ(1U, outcomes.size());
+    EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+    EXPECT_EQ(2U, sourcesOf(node, "K").size()) << "the conflicted update was not sent again";
+}
+
+TEST_F(IndexerClientSyncAdapter, PersistentConflictFailsTheSession)
+{
+    // Unlimited attempts, so only the conflict cap ends it: each upsert (session 0 plain, session 1 versioned) is
+    // sent once and requeued 3 times, 4 sends, then its session fails RetryExhausted. Eight requests answer 409 for
+    // every item; the indexer would accept the ninth, which an uncapped upsert would reach and report stored.
+    auto node = startNode();
+    for (int i = 0; i < 8; ++i)
+    {
+        node.bulk->push(BulkScript::all(BulkItem::conflict()));
+    }
+    auto config = noOpinionConfig();
+    config.indexer_sync_max_retry_attempts = 0;
+    auto& adapter = startAll(testSpec(config), options(1 * MIB, config));
+
+    stage(adapter, "P", R"({"v":"A"})");
+    adapter.endSession();
+    adapter.bulkIndex("V", INDEX, R"({"v":"B"})", "7", UnchangedDocument::Write);
+    adapter.endSession();
+    const auto outcomes = adapter.flushSessions(2);
+
+    ASSERT_EQ(2U, outcomes.size());
+    for (std::size_t i = 0; i < outcomes.size(); ++i)
+    {
+        EXPECT_FALSE(outcomes[i].ok) << "session " << i;
+        EXPECT_EQ(ConnectorError::Cause::RetryExhausted, outcomes[i].cause)
+            << "session " << i << ": " << outcomes[i].reason;
+    }
+    EXPECT_EQ(4U, sourcesOf(node, "P").size()) << "the plain upsert: one send and 3 conflict requeues";
+    EXPECT_EQ(4U, sourcesOf(node, "V").size()) << "the versioned upsert: one send and 3 conflict requeues";
+}
+
+TEST_F(IndexerClientSyncAdapter, PersistentConflictAttemptsBiteFirst)
+{
+    // Two attempts are fewer than the conflict cap allows: the bucket's attempts end it first.
+    auto node = startNode(BulkScript::all(BulkItem::conflict()));
+    auto config = noOpinionConfig();
+    config.indexer_sync_max_retry_attempts = 2;
+    auto& adapter = startAll(testSpec(config), options(1 * MIB, config));
+
+    stage(adapter, "K", R"({"v":"A"})");
+    adapter.endSession();
+    const auto outcomes = adapter.flushSessions(1);
+
+    ASSERT_EQ(1U, outcomes.size());
+    EXPECT_FALSE(outcomes[0].ok);
+    EXPECT_EQ(ConnectorError::Cause::RetryExhausted, outcomes[0].cause) << outcomes[0].reason;
+    EXPECT_EQ(2U, sourcesOf(node, "K").size());
+}
+
+TEST_F(IndexerClientSyncAdapter, MixedChunkOnlyConflictingSessionFails)
+{
+    // Three sessions of one upsert each share a chunk; only the second session's item keeps answering 409. It alone
+    // is sent again, 3 times, then its session fails; its neighbours are stored.
+    auto node = startNode();
+    node.bulk->push(BulkScript::items({{1, BulkItem::conflict()}}));
+    for (int i = 0; i < 3; ++i)
+    {
+        node.bulk->push(BulkScript::items({{0, BulkItem::conflict()}}));
+    }
+    auto& adapter = startAll(testSpec(), options(1 * MIB));
+
+    for (const auto* id : {"m0", "m1", "m2"})
+    {
+        stage(adapter, id, document('m'));
+        adapter.endSession();
+    }
+    const auto outcomes = adapter.flushSessions(3);
+
+    ASSERT_EQ(3U, outcomes.size());
+    EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
+    EXPECT_FALSE(outcomes[1].ok);
+    EXPECT_EQ(ConnectorError::Cause::RetryExhausted, outcomes[1].cause) << outcomes[1].reason;
+    EXPECT_TRUE(outcomes[2].ok) << outcomes[2].reason;
+    const auto requests = node.bulk->received();
+    ASSERT_EQ(4U, requests.size()) << "the first request and exactly 3 resends";
+    EXPECT_EQ(3U, requests[0].size());
+    for (std::size_t i = 1; i < requests.size(); ++i)
+    {
+        ASSERT_EQ(1U, requests[i].size()) << "resend " << i;
+        ASSERT_TRUE(requests[i][0].id.has_value());
+        EXPECT_EQ("m1", *requests[i][0].id) << "resend " << i;
+    }
+}
+
+TEST_F(IndexerClientSyncAdapter, CancelDuringConflictRequeue)
+{
+    // The 409 parks the upsert in the retry lane for a fixed 1 s (no jitter), longer than the batch: the batch
+    // expires, cancels it there, its charge goes back and it is never sent again.
+    auto node = startNode();
+    node.bulk->push(BulkScript::items({{0, BulkItem::conflict()}}));
+    auto spec = testSpec();
+    spec.retry.base = 1000ms;
+    spec.retry.cap = 1000ms;
+    spec.retry.jitter = 0;
+    auto opts = options(1 * MIB);
+    opts.budgets.stateful = 300ms;
+    opts.budgets.statefulRetry = 300ms;
+    auto& adapter = startAll(spec, opts);
+    const auto bucketMetrics = [this]
+    {
+        return m_client->metrics().buckets.front();
+    };
+
+    stage(adapter, "K", R"({"v":"A"})");
+    adapter.endSession();
+    auto flushed = std::async(std::launch::async, [&adapter] { return adapter.flushSessions(1); });
+    EXPECT_TRUE(waitFor(
+        [&]
+        {
+            return bucketMetrics().retries[static_cast<std::size_t>(indexer_client::RetryCause::VersionConflict)] == 1;
+        }))
+        << "the 409 never entered the retry lane";
+    const auto outcomes = flushed.get();
+
+    ASSERT_EQ(1U, outcomes.size());
+    EXPECT_FALSE(outcomes[0].ok);
+    EXPECT_EQ(ConnectorError::Cause::Unavailable, outcomes[0].cause) << outcomes[0].reason;
+    EXPECT_TRUE(waitFor(
+        [&] { return bucketMetrics().dropped[static_cast<std::size_t>(indexer_client::DropCause::Cancelled)] == 1; }))
+        << "the parked upsert was never counted as cancelled";
+    EXPECT_TRUE(waitFor([&] { return bucketMetrics().retainedBytes == 0; })) << "the cancelled upsert kept its payload";
+    EXPECT_EQ(invsync::indexer::AbandonedWrite::Settled, adapter.settleAbandoned());
+    EXPECT_EQ(0U, charge()) << "the abandoned result kept its reserve";
+    std::this_thread::sleep_for(1200ms); // Past the parked op's 1 s backoff.
+    EXPECT_EQ(1U, sourcesOf(node, "K").size()) << "the cancelled upsert was sent again";
+}
+
+// ---- The bulk cap boundary: a plain upsert may fall back, a versioned one never does ---------------------------
+
+namespace
+{
+    enum class Boundary
+    {
+        AtCap,
+        OneOver
+    };
+} // namespace
+
+class IndexerClientSyncAdapterBoundary : public IndexerClientSyncAdapter
+{
+protected:
+    /// Stages `version`'s upsert of a 4008-byte body once on a client with the default spec to measure its NDJSON
+    /// request, then again on a fresh client whose `bulk.maxBytes` is that size (AtCap) or one byte less (OneOver);
+    /// the chunk cap and the quota stay far away. Returns the second batch's outcome; `m_scripted` keeps the size.
+    SessionOutcome stageAtBoundary(const std::string& version, Boundary boundary)
+    {
+        m_node = startNode();
+        startRuntime();
+        makeClient(testSpec());
+        {
+            auto& probe = makeAdapter(options(1 * MIB));
+            stageUpsert(probe, version);
+            probe.endSession();
+            const auto probed = probe.flushSessions(1);
+            EXPECT_TRUE(probed.size() == 1 && probed[0].ok)
+                << "the probe was not stored: " << (probed.empty() ? std::string {} : probed[0].reason);
+            const auto bodies = bulkBodies(*m_node.fake);
+            EXPECT_EQ(1U, bodies.size());
+            m_scripted = bodies.empty() ? 0 : bodies.front().size();
+            EXPECT_EQ(preservingLines("b", m_doc, version).size(), m_scripted);
+        }
+        auto spec = testSpec();
+        spec.bulk.maxBytes = boundary == Boundary::AtCap ? m_scripted : m_scripted - 1;
+        remakeClient(spec);
+        auto& adapter = makeAdapter(options(1 * MIB));
+        stageUpsert(adapter, version);
+        adapter.endSession();
+        const auto outcomes = adapter.flushSessions(1);
+        EXPECT_EQ(1U, outcomes.size());
+        return outcomes.empty() ? SessionOutcome {} : outcomes.front();
+    }
+
+    void stageUpsert(Adapter& adapter, const std::string& version)
+    {
+        if (version.empty())
+        {
+            adapter.bulkIndex("b", INDEX, m_doc);
+        }
+        else
+        {
+            adapter.bulkIndex("b", INDEX, m_doc, version, UnchangedDocument::Write);
+        }
+    }
+
+    Node m_node;
+    std::size_t m_scripted {0};
+    const std::string m_doc {document('b', 4000)};
+};
+
+TEST_F(IndexerClientSyncAdapterBoundary, PlainUpsertAtCapStaysScripted)
+{
+    const auto outcome = stageAtBoundary({}, Boundary::AtCap);
+
+    EXPECT_TRUE(outcome.ok) << outcome.reason;
+    const auto bodies = bulkBodies(*m_node.fake);
+    ASSERT_EQ(2U, bodies.size());
+    EXPECT_EQ(preservingLines("b", m_doc), bodies[1]);
+    EXPECT_EQ(0U, preservingFallbacks());
+}
+
+TEST_F(IndexerClientSyncAdapterBoundary, PlainUpsertOneOverFallsBackPlain)
+{
+    // One byte over the cap as a script, far under it as a plain `index`: written plain (the annotation is not kept
+    // on this write), stored, counted once.
+    const auto outcome = stageAtBoundary({}, Boundary::OneOver);
+
+    EXPECT_TRUE(outcome.ok) << outcome.reason;
+    const auto bodies = bulkBodies(*m_node.fake);
+    ASSERT_EQ(2U, bodies.size());
+    EXPECT_EQ(std::string(R"({"index":{"_index":")") + INDEX + R"(","_id":"b"}})" + "\n" + m_doc + "\n", bodies[1]);
+    EXPECT_EQ(1U, preservingFallbacks());
+}
+
+TEST_F(IndexerClientSyncAdapterBoundary, VersionedUpsertAtCapStaysScripted)
+{
+    const auto outcome = stageAtBoundary("7", Boundary::AtCap);
+
+    EXPECT_TRUE(outcome.ok) << outcome.reason;
+    const auto bodies = bulkBodies(*m_node.fake);
+    ASSERT_EQ(2U, bodies.size());
+    EXPECT_EQ(preservingLines("b", m_doc, "7"), bodies[1]);
+    EXPECT_EQ(0U, preservingFallbacks());
+}
+
+TEST_F(IndexerClientSyncAdapterBoundary, VersionedUpsertOverCapIsRefused)
+{
+    // A versioned upsert never falls back to a plain write (it would lose the version guard): refused, never sent.
+    const auto outcome = stageAtBoundary("7", Boundary::OneOver);
+
+    EXPECT_FALSE(outcome.ok);
+    EXPECT_EQ(ConnectorError::Cause::DocumentRejected, outcome.cause) << outcome.reason;
+    EXPECT_EQ(1U, bulkBodies(*m_node.fake).size()) << "only the probe reached the indexer";
+    EXPECT_EQ(0U, preservingFallbacks());
 }
 
 TEST_F(IndexerClientSyncAdapter, AddRefusalFailsOnlyItsSession)
@@ -746,7 +1181,9 @@ TEST_F(IndexerClientSyncAdapter, AddRefusalFailsOnlyItsSession)
 
     auto writer = m_client->writer(invsync::indexer::INVENTORY_BUCKET);
     ASSERT_NE(nullptr, writer);
-    for (int i = 0; charge() < spec.quotaBytes - 9000; ++i)
+    // Each occupant charges 4126 B; an upsert of a 108-byte body charges 2936 B as a script (2823 + _id + body) and
+    // the 8008-byte one 10838 B. Room left in (6374, 10500]: both small ones fit, the large one never does.
+    for (int i = 0; charge() < spec.quotaBytes - 10500; ++i)
     {
         indexer_client::Op occupant;
         occupant.index = INDEX;
@@ -777,11 +1214,13 @@ TEST_F(IndexerClientSyncAdapter, AddRefusalFailsOnlyItsSession)
 
 // The cuts of a fixed sequence (index, delete and versioned ops, one `_id` that escapes) under a fixed
 // cap. Pinned on the adapter's own chunkCap/estimateCharge before they moved to indexer_client/chunking.hpp; the
-// extraction keeps them. Each committed chunk is one `_bulk`.
+// extraction keeps them. Each committed chunk is one `_bulk`. Both upserts are preserving: an unversioned one is
+// estimated at 3186 + _id + body, a versioned one at 3187 + _id + body (one version digit), a delete at 2143 + _id;
+// under 15500 B that gives {5, 4, 4, 5, 4, 2}.
 TEST_F(IndexerClientSyncAdapter, CharacterizationChunkCuts)
 {
     auto node = startNode();
-    auto& adapter = startAll(testSpec(), options(12000));
+    auto& adapter = startAll(testSpec(), options(15500));
 
     for (int i = 0; i < 24; ++i)
     {
@@ -803,7 +1242,7 @@ TEST_F(IndexerClientSyncAdapter, CharacterizationChunkCuts)
     {
         cuts.push_back(request.size());
     }
-    EXPECT_EQ((std::vector<std::size_t> {4, 4, 4, 4, 4, 3, 1}), cuts);
+    EXPECT_EQ((std::vector<std::size_t> {5, 4, 4, 5, 4, 2}), cuts);
 }
 
 TEST_F(IndexerClientSyncAdapter, ReservesDoNotStarveBatch)
@@ -873,12 +1312,27 @@ TEST_F(IndexerClientSyncAdapter, VersionedEstimateMatchesCharge)
         m_adapters.clear();
         ASSERT_TRUE(waitFor([this] { return charge() == 0; })) << "the abandoned group never returned its reserve";
     }
-    ASSERT_GT(perOp, 4000U) << "a versioned op is encoded twice";
+    // The preserving form carries the 2008-byte body once (params.doc, an empty upsert) plus the script.
+    ASSERT_GT(perOp, 2008U + invsync::indexer::RESULT_RESERVE_BYTES) << "the body and the script are charged";
+    ASSERT_LT(perOp, 2U * 2008U + invsync::indexer::RESULT_RESERVE_BYTES) << "the body travels once";
 
     // With a cap of 3.5 ops the adapter must cut after three: an estimate below the real charge would let
     // a fourth in, and a chunk would pass its cap. One chunk is one `_bulk` here (one unresolved at a time).
+    // estimateCharge of one of these ops (IndexVersionedScript + ReplacePreserving, scripted form only):
+    // action frame 64 + index 31 + id (2 for v0-v9, 3 for v10-v11) + reserve 2048 + preserving frame 1024
+    // + version 1 + framed paths 19 + body 2008 = 5197 (or 5198). Three fit under the cap, a fourth never
+    // does, so twelve ops cut exactly {3,3,3,3}.
+    const auto cap = perOp * 7 / 2;
+    const auto shortEstimate = indexer_client::estimateCharge(upsertOp("v0", document('v', 2000), "7"),
+                                                              invsync::indexer::RESULT_RESERVE_BYTES);
+    const auto longEstimate = indexer_client::estimateCharge(upsertOp("v10", document('v', 2000), "7"),
+                                                             invsync::indexer::RESULT_RESERVE_BYTES);
+    ASSERT_EQ(5197U, shortEstimate);
+    ASSERT_EQ(5198U, longEstimate);
+    ASSERT_LE(3U * longEstimate, cap) << "three ops must fit under the cap";
+    ASSERT_GT(4U * shortEstimate, cap) << "a fourth op must never fit";
     auto node = m_nodes.front();
-    auto& adapter = makeAdapter(options(perOp * 7 / 2));
+    auto& adapter = makeAdapter(options(cap));
     for (int i = 0; i < 12; ++i)
     {
         adapter.bulkIndex("v" + std::to_string(i), INDEX, document('v', 2000), "7", UnchangedDocument::Write);
@@ -888,47 +1342,51 @@ TEST_F(IndexerClientSyncAdapter, VersionedEstimateMatchesCharge)
 
     ASSERT_EQ(1U, outcomes.size());
     EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
-    std::size_t total {0};
+    std::vector<std::size_t> cuts;
     for (const auto& request : node.bulk->received())
     {
-        EXPECT_LE(request.size(), 3U) << "a chunk estimated below what the library charges for it";
-        total += request.size();
+        cuts.push_back(request.size());
     }
-    EXPECT_EQ(12U, total);
+    EXPECT_EQ((std::vector<std::size_t> {3, 3, 3, 3}), cuts) << "the cuts do not follow estimateCharge";
 }
 
 TEST_F(IndexerClientSyncAdapter, OpLargerThanCapGoesAlone)
 {
+    // A small upsert (108-byte body) is estimated at 3301 B, the big one (6008 bytes) at 9197 B: under a 7000-byte
+    // cap two small ones share a chunk and the big one, above the cap, goes alone.
     auto node = startNode();
-    auto& adapter = startAll(testSpec(), options(3000));
+    auto& adapter = startAll(testSpec(), options(7000));
 
     stage(adapter, "small-1", document('a', 100));
-    stage(adapter, "big", document('b', 6000));
     stage(adapter, "small-2", document('c', 100));
+    stage(adapter, "big", document('b', 6000));
+    stage(adapter, "small-3", document('d', 100));
     adapter.endSession();
     const auto outcomes = adapter.flushSessions(1);
 
     ASSERT_EQ(1U, outcomes.size());
     EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
-    const auto requests = node.bulk->received();
-    ASSERT_EQ(3U, requests.size()) << "the op above the cap must not share a chunk";
-    for (const auto& request : requests)
+    std::vector<std::size_t> cuts;
+    for (const auto& request : node.bulk->received())
     {
-        EXPECT_EQ(1U, request.size());
+        cuts.push_back(request.size());
     }
+    EXPECT_EQ((std::vector<std::size_t> {2, 1, 1}), cuts)
+        << "small adjacent ops share a chunk; the op above the cap must not share one";
 }
 
 TEST_F(IndexerClientSyncAdapter, BlockTimeoutIsUnavailable)
 {
     // The cap is forced past half the quota, which the production cap formula never does: the committed
     // chunk keeps the room (the fake holds it), the next one cannot grow and the add gives up at the
-    // bucket's block timeout.
+    // bucket's block timeout. Each upsert (1008-byte body) is estimated at 4196 B and charged 3833 B: a 13 KiB cap
+    // takes three per chunk (11499 B held), the quota's remaining 4885 B take one more and the fifth blocks.
     startNode(BulkScript::items().held());
     auto spec = testSpec();
     spec.quotaBytes = 16 * 1024;
     spec.bulk.maxBytes = 8 * 1024;
     spec.overflow.blockTimeout = 200ms;
-    auto opts = options(12 * 1024);
+    auto opts = options(13 * 1024);
     opts.budgets.stateful = 3000ms;
     auto& adapter = startAll(spec, opts);
 
@@ -943,6 +1401,8 @@ TEST_F(IndexerClientSyncAdapter, BlockTimeoutIsUnavailable)
     ASSERT_EQ(1U, outcomes.size());
     EXPECT_FALSE(outcomes[0].ok);
     EXPECT_EQ(ConnectorError::Cause::Unavailable, outcomes[0].cause) << outcomes[0].reason;
+    EXPECT_EQ(1U, rejected(indexer_client::RejectCause::SubmitTimeout))
+        << "the add gave up at the block timeout, not at the batch deadline";
     EXPECT_LT(millisSince(started), 5000);
 }
 
@@ -965,7 +1425,8 @@ TEST_F(IndexerClientSyncAdapter, RepeatedKeyWaitsRetry)
     ASSERT_EQ(2U, outcomes.size());
     EXPECT_TRUE(outcomes[0].ok) << outcomes[0].reason;
     EXPECT_TRUE(outcomes[1].ok) << outcomes[1].reason;
-    const std::vector<std::string> expected {R"({"v":"A"})", R"({"v":"A"})", R"({"v":"B"})"};
+    const std::vector<std::string> expected {
+        preservingSource(R"({"v":"A"})"), preservingSource(R"({"v":"A"})"), preservingSource(R"({"v":"B"})")};
     EXPECT_EQ(expected, sourcesOf(node, "K")) << "the older write of a key reached the indexer after the newer one";
 }
 
@@ -1376,7 +1837,7 @@ TEST_F(IndexerClientSyncAdapter, ExpiryKeepsResolvedSessions)
     auto node = startNode();
     node.bulk->push(BulkScript::items());
     node.bulk->push(BulkScript::items().held());
-    auto opts = options(4000);
+    auto opts = options(5000); // One upsert of a 1008-byte body (4196 B estimated) fits, two never do.
     opts.budgets.stateful = 1000ms;
     opts.budgets.statefulRetry = 500ms;
     auto& adapter = startAll(testSpec(), opts);
@@ -1444,28 +1905,69 @@ TEST_F(IndexerClientSyncAdapter, QueryBarrierAfterBatchExpiry)
     // s1 is committed and held by the indexer, s2 stays open behind it. The batch deadline passes, then a
     // by-query arrives (its own, later deadline): the barrier expires the batch, keeps waiting for the abandoned
     // chunk, finds the open chunk gone and sends the query. No hang, no crash; both sessions fail.
-    auto node = startNode();
+    // Responses still held by the fake when the by-query arrives: a held response leaves that count only after the
+    // latch has opened, so a non-zero count means the by-query went out before the release.
+    auto heldAtQuery = std::make_shared<std::atomic<std::size_t>>(0);
+    auto fake = std::make_shared<std::weak_ptr<FakeIndexer>>();
+    auto node = startNode(BulkScript::items(),
+                          false,
+                          DBQ_OK,
+                          0ms,
+                          [heldAtQuery, fake]
+                          {
+                              if (const auto indexer = fake->lock())
+                              {
+                                  heldAtQuery->store(indexer->heldNow());
+                              }
+                          });
+    *fake = node.fake;
     node.bulk->push(BulkScript::items().held());
-    auto opts = options(4000);
+    auto opts = options(5000); // One upsert of a 1008-byte body (4196 B estimated) fits, two never do.
     opts.budgets.stateful = 500ms;
     opts.budgets.statefulRetry = 500ms;
     auto& adapter = startAll(testSpec(), opts);
 
+    const auto firstAdd = Clock::now();
     for (const auto* id : {"s1", "s2"})
     {
         stage(adapter, id, document('a', 1000));
         adapter.endSession();
     }
+    // s1 is on the wire, alone in its own `_bulk`, before the batch deadline: the chunk the barrier must wait
+    // for is the abandoned one, not one that never left.
+    ASSERT_TRUE(waitFor([&] { return !node.bulk->received().empty(); }, 400ms)) << "s1 never reached the indexer";
+    const auto sent = node.bulk->received();
+    ASSERT_EQ(1U, sent.size());
+    ASSERT_EQ(1U, sent[0].size());
+    ASSERT_TRUE(sent[0][0].id.has_value());
+    EXPECT_EQ("s1", *sent[0][0].id);
+    for (const auto& request : node.fake->requests())
+    {
+        if (request.path.find("_bulk") != std::string::npos)
+        {
+            EXPECT_LT(request.receivedAt, firstAdd + 500ms) << "s1 reached the indexer after the batch deadline";
+        }
+    }
     std::this_thread::sleep_for(700ms); // The batch deadline (500 ms from the first add) has passed.
 
+    Clock::time_point releasedAt;
     std::thread releaser {[&]
                           {
                               std::this_thread::sleep_for(300ms);
+                              releasedAt = Clock::now();
                               node.fake->releaseHeld();
                           }};
     EXPECT_NO_THROW(adapter.deleteByQuery(INDEX, "007", "c1"));
     releaser.join();
-    EXPECT_EQ(1U, node.fake->hits(node.dbqRule)) << "the by-query did not go out after the pending chunk resolved";
+    ASSERT_EQ(1U, node.fake->hits(node.dbqRule)) << "the by-query did not go out after the pending chunk resolved";
+    for (const auto& request : node.fake->requests())
+    {
+        if (request.path.find("_delete_by_query") != std::string::npos)
+        {
+            EXPECT_GE(request.receivedAt, releasedAt) << "the by-query overtook the abandoned _bulk";
+        }
+    }
+    EXPECT_EQ(0U, heldAtQuery->load()) << "the by-query arrived while the abandoned _bulk was still held";
 
     const auto outcomes = adapter.flushSessions(2);
     ASSERT_EQ(2U, outcomes.size());
