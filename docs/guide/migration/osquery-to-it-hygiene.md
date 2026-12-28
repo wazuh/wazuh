@@ -62,7 +62,7 @@ rows have no Syscollector equivalent.
 | **Hardware** | `system_info`, `cpu_info`, `memory_info` | &lt; 4.14 | All platforms. |
 | **Network** | `interface_addresses`, `interface_details` | &lt; 4.14 | All platforms. |
 | **Ports** | `listening_ports` | &lt; 4.14 | All platforms. |
-| **Users** | `users`, `logged_in_users`, `user_groups` | 4.14 | All platforms (one document per user consolidates all sources). Linux also adds `shadow` (password policy) and `sudoers`. macOS also adds `sudoers`; password metadata and `is_hidden`/`created`/auth-failure fields come from Directory Services via `users`. Windows does not have `shadow` or `sudoers`; adds `user_type` (account type) and `uuid` (SID). |
+| **Users** | `users`, `logged_in_users`, `user_groups` | 4.14 | All platforms (one document per user consolidates all sources). Linux also adds `shadow` (password policy) and `sudoers`. macOS also adds `sudoers`; password metadata and `is_hidden`/`created`/auth-failure fields come from Directory Services via `users`. Windows does not have `shadow` or `sudoers`; adds `user_type` (account type) and `uuid` (SID), and reports the account state in `user.password.status` (`locked` when disabled). |
 | **Groups** | `groups`, `user_groups` | 4.14 | All platforms. `user_groups` is resolved to a `group.users` member list (not a separate document). Linux: no `description` or `uuid` (not available in `/etc/group`). Windows: adds `description` and `uuid` (Windows SID). macOS: adds `description`, `uuid`, and `is_hidden` from Directory Services. |
 | **Services** | `systemd_units` (Linux), `services` (Windows), `launchd` (macOS) | 4.14 | Platform-specific source. On Linux the systemd D-Bus API is used; additional fields `enabled`, `following`, `object_path`, and `target.*` have no OSquery equivalent. On macOS the launchd plist reader adds `restart`, `frequency`, `starts_on_*`, and log file paths. |
 | **Browser Extensions** | `chrome_extensions`, `firefox_addons` | 4.14 | Chrome/Chromium and Firefox on all platforms. Windows also collects `ie_extensions` (IE/Edge legacy). macOS also collects `safari_extensions`. Safari is not available on Linux or Windows. Syscollector also reads the other Chromium-based browsers; see [the per-platform list](../../ref/modules/syscollector/configuration.md#browser_extensions). |
@@ -456,18 +456,18 @@ SELECT header FROM sudoers;
 |---|---|---|---|
 | `users` | `username` | `user.name` | |
 | `users` | `uid` | `user.id` | String in both versions |
-| `users` | `gid` | `user.group.id` | |
-| `users` | `shell` | `user.shell` | |
-| `users` | `directory` | `user.home` | |
+| `users` | `gid` | `user.group.id` | On Windows it is the primary group id, so it does not change with local group membership; `null` when it cannot be read |
+| `users` | `shell` | `user.shell` | `null` on Windows |
+| `users` | `directory` | `user.home` | On Windows, environment variables such as `%systemroot%` are expanded |
 | `users` | `description` | `user.full_name` | May be `null` if not set |
 | `logged_in_users` | `time` | `user.last_login` | ISO 8601. On Linux, the newest of `lastlog`, `lastlog2` and the open sessions |
 | `logged_in_users` | `tty` | `login.tty` | Of the most recent open session |
 | `logged_in_users` | `type` | `login.type` | Of the most recent open session |
-| `logged_in_users` | `pid` | `process.pid` | PID of the most recent open session; `0` when the user has none |
+| `logged_in_users` | `pid` | `process.pid` | PID of the most recent open session; `null` when the user has none |
 | `logged_in_users` | `host` | `host.ip` | Array with the remote host of every open session |
-| `shadow` | `password_status` | `user.password.status` | Linux only |
+| `shadow` | `password_status` | `user.password.status` | Linux. On Windows it is `locked` when the account is disabled and `active` otherwise, or `null` when the state cannot be read |
 | `shadow` | `hash_alg` | `user.password.hash_algorithm` | Linux only |
-| `shadow` | `last_change` | `user.password.last_change` | Unix epoch |
+| `shadow` | `last_change` | `user.password.last_change` | Unix epoch in seconds; `null` when unknown, `0` or above 2147483647. The date is also sent in `user.password.last_set_time` (ISO 8601) |
 | `shadow` | `min` / `max` | `user.password.min_days_between_changes` / `user.password.max_days_between_changes` | |
 | `shadow` | `warning` | `user.password.warning_days_before_expiration` | |
 | `shadow` | `inactive` | `user.password.inactive_days` | |

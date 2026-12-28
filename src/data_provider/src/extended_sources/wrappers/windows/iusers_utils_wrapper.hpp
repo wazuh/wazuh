@@ -15,6 +15,7 @@
 #include <limits>
 #include <set>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,13 +31,15 @@ struct User
     std::string type;
     std::string directory;
     std::uint64_t password_last_change{0};
+    std::optional<bool> account_disabled;
 
     bool operator==(const User& other) const
     {
         return uid == other.uid && gid == other.gid && sid == other.sid &&
                username == other.username && full_name == other.full_name &&
                description == other.description && type == other.type &&
-               directory == other.directory && password_last_change == other.password_last_change;
+               directory == other.directory && password_last_change == other.password_last_change &&
+               account_disabled == other.account_disabled;
     }
 };
 
