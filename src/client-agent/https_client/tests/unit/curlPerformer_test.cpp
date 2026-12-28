@@ -1882,6 +1882,57 @@ TEST(CurlPerformerTest, ResponseFilePathStreamsToTheFileNotMemory)
     std::remove(path.c_str());
 }
 
+#ifdef __linux__ // Needs /dev/full, which takes a small body in the buffer and fails when it is flushed.
+namespace
+{
+    HttpResponse downloadSmallBodyToFullDisk(long httpCode)
+    {
+        auto mock = std::make_unique<NiceMock<MockCurlHandle>>();
+        auto* handle = mock.get();
+        allowOtherOptions(*handle);
+        std::FILE* sink = nullptr;
+
+        EXPECT_CALL(*handle, captureResponseToFile(NotNull(), _))
+        .WillOnce(Invoke(
+                      [&](std::FILE * file, uint64_t) -> bool
+        {
+            sink = file;
+            return true;
+        }));
+        EXPECT_CALL(*handle, perform())
+        .WillOnce(Invoke(
+                      [&]() -> TransportStatus
+        {
+            EXPECT_EQ(12u, std::fwrite("CONFIG-BYTES", 1, 12, sink));
+            return TransportStatus::Ok;
+        }));
+        EXPECT_CALL(*handle, responseCode()).WillOnce(Return(httpCode));
+
+        HttpRequestSpec spec;
+        spec.target = "/download";
+        spec.responseFilePath = "/dev/full";
+
+        return makePerformer(makeConfig(HC_VERIFY_NONE), std::move(mock)).perform(spec);
+    }
+}
+
+TEST(CurlPerformerTest, ASmallBodyThatDoesNotFitOnTheDiskIsAFailedWrite)
+{
+    const auto response = downloadSmallBodyToFullDisk(200);
+    EXPECT_EQ(TransportStatus::OtherError, response.status);
+    EXPECT_EQ(ENOSPC, response.fileWriteError);
+    EXPECT_TRUE(stoppedByAgent(response));
+}
+
+TEST(CurlPerformerTest, AnErrorReplyThatDoesNotFitOnTheDiskKeepsItsStatus)
+{
+    const auto response = downloadSmallBodyToFullDisk(401);
+    EXPECT_EQ(TransportStatus::Ok, response.status);
+    EXPECT_EQ(401, response.httpCode);
+    EXPECT_EQ(0, response.fileWriteError);
+}
+#endif
+
 TEST(CurlPerformerTest, UnopenableResponseFileFailsWithoutPerforming)
 {
     auto mock = std::make_unique<NiceMock<MockCurlHandle>>();

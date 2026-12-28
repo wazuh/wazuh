@@ -261,8 +261,8 @@ struct HttpResponse
     bool contentDecodingFailed {false};
     /// The reply was larger than HttpRequestSpec::maxResponseBytes and the transfer was stopped.
     bool sizeLimitExceeded {false};
-    /// errno of the write to HttpRequestSpec::responseFilePath that stopped the transfer (ENOSPC on
-    /// a full disk), 0 if none did.
+    /// errno of the write to HttpRequestSpec::responseFilePath that stopped the transfer, or of
+    /// closing that file (ENOSPC on a full disk), 0 if none failed.
     int fileWriteError {0};
 };
 
