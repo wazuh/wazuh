@@ -8,11 +8,14 @@
 # validate_uninstall, in the deb prerm and in the rpm %preun, asks wazuh-agentd whether the package can
 # be removed. Any local user can read the arguments of a running process, so the Server API token and
 # login must reach it through its standard input only. Each case runs the functions taken from the
-# shipped files against a stub wazuh-agentd that records its arguments and its input.
+# shipped files against a stub wazuh-agentd that records its arguments and its input, under strace to
+# see the arguments of every other process too.
 #
-# Plain POSIX sh; CI runs it under dash and bash:
+# Plain POSIX sh, needs strace; CI runs it under dash and bash:
 #   sh src/init/tests/test_uninstall_validation.sh
 #   bash src/init/tests/test_uninstall_validation.sh
+
+command -v strace > /dev/null || { echo "This suite needs strace" >&2; exit 1; }
 
 REPO=$(cd "$(dirname "$0")/../../.." && pwd)
 TMP=$(mktemp -d)
@@ -37,7 +40,7 @@ same() {
 }
 
 DIR="$TMP/ossec"
-mkdir -p "$DIR/bin" "$DIR/etc" "$TMP/bin"
+mkdir -p "$DIR/bin" "$DIR/etc"
 
 cat > "$DIR/bin/wazuh-agentd" <<STUB
 #!/bin/sh
@@ -46,13 +49,7 @@ cat > "$TMP/stdin"
 exit \$(cat "$TMP/answer")
 STUB
 
-# The shells have printf built in. A printf command would show the credentials in its own arguments.
-cat > "$TMP/bin/printf" <<STUB
-#!/bin/sh
-touch "$TMP/external-printf"
-exec /usr/bin/printf "\$@"
-STUB
-chmod +x "$DIR/bin/wazuh-agentd" "$TMP/bin/printf"
+chmod +x "$DIR/bin/wazuh-agentd"
 
 # functions_of <file> <indentation>: the functions validate_uninstall needs, as the file defines them
 functions_of() {
@@ -65,14 +62,34 @@ functions_of "$REPO/packages/debs/SPECS/wazuh-agent/debian/prerm" "" > "$TMP/deb
 functions_of "$REPO/packages/rpms/SPECS/wazuh-agent.spec" "  " \
     | sed -e 's/%%/%/g' -e "s|%{_localstatedir}|$DIR|g" > "$TMP/rpm"
 
+# As each package runs them: the prerm sets -e and the %preun does not, and both go on after the check
+echo 'set -e; . "$0"; validate_uninstall; touch "$1"' > "$TMP/run-deb"
+echo '. "$0"; validate_uninstall; touch "$1"' > "$TMP/run-rpm"
+
 # validate <package> <answer> [VARIABLE=value...]: sets $status and $output
 validate() {
     package=$1
     echo "$2" > "$TMP/answer"
     shift 2
-    rm -f "$TMP/args" "$TMP/stdin" "$TMP/external-printf"
-    output=$(env PATH="$TMP/bin:$PATH" DIR="$DIR" "$@" "$SH" -c 'set -e; . "$0"; validate_uninstall' "$TMP/$package" 2>&1)
+    rm -f "$TMP/args" "$TMP/stdin" "$TMP/continued" "$TMP/trace"
+    output=$(env DIR="$DIR" "$@" strace -f -s 4096 -e trace=execve,execveat -o "$TMP/trace" \
+        "$SH" -c "$(cat "$TMP/run-$package")" "$TMP/$package" "$TMP/continued" 2>&1)
     status=$?
+}
+
+exists() { if [ -e "$1" ]; then echo yes; else echo no; fi; }
+
+# hidden <name>: the last run showed no credential in the arguments of any process, nor in its output
+hidden() {
+    same "$1: the processes are traced" yes "$(grep -q 'execve(' "$TMP/trace" && echo yes || echo no)"
+    same "$1: no process has a credential as an argument" "" "$(grep -F -e "$TOKEN" -e "$LOGIN_PART" "$TMP/trace")"
+    same "$1: the output shows no credential" "" "$(echo "$output" | grep -F -e "$TOKEN" -e "$LOGIN_PART")"
+}
+
+# stops <name>: the last run ended in the check, before the rest of the package script
+stops() {
+    same "$1: the removal stops" 1 $status
+    same "$1: nothing runs after the check" no "$(exists "$TMP/continued")"
 }
 
 # lines <line>...: what the stub records when it gets those lines
@@ -82,6 +99,8 @@ HOST=manager.example:55000
 OPTIONS=$(lines --uninstall-auth-stdin "--uninstall-auth-host=$HOST" --uninstall-ssl-verify=true)
 TOKEN=eyJ.token.sig
 LOGIN="api user:p a's\"s\$w\\n%s"
+# The part of the login that strace prints without escaping
+LOGIN_PART="user:p a's"
 
 for package in deb rpm; do
     echo "$package:"
@@ -89,32 +108,32 @@ for package in deb rpm; do
     same "$package: the functions are found" 3 "$(grep -c '() {$' "$TMP/$package")"
 
     validate $package 0 VALIDATION_HOST=$HOST VALIDATION_SSL_VERIFY=true VALIDATION_TOKEN=$TOKEN "VALIDATION_LOGIN=$LOGIN"
-    same "$package: an authorized removal continues" 0 $status
-    same "$package: only the options are arguments" "$OPTIONS" "$(cat "$TMP/args")"
-    same "$package: token and login go to the standard input" "$(lines "$TOKEN" "$LOGIN")" "$(cat "$TMP/stdin")"
-    same "$package: no printf command is run" no "$([ -e "$TMP/external-printf" ] && echo yes || echo no)"
+    same "$package, authorized: the script goes on" "0 yes" "$status $(exists "$TMP/continued")"
+    same "$package, authorized: only the options are arguments" "$OPTIONS" "$(cat "$TMP/args")"
+    same "$package, authorized: token and login go to the standard input" "$(lines "$TOKEN" "$LOGIN")" "$(cat "$TMP/stdin")"
+    hidden "$package, authorized"
 
     validate $package 0 VALIDATION_HOST=$HOST VALIDATION_SSL_VERIFY=true VALIDATION_TOKEN=$TOKEN
-    same "$package: a token alone is the first line" "$TOKEN|" "$(tr '\n' '|' < "$TMP/stdin" | sed 's/|$//')"
-    same "$package: a token alone is not an argument" "$OPTIONS" "$(cat "$TMP/args")"
+    same "$package, token alone: it is the first line" "$TOKEN||" "$(tr '\n' '|' < "$TMP/stdin")"
+    same "$package, token alone: only the options are arguments" "$OPTIONS" "$(cat "$TMP/args")"
+    hidden "$package, token alone"
 
     validate $package 0 VALIDATION_HOST=$HOST VALIDATION_SSL_VERIFY=true "VALIDATION_LOGIN=$LOGIN"
-    same "$package: a login alone is the second line" "$(lines "" "$LOGIN")" "$(cat "$TMP/stdin")"
-    same "$package: a login alone is not an argument" "$OPTIONS" "$(cat "$TMP/args")"
+    same "$package, login alone: it is the second line" "$(lines "" "$LOGIN")" "$(cat "$TMP/stdin")"
+    same "$package, login alone: only the options are arguments" "$OPTIONS" "$(cat "$TMP/args")"
+    hidden "$package, login alone"
 
-    validate $package 1 VALIDATION_HOST=$HOST VALIDATION_SSL_VERIFY=true "VALIDATION_LOGIN=$LOGIN"
-    same "$package: a refused removal stops" 1 $status
-    case "$output" in
-        *"p a's"*) fail "$package: the output does not show the login" "$output" ;;
-        *) pass "$package: the output does not show the login" ;;
-    esac
+    validate $package 1 VALIDATION_HOST=$HOST VALIDATION_SSL_VERIFY=true VALIDATION_TOKEN=$TOKEN "VALIDATION_LOGIN=$LOGIN"
+    stops "$package, refused"
+    hidden "$package, refused"
 
     validate $package 0 VALIDATION_HOST=$HOST
-    same "$package: without credentials the removal stops" 1 $status
-    same "$package: without credentials wazuh-agentd is not run" no "$([ -e "$TMP/args" ] && echo yes || echo no)"
+    stops "$package, no credentials"
+    same "$package, no credentials: wazuh-agentd is not run" no "$(exists "$TMP/args")"
 
     validate $package 0 VALIDATION_TOKEN=$TOKEN
-    same "$package: without a host the removal stops" 1 $status
+    stops "$package, no host"
+    same "$package, no host: wazuh-agentd is not run" no "$(exists "$TMP/args")"
 done
 
 echo
