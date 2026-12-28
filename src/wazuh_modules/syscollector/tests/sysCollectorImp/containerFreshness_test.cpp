@@ -147,7 +147,8 @@ TEST(ContainerFreshnessStartTimeTest, AProcessExitingDuringTheReadIsGone)
             ::_exit(0);
         }
 
-        EXPECT_NO_THROW(while (processStartTime(pid)) {});
+        // Throwing fails the test.
+        while (processStartTime(pid)) {}
     }
 
     ::signal(SIGCHLD, previous);
