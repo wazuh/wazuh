@@ -42,12 +42,6 @@ constexpr const char* kRpmBdbProbes[]    = {"/var/lib/rpm/Packages", "/usr/lib/s
 
 constexpr std::chrono::seconds kSqliteTimeLimit{30};
 
-/// The agent failed to read a database, as opposed to the database being unusable.
-struct ReadFailure : std::runtime_error
-{
-    using std::runtime_error::runtime_error;
-};
-
 /// A file we do not use: an unexpected type, or over a limit.
 struct RefusedFile : std::runtime_error
 {
@@ -63,7 +57,7 @@ struct OverLimit : std::runtime_error
 /// @return false when it is absent.
 bool Usable(FileState state, const std::string& path)
 {
-    if (state == FileState::Error) throw ReadFailure{"Failed to read '" + path + "'"};
+    if (state == FileState::Error) throw std::runtime_error{"Failed to read '" + path + "'"};
     if (state == FileState::Refused) throw RefusedFile{"Refused '" + path + "'"};
     return state == FileState::Ok;
 }
@@ -100,7 +94,7 @@ class TempDbCopy final
         {
             char tmpl[] = "/tmp/wazuh_cbaseline_rpmdb_XXXXXX";
             if (::mkdtemp(tmpl) == nullptr) {
-                throw ReadFailure{"Failed to create temp dir for rpmdb copy"};
+                throw std::runtime_error{"Failed to create temp dir for rpmdb copy"};
             }
             m_dir.path = tmpl;
             m_copy     = m_dir.path + "/rpmdb";
@@ -147,7 +141,8 @@ class TempDbCopy final
 };
 
 /// Whether every chain of linked pages in a Berkeley DB hash file ends. libdb
-/// follows them inside a single call, which never returns on a cycle.
+/// follows them inside a single call, which never returns on a cycle and reads
+/// a whole record into memory, so one over the limit is refused here.
 [[nodiscard]] bool BdbChainsEnd(const std::string& path)
 {
     constexpr std::size_t kPageHeaderSize = 26;
@@ -175,28 +170,45 @@ class TempDbCopy final
     if (ec || maxBucket >= pages) return false; // libdb visits every bucket.
 
     std::vector<uint32_t> next(pages, 0);
+    std::vector<bool>     overflow(pages, false);
 
     for (uint32_t page = 1; page < pages; ++page) {
         file.seekg(static_cast<std::streamoff>(page) * pageSize);
         if (!file.read(header, kPageHeaderSize)) return false;
 
         const auto type = static_cast<uint8_t>(header[25]);
-        if (type == kHash || type == kHashUnsorted || type == kOverflow) {
-            next[page] = word(16) < pages ? word(16) : 0;
-        } else if (type != kUnused && type != kHashMeta) {
+        if (type != kUnused && type != kHashUnsorted && type != kOverflow && type != kHashMeta && type != kHash) {
             return false; // rpm stores no duplicate keys, the only use of other types here.
         }
+
+        // Whatever the type: libdb follows the link without looking at it.
+        next[page]     = word(16) < pages ? word(16) : 0;
+        overflow[page] = type == kOverflow;
     }
 
     std::vector<uint32_t> visitedFrom(pages, 0);
+    std::vector<uint32_t> overflowPages(pages, 0); // from this page to the end of its record.
+    std::vector<uint32_t> chain;
 
     for (uint32_t start = 1; start < pages; ++start) {
+        chain.clear();
+
         uint32_t page = start;
         while (page != 0 && visitedFrom[page] == 0) {
             visitedFrom[page] = start;
-            page              = next[page];
+            chain.push_back(page);
+            page = next[page];
         }
         if (page != 0 && visitedFrom[page] == start) return false;
+
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            if (!overflow[*it]) continue;
+
+            overflowPages[*it] = overflowPages[next[*it]] + 1;
+            if (static_cast<std::uint64_t>(overflowPages[*it]) * (pageSize - kPageHeaderSize) > MAX_RPM_HEADER_BYTES + pageSize) {
+                throw OverLimit{"Too large a record in the rpmdb"};
+            }
+        }
     }
     return true;
 }
@@ -214,7 +226,8 @@ class LimitedRpmDb final : public IBerkeleyDbWrapper
         int32_t getRow(DBT& key, DBT& data) override
         {
             const auto ret = m_db->getRow(key, data);
-            if (ret != 0) return ret;
+            if (ret == DB_NOTFOUND) return ret;
+            if (ret != 0) throw std::runtime_error{std::string{"Failed to read rpmdb: "} + db_strerror(ret)};
 
             m_bytes += data.size;
 
@@ -253,6 +266,9 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
 
             sqlite3_progress_handler(db, 10000, &SqliteRpmDbWrapper::PastDeadline, this);
 
+            // Refuses a larger record before loading it.
+            sqlite3_limit(db, SQLITE_LIMIT_LENGTH, static_cast<int>(MAX_RPM_HEADER_BYTES));
+
             // A view or a virtual table has no root page, and can return rows
             // forever.
             if (QueryText("SELECT 'stored' FROM sqlite_master WHERE name='Packages' AND rootpage > 0;") != "stored") {
@@ -261,16 +277,10 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
 
             // Also what a copy taken while rpm was writing can fail.
             if (QueryText("PRAGMA quick_check('Packages');") != "ok") {
-                throw ReadFailure{"Inconsistent rpmdb '" + db_path + "'"};
+                throw std::runtime_error{"Inconsistent rpmdb '" + db_path + "'"};
             }
 
-            sqlite3_stmt* stmt = nullptr;
-
-            if (sqlite3_prepare_v2(m_db.get(), "SELECT blob FROM Packages ORDER BY hnum;", -1, &stmt, nullptr) !=
-                    SQLITE_OK) {
-                throw std::runtime_error{"Failed to query rpmdb '" + db_path + "': " + sqlite3_errmsg(m_db.get())};
-            }
-            m_stmt.reset(stmt);
+            m_stmt = Prepare("SELECT blob FROM Packages ORDER BY hnum;");
         }
 
         int32_t getRow(DBT& key, DBT& data) override
@@ -286,9 +296,7 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
                 return 0;
             }
 
-            const auto ret = sqlite3_step(m_stmt.get());
-            if (ret == SQLITE_DONE) return 1; // non-zero = cursor end.
-            if (ret != SQLITE_ROW) throw ReadFailure{std::string{"Failed to read rpmdb: "} + sqlite3_errmsg(m_db.get())};
+            if (!Step(m_stmt.get())) return DB_NOTFOUND;
 
             const auto* blob = sqlite3_column_blob(m_stmt.get(), 0);
             const auto  size = sqlite3_column_bytes(m_stmt.get(), 0);
@@ -312,23 +320,43 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
             return std::chrono::steady_clock::now() > static_cast<SqliteRpmDbWrapper*>(self)->m_deadline ? 1 : 0;
         }
 
-        /// The first column of a query's first row, or empty.
+        using Statement = std::unique_ptr<sqlite3_stmt, SqliteCloser>;
+
+        [[nodiscard]] Statement Prepare(const char* sql) const
+        {
+            sqlite3_stmt* stmt = nullptr;
+            if (sqlite3_prepare_v2(m_db.get(), sql, -1, &stmt, nullptr) != SQLITE_OK) {
+                throw std::runtime_error{std::string{"Failed to query rpmdb: "} + sqlite3_errmsg(m_db.get())};
+            }
+            return Statement{stmt};
+        }
+
+        /// @return false when there are no more rows.
+        bool Step(sqlite3_stmt* stmt) const
+        {
+            const auto ret = sqlite3_step(stmt);
+            if (ret == SQLITE_TOOBIG) throw OverLimit{"Too large a record in the rpmdb"};
+            if (ret != SQLITE_ROW && ret != SQLITE_DONE) {
+                throw std::runtime_error{std::string{"Failed to read rpmdb: "} + sqlite3_errmsg(m_db.get())};
+            }
+            return ret == SQLITE_ROW;
+        }
+
+        /// The first column of a query's first row, or empty when it has none.
         [[nodiscard]] std::string QueryText(const char* sql) const
         {
-            sqlite3_stmt* raw = nullptr;
-            if (sqlite3_prepare_v2(m_db.get(), sql, -1, &raw, nullptr) != SQLITE_OK) return {};
+            const auto stmt = Prepare(sql);
+            if (!Step(stmt.get())) return {};
 
-            const std::unique_ptr<sqlite3_stmt, SqliteCloser> stmt{raw};
-            if (sqlite3_step(raw) != SQLITE_ROW) return {};
-
-            const auto* text = sqlite3_column_text(raw, 0);
+            const auto* text = sqlite3_column_text(stmt.get(), 0);
             return text == nullptr ? std::string{} : reinterpret_cast<const char*>(text);
         }
 
+        TempDbCopy m_temp_copy;
+        // After the copy, whose time depends on the disk and not on the database.
         const std::chrono::steady_clock::time_point m_deadline{std::chrono::steady_clock::now() + kSqliteTimeLimit};
-        TempDbCopy                                  m_temp_copy;
         std::unique_ptr<sqlite3, SqliteCloser>      m_db;
-        std::unique_ptr<sqlite3_stmt, SqliteCloser> m_stmt;
+        Statement                                   m_stmt;
         std::vector<uint8_t>                        m_current_blob;
         bool                                        m_synthetic_first_row{true};
 };
@@ -472,7 +500,7 @@ void ScanRpmBdb(const std::string& rootfs, std::vector<PackageBaselineRow>& out)
     if (std::filesystem::file_size(copy.path()) == 0) return;
 
     // Also what a copy taken while rpm was writing can fail.
-    if (!BdbChainsEnd(copy.path())) throw ReadFailure{"Inconsistent rpm Packages database"};
+    if (!BdbChainsEnd(copy.path())) throw std::runtime_error{"Inconsistent rpm Packages database"};
 
     ScanRpm(std::make_unique<BerkeleyDbWrapper>(copy.path()), out);
 }
@@ -580,16 +608,15 @@ std::vector<PackageBaselineRow> ScanContainerPackages(const std::string& rootfs,
                     ScanRpmBdb(rootfs, out);
                     break;
             }
-        } catch (const ReadFailure&) {
-            problems.failed = true;
         } catch (const RefusedFile&) {
             problems.refused = true;
         } catch (const OverLimit&) {
             problems.refused = true;
             return {};
         } catch (...) {
-            // A corrupt database yields whatever was parsed before the
-            // failure; other databases (and the rest of the baseline) go on.
+            // What was parsed before the failure is reported, and nothing is
+            // taken as removed; other databases go on.
+            problems.failed = true;
         }
     }
 

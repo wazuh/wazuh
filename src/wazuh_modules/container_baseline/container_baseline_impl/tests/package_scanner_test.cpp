@@ -245,6 +245,34 @@ TEST_F(DetectPackageDbsTest, APackagesViewIsNotRead)
     EXPECT_TRUE(problems.refused);
 }
 
+TEST_F(DetectPackageDbsTest, ALargeRpmSqliteRecordIsRefused)
+{
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    sqlite3* db = nullptr;
+    ASSERT_EQ(SQLITE_OK, sqlite3_open((root_ + "/var/lib/rpm/rpmdb.sqlite").c_str(), &db));
+    const auto sql = "CREATE TABLE Packages(hnum INTEGER PRIMARY KEY, blob BLOB NOT NULL);"
+                     "INSERT INTO Packages(blob) VALUES (zeroblob(" +
+                     std::to_string(wazuh::container_baseline::MAX_RPM_HEADER_BYTES + 1) + "));";
+    ASSERT_EQ(SQLITE_OK, sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr));
+    sqlite3_close(db);
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
+    EXPECT_TRUE(problems.refused);
+}
+
+TEST_F(DetectPackageDbsTest, ADamagedRpmSqliteIsAFailedRead)
+{
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    std::ofstream{root_ + "/var/lib/rpm/rpmdb.sqlite"} << std::string(8192, 'x');
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_TRUE(problems.failed);
+    EXPECT_FALSE(problems.refused);
+}
+
 class RpmBdbTest : public DetectPackageDbsTest
 {
 protected:
@@ -276,8 +304,17 @@ protected:
         ASSERT_EQ(0, db->put(db, nullptr, &key, &data, 0));
     }
 
-    /// Link every page of a type to itself.
-    void SelfLink(char type, bool empty) const
+    /// Write a word at an offset of the file.
+    void Patch(std::streamoff offset, uint32_t word) const
+    {
+        std::fstream file{path_, std::ios::binary | std::ios::in | std::ios::out};
+        file.seekp(offset);
+        file.write(reinterpret_cast<const char*>(&word), sizeof(word));
+        ASSERT_TRUE(file.good());
+    }
+
+    /// Link every page of a type to itself, and optionally change its type.
+    void SelfLink(char type, bool empty, char newType) const
     {
         std::fstream file{path_, std::ios::binary | std::ios::in | std::ios::out};
         const auto pages = static_cast<uint32_t>(std::filesystem::file_size(path_) / 4096);
@@ -293,6 +330,8 @@ protected:
             file.seekp(page * 4096 + 16);
             file.write(reinterpret_cast<const char*>(&page), sizeof(page));
             if (empty) file.write("\0\0", 2);
+            file.seekp(page * 4096 + 25);
+            file.put(newType);
             ++patched;
         }
         ASSERT_GT(patched, 0);
@@ -312,15 +351,55 @@ TEST_F(RpmBdbTest, ReadsPackages)
 
 TEST_F(RpmBdbTest, PageCyclesAreNotFollowed)
 {
-    for (const char type : {char{13}, char{7}})
+    // From an empty hash page, one marked as unused or as metadata, and an overflow page.
+    for (const auto& [type, newType] : {std::pair<char, char>{13, 13}, {13, 0}, {13, 8}, {7, 7}})
     {
-        SelfLink(type, type == 13);
+        SelfLink(type, type == 13, newType);
         ReadProblems problems;
         EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
         EXPECT_TRUE(problems.failed);
         TearDown();
         SetUp();
     }
+}
+
+TEST_F(RpmBdbTest, ADatabaseThatDoesNotOpenIsAFailedRead)
+{
+    Patch(16, 99); // the format version.
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_TRUE(problems.failed);
+}
+
+TEST_F(RpmBdbTest, ARecordThatCannotBeReadIsNotTheEnd)
+{
+    // The large record's reference to its first overflow page: type 3, three
+    // unused bytes, the page and the length.
+    std::ifstream file{path_, std::ios::binary};
+    const std::string content{std::istreambuf_iterator<char>{file}, {}};
+    const uint32_t length = static_cast<uint32_t>(kBashHeader.size()) + 10000;
+    const auto at = content.find(std::string{reinterpret_cast<const char*>(&length), sizeof(length)});
+    ASSERT_NE(at, std::string::npos);
+    ASSERT_EQ(content[at - 8], 3);
+    Patch(static_cast<std::streamoff>(at) - 4, 0x00ffffff);
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_TRUE(problems.failed);
+}
+
+TEST_F(RpmBdbTest, ALargeRecordIsRefused)
+{
+    DB* db = nullptr;
+    ASSERT_EQ(0, db_create(&db, nullptr, 0));
+    ASSERT_EQ(0, db->open(db, nullptr, path_.c_str(), nullptr, DB_HASH, 0, 0600));
+    Put(db, 2, std::string(wazuh::container_baseline::MAX_RPM_HEADER_BYTES + 10000, 'x'));
+    ASSERT_EQ(0, db->close(db, 0));
+
+    ReadProblems problems;
+    EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
+    EXPECT_FALSE(problems.failed);
+    EXPECT_TRUE(problems.refused);
 }
 
 TEST_F(DetectPackageDbsTest, MorePackagesThanTheLimitAreReportedAsNone)
