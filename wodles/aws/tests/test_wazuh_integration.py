@@ -81,6 +81,45 @@ def test_wazuh_integration_text_event_should_be_skipped(discard_regex, text, exp
     assert integration.text_event_should_be_skipped(text) is expected
 
 
+@pytest.mark.parametrize('discard_field, discard_regex, event, expected', [
+    (None, None, {'source': 'drop'}, False),
+    ('source', None, {'source': 'drop'}, False),
+    ('source', '^drop', {'source': 'drop'}, True),
+    ('source', '^drop', {'source': 'keep'}, False),
+    ('detail.source', '^drop', {'detail': {'source': 'drop'}}, True),
+    ('detail.source', '^drop', {'detail': {'other': 'drop'}}, False),
+    ('detail.source', '^drop', {'detail': [{'source': 'keep'}, {'source': 'drop'}]}, True),
+    ('source', '^drop', {'source': ['keep', 'drop']}, True),
+    ('source', '^drop', {'source': 1}, False),
+    ('source', '^drop', 'drop', False),
+], ids=['no-config', 'no-regex', 'match', 'no-match', 'nested-match', 'nested-missing', 'list-of-objects-match',
+        'list-of-values-match', 'non-string-value', 'non-dict-event'])
+def test_wazuh_integration_event_should_be_skipped(discard_field, discard_regex, event, expected):
+    """Test 'event_should_be_skipped' only discards JSON events whose discard field matches the discard regex."""
+    integration = utils.get_mocked_wazuh_integration(discard_field=discard_field, discard_regex=discard_regex)
+
+    assert bool(integration.event_should_be_skipped(event)) is expected
+
+
+def nested_list(depth: int) -> list:
+    """Return a list nested `depth` levels deep, built without recursion."""
+    result = []
+    for _ in range(depth - 1):
+        result = [result]
+    return result
+
+
+@pytest.mark.parametrize('discard_field, event', [
+    ('source', nested_list(1000)),
+    ('detail.source', {'detail': nested_list(1000)}),
+], ids=['top-level', 'nested-field'])
+def test_wazuh_integration_event_should_be_skipped_keeps_events_too_deep_to_check(discard_field, event):
+    """Test 'event_should_be_skipped' keeps an event nested too deeply to check the discard field instead of raising."""
+    integration = utils.get_mocked_wazuh_integration(discard_field=discard_field, discard_regex='^drop')
+
+    assert integration.event_should_be_skipped(event) is False
+
+
 @patch('wazuh_integration.config')
 @pytest.mark.parametrize('file_exists, options, retry_attempts, retry_mode',
                          [(True, [aws_tools.RETRY_ATTEMPTS_KEY, aws_tools.RETRY_MODE_BOTO_KEY], 5, 'standard'),

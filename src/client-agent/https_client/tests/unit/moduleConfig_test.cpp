@@ -55,6 +55,7 @@ TEST(ModuleConfigTest, DefaultsAppliedOnZeroFields)
     EXPECT_EQ(5u, typed.statefulMaxAttempts);
     EXPECT_EQ(2u, typed.downloadMaxAttempts);
     EXPECT_EQ(2u, typed.producerPauseThreshold);
+    EXPECT_EQ(300u, typed.configDeferMaxS);
     EXPECT_FALSE(typed.statsEnabled);
     EXPECT_EQ(60u, typed.statsIntervalS);
     EXPECT_FALSE(typed.configReportEnabled);
@@ -84,6 +85,7 @@ TEST(ModuleConfigTest, ExplicitValuesAreKept)
     config.stateful_max_attempts = 3;
     config.download_max_attempts = 1;
     config.producer_pause_threshold = 5;
+    config.config_defer_max_s = 60;
     const auto typed = ModuleConfig::fromC(config);
     EXPECT_EQ(27840, typed.serverPort);
     EXPECT_EQ(2048u, typed.batchSizeBytes);
@@ -98,6 +100,7 @@ TEST(ModuleConfigTest, ExplicitValuesAreKept)
     EXPECT_EQ(3u, typed.statefulMaxAttempts);
     EXPECT_EQ(1u, typed.downloadMaxAttempts);
     EXPECT_EQ(5u, typed.producerPauseThreshold);
+    EXPECT_EQ(60u, typed.configDeferMaxS);
 }
 
 TEST(ModuleConfigTest, UnterminatedFixedFieldIsBounded)

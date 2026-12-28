@@ -107,7 +107,7 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
                                 ${DEBUG_OP_WRAPPERS}")
 
 list(APPEND client-agent_names "test_startup_gate")
-list(APPEND client-agent_flags "-Wl,--wrap,OS_SHA256_File ${DEBUG_OP_WRAPPERS}")
+list(APPEND client-agent_flags "-Wl,--wrap,OS_SHA256_File -Wl,--wrap,time -Wl,--wrap,w_get_monotonic_time ${DEBUG_OP_WRAPPERS}")
 
 # POSIX-only: agcom_main() is the agent's local socket server. Own binary, so wrapping close and
 # accept does not reach the other client-agent tests.
@@ -237,6 +237,12 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
                                 -Wl,--wrap,w_agentd_populate_metadata \
                                 -Wl,--wrap,startup_gate_release_from_https_apply \
                                 -Wl,--wrap,startup_gate_is_ready \
+                                -Wl,--wrap,startup_gate_tasks_ready \
+                                -Wl,--wrap,startup_gate_release_for_tasks \
+                                -Wl,--wrap,startup_gate_note_reload_dispatched \
+                                -Wl,--wrap,startup_gate_note_reload_not_dispatched \
+                                -Wl,--wrap,startup_gate_reload_in_progress \
+                                -Wl,--wrap,w_get_monotonic_time \
                                 -Wl,--wrap,os_delwait -Wl,--wrap,os_setwait \
                                 -Wl,--wrap,OS_SHA256_File \
                                 -Wl,--wrap,task_registry_check_and_record \

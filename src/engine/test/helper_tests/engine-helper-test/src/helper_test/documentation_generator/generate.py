@@ -24,7 +24,7 @@ def configure(subparsers):
 
     parser.add_argument(
         "--exporter",
-        help="Absolute or relative path of the directory where the generated test files will be located",
+        help="Output format: mark_down (default), html or pdf",
         default="mark_down"
     )
 
