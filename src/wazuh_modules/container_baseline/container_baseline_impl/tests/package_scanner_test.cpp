@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -400,6 +401,39 @@ TEST_F(RpmBdbTest, ALargeRecordIsRefused)
     EXPECT_TRUE(ScanContainerPackages(root_, problems).empty());
     EXPECT_FALSE(problems.failed);
     EXPECT_TRUE(problems.refused);
+}
+
+TEST_F(RpmBdbTest, TheDatabaseCopyIsAlwaysRemoved)
+{
+    const auto copies = []()
+    {
+        std::set<std::string> found;
+        for (const auto& entry : std::filesystem::directory_iterator{"/tmp"})
+        {
+            const auto name = entry.path().filename().string();
+            if (name.rfind("wazuh_cbaseline_rpmdb_", 0) == 0) found.insert(name);
+        }
+        return found;
+    };
+    const auto before = copies();
+
+    ReadProblems read;
+    EXPECT_EQ(ScanContainerPackages(root_, read).size(), 1u);
+    EXPECT_EQ(copies(), before);
+
+    ReadProblems failed;
+    Patch(16, 99); // the format version.
+    ScanContainerPackages(root_, failed);
+    EXPECT_TRUE(failed.failed);
+    EXPECT_EQ(copies(), before);
+
+    // Refused once the database is already copied.
+    ReadProblems refused;
+    Touch("/var/lib/rpm/rpmdb.sqlite");
+    ASSERT_EQ(0, ::mkfifo((root_ + "/var/lib/rpm/rpmdb.sqlite-wal").c_str(), 0600));
+    ScanContainerPackages(root_, refused);
+    EXPECT_TRUE(refused.refused);
+    EXPECT_EQ(copies(), before);
 }
 
 TEST_F(DetectPackageDbsTest, MorePackagesThanTheLimitAreReportedAsNone)
