@@ -15,6 +15,8 @@ from os.path import join, dirname, realpath
 TEMPLATE_DIR = 'configuration_template'
 TEST_CASES_DIR = 'test_cases'
 WAZUH_MODULES_DEBUG = 'wazuh_modules.debug'
+# Logged by the module (wm_aws.c) once every bucket and service has been fetched
+FETCHING_LOGS_FINISHED = r'.*INFO: Fetching logs finished\.'
 
 # DICTS
 ERROR_MESSAGE = {
