@@ -759,10 +759,11 @@ int wdb_global_create_backup(wdb_t* wdb, char* output, const char* tag);
 /**
  * @brief Function to delete old backups in case the amount exceeds the max_files limit.
  *
+ * @param [in] keep File name of a backup that is never deleted (the one just written), or NULL.
  * @retval  0 Success: The method exited without errors.
  * @retval -1 On error: The method failed in reading the backup folder.
  */
-int wdb_global_remove_old_backups();
+int wdb_global_remove_old_backups(const char *keep);
 
 /**
  * @brief Function to get a list of the available backups of global.db.

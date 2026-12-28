@@ -98,7 +98,7 @@ Memory values are in bytes. `host.memory.usage` is computed by Syscollector as `
 | `os_display_version` | `host.os.display_version` |
 | `os_full` | `host.os.full` |
 
-`os_kernel_name` and `os_kernel_version` are collected by the data provider but are neither stored nor sent. Agents upgraded from an earlier 5.0.0 package keep the values stored before the upgrade in those columns, which are no longer updated.
+`os_kernel_name` and `os_kernel_version` are collected by the data provider but are neither stored nor sent: Syscollector drops them before the row reaches the database, so their columns stay empty.
 
 - `host.os.kernel` is the kernel release, as reported by `uname -r` (e.g. `6.8.0-31-generic`). On Windows it is the OS version.
 - `host.os.display_version` is only set on Windows. It is the `DisplayVersion` registry value (e.g. `22H2`), used from Windows 10 20H2 on. Without it, the agent uses `ReleaseId` (e.g. `1607`), then a table of known builds, then the service pack (e.g. `sp1`).
@@ -610,6 +610,11 @@ On Windows, `user.group.id` is the account's primary group id, which does not ch
 | `log_file_path` | `log.file.path` |
 | `error_log_file_path` | `error.log.file.path` |
 
+The sample is a systemd unit of a Linux agent. There, `service.id` and `service.name` are the unit name without
+`.service`, `service.state` and `service.sub_state` are the unit's active state and sub-state,
+`process.executable` is the path of the unit file, and `service.type`, `service.start_type`, `service.address`
+and the process fields other than `process.executable` and `process.user.name` are not collected.
+
 ```json
 {
     "collector": "dbsync_services",
@@ -637,11 +642,11 @@ On Windows, `user.group.id` is the account's primary group id, which does not ch
         },
         "process": {
             "args": null,
-            "executable": "/usr/bin/wazuh-agent",
+            "executable": "/usr/lib/systemd/system/wazuh-agent.service",
             "group": {
                 "name": null
             },
-            "pid": 1234,
+            "pid": 0,
             "root_directory": null,
             "user": {
                 "name": null
@@ -649,7 +654,7 @@ On Windows, `user.group.id` is the account's primary group id, which does not ch
             "working_directory": null
         },
         "service": {
-            "address": "/lib/systemd/system/wazuh-agent.service",
+            "address": null,
             "description": "Wazuh agent",
             "enabled": "enabled",
             "exit_code": 0,
@@ -657,23 +662,23 @@ On Windows, `user.group.id` is the account's primary group id, which does not ch
             "frequency": null,
             "id": "wazuh-agent",
             "inetd_compatibility": null,
-            "name": "wazuh-agent.service",
+            "name": "wazuh-agent",
             "object_path": "/org/freedesktop/systemd1/unit/wazuh_2dagent_2eservice",
             "restart": null,
-            "start_type": "auto",
+            "start_type": null,
             "starts": {
                 "on_mount": null,
                 "on_not_empty_directory": null,
                 "on_path_modified": null
             },
-            "state": "running",
+            "state": "active",
             "sub_state": "running",
             "target": {
-                "address": null,
+                "address": "/",
                 "ephemeral_id": "0",
                 "type": null
             },
-            "type": "systemd",
+            "type": null,
             "win32_exit_code": 0
         }
     }
@@ -790,7 +795,14 @@ On Windows, `user.group.id` is the account's primary group id, which does not ch
 Syscollector produces two kinds of events from each detected change:
 
 - **Stateful documents** (the ECS documents described above, without the `collector`/`module`/`event` wrapper) are validated against the index schema, subject to the manager's document limits, and queued in the local sync database. They reach the manager in Agent Sync Protocol sessions sent over the agent's HTTPS connection to remoted, which forwards them to the [Inventory Sync Server](../inventory-sync-server/README.md). It writes them directly to the `wazuh-states-inventory-*` indices of the Wazuh Indexer without going through the engine's rule processing, since they represent inventory state rather than security events. Syscollector's VD sessions (packages, OS and hotfixes) also drive the vulnerability scan.
-- **Stateless events** (the structure shown in [Event Structure](#event-structure)) are written to the agent's local message queue as they are detected, at most `max_eps` per second, with no persistence or retry. They are not subject to document limits. They are not generated for an agent's very first scan when `notify_first_scan` is `no`, nor for a modification where only volatile counters changed (`host.memory.free`/`used`, process `utime`/`stime`, interface packet, byte, error and drop counters), nor for a modification that leaves every event field as it was, such as an install time stored as epoch seconds by an older agent and now as the same ISO 8601 date.
+- **Stateless events** (the structure shown in [Event Structure](#event-structure)) are written to the agent's local message queue as they are detected, at most `max_eps` per second, with no persistence or retry. They are not subject to document limits. When `notify_first_scan` is `no`, they are not generated for an agent's very first scan, nor for the first completed scan of a table whose collector was off until then (see [`notify_first_scan`](configuration.md#notify_first_scan)), nor for a modification where only volatile counters changed (`host.memory.free`/`used`, process `utime`/`stime`, interface packet, byte, error and drop counters), nor for a modification that leaves every event field as it was, such as an install time stored as epoch seconds by an older agent and now as the same ISO 8601 date.
+
+The manager's engine decodes each stateless event and indexes it in the `wazuh-events-v5-system-activity` data
+stream, with `wazuh.integration.name` `wazuh-it-hygiene`. The indexed document keeps the agent's payload as text in
+`event.original`, names the change in `event.action` (for example `package-installed`, `user-modified` or
+`port-opened`: the inventory item and what happened to it) and carries the item in normalized fields such as
+`package.*` or `user.target.*`. The decoders come from the manager's content, so a different content version can add
+or rename fields.
 
 ## Integration
 

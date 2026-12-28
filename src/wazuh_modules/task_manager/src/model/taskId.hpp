@@ -57,9 +57,10 @@ namespace task_manager::taskId
      * SHA-256 of `<source_id>:<agent_id>:<task_type>:<create_time>`, or of
      * `<agent_id>:<task_type>:<create_time>` when source_id is absent or empty -- and yes, those
      * two forms ALIAS: an empty source_id and an omitted one produce the same id. That is
-     * pre-existing behaviour on a shipping path (Active Response passes a document id, everything
-     * else omits it), reproduced here deliberately rather than fixed, because changing it would
-     * change ids for tasks already in flight across an upgrade.
+     * pre-existing behaviour on a shipping path (Active Response passes a document id,
+     * remote_upgrade the requested WPK, everything else omits it), reproduced here deliberately
+     * rather than fixed, because changing it would change ids for tasks already in flight across
+     * an upgrade.
      *
      * Only the first 16 bytes of the digest survive, formatted 8-4-4-4-12. Truncated, and
      * therefore weaker than the manager-task ids; also unchanged, for the same reason.

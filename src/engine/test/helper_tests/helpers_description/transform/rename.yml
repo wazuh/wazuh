@@ -17,7 +17,9 @@ metadata:
     - A number of arguments other than 1.
 
     Notes:
-    - The moved value is not validated against the schema type of the target field.
+    - A value moved into an `object` or `nested` schema field must fit the field (members it declares, with
+      values valid for their types); otherwise the operation fails and both fields are left as they were.
+      Into any other schema field the value is not validated against the field's type.
     - To overwrite an existing target, map the value and then `delete` the source.
   group: object
   deletes_arguments:
@@ -25,6 +27,7 @@ metadata:
   fails_when:
     - The target field already exists.
     - The source field does not exist.
+    - The target is an `object` or `nested` schema field and the source value does not fit it.
 
 helper_type: transform
 

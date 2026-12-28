@@ -10,6 +10,8 @@
 
 #include "versionsCache.hpp"
 
+#include "taskManagerLog.hpp"
+
 namespace task_manager::upgrade
 {
     VersionsCache::VersionsCache(IWpkRepository& repository, const std::chrono::seconds ttl)
@@ -81,6 +83,23 @@ namespace task_manager::upgrade
         {
             // A 2xx with nothing usable in it. Same operator problem as a 404, and treating it as a
             // successful empty list would cache "no version exists" and fail every agent for the TTL.
+            // Said here because the request itself succeeded, so the repository client logged nothing.
+            bool report {false};
+            {
+                std::lock_guard lock {m_stateMutex};
+                if (const auto now {std::chrono::steady_clock::now()}; now >= m_nextUnusableLog)
+                {
+                    m_nextUnusableLog = now + std::chrono::seconds {60};
+                    report = true;
+                }
+            }
+            if (report)
+            {
+                LOGFN_WARN(upgradeLogFn(),
+                           "The WPK repository answered for '%s' but the file holds no usable version line. "
+                           "Further failures of this kind are not reported for 60 seconds.",
+                           versionsUrl.c_str());
+            }
             return {UpgradeError::UrlNotFound, {}};
         }
 

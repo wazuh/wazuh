@@ -12,8 +12,7 @@ metadata:
       is a string.
     - An element is indexed only when it repeats: `<r><i><n>1</n></i></r>` gives `r.i.n`, while two `i`
       siblings give `r.i.0.n` and `r.i.1.n`. A decoder that must read both shapes checks the element with
-      `is_array` first. Up to 5.0.0-rc2 the repeated siblings that had child elements were lost but the last
-      one, whose children were at `r.i.n`; they are now at `r.i.<index>.n`.
+      `is_array` first.
     - The result nests at most 256 objects and arrays: the object returned is the first, each element adds
       one and a repeated sibling two (the array and its element). A deeper document fails. Independently of
       that, no element may be nested more than 256 elements deep (a top-level element is level 1),
@@ -23,6 +22,9 @@ metadata:
       placed at its level, `<Data Name="X">v</Data>` becomes the member `X` of its parent, and a `Data`
       element without `Name` is appended to a string array in its parent.
     - The resulting object replaces the target field.
+    - When the target is an `object` schema field, what the parser would write is validated against the field
+      first: a member the field does not declare, or a member value that is not valid for its type, fails the
+      operation and leaves the event unchanged.
 
     Build errors:
     - `input` is not a reference, or references a schema field that is not a string.
@@ -37,6 +39,7 @@ metadata:
     - The input is not a well-formed XML document.
     - The resulting object would nest more than 256 objects and arrays.
     - An element is nested more than 256 elements deep (a top-level element is level 1), whether or not it counts as a level of the result; in the `windows` mode `Event` and `Data` count as elements.
+    - The target is an `object` schema field and the value to write does not fit it.
 
 helper_type: transform
 

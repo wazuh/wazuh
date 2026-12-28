@@ -17,7 +17,13 @@ inputs:
     default: ""
   expected_files:
     required: true
-    description: "Path to the 'expected files' CSV file"
+    description: >-
+      Path to the 'expected files' CSV file. manager_base.csv is the manager package as installed
+      without systemd (the builder container, where this action captures the tree) and lists only what
+      is under the installation and configuration directories. What the same package installs
+      differently on a systemd host (bin/wazuh-manager-service-control without its set-user-ID bit, and
+      the wazuh-manager-service-control units in /usr/lib/systemd/system) is in manager_systemd.csv,
+      which check_manager_systemd.py checks against the installers' sources.
   report_file:
     required: false
     description: "Path to the report file"
@@ -129,6 +135,15 @@ runs:
       if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
 
       $SUDO venv/bin/python3 check_files.py --report '${{ inputs.report_file }}' --file_csv_path '${{ inputs.expected_files }}' --wazuh_uid ${{ inputs.wazuh_uid }} --wazuh_gid ${{ inputs.wazuh_gid }} --wazuh_user_name '${{ inputs.wazuh_user_name }}' --wazuh_group_name '${{ inputs.wazuh_group_name }}' --directory '${{ inputs.installation_directory }}' ${size_check} ${ignore}
+
+  # The tree compared above was installed without systemd. The rows that differ on a systemd host are
+  # checked against what writes them, since no such host is installed here.
+  - name: Check the systemd variant of the manager inventory
+    if: ${{ inputs.expected_files == 'manager_base.csv' }}
+    shell: bash
+    run: |
+      cd ${GITHUB_ACTION_PATH}
+      python3 check_manager_systemd.py --root "${GITHUB_WORKSPACE}"
 
   - name: Upload validation results
     if: always()

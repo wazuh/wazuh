@@ -18,6 +18,7 @@
 
 #include "remoted.h"
 #include "legacy_task_delivery.h"
+#include "legacy_task_delivery_internal.h"
 
 #include "../wrappers/common.h"
 #include "../wrappers/wazuh/shared/debug_op_wrappers.h"
@@ -28,19 +29,10 @@
 #include "../wrappers/wazuh/remoted/remoted_module_wrappers.h"
 #include "../wrappers/libc/stdio_wrappers.h"
 
-/* Prototypes of the STATIC (test-exported under WAZUH_UNIT_TESTING) functions under test,
- * declared here rather than in a header -- same convention test_remcom.c already uses.
- * legacy_task_push_result_t must be kept identical (same names/values) to the copy in
- * legacy_task_delivery.c -- it's file-local there, so there's no header to share it from. */
-typedef enum {
-    LEGACY_TASK_PUSH_SUCCESS,
-    LEGACY_TASK_PUSH_RETRYABLE,
-    LEGACY_TASK_PUSH_PERMANENT
-} legacy_task_push_result_t;
-
-bool legacy_task_agent_is_pre_v5(const char *agent_id, char **out_version);
+/* The STATIC (test-exported under WAZUH_UNIT_TESTING) functions under test, the delivery constants and
+ * legacy_task_push_result_t come from legacy_task_delivery_internal.h, which legacy_task_delivery.c
+ * includes too: there is one definition of each. */
 agent_version_check_t agent_meta_check_version(const char *agent_id_str, const char *min_version, char **out_version);
-legacy_task_push_result_t legacy_task_deliver_remote_upgrade(const char *agent_id, const char *task_id, const cJSON *payload_obj, bool is_last_attempt, bool *out_no_response, const struct timespec *started);
 
 /* One attempt of a delivery that starts now. */
 static legacy_task_push_result_t deliver_remote_upgrade(const char *agent_id, const char *task_id, const cJSON *payload_obj, bool is_last_attempt, bool *out_no_response) {
@@ -49,48 +41,17 @@ static legacy_task_push_result_t deliver_remote_upgrade(const char *agent_id, co
     clock_gettime(CLOCK_MONOTONIC, &started);
     return legacy_task_deliver_remote_upgrade(agent_id, task_id, payload_obj, is_last_attempt, out_no_response, &started);
 }
-void legacy_upgrade_poll_cycle(void);
-void legacy_task_drain_clear_upgrade_replies(time_t deadline);
-bool legacy_task_retry_list_contains(const char *task_id);
-void legacy_task_retry_list_add(const char *agent_id, const char *task_id, const char *payload_json, time_t deferred_at);
-void legacy_task_retry_list_purge_expired(void);
-legacy_task_push_result_t legacy_task_attempt_delivery(const char *agent_id, const char *task_id, const cJSON *payload_json, bool *out_no_response);
-bool legacy_task_valid_wpk_name(const char *name);
-
-/* The total time one delivery may take: a variable in legacy_task_delivery.c so a test can make
- * every delivery overdue (0). Must match LEGACY_TASK_DELIVERY_MAX_SEC there. */
-extern long legacy_task_delivery_max_sec;
-#define LEGACY_TASK_DELIVERY_MAX_SEC 1800
-
-/* Must match the ack-reply constants in legacy_task_delivery.c. */
-#define LEGACY_TASK_ACK_LIST_MAX_SIZE 1024
-#define LEGACY_TASK_ACK_RETRY_COOLDOWN_SEC 300
 
 /* Drain with a deadline no test reaches, so every queued reply is sent. */
 static void drain_acks(void) {
     legacy_task_drain_clear_upgrade_replies(time(0) + 3600);
 }
 
-/* Must match LEGACY_TASK_MAX_PUSH_ATTEMPTS in legacy_task_delivery.c. */
-#define LEGACY_TASK_MAX_PUSH_ATTEMPTS 5
-
-/* Must match the CA-delivery constants in legacy_task_delivery.c. */
-#define LEGACY_TASK_CA_FILE_NAME "root-ca.pem"
-#define LEGACY_TASK_CA_DEFAULT_PATH WAZUH_MANAGER_CONF_DIR "/certs/root-ca.pem"
-#define LEGACY_TASK_CA_MAX_ATTEMPTS 3
-
 /* A minimal but STRUCTURALLY VALID PEM: legacy_task_ca_read() requires both the BEGIN and the END
  * marker on whatever the module's export hands it, so a fixture missing either is rejected before
  * any wire step. ONE certificate, which is the whole contract of that export (issue #39319): the
  * agent-side installer refuses a drop-in carrying more than one. */
 #define TEST_CA_PEM "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n"
-
-/* Must match LEGACY_TASK_AGENT_NOT_READY_BACKOFF_SEC in legacy_task_delivery.c. */
-#define LEGACY_TASK_AGENT_NOT_READY_BACKOFF_SEC 15
-
-/* Must match LEGACY_TASK_RETRY_LIST_MAX_SIZE/LEGACY_TASK_RETRY_MAX_AGE_SEC in legacy_task_delivery.c. */
-#define LEGACY_TASK_RETRY_LIST_MAX_SIZE 100
-#define LEGACY_TASK_RETRY_MAX_AGE_SEC 3600
 
 /* req_send_and_wait() is exercised entirely through this local mock -- it is the one function
  * this module uses to reach an agent, so every push-step assertion goes through it. */

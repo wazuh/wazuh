@@ -23,6 +23,7 @@
 #include "ipasswd_wrapper.hpp"
 #include "passwd_wrapper.hpp"
 #include "isystem_wrapper.hpp"
+#include "nss_buffer.hpp"
 #include "user_groups_linux.hpp"
 
 class MockGroupWrapper : public IGroupWrapperLinux
@@ -1636,6 +1637,63 @@ TEST(UserGroupsWrappersLinuxTest, readFileEntryStopsWhenTheStreamCannotGoBack)
 
     EXPECT_EQ(ret, EIO);
     std::fclose(pipeStream);
+}
+
+// Each ERANGE doubles the buffer, and the answer of the call that fits is returned.
+TEST(UserGroupsWrappersLinuxTest, nssBufferDoublesTheBufferWhileTheLookupAnswersERANGE)
+{
+    NssBuffer buffer {NSS_BUF_START_SIZE};
+    std::vector<size_t> sizes;
+
+    const int ret = buffer.call([&](char* buf, size_t size)
+    {
+        EXPECT_NE(buf, nullptr);
+        sizes.push_back(size);
+        return sizes.size() < 3 ? ERANGE : 0;
+    });
+
+    EXPECT_EQ(ret, 0);
+    EXPECT_EQ(sizes, (std::vector<size_t> {NSS_BUF_START_SIZE, NSS_BUF_START_SIZE * 2, NSS_BUF_START_SIZE * 4}));
+}
+
+// A lookup that never fits stops at MAX_NSS_BUF_SIZE and returns ERANGE instead of growing forever.
+TEST(UserGroupsWrappersLinuxTest, nssBufferStopsAtTheMaximumSize)
+{
+    NssBuffer buffer {NSS_BUF_START_SIZE};
+    size_t lastSize = 0;
+    size_t calls = 0;
+
+    const int ret = buffer.call([&](char*, size_t size)
+    {
+        lastSize = size;
+        ++calls;
+        return ERANGE;
+    });
+
+    EXPECT_EQ(ret, ERANGE);
+    EXPECT_EQ(lastSize, MAX_NSS_BUF_SIZE);
+    EXPECT_EQ(calls, static_cast<size_t>(12)) << "16 KiB doubled up to 32 MiB is 12 calls";
+}
+
+// Any other answer is returned as it is, after a single call and without growing the buffer.
+TEST(UserGroupsWrappersLinuxTest, nssBufferReturnsOtherAnswersWithoutRetrying)
+{
+    const std::vector<int> answers {0, ENOENT, EIO};
+
+    for (const int answer : answers)
+    {
+        NssBuffer buffer {NSS_BUF_START_SIZE};
+        std::vector<size_t> sizes;
+
+        const int ret = buffer.call([&](char*, size_t size)
+        {
+            sizes.push_back(size);
+            return answer;
+        });
+
+        EXPECT_EQ(ret, answer);
+        EXPECT_EQ(sizes, (std::vector<size_t> {NSS_BUF_START_SIZE}));
+    }
 }
 
 // A line longer than the buffer is read again from its start after ERANGE, so the retry gets the

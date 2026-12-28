@@ -246,14 +246,24 @@ public:
     virtual void updateResourceByName(const std::string& name, ResourceType type, const json::Json& content) = 0;
 
     /**
-     * @brief Update a resource in the namespace by its UUID
+     * @brief Update a resource in the namespace by its UUID, renaming it when the name changes
+     *
+     * When `name` differs from the stored name, the resource is renamed: its file, the name index and the name lookups
+     * all move to the new name, which must be free for the resource type. Only integrations and KVDBs can be renamed;
+     * a decoder, filter or output whose name differs is refused. A failed rename leaves the stored name, file and
+     * content unchanged, except when the new name maps to the resource's own file (its content is already rewritten)
+     * or the rollback itself fails (the rename is kept); see the module README.
      *
      * @param uuid UUID of the resource to update
+     * @param name Name of the resource after the update
      * @param content New JSON content of the resource
-     * @throw std::runtime_error if the resource does not exist or any error occurs
+     * @return Name and type the resource had before the update. They are resolved under the lock of the update, so
+     * they are those of the resource that was updated, whatever a lookup made before the call returned.
+     * @throw std::runtime_error if the resource does not exist, the new name is taken or invalid, or any error occurs
      * @warning This method does not validate that the JSON content matches the schema for the resource type
      */
-    virtual void updateResourceByUUID(const std::string& uuid, const json::Json& content) = 0;
+    virtual std::tuple<std::string, ResourceType>
+    updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content) = 0;
 
     /**
      * @brief Delete a resource in the namespace by its name and type
@@ -268,9 +278,10 @@ public:
      * @brief Delete a resource in the namespace by its UUID
      *
      * @param uuid UUID of the resource to delete
+     * @return Name and type of the deleted resource, resolved under the lock of the delete.
      * @throw std::runtime_error if the resource does not exist or any error occurs
      */
-    virtual void deleteResourceByUUID(const std::string& uuid) = 0;
+    virtual std::tuple<std::string, ResourceType> deleteResourceByUUID(const std::string& uuid) = 0;
 
     /**************************************** Policy ****************************************/
 

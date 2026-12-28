@@ -584,7 +584,19 @@ namespace task_manager::storage
                     }
                 }
 
-                // (b) Admission bound. Exact because it shares this transaction with the insert.
+                // (b) An id that already has a row collides whatever the bound says: a repeated
+                // request must get the same answer while the type is full as while it is not, or
+                // the caller retries a task that is already stored.
+                {
+                    auto& existing {session.stmt(Stmt::MtGet)};
+                    existing.bind(1, request.taskId);
+                    if (existing.step() == SQLITE_ROW)
+                    {
+                        return {CreateResult::Collided, request.taskId};
+                    }
+                }
+
+                // (c) Admission bound. Exact because it shares this transaction with the insert.
                 if (request.maxPending != UNBOUNDED)
                 {
                     auto& count {session.stmt(Stmt::MtCountPendingByType)};

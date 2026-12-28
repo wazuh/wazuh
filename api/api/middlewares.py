@@ -7,6 +7,7 @@ import json
 import hashlib
 import time
 import logging
+import math
 import base64
 import jwt
 import asyncio
@@ -83,6 +84,10 @@ RATE_LIMIT_WINDOW_SECONDS = 60
 # Error code of the authenticated request limit, and the scope `extensions` key recording which limit refused a request
 AUTHENTICATED_RATE_LIMIT_CODE = 6001
 RATE_LIMIT_CODE_KEY = 'wazuh_rate_limit_code'
+# Error code of the unauthenticated request limit
+UNAUTHENTICATED_RATE_LIMIT_CODE = 6005
+# Header a request refused by one of the two request limits is answered with: the seconds until its window ends
+RETRY_AFTER_HEADER = 'Retry-After'
 # Error code of a login refused because too many password checks are already waiting (`api.authentication.LoginGate`)
 LOGIN_QUEUE_FULL_CODE = 6006
 
@@ -160,7 +165,42 @@ def rate_limited(request: Request, code: int) -> MaxRequestsException:
     extensions = request.scope.get('extensions')
     if isinstance(extensions, dict):
         extensions[RATE_LIMIT_CODE_KEY] = code
-    return MaxRequestsException(code=code)
+    exc = MaxRequestsException(code=code)
+    if (retry_after := get_retry_after(request, code)) is not None:
+        exc.headers = {RETRY_AFTER_HEADER: str(retry_after)}
+    return exc
+
+
+def get_retry_after(request: Request, code: int) -> Optional[int]:
+    """Return the seconds until the window of the bucket that refused `request` ends.
+
+    Only the two request rate limits have a window. A login refused because too many are being checked (6006) is
+    admitted again as soon as one of those in flight ends, which is not known here.
+
+    Parameters
+    ----------
+    request : Request
+        Request refused.
+    code : int
+        Wazuh error code of the limit hit.
+
+    Returns
+    -------
+    Optional[int]
+        Whole seconds, at least 1, or None if the limit has no window or its bucket is gone.
+    """
+    if code == AUTHENTICATED_RATE_LIMIT_CODE:
+        host, kind = request.client.host, 'authenticated'
+    elif code == UNAUTHENTICATED_RATE_LIMIT_CODE:
+        host, kind = get_client_key(request.client.host), 'unauthenticated'
+    else:
+        return None
+
+    bucket = general_request_stats.get(host, {}).get(kind)
+    if bucket is None:
+        return None
+    remaining = bucket['window_start'] + RATE_LIMIT_WINDOW_SECONDS - get_utc_now().timestamp()
+    return min(max(math.ceil(remaining), 1), RATE_LIMIT_WINDOW_SECONDS)
 
 
 def warn_rate_limited(host: str, user: str, authenticated: bool = True):
@@ -829,7 +869,8 @@ async def charge_request(request: Request, authenticated: bool) -> int:
     if authenticated:
         return await charge_authenticated_request(request, access['max_request_per_minute'],
                                                   AUTHENTICATED_RATE_LIMIT_CODE)
-    return await charge_unauthenticated_request(request, access['max_unauthenticated_request_per_minute'], 6005)
+    return await charge_unauthenticated_request(request, access['max_unauthenticated_request_per_minute'],
+                                                UNAUTHENTICATED_RATE_LIMIT_CODE)
 
 
 async def cleanup_general_request_stats(now: float = None) -> None:

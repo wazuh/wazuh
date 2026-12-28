@@ -464,6 +464,7 @@ TEST_F(HcInterfaceTest, NullHandleIsSafeEverywhere)
     EXPECT_FALSE(hc_submit_sync_session(nullptr, "s", frame, 1));
     hc_notify_now(nullptr);
     EXPECT_FALSE(hc_set_config_hash(nullptr, "abc"));
+    EXPECT_FALSE(hc_config_apply_failed(nullptr, "abc"));
     EXPECT_EQ(HC_STATE_STOPPED, hc_get_state(nullptr));
 }
 
@@ -473,6 +474,15 @@ TEST_F(HcInterfaceTest, SetConfigHashAcceptsAValidHashAndRejectsNull)
     ASSERT_NE(nullptr, handle);
     EXPECT_TRUE(hc_set_config_hash(handle, "d41d8cd98f00b204e9800998ecf8427e"));
     EXPECT_FALSE(hc_set_config_hash(handle, nullptr));
+    hc_destroy(handle);
+}
+
+TEST_F(HcInterfaceTest, ConfigApplyFailedAcceptsAValidHashAndRejectsNull)
+{
+    hc_handle* handle = hc_create(&m_config, &m_callbacks);
+    ASSERT_NE(nullptr, handle);
+    EXPECT_TRUE(hc_config_apply_failed(handle, "d41d8cd98f00b204e9800998ecf8427e"));
+    EXPECT_FALSE(hc_config_apply_failed(handle, nullptr));
     hc_destroy(handle);
 }
 

@@ -52,58 +52,52 @@ eTester::Session toSession(const ::router::test::Entry& entry, const std::weak_p
     return session;
 }
 
-/// Start of the request error a test run answers when its output event does not fit the response format.
-constexpr auto OUTPUT_NOT_SHOWABLE {
-    "The output event cannot be shown in the response (it may nest deeper than the response format allows)"};
-
 /**
  * @brief Build the response of a test run.
  *
- * The output event travels as a protobuf Struct, whose JSON form nests far less deep than the parsers
- * accept. An event that converts into the Struct can still be refused when the response is
- * serialised, so that step is checked here too: both are properties of the tested input and are
- * answered as a request error, not as an internal one.
+ * The output event is added to the serialised response as JSON, so its values are returned as the
+ * pipeline produced them: a protobuf Struct would hold every number as a double.
  *
  * @tparam Res Response type of the handler.
- * @param eResponse Response carrying the run result.
+ * @param eResponse Response carrying the status, the traces and the validation of the run.
+ * @param event Output event of the run.
  * @return The HTTP response.
  */
 template<typename Res>
-httpsrv::Response runResponse(const Res& eResponse)
+httpsrv::Response runResponse(const Res& eResponse, const json::Json& event)
 {
     const auto serialized = eMessage::eMessageToJson<Res>(eResponse);
     if (std::holds_alternative<base::Error>(serialized))
     {
-        return adapter::userErrorResponse<Res>(
-            fmt::format("{}: {}", OUTPUT_NOT_SHOWABLE, std::get<base::Error>(serialized).message));
+        return adapter::internalErrorResponse<Res>(
+            fmt::format("Error building the test run response: {}", std::get<base::Error>(serialized).message));
     }
 
     httpsrv::Response response;
-    response.status = 200;
-    response.setContent(std::get<std::string>(serialized), "application/json");
+    try
+    {
+        json::Json body {std::get<std::string>(serialized).c_str()};
+        body.set("/result/output", event);
+        response.status = 200;
+        response.setContent(body.str(), "application/json");
+    }
+    catch (const std::exception& e)
+    {
+        return adapter::internalErrorResponse<Res>(fmt::format("Error building the test run response: {}", e.what()));
+    }
     return response;
 }
 
 /**
- * @brief Transform a router::test::Output to a eTester::Result
+ * @brief Transform the traces of a router::test::Output to a eTester::Result
  *
- * @param output Output to transform
- * @return eTester::Result
+ * @param output Output of the test run
+ * @return eTester::Result The result holding the asset traces, without the output event
  */
-eTester::Result fromOutput(const ::router::test::Output& output)
+eTester::Result tracesOf(const ::router::test::Output& output)
 {
     eTester::Result result {};
 
-    // Set event - Convert json::Json to google::protobuf::Struct
-    auto structOrErr = eMessage::eMessageFromJson<google::protobuf::Struct>(output.event()->str());
-    if (std::holds_alternative<base::Error>(structOrErr))
-    {
-        throw std::runtime_error(
-            fmt::format("{}: {}", OUTPUT_NOT_SHOWABLE, std::get<base::Error>(structOrErr).message));
-    }
-    *result.mutable_output() = std::get<google::protobuf::Struct>(structOrErr);
-
-    // Set traces
     for (const auto& [assetName, assetTrace] : output.traceList())
     {
         eTester::Result_AssetTrace eTrace {};
@@ -465,6 +459,65 @@ eTester::Result_Validation validateOutputEvent(const json::Json& outputJson, con
     return validation;
 }
 
+/**
+ * @brief Tells whether the body of a run request names a trace level the endpoint does not have.
+ *
+ * The request parser ignores an enum value it does not know and leaves the default (NONE), so the level is
+ * read from the body as it was sent: one of the names, or its number.
+ *
+ * @return The error for the caller, or nothing when the level is absent or valid.
+ */
+std::optional<std::string> unknownTraceLevelInBody(std::string_view body)
+{
+    const auto isLevelNumber = [](double number)
+    {
+        return number == static_cast<int>(number) && number >= eTester::TraceLevel_MIN
+               && number <= eTester::TraceLevel_MAX;
+    };
+
+    try
+    {
+        // The body is a view into the transport's buffer, not a terminated string
+        const json::Json parsed {std::string {body}.c_str()};
+
+        // The request parser takes the field under both spellings
+        for (const auto* path : {"/trace_level", "/traceLevel"})
+        {
+            if (!parsed.exists(path) || parsed.isNull(path))
+            {
+                continue;
+            }
+
+            std::string level;
+            if (parsed.getString(level, path) == json::RetGet::Success)
+            {
+                // What the parser reads as a level: a name, or a number written as a string. An empty
+                // string is no level (NONE)
+                eTester::TraceLevel known {};
+                const bool isNumber = level.size() == 1 && level[0] >= '0' && isLevelNumber(level[0] - '0');
+                if (level.empty() || isNumber || eTester::TraceLevel_Parse(level, &known))
+                {
+                    continue;
+                }
+                return fmt::format("Invalid trace level: {}. Only support: NONE, ASSET_ONLY, ALL",
+                                   truncateForMessage(level));
+            }
+
+            if (const auto number = parsed.getNumberAsDouble(path); number.has_value() && isLevelNumber(*number))
+            {
+                continue;
+            }
+            return std::string {"Invalid trace level. Only support: NONE, ASSET_ONLY, ALL"};
+        }
+    }
+    catch (const std::exception&)
+    {
+        // Not a JSON document: the request parser has already answered for it
+    }
+
+    return std::nullopt;
+}
+
 } // namespace
 
 adapter::RouteHandler sessionPost(const std::shared_ptr<::router::ITesterAPI>& tester)
@@ -541,17 +594,15 @@ adapter::RouteHandler sessionDelete(const std::shared_ptr<::router::ITesterAPI>&
 
         auto [tester, protoReq] = adapter::getRes(result);
 
-        // Validate request
-        auto name = tryGetProperty<ResponseType, base::Name>(
-            true, [&protoReq]() { return base::Name(protoReq.name()); }, "name", "name");
-        if (adapter::isError(name))
+        // The entry is looked up by the name exactly as sent
+        if (protoReq.name().empty())
         {
-            res = adapter::getErrorResp(name);
+            res = adapter::userErrorResponse<ResponseType>("Invalid name: Name cannot be empty");
             return;
         }
 
         // Delete the session
-        auto error = tester->deleteTestEntry(adapter::getRes(name));
+        auto error = tester->deleteTestEntry(protoReq.name());
         if (base::isError(error))
         {
             res = adapter::userErrorResponse<ResponseType>(error.value().message);
@@ -614,17 +665,15 @@ adapter::RouteHandler sessionReload(const std::shared_ptr<::router::ITesterAPI>&
 
         auto [tester, protoReq] = adapter::getRes(result);
 
-        // Validate the params request
-        auto name = tryGetProperty<ResponseType, base::Name>(
-            true, [&protoReq]() { return base::Name(protoReq.name()); }, "name", "name");
-        if (adapter::isError(name))
+        // The entry is looked up by the name exactly as sent
+        if (protoReq.name().empty())
         {
-            res = adapter::getErrorResp(name);
+            res = adapter::userErrorResponse<ResponseType>("Invalid name: Name cannot be empty");
             return;
         }
 
         // Execute the command
-        const auto& getResult = tester->reloadTestEntry(adapter::getRes(name));
+        const auto& getResult = tester->reloadTestEntry(protoReq.name());
         if (base::isError(getResult))
         {
             res = adapter::userErrorResponse<ResponseType>(base::getError(getResult).message);
@@ -689,6 +738,19 @@ adapter::RouteHandler runPost(const std::shared_ptr<::router::ITesterAPI>& teste
         }
 
         auto [tester, protoReq] = adapter::getRes(result);
+
+        // Both fields are checked before the test is queued: a run without a session name would only end at
+        // the tester timeout, and a trace level the parser does not know would run as NONE
+        if (protoReq.name().empty())
+        {
+            res = adapter::userErrorResponse<ResponseType>("Missing /name: the name of the session is required");
+            return;
+        }
+        if (const auto levelError = unknownTraceLevelInBody(req.body); levelError.has_value())
+        {
+            res = adapter::userErrorResponse<ResponseType>(*levelError);
+            return;
+        }
 
         // Checks params
         using OTraceLavel = ::router::test::Options::TraceLevel;
@@ -768,8 +830,8 @@ adapter::RouteHandler runPost(const std::shared_ptr<::router::ITesterAPI>& teste
         auto futureResult = tester->ingestTest(std::move(event), opt);
         event = nullptr;
 
-        // Bounded by analysisd.server_api_timeout (milliseconds)
-        if (futureResult.wait_for(std::chrono::milliseconds(tester->getTestTimeout())) != std::future_status::ready)
+        // Bounded by analysisd.server_api_timeout (milliseconds). Only an expired wait is a timeout
+        if (futureResult.wait_for(std::chrono::milliseconds(tester->getTestTimeout())) == std::future_status::timeout)
         {
             res = adapter::userErrorResponse<ResponseType>("Timeout waiting for ingestTest");
             return;
@@ -783,19 +845,7 @@ adapter::RouteHandler runPost(const std::shared_ptr<::router::ITesterAPI>& teste
         }
 
         ResponseType eResponse {};
-        // The response carries the event as a protobuf Struct, which nests far less deep than the
-        // parsers accept: an event it cannot hold is a property of the tested input, answered as such
-        // instead of escaping as an uncaught 500.
-        eTester::Result eResult {};
-        try
-        {
-            eResult = fromOutput(base::getResponse(response));
-        }
-        catch (const std::exception& e)
-        {
-            res = adapter::userErrorResponse<ResponseType>(e.what());
-            return;
-        }
+        auto eResult = tracesOf(base::getResponse(response));
 
         // Validate the final output event against WCS schema (informational, non-blocking)
         if (auto schemaValidatorLocked = wSchemaValidator.lock())
@@ -809,7 +859,7 @@ adapter::RouteHandler runPost(const std::shared_ptr<::router::ITesterAPI>& teste
 
         eResponse.mutable_result()->CopyFrom(std::move(eResult));
         eResponse.set_status(eEngine::ReturnStatus::OK);
-        res = runResponse(eResponse);
+        res = runResponse(eResponse, *base::getResponse(response).event());
     };
 }
 
@@ -991,19 +1041,7 @@ adapter::RouteHandler publicRunPost(const std::shared_ptr<::router::ITesterAPI>&
             }
         }
 
-        // The response carries the event as a protobuf Struct, which nests far less deep than the
-        // parsers accept: an event it cannot hold is a property of the tested input, answered as such
-        // instead of escaping as an uncaught 500.
-        eTester::Result eResult {};
-        try
-        {
-            eResult = fromOutput(base::getResponse(response));
-        }
-        catch (const std::exception& e)
-        {
-            res = adapter::userErrorResponse<ResponseType>(e.what());
-            return;
-        }
+        auto eResult = tracesOf(base::getResponse(response));
 
         // Validate the final output event against WCS schema (informational, non-blocking).
         if (auto schemaValidatorLocked = wSchemaValidator.lock())
@@ -1017,7 +1055,7 @@ adapter::RouteHandler publicRunPost(const std::shared_ptr<::router::ITesterAPI>&
 
         eResponse.mutable_result()->CopyFrom(std::move(eResult));
         eResponse.set_status(eEngine::ReturnStatus::OK);
-        res = runResponse(eResponse);
+        res = runResponse(eResponse, *base::getResponse(response).event());
     };
 }
 

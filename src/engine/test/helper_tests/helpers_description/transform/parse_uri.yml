@@ -9,9 +9,12 @@ metadata:
     - The whole input is validated with libcurl; a scheme is required (there is no default scheme).
     - These members are written into the target field as strings, keeping any other member it has, each
       one only when the URL contains it: `original` (the URL as normalized by libcurl, for example with the
-      `/` path added), `scheme`, `domain`, `port` (a string, not a number), `path`, `query`, `fragment`,
+      `/` path added), `scheme`, `domain`, `port` (a number when the target declares one, see Notes), `path`, `query`, `fragment`,
       `username` and `password`.
     - A target that is not an object becomes one.
+    - When the target is an `object` schema field, what the parser would write is validated against the field
+      first: a member the field does not declare, or a member value that is not valid for its type, fails the
+      operation and leaves the event unchanged.
 
     Build errors:
     - `input` is not a reference, or references a schema field that is not a string.
@@ -19,12 +22,14 @@ metadata:
     - The target field is a schema field that is not an object.
 
     Notes:
-    - `port` is written as a string also when the target is a schema object with a numeric `port` field.
+    - `port` is written as a number when the target is a schema field that declares a numeric `port` (`url`,
+      `threat.indicator.url`), and as a string into any other target, a temporary field included.
     - `parse_fqdn` validates a bare domain name.
   group: parse
   fails_when:
     - The input field does not exist or is not a string.
     - The input is not a URL accepted by libcurl, a missing scheme included.
+    - The target is an `object` schema field and the value to write does not fit it.
 
 helper_type: transform
 
@@ -72,7 +77,7 @@ test:
       fragment: f
       username: user
       password: pw
-    description: Every part present in the URL is written, the port as a string
+    description: Every part present in the URL is written, the port as a string because the target declares no numeric port
   - arguments:
       input: www.someurl.com
     target_field: any_value

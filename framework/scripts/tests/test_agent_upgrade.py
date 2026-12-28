@@ -40,7 +40,8 @@ def test_get_script_arguments(mock_ArgumentParser):
              help='Specify a repository URL. [Default: task-manager.wpk_repository if set, otherwise '
                   'packages.wazuh.com/production/<major>.x/wpk/ for the target version, '
                   'packages.wazuh.com/4.x/wpk/ for a 4.x target]'),
-        call('-v', '--version', type=str, help="Version to upgrade. [Default: the manager's version]"),
+        call('-v', '--version', type=agent_upgrade.wazuh_version,
+             help="Version to upgrade. [Default: the manager's version]"),
         call('-F', '--force', action='store_true', help='Forces the agents to upgrade, ignoring version validations.'),
         call('-s', '--silent', action='store_true', help='Do not show output.'),
         call('-l', '--list_outdated', action='store_true', help='Generates a list with all outdated agents.'),
@@ -54,8 +55,32 @@ def test_get_script_arguments(mock_ArgumentParser):
                                                'for Windows agents, upgrade.sh otherwise]'),
         call('--http', action='store_true',
              help="Uses http protocol instead of https. Accepted only when the manager's configured WPK "
-                  "repository is already an http:// URL.")
+                  "repository is already an http:// URL."),
+        call('--package_type', choices=['rpm', 'deb'], help='Use rpm or deb packages for linux platforms.')
     ])
+
+
+@pytest.mark.parametrize('version', ['5.0.0', 'v5.0.0', 'V4.14.2', 'wazuh v5.0.0', 'Wazuh 5.0.0'])
+def test_get_script_arguments_valid_version(version):
+    """Check that -v accepts the formats the API accepts for `upgrade_version`."""
+    args = agent_upgrade.get_script_arguments().parse_args(['-a', '001', '-v', version])
+    assert args.version == version
+
+
+@pytest.mark.parametrize('cli_args, message', [
+    (['-v', '5.0'], "argument -v/--version: invalid version '5.0'"),
+    (['-v', '5.0.0-rc3'], "argument -v/--version: invalid version '5.0.0-rc3'"),
+    (['-v', 'garbage'], "argument -v/--version: invalid version 'garbage'"),
+    (['--package_type', 'exe'], "argument --package_type: invalid choice: 'exe'"),
+])
+def test_get_script_arguments_invalid_values(capfd, cli_args, message):
+    """Check that an invalid -v or --package_type is a usage error before any task is created."""
+    with pytest.raises(SystemExit) as exc_info:
+        agent_upgrade.get_script_arguments().parse_args(['-a', '001', *cli_args])
+    assert exc_info.value.code == 2
+    _, err = capfd.readouterr()
+    assert message in err
+    assert 'Traceback' not in err
 
 
 @pytest.mark.parametrize('api_response, total_affected_items', [

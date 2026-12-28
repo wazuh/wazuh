@@ -91,8 +91,8 @@ before issuing the `upgrade` command. The agent's installer picks it up from the
 - **Default value:** `yes`
 - **Allowed values:** `yes`, `no`
 - **Note:** Disable when a corporate PKI or a configuration-management tool distributes the anchor
-  by its own means. With `no`, the upgrade push is byte-for-byte what it was before this option
-  existed — no file is read and no additional command is sent.
+  by its own means. With `no`, the upgrade push carries only the WPK and the `upgrade` command — no
+  CA file is read and no additional command is sent.
 - **Note:** With `yes` and a `remote.https.ca_certificate` bundle carrying more than one CA (a
   rotation in progress), the bytes pushed are **not** the file as it sits on disk. remoted picks,
   from the bundle, the certificate the HTTPS listener's leaf is currently served under: the first
@@ -197,7 +197,9 @@ Enable IPv6 support for agent connections.
 
 - **Default value:** `no`
 - **Allowed values:** `yes`, `no`
-- **Note:** Allows agents to connect using IPv6 addresses
+- **Note:** With `yes` the listener's socket is IPv6, so agents can connect using IPv6 addresses
+- **Note:** A [`legacy.local_ip`](#legacylocal_ip), when set, must then be an IPv6 address. `0.0.0.0` is
+  accepted and means every interface
 
 ### legacy.local_ip
 
@@ -209,6 +211,21 @@ Bind remoted to a specific local IP address.
 - **Note:** Restricts remoted to listen only on the specified interface. The installer writes the
   `0.0.0.0` default explicitly (and leaves the option out when it is told to enable `ipv6` without
   an address); set a specific address (or `127.0.0.1`) to accept agents only through that interface.
+- **Note:** The address must be of the listener's family, which [`legacy.ipv6`](#legacyipv6) selects:
+  an IPv6 address (any address containing `:`, the `::ffff:a.b.c.d` form included) needs `ipv6` set to
+  `yes`, and with `ipv6` set to `yes` an IPv4 address other than `0.0.0.0` is refused. remoted cannot
+  bind an address of the other family, so the configuration check
+  (`wazuh-manager-conf validate`, and with it the start of the manager) refuses the combination while
+  the legacy listener is enabled:
+
+  ```
+  (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv6 address needs <ipv6>yes</ipv6>: the legacy listener is IPv4.
+  (1244): Invalid configuration at '/remote/legacy/local_ip': an IPv4 local_ip requires <ipv6>no</ipv6>; with <ipv6>yes</ipv6>, configure an IPv6 local_ip. Use 0.0.0.0 or omit local_ip only to listen on every interface.
+  ```
+
+  Earlier versions accepted such a configuration and listened on **every** interface instead of the
+  configured one. A manager that carries it does not start after the upgrade until `local_ip` or
+  `ipv6` is corrected.
 
 ### legacy.rids_closing_time
 
@@ -379,7 +396,8 @@ Path to the TLS private key (PEM) matching `certificate`.
   service user.
 - **Note:** `certificate` and `key` must be set together or not at all: setting only one is
   rejected (`certificate and key must be set together`), so a custom certificate cannot silently
-  pair with the default key.
+  pair with the default key. An empty element (`<key></key>`) is refused as well, alone or beside
+  an empty partner (`does not satisfy 'minLength'`): leave the element out to keep the default.
 
 ### https.ca
 
@@ -570,7 +588,7 @@ a whole.
 - **Allowed values:** Integer from `0` to `100000`. `0` disables the limit.
 - **Note:** Short bursts of up to twice this value are absorbed before the rate paces them.
 - **Effect:** Requests over the limit are answered `429` with `Retry-After` **without reaching
-  authd**, so a peer with no usable credential can no longer turn `/enroll` into an amplifier onto
+  authd**, so a peer with no usable credential cannot turn `/enroll` into an amplifier onto
   the cluster's internal socket.
 - **When it is charged:** after the protocol version, body size and credential checks. A request
   that fails them is answered `400`/`401`/`413` and spends nothing, so a flood of them cannot starve
@@ -1042,6 +1060,18 @@ Interval in seconds for reloading shared configuration files.
 - **Default value:** `10`
 - **Allowed values:** Integer from `1` to `18000` (seconds)
 - **Note:** How often remoted re-reads `/etc/wazuh-manager/shared/` and regenerates `merged.mg` files
+- **Note:** A group's `merged.mg` is built again, and replaced if its content differs, when one of
+  the group's files was added or removed, or has another modification time (to the nanosecond),
+  size or inode than in the previous scan. Only a node with
+  [`remoted.merge_shared`](#remotedmerge_shared) enabled does it. The content is not read to decide
+  it, so a rewrite that leaves the three unchanged is not noticed until a later change that is
+  noticed or a restart of remoted: a file rewritten in place with the same size when the
+  filesystem's actual timestamp resolution does not tell the two writes apart (whole seconds on
+  some filesystems; one clock tick, 1 to 10 ms, on ext4 and XFS with a Linux kernel older than
+  6.13), or one whose earlier modification time is restored after the rewrite.
+- **Note:** On a filesystem whose inode numbers are not stable (CIFS without `serverino`, some FUSE
+  mounts) every scan builds each group's `merged.mg` again. It is still replaced only if its content
+  differs, so agents receive nothing new; the cost is the CPU and I/O of the rebuild on every scan.
 - **Note:** A multigroup's directory is named by its hash and filled from its groups' directories,
   so remoted takes a multigroup only if the hash is 1 to 32 hexadecimal digits and every group is a
   name made of letters, digits, `_`, `.` and `-` (at most 255 characters, not `.` or `..`) — the
@@ -1275,8 +1305,7 @@ Maximum in-flight unanswered requests per connection (HTTP pipelining depth).
 
 Maximum concurrent in-progress TCP accepts for the HTTPS agent server.
 
-- **Default value:** `0` (auto: resolves to `cpp_get_nproc()`, floored at `2` so a single-core host or
-  cgroup does not regress below the previous fixed default)
+- **Default value:** `0` (auto: resolves to `cpp_get_nproc()`, at least `2`)
 - **Allowed values:** Integer from `0` to `64`
 
 #### remoted.http_buffer_size
@@ -1674,8 +1703,8 @@ frame is refused as soon as its output would cross the cap. Either way the answe
   gives its `WAZUH_SERVER_ENRICHED_EVENTS_MAX_BODY_BYTES` environment variable precedence, and a value set
   that way is not compared. Set the engine's cap in the file, or lower this value to match it.
 - **Note:** Without this cap, one enrolled agent could send a zstd frame of a few kilobytes that
-  decompressed into the whole in-flight budget, and every other agent was answered `503` until it
-  was released. It is larger than `auth_max_body_size` on purpose. The agent sizes its batches
+  decompresses into the whole in-flight budget, and every other agent would be answered `503` until
+  it was released. It is larger than `auth_max_body_size` on purpose. The agent sizes its batches
   before compressing them (`<agent><batch><size>`), so legitimate bodies decode well past 5 MiB.
 - **Note:** Applies to every authenticated route except `POST /stateful`, whose cap is the agent's
   whole byte share, [`remoted.max_inflight_bytes_per_agent`](#remotedmax_inflight_bytes_per_agent):
@@ -1870,6 +1899,11 @@ go unnoticed.
   — provided the cluster sync has already delivered the file. Successful and failed loads of the
   store are [`remoted.enroll.token_store.reloads.total` /
   `reload_failures.total`](metrics.md#agent-enrollment--remotedenroll).
+- **Note:** Replacing `authd.pass` by unlinking or renaming it (how `install`, editors and
+  configuration management write a file) can leave remoted unable to watch the new file. It then
+  logs `WARNING: Could not re-arm the authd.pass watch after it was invalidated (errno=2); falling
+  back to the 10 s poll only.` (the number is this interval). The new password is still picked up,
+  by the poll, within the interval.
 
 #### remoted.authd_connect_timeout
 

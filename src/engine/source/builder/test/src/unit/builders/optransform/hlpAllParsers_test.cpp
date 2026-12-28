@@ -19,6 +19,8 @@ auto expectRef(const std::string& ref)
     return [ref](const BuildersMocks& mocks)
     {
         EXPECT_CALL(*mocks.ctx, validator());
+        // The target is looked up too: an object target of the schema gets its members validated
+        EXPECT_CALL(*mocks.validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
         EXPECT_CALL(*mocks.validator, hasField(DotPath(ref))).WillOnce(testing::Return(false));
         return None {};
     };
@@ -29,6 +31,8 @@ auto expectRefWithEvent(const std::string& ref, base::Event result)
     return [=](const BuildersMocks& mocks)
     {
         EXPECT_CALL(*mocks.ctx, validator());
+        // The target is looked up too: an object target of the schema gets its members validated
+        EXPECT_CALL(*mocks.validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
         EXPECT_CALL(*mocks.validator, hasField(DotPath(ref))).WillOnce(testing::Return(false));
         return result;
     };
@@ -62,6 +66,8 @@ TEST_P(HlpAllParsersTest, BuildAndExecuteSuccess)
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, isTestMode()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, validator());
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(false));
 
     // Build args: first arg is always the source ref
@@ -145,6 +151,8 @@ TEST_F(HlpNegativeTest, MissingSourceField)
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, isTestMode()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, validator());
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(false));
 
     std::vector<OpArg> opArgs {makeRef("source")};
@@ -164,6 +172,8 @@ TEST_F(HlpNegativeTest, NonStringSourceField)
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, isTestMode()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, validator());
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(false));
 
     std::vector<OpArg> opArgs {makeRef("source")};
@@ -183,6 +193,8 @@ TEST_F(HlpNegativeTest, InvalidInputForParser)
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, isTestMode()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, validator());
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(false));
 
     std::vector<OpArg> opArgs {makeRef("source")};
@@ -213,6 +225,8 @@ TEST_F(HlpNegativeTest, NonStringSourceInSchema)
 {
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, validator()).Times(testing::AtLeast(1));
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(true));
     EXPECT_CALL(*mocks->validator, getJsonType(DotPath("source"))).WillOnce(testing::Return(json::Json::Type::Number));
 
@@ -236,6 +250,8 @@ TEST_F(HlpTestModeTest, SuccessWithTestModeTrace)
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, isTestMode()).WillRepeatedly(testing::Return(true));
     EXPECT_CALL(*mocks->ctx, validator());
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(false));
 
     std::vector<OpArg> opArgs {makeRef("source")};
@@ -256,6 +272,8 @@ TEST_F(HlpTestModeTest, MissingSourceWithTestModeTrace)
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, isTestMode()).WillRepeatedly(testing::Return(true));
     EXPECT_CALL(*mocks->ctx, validator());
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(false));
 
     std::vector<OpArg> opArgs {makeRef("source")};
@@ -276,6 +294,8 @@ TEST_F(HlpTestModeTest, NonStringSourceWithTestModeTrace)
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, isTestMode()).WillRepeatedly(testing::Return(true));
     EXPECT_CALL(*mocks->ctx, validator());
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(false));
 
     std::vector<OpArg> opArgs {makeRef("source")};
@@ -296,6 +316,8 @@ TEST_F(HlpTestModeTest, ParserFailureWithTestModeTrace)
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, isTestMode()).WillRepeatedly(testing::Return(true));
     EXPECT_CALL(*mocks->ctx, validator());
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(false));
 
     std::vector<OpArg> opArgs {makeRef("source")};
@@ -339,7 +361,10 @@ TEST_F(HlpAliasingTest, IpParserTargetEqualsSourceWithShortValue)
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, isTestMode()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, validator());
-    EXPECT_CALL(*mocks->validator, hasField(DotPath("field"))).WillOnce(testing::Return(false));
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
+    // Target and source are the same field
+    EXPECT_CALL(*mocks->validator, hasField(DotPath("field"))).Times(2).WillRepeatedly(testing::Return(false));
 
     std::vector<OpArg> opArgs {makeRef("field")};
     Reference targetField("field");
@@ -359,7 +384,10 @@ TEST_F(HlpAliasingTest, DateParserTargetEqualsSourceWithShortValue)
     EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, isTestMode()).Times(testing::AtLeast(1));
     EXPECT_CALL(*mocks->ctx, validator());
-    EXPECT_CALL(*mocks->validator, hasField(DotPath("field"))).WillOnce(testing::Return(false));
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
+    // Target and source are the same field
+    EXPECT_CALL(*mocks->validator, hasField(DotPath("field"))).Times(2).WillRepeatedly(testing::Return(false));
 
     std::vector<OpArg> opArgs {makeRef("field"), makeValue(R"("ISO8601Z")")};
     Reference targetField("field");
@@ -462,6 +490,8 @@ protected:
         EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
         EXPECT_CALL(*mocks->ctx, isTestMode()).WillRepeatedly(testing::Return(true));
         EXPECT_CALL(*mocks->ctx, validator());
+        // The target is looked up too: an object target of the schema gets its members validated
+        EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
         EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(false));
 
         std::vector<OpArg> opArgs {makeRef("source")};
@@ -578,4 +608,61 @@ TEST_F(HlpDepthTest, KeyValuePointerEscapesAreMapped)
     // ~0 and ~1 are the JSON Pointer escapes: the members are "a~b" and "c/d"
     EXPECT_TRUE(result.payload()->exists("/target/a~0b"));
     EXPECT_TRUE(result.payload()->exists("/target/c~1d"));
+}
+
+// An object parsed into an object field of the schema must fit the subtree of the field
+class HlpObjectTargetTest : public BaseBuilderTest
+{
+protected:
+    TransformOp buildJsonIntoObjectField()
+    {
+        const schemf::ValueValidator subtree = [](const json::Json& value) -> base::OptError
+        {
+            if (value.exists("/unknown"))
+            {
+                return base::Error {"Field 'target.unknown' is not defined in WCS schema"};
+            }
+            return base::noError();
+        };
+
+        EXPECT_CALL(*mocks->ctx, context()).Times(testing::AtLeast(1));
+        EXPECT_CALL(*mocks->ctx, isTestMode()).WillRepeatedly(testing::Return(true));
+        EXPECT_CALL(*mocks->ctx, validator()).Times(testing::AtLeast(1));
+        // The target is looked up too: an object target of the schema gets its members validated
+        EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
+        EXPECT_CALL(*mocks->validator, hasField(DotPath("source"))).WillOnce(testing::Return(false));
+        EXPECT_CALL(*mocks->validator, hasField(DotPath("target"))).WillOnce(testing::Return(true));
+        EXPECT_CALL(*mocks->validator, getType(DotPath("target"))).WillOnce(testing::Return(schemf::Type::OBJECT));
+        EXPECT_CALL(*mocks->validator, validate(DotPath("target"), testing::An<const schemf::ValidationToken&>()))
+            .WillOnce(testing::Return(schemf::ValidationResult(subtree)));
+
+        return jsonParseBuilder(Reference("target"), {makeRef("source")}, mocks->ctx);
+    }
+};
+
+TEST_F(HlpObjectTargetTest, ObjectThatFitsTheSchemaIsMapped)
+{
+    auto op = buildJsonIntoObjectField();
+    auto event = makeEvent(R"({})");
+    event->setString(R"({"known":1})", "/source");
+
+    auto result = op(event);
+
+    EXPECT_TRUE(result.success()) << result.trace();
+    EXPECT_TRUE(result.payload()->exists("/target/known"));
+}
+
+TEST_F(HlpObjectTargetTest, ObjectWithMemberNotInSchemaFailsAndIsNotMapped)
+{
+    auto op = buildJsonIntoObjectField();
+    auto event = makeEvent(R"({})");
+    event->setString(R"({"known":1,"unknown":2})", "/source");
+
+    auto result = op(event);
+
+    EXPECT_FALSE(result.success());
+    EXPECT_THAT(result.trace(),
+                testing::HasSubstr("schema validation failed: Field 'target.unknown' is not defined in WCS schema"));
+    EXPECT_FALSE(result.payload()->exists("/target"));
+    EXPECT_TRUE(result.payload()->exists("/source"));
 }

@@ -137,7 +137,8 @@ private:
     std::optional<cm::store::NamespaceId> servedNamespace() const noexcept;
 
     /// Remove the route and the namespace it serves.
-    void teardown() noexcept;
+    /// @return false when the route could not be removed: it still serves its namespace, so both are kept.
+    bool teardown() noexcept;
 
     /// Point the route at @p namespaceId, creating it when it does not exist yet.
     void routeTo(const cm::store::NamespaceId& namespaceId);

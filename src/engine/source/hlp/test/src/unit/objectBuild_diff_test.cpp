@@ -9,6 +9,12 @@
 //
 // The copy pins the output of the parsers. A change that alters their output on purpose is applied to the legacy copy
 // as well, or the cases it affects are retired.
+//
+// Escape handling is outside the kv comparison. The copy decides whether a quote, a separator or a delimiter is
+// escaped by looking at the character before it, and removes every escape character of a value that has an escape;
+// production reads the input left to right. The two differ for an escaped escape character right before a delimiter,
+// a separator or a closing quote, and for a value that holds both an escape character that escapes something and one
+// that does not. The generated values hold neither; kvmap_test.cpp covers those inputs.
 #include <gtest/gtest.h>
 
 #include <algorithm>

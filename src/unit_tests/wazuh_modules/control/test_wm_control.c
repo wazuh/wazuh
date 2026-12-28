@@ -349,6 +349,48 @@ static void test_control_peer_uid_matches_process_uid(void **state) {
     assert_int_equal(closed_fds[1], socket);
 }
 
+/* The command is the whole message: one cut short by a NUL byte is not the command before the NUL. */
+static void assert_control_refuses_embedded_nul(const char *message, int length, const char *expected_log) {
+    const int socket = 100;
+    const int peer = 101;
+
+    expect_control_peer(getuid(), socket, peer);
+    expect_peer_recv_timeout(peer);
+
+    expect_value(__wrap_OS_RecvUnix, socket, peer);
+    expect_value(__wrap_OS_RecvUnix, size, OS_MAXSTR);
+    will_return(__wrap_OS_RecvUnix, message);
+    will_return(__wrap_OS_RecvUnix, length);
+
+    expect_string(__wrap__mterror, tag, WM_CONTROL_TEST_LOGTAG);
+    expect_string(__wrap__mterror, formatted_msg, expected_log);
+
+    expect_value(__wrap_OS_SendUnix, socket, peer);
+    expect_string(__wrap_OS_SendUnix, message, "Err");
+    expect_value(__wrap_OS_SendUnix, size, 0);
+    will_return(__wrap_OS_SendUnix, 0);
+
+    WM_CONTROL_CONTEXT.start(NULL);
+
+    assert_int_equal(received_commands, 1);
+    assert_int_equal(sent_responses, 1);
+    assert_int_equal(closed_fds_count, 2);
+    assert_int_equal(closed_fds[0], peer);
+    assert_int_equal(closed_fds[1], socket);
+}
+
+static void test_control_command_with_trailing_nul_is_unknown(void **state) {
+    const char message[] = "restart";
+
+    assert_control_refuses_embedded_nul(message, sizeof(message), "Unknown command: 'restart' followed by a NUL byte");
+}
+
+static void test_control_command_with_text_after_nul_is_unknown(void **state) {
+    const char message[] = "reload\0junk";
+
+    assert_control_refuses_embedded_nul(message, sizeof(message) - 1, "Unknown command: 'reload' followed by a NUL byte");
+}
+
 static void test_control_peer_unrelated_uid_is_rejected(void **state) {
     const int socket = 100;
     const int peer = 101;
@@ -496,6 +538,35 @@ static void test_dispatch_restart_with_args(void **state) {
     assert_int_equal(ret, strlen("err Unexpected arguments"));
 
     free(output);
+}
+
+static void test_dispatch_leading_space_is_unknown_command(void **state) {
+    /* Nothing before the space: there is no command for the rest to be the arguments of. */
+    const char *const inputs[] = {" ", " restart", NULL};
+
+    for (int i = 0; inputs[i]; i++) {
+        char command[16];
+        char expected_debug[64];
+        char expected_error[64];
+        char *output = NULL;
+
+        snprintf(command, sizeof(command), "%s", inputs[i]);
+        snprintf(expected_debug, sizeof(expected_debug), "Dispatching command: '%s'", inputs[i]);
+        snprintf(expected_error, sizeof(expected_error), "Unknown command: '%s'", inputs[i]);
+
+        expect_string(__wrap__mtdebug2, tag, WM_CONTROL_TEST_LOGTAG);
+        expect_string(__wrap__mtdebug2, formatted_msg, expected_debug);
+        expect_string(__wrap__mterror, tag, WM_CONTROL_TEST_LOGTAG);
+        expect_string(__wrap__mterror, formatted_msg, expected_error);
+
+        size_t ret = wm_control_dispatch(command, &output);
+
+        assert_non_null(output);
+        assert_string_equal(output, "Err");
+        assert_int_equal(ret, strlen("Err"));
+
+        free(output);
+    }
 }
 
 static void test_dispatch_unknown_command(void **state) {
@@ -744,7 +815,7 @@ static void test_execute_action_helper_not_setuid_writes_request(void **state) {
     assert_request_written("restart", false);
 }
 
-/* With the path unit inactive (the manager started without systemd), failed or unknown, nothing would run it. */
+/* With the path unit inactive (stopped or never started), failed or unknown, nothing would run it. */
 static void test_execute_action_request_unit_not_active(void **state) {
     const char *states[] = {"inactive\n", "failed\n", NULL};
 
@@ -756,7 +827,7 @@ static void test_execute_action_request_unit_not_active(void **state) {
         expect_string(__wrap__mterror, tag, WM_CONTROL_TEST_LOGTAG);
         expect_string(__wrap__mterror, formatted_msg,
                       "Cannot request 'restart' from systemd: unit 'wazuh-manager-service-control-restart.path' "
-                      "is not active (start the manager with systemctl)");
+                      "is not active (start it with systemctl)");
 
         size_t ret = __real_wm_control_execute_action("restart", "wazuh-manager", &output);
 
@@ -919,6 +990,8 @@ int main(void) {
     const struct CMUnitTest tests[] = {
         /* process_control peer authorization */
         cmocka_unit_test_setup_teardown(test_control_peer_uid_matches_process_uid,       setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_control_command_with_trailing_nul_is_unknown, setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_control_command_with_text_after_nul_is_unknown, setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_control_peer_unrelated_uid_is_rejected,     setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_control_peer_closed_on_receive_error,       setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_control_peer_closed_on_empty_message,       setup_test_mode, teardown_test_mode),
@@ -927,6 +1000,7 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_dispatch_restart,            setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_dispatch_reload,             setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_dispatch_restart_with_args,  setup_test_mode, teardown_test_mode),
+        cmocka_unit_test_setup_teardown(test_dispatch_leading_space_is_unknown_command, setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_dispatch_unknown_command,    setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_dispatch_unknown_command_newline_is_escaped, setup_test_mode, teardown_test_mode),
         cmocka_unit_test_setup_teardown(test_dispatch_unknown_command_long_is_truncated,  setup_test_mode, teardown_test_mode),

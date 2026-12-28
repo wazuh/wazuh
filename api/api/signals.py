@@ -3,9 +3,10 @@
 # This program is a free software; you can redistribute it and/or modify it under the terms of GPLv2
 import asyncio
 import contextlib
+import errno
 import logging
 from functools import wraps
-from typing import Callable
+from typing import Callable, Optional
 
 from connexion import ConnexionMiddleware
 from asyncinotify import Inotify, Mask
@@ -16,6 +17,10 @@ from api.authentication import generate_keypair, _private_key_path, _public_key_
 from api.middlewares import cleanup_general_request_stats, cleanup_login_attempt_stats, RATE_LIMIT_WINDOW_SECONDS
 
 logger = logging.getLogger('wazuh-api')
+
+# Addresses the API bound, set by the process that bound them before the server starts. A configured address the
+# host cannot bind is skipped, so the configured list is only what is logged while this is not set.
+listening_hosts: Optional[list] = None
 
 def cancel_signal_handler(func: Callable) -> Callable:
     """Decorator to handle asyncio.CancelledError for signals coroutines.
@@ -46,11 +51,20 @@ async def clean_auth_keys_cache():
 
     FILES = {_private_key_path, _public_key_path}
 
-    with Inotify() as inotify:
-        inotify.add_watch(SECURITY_PATH, Mask.MODIFY | Mask.CREATE )
-        async for event in inotify:
-            if event.path and event.path.as_posix() in FILES:
-                generate_keypair.cache_clear()
+    # The watch only drops the cached key pair early: `generate_keypair` checks its cache against the files on
+    # every call, so the API serves the same without it. A host with no inotify instance or watch left must not
+    # keep the API from starting.
+    try:
+        with Inotify() as inotify:
+            inotify.add_watch(SECURITY_PATH, Mask.MODIFY | Mask.CREATE )
+            async for event in inotify:
+                if event.path and event.path.as_posix() in FILES:
+                    generate_keypair.cache_clear()
+    except OSError as exc:
+        hint = ' (the inotify limits of the host, fs.inotify.max_user_instances or max_user_watches, are ' \
+               'exhausted)' if exc.errno in (errno.EMFILE, errno.ENOSPC) else ''
+        logger.warning(f"Could not watch '{SECURITY_PATH}' for changes of the JWT key pair: {exc}{hint}. "
+                       'The API continues without the watch; a changed key pair is still detected when it is used.')
 
 
 @cancel_signal_handler
@@ -72,7 +86,8 @@ async def lifespan_handler(_: ConnexionMiddleware):
     tasks.append(asyncio.create_task(clean_general_request_stats()))
 
     # Log the initial server startup message.
-    logger.info(f'Listening on {configuration.api_conf["host"]}:{configuration.api_conf["port"]}.')
+    hosts = configuration.api_conf["host"] if listening_hosts is None else listening_hosts
+    logger.info(f'Listening on {hosts}:{configuration.api_conf["port"]}.')
 
     yield
 

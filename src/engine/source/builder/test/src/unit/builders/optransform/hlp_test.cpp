@@ -71,6 +71,8 @@ auto expectCustomRef(const std::string& ref)
     return [ref](const BuildersMocks& mocks)
     {
         EXPECT_CALL(*mocks.ctx, validator());
+        // The target is looked up too: an object target of the schema gets its members validated
+        EXPECT_CALL(*mocks.validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
         EXPECT_CALL(*mocks.validator, hasField(DotPath(ref))).WillOnce(testing::Return(false));
         return None {};
     };
@@ -81,6 +83,8 @@ auto expectCustomRef(const std::string& ref, base::Event result)
     return [=](const BuildersMocks& mocks)
     {
         EXPECT_CALL(*mocks.ctx, validator());
+        // The target is looked up too: an object target of the schema gets its members validated
+        EXPECT_CALL(*mocks.validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
         EXPECT_CALL(*mocks.validator, hasField(DotPath(ref))).WillOnce(testing::Return(false));
         return result;
     };
@@ -91,6 +95,8 @@ auto expectJTypeRef(const std::string& ref, json::Json::Type jType)
     return [ref, jType](const BuildersMocks& mocks)
     {
         EXPECT_CALL(*mocks.ctx, validator()).Times(testing::AtLeast(1));
+        // The target is looked up too: an object target of the schema gets its members validated
+        EXPECT_CALL(*mocks.validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
         EXPECT_CALL(*mocks.validator, hasField(DotPath(ref))).WillOnce(testing::Return(true));
         EXPECT_CALL(*mocks.validator, getJsonType(DotPath(ref))).WillOnce(testing::Return(jType));
 
@@ -110,6 +116,8 @@ TEST_F(HlpOptionsLifetimeTest, ParserOptionsRemainValidAfterOpArgsAreReleased)
     const Reference targetField {"target"};
 
     EXPECT_CALL(*mocks->ctx, validator());
+    // The target is looked up too: an object target of the schema gets its members validated
+    EXPECT_CALL(*mocks->validator, hasField(testing::_)).WillRepeatedly(testing::Return(false));
     EXPECT_CALL(*mocks->validator, hasField(DotPath("ref"))).WillOnce(testing::Return(false));
     expectBuildSuccess();
 

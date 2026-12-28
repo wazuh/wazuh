@@ -49,6 +49,16 @@ static int OS_Connect(u_int16_t _port, unsigned int protocol, const char *_ip, i
 #define SEND_SOCK 1
 
 
+/* Close a socket that could not be set up, keeping the errno of the call that failed: shutdown() on a
+ * socket that never connected sets ENOTCONN, which the caller would report as the reason. */
+static void OS_BindportClose(int ossock)
+{
+    const int saved_errno = errno;
+
+    OS_CloseSocket(ossock);
+    errno = saved_errno;
+}
+
 /* Bind a specific port */
 static int OS_Bindport(u_int16_t _port, unsigned int _proto, const char *_ip, int ipv6)
 {
@@ -69,7 +79,7 @@ static int OS_Bindport(u_int16_t _port, unsigned int _proto, const char *_ip, in
 
         if (setsockopt(ossock, SOL_SOCKET, SO_REUSEADDR,
                        (char *)&flag,  sizeof(flag)) < 0) {
-            OS_CloseSocket(ossock);
+            OS_BindportClose(ossock);
             return (OS_SOCKTERR);
         }
     } else {
@@ -83,12 +93,15 @@ static int OS_Bindport(u_int16_t _port, unsigned int _proto, const char *_ip, in
 
         if ((_ip == NULL) || (_ip[0] == '\0')) {
             server6.sin6_addr = in6addr_any;
-        } else {
-            get_ipv6_numeric(_ip, &server6.sin6_addr);
+        } else if (get_ipv6_numeric(_ip, &server6.sin6_addr) != OS_SUCCESS) {
+            /* Not an address of this family: binding the zeroed one would listen on every interface */
+            OS_CloseSocket(ossock);
+            errno = EINVAL;
+            return (OS_INVALID);
         }
 
         if (bind(ossock, (struct sockaddr *) &server6, sizeof(server6)) < 0) {
-            OS_CloseSocket(ossock);
+            OS_BindportClose(ossock);
             return (OS_SOCKTERR);
         }
     } else {
@@ -98,19 +111,21 @@ static int OS_Bindport(u_int16_t _port, unsigned int _proto, const char *_ip, in
 
         if ((_ip == NULL) || (_ip[0] == '\0')) {
             server.sin_addr.s_addr = htonl(INADDR_ANY);
-        } else {
-            get_ipv4_numeric(_ip, &server.sin_addr);
+        } else if (get_ipv4_numeric(_ip, &server.sin_addr) != OS_SUCCESS) {
+            OS_CloseSocket(ossock);
+            errno = EINVAL;
+            return (OS_INVALID);
         }
 
         if (bind(ossock, (struct sockaddr *) &server, sizeof(server)) < 0) {
-            OS_CloseSocket(ossock);
+            OS_BindportClose(ossock);
             return (OS_SOCKTERR);
         }
     }
 
     if (_proto == IPPROTO_TCP) {
         if (listen(ossock, BACKLOG) < 0) {
-            OS_CloseSocket(ossock);
+            OS_BindportClose(ossock);
             return (OS_SOCKTERR);
         }
     }

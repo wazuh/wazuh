@@ -23,7 +23,7 @@ The module gathers information from several sources:
 *   **SysInfo**: Collects operating system details like OS name, version, architecture, and hostname.
 *   **`client.keys` file**: Reads the agent's unique ID and name from the first line that has at least an ID and a name.
 *   **Handshake data from agentd**: Every cycle, `agent_info` queries agentd (`gethandshake`) for the name of the manager cluster the agent is connected to (the cluster name, not the node name) and feeds it into `cluster_name`. If a query fails it keeps the last value obtained live, and before the first success it uses the value stored at module startup (`agent_info_get_cluster_name()`). A change in `cluster_name` alone triggers a groups synchronization.
-*   **Agent groups**: The groups received in the handshake are used once, at startup, and then cleared. Later cycles read them from `merged.mg` (`etc/shared/merged.mg`; `shared\merged.mg` on Windows).
+*   **Agent groups**: Every cycle, the groups come from the same agentd query: the manager's own list, which agentd updates whenever a manager Notify reports a change. If a query fails, the last list obtained live is kept. Before the first successful query, the groups stored at module startup are used once and then cleared. `merged.mg` (`etc/shared/merged.mg`; `shared\merged.mg` on Windows) is only read when agentd has no group list.
 *   **`vd_feed_state`**: The durable vulnerability detection feed offset, if known, is added to the metadata published for the sync protocol as `vd_feed_offset`.
 
 ### **Database Integration (DBSync)**
@@ -73,7 +73,7 @@ This protocol guarantees that configuration changes tied to agent groups are app
 
 ### **Metadata Population and Change Detection Flow**
 1.  The `start()` method periodically calls `populateAgentMetadata()`.
-2.  `populateAgentMetadata()` reads data from `SysInfo`, `client.keys`, and `merged.mg`.
+2.  `populateAgentMetadata()` reads data from `SysInfo`, `client.keys`, and the agentd handshake query (cluster name and groups), falling back to the startup cache and then `merged.mg` for the groups.
 3.  The collected data is passed to `updateChanges()`, which uses a `DBSync` transaction to compare it with the database content.
 4.  If `DBSync` detects any difference, it invokes the `processEvent()` callback with the change type (`INSERTED`, `MODIFIED`, `DELETED`).
 

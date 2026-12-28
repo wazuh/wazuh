@@ -122,7 +122,7 @@ EXPECTED_HTTP_SERVER_METRICS = {
     'cacerts': {'served': 9101, 'not_found': 9102, 'ca_mismatch': 9103, 'rate_limited': 9104,
                 'rate_limit': {'limit': 9107, 'burst': 9106, 'available': 9105}},
     'vd_scan': {'requests_total': 8001, 'accepted': 8002, 'version_mismatch': 8003, 'queue_full': 8004,
-                'invalid_agent': 8005, 'vd_error': 8006, 'indexer_unavailable': 8007},
+                'invalid_agent': 8005, 'invalid_request': 8008, 'vd_error': 8006, 'indexer_unavailable': 8007},
 }
 
 

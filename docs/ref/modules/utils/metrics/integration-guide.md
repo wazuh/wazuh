@@ -13,8 +13,8 @@ consumers:
 There is no singleton: each daemon owns a `wazuh::metrics::Manager` and injects it as
 `std::shared_ptr<IManager>` wherever instrumentation lives. Link the archive with
 `target_link_libraries(<your_module> PRIVATE wazuh_metrics)` — `PUBLIC` only when your own
-public headers expose its types. Registering a name that already exists under a **different
-type** throws `std::invalid_argument`; the same name and type returns the same instance.
+public headers expose its types. A `getOrCreate*` call on a name that already exists under a
+**different type** throws `std::invalid_argument`; the same name and type returns the same instance.
 
 ## Resolve once, mutate lock-free
 
@@ -54,6 +54,11 @@ keeps one header per family (remoted: `control/metrics.hpp`, `enrollment/metrics
 `endpoints/downloadMetrics.hpp`, …).
 
 ## Pull metrics capture lifetimes
+
+A pull metric is a getter read at every dump: `registerPullMetric()` (`uint64_t`) or
+`registerPullMetricDouble()`; the dump shows both as `pull` with a double `value`. Registering a
+name that already exists, under any type, is a silent no-op that keeps the first registration, so
+register each pull once. A getter that throws reads as `0`, and so does a disabled metric.
 
 There is no `remove()`: a pull metric's getter must outlive the manager. Never register
 one over an object that is torn down earlier (a worker, a pipeline) — use a gauge the

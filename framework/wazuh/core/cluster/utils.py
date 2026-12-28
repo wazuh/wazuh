@@ -267,8 +267,8 @@ def _no_new_privs() -> bool:
 def _request_watched(action: str) -> bool:
     """Whether the path unit that turns a request for `action` into a run of the helper is active.
 
-    The path units are PartOf `wazuh-manager.service`: a request nobody watches would be answered as accepted and
-    never run.
+    The path units are enabled on their own and watch whether `wazuh-manager.service` is active or not, but one may
+    have been stopped or disabled: a request nobody watches would be answered as accepted and never run.
 
     Parameters
     ----------
@@ -296,7 +296,8 @@ def _run_service_control(action: str) -> None:
     not running). Under NoNewPrivileges (`wazuh-manager.service`), which voids the helper's set-user-ID bit, or when
     the helper has no such bit, as wherever the path units are installed, the request is an empty file,
     `var/service-control/<action>`, whose path unit makes systemd run the helper as root; a refusal of its check is
-    then only logged, not answered. The request is refused when that path unit is not active.
+    then only logged, not answered. The request is refused when that path unit is not active. A manager started by
+    hand, outside the unit, leaves the request too, and the helper brings its daemons into the unit.
     Otherwise the helper is run here: it reports acceptance by writing '1' on descriptor 3 before it runs the action,
     and runs in its own process group so that stopping this daemon, which the action does, does not stop it. A
     refusal of the check it runs after accepting is reported too, when it comes within
@@ -329,7 +330,7 @@ def _run_service_control(action: str) -> None:
         request = os.path.join(common.WAZUH_PATH, 'var', 'service-control', action)
         if not _request_watched(action):
             raise WazuhInternalError(1903, extra_message=f"{SERVICE_CONTROL_PATH_UNIT.format(action=action)} is not "
-                                                         f"active; start the manager with systemctl")
+                                                         f"active; start it with systemctl")
         try:
             # O_NONBLOCK: a FIFO in its place fails (ENXIO) instead of blocking.
             fd = os.open(request, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o660)

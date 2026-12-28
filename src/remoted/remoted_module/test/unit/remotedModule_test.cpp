@@ -8,6 +8,7 @@
  * Foundation.
  */
 
+#include "auth/keystore.hpp"
 #include "remoted_module.h"
 #include "testLogRecorder.hpp"
 #include "testTlsServer.hpp"
@@ -444,6 +445,32 @@ TEST_F(RemotedModuleTest, StartStopStartAgainWorks)
         << "the module refused to restart after a clean stop";
 
     remoted_module_stop();
+}
+
+// An agent id is printed as the three-digit form it has in client.keys, in the API and in the
+// lines that take it from the bearer, so one search for "agent 009" finds every line about it.
+// The keystore is the cheapest path to a line that formats a numeric id; the module is started
+// first because that is what installs the log sink this binary can read (testLogRecorder.hpp).
+TEST_F(RemotedModuleTest, NumericAgentIdsAreLoggedZeroPadded)
+{
+    TempTlsFiles tls;
+    const auto cfg = makeConfig(tls);
+    remoted_module_start(testLogCallback, &cfg);
+    remoted_module_stop();
+    LogRecorder::clear();
+
+    const auto keysPath = "/tmp/rmt-padded-id-" + std::to_string(::getpid()) + ".keys";
+    {
+        std::ofstream keys {keysPath, std::ios::trunc};
+        keys << "009 agent-nine any not-a-hex-key\n";
+    }
+
+    {
+        remoted::auth::Keystore keystore {keysPath};
+        EXPECT_TRUE(LogRecorder::waitForMessageContaining("the key for agent 009 does not decode"))
+            << "the agent id was not printed in its zero-padded form";
+    }
+    std::remove(keysPath.c_str());
 }
 
 // GET /cacerts, end to end through the real module (issue #39318): a read failure is a window,

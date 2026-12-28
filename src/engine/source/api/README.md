@@ -31,7 +31,7 @@ On a manager the socket is `/var/wazuh-manager/queue/sockets/engine-api-http.soc
 `analysisd.server_api_socket`, env `WAZUH_SERVER_API_SOCKET`).
 
 **Control-plane wire format**: Messages are serialized as **JSON** (not binary protobuf). Protobuf is used as a **schema and validation layer** on both sides:
-- **C++ side**: `eMessage::eMessageFromJson` / `eMessageToJson` converts between protobuf objects and JSON strings. Use `eMessageToJson` for response serialization; request handlers that need a `json::Json` payload should parse `req.body` and extract the relevant subtree directly.
+- **C++ side**: `eMessage::eMessageFromJson` / `eMessageToJson` converts between protobuf objects and JSON strings. Use `eMessageToJson` for response serialization; request handlers that need a `json::Json` payload should parse `req.body` and extract the relevant subtree directly. A `google.protobuf.Struct` holds every number as a double, so a response that must return free-form JSON with exact integers adds it to the serialised body, as the tester run handlers do (`runResponse` in `tester/src/handlers.cpp`).
 - **Python side**: `google.protobuf.json_format.MessageToDict` / `ParseDict` converts between protobuf objects and Python dicts, which are then JSON-serialized via `json.dumps`.
 
 ---
@@ -84,6 +84,7 @@ api/
 ├── event/                                      # Event ingestion handler (pushEvent) + NDJson parser (stamps each event with its reception time)
 │   ├── include/api/event/
 │   │   ├── handlers.hpp
+│   │   ├── identityWarningGate.hpp             # One identity-rejection warning per 90 s
 │   │   └── ndJsonParser.hpp
 │   ├── src/handlers.cpp
 │   └── test/src/unit/                          # handlers_test.cpp, ndJsonParser_test.cpp
@@ -446,7 +447,7 @@ The engine API is split into three OpenAPI 3.0.3 contracts, published in the [AP
 | `ReturnStatus` enum | `ReturnStatus` schema enum |
 | `google.protobuf.Struct` | `type: object` |
 | `optional string` | `nullable: true` / `type: string` |
-| Message-specific `_Response` | `allOf` composition with `Response` base |
+| Message-specific `_Response` | `allOf` composition with `Response` base, when the message has an `error` field (`GetIocState_Response` has none: its schema lists `status` and its own fields) |
 
 ---
 

@@ -152,7 +152,8 @@ int main(int argc, char* argv[])
                 throw CmdLineArgsException("Error opening file.");
             }
 
-            if (!std::getline(file, secret))
+            // An empty first line is refused like an empty line on stdin: storing it would unset the key.
+            if (!std::getline(file, secret) || secret.empty())
             {
                 throw CmdLineArgsException("Error reading file.");
             }

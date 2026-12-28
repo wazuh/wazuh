@@ -4,6 +4,8 @@
 
 #include "environmentBuilder.hpp"
 
+#include <base/baseTypes.hpp>
+#include <base/expression.hpp>
 #include <bk/mockController.hpp>
 #include <builder/mockBuilder.hpp>
 #include <builder/mockPolicy.hpp>
@@ -54,6 +56,26 @@ protected:
 
         EXPECT_CALL(*mockControllerMaker, create(testing::_, testing::_, testing::_)).WillOnce(Return(mockController));
     }
+
+    // A policy with every kind of asset and a real expression: the controller maker must receive that expression,
+    // and the traceable set the build mode asks for
+    std::unordered_set<base::Name> policyAssets {base::Name("decoder/test/0"),
+                                                 base::Name("rule/test/0"),
+                                                 base::Name("output/test/0"),
+                                                 base::Name("enrichment/OriginSpace"),
+                                                 base::Name("filter/DiscardedEvents"),
+                                                 base::Name("cleanup/DecoderTemporaryVariables")};
+    base::Expression policyExpression {base::Term<base::EngineOp>::create(
+        "term", [](base::Event e) { return base::result::makeSuccess(std::move(e)); })};
+
+    void setupPolicyWithAssets(const cm::store::NamespaceId& policyName, const std::string& hash, bool isTestMode)
+    {
+        EXPECT_CALL(*mockBuilder, buildPolicy(policyName, isTestMode))
+            .WillOnce(Return(std::shared_ptr<builder::IPolicy>(mockPolicy)));
+        EXPECT_CALL(*mockPolicy, assets()).WillRepeatedly(ReturnRef(policyAssets));
+        EXPECT_CALL(*mockPolicy, expression()).WillOnce(ReturnRef(policyExpression));
+        EXPECT_CALL(*mockPolicy, hash()).WillOnce(ReturnRef(hash));
+    }
 };
 
 TEST_F(EnvironmentBuilderFixture, ConstructorThrowsOnNullBuilder)
@@ -90,10 +112,22 @@ TEST_F(EnvironmentBuilderFixture, CreateEnvironmentWithValidPolicyButNoAssets)
         .WillOnce(Return(std::shared_ptr<builder::IPolicy>(mockPolicy)));
 
     EXPECT_CALL(*mockPolicy, assets()).WillRepeatedly(ReturnRef(emptyAssets));
+    EXPECT_CALL(*mockControllerMaker, create(testing::_, testing::_, testing::_)).Times(0);
 
     EnvironmentBuilder eBuilder(mockBuilder, mockControllerMaker);
 
-    EXPECT_THROW(eBuilder.create(validPolicyName), std::runtime_error);
+    // Called once: the expectations above allow a single policy build
+    std::string message;
+    try
+    {
+        eBuilder.create(validPolicyName);
+    }
+    catch (const std::runtime_error& e)
+    {
+        message = e.what();
+    }
+    EXPECT_EQ(message,
+              "Failed to create environment with policy 'policy_test_0': Policy 'policy_test_0' has no assets");
 }
 
 TEST_F(EnvironmentBuilderFixture, CreateThrowsOnPolicyBuildFailure)
@@ -132,6 +166,41 @@ TEST_F(EnvironmentBuilderFixture, MakeControllerReturnsControllerAndHash)
     EXPECT_CALL(*mockPolicy, hash()).WillOnce(ReturnRef(testHash));
 
     EXPECT_CALL(*mockControllerMaker, create(testing::_, testing::_, testing::_)).WillOnce(Return(mockController));
+
+    EnvironmentBuilder eBuilder(mockBuilder, mockControllerMaker);
+    auto [controller, hash] = eBuilder.makeController(validPolicyName, true);
+
+    EXPECT_NE(controller, nullptr);
+    EXPECT_EQ(hash, testHash);
+}
+
+TEST_F(EnvironmentBuilderFixture, CreatePassesNoTraceablesInProduction)
+{
+    setupPolicyWithAssets(validPolicyName, testHash, false);
+
+    EXPECT_CALL(*mockControllerMaker, create(Eq(policyExpression), IsEmpty(), testing::_))
+        .WillOnce(Return(mockController));
+
+    EnvironmentBuilder eBuilder(mockBuilder, mockControllerMaker);
+    auto environment = eBuilder.create(validPolicyName);
+
+    EXPECT_NE(environment, nullptr);
+}
+
+TEST_F(EnvironmentBuilderFixture, MakeControllerPassesAssetNamesInTestMode)
+{
+    setupPolicyWithAssets(validPolicyName, testHash, true);
+
+    EXPECT_CALL(*mockControllerMaker,
+                create(Eq(policyExpression),
+                       UnorderedElementsAre("decoder/test/0",
+                                            "rule/test/0",
+                                            "output/test/0",
+                                            "enrichment/OriginSpace",
+                                            "filter/DiscardedEvents",
+                                            "cleanup/DecoderTemporaryVariables"),
+                       testing::_))
+        .WillOnce(Return(mockController));
 
     EnvironmentBuilder eBuilder(mockBuilder, mockControllerMaker);
     auto [controller, hash] = eBuilder.makeController(validPolicyName, true);
