@@ -7,6 +7,7 @@ All notable changes to this project will be documented in this file.
 
 #### Fixed
 
+- Fixed the vulnerability scanner replacing the variables found in the OS values of an agent when it builds the OS CPE. ([#43073](https://github.com/wazuh/wazuh/pull/43073))
 - Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42887](https://github.com/wazuh/wazuh/pull/42887))
 - Fixed `wazuh-remoted` message workers waiting to send `#ping` replies. ([#42943](https://github.com/wazuh/wazuh/pull/42943))
 - Fixed `wazuh-analysisd` parsing the alert agent IP from event locations that do not follow the `(name) ip->location` format. ([#42723](https://github.com/wazuh/wazuh/pull/42723))
