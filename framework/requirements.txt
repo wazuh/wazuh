@@ -56,7 +56,7 @@ openapi-spec-validator==0.7.1
 packaging==25.0
 pathable==0.4.3
 pathlib==1.0.1
-pip==26.2.1
+pip==26.2.2
 propcache==0.4.1
 proto-plus==1.26.0
 protobuf==5.29.6
