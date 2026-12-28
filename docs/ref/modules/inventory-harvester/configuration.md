@@ -48,6 +48,8 @@ It is important to verify the status of the Wazuh Indexer **GET /_cluster/health
 }
 ```
 
+The time limits of the requests to the Wazuh Indexer, and the warnings of the ones that get no answer, are the same as for the vulnerabilities: see [Requests without an answer](../vulnerability-scanner/configuration.md#requests-without-an-answer).
+
 ## Data to index
 
 Once again, the **Inventory Harvester** does not have the ability to choose the information that will be indexed. All events received from agents are processed and indexed. To prevent specific information from being indexed, the corresponding feature must be disabled on the agent side, just as it works with database information.

@@ -86,6 +86,9 @@ class EXPORTED IndexerConnector final
     bool m_blockedIndex {false};
     bool m_deletedIndex {false};
     bool m_exclusiveTemplate {false};
+    long m_requestTimeoutMs {0};
+    long m_stepTimeoutMs {0};
+    long m_dataRequestTimeoutMs {0};
 
     /**
      * @brief Intialize method used to load template data and initialize the index.
