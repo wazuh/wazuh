@@ -383,6 +383,9 @@ include `"builders/types.hpp"` or `"builder.hpp"` directly; nothing under `src/`
   rethrowing — `Failed to build operation '<target>: <helper>(<args>)': …` from the helper builder,
   `Error building decoder <name> from integration '<integration>': …` (or `Error building Filter <name>: …`,
   `Error building Output <name>: …`) from `buildAssets()` — so the message names the asset and the operation.
+  A `check` written as a string adds `Stage 'check' failed to build expression '<text>': …`, with the text as
+  written in the asset; what follows comes from `logicexpr`, which parses the string after the definitions are
+  replaced (a syntax error, or `Expression nesting depth exceeds the limit (256)` for more than 256 nested operators).
   The module does not log it; the caller does.
 - `validateAsset()` and `validateAssetShallow()` catch `std::exception` and return its message as the
   `base::OptError`.
@@ -408,10 +411,10 @@ include `"builders/types.hpp"` or `"builder.hpp"` directly; nothing under `src/`
 | `test/src/unit/builders/dateNanosCompat_test.cpp` | Schema type compatibility through the production path (real `Schema` and registry) |
 | `test/src/unit/builders/arrayHelpersMemory_test.cpp` | The per-event array helpers under an address-space cap |
 | `test/src/unit/builders/{opfilter,opmap,optransform}/` | One file per helper family: build-time argument and type errors, run-time results |
-| `test/src/unit/builders/stage/` | Each stage builder |
+| `test/src/unit/builders/stage/` | Each stage builder; `check_test.cpp` also builds `check` strings with real `defs::Definitions`, on each side of the nesting limit once the definitions are replaced |
 | `test/src/unit/builders/enrichment/` | Geo and IOC enrichment and the pre-enrichment steps |
 
-`builder_utest` links the real `schemf` and the mocks of the other modules.
+`builder_utest` links the real `schemf` and `defs`, and the mocks of the other modules.
 
 ### Component Tests (`builder_ctest`)
 

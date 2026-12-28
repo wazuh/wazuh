@@ -98,7 +98,7 @@ buildDijstraEvaluator(const std::string& expression,
 | `TermBuilder` | Callable: `TermType → function<bool(Event)>` |
 | `TermParser` | A `parsec::Parser` that extracts `TermType` from the expression string |
 
-**Pipeline**: tokenize → Shunting-Yard → build parser::Expression tree → visit tree to create evaluator::Expression\<Event\> using termBuilder → flatten to Dijkstra evaluator function. Any parse error is rethrown as `std::runtime_error` prefixed `Expression parsing failed.`; the `TermBuilder` is called once per term at build time, not per event.
+**Pipeline**: tokenize → Shunting-Yard → build parser::Expression tree → visit tree to create evaluator::Expression\<Event\> using termBuilder → flatten to Dijkstra evaluator function. Any parse error is rethrown as `std::runtime_error` prefixed `Expression parsing failed.`; the `TermBuilder` is called once per term at build time, not per event. An expression nested deeper than the [nesting limit](#nesting-limit) is a parse error, raised before any term is built.
 
 ### Token Hierarchy ([token.hpp](interface/logicexpr/token.hpp))
 
@@ -142,6 +142,7 @@ std::shared_ptr<Expression> parse(const std::string& rawExpression, TermParser&&
 ```
 
 - `Expression` — binary tree node with `m_token`, `m_left`, `m_right`
+- `Expression::MAX_DEPTH` — the [nesting limit](#nesting-limit): `parse()` and `Expression::create(postfix)` throw `std::runtime_error` for a deeper tree
 - Utility methods: `visitPreOrder()`, `toDotString()` (Graphviz output)
 
 ### Evaluator ([evaluator.hpp](interface/logicexpr/evaluator.hpp))
@@ -180,6 +181,19 @@ The `infixToPostfix()` function implements Dijkstra's Shunting-Yard:
 
 Unbalanced parentheses throw `Parenthesis are not balanced`. A `syntaxChecker` state machine validates that tokens appear in legal order (e.g., no two consecutive terms, no binary operator after open parenthesis).
 
+### Nesting Limit
+
+A path from the root of the expression tree to a term can hold at most `Expression::MAX_DEPTH` operators. The constant is `json::Json::MAX_DEPTH` (256), the nesting limit the engine applies wherever it builds a nested structure from text; it is a compile-time constant, not a setting. A tree with 256 operators on its longest path builds; one more is refused with `Expression nesting depth exceeds the limit (256)`, which `parse()` prefixes like any other parse error.
+
+What counts is the tree, not the text:
+
+- Every operator on the path counts, a term does not: a single term has depth 0.
+- A chain of the same binary operator is as deep as its number of operators, because each operator takes the rest of the chain as one operand: `a AND b AND c` has depth 2, and a chain of 258 terms is refused although it has no parentheses.
+- `NOT (NOT (a))` has one level per `NOT`.
+- Parentheses add no level by themselves: `((((a))))` has depth 0, and `(a AND b) AND (c AND d)` has depth 2 with three operators.
+
+The limit is enforced by the recursive `Expression` constructor, which receives the number of operators above the node it builds and throws before it creates a child past the limit. The tree is built nowhere else, so the limit also bounds every later walk of it: `visitPreOrder()`, `toDotString()`, the visitor in `buildDijstraEvaluator()` and the destructors. The tokenizer and the Shunting-Yard step are loops and are not affected by nesting.
+
 ### Stack-Based Evaluation
 
 `getDijstraEvaluator()` serializes the expression tree via pre-order traversal into a `vector<Operator>`. At runtime, the returned lambda iterates the vector in reverse:
@@ -216,9 +230,9 @@ Tests cover each layer independently:
 
 - **`token_test`**: shared-pointer integrity (`getPtr` casting), default and custom precedence policies
 - **`tokenizer_test`**: parameterized tokenization of valid and invalid expressions (whitespace, empty input, unknown tokens), and a term parser that swallows operator text
-- **`parser_test`**: expression tree construction and utilities, parameterized valid expressions and bad expressions (unbalanced parentheses, syntax errors), non-copyable term types
+- **`parser_test`**: expression tree construction and utilities, parameterized valid expressions and bad expressions (unbalanced parentheses, syntax errors), non-copyable term types; the nesting limit on each side of the boundary for an `AND` chain, an `OR` chain, nested `NOT` and a mixed expression, far past it, through `Expression::create(postfix)`, and that redundant parentheses and the total number of operators do not count
 - **`evaluator_test`**: expression construction and utilities, `getDijstraEvaluator` on AND/OR/NOT trees, a NOT-term tree and a single-term expression
-- **`logicexpr_test`**: End-to-end `buildDijstraEvaluator` with mock term builders and parsers
+- **`logicexpr_test`**: End-to-end `buildDijstraEvaluator` with mock term builders and parsers; an expression at the nesting limit evaluates, and one past it is refused without building a term
 
 ## Consumers
 
