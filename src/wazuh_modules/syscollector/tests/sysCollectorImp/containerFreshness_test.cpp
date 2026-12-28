@@ -12,6 +12,8 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <csignal>
 #include <set>
 
 #include <unistd.h>
@@ -123,6 +125,32 @@ TEST(ContainerFreshnessStartTimeTest, ARunningProcessHasAStartTimeAndAMissingOne
     ASSERT_TRUE(self);
     EXPECT_EQ(processStartTime(static_cast<int>(::getpid())), self) << "stable while it runs";
     EXPECT_FALSE(processStartTime(-1));
+#else
+    GTEST_SKIP() << "/proc is Linux-only";
+#endif
+}
+
+TEST(ContainerFreshnessStartTimeTest, AProcessExitingDuringTheReadIsGone)
+{
+#if defined(__linux__)
+    // Children are reaped at once, so some exit between the open and the read.
+    const auto previous = ::signal(SIGCHLD, SIG_IGN);
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds {300};
+
+    while (std::chrono::steady_clock::now() < end)
+    {
+        const auto pid = ::fork();
+        ASSERT_NE(pid, -1);
+
+        if (pid == 0)
+        {
+            ::_exit(0);
+        }
+
+        EXPECT_NO_THROW(while (processStartTime(pid)) {});
+    }
+
+    ::signal(SIGCHLD, previous);
 #else
     GTEST_SKIP() << "/proc is Linux-only";
 #endif

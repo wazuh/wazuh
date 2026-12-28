@@ -191,9 +191,11 @@ inline const std::vector<std::string>& osReleaseFileNames()
 /// A running process's start time; nothing when it is gone.
 [[nodiscard]] inline std::optional<std::uint64_t> processStartTime(int pid)
 {
-    // The whole file: a process name may contain a newline.
+    // The whole file: a process name may contain a newline. The read fails when
+    // the process exits after the open, which a stream iterator would throw.
     std::ifstream stat {"/proc/" + std::to_string(pid) + "/stat"};
-    const std::string line {std::istreambuf_iterator<char> {stat}, std::istreambuf_iterator<char> {}};
+    std::string line;
+    std::getline(stat, line, '\0');
 
     return parseProcStartTime(line);
 }

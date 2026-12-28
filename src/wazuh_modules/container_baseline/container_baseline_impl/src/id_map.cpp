@@ -55,7 +55,9 @@ IdMap IdMap::FromProc(pid_t pid, const char* map_file)
     std::ifstream file{"/proc/" + std::to_string(pid) + "/" + map_file};
     if (!file) return IdMap{}; // unreadable -> identity, i.e. report host ids as today.
 
-    std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    // Not a stream iterator, which throws when the process exits after the open.
+    std::string contents;
+    std::getline(file, contents, '\0');
     return Parse(contents);
 }
 
