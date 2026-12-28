@@ -493,7 +493,7 @@ bool package_uninstall_validation(const char *uninstall_auth_token, const char *
             validate_result = check_uninstall_permission(new_token, uninstall_auth_host, ssl_verify);
             os_free(new_token);
         } else {
-            merror(AG_TOKEN_FAIL, uninstall_auth_login);
+            merror(AG_TOKEN_FAIL);
         }
     }
     return validate_result;
