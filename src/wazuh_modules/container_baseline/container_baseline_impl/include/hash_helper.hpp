@@ -29,13 +29,9 @@ struct HashSelection
 
 /// @brief Compute the requested digests over the WHOLE file, in a single pass.
 ///
-/// There is deliberately no byte limit here. A digest of a file prefix is not a
-/// weaker version of the file's hash — it is a different value that matches no
-/// other reader's, and that collides for any two files sharing that prefix,
-/// which in a file-integrity feature is worse than reporting no hash. Callers
-/// that must bound I/O decide NOT TO HASH a file (leaving the digests empty),
-/// exactly as host FIM does with syscheck.file_max_size; they do not ask for a
-/// partial digest.
+/// A file over `maxBytes` gets no digest rather than one of its first bytes: that
+/// value would match no other reader's, and would collide for any two files that
+/// start the same. Host FIM does the same with syscheck.file_max_size.
 ///
 /// The container can replace the file at any time, so it is opened without
 /// following a link or waiting on a pipe, and only a regular file is read.
