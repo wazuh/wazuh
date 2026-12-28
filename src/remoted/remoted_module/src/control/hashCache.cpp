@@ -15,6 +15,7 @@
 #include "mergedMgWatcher.hpp"
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -23,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace remoted::control
@@ -144,12 +146,16 @@ namespace remoted::control
                 return {};
             }
 
+            std::uint64_t startGeneration = 0;
             {
                 std::shared_lock lock(m_configMutex);
-                auto it = m_configCache.find(mergedMgPath);
-                if (it != m_configCache.end())
+                if (const auto it = m_configCache.find(mergedMgPath); it != m_configCache.end())
                 {
                     return it->second;
+                }
+                if (const auto genIt = m_configGenerations.find(mergedMgPath); genIt != m_configGenerations.end())
+                {
+                    startGeneration = genIt->second;
                 }
             }
 
@@ -163,8 +169,20 @@ namespace remoted::control
             }
 
             std::unique_lock lock(m_configMutex);
-            m_configCache[mergedMgPath] = hash;
-            return hash;
+            const auto genIt = m_configGenerations.find(mergedMgPath);
+            const std::uint64_t currentGeneration = (genIt != m_configGenerations.end()) ? genIt->second : 0;
+            if (currentGeneration != startGeneration)
+            {
+                // An invalidation fired while sha256File() was running; skip caching the stale
+                // digest, and hand back a fresher cached entry if another caller already loaded one.
+                if (const auto it = m_configCache.find(mergedMgPath); it != m_configCache.end())
+                {
+                    return it->second;
+                }
+                return hash;
+            }
+
+            return m_configCache.try_emplace(mergedMgPath, std::move(hash)).first->second;
         }
 
         void invalidateConfigHash(const std::string& mergedMgPath)
@@ -175,6 +193,7 @@ namespace remoted::control
             }
             std::unique_lock lock(m_configMutex);
             m_configCache.erase(mergedMgPath);
+            ++m_configGenerations[mergedMgPath];
         }
 
     private:
@@ -246,9 +265,12 @@ namespace remoted::control
         bool m_settingsHashComputed;
 
         // Config hash: keyed by resolved merged.mg path (relative to the installation directory), so the watcher's
-        // invalidation path matches the read path (no CSV<->folder-hash mismatch).
+        // invalidation path matches the read path (no CSV<->folder-hash mismatch). Each invalidation bumps the
+        // path's generation under m_configMutex so an in-flight hash computed before the change cannot repopulate
+        // m_configCache with stale content.
         std::shared_mutex m_configMutex;
         std::unordered_map<std::string, std::string> m_configCache;
+        std::unordered_map<std::string, std::uint64_t> m_configGenerations;
     };
 
     HashCache::HashCache(const Config& config)
