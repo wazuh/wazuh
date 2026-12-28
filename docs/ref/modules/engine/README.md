@@ -2263,6 +2263,14 @@ Supported Operators:
 - `!=`, `<=`, `<`, `>=`, `>` take a string (compared lexicographically) or a number literal; for a reference use the
   typed helpers (`number_gt($a, $b)`), see [Parsing rules](#parsing-rules).
 
+Nesting limit: a conditional expression can have at most 256 operators one inside another. The count is taken on
+the expression after its [definitions](#definitions) are replaced. Every `AND`, `OR` and `NOT` between the outermost
+operator and a term counts; parentheses do not count by themselves. A chain of the same operator counts one level
+per operator (`a AND b AND c` has two), so a conjunction of more than 257 terms written as a single chain is over the
+limit: write it as a [condition list](#condition-list), or group it (`(a AND b) AND (c AND d)`). An asset whose
+expression is over the limit fails to build with `Expression nesting depth exceeds the limit (256)`. The limit is a
+compile-time constant, not a setting.
+
 Examples of conditional expressions:
 ```yaml
 check: $event.kind=="event" AND $event.action=="change" AND ($registry.path=="/some/path" OR $registry.path=="/some/other/path")
