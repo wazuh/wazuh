@@ -75,7 +75,12 @@ elif [ -f "${dir}/termunlink-${name}" ]; then
 elif [ -f "${dir}/dies-${name}" ]; then
     exec -a "${title}" sleep 1 > /dev/null 2>&1 &
 else
-    exec -a "${title}" sleep 300 > /dev/null 2>&1 &
+    if [ "${name}" = "wazuh-manager-remoted" ]; then
+        [ -x "${dir}/stubs/${name}" ] || cp /bin/sleep "${dir}/stubs/${name}"
+        "${dir}/stubs/${name}" 300 > /dev/null 2>&1 &
+    else
+        exec -a "${title}" sleep 300 > /dev/null 2>&1 &
+    fi
 fi
 echo $! > "${dir}/var/run/${name}-$!.pid"
 exit 0
