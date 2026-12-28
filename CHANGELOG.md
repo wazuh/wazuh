@@ -21,6 +21,7 @@ All notable changes to this project will be documented in this file.
 - Aligned the reserved API user rules of `PUT /security/users/{user_id}` and `PUT /security/users/{user_id}/run_as` with 5.0. ([#42994](https://github.com/wazuh/wazuh/pull/42994))
 - Fixed password validation not being enforced for empty passwords in the `update_user` API endpoint. ([#42994](https://github.com/wazuh/wazuh/pull/42994))
 - Fixed RBAC policies on numeric resource ids not applying to other spellings of the same id, such as `01` for role 1 or `0005` for agent 005. ([#43014](https://github.com/wazuh/wazuh/pull/43014))
+- Fixed how `wazuh-integratord` passes the API key and the hook URL to the included integrations, and the mode of its temporary files. ([#43075](https://github.com/wazuh/wazuh/pull/43075))
 
 ### Agent
 
