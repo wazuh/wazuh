@@ -781,6 +781,8 @@ if [ $1 = 0 ] || [ $DELETE_WAZUH_USER_AND_GROUP = 1 ]; then
     # certs/ also holds .anchor-committed, which makes a reinstall refuse to start (4125).
     rm -rf %{_localstatedir}/etc/certs/
     rm -f %{_localstatedir}/etc/reenroll.secret %{_localstatedir}/etc/client.keys.rpmsave
+    # Server API credentials that authorized this removal
+    rm -f %{_localstatedir}/etc/uninstall_validation.env
   fi
 fi
 
