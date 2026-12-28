@@ -39,6 +39,23 @@ class AWSConfigBucket(aws_bucket.AWSLogsBucket):
             ORDER BY
                 log_key DESC
             LIMIT 1;"""
+        self.sql_db_maintenance = """
+            DELETE FROM {table_name}
+            WHERE
+                bucket_path=:bucket_path AND
+                aws_account_id=:aws_account_id AND
+                aws_region=:aws_region AND
+                log_key NOT IN (SELECT log_key
+                    FROM
+                        {table_name}
+                    WHERE
+                        bucket_path=:bucket_path AND
+                        aws_account_id=:aws_account_id AND
+                        aws_region=:aws_region
+                    ORDER BY
+                        created_date DESC,
+                        log_key DESC
+                    LIMIT :retain_db_records);"""
         self._leading_zero_regex = re.compile(r'/(0)(?P<num>\d)')
         self._extract_date_regex = re.compile(r'\d{4}/\d{1,2}/\d{1,2}')
         # AWS Config writes the month and day without leading zeros. Its marker is cut to the year folder, so a key
@@ -61,6 +78,16 @@ class AWSConfigBucket(aws_bucket.AWSLogsBucket):
             Date with the format used by the database.
         """
         return datetime.strftime(datetime.strptime(date, self.date_format), aws_bucket.DB_DATE_FORMAT)
+
+    def get_creation_date(self, log_file) -> int:
+        """Return the date of the folder in the key, as AWS Config uses unpadded month and day values."""
+        matches = list(self._extract_date_regex.finditer(log_file['Key']))
+        if matches:
+            try:
+                return int(self._format_created_date(matches[-1].group(0)))
+            except ValueError:
+                pass
+        return aws_bucket.AWSLogsBucket.get_creation_date(self, log_file)
 
     def _remove_padding_zeros_from_marker(self, marker: str) -> str:
         """Remove the leading zeros from the month and day of a given marker.
