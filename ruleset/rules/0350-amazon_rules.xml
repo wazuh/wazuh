@@ -544,7 +544,15 @@
     <if_sid>80200</if_sid>
     <field name="aws.source">inspector</field>
     <options>no_full_log</options>
-    <description>AWS inspector - network assessment [$(aws.createdAt)]: $(aws.title) [$(aws.severity)].</description>
+    <description>AWS Inspector [$(aws.updatedAt)]: $(aws.title) [$(aws.severity)].</description>
+    <group>aws_inspector,</group>
+  </rule>
+
+  <rule id="80484" level="13">
+    <if_sid>80495</if_sid>
+    <field name="aws.severity">Critical</field>
+    <options>no_full_log</options>
+    <description>AWS Inspector [$(aws.updatedAt)]: $(aws.title) [$(aws.severity)].</description>
     <group>aws_inspector,</group>
   </rule>
 
@@ -552,7 +560,7 @@
     <if_sid>80495</if_sid>
     <field name="aws.severity">High</field>
     <options>no_full_log</options>
-    <description>AWS inspector - network assessment [$(aws.createdAt)]: $(aws.title) [$(aws.severity)].</description>
+    <description>AWS Inspector [$(aws.updatedAt)]: $(aws.title) [$(aws.severity)].</description>
     <group>aws_inspector,</group>
   </rule>
 
@@ -560,7 +568,7 @@
     <if_sid>80495</if_sid>
     <field name="aws.severity">Medium</field>
     <options>no_full_log</options>
-    <description>AWS inspector - network assessment [$(aws.createdAt)]: $(aws.title) [$(aws.severity)].</description>
+    <description>AWS Inspector [$(aws.updatedAt)]: $(aws.title) [$(aws.severity)].</description>
     <group>aws_inspector,</group>
   </rule>
 
@@ -568,7 +576,7 @@
     <if_sid>80495</if_sid>
     <field name="aws.severity">Low</field>
     <options>no_full_log</options>
-    <description>AWS inspector - network assessment [$(aws.createdAt)]: $(aws.title) [$(aws.severity)].</description>
+    <description>AWS Inspector [$(aws.updatedAt)]: $(aws.title) [$(aws.severity)].</description>
     <group>aws_inspector,</group>
   </rule>
 
@@ -576,7 +584,15 @@
     <if_sid>80495</if_sid>
     <field name="aws.severity">Informational</field>
     <options>no_full_log</options>
-    <description>AWS inspector - network assessment [$(aws.createdAt)]: $(aws.title) [$(aws.severity)].</description>
+    <description>AWS Inspector [$(aws.updatedAt)]: $(aws.title) [$(aws.severity)].</description>
+    <group>aws_inspector,</group>
+  </rule>
+
+  <rule id="80485" level="7">
+    <if_sid>80495</if_sid>
+    <field name="aws.severity">Untriaged</field>
+    <options>no_full_log</options>
+    <description>AWS Inspector [$(aws.updatedAt)]: $(aws.title) [$(aws.severity)].</description>
     <group>aws_inspector,</group>
   </rule>
 
