@@ -3,6 +3,7 @@
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 import argparse
+from base64 import b64encode
 import os
 import sys
 import io
@@ -318,6 +319,71 @@ def test_profile_proxy_settings(profile, name):
     }
 
 
+@pytest.fixture
+def proxy_session(monkeypatch):
+    """Isolate proxy selection from local profiles and environment settings."""
+    monkeypatch.setenv('HTTP_PROXY', 'http://http-env.invalid:8080')
+    monkeypatch.setenv('HTTPS_PROXY', 'http://https-env.invalid:8080')
+    for key in ('http_proxy', 'https_proxy', 'no_proxy', 'NO_PROXY', 'REQUEST_METHOD'):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setenv('AWS_CONFIG_FILE', os.devnull)
+    monkeypatch.setenv('AWS_SHARED_CREDENTIALS_FILE', os.devnull)
+    monkeypatch.delenv('AWS_PROFILE', raising=False)
+    return boto3.Session(aws_access_key_id='example', aws_secret_access_key='example', region_name='us-east-1')
+
+
+@pytest.mark.parametrize('host, expected', [
+    ('2001:db8::1', 'http://[2001:db8::1]:3128'),
+    ('::1', 'http://[::1]:3128'),
+    ('[::1]', 'http://[::1]:3128'),
+    ('https://[2001:db8::1]/', 'https://[2001:db8::1]:3128'),
+    ('https://proxy.invalid/', 'https://proxy.invalid:3128'),
+])
+def test_profile_proxy_authentication(proxy_session, host, expected):
+    """Check botocore's actual Basic header and the normalized proxy address without sending a request."""
+    config = Config()
+    options = {'dev.proxy.host': host, 'dev.proxy.port': '3128',
+               'dev.proxy.username': 'demo@example.com', 'dev.proxy.password': 'p:/#% ?'}
+    aws_tools.set_profile_dict_config({'config': config}, 'dev', options)
+    client = proxy_session.client('sts', config=config)
+    try:
+        transport = client._endpoint.http_session
+        url = transport._proxy_config.proxy_url_for(client.meta.endpoint_url)
+        manager = transport._get_proxy_manager(url)
+        assert manager.proxy._replace(auth=None).url == expected
+        token = b64encode(b'demo@example.com:p:/#% ?').decode('ascii')
+        assert manager.proxy_headers['Proxy-Authorization'] == f'Basic {token}'
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize('profile_host', [True, False])
+def test_profile_proxy_tls(proxy_session, monkeypatch, profile_host):
+    """Load TLS settings for either an explicit proxy or the environment proxy."""
+    monkeypatch.setenv('HTTPS_PROXY', 'https://env.invalid')
+    options = {'dev.proxy.ca_bundle': 'ca.pem', 'dev.proxy.client_cert': 'client.pem',
+               'dev.proxy.use_forwarding_for_https': 'true'}
+    if profile_host:
+        options['dev.proxy.host'] = 'https://profile.invalid'
+    config = Config()
+    aws_tools.set_profile_dict_config({'config': config}, 'dev', options)
+    client = proxy_session.client('sts', config=config)
+    try:
+        transport = client._endpoint.http_session
+        endpoint = client.meta.endpoint_url
+        url = transport._proxy_config.proxy_url_for(endpoint)
+        assert url == ('https://profile.invalid' if profile_host else 'https://env.invalid')
+        with patch.object(transport, '_get_ssl_context') as context:
+            transport._setup_proxy_ssl_context(url)
+            context.return_value.load_verify_locations.assert_called_once_with(cafile='ca.pem')
+            context.return_value.load_cert_chain.assert_called_once_with('client.pem')
+        assert transport._get_request_target(endpoint, url) == endpoint
+        assert transport._get_request_target(endpoint, 'http://proxy.invalid') == '/'
+    finally:
+        client.close()
+
+
 @pytest.mark.parametrize('options, expected', [
     ({'dev.proxy.host': 'proxy.example.com'}, 'http://proxy.example.com'),
     ({'dev.proxy.host': 'proxy.example.com', 'dev.proxy.port': '3128'}, 'http://proxy.example.com:3128'),
@@ -327,16 +393,8 @@ def test_profile_proxy_settings(profile, name):
     ({'otherdev.proxy.host': 'other.example.com'}, None),
     ({}, None),
 ])
-def test_profile_proxy_selection(monkeypatch, options, expected):
+def test_profile_proxy_selection(proxy_session, options, expected):
     """Check botocore's selected proxy without sending any requests."""
-    monkeypatch.setenv('HTTP_PROXY', 'http://http-env.invalid:8080')
-    monkeypatch.setenv('HTTPS_PROXY', 'http://https-env.invalid:8080')
-    for key in ('http_proxy', 'https_proxy', 'no_proxy', 'NO_PROXY', 'REQUEST_METHOD'):
-        monkeypatch.delenv(key, raising=False)
-
-    monkeypatch.setenv('AWS_CONFIG_FILE', os.devnull)
-    monkeypatch.setenv('AWS_SHARED_CREDENTIALS_FILE', os.devnull)
-    monkeypatch.delenv('AWS_PROFILE', raising=False)
     config = Config()
     aws_tools.set_profile_dict_config({'config': config}, 'profile dev', options)
     if expected is None:
@@ -344,10 +402,9 @@ def test_profile_proxy_selection(monkeypatch, options, expected):
     if 'dev.proxy.ca_bundle' in options:
         assert config.proxies_config['proxy_ca_bundle'] == options['dev.proxy.ca_bundle']
 
-    session = boto3.Session(aws_access_key_id='example', aws_secret_access_key='example', region_name='us-east-1')
     for scheme in ('http', 'https'):
         endpoint = f'{scheme}://service.invalid'
-        client = session.client('sts', endpoint_url=endpoint, config=config)
+        client = proxy_session.client('sts', endpoint_url=endpoint, config=config)
         try:
             proxy = client._endpoint.http_session._proxy_config
             assert proxy.proxy_url_for(endpoint) == (expected or f'http://{scheme}-env.invalid:8080')
@@ -356,7 +413,8 @@ def test_profile_proxy_selection(monkeypatch, options, expected):
 
 
 @pytest.mark.parametrize('host', ['ftp://proxy.invalid', 'proxy.invalid/path', 'user@proxy.invalid',
-                                  'proxy.invalid:8080', 'proxy invalid'])
+                                  'proxy.invalid:8080', 'proxy invalid', 'proxy.invalid//',
+                                  '[invalid]', '2001:db8::xyz', 'https://proxy.invalid/?query'])
 def test_profile_proxy_invalid_host(host):
     """The host must not contain credentials, a path or a separate port."""
     with pytest.raises(ValueError, match='Invalid proxy host'):

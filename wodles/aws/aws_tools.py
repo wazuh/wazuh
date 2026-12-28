@@ -10,6 +10,7 @@
 import argparse
 import configparser
 import os
+from ipaddress import IPv6Address
 from os import path
 from datetime import datetime
 from typing import Optional
@@ -84,34 +85,61 @@ def set_profile_dict_config(boto_config: dict, profile: str, profile_config: dic
     # Leave proxies unset without a host so botocore can use the environment.
     prefix = f'{profile.lower()}.proxy.'
     proxy = {key[len(prefix):]: value for key, value in profile_config.items() if key.startswith(prefix)}
-    host = proxy.get('host')
-    if host:
-        if any(char.isspace() for char in host) or host.endswith(':'):
-            raise ValueError('Invalid proxy host')
-        address = urlsplit(host if '://' in host else f'http://{host}')
-        if (address.scheme not in ('http', 'https') or not address.hostname or address.username is not None
-                or address.path or address.query or address.fragment or address.port is not None):
-            raise ValueError('Invalid proxy host')
-        host = address.netloc
-        port = proxy.get('port')
-        if port is not None:
-            if not port.isdecimal() or not 1 <= int(port) <= 65535:
-                raise ValueError('Invalid proxy port')
-            host = f'{host}:{int(port)}'
-
-        user = proxy.get('username')
-        auth = ''
-        if user:
-            auth = f"{quote(user, safe='')}:{quote(proxy.get('password', ''), safe='')}@"
-        url = f'{address.scheme}://{auth}{host}'
-        boto_config['config'].proxies = {'http': url, 'https': url}
-
     if proxy:
+        url = _proxy_url(proxy)
+        if url:
+            boto_config['config'].proxies = {'http': url, 'https': url}
         boto_config['config'].proxies_config = {
             'proxy_ca_bundle': proxy.get('ca_bundle'),
             'proxy_client_cert': proxy.get('client_cert'),
             'proxy_use_forwarding_for_https': proxy.get('use_forwarding_for_https', '').lower() == 'true',
         }
+
+
+class ProxyConfigError(ValueError):
+    """A proxy configuration error safe to display without exposing profile values."""
+
+
+def _proxy_url(proxy: dict) -> Optional[str]:
+    """Build the proxy URL for both endpoint schemes, leaving TLS settings independent."""
+    host = proxy.get('host')
+    user, password = proxy.get('username'), proxy.get('password')
+    auth = ''
+    if user or password:
+        if not user or not password:
+            raise ProxyConfigError('Proxy authentication requires both username and password')
+        if not host:
+            raise ProxyConfigError('Proxy authentication requires a proxy host')
+        if not user.isascii() or not password.isascii():
+            raise ProxyConfigError('Proxy username and password must contain only ASCII characters')
+        auth = f"{quote(user, safe='')}:{quote(password, safe='')}@"
+
+    if not host:
+        return None
+
+    scheme = 'http'
+    if '://' in host:
+        scheme, host = host.split('://', 1)
+    if host.endswith('/'):
+        host = host[:-1]
+    try:
+        if host.count(':') > 1 and not host.startswith('['):
+            host = f'[{IPv6Address(host)}]'
+        address = urlsplit(f'{scheme}://{host}')
+        if (address.scheme not in ('http', 'https') or not address.hostname or address.username is not None
+                or address.netloc != host or address.port is not None or host.endswith(':')
+                or any(char.isspace() for char in host)):
+            raise ValueError
+    except ValueError:
+        raise ProxyConfigError('Invalid proxy host. Specify the port separately') from None
+
+    port = proxy.get('port')
+    if port is not None:
+        if not port.isdecimal() or len(port) > 5 or not 1 <= int(port) <= 65535:
+            raise ProxyConfigError('Invalid proxy port. Expected a number from 1 to 65535')
+        host = f'{host}:{int(port)}'
+
+    return f'{address.scheme}://{auth}{host}'
 
 
 def remove_prefix(text: str, prefix: str) -> str:
