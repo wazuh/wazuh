@@ -9,6 +9,11 @@
 #include <cerrno>
 #include <functional>
 
+// Missing from the headers of the oldest package builders.
+#ifndef O_PATH
+#define O_PATH 010000000
+#endif
+
 namespace wazuh::container_baseline {
 
 namespace {
