@@ -5,8 +5,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -326,6 +330,19 @@ TEST(FingerprintImageSources, AnInPlaceRewriteWithinTheSameSecondChangesIt)
     EXPECT_NE(before, root.fingerprint());
 }
 
+TEST(FingerprintImageSources, AnEditWithItsMtimeSetBackChangesIt)
+{
+    TempRootfs root;
+    root.write("etc/passwd", "a:x:1:1::/:/bin/sh");
+    root.setMtime("etc/passwd", 100);
+    const auto before = root.fingerprint();
+
+    std::this_thread::sleep_for(std::chrono::milliseconds{20}); // past the clock tick ctime is taken from.
+    root.write("etc/passwd", "b:x:1:1::/:/bin/sh");
+    root.setMtime("etc/passwd", 100);
+    EXPECT_NE(before, root.fingerprint());
+}
+
 TEST(FingerprintImageSources, StatusDirectoryEntriesAreFingerprinted)
 {
     const std::string baseFiles = std::string(kStatusDir) + "/base-files";
@@ -446,6 +463,33 @@ TEST(FindOrScanImagePart, AnEmptyDigestScansEveryTime)
     ASSERT_TRUE(FindOrScan(cache, "", ImagePart::os, root, scans));
     EXPECT_EQ(scans, 2);
     EXPECT_EQ(cache.size(), 0U);
+}
+
+TEST(FindOrScanImagePart, RowsReadWhileTheFilesChangeAreNotRetained)
+{
+    TempRootfs root;
+    root.write("etc/passwd", "root:x:0:0::/:/bin/sh\n");
+    ImageContentCache cache;
+
+    const std::vector<std::function<void()>> changes
+    {
+        // A user is added.
+        [&root]() { root.write("etc/passwd", "root:x:0:0::/:/bin/sh\napp:x:1:1::/:/bin/sh\n"); },
+        // The container exits: its files are gone.
+        [&root]() { std::filesystem::remove_all(root.at("etc")); },
+    };
+
+    for (const auto& change : changes)
+    {
+        const auto rows = FindOrScanImagePart(cache, "sha256:a", ImagePart::accounts, root.at(""),
+                                              [&change](ImageContentCache::Entry & entry)
+        {
+            change();
+            entry.users.resize(1);
+        });
+        EXPECT_EQ(rows->users.size(), 1u) << "still returned to this container";
+        EXPECT_EQ(cache.size(), 0u);
+    }
 }
 
 TEST(FindOrScanImagePart, AFailedScanIsNotRetained)

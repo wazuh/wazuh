@@ -12,15 +12,20 @@ namespace wazuh::container_baseline {
 
 namespace {
 
+void AppendTime(std::string& out, const struct timespec& time)
+{
+    out += ':';
+    out += std::to_string(static_cast<int64_t>(time.tv_sec));
+    out += '.';
+    out += std::to_string(static_cast<int64_t>(time.tv_nsec));
+}
+
 // Nanoseconds: an in-place write keeps size and inode, and a trigger re-scans
 // in the same second as the write.
 void AppendSizeAndMtime(std::string& out, const struct stat& st)
 {
     out += std::to_string(static_cast<uint64_t>(st.st_size));
-    out += ':';
-    out += std::to_string(static_cast<int64_t>(st.st_mtim.tv_sec));
-    out += '.';
-    out += std::to_string(static_cast<int64_t>(st.st_mtim.tv_nsec));
+    AppendTime(out, st.st_mtim);
 }
 
 // The scanners read through links, resolved the same way.
@@ -35,6 +40,7 @@ void AppendStat(std::string& out, const std::string& rootfs, const std::string& 
     }
 
     AppendSizeAndMtime(out, found.st);
+    AppendTime(out, found.st.st_ctim); // a container can set its files' mtime back, but not this.
     out += ':';
     out += std::to_string(static_cast<uint64_t>(found.st.st_ino));
     out += ';';
@@ -64,7 +70,7 @@ void AppendDirectory(std::string& out, const std::string& rootfs, const std::str
 
 // An empty WAL holds nothing the database lacks, and readers create it, or
 // copy it up, separately in each container. So missing and empty read the
-// same, and a non-empty one contributes no inode: replicas of one image must
+// same, and a non-empty one contributes no inode or ctime: replicas of one image must
 // keep agreeing on their fingerprint.
 void AppendWal(std::string& out, const std::string& rootfs, const std::string& path)
 {
@@ -250,9 +256,10 @@ FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, I
     fresh.fingerprint = fingerprint;
     scan(fresh);
 
-    // An empty key is not retained.
-    const bool failed = fresh.problems.failed;
-    return cache.store(failed ? std::string {} : key, std::move(fresh));
+    // Rows read while the files changed, or as the container exited, are not
+    // those of the fingerprint. An empty key is not retained.
+    const bool retain = !fresh.problems.failed && FingerprintImageSourcesAt(rootfs, sourceClasses) == fingerprint;
+    return cache.store(retain ? key : std::string {}, std::move(fresh));
 }
 
 } // namespace wazuh::container_baseline

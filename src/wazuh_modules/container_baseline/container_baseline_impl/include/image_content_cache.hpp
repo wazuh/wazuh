@@ -32,7 +32,7 @@ namespace wazuh::container_baseline {
 /// files in its own writable layer, so two containers of the same image are not
 /// guaranteed to agree. Reusing rows on a digest match alone would silently
 /// report one container's accounts or packages for another. The fingerprint is
-/// a stat() of the backing files (size, mtime, inode), so a container that
+/// a stat() of the backing files (size, mtime, ctime, inode), so a container that
 /// modified any of them misses the cache and is scanned for real — at a cost of
 /// a handful of stat() calls instead of a full parse.
 ///
@@ -155,7 +155,8 @@ enum class ImagePart
 ///
 /// `rootfs` is the container's root (`/proc/<pid>/root`); `scan` fills the
 /// part's vectors of the entry it is handed. An empty `image_digest` scans
-/// every time.
+/// every time, and rows are not cached when a source file changed during the
+/// scan.
 [[nodiscard]] std::shared_ptr<const ImageContentCache::Entry>
 FindOrScanImagePart(ImageContentCache& cache, const std::string& image_digest, ImagePart part,
                     const std::string& rootfs, const std::function<void(ImageContentCache::Entry&)>& scan);
