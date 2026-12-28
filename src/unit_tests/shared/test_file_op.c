@@ -2422,6 +2422,25 @@ void test_is_ascii_utf8_win_lf_file_utf8(void **state) {
     assert_int_equal(is_ascii_utf8(ascii_utf8_path, 10, 1400), 0);
 }
 
+// The UTF-8 pass reads 4 bytes at a time, so the last read of a file can be shorter.
+void test_is_ascii_utf8_win_two_byte_char_before_final_lf(void **state) {
+    (void) state;
+    const char content[] = "hola\ncaf\xC3\xA9\n";
+
+    write_ascii_utf8_file("ascii_utf8_two_byte_end", content, sizeof(content) - 1);
+
+    assert_int_equal(is_ascii_utf8(ascii_utf8_path, 10, 1400), 0);
+}
+
+void test_is_ascii_utf8_win_three_byte_char_at_end(void **state) {
+    (void) state;
+    const char content[] = "linea uno\nabc\xE2\x82\xAC";
+
+    write_ascii_utf8_file("ascii_utf8_three_byte_end", content, sizeof(content) - 1);
+
+    assert_int_equal(is_ascii_utf8(ascii_utf8_path, 10, 1400), 0);
+}
+
 void test_w_compress_gzfile_win_network_path_skipped(void **state) {
     (void) state;
 
@@ -3306,6 +3325,33 @@ void test_is_ascii_utf8_text_file(void **state) {
     assert_int_equal(is_ascii_utf8(path, 10, 1400), 0);
 }
 
+// The UTF-8 pass reads 4 bytes at a time, so the last read of a file can be shorter.
+static int ascii_utf8_verdict(const char * content) {
+    char path[PATH_MAX + 1];
+
+    nofollow_create_file("regular", content);
+    nofollow_path(path, "regular");
+
+    return is_ascii_utf8(path, 10, 1400);
+}
+
+void test_is_ascii_utf8_two_byte_char_before_final_lf(void **state) {
+    assert_int_equal(ascii_utf8_verdict("hola\ncaf\xC3\xA9\n"), 0);
+}
+
+void test_is_ascii_utf8_three_byte_char_at_end(void **state) {
+    assert_int_equal(ascii_utf8_verdict("linea uno\nabc\xE2\x82\xAC"), 0);
+}
+
+void test_is_ascii_utf8_bom_only(void **state) {
+    assert_int_equal(ascii_utf8_verdict("\xEF\xBB\xBF"), 0);
+}
+
+void test_is_ascii_utf8_cut_char_at_end_not_utf8(void **state) {
+    assert_int_equal(ascii_utf8_verdict("linea uno\ncaf\xC3"), 1);
+    assert_int_equal(ascii_utf8_verdict("linea uno\nabc\xE2\x82"), 1);
+}
+
 void test_is_ascii_utf8_fifo_rejected_without_blocking(void **state) {
     char path[PATH_MAX + 1];
     char msg[PATH_MAX + 64];
@@ -4043,6 +4089,10 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_missing_file, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_fifo_rejected_without_blocking, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_is_ascii_utf8_text_file, setup_nofollow, teardown_vetted),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_two_byte_char_before_final_lf, setup_nofollow, teardown_vetted),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_three_byte_char_at_end, setup_nofollow, teardown_vetted),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_bom_only, setup_nofollow, teardown_vetted),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_cut_char_at_end_not_utf8, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_is_ascii_utf8_fifo_rejected_without_blocking, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_fifo_in_root_only_dir_accepted, setup_nofollow, teardown_vetted),
         cmocka_unit_test_setup_teardown(test_w_fopen_vetted_follow_owner_fifo_in_own_dir_rejected, setup_nofollow, teardown_vetted),
@@ -4154,6 +4204,8 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_is_ascii_utf8_win_lf_file_not_utf8, setup_ascii_utf8, teardown_ascii_utf8),
         cmocka_unit_test_setup_teardown(test_is_ascii_utf8_win_crlf_file_not_utf8, setup_ascii_utf8, teardown_ascii_utf8),
         cmocka_unit_test_setup_teardown(test_is_ascii_utf8_win_lf_file_utf8, setup_ascii_utf8, teardown_ascii_utf8),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_win_two_byte_char_before_final_lf, setup_ascii_utf8, teardown_ascii_utf8),
+        cmocka_unit_test_setup_teardown(test_is_ascii_utf8_win_three_byte_char_at_end, setup_ascii_utf8, teardown_ascii_utf8),
         cmocka_unit_test(test_w_compress_gzfile_win_network_path_skipped),
         cmocka_unit_test(test_unmerge_normalize_name_windows),
         cmocka_unit_test_setup_teardown(test_unmerge_windows_text_mode_bundle, setup_unmerge, teardown_unmerge),
