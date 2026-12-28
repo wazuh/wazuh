@@ -219,7 +219,7 @@ STATIC atomic_int_t _startup_completed = ATOMIC_INT_INITIALIZER(0);
 
 STATIC w_macos_log_procceses_t * macos_processes = NULL;
 volatile sig_atomic_t macos_log_shutdown = 0;
-/* Held while `log` is started and while it is released, so a shutdown never misses a process being started */
+/* Held while `log` is restarted and while it is released, so a shutdown never misses a process being restarted */
 STATIC pthread_mutex_t macos_release_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 #endif
@@ -4062,6 +4062,7 @@ void w_macos_release_log_execution_atexit(void) {
  *
  * The wait doubles up to MACOS_LOG_RESTART_MAX_DELAY_S while `log` keeps dying shortly after it starts,
  * and goes back to MACOS_LOG_RESTART_MIN_DELAY_S after a run of MACOS_LOG_HEALTHY_RUN_S or more.
+ * A `log` that keeps dying after a `log:` error is restarted every MACOS_LOG_ERROR_RETRY_S.
  * The caller must hold files_update_rwlock (read) and lf->mutex.
  *
  * @param lf macOS localfile whose `log` is not running
@@ -4072,17 +4073,25 @@ STATIC void w_macos_log_try_restart(logreader * lf) {
     time_t now = w_get_monotonic_time();
 
     if (macos_log->next_restart == 0) {
-        /* A `log` that dies soon after a `log:` error is restarted once, as the error may be transient. If the
-         * restarted `log` dies the same way, `log` rejects its arguments and would fail again every time */
+        /* A `log` that dies soon after a `log:` error is restarted with the normal wait, as the error may be transient.
+         * If it dies the same way again, `log` may be rejecting its arguments, so it is only retried now and then */
         bool error_death = macos_log->log_error && now - macos_log->started_at < MACOS_LOG_HEALTHY_RUN_S;
 
         macos_log->log_error = false;
         if (error_death && macos_log->error_restarted) {
-            macos_log->restartable = false;
-            mwarn(LOGCOLLECTOR_MACOS_LOG_NO_RESTART);
+            macos_log->restart_delay = MACOS_LOG_RESTART_MAX_DELAY_S;
+            macos_log->next_restart = now + MACOS_LOG_ERROR_RETRY_S;
+            macos_log->restart_streak = true;
+            if (!macos_log->error_retry) {
+                macos_log->error_retry = true;
+                mwarn(LOGCOLLECTOR_MACOS_LOG_ERROR_RETRY, MACOS_LOG_ERROR_RETRY_S);
+            } else {
+                mdebug1(LOGCOLLECTOR_MACOS_LOG_RESTART, MACOS_LOG_ERROR_RETRY_S);
+            }
             return;
         }
         macos_log->error_restarted = error_death;
+        macos_log->error_retry = false;
 
         if (macos_log->restart_delay == 0 || now - macos_log->started_at >= MACOS_LOG_HEALTHY_RUN_S) {
             macos_log->restart_delay = MACOS_LOG_RESTART_MIN_DELAY_S;

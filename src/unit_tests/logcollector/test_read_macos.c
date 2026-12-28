@@ -394,6 +394,34 @@ void test_w_macos_is_log_header_log_stream_execution_error_after_exec(void ** st
     os_free(buffer);
 }
 
+void test_w_macos_is_log_header_error_after_restart_keeps_valid_data(void ** state) {
+
+    char buffer[] = "log: test";
+    w_macos_log_config_t macos_log_cfg = {0};
+
+    macos_log_cfg.restarted = true;
+    will_return(__wrap_w_expression_match, false);
+    expect_string(__wrap__merror, formatted_msg, "(1602): Execution error 'log: test'");
+
+    /* No call to w_macos_set_is_valid_data() is expected */
+    assert_true(w_macos_is_log_header(&macos_log_cfg, buffer));
+    assert_true(macos_log_cfg.log_error);
+}
+
+void test_w_macos_is_log_header_error_in_retry_logs_debug(void ** state) {
+
+    char buffer[] = "log: test";
+    w_macos_log_config_t macos_log_cfg = {0};
+
+    macos_log_cfg.restarted = true;
+    macos_log_cfg.error_retry = true;
+    will_return(__wrap_w_expression_match, false);
+    expect_string(__wrap__mdebug1, formatted_msg, "(1602): Execution error 'log: test'");
+
+    assert_true(w_macos_is_log_header(&macos_log_cfg, buffer));
+    assert_true(macos_log_cfg.log_error);
+}
+
 void test_w_macos_is_log_header_log_stream_execution_error_colon(void ** state) {
 
     w_macos_log_ctxt_t ctxt;
@@ -2483,6 +2511,8 @@ int main(void) {
         cmocka_unit_test(test_w_macos_is_log_header_first_event_keeps_streak),
         cmocka_unit_test(test_w_macos_is_log_header_first_event_without_streak_logs_nothing),
         cmocka_unit_test(test_w_macos_is_log_header_log_stream_execution_error_after_exec),
+        cmocka_unit_test(test_w_macos_is_log_header_error_after_restart_keeps_valid_data),
+        cmocka_unit_test(test_w_macos_is_log_header_error_in_retry_logs_debug),
         cmocka_unit_test(test_w_macos_is_log_header_log_stream_execution_error_colon),
         cmocka_unit_test(test_w_macos_is_log_header_log_stream_execution_error_line_break),
         cmocka_unit_test(test_w_macos_is_log_header_reading_other_log),

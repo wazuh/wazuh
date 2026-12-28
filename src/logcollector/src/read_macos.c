@@ -584,9 +584,16 @@ STATIC bool w_macos_is_log_header(w_macos_log_config_t * macos_log_cfg, char * b
         } else if (buffer[buffer_size - 1] == '\n') {
             buffer[buffer_size - 1] = '\0';
         }
-        merror(LOGCOLLECTOR_MACOS_LOG_ERROR_AFTER_EXEC, buffer);
+        if (macos_log_cfg->error_retry) {
+            mdebug1(LOGCOLLECTOR_MACOS_LOG_ERROR_AFTER_EXEC, buffer);
+        } else {
+            merror(LOGCOLLECTOR_MACOS_LOG_ERROR_AFTER_EXEC, buffer);
+        }
         macos_log_cfg->log_error = true;
-        w_macos_set_is_valid_data(false);
+        /* After a restart, the last timestamp and settings belong to events already collected, so they are kept */
+        if (!macos_log_cfg->restarted) {
+            w_macos_set_is_valid_data(false);
+        }
     }
     /* Rows header or remaining error lines */
     else {

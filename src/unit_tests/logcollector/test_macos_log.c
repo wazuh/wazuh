@@ -3421,6 +3421,7 @@ static void check_restart_starts_only_stream(int future) {
     assert_true(lf->macos_log->ctxt.force_send);
     assert_int_equal(lf->macos_log->processes.stream.child, 0);
     assert_false(lf->macos_log->log_error);
+    assert_true(lf->macos_log->restarted);
 
     free_restart_reader(lf);
 }

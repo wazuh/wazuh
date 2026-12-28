@@ -511,6 +511,7 @@ void w_macos_restart_log_env(logreader * lf) {
     macos_log->ctxt.force_send = (macos_log->ctxt.buffer[0] != '\0');
     macos_log->processes.stream.child = 0;
     macos_log->log_error = false;
+    macos_log->restarted = true;
     macos_log->state = LOG_NOT_RUNNING;
 
     /* Past events are not retrieved here: only `log stream` is started again */

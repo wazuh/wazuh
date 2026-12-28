@@ -287,6 +287,14 @@ wfd_t * wpopenv(const char * path, char * const * argv, int flags) {
         }
 
         close(fd_null);
+
+#ifdef __APPLE__
+        /* Another thread's pipe, such as popen()'s, may be inherited and its reader would wait for this process to end */
+        for (int fd = getdtablesize() - 1; fd > STDERR_FILENO; fd--) {
+            close(fd);
+        }
+#endif
+
         setsid();
         execvp(path, argv);
         _exit(127);
