@@ -1883,8 +1883,8 @@ checks:
       - pci_dss_v3.2.1: ["1.4"]
     condition: all
     rules:
-      - "not c:iptables -L -> r:^ACCEPT|^DROP|^REJECT"
-      - "not c:ip6tables -L -> r:^ACCEPT|^DROP|^REJECT"
+      - "not c:iptables -nL -> r:^ACCEPT|^DROP|^REJECT"
+      - "not c:ip6tables -nL -> r:^ACCEPT|^DROP|^REJECT"
 
   # 3.5.2.4 Ensure a nftables table exists (Automated)
   - id: 18594
@@ -2042,9 +2042,9 @@ checks:
       - pci_dss_v3.2.1: ["1.4"]
     condition: all
     rules:
-      - 'c:iptables -L -> r:Chain INPUT \(policy DROP\)|Chain INPUT \(policy REJECT\)'
-      - 'c:iptables -L -> r:Chain FORWARD \(policy DROP\)|Chain FORWARD \(policy REJECT\)'
-      - 'c:iptables -L -> r:Chain OUTPUT \(policy DROP\)|Chain OUTPUT \(policy REJECT\)'
+      - 'c:iptables -nL -> r:Chain INPUT \(policy DROP\)|Chain INPUT \(policy REJECT\)'
+      - 'c:iptables -nL -> r:Chain FORWARD \(policy DROP\)|Chain FORWARD \(policy REJECT\)'
+      - 'c:iptables -nL -> r:Chain OUTPUT \(policy DROP\)|Chain OUTPUT \(policy REJECT\)'
 
   # 3.5.3.2.2 Ensure iptables loopback traffic is configured (Automated)
   - id: 18603
@@ -2080,9 +2080,9 @@ checks:
       - pci_dss_v3.2.1: ["1.4"]
     condition: all
     rules:
-      - "c:ip6tables -L -> r:^Chain INPUT && r:policy DROP"
-      - "c:ip6tables -L -> r:^Chain FORWARD && r:policy DROP"
-      - "c:ip6tables -L -> r:^Chain OUTPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain INPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain FORWARD && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain OUTPUT && r:policy DROP"
 
   # 3.5.3.3.2 Ensure ip6tables loopback traffic is configured (Automated)
   - id: 18605

@@ -2070,9 +2070,9 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - "c:iptables -L -> r:^Chain INPUT && r:policy DROP"
-      - "c:iptables -L -> r:^Chain FORWARD && r:policy DROP"
-      - "c:iptables -L -> r:^Chain OUTPUT && r:policy DROP"
+      - "c:iptables -nL -> r:^Chain INPUT && r:policy DROP"
+      - "c:iptables -nL -> r:^Chain FORWARD && r:policy DROP"
+      - "c:iptables -nL -> r:^Chain OUTPUT && r:policy DROP"
 
   # 3.5.3.2.5 Ensure iptables rules are saved. (Automated) - Not Implemented
 
@@ -2140,9 +2140,9 @@ checks:
       - soc_2: ["CC6.6"]
     condition: all
     rules:
-      - "c:ip6tables -L -> r:^Chain INPUT && r:policy DROP"
-      - "c:ip6tables -L -> r:^Chain FORWARD && r:policy DROP"
-      - "c:ip6tables -L -> r:^Chain OUTPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain INPUT && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain FORWARD && r:policy DROP"
+      - "c:ip6tables -nL -> r:^Chain OUTPUT && r:policy DROP"
 
   # 3.5.3.3.5 Ensure ip6tables rules are saved. (Automated) - Not Implemented
 
