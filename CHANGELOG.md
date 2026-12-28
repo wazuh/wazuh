@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 
 ### Manager
 
+#### Changed
+
+- Updated the embedded Python dependency `pip` to 26.2.2. ([#42988](https://github.com/wazuh/wazuh/pull/42988))
+
 #### Fixed
 
 - Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42887](https://github.com/wazuh/wazuh/pull/42887))
