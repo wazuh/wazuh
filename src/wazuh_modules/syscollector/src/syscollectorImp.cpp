@@ -470,6 +470,12 @@ void Syscollector::processEvent(ReturnTypeCallback result, const nlohmann::json&
 
         auto changedFields = addPreviousFields(newData, oldData);
 
+        // Both rows give the same document, as when an older agent stored a value in another format.
+        if (MODIFIED == result && changedFields.empty())
+        {
+            return;
+        }
+
         stateless["data"] = newData;
         stateless["data"]["event"]["changed_fields"] = changedFields;
         stateless["data"]["event"]["created"] = Utils::getCurrentISO8601();
@@ -1595,8 +1601,8 @@ nlohmann::json Syscollector::ecsBrowserExtensionsData(const nlohmann::json& orig
     setJsonField(ret, originalData, "/package/from_webstore", "package_from_webstore", createFields, true);
     setJsonField(ret, originalData, "/package/id", "package_id", createFields);
 
-    // package_installed is kept as the raw collector string through dbsync (TEXT column,
-    // compared/stored as-is) and only converted to an epoch integer here, for ECS compatibility.
+    // The collector sends an ISO 8601 date. Rows stored by older agents hold epoch seconds, which
+    // the index would read as milliseconds, so those are converted here.
     if (createFields || originalData.contains("package_installed"))
     {
         const nlohmann::json::json_pointer pointer("/package/installed");
@@ -1604,17 +1610,19 @@ nlohmann::json Syscollector::ecsBrowserExtensionsData(const nlohmann::json& orig
 
         if (originalData.contains("package_installed") && originalData["package_installed"].is_string())
         {
-            const auto& timestampStr = originalData["package_installed"].get<std::string>();
+            const auto& timestampStr = originalData["package_installed"].get_ref<const std::string&>();
 
             if (!timestampStr.empty() && timestampStr != " " && timestampStr != "0")
             {
-                try
+                // Anything else must already be an ISO 8601 date: the index rejects the whole document otherwise.
+                // Epoch seconds fit in 10 digits; a longer value (e.g. milliseconds) would give a year past 9999.
+                const auto isDigits {Utils::isNumber(timestampStr)};
+                const auto converted {isDigits ? (timestampStr.size() <= 10 ? Utils::rawTimestampToISO8601(std::string_view {timestampStr}) : std::string {})
+                                      : Utils::normalizeTimestampISO8601(timestampStr)};
+
+                if (!converted.empty())
                 {
-                    installed = std::stoll(timestampStr);
-                }
-                catch (const std::exception&)
-                {
-                    installed = nullptr;
+                    installed = converted;
                 }
             }
         }

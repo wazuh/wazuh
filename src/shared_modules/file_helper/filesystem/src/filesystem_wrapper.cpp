@@ -1,5 +1,7 @@
 #include <filesystem_wrapper.hpp>
 
+#include <sys/stat.h>
+
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -222,6 +224,64 @@ namespace file_system
         }
 
         return total;
+    }
+
+    std::optional<int64_t> FileSystemWrapper::last_write_time(const std::filesystem::path& path) const
+    {
+        // Whole seconds since the epoch: the file clock of std::filesystem has no portable conversion to
+        // system time in C++17, and the value must not drift between scans.
+        if (isLink(path))
+        {
+            return std::nullopt;
+        }
+
+        int64_t seconds {0};
+#ifdef _WIN32
+        // Not _wstat64: msvcrt converts it with today's daylight saving offset, so it moves by an hour
+        // twice a year. GetFileTime returns UTC; the backup semantics flag lets it open directories.
+        const auto handle {CreateFileW(path.c_str(),
+                                       FILE_READ_ATTRIBUTES,
+                                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                       nullptr,
+                                       OPEN_EXISTING,
+                                       FILE_FLAG_BACKUP_SEMANTICS,
+                                       nullptr)};
+
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            return std::nullopt;
+        }
+
+        FILETIME modified {};
+        const auto read {GetFileTime(handle, nullptr, nullptr, &modified)};
+        CloseHandle(handle);
+
+        if (!read)
+        {
+            return std::nullopt;
+        }
+
+        // 100 ns intervals since 1601-01-01
+        const auto intervals {(static_cast<uint64_t>(modified.dwHighDateTime) << 32) | modified.dwLowDateTime};
+        seconds = static_cast<int64_t>(intervals / 10000000ULL) - 11644473600LL;
+#else
+        struct stat info {};
+
+        if (::stat(path.c_str(), &info) != 0)
+        {
+            return std::nullopt;
+        }
+
+        seconds = static_cast<int64_t>(info.st_mtime);
+#endif
+
+        // Later than 9999-12-31T23:59:59Z cannot be written as an ISO 8601 date
+        if (seconds <= 0 || seconds > 253402300799)
+        {
+            return std::nullopt;
+        }
+
+        return seconds;
     }
 } // namespace file_system
 // LCOV_EXCL_STOP

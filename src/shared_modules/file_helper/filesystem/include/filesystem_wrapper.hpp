@@ -70,6 +70,9 @@ namespace file_system
             std::optional<std::uintmax_t> directory_size(const std::filesystem::path& path,
                                                          std::uintmax_t maxEntries,
                                                          std::chrono::milliseconds deadline) const override;
+
+            /// @copydoc IFileSystemWrapper::last_write_time
+            std::optional<int64_t> last_write_time(const std::filesystem::path& path) const override;
     };
 } // namespace file_system
 // LCOV_EXCL_STOP

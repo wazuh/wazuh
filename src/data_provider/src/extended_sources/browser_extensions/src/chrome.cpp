@@ -19,6 +19,7 @@
 #include <vector>
 #include <string>
 #include "stringHelper.h"
+#include "timeHelper.h"
 #include "wazuhCommon.hpp"
 #include "safe_file_reader.hpp"
 #include "json_field_helpers.hpp"
@@ -314,7 +315,7 @@ namespace chrome
         return wazuh::hex_encode(hash, length);
     }
 
-    std::string ChromeExtensionsProvider::webkitToUnixTime(std::string webkit_timestamp)
+    std::string ChromeExtensionsProvider::webkitToISO8601(std::string webkit_timestamp)
     {
         try
         {
@@ -330,8 +331,8 @@ namespace chrome
                 return "";
             }
 
-            std::time_t unix_timestamp = (timestamp - 11644473600000000LL) / 1000000;
-            return std::to_string(unix_timestamp);
+            const auto unixTimestamp {std::to_string((timestamp - 11644473600000000LL) / 1000000)};
+            return Utils::rawTimestampToISO8601(std::string_view {unixTimestamp});
         }
         catch (const std::exception& e)
         {
@@ -377,7 +378,7 @@ namespace chrome
 
         extension.from_webstore = getBoolField(value, "from_webstore", false) ? "1" : "0";
         extension.install_time = getStringField(value, "first_install_time");
-        extension.install_timestamp = webkitToUnixTime(extension.install_time);
+        extension.install_timestamp = webkitToISO8601(extension.install_time);
         extension.referenced_identifier = key;
     }
 

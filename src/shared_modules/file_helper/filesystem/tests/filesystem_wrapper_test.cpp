@@ -4,10 +4,17 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <optional>
 #include <fstream>
 #include <string>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 
 namespace
 {
@@ -184,4 +191,111 @@ TEST_F(FileSystemWrapperTest, DirectorySizeOfLinkedRootReturnsNoValue)
     EXPECT_EQ(m_fs.directory_size(m_root / "alias_dir", 1000, std::chrono::milliseconds(1000)), std::nullopt);
     EXPECT_TRUE(m_fs.is_symlink(m_root / "alias_dir"));
     EXPECT_FALSE(m_fs.is_symlink(m_root / "real_dir"));
+}
+
+TEST_F(FileSystemWrapperTest, LastWriteTimeOfNewDirectoryIsNow)
+{
+    std::filesystem::create_directories(m_root / "pkg");
+
+    const auto modified {m_fs.last_write_time(m_root / "pkg")};
+
+    ASSERT_TRUE(modified.has_value());
+    EXPECT_LE(std::llabs(*modified - static_cast<int64_t>(std::time(nullptr))), 5);
+}
+
+TEST_F(FileSystemWrapperTest, LastWriteTimeFollowsTheModificationTime)
+{
+    const auto filePath {m_root / "file.bin"};
+    writeFile(filePath, 1);
+
+    const auto before {m_fs.last_write_time(filePath)};
+    ASSERT_TRUE(before.has_value());
+
+    // Moved back exactly one day; std::filesystem is only used here to set it
+    std::filesystem::last_write_time(filePath, std::filesystem::last_write_time(filePath) - std::chrono::hours(24));
+
+    EXPECT_EQ(m_fs.last_write_time(filePath), *before - 86400);
+}
+
+// Sets the modification time of path to seconds since the epoch, in UTC.
+static bool setModificationTime(const std::filesystem::path& path, int64_t seconds)
+{
+#ifdef _WIN32
+    const auto handle {CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr)};
+
+    if (handle == INVALID_HANDLE_VALUE)
+    {
+        return false;
+    }
+
+    const auto intervals {static_cast<uint64_t>(seconds + 11644473600LL) * 10000000ULL};
+    FILETIME modified {static_cast<DWORD>(intervals & 0xFFFFFFFF), static_cast<DWORD>(intervals >> 32)};
+    const auto set {SetFileTime(handle, nullptr, nullptr, &modified) != 0};
+    CloseHandle(handle);
+    return set;
+#else
+    struct timespec times[2] {};
+    times[0].tv_sec = times[1].tv_sec = seconds;
+    return ::utimensat(AT_FDCWD, path.c_str(), times, 0) == 0;
+#endif
+}
+
+// A time set in winter and one set in summer read back exactly whatever season it is now: a reader
+// that applies today's daylight saving offset would be an hour off for one of them. It catches that
+// only on Windows with a daylight saving time zone, not under Wine on a UTC CI runner.
+TEST_F(FileSystemWrapperTest, LastWriteTimeIsExactInBothDaylightSavingSeasons)
+{
+    std::filesystem::create_directories(m_root / "pkg");
+
+    // 2026-01-15 and 2026-07-15, 12:00:00Z
+    const int64_t seasons[] {1768478400LL, 1784116800LL};
+
+    for (const auto seconds : seasons)
+    {
+        ASSERT_TRUE(setModificationTime(m_root / "pkg", seconds));
+        EXPECT_EQ(m_fs.last_write_time(m_root / "pkg"), seconds);
+    }
+}
+
+#ifndef _WIN32
+TEST_F(FileSystemWrapperTest, LastWriteTimeAfterYear9999ReturnsNoValue)
+{
+    const auto filePath {m_root / "file.bin"};
+    writeFile(filePath, 1);
+
+    struct timespec times[2] {};
+    times[0].tv_sec = times[1].tv_sec = 253402300800;
+    struct stat info {};
+
+    // ext4 and XFS clamp such a time; tmpfs, btrfs and ZFS keep it
+    if (::utimensat(AT_FDCWD, filePath.c_str(), times, 0) != 0 || ::stat(filePath.c_str(), &info) != 0 ||
+            info.st_mtime != 253402300800)
+    {
+        GTEST_SKIP() << "the file system cannot store a time after year 9999";
+    }
+
+    EXPECT_EQ(m_fs.last_write_time(filePath), std::nullopt);
+}
+#endif
+
+TEST_F(FileSystemWrapperTest, LastWriteTimeOfMissingPathReturnsNoValue)
+{
+    EXPECT_EQ(m_fs.last_write_time(m_root / "does_not_exist"), std::nullopt);
+}
+
+TEST_F(FileSystemWrapperTest, LastWriteTimeOfLinkReturnsNoValue)
+{
+    std::filesystem::create_directories(m_root / "real_dir");
+
+    std::error_code ec;
+    std::filesystem::create_directory_symlink(m_root / "real_dir", m_root / "alias_dir", ec);
+
+    if (ec)
+    {
+        GTEST_SKIP() << "symbolic links are not permitted here: " << ec.message();
+    }
+
+    // The link's target was installed at another time
+    EXPECT_EQ(m_fs.last_write_time(m_root / "alias_dir"), std::nullopt);
+    EXPECT_TRUE(m_fs.last_write_time(m_root / "real_dir").has_value());
 }
