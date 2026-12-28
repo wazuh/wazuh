@@ -27,8 +27,8 @@ The script will:
 4. Create the standalone package structure
 5. Generate a `.tar.gz` file in the output directory
 
-Example output: `wazuh-engine-5.0.0-linux-amd64.tar.gz`, which unpacks into `wazuh-engine-standalone-5.0.0/`
-(the version comes from `VERSION.json`).
+Output: `wazuh-engine-<version>-linux-<arch>.tar.gz`, which unpacks into `wazuh-engine-standalone-<version>/`
+(the version comes from `VERSION.json`, e.g. `wazuh-engine-5.0.1-linux-amd64.tar.gz`).
 
 ## How to use the standalone engine
 
@@ -37,7 +37,7 @@ below (including `WAZUH_ENGINE_STANDALONE=true`), creates the `sockets/`, `logs/
 and `data/content/` directories if missing, and replaces itself (`exec`) with `bin/wazuh-engine -f` (foreground).
 
 ```bash
-cd wazuh-engine-standalone-5.0.0
+cd wazuh-engine-standalone-<version>
 ./run_engine.sh
 ```
 

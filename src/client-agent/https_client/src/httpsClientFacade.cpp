@@ -69,6 +69,7 @@ HttpsClientFacade::HttpsClientFacade(const hc_config_t& config, const hc_callbac
     , m_configHash(m_config.configChecksum)
     , m_caPublication(m_config.caPublication)
     , m_taskStore(callbacks.check_and_record_task, callbacks.user_data)
+    , m_taskReadiness(callbacks)
     , m_vdOffsetStore(callbacks.vd_offset_observe, callbacks.vd_offset_clear_pending, callbacks.user_data)
     , m_collectors(callbacks, makeStatelessHostCollector(callbacks))
     , m_stateless(m_config,
@@ -104,7 +105,8 @@ HttpsClientFacade::HttpsClientFacade(const hc_config_t& config, const hc_callbac
                 m_compressionGate,
                 m_taskStore,
                 m_vdOffsetStore,
-                makeHostCollector(callbacks))
+                makeHostCollector(callbacks),
+                &m_taskReadiness)
     , m_caFetcher(m_config,
                   m_performer,
                   m_fsProbe,

@@ -9,7 +9,7 @@ All access to the Wazuh Server API is protected by JWT authentication and RBAC a
 - All endpoints require a JWT token, except `POST /security/user/authenticate` and `POST /security/user/authenticate/run_as`, which take HTTP basic authentication
 - Tokens are short-lived: `auth_token_exp_timeout`, **900 seconds** by default (see [Configuration](configuration.md#auth_token_exp_timeout))
 - Tokens must be included in every request: `Authorization: Bearer <JWT_TOKEN>`
-- Tokens are signed with **ES512** (an EC P-521 key pair) by `PyJWT`. The keys are `api/configuration/security/private_key.pem` and `public_key.pem`, generated when missing and regenerated whenever every token is revoked (`PUT /security/user/revoke`, `PUT` or `DELETE /security/config`)
+- Tokens are signed with **ES512** (an EC P-521 key pair) by `PyJWT`. The keys are `api/configuration/security/private_key.pem` and `public_key.pem`, generated when missing and regenerated whenever every token is revoked (`PUT /security/user/revoke`, `PUT` or `DELETE /security/config`, `bin/rbac_control factory-reset`)
 - Credentials are validated against the users in `rbac.db`
 - The API, and so authentication, runs **only on the master node**
 

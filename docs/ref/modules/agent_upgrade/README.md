@@ -83,8 +83,9 @@ error as `Agent <ID>[, <ID> …] upgrade failed. Status: <error>`. The
 version rules and per-agent errors are in [Agent upgrades](../task_manager/agent-upgrades.md#version-constraints);
 building and signing a custom WPK is described in `tools/agent-upgrade/README.md`.
 
-The command exits `0` only when every requested agent got an upgrade task; it exits `1` when any
-agent got none (each one listed as above) or on an error, so a script can trust a `0`. An invalid
+The command exits `1` when any agent cannot be upgraded (the ones listed under `Agents that cannot be
+upgraded:`; with `-s` nothing is printed, but the status is the same), or on an error that stops it;
+otherwise `0`. An invalid
 argument, such as a `-v` in another format or a `--package_type` other than `rpm` or `deb`, is refused
 before any task is created, with a usage error and exit code `2`.
 

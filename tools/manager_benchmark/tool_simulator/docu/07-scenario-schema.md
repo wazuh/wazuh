@@ -99,7 +99,7 @@ pressure.
 |---|---|
 | `name` | Fleet name: the `by_fleet` key and part of each agent's name, `bench-<name>-<NNNN>` (`bench` when empty) |
 | `agents` | Agent count; must be > 0 |
-| `first_id` | Default `0`. Numbers the fleet's agents `first_id + i`: their names, and in `uds` mode their ids. In `agent` mode the manager assigns the ids at enrollment, so it only names them. In `uds` mode it needs to be ≥ 100, which the loader does not check: the id is sent unpadded and the server takes only the canonical spelling (at least three digits), so the sessions of an agent numbered below 100 are answered `400` ([05](05-flatbuffers-messages.md#start)) |
+| `first_id` | Default `0`. Numbers the fleet's agents `first_id + i`: their names, and in `uds` mode their ids. In `agent` mode the manager assigns the ids at enrollment, so it only names them. In `uds` mode the id is zero-padded to at least three digits, the canonical spelling the server takes ([05](05-flatbuffers-messages.md#start)) |
 | `lanes` | The lanes every agent of the fleet runs in parallel; at least one, each a key of `lanes` |
 | `start` | Per-fleet metadata stamped onto the fleet's sessions (and its notifies' `host` block): `architecture`, `osname`, `osplatform`, `ostype`, `osversion`, `agentversion` (also the version an enrollment claims). An unset one falls back to the built-in value of [05](05-flatbuffers-messages.md#start) (`x86_64`, `Ubuntu`, `ubuntu`, `linux`, `22.04`, `5.0.0`), not to `defaults` |
 

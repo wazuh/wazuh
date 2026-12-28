@@ -21,10 +21,10 @@ Active Response (AR) is rebuilt in 5.x. The 4.x XML in `ossec.conf`, the agent-s
 
 ## Compatibility matrix
 
-| Wazuh Version | AR configuration source | Dashboard Platform        | Manager / Indexer |
-| ------------- | ----------------------- | ------------------------- | ----------------- |
-| 4.x           | `ossec.conf` XML blocks | OpenSearch Dashboards 2.x | Wazuh 4.x         |
-| 5.0.x         | Dashboard entity (UI)   | OpenSearch Dashboards 3.x | Wazuh 5.x         |
+| Wazuh Version | AR configuration source | Manager / Indexer |
+| ------------- | ----------------------- | ----------------- |
+| 4.x           | `ossec.conf` XML blocks | Wazuh 4.x         |
+| 5.0.x         | Dashboard entity (UI)   | Wazuh 5.x         |
 
 Agents below 5.0 receive no active responses from a 5.x manager — upgrade the agents that must run them.
 
@@ -92,7 +92,7 @@ Each 4.x `<active-response>` becomes two artifacts in 5.x: the AR channel (the *
 **Writing the monitor query.** The 4.x numeric rule ID does not carry over. Detection in 5.x is indexed under `wazuh-findings-v5-*` indices (split by category, e.g. `wazuh-findings-v5-system-activity*`, `wazuh-findings-v5-security*`, etc...), where a finding's rule identity is **`wazuh.rule.title`** (a human-readable string) and **`wazuh.rule.id`** (a UUID — not a number). So the query is **not** `wazuh.rule.id: 5763`. Pick the findings index that carries your events and match on:
 
 - **`wazuh.rule.id`** — recommended for monitors: the rule's UUID, stable across ruleset versions and identical in every finding the rule produces. It is mapped as a `keyword`, so an exact match works on the dashed UUID as is, e.g. `wazuh.rule.id is "d5cc0e71-bcbb-4adc-98de-caed210cebf2"` (there is no `.keyword` sub-field to use).
-- **`wazuh.rule.title`** — readable, but **many titles carry event data**: the SSH failure rule produces `Failed authentication attempt - <user>`, a different title for every user. An exact match (`is`) on such a title matches only the findings of that one user, and the bare `Failed authentication attempt` matches nothing. `wazuh.rule.title` is a `keyword` field, so match its fixed part with a `prefix` query (in the extraction query editor, `{"prefix": {"wazuh.rule.title": "Failed authentication attempt"}}`; a `match_phrase_prefix` query matches nothing on a `keyword` field), and only for a rule whose fixed part of the title is unique. Titles can also change between ruleset versions.
+- **`wazuh.rule.title`** — readable, but **many titles carry event data**: the SSH failure rule produces `Failed authentication attempt - <user> from <address>` (see the example document in [Example 1](#example-1--default-firewall-drop-on-ssh-brute-force-rule-5763)), a different title for every user and address. An exact match (`is`) on such a title matches only the findings of that one user and address, and the bare `Failed authentication attempt` matches nothing. `wazuh.rule.title` is a `keyword` field, so match its fixed part with a `prefix` query (in the extraction query editor, `{"prefix": {"wazuh.rule.title": "Failed authentication attempt"}}`; a `match_phrase_prefix` query matches nothing on a `keyword` field), and only for a rule whose fixed part of the title is unique. Titles can also change between ruleset versions.
 
 The 4.x numeric IDs (`5763`, `5760`, …) have no 1:1 equivalent — locate the 5.x rule that detects the same condition by its title in `wazuh-findings-v5-*` (e.g. with `GET wazuh-findings-v5-*/_search`), then take its `wazuh.rule.id` for the monitor.
 
@@ -136,7 +136,7 @@ The discovery path is unchanged on Unix agents (`/var/ossec/active-response/bin/
 }
 ```
 
-**5.x:**
+**5.x** (abridged: every other field of the triggering event travels along at its own path):
 
 ```json
 {

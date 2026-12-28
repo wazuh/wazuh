@@ -307,6 +307,41 @@ static void test_Read_WModule_syscollector_warns_without_agent_cfg(void **state)
     OS_ClearXML(&xml);
 }
 
+/* A <wodle> without attributes, or whose first attribute is not 'name', is reported as invalid. */
+static int read_wodle(const char *string) {
+    OS_XML xml = {0};
+    xml_node **nodes;
+    wmodule *wmodules = NULL;
+    int ret;
+
+    if (OS_ReadXMLString(string, &xml) != 0) {
+        fail();
+    }
+
+    if (nodes = OS_GetElementsbyNode(&xml, NULL), nodes == NULL) {
+        fail();
+    }
+
+    ret = Read_WModule(&xml, nodes[0], &wmodules, NULL);
+
+    os_free(wmodules);
+    OS_ClearNode(nodes);
+    OS_ClearXML(&xml);
+    return ret;
+}
+
+static void test_Read_WModule_no_attributes(void **state) {
+    expect_string(__wrap__merror, formatted_msg, "No such attribute 'name' at module.");
+
+    assert_int_equal(read_wodle("<wodle><disabled>yes</disabled></wodle>"), OS_INVALID);
+}
+
+static void test_Read_WModule_attribute_not_name(void **state) {
+    expect_string(__wrap__merror, formatted_msg, "Module attribute is not 'name'");
+
+    assert_int_equal(read_wodle("<wodle other=\"x\"><disabled>yes</disabled></wodle>"), OS_INVALID);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_teardown(test_Test_WModule_syscollector_no_warning, teardown_conf_file),
@@ -320,6 +355,8 @@ int main(void) {
         cmocka_unit_test(test_wm_sca_read_interval_valid),
         cmocka_unit_test(test_wm_sca_read_interval_invalid),
         cmocka_unit_test(test_Read_WModule_syscollector_warns_without_agent_cfg),
+        cmocka_unit_test(test_Read_WModule_no_attributes),
+        cmocka_unit_test(test_Read_WModule_attribute_not_name),
     };
     return cmocka_run_group_tests(tests, NULL, NULL);
 }

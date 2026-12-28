@@ -17,6 +17,9 @@ metadata:
     - When the asset type has an allowed-fields list, the path of every top-level member of an object source
       under the target field must be in that list (checked at runtime, whether or not the target is a schema
       field).
+    - When the target is an `object` or `nested` schema field, the source (the object, or every object of the
+      array) must fit the field: a member the field does not declare, or a member value that is not valid for
+      its type, fails the operation and leaves both fields as they were.
 
     Build errors:
     - `source` is not a reference (a literal or definition object is rejected).
@@ -39,6 +42,7 @@ metadata:
     - The source and the target field have different types, or are not both objects or both arrays.
     - In deep mode, a nested member is an object or array in the source and has another type in the target.
     - A top-level member of an object source is not in the allowed-fields list of the asset type.
+    - The target is an `object` or `nested` schema field and the source does not fit it.
 
 helper_type: transform
 

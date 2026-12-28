@@ -255,4 +255,4 @@ targets (`.github/workflows/5_testcomponent_schema_validator-rtr.yml`).
 ## References
 
 - [OpenSearch Field Types](https://docs.opensearch.org/latest/field-types/)
-- [Wazuh Indexer state templates](https://github.com/wazuh/wazuh-indexer-plugins/tree/5.0.0/plugins/setup/src/main/resources/templates/states) — the files `make deps` downloads (`INDEXER_PLUGINS_STATES_PATH` in `src/Makefile`)
+- [Wazuh Indexer state templates](https://github.com/wazuh/wazuh-indexer-plugins/tree/5.0.1/plugins/setup/src/main/resources/templates/states) — the files `make deps` downloads (`INDEXER_PLUGINS_STATES_PATH` in `src/Makefile`), from the first of the references `tools/get_git_refs.sh` prints that has them (the current branch, then the version in `VERSION.json`)

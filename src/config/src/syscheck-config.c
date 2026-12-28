@@ -693,11 +693,10 @@ int read_reg(syscheck_config *syscheck, const char *entries, char **attributes, 
             continue;
         }
 
-        /* Remove spaces at the end */
-        tmp_entry = entry[i] + strlen(entry[i]) - 1;
-        while(*tmp_entry == ' ') {
-            *tmp_entry = '\0';
-            tmp_entry--;
+        /* Remove spaces at the end, stopping at the start of the entry */
+        size_t len = strlen(entry[i]);
+        while (len > 0 && entry[i][len - 1] == ' ') {
+            entry[i][--len] = '\0';
         }
 
         /* Remove spaces at the beginning */
@@ -1089,7 +1088,7 @@ static int read_attr(syscheck_config *syscheck, const char *dirs, char **g_attrs
                 mwarn("Invalid recursion level value: %d. Setting default (%d).", recursion_limit, syscheck->max_depth);
                 recursion_limit = syscheck->max_depth;
             } else if (recursion_limit > MAX_DEPTH_ALLOWED) {
-                mwarn("Recursion level '%d' exceeding limit. Setting %d.", recursion_limit, MAX_DEPTH_ALLOWED);
+                mwarn("Recursion level '%d' exceeding limit. Setting %d.", recursion_limit, syscheck->max_depth);
                 recursion_limit = syscheck->max_depth;
             }
         }
@@ -2314,6 +2313,10 @@ int Test_Syscheck(const char * path){
     if (initialize_syscheck_configuration(&test_syscheck) == OS_INVALID) {
         return OS_INVALID;
     }
+
+    // Default recursion level, as wazuh-syscheckd reads it. It only names the depth in a warning,
+    // so an invalid value must not stop wazuh-agentd or verify-agent-conf
+    test_syscheck.max_depth = getDefine_Int_noexit("syscheck", "default_max_depth", 1, MAX_DEPTH_ALLOWED, 256);
 
     if (ReadConfig(CAGENT_CONFIG | CSYSCHECK, path, &test_syscheck, NULL) < 0) {
 		merror(RCONFIG_ERROR,"Syscheck", path);
