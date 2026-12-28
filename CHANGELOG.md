@@ -22,6 +22,8 @@ All notable changes to this project will be documented in this file.
 - Aligned the reserved API user rules of `PUT /security/users/{user_id}` and `PUT /security/users/{user_id}/run_as` with 5.0. ([#42941](https://github.com/wazuh/wazuh/pull/42941))
 - Fixed the RBAC filtering of agent queries when the list of allowed or denied agents is very long. ([#42902](https://github.com/wazuh/wazuh/pull/42902))
 - Fixed RBAC policies on numeric resource ids not applying to other spellings of the same id, such as `01` for role 1 or `0005` for agent 005. ([#42950](https://github.com/wazuh/wazuh/pull/42950))
+- Fixed the indexer connector of `wazuh-modulesd` waiting forever for a request that the indexer does not answer, which stopped the vulnerability detector queue from draining and let it fill the disk without a log line. Every request now has a time limit, and the log warns when it expires. ([#42932](https://github.com/wazuh/wazuh/pull/42932))
+- Fixed the migration of a `wazuh-states-*` index to new mappings losing its documents when several managers of a cluster start at the same time or when the indexer does not complete the backup or the reindex. ([#42932](https://github.com/wazuh/wazuh/pull/42932))
 
 ### Agent
 
