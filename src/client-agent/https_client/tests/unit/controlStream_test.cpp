@@ -23,6 +23,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <cerrno>
 #include <cstring>
 #include <fstream>
 #include <memory>
@@ -1000,6 +1001,156 @@ TEST_F(ControlStreamTest, FailedDownloadRetriesOnTheNextNotify)
 
     EXPECT_EQ(4, downloads); // 2 notifies x DOWNLOAD_MAX_ATTEMPTS(2).
     EXPECT_EQ("abc", m_configHash.get());
+}
+
+namespace
+{
+    /// Notifies that report m_managerHash, and a /download answered by m_download.
+    class ConfigRetryTest : public ControlStreamTest
+    {
+        protected:
+            void SetUp() override
+            {
+                EXPECT_CALL(m_performer, perform(_)).WillRepeatedly(Invoke([this](const HttpRequestSpec & spec)
+                {
+                    if (spec.target == "/download")
+                    {
+                        m_downloads++;
+                        return m_download(spec);
+                    }
+
+                    return response(TransportStatus::Ok, 200,
+                                    bodyOf(spec).find("startup") != std::string::npos ? "{}" :
+                                    R"({"status":"ok","agent":{"config_token":"default","config_hash":")" +
+                                    m_managerHash + R"("}})");
+                }));
+                m_stream.step(m_waiter); // Startup.
+            }
+
+            static HttpResponse oversized(const HttpRequestSpec&)
+            {
+                auto reply = response(TransportStatus::OtherError, 200);
+                reply.sizeLimitExceeded = true;
+                return reply;
+            }
+
+            static HttpResponse timedOut(const HttpRequestSpec&)
+            {
+                auto reply = response(TransportStatus::Timeout, 200);
+                reply.requestSent = true;
+                return reply;
+            }
+
+            /// Downloads made by one notify that reports `hash`.
+            int downloadsOnNotify(const std::string& hash)
+            {
+                m_managerHash = hash;
+                m_downloads = 0;
+                m_stream.step(m_waiter);
+                return m_downloads;
+            }
+
+            std::string m_managerHash {"ffff"};
+            std::function<HttpResponse(const HttpRequestSpec&)> m_download {oversized};
+            int m_downloads {0};
+    };
+} // namespace
+
+TEST_F(ConfigRetryTest, AnOversizedConfigIsTriedAgainAfterAGrowingWait)
+{
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TOO_LARGE, "")).Times(3);
+
+    EXPECT_EQ(1, downloadsOnNotify("ffff")); // One attempt.
+    m_clock.advance(std::chrono::minutes {10} - std::chrono::seconds {1});
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    m_clock.advance(std::chrono::seconds {1});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+
+    m_clock.advance(std::chrono::minutes {10});
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    m_clock.advance(std::chrono::minutes {10});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+    EXPECT_EQ("abc", m_configHash.get());
+}
+
+// Two nodes of a cluster that hold different bundles answer the notifies in turn.
+TEST_F(ConfigRetryTest, AnotherHashDoesNotCancelTheWait)
+{
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TOO_LARGE, "")).Times(1);
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("eeee", HC_CONFIG_DOWNLOAD_TOO_LARGE, "")).Times(1);
+
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+    EXPECT_EQ(0, downloadsOnNotify("abc")); // The local one.
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    EXPECT_EQ(1, downloadsOnNotify("eeee"));
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+}
+
+// The node that reported the hash was not the one that served the oversized bundle.
+TEST_F(ConfigRetryTest, AGoodConfigMarkedOversizedByAnotherNodeEndsUpApplied)
+{
+    const std::string merged = "#default\n!4 agent.conf\ntest";
+    const std::string hash = sha256Hex(merged.data(), merged.size());
+    EXPECT_CALL(m_sink, onConfigDownloadFailed(hash, HC_CONFIG_DOWNLOAD_TOO_LARGE, "")).Times(1);
+    EXPECT_CALL(m_sink, onConfigDownloaded(hash, _)).Times(1);
+
+    EXPECT_EQ(1, downloadsOnNotify(hash));
+
+    m_download = [&merged](const HttpRequestSpec & spec)
+    {
+        std::ofstream {spec.responseFilePath, std::ios::binary} << merged;
+        return response(TransportStatus::Ok, 200);
+    };
+    m_clock.advance(std::chrono::minutes {10});
+    EXPECT_EQ(1, downloadsOnNotify(hash));
+    EXPECT_EQ(hash, m_configHash.get());
+}
+
+TEST_F(ConfigRetryTest, AConfigThatCannotBeWrittenIsReportedAndTriedAgainAfterAWait)
+{
+    m_download = [](const HttpRequestSpec&)
+    {
+        auto reply = response(TransportStatus::OtherError, 200);
+        reply.fileWriteError = ENOSPC;
+        return reply;
+    };
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_NOT_WRITTEN, ::testing::Ne(""))).Times(2);
+
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    m_clock.advance(std::chrono::seconds {30});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+}
+
+TEST_F(ConfigRetryTest, AConfigThatCouldNotBeAppliedIsDownloadedAgainAfterAWait)
+{
+    m_configHash.set("ffff"); // Adopted on download, before the apply failed.
+    m_stream.configApplyFailed("ffff");
+
+    EXPECT_EQ("", m_configHash.get());
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    m_clock.advance(std::chrono::seconds {30});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+}
+
+TEST_F(ConfigRetryTest, AFailedApplyLeavesANewerConfigAlone)
+{
+    m_configHash.set("eeee");
+    m_stream.configApplyFailed("ffff");
+
+    EXPECT_EQ("eeee", m_configHash.get());
+    EXPECT_EQ(0, downloadsOnNotify("eeee"));
+}
+
+TEST_F(ConfigRetryTest, ATimedOutConfigIsTriedOnceAndAgainAfterAShortWait)
+{
+    m_download = timedOut;
+    EXPECT_CALL(m_sink, onConfigDownloadFailed("ffff", HC_CONFIG_DOWNLOAD_TIMED_OUT, "")).Times(2);
+
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
+    EXPECT_EQ(0, downloadsOnNotify("ffff"));
+    m_clock.advance(std::chrono::seconds {30});
+    EXPECT_EQ(1, downloadsOnNotify("ffff"));
 }
 
 TEST_F(ControlStreamTest, DrainStepSendsBareShutdown)

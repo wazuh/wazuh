@@ -50,6 +50,7 @@ TEST(ModuleConfigTest, DefaultsAppliedOnZeroFields)
     EXPECT_EQ(60000u, typed.backoffCapMs);
     EXPECT_EQ(5000u, typed.drainTimeoutMs);
     EXPECT_EQ(200ULL * 1024 * 1024, typed.wpkMaxDownloadBytes);
+    EXPECT_EQ(1024ULL * 1024 * 1024, typed.configMaxDownloadBytes);
     EXPECT_EQ(4u, typed.controlMaxAttempts);
     EXPECT_EQ(5u, typed.statelessMaxAttempts);
     EXPECT_EQ(5u, typed.statefulMaxAttempts);

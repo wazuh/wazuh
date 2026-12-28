@@ -17,6 +17,7 @@
 #include "configFetcher.hpp"
 #include "caPublicationState.hpp"
 #include "configHashState.hpp"
+#include "configRetryBackoff.hpp"
 #include "controlStateMachine.hpp"
 #include "logRateLimiter.hpp"
 #include "moduleConfig.hpp"
@@ -119,6 +120,10 @@ class ControlStream final
         /// httpsClientFacade.hpp's member declaration order).
         void joinUpgradeWork();
 
+        /// The consumer could not apply the configuration with this hash: download it again, after
+        /// a wait. Any thread.
+        void configApplyFailed(const std::string& hash);
+
     private:
         /// One iteration's worth of work, returning what it observed so step()
         /// has a single place to feed the producer-pause decision.
@@ -141,6 +146,8 @@ class ControlStream final
         /// reports no token -- see handleNotifyBody().
         void maybeDownloadConfig(const std::string& managerHash, const std::string& resourceId,
                                  Waiter& waiter);
+        /// Report a failure an administrator can act on, and wait before that hash is tried again.
+        void handleFailedConfigDownload(const std::string& hash, const ConfigDownload& download);
         void maybeReportAgentGroups(const std::string& csv);
         /// Rule 3 of #39321 applied to one notify: arms a refresh when the advertised
         /// publication is one this agent should adopt. std::nullopt means the field was absent.
@@ -160,6 +167,7 @@ class ControlStream final
         ConfigFetcher m_fetcher;
         WpkFetcher m_wpkFetcher;
         ConfigHashState& m_configHash;
+        ConfigRetryBackoff m_configRetry;
         CaPublicationState& m_caPublication;
         ClusterIdentity& m_cluster;
         AuthGate& m_authGate;

@@ -517,6 +517,12 @@ void HttpsClientFacade::setConfigHash(const char* configHash)
     m_configHash.set(configHash);
 }
 
+void HttpsClientFacade::configApplyFailed(const char* configHash)
+{
+    // No lifecycle lock either, for the same reason as setConfigHash().
+    m_control.configApplyFailed(configHash);
+}
+
 hc_conn_state_t HttpsClientFacade::state() const
 {
     std::lock_guard<std::mutex> lock(m_lifecycleMutex);
