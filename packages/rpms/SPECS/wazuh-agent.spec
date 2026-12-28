@@ -641,6 +641,10 @@ if [ $1 = 0 ]; then
   validate_uninstall() {
     load_uninstall_validation_env
 
+    # Each value has to fit in one line, and a variable can bring line feeds at its end
+    VALIDATION_TOKEN=$(printf '%%s' "${VALIDATION_TOKEN}")
+    VALIDATION_LOGIN=$(printf '%%s' "${VALIDATION_LOGIN}")
+
     # Check if the VALIDATION_HOST variables are set
     if [ -z "$VALIDATION_HOST" ]; then
       echo "ERROR: Validation host not provided. Uninstallation cannot be continued."

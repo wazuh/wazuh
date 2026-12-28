@@ -95,6 +95,8 @@ stops() {
 # lines <line>...: what the stub records when it gets those lines
 lines() { printf '%s\n' "$@"; }
 
+LF='
+'
 HOST=manager.example:55000
 OPTIONS=$(lines --uninstall-auth-stdin "--uninstall-auth-host=$HOST" --uninstall-ssl-verify=true)
 TOKEN=eyJ.token.sig
@@ -122,6 +124,10 @@ for package in deb rpm; do
     same "$package, login alone: it is the second line" "$(lines "" "$LOGIN")" "$(cat "$TMP/stdin")"
     same "$package, login alone: only the options are arguments" "$OPTIONS" "$(cat "$TMP/args")"
     hidden "$package, login alone"
+
+    validate $package 0 VALIDATION_HOST=$HOST VALIDATION_SSL_VERIFY=true "VALIDATION_TOKEN=$TOKEN$LF" "VALIDATION_LOGIN=$LOGIN$LF$LF"
+    same "$package, line feeds at the end: they are not sent" "$(lines "$TOKEN" "$LOGIN" .)" "$(cat "$TMP/stdin"; echo .)"
+    hidden "$package, line feeds at the end"
 
     validate $package 1 VALIDATION_HOST=$HOST VALIDATION_SSL_VERIFY=true VALIDATION_TOKEN=$TOKEN "VALIDATION_LOGIN=$LOGIN"
     stops "$package, refused"
