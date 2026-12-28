@@ -2266,10 +2266,16 @@ Supported Operators:
 Nesting limit: a conditional expression can have at most 256 operators one inside another. The count is taken on
 the expression after its [definitions](#definitions) are replaced. Every `AND`, `OR` and `NOT` between the outermost
 operator and a term counts; parentheses do not count by themselves. A chain of the same operator counts one level
-per operator (`a AND b AND c` has two), so a conjunction of more than 257 terms written as a single chain is over the
-limit: write it as a [condition list](#condition-list), or group it (`(a AND b) AND (c AND d)`). An asset whose
-expression is over the limit fails to build with `Expression nesting depth exceeds the limit (256)`. The limit is a
-compile-time constant, not a setting.
+per operator (`a AND b AND c` has two), so a single chain of more than 257 terms is over the limit. Split a long
+chain into groups in parentheses: `(a OR b OR c) OR (d OR e OR f)` has three levels where the flat chain has five,
+because a path goes through only one of the groups. A conjunction can also be written as a
+[condition list](#condition-list). An asset whose expression is over the limit fails to build with
+`Expression nesting depth exceeds the limit (256)`. The limit is a compile-time constant, not a setting.
+
+An asset that was stored before the limit existed is not rejected again when it is read: if it is over the limit,
+the routes and tester sessions of its namespace are listed as `DISABLED` once the engine starts, and nothing in the
+log names them. Reloading one of them (`/_internal/router/route/reload`, `/_internal/tester/session/reload`) returns
+the build error with the asset and the expression.
 
 Examples of conditional expressions:
 ```yaml
