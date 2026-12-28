@@ -115,7 +115,19 @@ namespace
         // Ends the read of a call that was not released; m_result then waits for it.
         ~HeldConfigHash()
         {
+            const bool noWriteEnd = m_writeFd < 0;
             closeWriteEnd();
+            // A call that never got its write end is in open(), or about to be, and would stay there. It
+            // returns once any writer has opened the FIFO, even one that closes at once, and then reads
+            // nothing: keep offering one until the call is done.
+            while (noWriteEnd && m_result.valid() &&
+                   m_result.wait_for(std::chrono::milliseconds(10)) != std::future_status::ready)
+            {
+                if (const int fd = ::open(m_path.c_str(), O_WRONLY | O_NONBLOCK); fd >= 0)
+                {
+                    ::close(fd);
+                }
+            }
         }
 
         // Succeeds once the call has the FIFO open, which is after it looked the path up in the cache.
