@@ -60,6 +60,8 @@
 | [#42783](https://github.com/wazuh/wazuh/issues/42783) | Fixed Logcollector on Windows sending a whole file again after a file check could not open it, for example while its read permission was removed. The agent now keeps the read position of a file that still exists and resumes from it when the file can be opened again. |
 | [#42179](https://github.com/wazuh/wazuh/issues/42179) | Fixed SCA dropping a rule it cannot evaluate, such as a registry (`r:`) rule on Linux or macOS or a rule with an unknown type, and evaluating the check over its other rules only, which could report it as passed. The rule is now kept in the check and in the stored `rules`, and the check is reported as not applicable with the reason unless its other rules settle the result. Policy requirements with such a rule no longer let the policy run as if they were met, and rules negated with `NOT ` are accepted again, as in 4.x. |
 | [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
+| [#42511](https://github.com/wazuh/wazuh/issues/42511) | Fixed FIM skipping new files for a whole scan cycle when the file database was full at `file_limit` and the same scan freed room by removing stale entries, such as deleted files or a directory dropped from the configuration. |
+| [#42513](https://github.com/wazuh/wazuh/issues/42513) | Fixed agents never applying group files over 64 MiB in total: the limit is now 1 GiB, set by `agent.https_config_max_download_bytes`, and the agent logs a warning when it is exceeded. |
 
 ## Prior versions
 
