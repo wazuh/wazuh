@@ -39,7 +39,8 @@ std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, ReadProble
     if (!found) return out;
 
     const FileState centos = ReadContainerFile(rootfs, "/etc/centos-release", MAX_CENTOS_RELEASE_BYTES, content);
-    problems.note(centos);
+    // Optional, so one that is refused leaves nothing out of the record.
+    if (centos != FileState::Refused) problems.note(centos);
     if (centos == FileState::Ok)
     {
         std::istringstream file{content};

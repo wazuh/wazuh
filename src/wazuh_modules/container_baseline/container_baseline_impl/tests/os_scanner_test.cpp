@@ -38,6 +38,7 @@ nlohmann::json ContainerOsRow(const std::string& etc, const std::string& usrLib 
     std::filesystem::remove_all(root);
 
     EXPECT_EQ(rows.size(), 1u);
+    EXPECT_FALSE(problems.refused);
     return rows.empty() ? nlohmann::json::object() : nlohmann::json::parse(BuildOsDbsyncRow(rows.front()));
 }
 
@@ -132,6 +133,9 @@ TEST(ScanContainerOs, AcceptsAnyBytes)
     const nlohmann::json row = ContainerOsRow(std::string("NAME=a\xff\nVERSION=9.4\xff\0z\n", 23));
     EXPECT_EQ(row.at("os_major"), "9");
     EXPECT_EQ(row.at("os_minor"), "4");
+
+    const std::string nul(1, '\0');
+    EXPECT_EQ(ContainerOsRow("NAME=\"a\\" + nul + "b\"\n").at("os_name"), "a\\" + nul + "b");
 }
 
 TEST(ScanContainerOs, DoesNotMixTheTwoFiles)

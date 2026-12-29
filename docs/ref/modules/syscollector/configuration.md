@@ -182,11 +182,14 @@ packages are only those of the image's package manager, not Python or Node.js
 ones.
 
 A container's operating system is read from its own `/etc/os-release`, or from
-`/usr/lib/os-release` when the first is missing or empty, and its codename also
-from `/etc/centos-release`. The files are parsed as on the host. The version is
-`VERSION`, or `VERSION_ID` when there is no `VERSION`, and the major, minor and
-patch numbers are split from it. A version longer than 256 characters is not
-split. An image without an `os-release` file has no operating system record.
+`/usr/lib/os-release` when the first is missing or has none of the values read,
+and its codename also from `/etc/centos-release`. The files are parsed as on the
+host. The version is `VERSION`, or `VERSION_ID` when there is no `VERSION`, and
+the major, minor and patch numbers are split from it. When `VERSION` has no
+major or no minor number, they are split from `VERSION_ID` instead. A version
+longer than 256 characters is not split. A container has no operating system
+record when it has neither `os-release` file, or when `/etc/os-release` exists
+but cannot be read.
 
 A container's users and groups are read from its own `/etc/passwd` and
 `/etc/group`, and their membership is reported as on the host: a group's users
@@ -285,7 +288,8 @@ one taking more than 2 seconds, is read at the `interval`.
 A change to the system record needs `<os>`. A write, rename or removal of
 `/etc/os-release` or `/usr/lib/os-release` re-reads that container's OS record
 about 2 seconds later, the same way: when an upgrade of the distribution's
-release package replaces the file, or when it is edited by hand.
+release package replaces the file, or when it is edited by hand. A change to
+`/etc/centos-release` alone is read at the `interval`.
 
 A service starting or stopping needs `<ports>`. A TCP socket that starts or
 stops listening, or a UDP socket bound to a port it chose that is bound or

@@ -8,7 +8,6 @@
  * Foundation.
  */
 
-#include <cstring>
 #include "osinfo/sysOsParsers.h"
 #include "json.hpp"
 #include "stringHelper.h"
@@ -134,6 +133,7 @@ static bool findVersionInStream(std::istream& in,
 bool UnixOsParser::parseLine(const std::string& line, std::string& key, std::string& value)
 {
     static const std::string BLANKS{" \t\r"};
+    static const std::string ESCAPABLE{"\"\\$`"};
     const std::string entry {Utils::trim(line, BLANKS)};
     const size_t separator {entry.find('=')};
 
@@ -160,7 +160,7 @@ bool UnixOsParser::parseLine(const std::string& line, std::string& key, std::str
                 return true;
             }
 
-            if (quote == '"' && value[i] == '\\' && i + 1 < value.size() && std::strchr("\"\\$`", value[i + 1]))
+            if (quote == '"' && value[i] == '\\' && i + 1 < value.size() && ESCAPABLE.find(value[i + 1]) != std::string::npos)
             {
                 ++i;
             }

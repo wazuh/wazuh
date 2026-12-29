@@ -98,6 +98,7 @@
 | [#37532](https://github.com/wazuh/wazuh/issues/37532) | Kept the file and inventory data of a stopped container instead of discarding it as if the container had been deleted. |
 | [#41907](https://github.com/wazuh/wazuh/issues/41907) | Stopped reporting a Debian package as removed when the inventory is scanned while it has a dpkg trigger pending or awaited, such as `libc-bin` during an apt transaction. |
 | [#40909](https://github.com/wazuh/wazuh/issues/40909) | Fixed Logcollector and FIM computing wrong sizes for files of 4 GiB or more on Windows. |
+| [#42990](https://github.com/wazuh/wazuh/issues/42990) | Read Linux `os-release` files with single-quoted or escaped values correctly, instead of keeping the quotes in the operating system name and leaving its version unsplit. |
 | [#42133](https://github.com/wazuh/wazuh/issues/42133) | Reported the device of the filesystem a file is on in whodata events, so deletions and renames of files that are already gone match their file integrity database entry. |
 | [#42133](https://github.com/wazuh/wazuh/issues/42133) | Reported attribute changes made through a bind mount under the path they were made through, instead of another mount of the same filesystem. |
 | [#42133](https://github.com/wazuh/wazuh/issues/42133) | Stopped reporting attribute changes, deletions and renames that the kernel then refused. |
