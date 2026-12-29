@@ -266,5 +266,27 @@ def get_json_options(file_location: str) -> any:
         sys.exit(ERR_INVALID_JSON)
 
 
+def load_credentials(args: list) -> list:
+    """Complete the arguments with the API key and the hook URL that Integrator sends through the standard input.
+
+    Integrator only sends them that way when it leaves both arguments empty.
+
+    Parameters
+    ----------
+    args : list
+        The command-line arguments passed to the script.
+
+    Returns
+    -------
+    list
+        The arguments with the API key and the hook URL.
+    """
+    if len(args) < 4 or args[2] or args[3]:
+        return args
+
+    credentials = json.loads(sys.stdin.readline() or '{}')
+    return [*args[:2], credentials.get('api_key', ''), credentials.get('hook_url', ''), *args[4:]]
+
+
 if __name__ == '__main__':
-    main(sys.argv)
+    main(load_credentials(sys.argv))
