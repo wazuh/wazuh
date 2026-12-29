@@ -61,6 +61,28 @@ struct AppxExeVersionReader
  */
 struct AppxDirectorySize
 {
+    // Unknown (including access denied) is not evidence that a package was removed.
+    static std::optional<bool> exists(const std::string& path)
+    {
+        // The caller only passes the ASCII Store root and an ASCII package full name.
+        const std::wstring widePath(path.begin(), path.end());
+        const auto attributes = GetFileAttributesW(widePath.c_str());
+
+        if (attributes == INVALID_FILE_ATTRIBUTES)
+        {
+            const auto error = GetLastError();
+
+            if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+            {
+                return false;
+            }
+
+            return std::nullopt;
+        }
+
+        return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+
     static std::optional<std::uintmax_t> measure(const std::string& path)
     {
         return file_system::FileSystemWrapper().directory_size(path, PACKAGE_SIZE_MAX_ENTRIES, PACKAGE_SIZE_DEADLINE);
@@ -249,7 +271,18 @@ class TAppxWindowsWrapper final : public IPackageWrapper
                  * If the package location is not in application store database provided by Windows then it is thrown away.
                  * https://answers.microsoft.com/en-us/windows/forum/all/what-is-cprogram-fileswindows-apps-hidden-folder/783b5a18-c44d-46f7-b638-e98054b7c2a8
                  */
-                if (m_location.find(STORE_APPLICATION_DATABASE) == std::string::npos)
+                // A signed-out user's classes hive can retain registrations after a Store update.
+                // Probe only an exact, direct child of the local Store root, never an arbitrary registry path.
+                std::optional<bool> present;
+
+                if (m_location == std::string{STORE_APPLICATION_DATABASE} + "\\" + m_appName &&
+                    m_appName.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") == std::string::npos &&
+                    Utils::isLocalFixedPath(m_location))
+                {
+                    present = TDirectorySize::exists(m_location);
+                }
+
+                if (m_location.find(STORE_APPLICATION_DATABASE) == std::string::npos || present == false)
                 {
                     m_name.clear();
                     m_vendor.clear();
@@ -275,6 +308,15 @@ class TAppxWindowsWrapper final : public IPackageWrapper
                     {
                         m_version = productVersion;
                     }
+                }
+
+                // Both display names may be resource references with no matching MrtCache entry.
+                // Keep the existing inventory label for this package family, not a raw resource URI.
+                if (present == true && fields.size() == INDEX_COUNT && fields.at(INDEX_NAME) == "Microsoft.DesktopAppInstaller" &&
+                    fields.at(INDEX_UUID) == "8wekyb3d8bbwe" && fields.at(INDEX_VOID).empty() &&
+                    (m_name.empty() || Utils::startsWith(m_name, PREFIX_MSRESOURCE)))
+                {
+                    m_name = "App Installer";
                 }
 
                 // Only a package that will be reported is worth walking, and only on a local fixed drive
