@@ -50,11 +50,15 @@ struct GroupBaselineRow : ContainerScoped
 };
 
 /// @brief Parse one passwd(5) line ("name:passwd:uid:gid:gecos:home:shell").
-/// @return false for comments, blank lines, or lines without the 7 fields /
-///         a numeric uid+gid — the row is untouched in that case.
+/// Follows glibc: the fields after the gid may be missing, the last one keeps
+/// any extra ones, spaces are skipped before the name and the ids, and an id too
+/// large is capped. Unlike glibc, a NIS "+" or "-" entry needs its ids.
+/// @return false for comments, blank lines, or lines without a name / a
+///         numeric uid+gid — the row is untouched in that case.
 [[nodiscard]] bool ParsePasswdLine(std::string_view line, UserBaselineRow& row);
 
-/// @brief Parse one group(5) line ("name:passwd:gid:member1,member2").
+/// @brief Parse one group(5) line ("name:passwd:gid:member1,member2"), by the
+/// same rules. The members may be missing, and spaces before each are skipped.
 [[nodiscard]] bool ParseGroupLine(std::string_view line, GroupBaselineRow& row);
 
 /// @brief Read /etc/passwd from the container whose root is `rootfs`

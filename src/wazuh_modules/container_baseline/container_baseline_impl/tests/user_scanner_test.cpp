@@ -86,8 +86,49 @@ TEST(ParsePasswdLine, RejectsComment)
 TEST(ParsePasswdLine, RejectsWrongFieldCount)
 {
     UserBaselineRow row;
-    EXPECT_FALSE(ParsePasswdLine("root:x:0:0:/root:/bin/bash", row));
-    EXPECT_FALSE(ParsePasswdLine("root:x:0:0:root:/root:/bin/bash:extra", row));
+    EXPECT_FALSE(ParsePasswdLine("root", row));
+    EXPECT_FALSE(ParsePasswdLine("root:x:0", row));
+}
+
+// The accepted lines of these tests, and their values, are glibc's.
+TEST(ParsePasswdLine, AcceptsMissingAndExtraFields)
+{
+    UserBaselineRow row;
+    ASSERT_TRUE(ParsePasswdLine("bob:x:1000:100", row));
+    EXPECT_EQ(row.uid, 1000);
+    EXPECT_EQ(row.gid, 100);
+    EXPECT_EQ(row.description + row.home + row.shell, "");
+
+    ASSERT_TRUE(ParsePasswdLine("bob:x:1000:100:Bob:/home/bob:/bin/sh:extra", row));
+    EXPECT_EQ(row.home, "/home/bob");
+    EXPECT_EQ(row.shell, "/bin/sh:extra");
+}
+
+TEST(ParsePasswdLine, SkipsSpacesBeforeTheNameAndTheIds)
+{
+    UserBaselineRow row;
+    ASSERT_TRUE(ParsePasswdLine(" \tbob : x: 1000:\t100: Bob: /home/bob: /bin/sh ", row));
+    EXPECT_EQ(row.name, "bob ");
+    EXPECT_EQ(row.uid, 1000);
+    EXPECT_EQ(row.gid, 100);
+    EXPECT_EQ(row.description, " Bob");
+    EXPECT_EQ(row.home, " /home/bob");
+    EXPECT_EQ(row.shell, " /bin/sh ");
+    EXPECT_FALSE(ParsePasswdLine("bob:x:1000 :100:::", row));
+    EXPECT_FALSE(ParsePasswdLine("  # a comment", row));
+    EXPECT_FALSE(ParsePasswdLine("  ", row));
+}
+
+// As upstream glibc; Debian's and Ubuntu's drop these entries.
+TEST(ParsePasswdLine, CapsIdsOutOfRange)
+{
+    UserBaselineRow row;
+    ASSERT_TRUE(ParsePasswdLine("bob:x:-1:4294967296:::", row));
+    EXPECT_EQ(row.uid, 4294967295);
+    EXPECT_EQ(row.gid, 4294967295);
+    ASSERT_TRUE(ParsePasswdLine("bob:x:4294967294:99999999999999999999999:::", row));
+    EXPECT_EQ(row.uid, 4294967294);
+    EXPECT_EQ(row.gid, 4294967295);
 }
 
 TEST(ParsePasswdLine, RejectsNonNumericIds)
@@ -126,8 +167,44 @@ TEST(ParseGroupLine, ParsesEntryWithoutMembers)
 TEST(ParseGroupLine, RejectsWrongFieldCount)
 {
     GroupBaselineRow row;
-    EXPECT_FALSE(ParseGroupLine("root:x:0", row));
-    EXPECT_FALSE(ParseGroupLine("root:x:0::extra", row));
+    EXPECT_FALSE(ParseGroupLine("root", row));
+    EXPECT_FALSE(ParseGroupLine("root:x", row));
+    EXPECT_FALSE(ParseGroupLine("root:x:", row));
+}
+
+TEST(ParseGroupLine, AcceptsAMissingMemberList)
+{
+    GroupBaselineRow row;
+    row.members = {"stale"};
+    ASSERT_TRUE(ParseGroupLine("three:x:20", row));
+    EXPECT_EQ(row.name, "three");
+    EXPECT_EQ(row.gid, 20);
+    EXPECT_TRUE(row.members.empty());
+}
+
+TEST(ParseGroupLine, SkipsSpacesBeforeEachMember)
+{
+    GroupBaselineRow row;
+    ASSERT_TRUE(ParseGroupLine(" wheel:x: 10:alice, bob,, ,\tcarol ", row));
+    EXPECT_EQ(row.name, "wheel");
+    EXPECT_EQ(row.gid, 10);
+    EXPECT_EQ(row.members, (std::vector<std::string>{"alice", "bob", "carol "}));
+}
+
+TEST(ParseGroupLine, EndsTheLineAtANulByte)
+{
+    using namespace std::string_view_literals;
+    GroupBaselineRow row;
+    ASSERT_TRUE(ParseGroupLine("wheel:x:+10\0:alice"sv, row));
+    EXPECT_EQ(row.gid, 10);
+    EXPECT_TRUE(row.members.empty());
+}
+
+TEST(ParseGroupLine, KeepsExtraFieldsInTheMemberList)
+{
+    GroupBaselineRow row;
+    ASSERT_TRUE(ParseGroupLine("wheel:x:10:alice:x,bob", row));
+    EXPECT_EQ(row.members, (std::vector<std::string>{"alice:x", "bob"}));
 }
 
 TEST(ParseGroupLine, RejectsNonNumericGid)
@@ -148,6 +225,16 @@ TEST(ScanContainerGroups, MissingRootfsYieldsEmpty)
     ReadProblems problems;
     EXPECT_TRUE(wazuh::container_baseline::ScanContainerGroups("/proc/-1/root", problems).empty());
     EXPECT_FALSE(problems.failed);
+}
+
+TEST(ResolveAccountMemberships, FindsAMemberListedAfterASpace)
+{
+    std::vector<UserBaselineRow> users = Users({"bob:x:1000:1000::/home/bob:/bin/sh"});
+    std::vector<GroupBaselineRow> groups = Groups({"wheel:x:10:alice, bob"});
+
+    ResolveAccountMemberships(users, groups);
+
+    EXPECT_EQ(users[0].groups, (std::vector<std::string>{"wheel"}));
 }
 
 // Groups out of gid order and a duplicated gid, as the host's syscollector reports them.
