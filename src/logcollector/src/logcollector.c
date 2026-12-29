@@ -4133,7 +4133,7 @@ STATIC void w_macos_log_try_restart(logreader * lf) {
 /**
  * @brief Ends the failure streak of a running `log` once it has run for MACOS_LOG_HEALTHY_RUN_S
  *
- * Informs once that collection resumed, and lets the next death be logged at its normal level.
+ * Informs once that collection resumed, and lets the next death, and its `log:` error, be logged at its normal level.
  * The caller must hold files_update_rwlock (read) and lf->mutex.
  *
  * @param lf macOS localfile whose `log` is running
@@ -4144,6 +4144,7 @@ STATIC void w_macos_log_check_resumed(logreader * lf) {
 
     if (macos_log->restart_streak && w_get_monotonic_time() - macos_log->started_at >= MACOS_LOG_HEALTHY_RUN_S) {
         macos_log->restart_streak = false;
+        macos_log->error_retry = false;
         minfo(LOGCOLLECTOR_MACOS_LOG_RESUMED);
     }
 }

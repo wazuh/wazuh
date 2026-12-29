@@ -4841,12 +4841,14 @@ void test_w_macos_log_check_resumed_short_run_keeps_streak(void ** state) {
     w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
 
     macos_log->restart_streak = true;
+    macos_log->error_retry = true;
     macos_log->started_at = macos_reader_now - MACOS_LOG_HEALTHY_RUN_S + 1;
 
     w_macos_log_check_resumed(&lf);
 
     /* Events alone do not end the streak: a `log` that dies again soon stays at debug level */
     assert_true(macos_log->restart_streak);
+    assert_true(macos_log->error_retry);
 }
 
 void test_w_macos_log_check_resumed_healthy_run_logs_resumed_once(void ** state) {
@@ -4854,6 +4856,7 @@ void test_w_macos_log_check_resumed_healthy_run_logs_resumed_once(void ** state)
     w_macos_log_config_t * macos_log = setup_try_restart(state, &lf);
 
     macos_log->restart_streak = true;
+    macos_log->error_retry = true;
     macos_log->started_at = macos_reader_now - MACOS_LOG_HEALTHY_RUN_S;
     expect_string(__wrap__minfo, formatted_msg, "(9206): macOS 'log' process running again, collection resumed.");
 
@@ -4861,6 +4864,8 @@ void test_w_macos_log_check_resumed_healthy_run_logs_resumed_once(void ** state)
     w_macos_log_check_resumed(&lf);
 
     assert_false(macos_log->restart_streak);
+    /* A later `log:` error is logged at its normal level again */
+    assert_false(macos_log->error_retry);
 }
 
 void test_w_macos_log_check_resumed_without_streak_logs_nothing(void ** state) {
