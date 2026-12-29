@@ -26,6 +26,7 @@ typedef struct test_struct {
 } test_struct_t;
 
 char *get_message(EVT_HANDLE evt, LPCWSTR provider_name, DWORD flags);
+void resolve_member_name(char **xml_event);
 
 /* Setup & Teardown */
 
@@ -225,6 +226,60 @@ void test_get_message_success(void ** state) {
     assert_non_null(get_message(data->evt, data->provider_name, EvtFormatMessageEvent));
 }
 
+void test_resolve_member_name_success(void ** state) {
+    char *xml = strdup("<Event><EventData><Data Name='MemberName'>-</Data>"
+                       "<Data Name='MemberSid'>S-1-5-18</Data></EventData></Event>");
+
+    expect_LookupAccountSidW_call(L"a&<b", L"DOMAIN", TRUE);
+    expect_memory(__wrap_convert_windows_string, string, L"DOMAIN\\a&<b", sizeof(L"DOMAIN\\a&<b"));
+    will_return(__wrap_convert_windows_string, strdup("DOMAIN\\a&<b"));
+
+    resolve_member_name(&xml);
+
+    assert_string_equal(xml, "<Event><EventData><Data Name='MemberName'>DOMAIN\\a&amp;&lt;b</Data>"
+                             "<Data Name='MemberSid'>S-1-5-18</Data></EventData></Event>");
+    os_free(xml);
+}
+
+void test_resolve_member_name_empty(void ** state) {
+    char *xml = strdup("<Event><EventData><Data Name='MemberName'></Data>"
+                       "<Data Name='MemberSid'>S-1-1-0</Data></EventData></Event>");
+
+    expect_LookupAccountSidW_call(L"Everyone", L"", TRUE);
+    expect_memory(__wrap_convert_windows_string, string, L"Everyone", sizeof(L"Everyone"));
+    will_return(__wrap_convert_windows_string, strdup("Everyone"));
+
+    resolve_member_name(&xml);
+
+    assert_string_equal(xml, "<Event><EventData><Data Name='MemberName'>Everyone</Data>"
+                             "<Data Name='MemberSid'>S-1-1-0</Data></EventData></Event>");
+    os_free(xml);
+}
+
+void test_resolve_member_name_lookup_fail(void ** state) {
+    char *xml = strdup("<Event><EventData><Data Name='MemberName'>-</Data>"
+                       "<Data Name='MemberSid'>S-1-5-18</Data></EventData></Event>");
+
+    expect_LookupAccountSidW_call(L"", L"", FALSE);
+
+    resolve_member_name(&xml);
+
+    assert_string_equal(xml, "<Event><EventData><Data Name='MemberName'>-</Data>"
+                             "<Data Name='MemberSid'>S-1-5-18</Data></EventData></Event>");
+    os_free(xml);
+}
+
+void test_resolve_member_name_present(void ** state) {
+    char *xml = strdup("<Event><EventData><Data Name='MemberName'>CN=alice</Data>"
+                       "<Data Name='MemberSid'>S-1-5-18</Data></EventData></Event>");
+
+    resolve_member_name(&xml);
+
+    assert_string_equal(xml, "<Event><EventData><Data Name='MemberName'>CN=alice</Data>"
+                             "<Data Name='MemberSid'>S-1-5-18</Data></EventData></Event>");
+    os_free(xml);
+}
+
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test_setup_teardown(test_get_message_get_publisher_fail, test_setup, test_teardown),
@@ -234,7 +289,11 @@ int main(void) {
         cmocka_unit_test_setup_teardown(test_get_message_error, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_message_format_fail, test_setup, test_teardown),
         cmocka_unit_test_setup_teardown(test_get_message_convert_string_fail, test_setup, test_teardown),
-        cmocka_unit_test_setup_teardown(test_get_message_success, test_setup, test_teardown)
+        cmocka_unit_test_setup_teardown(test_get_message_success, test_setup, test_teardown),
+        cmocka_unit_test(test_resolve_member_name_success),
+        cmocka_unit_test(test_resolve_member_name_empty),
+        cmocka_unit_test(test_resolve_member_name_lookup_fail),
+        cmocka_unit_test(test_resolve_member_name_present)
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);

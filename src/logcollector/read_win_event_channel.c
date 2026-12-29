@@ -83,6 +83,78 @@ typedef struct _os_channel {
 STATIC char *get_message(EVT_HANDLE evt, LPCWSTR provider_name, DWORD flags);
 STATIC EVT_HANDLE read_bookmark(os_channel *channel);
 
+/**
+ * @brief Replace an empty or "-" MemberName with the account name of MemberSid.
+ *
+ * The event is left as is when it already has a name or the SID cannot be resolved.
+ *
+ * @param xml_event Event rendered by EvtRender(). Reallocated if the name is resolved.
+ */
+STATIC void resolve_member_name(char **xml_event)
+{
+    static const char NAME_TAG[] = "<Data Name='MemberName'>";
+    static const char SID_TAG[] = "<Data Name='MemberSid'>";
+    char *name = strstr(*xml_event, NAME_TAG);
+    char *sid_str = strstr(*xml_event, SID_TAG);
+    char *name_end = NULL;
+    char *sid_end = NULL;
+    char *member = NULL;
+    wchar_t account[OS_SIZE_256];
+    wchar_t domain[OS_SIZE_256];
+    DWORD account_size = OS_SIZE_256;
+    DWORD domain_size = OS_SIZE_256;
+    PSID sid = NULL;
+    SID_NAME_USE use;
+    BOOL converted;
+
+    if (name == NULL || sid_str == NULL) {
+        return;
+    }
+
+    name += strlen(NAME_TAG);
+    sid_str += strlen(SID_TAG);
+    name_end = *name == '-' ? name + 1 : name;
+    sid_end = strchr(sid_str, '<');
+
+    if (*name_end != '<' || sid_end == NULL) {
+        return;
+    }
+
+    *sid_end = '\0';
+    converted = ConvertStringSidToSidA(sid_str, &sid);
+    *sid_end = '<';
+
+    if (!converted) {
+        return;
+    }
+
+    /* w_get_account_info() returns ANSI names, but the event is UTF-8 */
+    if (LookupAccountSidW(NULL, sid, account, &account_size, domain, &domain_size, &use)) {
+        wchar_t full_name[OS_SIZE_1024];
+
+        swprintf(full_name, OS_SIZE_1024, L"%ls%ls%ls", domain, *domain ? L"\\" : L"", account);
+        member = convert_windows_string(full_name);
+    }
+
+    if (member != NULL) {
+        char *escaped_amp = wstr_replace(member, "&", "&amp;");
+        char *escaped = wstr_replace(escaped_amp, "<", "&lt;");
+        size_t size = strlen(*xml_event) + strlen(escaped) + 1;
+        char *resolved = NULL;
+
+        os_malloc(size, resolved);
+        snprintf(resolved, size, "%.*s%s%s", (int)(name - *xml_event), *xml_event, escaped, name_end);
+
+        os_free(*xml_event);
+        *xml_event = resolved;
+        os_free(escaped_amp);
+        os_free(escaped);
+        os_free(member);
+    }
+
+    LocalFree(sid);
+}
+
 wchar_t *convert_unix_string(char *string)
 {
     wchar_t *dest = NULL;
@@ -515,6 +587,10 @@ void send_channel_event(EVT_HANDLE evt, os_channel *channel)
         else {
             cJSON_AddStringToObject(event_json, "Message", msg_from_prov);
         }
+    }
+
+    if (strcasecmp(channel->evt_log, "Security") == 0) {
+        resolve_member_name(&xml_event);
     }
 
     win_format_event_string(xml_event);
