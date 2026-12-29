@@ -11,17 +11,16 @@
 
 #include "shared.h"
 #include "logcollector.h"
+#include "json_line.h"
 #include "sha1_op.h"
 
 
 /* Read json files */
 void *read_json(logreader *lf, int *rc, int drop_it) {
     int __ms_reported = 0;
-    int i;
     char *jsonParsed;
     char str[OS_MAXSTR + 1];
     int lines = 0;
-    cJSON * obj;
     int64_t offset = 0;
     int64_t rbytes = 0;
     w_lc_slot_t slot;
@@ -157,21 +156,7 @@ void *read_json(logreader *lf, int *rc, int drop_it) {
             continue;
         }
 
-        const char *jsonErrPtr;
-        if (obj = cJSON_ParseWithOpts(str, &jsonErrPtr, 0), obj && cJSON_IsObject(obj)) {
-          // Configured labels take precedence over members of the same name in the log line
-          for (i = 0; lf->labels && lf->labels[i].key; i++) {
-              W_JSON_RemoveField(obj, lf->labels[i].key);
-          }
-
-          for (i = 0; lf->labels && lf->labels[i].key; i++) {
-              W_JSON_AddField(obj, lf->labels[i].key, lf->labels[i].value);
-          }
-
-          jsonParsed = cJSON_PrintUnformatted(obj);
-          cJSON_Delete(obj);
-        } else {
-          cJSON_Delete(obj);
+        if (jsonParsed = w_json_line_to_event(str, lf->labels), !jsonParsed) {
           mdebug1("Line '%.*s'%s read from '%s' is not a JSON object.", sample_log_length, str, rbytes > sample_log_length ? "..." : "", lf->file);
           current_position = offset + rbytes;
           continue;
