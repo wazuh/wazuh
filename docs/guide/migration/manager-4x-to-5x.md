@@ -79,6 +79,13 @@ ignore and the files it leaves behind, and of the features the 4.x `ossec.conf` 
 at cutover, each with the guide that rebuilds it. The real `export` and the `import` print the same
 list.
 
+The list always closes with a reminder to review the custom rules, decoders and CDB lists under the
+4.x manager's `etc/rules/`, `etc/decoders/` and `etc/lists/`, to back them up before the 4.x
+installation is removed, and to migrate them by hand ([rules](rules-4x-to-5x.md),
+[decoders](xml-decoders-migration.md), [CDB lists](cdb-to-kvdb-migration.md)). It is a reminder, not
+a finding: the tool does not read those directories, so it prints the item on every manager, an
+untouched one included, and names no file. Content you keep anywhere else is yours to track.
+
 The two methods do not keep the same things:
 
 | | Migration tool | Manual steps |
