@@ -98,7 +98,9 @@ RetrySender::Result RetrySender::send(const HttpRequestSpec& spec, Waiter& waite
             break;
         }
 
-        if (!isRetryable(result.outcome) || attempt == maxAttempts)
+        const bool stopped = stoppedByAgent(result.response) && !base.retryStoppedReply;
+
+        if (!isRetryable(result.outcome) || stopped || attempt == maxAttempts)
         {
             break;
         }
@@ -355,6 +357,11 @@ RetrySender::Result RetrySender::attemptOnce(const HttpRequestSpec& base)
     if (!headers)
     {
         return {OutcomeClass::Permanent, {}}; // Unusable credentials: retrying cannot help.
+    }
+
+    if (!headers->instance.empty())
+    {
+        attempt.headers.push_back(headers->instance);
     }
 
     attempt.headers.push_back(headers->protocolVersion);

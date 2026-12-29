@@ -99,6 +99,7 @@ def test_cors(test_configuration, test_metadata, add_configuration, truncate_mon
         - test:
             - Request to default API url to get CORS headers
             - If origin is allowed, check for expected CORS headers
+            - If origin is allowed, send a preflight request and check Access-Control-Allow-Headers
             - If origin is not allowed, check that Access-Control-Allow-Origin is not in the response headers
         - teardown:
             - Remove configuration and restore backup configuration
@@ -131,6 +132,9 @@ def test_cors(test_configuration, test_metadata, add_configuration, truncate_mon
         - Verify that when CORS is enabled, the 'Access-Control-Allow-Origin' header is received.
         - Verify that when CORS is enabled, the 'Access-Control-Expose-Headers' header is received.
         - Verify that when CORS is enabled, the 'Access-Control-Allow-Credentials' header is received.
+        - Verify that when CORS is enabled, a preflight request is accepted and its response lists the
+          configured headers in 'Access-Control-Allow-Headers'.
+        - Verify that when CORS is enabled, a preflight request asking for a header not configured is rejected.
         - Verify that when CORS is disabled, the 'Access-Control-Allow-Origin' header is not received.
 
     input_description: Different test cases are in the `cases_cors.yaml` file which includes API configuration
@@ -143,6 +147,7 @@ def test_cors(test_configuration, test_metadata, add_configuration, truncate_mon
         - another-expose
         - true
         - Content-type
+        - X-Test-Allow
 
     tags:
         - cors
@@ -188,14 +193,29 @@ def test_cors(test_configuration, test_metadata, add_configuration, truncate_mon
         assert header_value == allow_credentials, 'Allow credentials value is not the expected.\n' \
                                                   f"Expected credentials: {allow_credentials}\n" \
                                                   f"Response allowed credentials: {header_value}"
-        try:
-            header_value = response.headers[allow_headers_header_name]
-            for header in allow_headers:
-                assert header in header_value, f"The header '{header}' is not present in " \
-                                               f"'{allow_headers_header_name}'\n" \
-                                               f"Current headers: {header_value}"
-        except KeyError:
-            pytest.xfail(reason='Xfailed due to Access-Control-Allow-Headers not being returned.')
+
+        # Access-Control-Allow-Headers is only sent in the answer to a preflight request.
+        preflight_headers = {'Origin': origin, 'Access-Control-Request-Method': 'GET',
+                             'Access-Control-Request-Headers': ', '.join(allow_headers)}
+        response = requests.options(url, headers=preflight_headers, verify=False)
+        assert response.status_code == 200, 'Preflight request was rejected.\n' \
+                                            f"Status code: {response.status_code}\n" \
+                                            f"Response: {response.text}"
+
+        assert allow_headers_header_name in response.headers, 'Allow headers was not found in preflight headers.\n' \
+                                                              f"Response headers: {response.headers.keys()}"
+
+        header_value = response.headers[allow_headers_header_name]
+        returned_headers = {header.strip().lower() for header in header_value.split(',')}
+        for header in allow_headers:
+            assert header.lower() in returned_headers, f"The header '{header}' is not present in " \
+                                                       f"'{allow_headers_header_name}'\n" \
+                                                       f"Current headers: {header_value}"
+
+        preflight_headers['Access-Control-Request-Headers'] = 'X-Test-Denied'
+        response = requests.options(url, headers=preflight_headers, verify=False)
+        assert response.status_code == 400, 'Preflight request with a header not in allow_headers was accepted.\n' \
+                                            f"Status code: {response.status_code}"
     else:
         assert allow_origin_header_name not in response_headers_names, f"{allow_origin_header_name} was found in " \
                                                                         'headers but it was not expected to be.'

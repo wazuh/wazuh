@@ -1013,7 +1013,7 @@ TEST_F(SyncIocHandlerTest, PerformIOCSync_RefillsARegisteredDbWithoutInstance)
     EXPECT_CALL(*m_kvdbManager, isRegistered(_)).WillRepeatedly(isProdDB);
     EXPECT_CALL(*m_kvdbManager, exists(_)).Times(AnyNumber()).WillRepeatedly(Return(false));
     EXPECT_CALL(*m_kvdbManager, add(_)).Times(AtLeast(1));
-    EXPECT_CALL(*m_kvdbManager, get(_, _)).WillRepeatedly(Return(std::nullopt));
+    EXPECT_CALL(*m_kvdbManager, getForLoad(_, _)).WillRepeatedly(Return(std::nullopt));
     EXPECT_CALL(*m_kvdbManager, put(_, _, _)).Times(AtLeast(1));
 
     // The hot-swap fills the handle instead of skipping it

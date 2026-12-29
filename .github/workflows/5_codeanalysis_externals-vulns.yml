@@ -68,6 +68,13 @@ jobs:
       contents: read
       security-events: write
       actions: read
+    env:
+      # By default Grype matches Python packages only against GitHub advisories, and misses a CVE whose advisory does
+      # not name the package. Matching by CPE adds NVD, and the SBOM carries no CPE for the wheels.
+      GRYPE_MATCH_PYTHON_USING_CPES: "true"
+      GRYPE_ADD_CPES_IF_NONE: "true"
+      # One alert for a CVE that both sources report.
+      GRYPE_BY_CVE: "true"
     steps:
       - name: Checkout the tooling
         uses: actions/checkout@v4
@@ -108,7 +115,10 @@ jobs:
             echo "::warning::${{ matrix.ref }} is not supported yet: it has neither packages/externals/dependencies.json nor src/external_dependencies.json"
             echo "- \`${{ matrix.ref }}\` is not supported yet: neither \`packages/externals/dependencies.json\` nor \`src/external_dependencies.json\`" >> "$GITHUB_STEP_SUMMARY"
             echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          # An inventory entry with no CPE has `scan: false`: Grype would match it by a CPE guessed from its name.
+          jq '.components |= map(select(.cpe or (.purl | startswith("pkg:pypi/"))))' sbom.cdx.json > scan.cdx.json
 
       # The action installs Grype from its GitHub release with no retry, and a 504 there leaves the branch without
       # its analysis of the day. A failed scan is tried a second time after a wait.
@@ -120,7 +130,7 @@ jobs:
         with:
           # scan-action@v6 defaults to Grype 0.97.1.
           grype-version: v0.120.0
-          sbom: sbom.cdx.json
+          sbom: scan.cdx.json
           fail-build: false
           output-format: sarif
           output-file: grype.sarif
@@ -134,7 +144,7 @@ jobs:
         uses: anchore/scan-action@v6
         with:
           grype-version: v0.120.0
-          sbom: sbom.cdx.json
+          sbom: scan.cdx.json
           fail-build: false
           output-format: sarif
           output-file: grype.sarif

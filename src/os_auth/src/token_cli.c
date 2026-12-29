@@ -452,7 +452,8 @@ static int cli_list(FILE *out, FILE *err)
         goto end;
     }
 
-    fprintf(out, "%-22s  %-32s  %-20s  %-14s  %-7s  %s\n", "ID", "ENDPOINT", "EXPIRES", "USES", "REVOKED", "DESCRIPTION");
+    fprintf(out, "%-22s  %-32s  %-20s  %-14s  %-7s  %-10s  %s\n", "ID", "ENDPOINT", "EXPIRES", "USES", "REVOKED",
+            "CREDENTIAL", "DESCRIPTION");
 
     cJSON_ArrayForEach(token, data) {
         const cJSON *id = cJSON_GetObjectItem(token, "id");
@@ -461,6 +462,7 @@ static int cli_list(FILE *out, FILE *err)
         const cJSON *max_uses = cJSON_GetObjectItem(token, "max_uses");
         const cJSON *uses = cJSON_GetObjectItem(token, "uses");
         const cJSON *revoked = cJSON_GetObjectItem(token, "revoked");
+        const cJSON *credential = cJSON_GetObjectItem(token, "credential");
         const cJSON *description = cJSON_GetObjectItem(token, "description");
         char when[32] = "?";
         char usage[32];
@@ -475,12 +477,14 @@ static int cli_list(FILE *out, FILE *err)
             snprintf(usage, sizeof(usage), "%d/unlimited", cJSON_IsNumber(uses) ? uses->valueint : 0);
         }
 
-        fprintf(out, "%-22s  %-32s  %-20s  %-14s  %-7s  %s\n",
+        /* "no" is a token minted with --no-credential: it only says where to connect and which CA to trust */
+        fprintf(out, "%-22s  %-32s  %-20s  %-14s  %-7s  %-10s  %s\n",
                 cJSON_IsString(id) ? id->valuestring : "?",
                 cJSON_IsString(adr) ? adr->valuestring : "?",
                 when,
                 usage,
                 cJSON_IsTrue(revoked) ? "yes" : "no",
+                cJSON_IsBool(credential) ? (cJSON_IsTrue(credential) ? "yes" : "no") : "?",
                 cJSON_IsString(description) ? description->valuestring : "-");
     }
 
@@ -622,7 +626,23 @@ static int cli_show(const token_cli_opts_t *opts, FILE *in, FILE *out, FILE *err
     int result = 1;
 
     if (text == NULL && opts->token_file != NULL) {
-        FILE *fp = wfopen(opts->token_file, "r");
+        char path[PATH_MAX + 1];
+        FILE *fp;
+
+        /* authd changes to the manager home before it gets here, so a relative path is read from
+         * the directory the command was run in. */
+        if (opts->token_file[0] != '/' && opts->caller_cwd != NULL) {
+            /* Never the path as given: by now it would name a file of the manager home. */
+            if (opts->caller_cwd[0] != '/'
+                || snprintf(path, sizeof(path), "%s/%s", opts->caller_cwd, opts->token_file) >= (int)sizeof(path)) {
+                fprintf(err, "ERROR: cannot resolve '%s' against the directory the command was run in; "
+                        "give an absolute path\n", opts->token_file);
+                return 1;
+            }
+            fp = wfopen(path, "r");
+        } else {
+            fp = wfopen(opts->token_file, "r");
+        }
 
         if (fp == NULL) {
             fprintf(err, "ERROR: cannot read '%s': %s\n", opts->token_file, strerror(errno));

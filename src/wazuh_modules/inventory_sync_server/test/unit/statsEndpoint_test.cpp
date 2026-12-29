@@ -529,6 +529,18 @@ TEST(StatsEndpointTest, AMissingAgentIdHeaderIsRejected)
     EXPECT_NE(response.body.find("agent id"), std::string::npos) << response.body;
 }
 
+/// The faults this route shares with /config are answered with the same bytes there: one reason per
+/// fault, in the documented {"error":...,"code":...} order.
+TEST(StatsEndpointTest, TheSharedFaultsAreAnsweredWithTheCommonBodies)
+{
+    EXPECT_EQ(R"({"error":"Missing agent id header","code":400})",
+              run(makeRequest(kAgentReport, "", /*withAgentHeader=*/false)).body);
+    EXPECT_EQ(R"({"error":"Agent id header must be a canonical agent id","code":400})",
+              run(makeRequest(kAgentReport, "1")).body);
+    EXPECT_EQ(R"({"error":"Malformed JSON body","code":400})", run(makeRequest("{not json", "001")).body);
+    EXPECT_EQ(R"({"error":"Malformed JSON body","code":400})", run(makeRequest("", "001")).body);
+}
+
 TEST(StatsEndpointTest, AnEmptyAgentIdHeaderIsRejected)
 {
     EXPECT_EQ(400, run(makeRequest(kAgentReport, "")).status);

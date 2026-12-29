@@ -18,8 +18,7 @@ metadata:
     - Any argument is given.
 
     Notes:
-    - `in_cidr` uses a more lenient parser (leading zeros and whitespace are accepted), so it can accept
-      strings that this helper rejects.
+    - `in_cidr` accepts the same strict form for its target.
     - `is_public_ip` excludes the private and loopback ranges.
   group: network
   fails_when:

@@ -87,8 +87,8 @@ Besides the module and RBAC files, three files check what every endpoint shares:
 - `test_ratelimit_endpoints.tavern.yaml`: login blocking and request rate limits, with the
   `ratelimit` overlay's `api.yaml`. Limits count per client address: failed requests go to
   `master_port`, whose only other traffic is `conftest.py`'s successful login, and authenticated
-  requests go through HAProxy (`balanced_port`). HAProxy's own health check sends an
-  unauthenticated request through it every 5 seconds, so its address cannot carry the failed ones.
+  requests go through HAProxy (`balanced_port`). The HAProxy container's Docker health check (`env/base/haproxy-lb/Dockerfile`)
+  sends an unauthenticated request through it every 5 seconds, so its address cannot carry the failed ones.
 
 `conftest.py` copies `env/configurations/base` and then `env/configurations/<module>` into the
 environment, `<module>` being the module word of the file name (the second word, or the fourth for a

@@ -379,7 +379,9 @@ Verify the backup before this step, with the commands in [Backup Verification](#
 ```bash
 SUFFIX=$(date +%Y%m%d-%H%M%S)
 sudo mv /etc/wazuh-manager /etc/wazuh-manager.old.$SUFFIX
-sudo mv /var/wazuh-manager/queue/db/global.db /var/wazuh-manager/queue/db/global.db.old.$SUFFIX
+# global.db exists only once the manager has started: a freshly installed one has none to move
+sudo test -f /var/wazuh-manager/queue/db/global.db && \
+  sudo mv /var/wazuh-manager/queue/db/global.db /var/wazuh-manager/queue/db/global.db.old.$SUFFIX
 
 # Everything else Step 3 overwrites, so a failure there still has a fallback
 sudo cp -a /var/wazuh-manager/api/configuration /var/wazuh-manager/api/configuration.old.$SUFFIX

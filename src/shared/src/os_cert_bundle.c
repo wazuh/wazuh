@@ -20,9 +20,9 @@
 
 /*
  * The operating system bundles probed, in order. Kept identical (same paths, same order) to
- * Utils::systemCaBundle() in src/shared_modules/utils/systemCaBundle.hpp, which the indexer connector
+ * Utils::SYSTEM_CA_BUNDLE_PATHS in src/shared_modules/utils/systemCaBundle.hpp, which the indexer connector
  * and the configuration validator use: a host whose only bundle one list knows would otherwise pass the
- * validator and fail here, or the reverse.
+ * validator and fail here, or the reverse. The manager_config unit suite compares the two lists.
  */
 const char* os_ca_bundle_candidates[] = {
     "/etc/ssl/certs/ca-certificates.crt",                // Debian, Ubuntu, Alpine

@@ -129,7 +129,8 @@ checks:
       - http://nginx.org/en/docs/configure.html
     condition: all
     rules:
-      - 'c:sh -c "nginx -V 2>&1 | grep \"http_gzip_module\|http_gzip_static_module\"" -> r:^$'
+      - 'c:nginx -V -> r:--without-http_gzip_module'
+      - 'not c:nginx -V -> r:--with-http_gzip_static_module'
 
   # 2.1.4 Ensure the autoindex module is disabled (Scored)
   - id: 23002
@@ -365,7 +366,7 @@ checks:
           - "Linux and Mac Permissions"
     condition: all
     rules:
-      - 'c:stat -L /etc/nginx -> r:Access:\s*(" && r:Uid:\s+\(.+root\)\s+Gid:\s+\(.+root\)$'
+      - 'c:stat -L /etc/nginx -> r:Access:\s*\( && r:Uid:\s+\(.+root\)\s+Gid:\s+\(.+root\)$'
 
   # 2.3.2 Ensure access to NGINX directories and files is restricted (Scored)
   - id: 23007
@@ -860,18 +861,18 @@ checks:
       - http://nginx.org/en/docs/http/ngx_http_log_module.html#log_format
     condition: all
     rules:
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$remote_addr'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$remote_user'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$status'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$content_type'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$time_local'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$request_method'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$request'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$uri'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$server_port'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$server_name'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$http_user_agent'
-      - 'f:/etc/nginx/nginx.conf -> r:^.*$http_x_forwarded_for'
+      - 'f:/etc/nginx/nginx.conf -> r:\$remote_addr'
+      - 'f:/etc/nginx/nginx.conf -> r:\$remote_user'
+      - 'f:/etc/nginx/nginx.conf -> r:\$status'
+      - 'f:/etc/nginx/nginx.conf -> r:\$content_type'
+      - 'f:/etc/nginx/nginx.conf -> r:\$time_local'
+      - 'f:/etc/nginx/nginx.conf -> r:\$request_method'
+      - 'f:/etc/nginx/nginx.conf -> r:\$request'
+      - 'f:/etc/nginx/nginx.conf -> r:\$uri'
+      - 'f:/etc/nginx/nginx.conf -> r:\$server_port'
+      - 'f:/etc/nginx/nginx.conf -> r:\$server_name'
+      - 'f:/etc/nginx/nginx.conf -> r:\$http_user_agent'
+      - 'f:/etc/nginx/nginx.conf -> r:\$http_x_forwarded_for'
 
   # 3.2 Ensure access logging is enabled (Scored)
   - id: 23018
@@ -1772,7 +1773,7 @@ checks:
       - https://scotthelme.co.uk/perfect-forward-secrecy/
     condition: all
     rules:
-      - 'f:/etc/nginx/nginx.conf ->r:^\s*ssl_session_tickets\s+off'
+      - 'f:/etc/nginx/nginx.conf -> r:^\s*ssl_session_tickets\s+off'
 
   # 4.1.14 Ensure HTTP/2.0 is used (Not Scored)
   - id: 23036

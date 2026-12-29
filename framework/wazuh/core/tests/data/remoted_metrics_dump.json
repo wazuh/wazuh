@@ -877,6 +877,12 @@
       "value": 8005
     },
     {
+      "name": "remoted.scanvd.invalid_request",
+      "type": "counter",
+      "enabled": true,
+      "value": 8008
+    },
+    {
       "name": "remoted.scanvd.queue_full",
       "type": "counter",
       "enabled": true,

@@ -4,7 +4,7 @@
 
 Wazuh 5.0 introduces a fundamentally different architecture for log analysis and threat detection. In 4.x the manager's analysis daemon decoded each event **and** matched it against the XML rules. In 5.x that work is split between two components, and the manager no longer evaluates rules at all:
 
-1. **Wazuh Engine** (on the manager, installed as `wazuh-manager-analysisd`) — Receives raw logs, decodes them using the new decoder format, normalizes fields to the [Wazuh Common Schema (WCS)](https://github.com/wazuh/wazuh-indexer-plugins/tree/5.0.0/wcs/stateless/events/main/docs/README.md), and indexes the resulting events into the `wazuh-events-v5-<category>` indices. Its content is decoders, filters, outputs, integrations and KVDBs: the Engine has no rule asset.
+1. **Wazuh Engine** (on the manager, installed as `wazuh-manager-analysisd`) — Receives raw logs, decodes them using the new decoder format, normalizes fields to the [Wazuh Common Schema (WCS)](https://github.com/wazuh/wazuh-indexer-plugins/tree/5.0.1/wcs/stateless/events/main/docs/README.md), and indexes the resulting events into the `wazuh-events-v5-<category>` indices. Its content is decoders, filters, outputs, integrations and KVDBs: the Engine has no rule asset.
 2. **Ruleset Management detectors** (in the Wazuh Indexer; a fork of the OpenSearch Security Analytics plugin) — Evaluate indexed events against Sigma-based (YAML) rules stored in the `wazuh-threatintel-rules` index. When an event matches a rule, the detector creates a **finding**, an enriched copy of the event, indexed into `wazuh-findings-v5-<category>`.
 
 There is no automatic conversion tool. Rules must be manually rewritten following this guide.
@@ -228,7 +228,7 @@ This has two practical consequences:
 1. **You cannot carry over 4.x decoder field names directly.** Fields like `office365.Operation`, `audit.key`, or `sysmon.image` do not exist in WCS and will cause rule creation to fail. You must find the WCS equivalent.
 2. **Validation catches misspelled and renamed fields, not fields your events never carry.** A rule on a WCS field that your decoders do not set, or that is not searchable (such as `event.original`), is accepted and never matches. Check the fields with logtest.
 
-The complete WCS field list is at the [WCS field reference (CSV)](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.0/wcs/stateless/events/main/docs/fields.csv).
+The complete WCS field list is at the [WCS field reference (CSV)](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.1/wcs/stateless/events/main/docs/fields.csv).
 
 #### Finding the right WCS field
 
@@ -545,7 +545,7 @@ tags:
   - "{{ wazuh.agent.host.name }}"   # expands to the agent hostname in each finding
 ```
 
-A placeholder whose field is absent or null resolves to an empty string, and a value made only of such a placeholder is dropped. The `detection` block is never interpolated. See the [rules reference](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.0/docs/ref/modules/ruleset-management/rules.md#dynamic-event-field-referencing) for the full specification.
+A placeholder whose field is absent or null resolves to an empty string, and a value made only of such a placeholder is dropped. The `detection` block is never interpolated. See the [rules reference](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.1/docs/ref/modules/ruleset-management/rules.md#dynamic-event-field-referencing) for the full specification.
 
 ### Step 7: Migrate MITRE ATT&CK mappings
 
@@ -751,7 +751,7 @@ tags:
 
 #### Alerting on repeated events
 
-5.0 evaluates each event on its own: a finding has the severity of the one event it matched, and nothing escalates when the same finding repeats. Threshold and correlation rules are not supported in 5.0.0. An SSH brute force that 4.x raised to level 10 with rules 5712, 5720 and 5763 produces in 5.0 one `low` finding, `Failed authentication attempt - <user>`, per logged failure, and a triage by severity never sees the attack.
+5.0 evaluates each event on its own: a finding has the severity of the one event it matched, and nothing escalates when the same finding repeats. Threshold and correlation rules are not supported in 5.0. An SSH brute force that 4.x raised to level 10 with rules 5712, 5720 and 5763 produces in 5.0 one `low` finding, `Failed authentication attempt - <user>`, per logged failure, and a triage by severity never sees the attack.
 
 Until they are, a bucket-level monitor of the indexer's Alerting plugin does the counting over the findings indices. The monitor below runs every minute, groups the authentication failures of the last five minutes by agent and source address, and triggers for every group with 8 or more, the count of rules 5712 and 5763. Create it from the dashboard's **Dev Tools**, or rebuild it in **Alerting > Monitors** as a per-bucket monitor:
 
@@ -1200,7 +1200,7 @@ The 4.x `<match>` regex alternation (`inserted|added|started|...`) becomes a lis
 
 ## WCS field mapping reference
 
-When migrating, 4.x decoder-extracted fields must be mapped to WCS fields. Always verify the mapping with logtest — the `message.normalization.output` in the response shows the exact field paths produced by your integration's decoder. For the complete field list, see the [WCS field reference (CSV)](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.0/wcs/stateless/events/main/docs/fields.csv).
+When migrating, 4.x decoder-extracted fields must be mapped to WCS fields. Always verify the mapping with logtest — the `message.normalization.output` in the response shows the exact field paths produced by your integration's decoder. For the complete field list, see the [WCS field reference (CSV)](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.1/wcs/stateless/events/main/docs/fields.csv).
 
 Common mappings:
 
@@ -1244,7 +1244,7 @@ Common mappings:
 - [Sigma Rule Specification](https://sigmahq.io/docs/basics/rules.html)
 - [Sigma Conditions](https://sigmahq.io/docs/basics/conditions.html)
 - [Sigma Modifiers](https://sigmahq.io/docs/basics/modifiers.html)
-- [Wazuh Common Schema (WCS) Documentation](https://github.com/wazuh/wazuh-indexer-plugins/tree/5.0.0/wcs/stateless/events/main/docs/README.md)
-- [WCS Field Reference (CSV)](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.0/wcs/stateless/events/main/docs/fields.csv)
-- [Wazuh 5.x Rules Reference](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.0/docs/ref/modules/ruleset-management/rules.md)
-- [Content Manager Rule Testing Guide](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.0/docs/ref/modules/content-manager/rule-testing.md)
+- [Wazuh Common Schema (WCS) Documentation](https://github.com/wazuh/wazuh-indexer-plugins/tree/5.0.1/wcs/stateless/events/main/docs/README.md)
+- [WCS Field Reference (CSV)](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.1/wcs/stateless/events/main/docs/fields.csv)
+- [Wazuh 5.x Rules Reference](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.1/docs/ref/modules/ruleset-management/rules.md)
+- [Content Manager Rule Testing Guide](https://github.com/wazuh/wazuh-indexer-plugins/blob/5.0.1/docs/ref/modules/content-manager/rule-testing.md)

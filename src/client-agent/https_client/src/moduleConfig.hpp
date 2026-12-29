@@ -72,9 +72,12 @@ struct ModuleConfig
         uint32_t rejectedRetryIntervalS {60};
 
         /// Safety bound for a remote_upgrade WPK download: stops a
-        /// hostile or faulty manager exhausting disk. WPKs are tens of MB,
-        /// much larger than merged.mg, hence the bigger default than config's.
+        /// hostile or faulty manager exhausting disk. WPKs are tens of MB.
         uint64_t wpkMaxDownloadBytes {200ULL * 1024 * 1024};
+
+        /// Same bound for the shared configuration: merged.mg carries every file of the
+        /// agent's groups.
+        uint64_t configMaxDownloadBytes {1024ULL * 1024 * 1024};
 
         std::string version;
         std::string configChecksum;
@@ -111,6 +114,20 @@ struct ModuleConfig
 
         /// Consecutive undeliverable /control steps before producers pause.
         uint32_t producerPauseThreshold {2};
+
+        /// Longest a /control task waits to be dispatched, and longest a new shared
+        /// configuration waits for pending or running tasks (see hc_config_t).
+        uint32_t configDeferMaxS {300};
+
+        /// Whether applying a new shared configuration restarts this process (Windows: the
+        /// whole service restarts) rather than only the agent's other daemons. Tasks still
+        /// queued when that apply can no longer wait would be lost with the process, so they
+        /// are reported as failed first. Platform-defined, not configurable.
+#ifdef WIN32
+        bool configApplyRestartsProcess {true};
+#else
+        bool configApplyRestartsProcess {false};
+#endif
 
         std::string spoolDir;
 

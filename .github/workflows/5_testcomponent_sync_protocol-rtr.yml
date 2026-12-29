@@ -63,6 +63,8 @@ on:
       - "src/shared_modules/utils/globHelper.h"
       - "src/shared/include/defs.h"
       - "src/shared/include/logging_helper.h"
+      # the manager's "feed not ready" error text, which agent_sync_protocol.cpp matches a 503 against
+      - "src/shared_modules/common/vdFeedNotReady.hpp"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}

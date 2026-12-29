@@ -88,7 +88,7 @@ metadata:
   author: <ORGANIZATION/AUTHOR OF DECODER>
   date: <YYYY-MM-DD>
   references:
-    - https://github.com/wazuh/wazuh/tree/5.0.0/docs/ref/modules/engine/
+    - https://github.com/wazuh/wazuh/tree/5.0.1/docs/ref/modules/engine/
   compatibility:
     - Wazuh 5.0
   supports:
@@ -158,6 +158,8 @@ normalize:
       - event.outcome: failure
       - event.category: array_append(authentication)
 ```
+
+The two do not capture the user the same way: `(\S+)` takes a single word, while `<user.name>` takes everything up to the next literal, ` from`. For `Failed password for invalid user bob from …` the 4.x decoder does not match, and this YAML matches and sets `user.name` to `invalid user bob`. To get `bob`, add the optional literal `(?invalid user )` before `<user.name>`, as the reference example in section 5 does.
 
 ## 7. Load and test the migrated decoder
 

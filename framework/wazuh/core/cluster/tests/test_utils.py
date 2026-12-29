@@ -542,7 +542,7 @@ def test_manager_restart_reload_systemd_request(service_control, request_dir, ca
 
 
 def test_manager_restart_systemd_request_not_watched(request_dir):
-    """A request whose path unit is not active (the manager started without systemd) is a 1903 internal error."""
+    """A request whose path unit is not active (stopped or never started) is a 1903 internal error."""
     with patch('wazuh.core.cluster.utils._no_new_privs', return_value=True), \
             patch('wazuh.core.cluster.utils._request_watched', return_value=False), \
             patch('wazuh.core.cluster.utils.os.posix_spawn') as spawn, \

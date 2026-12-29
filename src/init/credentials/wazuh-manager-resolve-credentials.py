@@ -527,12 +527,14 @@ def remove_entry(parent: Dir, name: str) -> bool:
 
 
 class EnvSyntaxError(Exception):
-    """A line of a .env file that is not `NAME=value`. Carries the path and line number, never the line."""
+    """A line of a .env file that is not `NAME=value`, or that sets a name an earlier line set. Carries the path,
+    the line number and the reason (which may hold the name), never the line."""
 
-    def __init__(self, path: str, line: int):
+    def __init__(self, path: str, line: int, reason: str = "not a NAME=value line"):
         super().__init__(f"{path}:{line}")
         self.path = path
         self.line = line
+        self.reason = reason
 
 
 _ENV_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
@@ -541,7 +543,7 @@ _ENV_LINE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
 def parse_env(data: bytes, path: str) -> Dict[str, Tuple[str, int]]:
     """Parse `NAME=value` lines: surrounding whitespace trimmed, `#` comments and blank lines skipped, one pair of
     matching surrounding double or single quotes stripped, nothing expanded or unescaped. Any other line, an
-    unbalanced quote, or a name given twice is an error naming the file and line.
+    unbalanced quote, or a name given twice (told apart by the error's reason) is an error naming the file and line.
 
     Returns
     -------
@@ -569,7 +571,7 @@ def parse_env(data: bytes, path: str) -> Dict[str, Tuple[str, int]]:
                 raise EnvSyntaxError(path, number)
             value = value[1:-1]
         if name in values:
-            raise EnvSyntaxError(path, number)
+            raise EnvSyntaxError(path, number, f"{name} is already set in line {values[name][1]}")
         values[name] = (value, number)
     return values
 
@@ -646,7 +648,7 @@ def load_env_file(parent: Dir, name: str, report: Report) -> Optional[Dict[str, 
     try:
         return parse_env(data, parent.child(name))
     except EnvSyntaxError as exc:
-        report.problem(INVALID, f"{exc.path}:{exc.line}", "not a NAME=value line")
+        report.problem(INVALID, f"{exc.path}:{exc.line}", exc.reason)
         return None
 
 

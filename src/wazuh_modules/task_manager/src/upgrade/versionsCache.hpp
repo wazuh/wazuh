@@ -87,6 +87,8 @@ namespace task_manager::upgrade
         std::map<std::string, Entry> m_cache;
         std::map<std::string, std::shared_ptr<std::mutex>> m_urlLocks;
         std::size_t m_fetches {0};
+        /// When an unusable `versions` file may next be reported at WARNING (once a minute).
+        std::chrono::steady_clock::time_point m_nextUnusableLog {};
         std::size_t m_hits {0};
     };
 } // namespace task_manager::upgrade

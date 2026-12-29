@@ -28,6 +28,27 @@ Feature: Resource management via cmcrud resource handlers
     Then the resource request should succeed
     Then the updated decoder resource in namespace "analytics" should include "test.updated: true"
 
+  Scenario: Rename a KVDB by upserting it with a new title
+    # The title of an integration or KVDB is its name: upserting an existing id with another title renames it
+    Given there are no "kvdb" resources in namespace "analytics"
+    When I send a request to upsert a "kvdb" resource with id "4f0c2d8e-6b1a-4c7e-9f3d-2a5b8c1e7d40" titled "kv_a" in namespace "analytics"
+    Then the resource request should succeed
+    When I send a request to upsert a "kvdb" resource with id "4f0c2d8e-6b1a-4c7e-9f3d-2a5b8c1e7d40" titled "kv_b" in namespace "analytics"
+    Then the resource request should succeed
+    When I request the list of "kvdb" resources in namespace "analytics"
+    Then the resource list request should succeed
+    And the resource list should contain a resource with id "4f0c2d8e-6b1a-4c7e-9f3d-2a5b8c1e7d40" named "kv_b"
+    And the resource list should not contain a resource named "kv_a"
+    When I send a request to upsert a "kvdb" resource with id "9a7e3b51-2d4c-4e8f-b6a0-5c1d9e2f3a84" titled "kv_a" in namespace "analytics"
+    Then the resource request should succeed
+    When I send a request to upsert a "kvdb" resource with id "9a7e3b51-2d4c-4e8f-b6a0-5c1d9e2f3a84" titled "kv_b" in namespace "analytics"
+    Then the resource request should fail
+    And the resource error message should be "Failed to upsert resource of type 'kvdb' in namespace 'analytics': Resource with name 'kv_b' and type 'kvdb' already exists"
+    When I request the list of "kvdb" resources in namespace "analytics"
+    Then the resource list request should succeed
+    And the resource list should contain a resource with id "4f0c2d8e-6b1a-4c7e-9f3d-2a5b8c1e7d40" named "kv_b"
+    And the resource list should contain a resource with id "9a7e3b51-2d4c-4e8f-b6a0-5c1d9e2f3a84" named "kv_a"
+
   Scenario Outline: Create a decoder resource with an opaque id and list it unchanged
     # Resource identifiers are opaque to the Engine: the content ships UUIDv5 ids, and any other
     # non-empty string without control characters is accepted and stored byte by byte
@@ -112,6 +133,18 @@ Feature: Resource management via cmcrud resource handlers
     When I send a request to create a "decoder" resource with an id of 257 characters named "decoder/long_id/0" in namespace "analytics"
     Then the resource request should fail
     And the resource error message should be "Failed to upsert resource of type 'decoder' in namespace 'analytics': Resource UUID at '/id' is not a valid identifier: it must be non-empty, at most 256 characters long and must not contain control characters"
+
+  Scenario: Fail to rename a decoder by upserting it with its id and another name
+    # A decoder is upserted by name: another name with an existing id is a new decoder whose id is taken
+    When I send a request to create a "decoder" resource with id "c3e8a1f2-7b4d-4a6e-8d2c-1f9b5e7a3c60" named "decoder/rename_src/0" in namespace "analytics"
+    Then the resource request should succeed
+    When I send a request to create a "decoder" resource with id "c3e8a1f2-7b4d-4a6e-8d2c-1f9b5e7a3c60" named "decoder/rename_dst/0" in namespace "analytics"
+    Then the resource request should fail
+    And the resource error message should be "Failed to upsert resource of type 'decoder' in namespace 'analytics': Resource with UUID 'c3e8a1f2-7b4d-4a6e-8d2c-1f9b5e7a3c60' already exists"
+    When I request the list of "decoder" resources in namespace "analytics"
+    Then the resource list request should succeed
+    And the resource list should contain a resource with id "c3e8a1f2-7b4d-4a6e-8d2c-1f9b5e7a3c60" named "decoder/rename_src/0"
+    And the resource list should not contain a resource named "decoder/rename_dst/0"
 
   # ===================================================================
   #                       VALIDATION ERRORS (DELETE)

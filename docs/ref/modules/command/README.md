@@ -53,22 +53,10 @@ Windows example with checksum verification:
 
 ### Configuration options
 
-| Option | Required | Default | Description |
-|--------|:--------:|---------|-------------|
-| `disabled` | No | `no` | Disables this command when set to `yes`. |
-| `tag` | No | Empty | Custom tag included in the generated event. It is also used in module log messages. Omitting it logs `Option <tag> not found at module 'command'.` |
-| `command` | Yes | Not set | Command line to execute. It is not run through a shell (see [How the command runs](#how-the-command-runs)). The first token is treated as the executable for checksum verification and process metadata. |
-| `interval` | No | `2s` | Time interval between executions. Supports `s`, `m`, `h`, `d`, `w`, and `M` suffixes. |
-| `day` | No | Not set | Day of the month for scheduled execution. Cannot be combined with `wday`. |
-| `wday` | No | Not set | Day of the week for scheduled execution. Cannot be combined with `day`. |
-| `time` | No | Not set | Time of day for scheduled execution, in `HH:MM` format. |
-| `ignore_output` | No | `no` | Executes the command without sending the command output event when set to `yes`. |
-| `run_on_start` | No | `yes` | Executes the command immediately when the module starts. |
-| `timeout` | No | `0` | Maximum command execution time in seconds. A value of `0` disables the timeout. |
-| `verify_md5` | No | Not set | Expected MD5 hash of the executable. Must be 32 characters. |
-| `verify_sha1` | No | Not set | Expected SHA1 hash of the executable. Must be 40 characters. |
-| `verify_sha256` | No | Not set | Expected SHA256 hash of the executable. Must be 64 characters. |
-| `skip_verification` | No | `no` | Logs checksum verification failures as warnings and continues execution when set to `yes`. |
+Every option, with its default and allowed values, is in the [configuration reference](configuration.md):
+`command` is the only required one; `disabled`, `tag`, `interval` (default `2s`), `day`, `wday`, `time`,
+`ignore_output`, `run_on_start`, `timeout`, `verify_md5`, `verify_sha1`, `verify_sha256` and `skip_verification`
+are optional.
 
 ### Scheduling
 
@@ -87,15 +75,16 @@ On Linux and macOS, `wazuh-modulesd` runs as `root` (group `wazuh`), and so does
 split into arguments at spaces, where only double quotes group words into one argument (single quotes are passed as
 literal characters), and executed directly, without a shell: pipes, redirections and `$VARIABLES` are passed to the
 program as literal arguments. Wrap them in a script, or name the shell (`/bin/sh -c "..."`). The command starts in
-the agent's installation directory, with standard input from `/dev/null`, at the `wazuh_modules.task_nice` priority
+the agent's installation directory, with the environment of `wazuh-modulesd` and standard input from `/dev/null`, at the `wazuh_modules.task_nice` priority
 (10 by default). On Windows it is started with `CreateProcess` from the installation directory, as the account of
 the agent service. A `command` on a network path is refused on Windows, and that command instance does not run.
 
 Standard error is captured together with standard output, in `process.io.text`. A non-zero exit code is logged as
 `Command '<tag>' returned exit code <N>.`; a command killed by a signal reports `128` plus the signal number.
 When `timeout` expires, the command is stopped (on Linux and macOS its process group receives `SIGTERM`, then
-`SIGKILL` after `wazuh_modules.kill_timeout` seconds, 10 by default), `Timeout overtaken.` is logged, and the event
-reports exit code `-1`. The next scheduled run still happens.
+`SIGKILL` after `wazuh_modules.kill_timeout` seconds, 10 by default), `<tag>: Timeout overtaken. You can modify your
+command timeout at 'etc/ossec.conf'. Exiting...` is logged, and the event reports exit code `-1`. Despite the
+wording, the next scheduled run still happens.
 
 ## Centralized configuration
 
@@ -194,6 +183,9 @@ Common messages:
 | `Remote commands are disabled. Ignoring '<tag>'.` | The command came from centralized configuration, but remote commands are disabled. |
 | `Cannot check binary: '<binary>'. Cannot stat binary file.` | The executable could not be resolved for checksum verification. |
 | `SHA1 checksum verification failed for command '<command>'.` | The executable hash did not match the configured `verify_sha1` value. |
-| `Timeout overtaken.` | The command exceeded the configured `timeout`. |
+| `<tag>: Timeout overtaken. You can modify your command timeout at 'etc/ossec.conf'. Exiting...` | The command exceeded the configured `timeout`. The module keeps running. |
+| `Command '<tag>' failed.` | The command could not be run (for example, the executable does not exist). The event reports exit code `-1`. |
+| `Command '<tag>' returned exit code <N>.` | The command ran and exited with a non-zero code. |
+| `Module command:<tag> is disabled. Exiting.` | The instance has `disabled` set to `yes`. |
 | `Command '<tag>': <N> bytes of output did not fit in the event and were dropped.` | A line of the output did not fit in a message on its own and was cut, or `wazuh_command.split_output` is `0` and the output was truncated. The event says how many bytes were dropped in `process.io.total_bytes_skipped`. |
 | `Command '<tag>': the command details fill the whole message. Sending the event without output.` | The command line and its metadata leave no room for any output in a message. The event is sent with an empty `process.io.text`. |

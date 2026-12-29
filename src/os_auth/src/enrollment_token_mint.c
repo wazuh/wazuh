@@ -89,11 +89,21 @@ static void etoken_detail(char *detail, size_t detail_size, const char *fmt, ...
  * @return 0 when the text is acceptable, -1 otherwise (@p detail says which rule it broke).
  */
 static int etoken_text_check(const char *text, const char *name, size_t max, char *detail, size_t detail_size) {
+    size_t length = 0;
+    const char *c;
+
     if (text == NULL) {
         return 0;
     }
 
-    if (strlen(text) > max) {
+    /* Characters, as the API's `maxLength` counts them: a UTF-8 continuation byte (10xxxxxx) does
+     * not start one. No character takes more than 4 bytes, so a text that does is not UTF-8 and is
+     * refused before a run of stray continuation bytes can make it arbitrarily long */
+    for (c = text; *c != '\0'; c++) {
+        length += ((unsigned char) *c & 0xC0) != 0x80;
+    }
+
+    if (length > max || (size_t) (c - text) > max * 4) {
         etoken_detail(detail, detail_size, "%s is longer than the %zu characters accepted", name, max);
         return -1;
     }

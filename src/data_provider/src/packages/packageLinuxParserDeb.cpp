@@ -30,36 +30,13 @@ void getDpkgInfo(const std::string& fileName, const std::function<void(nlohmann:
 
     if (file.is_open())
     {
-        while (file.good())
+        PackageLinuxHelper::parseDpkgStatus(file, [&callback, &infoDir](nlohmann::json & packageInfo)
         {
-            std::string line;
-            std::vector<std::string> data;
-
-            do
-            {
-                std::getline(file, line);
-
-                if (line.front() == ' ') //additional info
-                {
-                    data.back() = data.back() + line + "\n";
-                }
-                else
-                {
-                    data.push_back(line + "\n");
-                }
-            }
-            while (!line.empty()); //end of package item info
-
-            auto packageInfo = PackageLinuxHelper::parseDpkg(data);
-
-            if (!packageInfo.empty())
-            {
-                packageInfo["installed"] = PackageLinuxHelper::dpkgInstallTime(infoDir,
-                                                                               packageInfo.at("name").get_ref<const std::string&>(),
-                                                                               packageInfo.at("architecture").get_ref<const std::string&>());
-                callback(packageInfo);
-            }
-        }
+            packageInfo["installed"] = PackageLinuxHelper::dpkgInstallTime(infoDir,
+                                                                           packageInfo.at("name").get_ref<const std::string&>(),
+                                                                           packageInfo.at("architecture").get_ref<const std::string&>());
+            callback(packageInfo);
+        });
     }
 }
 

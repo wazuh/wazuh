@@ -7649,9 +7649,9 @@ checks:
           - "Linux and Mac Permissions"
     condition: none
     rules:
-      - 'f:/etc/bashrc -> n:^\s*\t*umask\s+(\d+) compare >= 027'
-      - 'f:/etc/profile -> n:^\s*\t*umask\s+(\d+) compare >= 027'
-      - 'd:/etc/profile.d -> .sh -> n:^\s*\t*umask\s+(\d+) compare >= 027'
+      - 'f:/etc/bashrc -> r:^\s*umask\s+\d*(?:[0145]\d|\d[0-6])\b'
+      - 'f:/etc/profile -> r:^\s*umask\s+\d*(?:[0145]\d|\d[0-6])\b'
+      - 'd:/etc/profile.d -> r:\.sh$ -> r:^\s*umask\s+\d*(?:[0145]\d|\d[0-6])\b'
 
   # 5.4.5 Ensure default user shell timeout is 900 seconds or less (Scored)
   - id: 4167

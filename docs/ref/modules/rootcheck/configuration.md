@@ -4,7 +4,7 @@ Complete configuration reference for the Rootcheck module.
 
 The rootcheck module performs anomaly and behavior-based detection on monitored endpoints to identify potential security threats such as hidden processes, hidden network ports, unusual file system objects, and network interfaces in promiscuous mode.
 
-**Configuration file:** `/var/ossec/etc/ossec.conf`
+**Configuration file:** `/var/ossec/etc/ossec.conf`, then the `agent.conf` the agent receives through [centralized configuration](../agent-management/centralized-configuration.md)
 
 **XML Section:** `<rootcheck>`
 
@@ -234,9 +234,13 @@ Highest PID probed by the hidden process check. Linux only.
 At startup, when `check_pids` is enabled, the limit in use is logged:
 
 ```
-wazuh-rootcheck: INFO: Hidden process check: checking PIDs up to 32768 (default, 'rootcheck.max_pid' not set).
+wazuh-rootcheck: INFO: Hidden process check: checking PIDs up to 32768 ('rootcheck.max_pid').
 wazuh-rootcheck: INFO: Hidden process check: PIDs from 32769 to 4194303 are not checked. Raise 'rootcheck.max_pid' up to 4194304 to check them.
 ```
+
+The installed `internal_options.conf` sets `rootcheck.max_pid=32768`, so this is the line of a default
+agent. When the option is in neither file, the first line ends with
+`(default, 'rootcheck.max_pid' not set).` instead.
 
 **Example:**
 ```

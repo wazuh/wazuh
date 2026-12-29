@@ -53,6 +53,19 @@ class TEndpointPostV1AgentsSync final
         throw std::invalid_argument("Missing required key.");
     }
 
+    /// The connection status of an entry that sets one. The column takes only these four values and has
+    /// no usable "absent" one, so an entry without it, or with any other text, is a malformed request and
+    /// not a failed write.
+    static std::string_view connectionStatus(const nlohmann::json& json)
+    {
+        const auto status = id<std::string_view>(json, "connection_status");
+        if (status != "pending" && status != "never_connected" && status != "active" && status != "disconnected")
+        {
+            throw std::invalid_argument("Invalid connection_status.");
+        }
+        return status;
+    }
+
 public:
     virtual ~TEndpointPostV1AgentsSync() = default; // LCOV_EXCL_LINE
     /**
@@ -98,7 +111,7 @@ public:
                     stmt.bind(9, value<std::string_view>(agent, "os_version"));
                     stmt.bind(10, value<std::string_view>(agent, "version"));
                     stmt.bind(11, value<int64_t>(agent, "last_keepalive"));
-                    stmt.bind(12, value<std::string_view>(agent, "connection_status"));
+                    stmt.bind(12, connectionStatus(agent));
                     stmt.bind(13, value<int64_t>(agent, "disconnection_time"));
                     stmt.bind(14, value<int64_t>(agent, "status_code"));
                     stmt.bind(15, idAgent);
@@ -136,7 +149,7 @@ public:
 
                 for (const auto& agent : jsonBody.at("syncreq_status"))
                 {
-                    stmt.bind(1, value<std::string_view>(agent, "connection_status"));
+                    stmt.bind(1, connectionStatus(agent));
                     stmt.bind(2, value<int64_t>(agent, "disconnection_time"));
                     stmt.bind(3, value<int64_t>(agent, "status_code"));
                     stmt.bind(4, value<std::string_view>(agent, "version"));

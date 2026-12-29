@@ -124,7 +124,7 @@ int ClientConf(const char *cfgfile)
      * the package's uninstaller (prerm/%preun) enforces it in. Without this read, a group that turned
      * protection on blocked the uninstall while getconfig and the module report still said "no". */
     if (remote_conf) {
-        ReadConfig(ATAMPERING | CAGENT_CONFIG, AGENTCONFIG, atc, NULL);
+        (void)ReadConfig(ATAMPERING | CAGENT_CONFIG, AGENTCONFIG, atc, NULL);
     }
 #endif
 
@@ -145,7 +145,8 @@ int AntiTamperingConf(const char *cfgfile)
     anti_tampering cfg = { .package_uninstallation = false };
 
     int ret = ReadConfig(ATAMPERING, cfgfile, &cfg, NULL);
-    ReadConfig(ATAMPERING | CAGENT_CONFIG, AGENTCONFIG, &cfg, NULL);
+    // The shared agent.conf is optional, so its read result is not checked
+    (void)ReadConfig(ATAMPERING | CAGENT_CONFIG, AGENTCONFIG, &cfg, NULL);
     atc->package_uninstallation = cfg.package_uninstallation;
     return ret < 0 ? OS_INVALID : 0;
 }

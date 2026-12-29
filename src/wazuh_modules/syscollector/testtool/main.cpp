@@ -63,6 +63,8 @@ int main(int argc, const char* argv[])
             static const std::map<modules_log_level_t, std::string> s_logStringMap
             {
                 {LOG_ERROR, "ERROR"},
+                {LOG_ERROR_EXIT, "CRITICAL"},
+                {LOG_WARNING, "WARNING"},
                 {LOG_INFO, "INFO"},
                 {LOG_DEBUG, "DEBUG"},
                 {LOG_DEBUG_VERBOSE, "DEBUG2"}

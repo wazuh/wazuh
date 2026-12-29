@@ -2974,6 +2974,39 @@ TEST_F(KVDBComponentTest, IsEmptyTracksContent)
     EXPECT_THROW(manager.isEmpty("orphan"), std::runtime_error);
 }
 
+// isEmpty() seeks the first key of a store read from SST files without leaving its data block in the cache.
+TEST_F(KVDBComponentTest, IsEmptyDoesNotFillBlockCache)
+{
+    std::shared_ptr<json::Json> persistedState;
+    auto mockStore = makeRecordingStore(persistedState);
+
+    const std::string name {"ioc_a"};
+    {
+        ioc::kvdb::KVDBManager manager(testDir, mockStore, kTestBlockCacheBytes);
+        ASSERT_NO_THROW(manager.add(name));
+        for (int i = 0; i < 100; ++i)
+        {
+            ASSERT_NO_THROW(manager.put(name, fmt::format("k{}", i), blockCacheTestValue(name, i)));
+        }
+        // Destroying the manager flushes the store, so the reopened one reads from SST files
+    }
+    ASSERT_NE(persistedState, nullptr);
+
+    EXPECT_CALL(*mockStore, existsDoc(::testing::_)).WillOnce(::testing::Return(true));
+    EXPECT_CALL(*mockStore, readDoc(::testing::_)).WillOnce(::testing::Return(*persistedState));
+
+    ioc::kvdb::KVDBManager manager(testDir, mockStore, kTestBlockCacheBytes);
+    const auto cache = manager.blockCache();
+    ASSERT_NE(cache, nullptr);
+
+    EXPECT_FALSE(manager.isEmpty(name));
+    EXPECT_EQ(dataBlocksIn(cache), 0U);
+
+    // The same first key read through get() does fill the cache: the count above can see a cached block
+    ASSERT_TRUE(manager.get(name, "k0").has_value());
+    EXPECT_GT(dataBlocksIn(cache), 0U);
+}
+
 TEST_F(KVDBComponentTest, IsEmptyThrowsWhenTheReadFails)
 {
     const auto path = (testDir / "failing").string();

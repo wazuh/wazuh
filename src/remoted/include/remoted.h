@@ -52,7 +52,8 @@
 #define REMOTED_TLS_FILES_MISSING_CA_CERTIFICATE "Cannot start the HTTPS agent listener: the CA certificate '%s' " \
     "that remoted publishes on /cacerts for agent enrollment is missing or unreadable by the service user." \
     REMOTED_TLS_FILES_CA_CERTIFICATE_HINT
-/* remoted -t: a TLS file that exists but does not load (a private key given as the CA, a text file). */
+/* remoted -t and the start preflight: a TLS file that exists but does not load (a private key given as the
+ * CA, a text file, a key that does not belong to the certificate). */
 #define REMOTED_TLS_FILES_INVALID "Cannot start the HTTPS agent listener: %s."
 
 /* Pending data structure */

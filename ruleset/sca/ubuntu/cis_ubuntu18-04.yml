@@ -1513,8 +1513,8 @@ checks:
           - "Modify Authentication Process"
     condition: all
     rules:
-      - 'f:/usr/sbin/grub-mkconfig -> r:if \[ "x${grub_cfg}" != "x" \]; then'
-      - "f:/usr/sbin/grub-mkconfig -> r:chmod 400 ${grub_cfg}\\.new && r:true"
+      - 'f:/usr/sbin/grub-mkconfig -> r:if \[ "x\$\{grub_cfg\}" != "x" \]; then'
+      - "f:/usr/sbin/grub-mkconfig -> r:chmod 400 \\$\\{grub_cfg\\}\\.new && r:true"
 
   # 1.4.2 Ensure bootloader password is set (Automated)
   - id: 18528
@@ -6418,7 +6418,7 @@ checks:
       - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:^-a && r:always,exit|exit,always && r:-F arch=b64 && r:-S clock_settime && r:-k time-change'
       - 'd:/etc/audit/rules.d -> r:.+\.rules$ -> r:^-w && r:/etc/localtime && r:-p wa && r:-k time-change'
       - "c:auditctl -l -> r:^-a && r:always,exit|exit,always && r:-F arch=b32 && r:-S && r:adjtimex && r:settimeofday && r:stime && r:-F key=time-change"
-      - "c:auditctl -l -> r:^-a && r:always,exit|exit,always && r:-F arch=b64 && r:-S && r:adjtimex && r:settimeofday &&  r:-F key=time-change"
+      - "c:auditctl -l -> r:^-a && r:always,exit|exit,always && r:-F arch=b64 && r:-S && r:adjtimex && r:settimeofday && r:-F key=time-change"
       - "c:auditctl -l -> r:^-a && r:always,exit|exit,always && r:-F arch=b32 && r:-S clock_settime && r:-F key=time-change"
       - "c:auditctl -l -> r:^-a && r:always,exit|exit,always && r:-F arch=b64 && r:-S clock_settime && r:-F key=time-change"
       - "c:auditctl -l -> r:^-w && r:/etc/localtime && r:-p wa && r:-k time-change"

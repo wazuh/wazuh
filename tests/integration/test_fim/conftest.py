@@ -8,6 +8,7 @@ import os
 from time import sleep
 import distro
 import pytest
+import re
 import subprocess
 import sys
 
@@ -26,6 +27,17 @@ from wazuh_testing.modules.fim.utils import create_registry, delete_registry
 from wazuh_testing.tools.monitors.file_monitor import FileMonitor
 from wazuh_testing.utils import file, services
 from wazuh_testing.utils.callbacks import generate_callback
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item: pytest.Item) -> None:
+    """Keep the Wazuh log of a failed test."""
+    report = (yield).get_result()
+
+    if report.failed and report.when != "teardown":
+        logs_path = Path(item.config.rootpath, "failed_tests_logs")
+        logs_path.mkdir(exist_ok=True)
+        file.copy(WAZUH_LOG_PATH, Path(logs_path, re.sub(r"[^\w.-]+", "_", item.nodeid) + ".log"))
+
 
 @pytest.fixture()
 def file_to_monitor(test_metadata: dict) -> Any:
