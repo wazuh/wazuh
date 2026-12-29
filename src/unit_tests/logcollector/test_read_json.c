@@ -345,6 +345,36 @@ void test_labels_colliding_first_wins(void **state) {
                "{\"msg\":\"m\",\"app\":\"x\"}");
 }
 
+/* The line is parsed and printed again: these are the effects of that on what is sent, besides the labels */
+
+void test_output_is_compact(void **state) {
+    run_labels(NULL, "{ \"a\" : 1 , \"b\" : [ 1 , { \"c\" : null } ] }\n", "{\"a\":1,\"b\":[1,{\"c\":null}]}");
+}
+
+void test_output_drops_text_after_object(void **state) {
+    run_labels(NULL, "{\"a\":1} text\n", "{\"a\":1}");
+    run_labels(NULL, "{\"a\":1}{\"b\":2}\n", "{\"a\":1}");
+}
+
+void test_output_skips_bom(void **state) {
+    run_labels(NULL, "\xEF\xBB\xBF{\"a\":1}\n", "{\"a\":1}");
+}
+
+void test_output_escapes(void **state) {
+    run_labels(NULL, "{\"a\":\"caf\\u00e9 \\ud83d\\ude80 \\/\"}\n", "{\"a\":\"caf\xC3\xA9 \xF0\x9F\x9A\x80 /\"}");
+    run_labels(NULL, "{\"a\":\"x\ty\x01z\"}\n", "{\"a\":\"x\\ty\\u0001z\"}");
+}
+
+void test_output_numbers(void **state) {
+    run_labels(NULL,
+               "{\"n\":[0,-1,123456789012345,0.1,1.10,1.0,1.5e3,1e400,-0,01]}\n",
+               "{\"n\":[0,-1,123456789012345,0.1,1.1,1,1500,null,0,1]}");
+}
+
+void test_output_keeps_repeated_names(void **state) {
+    run_labels(NULL, "{\"a\":1,\"a\":2}\n", "{\"a\":1,\"a\":2}");
+}
+
 static void expect_json_start(bool hash) {
     expect_any(__wrap_w_ftell, x);
     will_return(__wrap_w_ftell, (int64_t) 0);
@@ -464,6 +494,12 @@ int main(void) {
         cmocka_unit_test_setup(test_labels_take_precedence, test_setup),
         cmocka_unit_test_setup(test_labels_dotted_member_name, test_setup),
         cmocka_unit_test_setup(test_labels_colliding_first_wins, test_setup),
+        cmocka_unit_test_setup(test_output_is_compact, test_setup),
+        cmocka_unit_test_setup(test_output_drops_text_after_object, test_setup),
+        cmocka_unit_test_setup(test_output_skips_bom, test_setup),
+        cmocka_unit_test_setup(test_output_escapes, test_setup),
+        cmocka_unit_test_setup(test_output_numbers, test_setup),
+        cmocka_unit_test_setup(test_output_keeps_repeated_names, test_setup),
         cmocka_unit_test_setup(test_slot_refused_before_first_line, test_setup),
         cmocka_unit_test_setup(test_slot_refused_after_two_lines, test_setup),
         cmocka_unit_test_setup(test_slot_kept_after_invalid_json_line, test_setup),
