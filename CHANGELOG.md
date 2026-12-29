@@ -50,6 +50,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#43098](https://github.com/wazuh/wazuh/issues/43098) | Reduced the agent `.deb` size by shipping only the Debian, Ubuntu, generic and application SCA policies. |
 
 #### Removed
 
