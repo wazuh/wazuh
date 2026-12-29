@@ -596,7 +596,8 @@ Prevent agent package uninstallation.
 - **Allowed values:** `yes`, `no`
 - **Behavior:** When `yes`, removing the package (`apt remove`, `yum remove`, ...) is refused unless it is
   validated against the Server API with the `VALIDATION_HOST` and `VALIDATION_TOKEN` (or
-  `VALIDATION_LOGIN`) variables, from the environment or a root-owned `etc/uninstall_validation.env`.
+  `VALIDATION_LOGIN`) variables, from the environment or `etc/uninstall_validation.env`, owned by root
+  and with mode 0600. The package deletes that file once the agent is removed.
 
 ---
 

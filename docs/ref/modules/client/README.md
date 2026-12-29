@@ -347,7 +347,8 @@ the group's `agent.conf` (which wins) or in the local `ossec.conf`.
 1. Check the value the agent applies: its [configuration report](configuration.md#config_report), indexed in
    `wazuh-agent-config`, carries it as `wazuh.agent.configuration.content.agent.package_uninstallation.package_uninstallation`
 2. Validate the removal: set `VALIDATION_HOST` and `VALIDATION_TOKEN` (or `VALIDATION_LOGIN`) for the
-   package command, or in a root-owned `/var/ossec/etc/uninstall_validation.env`
+   package command, or in `/var/ossec/etc/uninstall_validation.env`, owned by root and with mode 0600.
+   The package deletes that file once the agent is removed
 3. Or turn it off: set `package_uninstallation` to `no` where it is set, and wait for the agent to apply it
 
 ---

@@ -106,6 +106,9 @@ list(APPEND client-agent_flags "-Wl,--wrap,wurl_free_response -Wl,--wrap,wurl_ht
                                 -Wl,--wrap,OS_IsValidIP -Wl,--wrap,exit -Wl,--wrap,os_read_agent_profile \
                                 ${DEBUG_OP_WRAPPERS}")
 
+list(APPEND client-agent_names "test_uninstall_auth")
+list(APPEND client-agent_flags "-Wl,--wrap,isatty -Wl,--wrap,package_uninstall_validation ${DEBUG_OP_WRAPPERS}")
+
 list(APPEND client-agent_names "test_startup_gate")
 list(APPEND client-agent_flags "-Wl,--wrap,OS_SHA256_File -Wl,--wrap,time -Wl,--wrap,w_get_monotonic_time ${DEBUG_OP_WRAPPERS}")
 

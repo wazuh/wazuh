@@ -292,7 +292,9 @@ Repeating the deletion clears it:
   the indices first: `_refresh` requires the `indices:admin/refresh` privilege, which the manager's
   least-privilege indexer role does not grant. In practice
   [`authd.purge_delay`](../authd/configuration.md#authdpurge_delay) (default 120 s) means the refresh
-  has long since happened by the time the query runs. The by-id half is not exposed to this window.
+  has long since happened by the time the query runs. The window is accepted; it only opens for a write
+  that reaches the indexer just before the purge runs, a `purge_delay` lowered by hand (0 disables the
+  delay), or a direct call to the route. The by-id half is not exposed to this window.
 
 ## On-demand vulnerability scans
 
