@@ -665,3 +665,64 @@ TEST_F(ScaPolicyLoaderTest, UpdateCheckResult_ValidCheck)
         nullLoader.UpdateCheckResult(check);
     });
 }
+
+namespace
+{
+    class SpyPolicyLoader final : public SCAPolicyLoader
+    {
+        public:
+            using SCAPolicyLoader::SCAPolicyLoader;
+
+            mutable bool syncCalled = false;
+            mutable bool lastPruneDeleted = true;
+
+            void SyncPoliciesAndReportDelta(const nlohmann::json&,
+                                            const CreateEventsFunc&,
+                                            const bool pruneDeleted = true) const override
+            {
+                syncCalled = true;
+                lastPruneDeleted = pruneDeleted;
+            }
+    };
+}
+
+TEST_F(ScaPolicyLoaderTest, LoadPoliciesPreservesResultsWhenOnePolicyFails)
+{
+    std::vector<sca::PolicyData> policies {{"good.yml", true, false}, {"broken.yml", true, false}};
+    ON_CALL(*mockFileSystem, exists(::testing::_)).WillByDefault(::testing::Return(true));
+    const SpyPolicyLoader loader(policies, mockFileSystem, mockDBSync);
+
+    auto yamlToJson = [](const std::string& path) -> nlohmann::json
+    {
+        if (path == "broken.yml")
+        {
+            throw std::runtime_error("invalid YAML");
+        }
+
+        return nlohmann::json::parse(
+            R"({"policy": {"id": "good"}, "checks": [{"id": "c1", "title": "t", "condition": "all", "rules": ["f:/etc/passwd"]}]})");
+    };
+
+    const auto loaded = loader.LoadPolicies(30, true, [](auto, auto) {}, yamlToJson);
+    EXPECT_EQ(loaded.size(), 1);
+    EXPECT_TRUE(loader.syncCalled);
+    EXPECT_FALSE(loader.lastPruneDeleted);
+}
+
+TEST_F(ScaPolicyLoaderTest, LoadPoliciesPrunesDeletedWhenAllPoliciesLoad)
+{
+    std::vector<sca::PolicyData> policies {{"good.yml", true, false}};
+    ON_CALL(*mockFileSystem, exists(::testing::_)).WillByDefault(::testing::Return(true));
+    const SpyPolicyLoader loader(policies, mockFileSystem, mockDBSync);
+
+    auto yamlToJson = [](const std::string&) -> nlohmann::json
+    {
+        return nlohmann::json::parse(
+            R"({"policy": {"id": "good"}, "checks": [{"id": "c1", "title": "t", "condition": "all", "rules": ["f:/etc/passwd"]}]})");
+    };
+
+    const auto loaded = loader.LoadPolicies(30, true, [](auto, auto) {}, yamlToJson);
+    EXPECT_EQ(loaded.size(), 1);
+    EXPECT_TRUE(loader.syncCalled);
+    EXPECT_TRUE(loader.lastPruneDeleted);
+}

@@ -42,7 +42,7 @@ class SCAPolicyLoader
                         std::shared_ptr<IDBSync> dBSync = nullptr);
 
         /// @brief Destructor for SCAPolicyLoader
-        ~SCAPolicyLoader() = default;
+        virtual ~SCAPolicyLoader() = default;
 
         /// @brief Loads SCA Policies
         /// @returns a vector of SCAPolicy objects
@@ -62,7 +62,10 @@ class SCAPolicyLoader
         /// maps:
         ///   - modifiedPoliciesMap: maps policy ID to the JSON data of the created, modified or deleted policy
         ///   - modifiedChecksMap: maps check ID to the JSON data of the created, modified or deleted check
-        void SyncPoliciesAndReportDelta(const nlohmann::json& data, const CreateEventsFunc& createEvents) const;
+        /// @param pruneDeleted Whether to delete DB rows absent from data (set to false when any enabled policy failed to load)
+        virtual void SyncPoliciesAndReportDelta(const nlohmann::json& data,
+                                                const CreateEventsFunc& createEvents,
+                                                const bool pruneDeleted = true) const;
 
     protected:
         /// @brief Normalizes the structure of a JSON object.
@@ -91,9 +94,11 @@ class SCAPolicyLoader
         /// @brief Synchronizes with the DBSync and returns a map of modified policies and checks
         /// @param data SCA policies and checks
         /// @param tableName DBSync table name
+        /// @param pruneDeleted Whether to delete DB rows absent from data
         /// @returns a map of modified policies and checks
         std::unordered_map<std::string, nlohmann::json> SyncWithDBSync(const nlohmann::json& data,
-                                                                       const std::string& tableName) const;
+                                                                       const std::string& tableName,
+                                                                       const bool pruneDeleted = true) const;
 
         std::shared_ptr<IFileSystemWrapper> m_fileSystemWrapper;
 
