@@ -105,6 +105,7 @@
     FRIEND_TEST(SyscollectorBaselineTest, NextRunRequeuesALaneWhoseFirstScanNeverLanded);                              \
     FRIEND_TEST(SyscollectorBaselineTest, TaskWithAFailedRowWriteLeavesItsTableWithoutBaseline);                       \
     FRIEND_TEST(SyscollectorBaselineTest, RearmHeldByAnIncompleteScanIsWarned);                                        \
+    FRIEND_TEST(SyscollectorImpTest, installTimeMuteEndsAfterPackagesScanWithRowError);                                \
     FRIEND_TEST(SyscollectorImpTest, SyncModule_LocalTransportUnavailableWithinToleranceLogsDeferred);                 \
     FRIEND_TEST(SyscollectorImpTest, SyncModule_LocalTransportUnavailableAtToleranceLogsDeferred);                     \
     FRIEND_TEST(SyscollectorImpTest, SyncModule_LocalTransportUnavailablePastToleranceLogsWarning);                    \
