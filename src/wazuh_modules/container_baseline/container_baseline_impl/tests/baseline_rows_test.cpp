@@ -144,11 +144,11 @@ TEST(BuildProcessJson, ProducesExpectedShapeAndStableId)
     ProcessBaselineRow row;
     row.pid          = "42";
     row.name         = "nginx";
-    row.state        = "sleeping";
+    row.state        = "S";
     row.parent_pid   = 1;
-    row.command_line = "nginx";
-    row.args         = "-g daemon off;";
-    row.args_count   = 3;
+    row.command_line = "nginx -g daemon off;";
+    row.args         = R"(["-g","daemon off;"])";
+    row.args_count   = 2;
     row.container_id = "cid2";
 
     const auto [id, json_str] = BuildProcessJson(row);
@@ -174,7 +174,7 @@ TEST(BuildPortJson, ProducesExpectedShapeAndStableId)
     row.source_port        = 8080;
     row.destination_ip     = "0.0.0.0";
     row.destination_port   = 0;
-    row.interface_state    = "listen";
+    row.interface_state    = "listening";
     row.file_inode          = 123456;
     row.process_pid         = 7;
     row.process_name        = "nginx";
@@ -187,7 +187,7 @@ TEST(BuildPortJson, ProducesExpectedShapeAndStableId)
     EXPECT_EQ(j.at("network").at("transport"), "tcp");
     EXPECT_EQ(j.at("source").at("ip"), "10.0.0.5");
     EXPECT_EQ(j.at("source").at("port"), 8080);
-    EXPECT_EQ(j.at("interface").at("state"), "listen");
+    EXPECT_EQ(j.at("interface").at("state"), "listening");
     EXPECT_EQ(j.at("file").at("inode"), "123456"); // schema: file.inode is keyword
     EXPECT_EQ(j.at("process").at("name"), "nginx");
 }
@@ -393,4 +393,22 @@ TEST(BuildGroupDbsyncRow, FillsTheHostsSignedAndHiddenFields)
     EXPECT_EQ(data.at("group_id_signed"), -2);
     EXPECT_EQ(data.at("group_is_hidden"), 0);
     EXPECT_EQ(data.at("group_users"), "a,b");
+}
+
+TEST(BuildPortDbsyncRow, MarksAPortWithoutAKnownOwner)
+{
+    PortBaselineRow row;
+    EXPECT_EQ(nlohmann::json::parse(wazuh::container_baseline::BuildPortDbsyncRow(row)).at("process_pid"), -1);
+    row.process_pid = 7;
+    EXPECT_EQ(nlohmann::json::parse(wazuh::container_baseline::BuildPortDbsyncRow(row)).at("process_pid"), 7);
+}
+
+TEST(BuildPackageDbsyncRow, KeepsTheDpkgFields)
+{
+    wazuh::container_baseline::PackageBaselineRow row;
+    row.priority  = "required";
+    row.multiarch = "foreign";
+    const nlohmann::json data = nlohmann::json::parse(wazuh::container_baseline::BuildPackageDbsyncRow(row));
+    EXPECT_EQ(data.at("priority"), "required");
+    EXPECT_EQ(data.at("multiarch"), "foreign");
 }

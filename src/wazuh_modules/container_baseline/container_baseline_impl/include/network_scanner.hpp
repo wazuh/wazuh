@@ -20,7 +20,7 @@ struct PortBaselineRow : ContainerScoped
     int64_t     source_port{0};
     std::string destination_ip;
     int64_t     destination_port{0};
-    std::string interface_state;    ///< e.g. "listen", "established".
+    std::string interface_state;    ///< TCP only, e.g. "listening", "established".
     int64_t     process_pid{0};     ///< 0 if the owning process could not be attributed.
     std::string process_name;
     uint64_t    file_inode{0};
@@ -99,7 +99,8 @@ void DropDuplicateKeys(std::vector<PortBaselineRow>& rows);
 /// Exposed for unit testing.
 bool DecodeHexAddress(const std::string& hex_addr_port, bool is_ipv6, std::string& ip_out, int64_t& port_out);
 
-/// @brief Map a /proc/net TCP `st` hex byte to a human-readable socket state.
+/// @brief Map a /proc/net TCP `st` hex byte to the state name host rows use,
+/// or empty for one it does not know.
 /// Exposed for unit testing.
 std::string TcpStateToString(const std::string& hex_state);
 

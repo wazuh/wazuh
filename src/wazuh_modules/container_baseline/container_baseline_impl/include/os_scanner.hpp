@@ -28,6 +28,7 @@ struct OsBaselineRow : ContainerScoped
     std::string build;     ///< BUILD_ID= ("rolling" on Arch Linux).
     std::string codename;  ///< VERSION_CODENAME= ("bookworm").
     std::string platform;  ///< ID= ("debian").
+    std::string architecture; ///< The kernel's ("x86_64").
     std::string kernel;    ///< Host kernel release (shared with the container).
 };
 

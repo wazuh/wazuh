@@ -32,8 +32,10 @@ on:
       - "src/shared_modules/common/**" # Supplies shared definitions and the cgroup hierarchy probe.
       - "src/shared/include/**" # Supplies shared headers to the baseline and inventory modules.
       - "src/shared_modules/file_helper/**" # Supplies linked FileIO and FilesystemWrapper libraries and test mocks.
+      - "src/data_provider/src/network/**" # Supplies the interface type names used by the baseline scanner.
       - "src/data_provider/src/osinfo/**" # Supplies the os-release parser compiled into the baseline scanner.
       - "src/data_provider/src/packages/**" # Supplies package parsing headers used by the baseline scanner.
+      - "src/data_provider/src/processes/**" # Supplies the process argument format used by the baseline scanner.
       - "src/data_provider/src/sharedDefs.h" # Supplies definitions included by the package parsers.
       - "src/shared_modules/utils/**" # Supplies timeHelper.h and related headers to the baseline scanner.
       # ...but not the trees utils/CMakeLists.txt leaves out of an agent configure (`if(NOT IS_AGENT)`),

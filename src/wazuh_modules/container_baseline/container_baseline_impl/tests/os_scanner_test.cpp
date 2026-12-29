@@ -6,6 +6,8 @@
 #include <gtest/gtest.h>
 #include <json.hpp>
 
+#include <sys/utsname.h>
+
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -149,4 +151,11 @@ TEST(ScanContainerOs, ReadsTheCodenameFromCentosRelease)
     EXPECT_EQ(row.at("os_version"), "7 (Core)");
 
     EXPECT_EQ(ContainerOsRow(release, "", std::string(60000, '1')).at("os_major"), "7");
+}
+
+TEST(ScanContainerOs, ReportsTheArchitecture)
+{
+    struct utsname kernel {};
+    ASSERT_EQ(::uname(&kernel), 0);
+    EXPECT_EQ(ContainerOsRow("NAME=x\n").at("architecture"), kernel.machine);
 }

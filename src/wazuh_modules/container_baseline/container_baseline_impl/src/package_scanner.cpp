@@ -381,6 +381,8 @@ class SqliteRpmDbWrapper final : public IBerkeleyDbWrapper
     row.install_time = JsonField(j, "installed");
     row.category     = JsonField(j, "category");
     row.source       = JsonField(j, "source");
+    row.priority     = JsonField(j, "priority");
+    row.multiarch    = JsonField(j, "multiarch");
     row.format       = std::move(format);
     return row;
 }

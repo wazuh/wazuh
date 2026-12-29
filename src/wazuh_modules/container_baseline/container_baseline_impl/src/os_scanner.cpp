@@ -59,7 +59,11 @@ std::vector<OsBaselineRow> ScanContainerOs(const std::string& rootfs, ReadProble
     row.platform = os.value("os_platform", none);
 
     struct utsname u;
-    if (uname(&u) == 0) row.kernel = u.release;
+    if (uname(&u) == 0)
+    {
+        row.kernel       = u.release;
+        row.architecture = u.machine;
+    }
 
     out.push_back(std::move(row));
     return out;

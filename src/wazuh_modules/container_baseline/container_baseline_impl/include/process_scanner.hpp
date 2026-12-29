@@ -17,13 +17,13 @@ namespace wazuh::container_baseline {
 struct ProcessBaselineRow : ContainerScoped
 {
     std::string pid;
-    std::string name;
-    std::string state;
+    std::string name;         ///< The file name of argv[0], or comm without a command line.
+    std::string state;        ///< The kernel's letter ("S").
     int64_t     parent_pid{0};
     int64_t     utime{0};
     int64_t     stime{0};
-    std::string command_line;
-    std::string args;         ///< Remaining argv, space-joined (argv[0] is command_line).
+    std::string command_line; ///< The whole argv, space-joined.
+    std::string args;         ///< The arguments after argv[0], as a JSON array.
     int64_t     args_count{0};
     std::string start;        ///< Process start time as a Unix epoch-seconds string.
 };

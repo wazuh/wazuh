@@ -168,6 +168,13 @@ runtime in use. Rows are written to the same tables as the host's own,
 distinguished by `container_id`, through one scoped DBSync transaction per
 container — so change detection and deletion are per container, not per node.
 
+Container rows use the same names and formats as the host's, but hold less:
+ports have no queue sizes, the operating system has no hostname and only the
+release of the kernel, users have no password or login data, network protocols
+are only the IPv4 default routes and do not tell whether DHCP is used, and
+packages are only those of the image's package manager, not Python or Node.js
+ones.
+
 A container's operating system is read from its own `/etc/os-release`,
 `/usr/lib/os-release` and `/etc/centos-release` files, with the same rules as on
 the host. The version is `VERSION`, or `VERSION_ID` when there is no `VERSION`,

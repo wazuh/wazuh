@@ -1,12 +1,15 @@
 #include "container_baseline_scanner.hpp"
 #include "process_scanner.hpp"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <chrono>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -51,6 +54,45 @@ class Child
         pid_t m_pid;
 };
 
+/// The row of a shell started as `name`, with `extra` as its last arguments.
+wazuh::container_baseline::ProcessBaselineRow RowOfShell(const char* name, std::vector<const char*> extra = {})
+{
+    std::vector<const char*> argv {name, "-c", "echo; read x"};
+    argv.insert(argv.end(), extra.begin(), extra.end());
+    argv.push_back(nullptr);
+
+    int input[2];
+    int output[2];
+    if (::pipe2(input, O_CLOEXEC) != 0 || ::pipe2(output, O_CLOEXEC) != 0) return {};
+    const pid_t pid = ::fork();
+    if (pid == 0)
+    {
+        ::dup2(input[0], STDIN_FILENO);
+        ::dup2(output[1], STDOUT_FILENO);
+        ::execv("/bin/sh", const_cast<char* const*>(argv.data()));
+        ::_exit(127);
+    }
+    ::close(input[0]);
+    ::close(output[1]);
+
+    // The shell writes a line once it runs, then waits for input until killed.
+    char line = 0;
+    const bool started = pid > 0 && ::read(output[0], &line, 1) == 1;
+    std::vector<wazuh::container_baseline::ProcessBaselineRow> rows;
+    if (started) rows = ScanContainerProcesses("c", {pid});
+    if (pid > 0)
+    {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, nullptr, 0);
+    }
+    ::close(input[1]);
+    ::close(output[0]);
+
+    EXPECT_TRUE(started);
+    EXPECT_EQ(rows.size(), 1u);
+    return rows.empty() ? wazuh::container_baseline::ProcessBaselineRow {} : rows.front();
+}
+
 class SettledProcessAgeTest : public ::testing::Test
 {
     protected:
@@ -91,4 +133,39 @@ TEST(ScanClassesTest, NormalizingKeepsSettledOnly)
     EXPECT_EQ(NormalizeScanClasses(SCAN_PROCESSES | SCAN_SETTLED_ONLY), SCAN_PROCESSES | SCAN_SETTLED_ONLY);
     EXPECT_EQ(NormalizeScanClasses(SCAN_SETTLED_ONLY), SCAN_ALL | SCAN_SETTLED_ONLY);
     EXPECT_EQ(NormalizeScanClasses(SCAN_PROCESSES | (1u << 20)), SCAN_ALL) << "an unknown bit still reads everything";
+}
+
+TEST(ScanContainerProcessesTest, ReportsTheCommandLineAsTheHostDoes)
+{
+    const wazuh::container_baseline::ProcessBaselineRow row = RowOfShell("/opt/a-name-over-15-characters", {"a b", "", "c"});
+    EXPECT_EQ(row.name, "a-name-over-15-characters");
+    EXPECT_EQ(row.command_line, "/opt/a-name-over-15-characters -c echo; read x a b c");
+    EXPECT_EQ(row.args, R"(["-c","echo; read x","a b","c"])");
+    EXPECT_EQ(row.args_count, 4);
+    EXPECT_EQ(row.state.size(), 1u);
+}
+
+TEST(ScanContainerProcessesTest, UsesCommWithoutAnExecutableName)
+{
+    const wazuh::container_baseline::ProcessBaselineRow row = RowOfShell("");
+    EXPECT_FALSE(row.name.empty());
+    EXPECT_EQ(row.command_line, "");
+    EXPECT_EQ(row.args, "");
+    EXPECT_EQ(row.args_count, 0);
+}
+
+TEST(ScanContainerProcessesTest, AZombieHasNoCommandLine)
+{
+    const pid_t pid = ::fork();
+    if (pid == 0) ::_exit(0);
+    ASSERT_GT(pid, 0);
+    siginfo_t info {};
+    ASSERT_EQ(::waitid(P_PID, static_cast<id_t>(pid), &info, WEXITED | WNOWAIT), 0);
+
+    const std::vector<wazuh::container_baseline::ProcessBaselineRow> rows = ScanContainerProcesses("c", {pid});
+    ::waitpid(pid, nullptr, 0);
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].state, "Z");
+    EXPECT_FALSE(rows[0].name.empty());
+    EXPECT_EQ(rows[0].command_line, "");
 }

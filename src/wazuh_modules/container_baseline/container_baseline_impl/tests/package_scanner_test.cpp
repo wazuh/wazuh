@@ -186,7 +186,7 @@ TEST_F(DetectPackageDbsTest, AnUnusableDatabaseHidesTheOlderOne)
 
 TEST_F(DetectPackageDbsTest, ReadsDpkgAndStatusD)
 {
-    const std::string block = "Package: base-files\nVersion: 12\nArchitecture: amd64\n";
+    const std::string block = "Package: base-files\nVersion: 12\nArchitecture: amd64\nPriority: required\nMulti-Arch: foreign\n";
     ReadProblems problems;
 
     Touch("/var/lib/dpkg/status.d/base-files");
@@ -200,6 +200,8 @@ TEST_F(DetectPackageDbsTest, ReadsDpkgAndStatusD)
     rows = ScanContainerPackages(root_, problems);
     ASSERT_EQ(rows.size(), 1u);
     EXPECT_EQ(rows[0].version, "12");
+    EXPECT_EQ(rows[0].priority, "required");
+    EXPECT_EQ(rows[0].multiarch, "foreign");
     EXPECT_FALSE(problems.failed);
 }
 
