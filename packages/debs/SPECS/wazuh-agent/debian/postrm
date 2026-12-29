@@ -40,6 +40,18 @@ case "$1" in
             fi
         done
 
+        # On abort-upgrade etc/ holds the files of the package dpkg rolled back to, so a copy whose file
+        # there is not that package's own is older than it: kept, the next upgrade would restore it
+        # over any change the admin makes before then.
+        if [ "$1" = "abort-upgrade" ] && [ -f "${MD5SUMS}" ]; then
+            for CONF_FILE in client.keys local_internal_options.conf ossec.conf; do
+                if [ -f ${WAZUH_TMP_DIR}/${CONF_FILE} ] && [ -f ${DIR}/etc/${CONF_FILE} ] \
+                    && [ ! -L ${DIR}/etc/${CONF_FILE} ] && ! is_shipped_file ${DIR}/etc/${CONF_FILE}; then
+                    rm -f ${WAZUH_TMP_DIR}/${CONF_FILE}
+                fi
+            done
+        fi
+
         if [ -n "${PLACEHOLDERS}" ]; then
             echo "WARNING: the agent configuration in ${DIR}/etc was not restored, and its copy is kept at ${WAZUH_TMP_DIR}. Install the package again with dpkg -i to restore it; the agent was not restarted." >&2
         elif [ -d "${WAZUH_TMP_DIR}" ]; then
