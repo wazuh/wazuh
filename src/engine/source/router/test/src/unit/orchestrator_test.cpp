@@ -616,6 +616,43 @@ public:
             .WillOnce(::testing::Return(store::mocks::storeOk()));
     }
 
+    void expectNoWorkerCallNorStoreWrite()
+    {
+        for (auto mock : m_routerMocks)
+        {
+            EXPECT_CALL(*mock, get()).Times(0);
+        }
+
+        EXPECT_CALL(*(m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+    }
+
+    /// Every worker hands out the same router mock, which is returned to set the expectations of the case.
+    std::shared_ptr<MockRouter> shareRouterMockAcrossWorkers()
+    {
+        auto routerMock = std::make_shared<MockRouter>();
+        auto irouterMock = std::static_pointer_cast<router::IRouter>(routerMock);
+
+        for (auto mock : m_routerMocks)
+        {
+            EXPECT_CALL(*mock, get()).WillRepeatedly(testing::Return(irouterMock));
+        }
+
+        return routerMock;
+    }
+
+    /// Worker action that succeeds and, on its nth call, marks the orchestrator as shutting down.
+    auto succeedAndShutdownOnCall(std::size_t nth)
+    {
+        return [this, nth, calls = std::make_shared<std::size_t>(0)]() -> base::OptError
+        {
+            if (++(*calls) == nth)
+            {
+                simulateShutdown();
+            }
+            return std::nullopt;
+        };
+    }
+
     void expectGetGetEntriesEmptyRouter()
     {
         if (m_routerMocks.empty() || m_routerMocks.front() == nullptr)
@@ -1195,6 +1232,184 @@ TEST_F(OrchestratorTest, existsEntryFound)
         .WillOnce(testing::Return(prod::EntryPost {"exists", G_NAMESPACE_ALT, 10}));
 
     EXPECT_TRUE(m_orchestrator->existsEntry("exists"));
+}
+
+/**************************************************************************
+ * Production route mutations during a shutdown
+ *************************************************************************/
+
+namespace
+{
+const std::string G_SHUTDOWN_ERROR {"Orchestrator has been shutdown"};
+} // namespace
+
+TEST_F(OrchestratorTest, postEntryRefusedAfterShutdown)
+{
+    m_orchestrator->setShutdown(true);
+    m_orchestrator->expectNoWorkerCallNorStoreWrite();
+
+    const auto error = m_orchestrator->postEntry(prod::EntryPost {"test", G_NAMESPACE_ID, 10});
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->message, G_SHUTDOWN_ERROR);
+}
+
+TEST_F(OrchestratorTest, deleteEntryRefusedAfterShutdown)
+{
+    m_orchestrator->setShutdown(true);
+    m_orchestrator->expectNoWorkerCallNorStoreWrite();
+
+    const auto error = m_orchestrator->deleteEntry("test");
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->message, G_SHUTDOWN_ERROR);
+}
+
+TEST_F(OrchestratorTest, reloadEntryRefusedAfterShutdown)
+{
+    m_orchestrator->setShutdown(true);
+    m_orchestrator->expectNoWorkerCallNorStoreWrite();
+
+    const auto error = m_orchestrator->reloadEntry("test");
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->message, G_SHUTDOWN_ERROR);
+}
+
+TEST_F(OrchestratorTest, changeEntryPriorityRefusedAfterShutdown)
+{
+    m_orchestrator->setShutdown(true);
+    m_orchestrator->expectNoWorkerCallNorStoreWrite();
+
+    const auto error = m_orchestrator->changeEntryPriority("test", 10);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->message, G_SHUTDOWN_ERROR);
+}
+
+TEST_F(OrchestratorTest, hotSwapNamespaceRefusedAfterShutdown)
+{
+    m_orchestrator->setShutdown(true);
+    m_orchestrator->expectNoWorkerCallNorStoreWrite();
+
+    const auto error = m_orchestrator->hotSwapNamespace("myEntry", G_NAMESPACE_ID);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->message, "Router is not available");
+}
+
+// The stop has emptied the worker pool: a route cannot be created over no worker and reported as created.
+TEST_F(OrchestratorTest, postEntryRefusedAfterRequestShutdown)
+{
+    auto testerMock = std::make_shared<MockTester>();
+    auto itesterMock = std::static_pointer_cast<router::ITester>(testerMock);
+
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, get()).WillOnce(testing::Return(itesterMock));
+    EXPECT_CALL(*testerMock, getEntries()).WillOnce(testing::Return(std::list<test::Entry> {}));
+    // Only the tester sessions are written, by the stop itself
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_))
+        .WillOnce(::testing::Return(store::mocks::storeOk()));
+    m_orchestrator->forEachWorkerMock([](auto mockWorker) { EXPECT_CALL(*mockWorker, stop()).Times(1); });
+    EXPECT_CALL(*m_orchestrator->m_testerWorkerMock, stop()).Times(1);
+
+    m_orchestrator->requestShutdown();
+
+    const auto error = m_orchestrator->postEntry(prod::EntryPost {"test", G_NAMESPACE_ID, 10});
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->message, G_SHUTDOWN_ERROR);
+}
+
+// The shutdown starts once the entry has been looked up, before the swap takes the exclusive lock.
+TEST_F(OrchestratorTest, hotSwapNamespaceRefusedWhenShutdownFollowsTheLookup)
+{
+    auto routerMock = m_orchestrator->shareRouterMockAcrossWorkers();
+
+    EXPECT_CALL(*routerMock, getEntry("myEntry"))
+        .WillOnce(testing::InvokeWithoutArgs(
+            [this]() -> base::RespOrError<prod::Entry>
+            {
+                m_orchestrator->simulateShutdown();
+                return prod::Entry {prod::EntryPost {"myEntry", G_NAMESPACE_ALT, 10}};
+            }));
+    EXPECT_CALL(*routerMock, hotSwapNamespace(testing::_, testing::_)).Times(0);
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+
+    const auto error = m_orchestrator->hotSwapNamespace("myEntry", G_NAMESPACE_ID);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->message, G_SHUTDOWN_ERROR);
+}
+
+// A mutation that was admitted before the shutdown started has changed every worker: it must reach the store too.
+TEST_F(OrchestratorTest, postEntryPersistsWhenShutdownStartsWhileItRuns)
+{
+    auto routerMock = m_orchestrator->shareRouterMockAcrossWorkers();
+
+    EXPECT_CALL(*routerMock, addEntry(testing::_, testing::_))
+        .Times(m_workersSize)
+        .WillRepeatedly(testing::Return(std::nullopt));
+    EXPECT_CALL(*routerMock, enableEntry(testing::_))
+        .Times(m_workersSize)
+        .WillRepeatedly(testing::InvokeWithoutArgs(m_orchestrator->succeedAndShutdownOnCall(m_workersSize)));
+    EXPECT_CALL(*routerMock, getEntries()).WillOnce(testing::Return(std::list<prod::Entry> {}));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_))
+        .WillOnce(::testing::Return(store::mocks::storeOk()));
+
+    EXPECT_FALSE(m_orchestrator->postEntry(prod::EntryPost {"test", G_NAMESPACE_ID, 10}).has_value());
+}
+
+TEST_F(OrchestratorTest, deleteEntryPersistsWhenShutdownStartsWhileItRuns)
+{
+    auto routerMock = m_orchestrator->shareRouterMockAcrossWorkers();
+
+    EXPECT_CALL(*routerMock, removeEntry(testing::_))
+        .Times(m_workersSize)
+        .WillRepeatedly(testing::InvokeWithoutArgs(m_orchestrator->succeedAndShutdownOnCall(m_workersSize)));
+    EXPECT_CALL(*routerMock, getEntries()).WillOnce(testing::Return(std::list<prod::Entry> {}));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_))
+        .WillOnce(::testing::Return(store::mocks::storeOk()));
+
+    EXPECT_FALSE(m_orchestrator->deleteEntry("test").has_value());
+}
+
+TEST_F(OrchestratorTest, changeEntryPriorityPersistsWhenShutdownStartsWhileItRuns)
+{
+    auto routerMock = m_orchestrator->shareRouterMockAcrossWorkers();
+
+    EXPECT_CALL(*routerMock, changePriority(testing::_, testing::_))
+        .Times(m_workersSize)
+        .WillRepeatedly(testing::InvokeWithoutArgs(m_orchestrator->succeedAndShutdownOnCall(m_workersSize)));
+    EXPECT_CALL(*routerMock, getEntries()).WillOnce(testing::Return(std::list<prod::Entry> {}));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_))
+        .WillOnce(::testing::Return(store::mocks::storeOk()));
+
+    EXPECT_FALSE(m_orchestrator->changeEntryPriority("test", 10).has_value());
+}
+
+TEST_F(OrchestratorTest, hotSwapNamespacePersistsWhenShutdownStartsAfterTheLastWorker)
+{
+    auto routerMock = m_orchestrator->shareRouterMockAcrossWorkers();
+
+    EXPECT_CALL(*routerMock, getEntry("myEntry"))
+        .WillOnce(testing::Return(prod::EntryPost {"myEntry", G_NAMESPACE_ALT, 10}));
+    EXPECT_CALL(*routerMock, hotSwapNamespace("myEntry", testing::_))
+        .Times(m_workersSize)
+        .WillRepeatedly(testing::InvokeWithoutArgs(m_orchestrator->succeedAndShutdownOnCall(m_workersSize)));
+    EXPECT_CALL(*routerMock, getEntries()).WillOnce(testing::Return(std::list<prod::Entry> {}));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_))
+        .WillOnce(::testing::Return(store::mocks::storeOk()));
+
+    EXPECT_FALSE(m_orchestrator->hotSwapNamespace("myEntry", G_NAMESPACE_ID).has_value());
+}
+
+// The swap stops at the first worker: the remaining ones keep the old namespace, and so does the stored table.
+TEST_F(OrchestratorTest, hotSwapNamespaceAbortedBetweenWorkersLeavesTheStoredTable)
+{
+    auto routerMock = m_orchestrator->shareRouterMockAcrossWorkers();
+
+    EXPECT_CALL(*routerMock, getEntry("myEntry"))
+        .WillOnce(testing::Return(prod::EntryPost {"myEntry", G_NAMESPACE_ALT, 10}));
+    EXPECT_CALL(*routerMock, hotSwapNamespace("myEntry", testing::_))
+        .WillOnce(testing::InvokeWithoutArgs(m_orchestrator->succeedAndShutdownOnCall(1)));
+    EXPECT_CALL(*(m_orchestrator->m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+
+    const auto error = m_orchestrator->hotSwapNamespace("myEntry", G_NAMESPACE_ID);
+    ASSERT_TRUE(error.has_value());
+    EXPECT_EQ(error->message, "Hot swap aborted: orchestrator shutting down");
 }
 
 /**************************************************************************
@@ -1863,11 +2078,13 @@ TEST_F(OrchestratorTest, dumpRouters)
     ASSERT_NO_THROW(m_orchestrator->callDumpRouters());
 }
 
-TEST_F(OrchestratorTest, dumpRoutersWhenShutdown)
+TEST_F(OrchestratorTest, dumpRoutersWithoutWorkersWritesNothing)
 {
-    m_orchestrator->setShutdown(true);
-    // Should return immediately without calling any worker
-    ASSERT_NO_THROW(m_orchestrator->callDumpRouters());
+    // No worker to read the route table from
+    auto orchestrator = std::make_shared<OrchestratorToTest>();
+    EXPECT_CALL(*(orchestrator->m_mockstore), upsertDoc(testing::_, testing::_)).Times(0);
+
+    ASSERT_NO_THROW(orchestrator->callDumpRouters());
 }
 
 /**************************************************************************

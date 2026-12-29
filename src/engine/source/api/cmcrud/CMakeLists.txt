@@ -63,6 +63,7 @@ if(ENGINE_BUILD_TEST)
       api::tester
       cmcrud::cmcrud
       cmstore::cmstore
+      kvdbstore::kvdb
       router::router
       builder::mocks
       bk::mocks

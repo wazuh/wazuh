@@ -257,10 +257,13 @@ public:
      * @param uuid UUID of the resource to update
      * @param name Name of the resource after the update
      * @param content New JSON content of the resource
+     * @return Name and type the resource had before the update. They are resolved under the lock of the update, so
+     * they are those of the resource that was updated, whatever a lookup made before the call returned.
      * @throw std::runtime_error if the resource does not exist, the new name is taken or invalid, or any error occurs
      * @warning This method does not validate that the JSON content matches the schema for the resource type
      */
-    virtual void updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content) = 0;
+    virtual std::tuple<std::string, ResourceType>
+    updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content) = 0;
 
     /**
      * @brief Delete a resource in the namespace by its name and type
@@ -275,9 +278,10 @@ public:
      * @brief Delete a resource in the namespace by its UUID
      *
      * @param uuid UUID of the resource to delete
+     * @return Name and type of the deleted resource, resolved under the lock of the delete.
      * @throw std::runtime_error if the resource does not exist or any error occurs
      */
-    virtual void deleteResourceByUUID(const std::string& uuid) = 0;
+    virtual std::tuple<std::string, ResourceType> deleteResourceByUUID(const std::string& uuid) = 0;
 
     /**************************************** Policy ****************************************/
 

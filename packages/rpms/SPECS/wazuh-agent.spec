@@ -641,25 +641,25 @@ if [ $1 = 0 ]; then
   validate_uninstall() {
     load_uninstall_validation_env
 
+    # Each value has to fit in one line, and a variable can bring line feeds at its end
+    VALIDATION_TOKEN=$(printf '%%s' "${VALIDATION_TOKEN}")
+    VALIDATION_LOGIN=$(printf '%%s' "${VALIDATION_LOGIN}")
+
     # Check if the VALIDATION_HOST variables are set
     if [ -z "$VALIDATION_HOST" ]; then
       echo "ERROR: Validation host not provided. Uninstallation cannot be continued."
       exit 1
     fi
 
-    # Validate uninstallation. Each value is passed as one argument, never split into more.
-    if [ -n "$VALIDATION_TOKEN" ] && [ -n "$VALIDATION_LOGIN" ]; then
-      set -- "--uninstall-auth-token=${VALIDATION_TOKEN}" "--uninstall-auth-login=${VALIDATION_LOGIN}"
-    elif [ -n "$VALIDATION_TOKEN" ]; then
-      set -- "--uninstall-auth-token=${VALIDATION_TOKEN}"
-    elif [ -n "$VALIDATION_LOGIN" ]; then
-      set -- "--uninstall-auth-login=${VALIDATION_LOGIN}"
-    else
+    if [ -z "$VALIDATION_TOKEN" ] && [ -z "$VALIDATION_LOGIN" ]; then
       echo "ERROR: Validation login or token not provided. Uninstallation cannot be continued."
       exit 1
     fi
 
-    if "%{_localstatedir}/bin/wazuh-agentd" "$@" "--uninstall-auth-host=${VALIDATION_HOST}" "--uninstall-ssl-verify=${VALIDATION_SSL_VERIFY}"; then
+    # Validate uninstallation. The token and the login go through a pipe, one per line, written by the
+    # shell's own printf: any local user can read the arguments of a running process.
+    if printf '%%s\n%%s\n' "${VALIDATION_TOKEN}" "${VALIDATION_LOGIN}" \
+        | "%{_localstatedir}/bin/wazuh-agentd" --uninstall-auth-stdin "--uninstall-auth-host=${VALIDATION_HOST}" "--uninstall-ssl-verify=${VALIDATION_SSL_VERIFY}"; then
       echo "INFO: Uninstallation authorized, continuing..."
     else
       echo "ERROR: Uninstallation not authorized, aborting..."
@@ -781,6 +781,8 @@ if [ $1 = 0 ] || [ $DELETE_WAZUH_USER_AND_GROUP = 1 ]; then
     # certs/ also holds .anchor-committed, which makes a reinstall refuse to start (4125).
     rm -rf %{_localstatedir}/etc/certs/
     rm -f %{_localstatedir}/etc/reenroll.secret %{_localstatedir}/etc/client.keys.rpmsave
+    # Server API credentials that authorized this removal
+    rm -f %{_localstatedir}/etc/uninstall_validation.env
   fi
 fi
 

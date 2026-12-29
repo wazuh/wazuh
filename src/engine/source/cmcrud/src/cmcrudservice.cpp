@@ -103,9 +103,11 @@ namespace cm::crud
 {
 
 CrudService::CrudService(const std::shared_ptr<cm::store::ICMStore>& store,
-                         const std::shared_ptr<builder::IValidator>& validator)
+                         const std::shared_ptr<builder::IValidator>& validator,
+                         const std::shared_ptr<kvdbstore::IKVDBManager>& kvdbManager)
     : m_store(store)
     , m_validator(validator)
+    , m_kvdbManager(kvdbManager)
 {
     if (!store)
     {
@@ -114,6 +116,10 @@ CrudService::CrudService(const std::shared_ptr<cm::store::ICMStore>& store,
     if (!validator)
     {
         throw std::invalid_argument("CrudService: validator pointer cannot be null");
+    }
+    if (!kvdbManager)
+    {
+        throw std::invalid_argument("CrudService: KVDB manager pointer cannot be null");
     }
 }
 
@@ -135,6 +141,22 @@ std::shared_ptr<builder::IValidator> CrudService::getValidator() const
         throw std::runtime_error("Validator is no longer available");
     }
     return validator;
+}
+
+template<typename Change>
+auto CrudService::changeStore(const cm::store::NamespaceId& nsId, Change&& change) const
+{
+    try
+    {
+        return change();
+    }
+    catch (...)
+    {
+        // The store writes or removes a resource file before the index of the namespace, so a call that throws may
+        // have been applied in part, and only the store knows to which resource
+        forgetLoadedKvdbs(nsId);
+        throw;
+    }
 }
 
 std::vector<cm::store::NamespaceId> CrudService::listNamespaces() const
@@ -164,7 +186,8 @@ void CrudService::deleteNamespace(const cm::store::NamespaceId& nsId)
 {
     try
     {
-        getStore()->deleteNamespace(nsId);
+        changeStore(nsId, [&]() { getStore()->deleteNamespace(nsId); });
+        forgetLoadedKvdbs(nsId);
     }
     catch (const std::exception& e)
     {
@@ -180,12 +203,13 @@ cm::store::dataType::Policy CrudService::importNamespace(const cm::store::Namesp
 {
     auto store = getStore();
 
-    auto bestEffortDelete = [store, functionName = logging::getLambdaName(__FUNCTION__, "bestEffortDelete")](
+    auto bestEffortDelete = [this, store, functionName = logging::getLambdaName(__FUNCTION__, "bestEffortDelete")](
                                 const cm::store::NamespaceId& id)
     {
         try
         {
-            store->deleteNamespace(id);
+            changeStore(id, [&]() { store->deleteNamespace(id); });
+            forgetLoadedKvdbs(id);
         }
         catch (const std::exception& ex)
         {
@@ -634,7 +658,7 @@ void CrudService::upsertResource(const cm::store::NamespaceId& nsId,
 
                 if (existsByUUIDWithType(nsReader, uuid, type))
                 {
-                    ns->updateResourceByUUID(uuid, name, integ.toJson());
+                    updateByUUID(nsId, *ns, uuid, name, integ.toJson());
                 }
                 else
                 {
@@ -653,11 +677,12 @@ void CrudService::upsertResource(const cm::store::NamespaceId& nsId,
 
                 if (existsByUUIDWithType(nsReader, uuid, type))
                 {
-                    ns->updateResourceByUUID(uuid, name, kvdbJson);
+                    updateByUUID(nsId, *ns, uuid, name, kvdbJson);
                 }
                 else
                 {
-                    ns->createResource(name, type, kvdbJson);
+                    changeStore(nsId, [&]() { ns->createResource(name, type, kvdbJson); });
+                    forgetLoadedKvdb(nsId, name);
                 }
                 break;
             }
@@ -719,7 +744,12 @@ void CrudService::deleteResourceByUUID(const cm::store::NamespaceId& nsId, const
     {
         auto ns = getNamespaceStore(nsId);
 
-        ns->deleteResourceByUUID(uuid);
+        // The store says what it deleted: a lookup made before the call can name a resource that is no longer this one
+        const auto [name, type] = changeStore(nsId, [&]() { return ns->deleteResourceByUUID(uuid); });
+        if (type == cm::store::ResourceType::KVDB)
+        {
+            forgetLoadedKvdb(nsId, name);
+        }
     }
     catch (const std::exception& e)
     {
@@ -844,6 +874,42 @@ std::shared_ptr<cm::store::ICMstoreNS> CrudService::getNamespaceStore(const cm::
         throw std::runtime_error(fmt::format("Namespace '{}' does not exist", shownInput(nsId.toStr())));
     }
     return ns;
+}
+
+void CrudService::updateByUUID(const cm::store::NamespaceId& nsId,
+                               cm::store::ICMstoreNS& ns,
+                               const std::string& uuid,
+                               const std::string& name,
+                               const json::Json& content) const
+{
+    // The store says what it updated: a lookup made before the call can name a resource that is no longer this one
+    const auto [previousName, type] = changeStore(nsId, [&]() { return ns.updateResourceByUUID(uuid, name, content); });
+    if (type != cm::store::ResourceType::KVDB)
+    {
+        return;
+    }
+
+    forgetLoadedKvdb(nsId, previousName);
+    if (previousName != name)
+    {
+        forgetLoadedKvdb(nsId, name);
+    }
+}
+
+void CrudService::forgetLoadedKvdb(const cm::store::NamespaceId& nsId, const std::string& name) const noexcept
+{
+    if (const auto kvdbManager = m_kvdbManager.lock())
+    {
+        kvdbManager->invalidate(nsId, name);
+    }
+}
+
+void CrudService::forgetLoadedKvdbs(const cm::store::NamespaceId& nsId) const noexcept
+{
+    if (const auto kvdbManager = m_kvdbManager.lock())
+    {
+        kvdbManager->invalidateNamespace(nsId);
+    }
 }
 
 } // namespace cm::crud

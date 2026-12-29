@@ -30,7 +30,7 @@ Fill in `.env` before building:
 | Variable | Value |
 |----------|-------|
 | `WAZUH_BRANCH` | Branch cloned into the base image (it must exist on GitHub) |
-| `WAZUH_VERSION` | Full Wazuh version, passed to the agent's entrypoint |
+| `WAZUH_VERSION` | Full Wazuh version, passed to the agent's entrypoint as its second argument (the entrypoint does not use it) |
 | `WAZUH_PYTHON_VERSION` | `<major>.<minor>` of the embedded Python (`framework/.python-version`), used in the bind-mount paths |
 | `WAZUH_LOCAL_PATH` | Absolute path to your local `wazuh` repository |
 

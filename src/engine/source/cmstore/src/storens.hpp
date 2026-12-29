@@ -168,11 +168,12 @@ public:
     /** @copydoc ICMStoreNS::updateResourceByName */
     void updateResourceByName(const std::string& name, ResourceType type, const json::Json& content) override;
     /** @copydoc ICMStoreNS::updateResourceByUUID */
-    void updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content) override;
+    std::tuple<std::string, ResourceType>
+    updateResourceByUUID(const std::string& uuid, const std::string& name, const json::Json& content) override;
     /** @copydoc ICMStoreNS::deleteResourceByName */
     void deleteResourceByName(const std::string& name, ResourceType type) override;
     /** @copydoc ICMStoreNS::deleteResourceByUUID */
-    void deleteResourceByUUID(const std::string& uuid) override;
+    std::tuple<std::string, ResourceType> deleteResourceByUUID(const std::string& uuid) override;
 
     /**************************************** Policy ****************************************/
 

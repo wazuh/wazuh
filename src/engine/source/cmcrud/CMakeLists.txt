@@ -26,6 +26,7 @@ target_link_libraries(cmcrud_cmcrud
     PUBLIC
         cmcrud::icmcrud
         builder::ibuilder
+        kvdbstore::ikvdb
     PRIVATE
         yml
 )
@@ -58,6 +59,7 @@ target_link_libraries(cmcrud_utest
         cmcrud::mocks
         cmstore::mocks
         builder::mocks
+        kvdbstore::mocks
 )
 target_include_directories(cmcrud_utest PRIVATE ${SRC_DIR})
 gtest_discover_tests(cmcrud_utest)
@@ -74,6 +76,7 @@ target_link_libraries(cmcrud_ctest
         cmcrud::mocks
         cmstore::mocks
         builder::mocks
+        kvdbstore::mocks
 )
 gtest_discover_tests(cmcrud_ctest)
 

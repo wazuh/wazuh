@@ -226,7 +226,7 @@ or `disconnected`. Every applied row is left
 
 Success answers an **empty body** with `200`, not a JSON document.
 
-A body that is not valid JSON, an entry without `id`, a `syncreq` or `syncreq_status` entry without a
+A body that is not valid JSON or nests deeper than 256 levels, an entry without `id`, a `syncreq` or `syncreq_status` entry without a
 valid `connection_status`, or a field of the wrong type is answered
 `400 Malformed request body` (`text/plain`). A body that is valid JSON but not an object (`[]`, `"x"`, `5`), like an object
 without any of the three groups, is accepted as empty: nothing is written and the answer is `200`. Numbers are converted rather than checked: in a numeric field

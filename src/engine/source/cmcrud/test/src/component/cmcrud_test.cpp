@@ -6,6 +6,7 @@
 #include <base/json.hpp>
 #include <builder/mockValidator.hpp>
 #include <cmstore/mockcmstore.hpp>
+#include <kvdbstore/mockKvdbManager.hpp>
 
 #include <cmcrud/cmcrudservice.hpp>
 
@@ -115,19 +116,21 @@ json::Json makeJsonPayload(const char* raw)
 }
 
 // ---------------------------------------------------------------------
-// Helper: build a CrudService + MockValidator + Mock store
+// Helper: build a CrudService + MockValidator + Mock store + Mock KVDB manager
 // ---------------------------------------------------------------------
 
 struct CmCrudStack
 {
     std::shared_ptr<NiceMock<MockValidator>> validator;
     std::shared_ptr<NiceMock<MockICMstore>> store;
+    std::shared_ptr<NiceMock<kvdbstore::mocks::MockIKVDBManager>> kvdbManager;
     CrudService service;
 
     CmCrudStack()
         : validator(std::make_shared<NiceMock<MockValidator>>())
         , store(std::make_shared<NiceMock<MockICMstore>>())
-        , service(store, validator)
+        , kvdbManager(std::make_shared<NiceMock<kvdbstore::mocks::MockIKVDBManager>>())
+        , service(store, validator, kvdbManager)
     {
     }
 };

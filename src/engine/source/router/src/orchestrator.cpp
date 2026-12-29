@@ -127,7 +127,9 @@ void Orchestrator::dumpTestersInternal() const
 
 void Orchestrator::dumpRoutersInternal() const
 {
-    if (m_isShutdown.load(std::memory_order_acquire) || m_routerWorkers.empty())
+    // Not skipped while shutting down: a mutation that has changed the workers must reach the store, and the workers
+    // and the store outlive the lock the caller holds.
+    if (m_routerWorkers.empty())
     {
         return;
     }
@@ -540,6 +542,13 @@ base::OptError Orchestrator::postEntry(const prod::EntryPost& entry)
     }
 
     std::unique_lock lock {m_syncMutex};
+    // Checked under the lock: a mutation admitted here keeps its workers and the store until it has persisted, and
+    // one that arrives later must not report a change that no worker or store received.
+    if (m_isShutdown.load(std::memory_order_acquire))
+    {
+        return base::Error {"Orchestrator has been shutdown"};
+    }
+
     auto error = forEachRouterWorker([&entry](const auto& worker)
                                      { return worker->get()->addEntry(entry, /*ignoreFail=*/false); });
 
@@ -585,6 +594,12 @@ base::OptError Orchestrator::hotSwapNamespace(const std::string& name, const cm:
     // 2. Create new environment WITHOUT lock
     // 3. Swap atomically with unique lock (swap environment and enable it for each worker independently)
     std::unique_lock lock {m_syncMutex};
+    // The shutdown may have started, or emptied the pool, since the entry was looked up
+    if (m_isShutdown.load(std::memory_order_acquire))
+    {
+        return base::Error {"Orchestrator has been shutdown"};
+    }
+
     auto error = forEachRouterWorker(
         [&](const std::shared_ptr<IWorker<IRouter>>& worker)
         {
@@ -638,6 +653,10 @@ base::OptError Orchestrator::deleteEntry(const std::string& name)
         return base::Error {"Name cannot be empty"};
     }
     std::unique_lock lock {m_syncMutex};
+    if (m_isShutdown.load(std::memory_order_acquire))
+    {
+        return base::Error {"Orchestrator has been shutdown"};
+    }
 
     auto error = forEachRouterWorker([&name](const auto& worker) { return worker->get()->removeEntry(name); });
     if (error)
@@ -677,6 +696,11 @@ base::OptError Orchestrator::reloadEntry(const std::string& name)
     }
 
     std::unique_lock lock {m_syncMutex};
+    if (m_isShutdown.load(std::memory_order_acquire))
+    {
+        return base::Error {"Orchestrator has been shutdown"};
+    }
+
     auto err = forEachRouterWorker([&name](const auto& worker) { return worker->get()->rebuildEntry(name); });
     if (err)
     {
@@ -694,6 +718,11 @@ base::OptError Orchestrator::changeEntryPriority(const std::string& name, size_t
     }
 
     std::unique_lock lock {m_syncMutex};
+    if (m_isShutdown.load(std::memory_order_acquire))
+    {
+        return base::Error {"Orchestrator has been shutdown"};
+    }
+
     auto error = forEachRouterWorker([&name, priority](const auto& worker)
                                      { return worker->get()->changePriority(name, priority); });
     if (error)

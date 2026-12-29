@@ -98,7 +98,9 @@ RetrySender::Result RetrySender::send(const HttpRequestSpec& spec, Waiter& waite
             break;
         }
 
-        if (!isRetryable(result.outcome) || attempt == maxAttempts)
+        const bool stopped = stoppedByAgent(result.response) && !base.retryStoppedReply;
+
+        if (!isRetryable(result.outcome) || stopped || attempt == maxAttempts)
         {
             break;
         }

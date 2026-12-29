@@ -61,19 +61,24 @@ target_link_libraries(cmsync_utest
 target_include_directories(cmsync_utest PRIVATE ${SRC_DIR})
 gtest_discover_tests(cmsync_utest)
 
-# add_executable(cmsync_ctest
-#     ${COMPONENT_SRC_DIR}/cmsync_test.cpp
-#     ${COMPONENT_SRC_DIR}/storecti_test.cpp
-# )
-# 
-# target_link_libraries(cmsync_ctest
-#     PRIVATE
-#     cmsync::cmsync
-#     GTest::gtest_main
-#     GTest::gmock
-#     ctistore::mocks
-# )
-# target_include_directories(cmsync_ctest PRIVATE ${SRC_DIR})
-# gtest_discover_tests(cmsync_ctest)
+# Component test: the real orchestrator and the real CMSync over one store
+add_executable(cmsync_ctest
+    ${COMPONENT_SRC_DIR}/cmsync_test.cpp
+)
+target_link_libraries(cmsync_ctest
+    PRIVATE
+    GTest::gmock_main
+    base
+    cmsync::cmsync
+    router::router
+    builder::mocks
+    bk::mocks
+    fastqueue::mocks
+    fastmetrics::mocks
+    rawevtindexer::mocks
+    wIndexerConnector::mocks
+    cmcrud::mocks
+)
+gtest_discover_tests(cmsync_ctest)
 
 endif(ENGINE_BUILD_TEST)
