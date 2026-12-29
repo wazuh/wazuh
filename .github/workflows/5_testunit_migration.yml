@@ -8,6 +8,8 @@ on:
       # The tool and its suite. Both are standard-library only: the suite loads the tool by path
       # (spec_from_file_location in test_wazuh_migrate_identity.py) and the tool imports nothing outside the stdlib.
       - 'tools/migration/*.py'
+      # The suite compares the guide names the tool prints with the migration guide index.
+      - 'docs/guide/migration/README.md'
   workflow_dispatch:
 
 concurrency:
