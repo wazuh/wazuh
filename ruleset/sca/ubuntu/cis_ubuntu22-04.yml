@@ -1477,7 +1477,7 @@ checks:
       - soc_2: ["CC6.3", "CC6.6"]
     condition: all
     rules:
-      - 'not c:ss -lntu -> r:\.*:25\s && r:127.0.0.1:25\s+|::1]:25\s+'
+      - 'not c:ss -lntu -> r::25\s && !r:\s127.\d+.\d+.\d+:25\s|\s[::ffff:127.\d+.\d+.\d+]:25\s|\s[::1]:25\s|\s::1:25\s'
 
     # 2.1.22 Ensure only approved services are listening on a network interface. (Manual)- Not Implemented
 
