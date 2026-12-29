@@ -191,8 +191,10 @@ def test_wazuh_integration_get_client_authentication(access_key, secret_key, pro
 
 @pytest.mark.parametrize('external_id', [utils.TEST_EXTERNAL_ID, None])
 @pytest.mark.parametrize('iam_role_arn', [utils.TEST_IAM_ROLE_ARN, None])
-@pytest.mark.parametrize('service_name', ["cloudTrail", "cloudwatchlogs"])
-def test_wazuh_integration_get_client(iam_role_arn, service_name, external_id):
+@pytest.mark.parametrize('service_name, client_name', [
+    ('cloudTrail', 'cloudTrail'), ('cloudwatchlogs', 'logs'), ('inspector', 'inspector2')
+])
+def test_wazuh_integration_get_client(iam_role_arn, service_name, client_name, external_id):
     """Test `get_client` function creates a valid client object both when an IAM Role is provided and when it's not.
 
     Parameters
@@ -201,6 +203,8 @@ def test_wazuh_integration_get_client(iam_role_arn, service_name, external_id):
         IAM Role.
     service_name : str
         Name of the service.
+    client_name : str
+        Expected boto3 service name.
     external_id : str
         External ID primarily used for Security Lake.
     """
@@ -210,7 +214,6 @@ def test_wazuh_integration_get_client(iam_role_arn, service_name, external_id):
                                                     service_name=service_name, iam_role_arn=iam_role_arn,
                                                     iam_role_duration=utils.TEST_IAM_ROLE_DURATION,
                                                     external_id=external_id)
-    service_name = "logs" if service_name == "cloudwatchlogs" else service_name
     conn_kwargs = {'region_name': None}
     assume_role_kwargs = {'RoleArn': iam_role_arn, 'RoleSessionName': 'WazuhLogParsing',
                           'DurationSeconds': utils.TEST_IAM_ROLE_DURATION}
@@ -238,14 +241,14 @@ def test_wazuh_integration_get_client(iam_role_arn, service_name, external_id):
             mock_boto_session.client.assert_called_with(service_name='sts', endpoint_url=utils.TEST_SERVICE_ENDPOINT,
                                                         **instance.connection_config)
             mock_sts_client.assume_role.assert_called_once_with(**assume_role_kwargs)
-            mock_sts_session.client.assert_called_with(service_name=service_name,
+            mock_sts_session.client.assert_called_with(service_name=client_name,
                                                        endpoint_url=utils.TEST_SERVICE_ENDPOINT,
                                                        **instance.connection_config)
             mock_sts_session.client.return_value.meta.events.register.assert_called_once_with(
                 'needs-retry', role_credentials.retry_on_expired_token)
         else:
             mock_session.assert_called_with(**conn_kwargs)
-            mock_boto_session.client.assert_called_with(service_name=service_name,
+            mock_boto_session.client.assert_called_with(service_name=client_name,
                                                         endpoint_url=utils.TEST_SERVICE_ENDPOINT,
                                                         **instance.connection_config)
 

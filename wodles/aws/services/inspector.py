@@ -59,15 +59,6 @@ class AWSInspector(aws_service.AWSService):
                                         discard_regex=discard_regex, sts_endpoint=sts_endpoint,
                                         service_endpoint=service_endpoint, iam_role_duration=iam_role_duration)
 
-        self.access_key = access_key
-        self.secret_key = secret_key
-        self.profile = profile
-        self.iam_role_arn = iam_role_arn
-        self.sts_endpoint = sts_endpoint
-        self.service_endpoint = service_endpoint
-        self.iam_role_duration = iam_role_duration
-        self.region = region
-
         # max DB records for region
         self.retain_db_records = 5
         self.sent_events = 0
@@ -143,18 +134,6 @@ class AWSInspector(aws_service.AWSService):
         date_current : datetime
             End date for retrieving findings.
         """
-        client = self.get_client(
-            access_key=self.access_key,
-            secret_key=self.secret_key,
-            profile=self.profile,
-            iam_role_arn=self.iam_role_arn,
-            service_name='inspector2',
-            region=self.region,
-            sts_endpoint=self.sts_endpoint,
-            service_endpoint=self.service_endpoint,
-            iam_role_duration=self.iam_role_duration
-        )
-
         def process_page(resp):
             """
             Process a single page of Inspector v2 findings.
@@ -177,7 +156,7 @@ class AWSInspector(aws_service.AWSService):
                 self.sent_events += 1
                 self.sent_events_v2 += 1
 
-        response = client.list_findings(
+        response = self.client.list_findings(
             maxResults=100,
             filterCriteria={
                 'updatedAt': [{
@@ -189,7 +168,7 @@ class AWSInspector(aws_service.AWSService):
         process_page(response)
 
         while 'nextToken' in response:
-            response = client.list_findings(
+            response = self.client.list_findings(
                 maxResults=100,
                 nextToken=response['nextToken'],
                 filterCriteria={
