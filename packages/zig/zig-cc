@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# zig cc as a drop-in GCC for ZIG_TARGET. build.sh links it as gcc and g++.
+set -e
+[[ $0 == *++ ]] && lang=c++ || lang=cc
+
+args=() sources=() others=() compile= output=
+for arg in "$@"; do
+    case "${arg}" in
+        -Wl,--exclude-libs,*) continue ;; # Unknown to its linker, and only meaningful for a shared libwazuhext
+        -c) compile=yes ;;
+        -o*) output=yes ;;
+    esac
+    args+=("${arg}")
+    [[ ${arg} == *.c ]] && sources+=("${arg}") || others+=("${arg}")
+done
+
+# With several sources, -c and no -o, Zig writes a single object
+if [[ -n ${compile} && -z ${output} && ${#sources[@]} -gt 1 ]]; then
+    for source in "${sources[@]}"; do
+        zig "${lang}" -target "${ZIG_TARGET}" -fno-sanitize=undefined "${others[@]}" "${source}"
+    done
+    exit
+fi
+exec zig "${lang}" -target "${ZIG_TARGET}" -fno-sanitize=undefined "${args[@]}"
