@@ -497,7 +497,7 @@ components:
             detail: "The group does not exist"
             remediation: "Please, use `GET /groups` to find all available groups:
             https://documentation.wazuh.com/5.0/user-manual/api/rbac/configuration.html"
-            code: 1710
+            error: 1710
             dapi_errors:
               unknown-node:
                 error: "The group does not exist"
@@ -548,7 +548,7 @@ components:
         instance:
           type: string
           format: uri
-        code:
+        error:
           type: integer
           format: int32
         remediation:
