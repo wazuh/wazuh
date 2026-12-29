@@ -140,6 +140,64 @@ def version_order_sql(column: str) -> tuple:
     return f"{bare} GLOB '[0-9]*.[0-9]*.[0-9]*'", key
 
 
+def _version_rank_sql(source: str) -> str:
+    """Return a scalar SQL expression ranking agent.version among the versions selected by source.
+
+    Equal versions share a rank so later sort fields decide ties. Missing and
+    invalid versions have no matching rank and sort together as NULL.
+    """
+    # Materialize before parsing so SQLite cannot push string operations
+    # below DISTINCT and repeat them for every matching agent.
+    # Match WazuhVersion's case-sensitive prefix and three numeric components.
+    # LTRIM removes a run of digits, leaving the next separator or suffix.
+    sql = """
+        WITH versions AS MATERIALIZED (SELECT DISTINCT version AS raw FROM ({source})),
+        prefixes AS (
+            SELECT raw, CASE WHEN raw GLOB 'Wazuh *' THEN SUBSTR(raw, 7) ELSE raw END AS label
+            FROM versions
+        ),
+        majors AS (
+            SELECT raw, CASE WHEN label GLOB 'v*' THEN SUBSTR(label, 2) ELSE label END AS major
+            FROM prefixes
+        ),
+        minors AS (
+            SELECT raw, major, SUBSTR(LTRIM(major, '0123456789'), 2) AS minor
+            FROM majors WHERE major GLOB '[0-9]*' AND LTRIM(major, '0123456789') GLOB '.*'
+        ),
+        patches AS (
+            SELECT raw, major, minor, SUBSTR(LTRIM(minor, '0123456789'), 2) AS patch
+            FROM minors WHERE minor GLOB '[0-9]*' AND LTRIM(minor, '0123456789') GLOB '.*'
+        ),
+        releases AS (
+            SELECT raw, CAST(major AS INTEGER) AS x, CAST(minor AS INTEGER) AS y,
+                   CAST(patch AS INTEGER) AS z, LTRIM(patch, '0123456789') AS tail
+            FROM patches WHERE patch GLOB '[0-9]*'
+        ),
+        tags AS MATERIALIZED (
+            SELECT raw, x, y, z, CASE WHEN tail GLOB '-*' THEN SUBSTR(tail, 2) ELSE tail END AS tag
+            FROM releases WHERE (x, y, z) != (0, 0, 0)
+        ),
+        prereleases AS (
+            SELECT raw, x, y, z,
+                   CASE WHEN tag GLOB 'alpha*' THEN 'alpha' WHEN tag GLOB 'beta*' THEN 'beta'
+                        WHEN tag GLOB 'rc*' THEN 'rc' ELSE 'stable' END AS stage, tag
+            FROM tags
+        ),
+        numbers AS MATERIALIZED (
+            SELECT raw, x, y, z, stage, SUBSTR(tag, LENGTH(stage) + 1) AS number FROM prereleases
+        ),
+        ranks AS (
+            SELECT raw, DENSE_RANK() OVER (ORDER BY x, y, z, stage,
+                CASE WHEN stage != 'stable' THEN
+                    SUBSTR(number, 1, LENGTH(number) - LENGTH(LTRIM(number, '0123456789')))
+                END
+            ) AS position FROM numbers
+        )
+        SELECT position FROM ranks WHERE raw = agent.version
+    """
+    return " ".join(sql.split()).format(source=source)
+
+
 class WazuhDBQueryAgents(WazuhDBQuery):
     """Class used to query Wazuh agents."""
 
@@ -452,6 +510,26 @@ class WazuhDBQueryAgents(WazuhDBQuery):
                 )
         else:
             WazuhDBQuery._process_filter(self, field_name, field_filter, q_filter)
+
+
+class WazuhDBQueryAgentList(WazuhDBQueryAgents):
+    """Sort GET /agents and group members before pagination, without changing aggregate queries."""
+
+    def _sort_query(self, field: str) -> str:
+        if field != "version":
+            return super()._sort_query(field)
+
+        # At this point the query includes all filters but no ORDER BY or LIMIT.
+        # Reuse those filters for selective lookups. A long RBAC list may already
+        # fill the WDB request, so avoid sending it twice. The outer query always
+        # enforces permissions, and unused ranks cannot change the relative order.
+        source = self.query.format("version")
+        source_size = self.backend.query_size_bytes(source, self.request)
+        if source_size * 2 > common.MAX_QUERY_FILTERS_RESERVED_SIZE:
+            source = "SELECT version FROM agent"
+
+        # Keep the lookup in ORDER BY so the WDB count query can skip it.
+        return f"({_version_rank_sql(source)}) {self.sort['order']}"
 
 
 class WazuhDBQueryGroup(WazuhDBQuery):

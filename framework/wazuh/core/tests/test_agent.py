@@ -7,8 +7,10 @@ import asyncio
 import inspect
 import os
 import sqlite3
+from contextlib import closing
 from copy import copy
 from datetime import datetime
+from itertools import product
 from unittest.mock import AsyncMock, MagicMock, patch, mock_open, call
 
 import pytest
@@ -387,6 +389,60 @@ def test_WazuhDBQueryAgents_group_filter_with_a_quote_is_exact(mock_socket_conn,
 
 VERSION_ROWS = [('000', 'Wazuh v5.0.0'), ('001', 'v5.0.0'), ('002', 'Wazuh v4.14.5'), ('003', 'v5.10.1'),
                 ('004', 'Wazuh v4.9.0'), ('005', None), ('006', 'N/A'), ('007', 'v5.0.0-rc2')]
+
+
+@patch('socket.socket.connect')
+def test_version_sort_is_scoped_to_agent_lists(mock_socket_conn):
+    """Queries such as outdated agents and grouped statistics keep their existing text order."""
+    sort = {'fields': ['version'], 'order': 'desc'}
+    assert WazuhDBQueryAgents(sort=sort)._sort_query('version') == 'version desc'
+    grouped = WazuhDBQueryGroupByAgents(filter_fields=['version'], offset=0, limit=None, sort=sort,
+                                        search=None, select=None, query=None, count=True, get_data=True)
+    assert grouped._sort_query('version') == 'version desc'
+
+
+@pytest.mark.parametrize('order', ['asc', 'desc'])
+@patch('socket.socket.connect')
+def test_WazuhDBQueryAgents_version_sort(mock_socket_conn, order):
+    """Missing versions sort together and pre-releases precede the corresponding release."""
+    query = WazuhDBQueryAgentList(sort={'fields': ['version', 'id'], 'order': order})
+    query.query = 'SELECT {0} FROM agent'
+    query._add_sort_to_query()
+    conn = sqlite3.connect(':memory:')
+    conn.execute('CREATE TABLE agent (id TEXT, version TEXT)')
+    conn.executemany('INSERT INTO agent VALUES (?, ?)', VERSION_ROWS + [
+        ('008', '5.0.0-beta1'), ('009', 'v5.0.0-alpha1'), ('010', 'Wazuh v5.0.0-rc1'),
+        ('011', ''), ('012', 'unknown'), ('013', 'v5.9.0')
+    ])
+    expected = ['005', '006', '011', '012', '004', '002', '009', '008', '010', '007', '000', '001', '013', '003']
+    assert [row[0] for row in conn.execute(query.query.format('id'))] == (expected if order == 'asc' else expected[::-1])
+
+
+@pytest.mark.parametrize('order', ['asc', 'desc'])
+@pytest.mark.parametrize('fields', [['version', 'id'], ['name', 'version', 'id'], ['version', 'name', 'id']])
+@patch('socket.socket.connect')
+def test_agent_list_version_sort_matches_wazuh_version(mock_socket_conn, fields, order):
+    """Compare SQL ordering with the versions displayed by the framework, including ties."""
+    prefixes = ['', 'v', 'Wazuh ', 'Wazuh v']
+    releases = ['4.2.7', '4.14.10', '5.0.0', '5.10.1']
+    suffixes = ['', '-alpha', '-alpha1', '-beta2', '-rc1', '-rc10', '-rc2', '-rc1+build', '-rc2.2', 'rc3', '-preview']
+    versions = [''.join(parts) for parts in product(prefixes, releases, suffixes)]
+    versions.extend([None, 'N/A', 'v0.0.0', 'V6.0.0', 'v4.1x.2'])
+    items = [{'id': i, 'version': version, 'name': f'node-{i % 7}'} for i, version in enumerate(versions)]
+
+    with WazuhDBQueryAgentList(sort={'fields': fields, 'order': order}) as query:
+        query._add_sort_to_query()
+        with closing(sqlite3.connect(':memory:')) as conn:
+            conn.execute('CREATE TABLE agent (id INTEGER PRIMARY KEY, version TEXT, name TEXT)')
+            conn.executemany('INSERT INTO agent VALUES (:id, :version, :name)', items)
+            actual = [row[0] for row in conn.execute(query.query.format('id'))]
+
+        query._normalize_retrieved_versions({'items': items})
+
+    for item in items:
+        item['version'] = WazuhVersion(item['version'], treat_as_empty=['N/A'])
+    expected = sorted(items, key=lambda item: tuple(item[field] for field in fields), reverse=order == 'desc')
+    assert actual == [item['id'] for item in expected]
 
 
 @pytest.mark.parametrize('q, expected', [
