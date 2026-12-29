@@ -132,9 +132,29 @@ HANDLE utf8_CreateFile(const char *utf8_path, DWORD access, DWORD share, LPSECUR
     return h;
 }
 
+/* ReplaceFileW() on NT 5.x fails with ERROR_UNABLE_TO_MOVE_REPLACEMENT when a path is relative. */
+static wchar_t *to_wide_full_path(const char *path) {
+    wchar_t *wpath = auto_to_wide(path);
+    wchar_t *full = NULL;
+    DWORD size = wpath ? GetFullPathNameW(wpath, 0, NULL, NULL) : 0;
+
+    if (size) {
+        os_calloc(size, sizeof(wchar_t), full);
+        DWORD len = GetFullPathNameW(wpath, size, full, NULL);
+        if (len == 0 || len >= size) {
+            os_free(full);
+        }
+    }
+    if (!full) {
+        return wpath;
+    }
+    os_free(wpath);
+    return full;
+}
+
 BOOL utf8_ReplaceFile(const char* old_name, const char* new_name, const char* backup_name, DWORD flags) {
-    wchar_t *wold_name = auto_to_wide(old_name);
-    wchar_t *wnew_name = auto_to_wide(new_name);
+    wchar_t *wold_name = to_wide_full_path(old_name);
+    wchar_t *wnew_name = to_wide_full_path(new_name);
     wchar_t *wbackup_name = auto_to_wide(backup_name);
     if (!wold_name || !wnew_name) {
         os_free(wold_name);

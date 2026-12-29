@@ -1098,12 +1098,18 @@ int external_socket_connect(__attribute__((unused)) char *socket_path, __attribu
 #endif
 }
 
+#ifdef WIN32
+INT WINAPI xp_inet_pton(INT, PCSTR, PVOID);
+PCSTR WINAPI xp_inet_ntop(INT, PVOID, PSTR, size_t);
+#endif
+
 int get_ipv4_numeric(const char *address, struct in_addr *addr) {
     int ret = OS_INVALID;
 
 #ifdef WIN32
     typedef INT (WINAPI * inet_pton_t)(INT, PCSTR, PVOID);
     inet_pton_t InetPton = (inet_pton_t)GetProcAddress(GetModuleHandle("ws2_32.dll"), "inet_pton");
+    if (!InetPton) InetPton = xp_inet_pton;
 
     if (NULL != InetPton) {
         if (InetPton(AF_INET, address, addr) == 1) {
@@ -1127,6 +1133,7 @@ int get_ipv6_numeric(const char *address, struct in6_addr *addr6) {
 #ifdef WIN32
     typedef INT (WINAPI * inet_pton_t)(INT, PCSTR, PVOID);
     inet_pton_t InetPton = (inet_pton_t)GetProcAddress(GetModuleHandle("ws2_32.dll"), "inet_pton");
+    if (!InetPton) InetPton = xp_inet_pton;
 
     if (NULL != InetPton) {
         if (InetPton(AF_INET6, address, addr6) == 1) {
@@ -1150,6 +1157,7 @@ int get_ipv4_string(struct in_addr addr, char *address, size_t address_size) {
 #ifdef WIN32
     typedef PCSTR (WINAPI * inet_ntop_t)(INT, PVOID, PSTR, size_t);
     inet_ntop_t InetNtop = (inet_ntop_t)GetProcAddress(GetModuleHandle("ws2_32.dll"), "inet_ntop");
+    if (!InetNtop) InetNtop = xp_inet_ntop;
 
     if (NULL != InetNtop) {
         if (InetNtop(AF_INET, &addr, address, address_size)) {
@@ -1173,6 +1181,7 @@ int get_ipv6_string(struct in6_addr addr6, char *address, size_t address_size) {
 #ifdef WIN32
     typedef PCSTR (WINAPI * inet_ntop_t)(INT, PVOID, PSTR, size_t);
     inet_ntop_t InetNtop = (inet_ntop_t)GetProcAddress(GetModuleHandle("ws2_32.dll"), "inet_ntop");
+    if (!InetNtop) InetNtop = xp_inet_ntop;
 
     if (NULL != InetNtop) {
         if (InetNtop(AF_INET6, &addr6, address, address_size)) {

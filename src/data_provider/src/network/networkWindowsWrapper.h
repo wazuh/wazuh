@@ -122,6 +122,11 @@ class NetworkWindowsInterface final : public INetworkInterfaceWrapper
                     retVal = Utils::NetworkWindowsHelper::IAddressToString(this->adapterFamily(), *(reinterpret_cast<in_addr*>(&mask)));
                 }
             }
+            else if (m_currentUnicastAddress && m_currentUnicastAddress->OnLinkPrefixLength > 0 && m_currentUnicastAddress->OnLinkPrefixLength <= 32)
+            {
+                mask = htonl(0xFFFFFFFFUL << (32 - m_currentUnicastAddress->OnLinkPrefixLength));
+                retVal = Utils::NetworkWindowsHelper::IAddressToString(this->adapterFamily(), *(reinterpret_cast<in_addr*>(&mask)));
+            }
 
             return retVal;
         }
@@ -274,6 +279,23 @@ class NetworkWindowsInterface final : public INetworkInterfaceWrapper
                         retVal.rxErrors  = ifRow->InErrors;
                         retVal.txDropped = ifRow->OutDiscards;
                         retVal.rxDropped = ifRow->InDiscards;
+                    }
+                }
+                else
+                {
+                    MIB_IFROW row {};
+                    row.dwIndex = ifRow->InterfaceIndex;
+
+                    if (NO_ERROR == GetIfEntry(&row))
+                    {
+                        retVal.txPackets = row.dwOutUcastPkts + row.dwOutNUcastPkts;
+                        retVal.rxPackets = row.dwInUcastPkts + row.dwInNUcastPkts;
+                        retVal.txBytes = row.dwOutOctets;
+                        retVal.rxBytes = row.dwInOctets;
+                        retVal.txErrors = row.dwOutErrors;
+                        retVal.rxErrors = row.dwInErrors;
+                        retVal.txDropped = row.dwOutDiscards;
+                        retVal.rxDropped = row.dwInDiscards;
                     }
                 }
             }

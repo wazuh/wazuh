@@ -381,7 +381,7 @@ void readel(os_el *el, int printit)
                 }
 
                 /* Get a more descriptive message (if available) */
-                if (strcmp(el->name, "Security") == 0) {
+                if (LOBYTE(LOWORD(GetVersion())) >= 6 && strcmp(el->name, "Security") == 0) {
                     descriptive_msg = el_vista_getMessage(id, el_sstring);
                 }
 
@@ -416,7 +416,7 @@ void readel(os_el *el, int printit)
                 }
             }
 
-            else if (strcmp(el->name, "Security") == 0) {
+            else if (LOBYTE(LOWORD(GetVersion())) >= 6 && strcmp(el->name, "Security") == 0) {
                 int uid_array_id = -1;
 
                 switch (id) {

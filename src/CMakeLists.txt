@@ -250,6 +250,22 @@ endif()
 add_subdirectory(external)
 # deps-recipe: end
 
+# NT 5.x proof of concept: these objects go first in every link, so their symbols win over the import libraries.
+# Built at configure time because they are part of the linker flags, before any target exists.
+if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
+  foreach(xp_source xp_compat xp_inet)
+    set(xp_object ${CMAKE_BINARY_DIR}/${xp_source}.o)
+    execute_process(COMMAND ${CMAKE_C_COMPILER} -O2 -fno-stack-protector -c ${SRC_FOLDER}/win32/xp_compat/${xp_source}.c
+                            -o ${xp_object}
+                    RESULT_VARIABLE xp_result)
+    if(NOT xp_result EQUAL 0)
+      message(FATAL_ERROR "Could not build ${xp_source}.c")
+    endif()
+    string(APPEND CMAKE_EXE_LINKER_FLAGS " ${xp_object}")
+    string(APPEND CMAKE_SHARED_LINKER_FLAGS " ${xp_object}")
+  endforeach()
+endif()
+
 # cpp-httplib falls back to select(), which fails for descriptors >= FD_SETSIZE. It is header-only, so every
 # translation unit that includes it must be built with the same setting. Defined after add_subdirectory(external)
 # and outside the deps-recipe blocks, as the external dependencies do not include it and no pool key changes.

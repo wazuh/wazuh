@@ -1,0 +1,98 @@
+--- a/lib/curl_threads.c
++++ b/lib/curl_threads.c
+@@ -186,6 +186,8 @@
+   return rc ? CURLE_UNRECOVERABLE_POLL : CURLE_OK;
+ }
+ 
++#elif defined(_WIN32) && !defined(USE_RESOLV_THREADED)
++/* condition variables: only the threaded resolver uses them */
+ #elif defined(_WIN32)
+ 
+ void Curl_cond_signal(CONDITION_VARIABLE *c)
+--- a/lib/url.c
++++ b/lib/url.c
+@@ -1476,6 +1476,7 @@
+   }
+ }
+ 
++#undef HAVE_IF_NAMETOINDEX
+ #ifdef USE_IPV6
+ /*
+  * If the URL was set with an IPv6 numerical address with a zone id part, set
+--- a/lib/curl_threads.h
++++ b/lib/curl_threads.h
+@@ -45,7 +45,7 @@
+ #  define curl_mutex_t           CRITICAL_SECTION
+ #  define curl_thread_t          HANDLE
+ #  define curl_thread_t_null     (HANDLE)0
+-#  define Curl_mutex_init(m)     InitializeCriticalSectionEx(m, 0, 1)
++#  define Curl_mutex_init(m)     InitializeCriticalSection(m)
+ #  define Curl_mutex_acquire(m)  EnterCriticalSection(m)
+ #  define Curl_mutex_release(m)  LeaveCriticalSection(m)
+ #  define Curl_mutex_destroy(m)  DeleteCriticalSection(m)
+--- a/lib/easy_lock.h
++++ b/lib/easy_lock.h
+@@ -29,11 +29,11 @@
+ 
+ #ifdef _WIN32
+ 
+-#define curl_simple_lock      SRWLOCK
+-#define CURL_SIMPLE_LOCK_INIT SRWLOCK_INIT
++#define curl_simple_lock      volatile LONG
++#define CURL_SIMPLE_LOCK_INIT 0
+ 
+-#define curl_simple_lock_lock(m)   AcquireSRWLockExclusive(m)
+-#define curl_simple_lock_unlock(m) ReleaseSRWLockExclusive(m)
++#define curl_simple_lock_lock(m)   while(InterlockedExchange((m), 1)) Sleep(1)
++#define curl_simple_lock_unlock(m) InterlockedExchange((m), 0)
+ 
+ #elif defined(HAVE_ATOMIC) && defined(HAVE_STDATOMIC_H)
+ #include <stdatomic.h>
+--- a/lib/rand.c
++++ b/lib/rand.c
+@@ -33,7 +33,7 @@
+ #include "rand.h"
+ #include "escape.h"
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(USE_SSL)
+ #include <bcrypt.h>
+ #ifndef STATUS_SUCCESS
+ #define STATUS_SUCCESS ((NTSTATUS)0x00000000L)
+--- a/lib/curlx/fopen.c
++++ b/lib/curlx/fopen.c
+@@ -119,6 +119,8 @@
+ #endif
+ 
+   *out = NULL;
++  return false;
++#if 0
+ 
+   /* skip paths already normalized */
+   if(!_tcsncmp(in, _T("\\\\?\\"), 4))
+@@ -248,6 +250,7 @@
+   CURLX_FREE(obuf);
+ #endif
+   return *out ? true : false;
++#endif
+ }
+ 
+ #ifndef CURL_WINDOWS_UWP
+@@ -327,7 +330,7 @@
+     target = fixed;
+   else
+     target = filename;
+-  errno = _sopen_s(&res, target, oflag, _SH_DENYNO, pmode);
++  res = _sopen(target, oflag, _SH_DENYNO, pmode);
+ #endif
+ 
+   CURLX_FREE(fixed);
+@@ -398,7 +401,7 @@
+     target = fixed;
+   else
+     target = filename;
+-  errno = freopen_s(&file, target, mode, fp);
++  file = freopen(target, mode, fp);
+ #endif
+ 
+   CURLX_FREE(fixed);

@@ -221,8 +221,8 @@ class SysInfoProcess final
             for (const auto& logicalDrive : logicalDrives)
             {
                 const auto normalizedName { logicalDrive.back() == L'\\' ? logicalDrive.substr(0, logicalDrive.length() - 1) : logicalDrive };
-                const auto spDosDevice { std::make_unique<char[]>(OS_MAXSTR) };
-                res = QueryDosDevice(normalizedName.c_str(), spDosDevice.get(), OS_MAXSTR);
+                const auto spDosDevice { std::make_unique<char[]>(OS_SIZE_32768) };
+                res = QueryDosDevice(normalizedName.c_str(), spDosDevice.get(), OS_SIZE_32768);
 
                 if (res)
                 {
@@ -234,12 +234,12 @@ class SysInfoProcess final
             // At least one logical drive couldn't be mapped, trying another use of QueryDosDevice
             if (logicalDrives.size() != ret.size())
             {
-                const auto spPhysicalDevices { std::make_unique<char[]>(OS_MAXSTR) };
+                const auto spPhysicalDevices { std::make_unique<char[]>(OS_SIZE_32768) };
 
-                if (QueryDosDevice(nullptr, spPhysicalDevices.get(), OS_MAXSTR))
+                if (QueryDosDevice(nullptr, spPhysicalDevices.get(), OS_SIZE_32768))
                 {
                     const auto tokens = Utils::splitNullTerminatedStrings(spPhysicalDevices.get());
-                    const auto spDosDevice { std::make_unique<char[]>(OS_MAXSTR) };
+                    const auto spDosDevice { std::make_unique<char[]>(OS_SIZE_32768) };
 
                     for (const auto& token : tokens)
                     {
@@ -331,7 +331,7 @@ static nlohmann::json getProcessHandleFields(const PROCESSENTRY32& processEntry)
 
     // PROCESS_QUERY_LIMITED_INFORMATION covers every call made on the handle below, and
     // Windows grants it on processes that refuse PROCESS_QUERY_INFORMATION, such as csrss.exe.
-    const auto processHandle { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pId) };
+    const auto processHandle { OpenProcess(LOBYTE(LOWORD(GetVersion())) >= 6 ? PROCESS_QUERY_LIMITED_INFORMATION : (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ), FALSE, pId) };
 
     if (processHandle)
     {

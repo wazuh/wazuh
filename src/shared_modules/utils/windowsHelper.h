@@ -101,6 +101,9 @@ constexpr auto INSTALLDATE_REGISTRY_VALUE_SIZE
 };
 
 
+extern "C" INT WINAPI xp_inet_pton(INT, PCSTR, PVOID);
+extern "C" PCSTR WINAPI xp_inet_ntop(INT, PVOID, PSTR, size_t);
+
 namespace Utils
 {
     struct IPAddressSmartDeleter
@@ -169,6 +172,7 @@ namespace Utils
         {
             ret = reinterpret_cast<inet_pton_t>(GetProcAddress(hWs232, "inet_pton"));
         }
+        if (!ret) ret = xp_inet_pton;
 
         return ret;
     }
@@ -183,6 +187,7 @@ namespace Utils
         {
             ret = reinterpret_cast<inet_ntop_t>(GetProcAddress(hWs232, "inet_ntop"));
         }
+        if (!ret) ret = xp_inet_ntop;
 
         return ret;
     }
@@ -396,11 +401,185 @@ namespace Utils
 
     class NetworkWindowsHelper final
     {
+            /*
+             * NT 5.x fills shorter adapter and unicast address structures, without gateways, prefix length and
+             * metrics, so reading those members goes past the end. Each one is copied to a full zeroed structure
+             * and the missing IPv4 data is taken from GetAdaptersInfo(). Everything lives in a single allocation:
+             * the full structures first, then the buffer the system filled.
+             */
+            static DWORD getAdapterAddressesLegacy(PIP_ADAPTER_ADDRESSES& result)
+            {
+                constexpr size_t EXTRA { 64 * 1024 };
+                ULONG length { 0 };
+                DWORD ret { GetAdaptersAddresses(AF_UNSPEC, 0, nullptr, nullptr, &length) };
+
+                if (ERROR_BUFFER_OVERFLOW != ret)
+                {
+                    return ret;
+                }
+
+                length += 4096;
+                const auto block { reinterpret_cast<unsigned char*>(win_alloc(EXTRA + length)) };
+
+                if (!block)
+                {
+                    return ERROR_NOT_ENOUGH_MEMORY;
+                }
+
+                memset(block, 0, EXTRA + length);
+                const auto source { reinterpret_cast<PIP_ADAPTER_ADDRESSES>(block + EXTRA) };
+                ret = GetAdaptersAddresses(AF_UNSPEC, 0, nullptr, source, &length);
+
+                if (NO_ERROR != ret)
+                {
+                    win_free(block);
+                    return ret;
+                }
+
+                ULONG infoLength { 0 };
+                std::vector<unsigned char> infoBuffer;
+                PIP_ADAPTER_INFO info { nullptr };
+
+                if (ERROR_BUFFER_OVERFLOW == GetAdaptersInfo(nullptr, &infoLength))
+                {
+                    infoBuffer.resize(infoLength);
+
+                    if (NO_ERROR == GetAdaptersInfo(reinterpret_cast<PIP_ADAPTER_INFO>(infoBuffer.data()), &infoLength))
+                    {
+                        info = reinterpret_cast<PIP_ADAPTER_INFO>(infoBuffer.data());
+                    }
+                }
+
+                size_t used { 0 };
+                const auto take = [&](size_t size) -> void*
+                {
+                    size = (size + 7) & ~static_cast<size_t>(7);
+
+                    if (used + size > EXTRA)
+                    {
+                        return nullptr;
+                    }
+
+                    const auto taken { block + used };
+                    used += size;
+                    return taken;
+                };
+
+                PIP_ADAPTER_ADDRESSES* nextAdapter { &result };
+                *nextAdapter = nullptr;
+
+                for (auto from { source }; from; from = from->Next)
+                {
+                    const auto adapter { static_cast<PIP_ADAPTER_ADDRESSES>(take(sizeof(IP_ADAPTER_ADDRESSES))) };
+
+                    if (!adapter)
+                    {
+                        break;
+                    }
+
+                    memcpy(adapter, from, std::min<size_t>(from->Length, sizeof(IP_ADAPTER_ADDRESSES)));
+                    adapter->Next = nullptr;
+                    adapter->Flags |= IP_ADAPTER_IPV4_ENABLED;
+                    *nextAdapter = adapter;
+                    nextAdapter = &adapter->Next;
+
+                    auto details { info };
+
+                    while (details && details->Index != adapter->IfIndex)
+                    {
+                        details = details->Next;
+                    }
+
+                    auto nextUnicast { &adapter->FirstUnicastAddress };
+                    *nextUnicast = nullptr;
+
+                    for (auto address { from->FirstUnicastAddress }; address; address = address->Next)
+                    {
+                        const auto unicast { static_cast<PIP_ADAPTER_UNICAST_ADDRESS>(take(sizeof(IP_ADAPTER_UNICAST_ADDRESS))) };
+
+                        if (!unicast)
+                        {
+                            break;
+                        }
+
+                        memcpy(unicast, address, std::min<size_t>(address->Length, sizeof(IP_ADAPTER_UNICAST_ADDRESS)));
+                        unicast->Next = nullptr;
+                        unicast->OnLinkPrefixLength = 0;
+                        *nextUnicast = unicast;
+                        nextUnicast = &unicast->Next;
+
+                        if (AF_INET != unicast->Address.lpSockaddr->sa_family)
+                        {
+                            unicast->OnLinkPrefixLength = 64;
+                            continue;
+                        }
+
+                        const auto ip { reinterpret_cast<sockaddr_in*>(unicast->Address.lpSockaddr)->sin_addr.s_addr };
+
+                        if (MIB_IF_TYPE_LOOPBACK == adapter->IfType)
+                        {
+                            unicast->OnLinkPrefixLength = 8;
+                        }
+
+                        for (auto entry { details ? &details->IpAddressList : nullptr }; entry; entry = entry->Next)
+                        {
+                            if (inet_addr(entry->IpAddress.String) == ip)
+                            {
+                                for (auto mask { ntohl(inet_addr(entry->IpMask.String)) }; mask & 0x80000000UL; mask <<= 1)
+                                {
+                                    ++unicast->OnLinkPrefixLength;
+                                }
+                            }
+                        }
+                    }
+
+                    auto nextGateway { &adapter->FirstGatewayAddress };
+
+                    for (auto entry { details ? &details->GatewayList : nullptr }; entry; entry = entry->Next)
+                    {
+                        const auto ip { inet_addr(entry->IpAddress.String) };
+
+                        if (INADDR_NONE == ip || INADDR_ANY == ip)
+                        {
+                            continue;
+                        }
+
+                        const auto gateway { static_cast<PIP_ADAPTER_GATEWAY_ADDRESS_LH>(take(sizeof(IP_ADAPTER_GATEWAY_ADDRESS_LH))) };
+                        const auto sockAddress { static_cast<sockaddr_in*>(take(sizeof(sockaddr_in))) };
+
+                        if (!gateway || !sockAddress)
+                        {
+                            break;
+                        }
+
+                        sockAddress->sin_family = AF_INET;
+                        sockAddress->sin_addr.s_addr = ip;
+                        gateway->Address.lpSockaddr = reinterpret_cast<sockaddr*>(sockAddress);
+                        gateway->Address.iSockaddrLength = sizeof(sockaddr_in);
+                        *nextGateway = gateway;
+                        nextGateway = &gateway->Next;
+                    }
+                }
+
+                if (!result)
+                {
+                    win_free(block);
+                    return ERROR_NO_DATA;
+                }
+
+                return NO_ERROR;
+            }
+
             static DWORD getAdapterAddresses(PIP_ADAPTER_ADDRESSES& ipAdapterAddresses)
             {
+                if (LOBYTE(LOWORD(GetVersion())) < 6)
+                {
+                    return getAdapterAddressesLegacy(ipAdapterAddresses);
+                }
+
                 // Set the flags to pass to GetAdaptersAddresses()
                 // When the GAA_FLAG_INCLUDE_PREFIX flag is set, IP address prefixes are returned for both IPv6 and IPv4 addresses.
-                const auto adapterAddressesFlags = GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS;
+                const ULONG adapterAddressesFlags = LOBYTE(LOWORD(GetVersion())) >= 6 ? (GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS) : 0;
 
                 ULONG bufferLen { WORKING_ADAPTERS_INFO_BUFFER_SIZE };
                 DWORD dwRetVal  { 0 };

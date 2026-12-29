@@ -81,6 +81,9 @@ long installer_run(const wchar_t *app, const wchar_t *args);
  */
 long installer_run_system(const wchar_t *exe, const wchar_t *args);
 
+/* Replaces the DACL of path with the one of the SDDL string. 0, or -1 with the last error set. */
+int installer_set_dacl(const wchar_t *path, const wchar_t *sddl);
+
 /**
  * @brief Decode an enrollment token with "wazuh-agent.exe --show-token", passing it on stdin.
  * @param home Install folder, with a trailing backslash.

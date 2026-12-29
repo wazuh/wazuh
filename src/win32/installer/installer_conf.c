@@ -19,6 +19,8 @@
 #endif
 
 #include <windows.h>
+#include <aclapi.h>
+#include <sddl.h>
 #include <tlhelp32.h>
 #include <pcre2.h>
 #include <stdarg.h>
@@ -740,11 +742,45 @@ long installer_run_system(const wchar_t *exe, const wchar_t *args)
     return rc;
 }
 
+int installer_set_dacl(const wchar_t *path, const wchar_t *sddl)
+{
+    PSECURITY_DESCRIPTOR sd = NULL;
+    SECURITY_DESCRIPTOR_CONTROL control;
+    SECURITY_INFORMATION info = DACL_SECURITY_INFORMATION;
+    PACL dacl = NULL;
+    BOOL present = FALSE;
+    BOOL defaulted;
+    DWORD revision;
+    DWORD rc;
+
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL)) {
+        return -1;
+    }
+    /* A NULL DACL would grant everyone full access. */
+    if (!GetSecurityDescriptorControl(sd, &control, &revision) ||
+        !GetSecurityDescriptorDacl(sd, &present, &dacl, &defaulted) || !present || !dacl) {
+        rc = ERROR_INVALID_ACL;
+    } else {
+        info |= control & SE_DACL_PROTECTED ? PROTECTED_DACL_SECURITY_INFORMATION : UNPROTECTED_DACL_SECURITY_INFORMATION;
+        rc = SetNamedSecurityInfoW((wchar_t *)path, SE_FILE_OBJECT, info, NULL, NULL, dacl, NULL);
+    }
+    LocalFree(sd);
+    SetLastError(rc);
+    return rc == ERROR_SUCCESS ? 0 : -1;
+}
+
 /* The decoder's standard output, or NULL. Its standard error goes to NUL, and it inherits no other handle. */
 static char *exchange(const wchar_t *app, const wchar_t *args, const char *input, DWORD *code)
 {
     SECURITY_ATTRIBUTES sa = {sizeof(sa), NULL, TRUE};
     HANDLE in_read = NULL, in_write = NULL, out_read = NULL, out_write = NULL, err = INVALID_HANDLE_VALUE;
+    typedef BOOL (WINAPI *init_list_t)(LPPROC_THREAD_ATTRIBUTE_LIST, DWORD, DWORD, PSIZE_T);
+    typedef BOOL (WINAPI *update_list_t)(LPPROC_THREAD_ATTRIBUTE_LIST, DWORD, DWORD_PTR, PVOID, SIZE_T, PVOID, PSIZE_T);
+    typedef VOID (WINAPI *delete_list_t)(LPPROC_THREAD_ATTRIBUTE_LIST);
+    init_list_t init_list;
+    update_list_t update_list;
+    delete_list_t delete_list = NULL;
+    HMODULE kernel;
     LPPROC_THREAD_ATTRIBUTE_LIST attrs = NULL;
     STARTUPINFOEXW si;
     PROCESS_INFORMATION pi;
@@ -766,23 +802,30 @@ static char *exchange(const wchar_t *app, const wchar_t *args, const char *input
     inherited[0] = in_read;
     inherited[1] = out_write;
     inherited[2] = err;
-    InitializeProcThreadAttributeList(NULL, 1, 0, &size);
-    if (!(attrs = malloc(size)) || !InitializeProcThreadAttributeList(attrs, 1, 0, &size)) {
-        free(attrs);
-        attrs = NULL;
-        goto end;
-    }
-    if (!UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), NULL, NULL)) {
-        goto end;
+    /* NT 5.x has no attribute lists: there the child inherits every inheritable handle of this process. */
+    kernel = GetModuleHandleW(L"kernel32.dll");
+    init_list = (init_list_t)(void *)GetProcAddress(kernel, "InitializeProcThreadAttributeList");
+    update_list = (update_list_t)(void *)GetProcAddress(kernel, "UpdateProcThreadAttribute");
+    delete_list = (delete_list_t)(void *)GetProcAddress(kernel, "DeleteProcThreadAttributeList");
+    if (init_list && update_list && delete_list) {
+        init_list(NULL, 1, 0, &size);
+        if (!(attrs = malloc(size)) || !init_list(attrs, 1, 0, &size)) {
+            free(attrs);
+            attrs = NULL;
+            goto end;
+        }
+        if (!update_list(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherited, sizeof(inherited), NULL, NULL)) {
+            goto end;
+        }
     }
     ZeroMemory(&si, sizeof(si));
-    si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.cb = attrs ? sizeof(si) : sizeof(si.StartupInfo);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdInput = in_read;
     si.StartupInfo.hStdOutput = out_write;
     si.StartupInfo.hStdError = err;
     si.lpAttributeList = attrs;
-    started = CreateProcessW(app, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, NULL, NULL,
+    started = CreateProcessW(app, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW | (attrs ? EXTENDED_STARTUPINFO_PRESENT : 0), NULL, NULL,
                              &si.StartupInfo, &pi);
     if (!started) {
         goto end;
@@ -810,7 +853,7 @@ static char *exchange(const wchar_t *app, const wchar_t *args, const char *input
 
 end:
     if (attrs) {
-        DeleteProcThreadAttributeList(attrs);
+        delete_list(attrs);
         free(attrs);
     }
     free(b.data);
@@ -886,8 +929,15 @@ static int store_token(const wchar_t *home, const char *token, const char *adr)
         return -1;
     }
     if (installer_run_system(L"icacls.exe", path) == -1) {
-        free(path);
-        return -1;
+        /* Windows XP has no icacls.exe. */
+        wchar_t *file = GetLastError() == ERROR_FILE_NOT_FOUND ? installer_wconcat(home, L"enrollment_token", NULL) : NULL;
+        int failed = !file || installer_set_dacl(file, L"D:P(A;;FA;;;SY)(A;;FA;;;BA)");
+
+        free(file);
+        if (failed) {
+            free(path);
+            return -1;
+        }
     }
     free(path);
     if (write_file_ex(home, L"enrollment_token", L"wb", token, 0)) {
@@ -1282,9 +1332,18 @@ int installer_wait_exit(const wchar_t *name, unsigned long timeout_ms)
     return running;
 }
 
+/* NT 5.x x86 has no RegDeleteKeyExW(), nor a second registry view to choose from. */
+static LSTATUS delete_key_ex(HKEY key, LPCWSTR subkey, REGSAM view, DWORD reserved)
+{
+    typedef LSTATUS (WINAPI *delete_t)(HKEY, LPCWSTR, REGSAM, DWORD);
+    delete_t function = (delete_t)(void *)GetProcAddress(GetModuleHandleW(L"advapi32.dll"), "RegDeleteKeyExW");
+
+    return function ? function(key, subkey, view, reserved) : RegDeleteKeyW(key, subkey);
+}
+
 long installer_delete_dump_key(void)
 {
-    LSTATUS rc = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, KEY_WOW64_64KEY, 0);
+    LSTATUS rc = delete_key_ex(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_KEY, KEY_WOW64_64KEY, 0);
     HKEY parent;
     DWORD subkeys = 0;
     DWORD values = 0;
@@ -1306,6 +1365,6 @@ long installer_delete_dump_key(void)
         return rc;
     }
 
-    rc = RegDeleteKeyExW(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY, KEY_WOW64_64KEY, 0);
+    rc = delete_key_ex(HKEY_LOCAL_MACHINE, INSTALLER_DUMP_PARENT_KEY, KEY_WOW64_64KEY, 0);
     return rc == ERROR_FILE_NOT_FOUND ? ERROR_SUCCESS : rc;
 }

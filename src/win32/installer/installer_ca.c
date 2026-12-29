@@ -60,6 +60,54 @@ static wchar_t *get_property(MSIHANDLE h, const wchar_t *name)
     return value;
 }
 
+/* The result of the icacls commands below, for NT 5.x: Windows XP does not have that tool. */
+static int set_permissions_nt5(const wchar_t *home, const wchar_t *dir)
+{
+    static const wchar_t *const restricted[] = {
+        L"client.keys", L"authd.pass", L"enrollment_token", L"reenroll.secret", L"tmp",       L"certs",
+        L"shared",      L"queue",      L"logs",             L"rids",            L"bookmarks", L"active-response",
+        L"ossec.log",   L"ossec.json"};
+    WIN32_FIND_DATAW entry;
+    wchar_t *path;
+    HANDLE find;
+    int rc;
+
+    if (installer_set_dacl(dir, L"D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;;0x1200a9;;;AU)") ||
+        !(path = installer_wconcat(home, L"*", NULL))) {
+        return -1;
+    }
+    find = FindFirstFileW(path, &entry);
+    free(path);
+    if (find == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    do {
+        const wchar_t *sddl = entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY ? L"D:(A;OICI;0x1200a9;;;AU)"
+                                                                               : L"D:(A;;0x1200a9;;;AU)";
+        size_t len = wcslen(entry.cFileName);
+        size_t i;
+
+        rc = 0;
+        if (!wcscmp(entry.cFileName, L".") || !wcscmp(entry.cFileName, L"..")) {
+            continue;
+        }
+        for (i = 0; i < sizeof(restricted) / sizeof(restricted[0]); i++) {
+            if (!_wcsicmp(entry.cFileName, restricted[i])) {
+                sddl = L"D:";
+            }
+        }
+        if ((len >= 10 && !_wcsicmp(entry.cFileName + len - 10, L"ossec.conf")) ||
+            (len >= 5 && !_wcsicmp(entry.cFileName + len - 5, L".save"))) {
+            sddl = L"D:";
+        }
+        path = installer_wconcat(home, entry.cFileName, NULL);
+        rc = path ? installer_set_dacl(path, sddl) : -1;
+        free(path);
+    } while (!rc && FindNextFileW(find, &entry));
+    FindClose(find);
+    return rc;
+}
+
 /* -1 if icacls could not be started, as the script stopped there. */
 static int set_permissions(const wchar_t *home)
 {
@@ -101,13 +149,18 @@ static int set_permissions(const wchar_t *home)
     ZeroMemory(&version, sizeof(version));
     version.dwOSVersionInfoSize = sizeof(version);
     /* On a drive root, these commands would change the whole drive. */
-    if (!len || (GetVersionExW(&version) && version.dwMajorVersion < 6) || installer_is_drive_root(home)) {
+    if (!len || installer_is_drive_root(home)) {
         return 0;
     }
     if (!(dir = installer_wconcat(home, NULL))) {
         return -1;
     }
     dir[len - 1] = L'\0';
+    if (GetVersionExW(&version) && version.dwMajorVersion < 6) {
+        rc = set_permissions_nt5(home, dir);
+        free(dir);
+        return rc;
+    }
 
     for (i = 0; i < sizeof(commands) / sizeof(commands[0]) && !rc; i++) {
         wchar_t *args =

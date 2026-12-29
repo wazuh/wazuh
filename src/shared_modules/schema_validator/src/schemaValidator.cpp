@@ -19,6 +19,10 @@
 #include <netinet/in.h>
 #endif
 
+#ifdef _WIN32
+extern "C" INT WINAPI xp_inet_pton(INT, PCSTR, PVOID);
+#endif
+
 namespace SchemaValidator
 {
 
@@ -67,6 +71,11 @@ namespace SchemaValidator
             if (hWs2_32)
             {
                 pfnInetPton = reinterpret_cast<inet_pton_t>(GetProcAddress(hWs2_32, "inet_pton"));
+            }
+
+            if (!pfnInetPton)
+            {
+                pfnInetPton = xp_inet_pton;
             }
 
             initialized = true;

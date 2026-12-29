@@ -460,7 +460,7 @@ char *convert_windows_string(LPCWSTR string)
 
     /* Determine size required */
     size = WideCharToMultiByte(CP_UTF8,
-                               WC_ERR_INVALID_CHARS,
+                               LOBYTE(LOWORD(GetVersion())) >= 6 ? WC_ERR_INVALID_CHARS : 0,
                                string,
                                -1,
                                NULL,
@@ -485,7 +485,7 @@ char *convert_windows_string(LPCWSTR string)
     }
 
     result = WideCharToMultiByte(CP_UTF8,
-                                 WC_ERR_INVALID_CHARS,
+                                 LOBYTE(LOWORD(GetVersion())) >= 6 ? WC_ERR_INVALID_CHARS : 0,
                                  string,
                                  -1,
                                  dest,
