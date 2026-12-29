@@ -1269,6 +1269,9 @@ class MigrationToolTest(unittest.TestCase):
                           "the name a reader finds the guide under")
         for directory in ("etc/rules/", "etc/decoders/", "etc/lists/"):
             self.assertIn(directory, tool.CUSTOM_RULESET_REVIEW)
+        self.assertIn("anywhere else the <ruleset> block of its ossec.conf points",
+                      tool.CUSTOM_RULESET_REVIEW,
+                      "a 4.x manager can load its ruleset from other paths too")
 
     def test_a_version_2_bundle_is_imported_with_a_notice(self):
         self.assertEqual(0, self.export())

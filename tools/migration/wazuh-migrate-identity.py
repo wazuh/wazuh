@@ -137,8 +137,9 @@ SELF_MONITORING = ("localfile", "syscheck", "rootcheck", "wodle:syscollector", "
 # in step.
 CUSTOM_RULESET_REVIEW = (
     "Review any custom rules, decoders and CDB lists under the 4.x manager's etc/rules/,"
-    " etc/decoders/ and etc/lists/ directories. Back them up before removing the 4.x installation"
-    " and migrate them manually to 5.x. See the migration guides \"Rules 4.x to 5.x\","
+    " etc/decoders/ and etc/lists/ directories, and anywhere else the <ruleset> block of its"
+    " ossec.conf points. Back them up before removing the 4.x installation and migrate them"
+    " manually to 5.x. See the migration guides \"Rules 4.x to 5.x\","
     " \"XML decoders to YAML decoders\" and \"CDB to KVDB migration\".")
 
 # A group's SCA policy files are carried: no endpoint uploads them, but they are what the group's
