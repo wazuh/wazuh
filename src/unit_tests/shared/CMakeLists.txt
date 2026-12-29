@@ -577,6 +577,7 @@ if(NOT ${TARGET} STREQUAL "winagent")
 
     add_executable(test_file_op_no_o_nofollow test_file_op.c ${SRC_FOLDER}/shared/src/file_op.c)
     target_compile_definitions(test_file_op_no_o_nofollow PRIVATE W_VETTED_TEST_NO_O_NOFOLLOW)
+    target_include_directories(test_file_op_no_o_nofollow PRIVATE ${SRC_FOLDER}/external/zlib)
     if(${TARGET} STREQUAL "manager")
         target_link_libraries(test_file_op_no_o_nofollow ${WAZUHLIB} ${WAZUHEXT} ${TEST_DEPS})
     else()

@@ -21,7 +21,7 @@
 void test_aes_string
 (void **state)
 {
-    const char *key = "test_key";
+    const char key[32] = "test_key"; // AES-256 reads 32 bytes
     const char *string = "test string";
     const int buffersize = 1024;
     char buffer1[buffersize];
