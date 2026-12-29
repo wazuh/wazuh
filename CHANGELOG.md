@@ -63,6 +63,7 @@
 
 | Issue | Comment |
 |-------|---------|
+| [#41860](https://github.com/wazuh/wazuh/issues/41860) | Fixed AWS proxy settings in named and default profiles and preserved environment proxy selection when no proxy host is configured. |
 | [#39179](https://github.com/wazuh/wazuh/issues/39179) | Reported a network interface type on macOS for tunnel and virtual interfaces (gif, stf, utun, VLAN, bridge, cellular) instead of leaving them blank. |
 | [#39169](https://github.com/wazuh/wazuh/issues/39169) | Reported per-process CPU time (`utime`, `stime`) and process state on macOS instead of leaving them empty or `unknown`. |
 | [#39182](https://github.com/wazuh/wazuh/issues/39182) | Reported launchd `ProgramArguments`, `WatchPaths` and `QueueDirectories` on macOS as one array element per plist entry instead of a single space-joined string. |

@@ -33,6 +33,32 @@ METADATA_TABLE_NAME = 'metadata'
 DB_TABLENAME = "test_table"
 
 
+@pytest.mark.parametrize('settings, message', [
+    ('host=\nusername=user\npassword=example', 'requires a proxy host'),
+    ('username=example', 'username and password'),
+    ('password=example', 'username and password'),
+    ('username=example\npassword=', 'username and password'),
+    ('username=démo\npassword=example', 'ASCII'),
+    ('username=example\npassword=päss', 'ASCII'),
+    ('username=dept:example\npassword=sample', 'username must not contain a colon'),
+    ('port=example', 'Invalid proxy port'),
+    ('host=[example]', 'Invalid proxy host'),
+])
+def test_invalid_profile_proxy_settings(tmp_path, monkeypatch, settings, message):
+    """Report only the reason for an invalid proxy, preserving the config error exit code."""
+    path = tmp_path / 'config'
+    options = dict(host='proxy.invalid')
+    options.update(line.split('=', 1) for line in settings.splitlines())
+    path.write_text('[profile dev]\n' + ''.join(f'dev.proxy.{k}={v}\n' for k, v in options.items()))
+    monkeypatch.setattr(aws_tools, 'DEFAULT_AWS_CONFIG_PATH', str(path))
+    with patch.object(aws_tools, 'error') as error, pytest.raises(SystemExit) as exc:
+        wazuh_integration.WazuhIntegration.default_config('dev')
+    assert exc.value.code == 17
+    error.assert_called_once()
+    assert message in error.call_args.args[0]
+    assert 'example' not in error.call_args.args[0]
+
+
 def get_sts_role_assumption(session: int, expires_in: int) -> dict:
     """Return an AssumeRole response whose credentials are numbered after the session and expire in the given
     seconds."""

@@ -325,8 +325,11 @@ class WazuhIntegration:
                                                   profile=profile,
                                                   profile_config=profile_config)
 
-            except (KeyError, ValueError) as e:
-                aws_tools.error('Invalid key or value found in config '.format(e))
+            except aws_tools.ProxyConfigError as exc:
+                aws_tools.error(str(exc))
+                sys.exit(17)
+            except (KeyError, ValueError):
+                aws_tools.error('Invalid key or value found in config')
                 sys.exit(17)
 
             aws_tools.debug(f"Created Config object using profile: '{profile}' configuration", 2)
