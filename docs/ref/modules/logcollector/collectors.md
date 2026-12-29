@@ -68,7 +68,7 @@ The agent wrapped each event in a JSON object containing a human-readable messag
 
 #### Wazuh 5.0
 
-The agent now forwards the native Windows Event XML returned by `EvtRender()`, matching the export format of Windows Event Viewer. The only change is that line breaks, and the tabs that follow a line break or a colon, are replaced by spaces, so each event is a single line:
+The agent now forwards the native Windows Event XML returned by `EvtRender()`, matching the export format of Windows Event Viewer. The only changes are that, in `Security` events, an empty or `-` `MemberName` is filled with the `DOMAIN\account` name of `MemberSid` if it can be resolved, and that line breaks, and the tabs that follow a line break or a colon, are replaced by spaces, so each event is a single line:
 
 ```xml
 <Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>
