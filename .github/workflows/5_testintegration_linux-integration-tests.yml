@@ -223,11 +223,15 @@ jobs:
           AWS_VPC_ID: ${{ secrets.IT_AWS_VPC_ID }}
           AWS_BUCKET_NAME: ${{ secrets.IT_AWS_BUCKET_NAME }}
           AWS_IT_CLEANUP_MANIFEST: ${{ github.workspace }}/aws_it_uploaded_keys.txt
+          # Several AWS modules of one run (and a re-run of it) use the same bucket at the same time:
+          # the run id alone does not keep their keys apart.
+          AWS_IT_RUN_NAMESPACE: ${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.module_name }}-${{ inputs.shard_name }}
         run: |
           cd tests/integration
           set +e
           sudo GITHUB_SHA="${{ github.sha }}" GITHUB_REF_NAME="${BRANCH_NAME}" \
             GITHUB_RUN_ID="${GITHUB_RUN_ID}" \
+            AWS_IT_RUN_NAMESPACE="${AWS_IT_RUN_NAMESPACE}" \
             AWS_VPC_ID="${AWS_VPC_ID}" \
             AWS_BUCKET_NAME="${AWS_BUCKET_NAME}" \
             AWS_IT_CLEANUP_MANIFEST="${AWS_IT_CLEANUP_MANIFEST}" \

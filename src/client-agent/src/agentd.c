@@ -384,6 +384,10 @@ void AgentdStart(int uid, int gid, const char *user, const char *group)
             // module does not start a moment before the reload restarts it.
             startup_gate_release_from_https_apply();
 
+            // /control tasks held while the daemons restarted can run once
+            // they have had a moment to open their sockets again.
+            startup_gate_note_reload_completed();
+
             // Same reasoning: the config is only actually running from here on.
             // Linux/macOS only -- agentd.c is excluded from the Windows build.
             w_https_client_notify_config_reload_completed();
@@ -489,7 +493,7 @@ bool package_uninstall_validation(const char *uninstall_auth_token, const char *
             validate_result = check_uninstall_permission(new_token, uninstall_auth_host, ssl_verify);
             os_free(new_token);
         } else {
-            merror(AG_TOKEN_FAIL, uninstall_auth_login);
+            merror(AG_TOKEN_FAIL);
         }
     }
     return validate_result;

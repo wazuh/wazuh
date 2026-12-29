@@ -165,8 +165,10 @@ sender's working directory. The peer contract is narrow and the sender follows i
   `Connection: close`; no pipelining.
 - `X-Wazuh-Agent-Id` is set by the sender on `/stateful` (there is no remoted to set it).
 - Routes the sender uses: `POST /stateful` and `POST /_internal/agents/delete` (whose agent id
-  travels in the body, [02](02-functional-requirements.md#deletion-and-control)). The module's
-  `GET /metrics` is scraped by the orchestration, never by the sender.
+  travels in the body, [02](02-functional-requirements.md#deletion-and-control)), or, when
+  `--socket` names the engine ingest socket, the engine's `POST /events/enriched`
+  ([13](13-engine-event-streams.md)). The module's `GET /metrics` is scraped by the orchestration,
+  never by the sender.
 
 Two operational notes learned the hard way:
 

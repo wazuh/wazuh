@@ -24,7 +24,9 @@ Connects straight to the module's Unix socket (`--socket`, default
 `queue/sockets/inventory-sync-http.sock` relative to the sender's working directory, so pass
 `/var/wazuh-manager/queue/sockets/inventory-sync-http.sock` when running from elsewhere) and speaks
 the bytes remoted would forward: `POST /stateful` with `X-Wazuh-Agent-Id`. No enrollment, no TLS,
-no signing, no `/control`: each agent's id is synthesized as `first_id + i`. This is the mode that measures the ingestion pipeline itself (validation, sharded workers,
+no signing, no `/control`: each agent's id is synthesized as `first_id + i`, zero-padded to three
+digits. An engine lane in this mode posts to the engine's own `POST /events/enriched` instead, so
+`--socket` then names the engine ingest socket ([13](13-engine-event-streams.md)). This is the mode that measures the ingestion pipeline itself (validation, sharded workers,
 group commit, the scan lane) with nothing else in the path.
 
 ### `--mode agent` — the whole path

@@ -8,7 +8,7 @@ certificates each node needs, and — the part that surprises people — **what 
 the cluster is still catching up with itself**. The propagation windows and convergence figures were
 measured on a three-node cluster; interval, timeout and cap values are the shipped defaults. The
 procedure to reproduce the measurements is in
-[`src/remoted/remoted_module/tools/load_balancer/`](https://github.com/wazuh/wazuh/tree/5.0.0/src/remoted/remoted_module/tools/load_balancer).
+[`src/remoted/remoted_module/tools/load_balancer/`](https://github.com/wazuh/wazuh/tree/5.0.1/src/remoted/remoted_module/tools/load_balancer).
 
 Related pages:
 

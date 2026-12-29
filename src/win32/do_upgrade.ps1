@@ -57,11 +57,105 @@ function remove_upgrade_files {
 }
 
 
-# Write the upgrade result, remove upgrade files and restart the service
+# When a file last changed, in UTC, or $null when that cannot be read: the later of its last write
+# time and its NTFS change time. The change time also moves when an older file is renamed over it
+# or its last write time is set back. A copy over it (Copy-Item, robocopy, Explorer) takes both
+# times from its source, so such a copy still reads as older than it is.
+function file_changed_utc($path) {
+    $item = Get-Item $path -ErrorAction SilentlyContinue
+    if ($null -eq $item) {
+        return $null
+    }
+    $changed = $null
+    try {
+        if (-not ("WazuhFileTimes" -as [type])) {
+            Add-Type @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class WazuhFileTimes {
+    [StructLayout(LayoutKind.Sequential)]
+    private struct FILE_BASIC_INFO {
+        public long CreationTime;
+        public long LastAccessTime;
+        public long LastWriteTime;
+        public long ChangeTime;
+        public uint FileAttributes;
+    }
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetFileInformationByHandleEx(SafeFileHandle file, int infoClass, out FILE_BASIC_INFO info, uint size);
+    // FileBasicInfo is class 0. Throws when the file cannot be opened or the call fails.
+    public static DateTime ChangeTimeUtc(string path) {
+        using (FileStream stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+            FILE_BASIC_INFO info;
+            if (!GetFileInformationByHandleEx(stream.SafeFileHandle, 0, out info, (uint)Marshal.SizeOf(typeof(FILE_BASIC_INFO)))) {
+                throw new IOException("GetFileInformationByHandleEx failed: error " + Marshal.GetLastWin32Error());
+            }
+            return DateTime.FromFileTimeUtc(info.ChangeTime);
+        }
+    }
+}
+"@
+        }
+        $changed = [WazuhFileTimes]::ChangeTimeUtc($item.FullName)
+    } catch {
+        write-output "$(Get-Date -format u) - Could not read when $($item.FullName) last changed: $($_.Exception.Message)" >> .\upgrade\upgrade.log
+        return $null
+    }
+    if ($item.LastWriteTimeUtc -gt $changed) {
+        return $item.LastWriteTimeUtc
+    }
+    return $changed
+}
+
+# Whether the running agent runs the <ssl> that ossec.conf holds now. It reads <ssl> only when it
+# starts, so an ossec.conf changed after the process started was changed after the agent read it.
+# Returns "yes", "changed", "not_running" when no wazuh-agent process is found, or "unknown" when
+# the time ossec.conf last changed or a process started cannot be read.
+function agent_runs_current_ssl {
+    $procs = @(Get-Process -Name "wazuh-agent" -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) {
+        return "not_running"
+    }
+    if ([string]::IsNullOrEmpty($wazuhDir)) {
+        return "unknown"
+    }
+    $conf_changed = file_changed_utc (Join-Path $wazuhDir "ossec.conf")
+    if ($null -eq $conf_changed) {
+        return "unknown"
+    }
+    foreach ($proc in $procs) {
+        $started = $null
+        try { $started = $proc.StartTime } catch { }
+        if ($null -eq $started) {
+            return "unknown"
+        }
+        if ($conf_changed -gt $started.ToUniversalTime()) {
+            return "changed"
+        }
+    }
+    return "yes"
+}
+
+# Write the upgrade result, remove upgrade files and restart the service, which reports the result.
+# The service is restarted only when it runs the ossec.conf on disk, or does not run: otherwise a
+# restart would load an ossec.conf the agent may refuse or not connect with, so it is left running
+# and reports the result on its next start.
 function abort_upgrade($code) {
     write-output "$code" | out-file ".\upgrade\upgrade_result" -encoding ascii
     remove_upgrade_files
-    Restart-Service -Name "Wazuh" -Force -ErrorAction SilentlyContinue
+    $agent_ssl = "unknown"
+    try { $agent_ssl = agent_runs_current_ssl } catch { }
+    if ($agent_ssl -eq "yes" -or $agent_ssl -eq "not_running") {
+        Restart-Service -Name "Wazuh" -Force -ErrorAction SilentlyContinue
+    } else {
+        $reason = "the installer could not tell whether ossec.conf changed after it started"
+        if ($agent_ssl -eq "changed") {
+            $reason = "ossec.conf changed after it started"
+        }
+        write-output "$(Get-Date -format u) - The agent is not restarted, since $($reason) and a restart would load it; the result is reported when it next starts." >> .\upgrade\upgrade.log
+    }
     exit 1
 }
 
@@ -674,6 +768,7 @@ function probe_server($server, $port, $endpoint) {
         # No keep-alive: a pooled connection would let probe_server_verified() reuse it and skip
         # the handshake, which is where the certificate gets validated.
         $response = Invoke-WebRequest -Uri "https://$($host_part):$($port)$($path)" -UseBasicParsing -TimeoutSec 5 -DisableKeepAlive
+        $script:probe_handshake_ok = $true
         return ($response.StatusCode -eq 200)
     } catch {
         if ($_.Exception -is [System.Net.WebException] -and $_.Exception.Status -eq [System.Net.WebExceptionStatus]::SecureChannelFailure) {
@@ -686,15 +781,18 @@ function probe_server($server, $port, $endpoint) {
     }
 }
 
-# Same target as probe_server(), but with the OS's own certificate validation instead
-# of WazuhProbeTrust::Always: succeeds only if the system trust store actually
-# verifies the manager's certificate. probe_server() cannot tell us this, since it
-# deliberately accepts any certificate so a plain reachability check never depends on
-# TLS trust -- but it is exactly what AGENT_VERIFY_SYSTEM needs to work post-upgrade.
+# Set by probe_server() once a handshake without verification has worked on this host.
+$script:probe_handshake_ok = $false
+
+# Same target as probe_server(), but with the OS's own certificate validation instead of
+# WazuhProbeTrust::Always: whether the system trust store verifies the manager's certificate, which
+# is what AGENT_VERIFY_SYSTEM needs after the upgrade. Returns "verified", "not_verified", or
+# "unknown" when this host cannot run the check (no Invoke-WebRequest, no TLS 1.3, no answer).
 function probe_server_verified($server, $port, $endpoint) {
+    # PowerShell 2.0 has no Invoke-WebRequest.
     if (-Not (Get-Command Invoke-WebRequest -ErrorAction SilentlyContinue)) {
-        write-output "$(Get-Date -format u) - Certificate trust check not possible: Invoke-WebRequest is not available (PowerShell $($PSVersionTable.PSVersion)); the system trust store is treated as not verifying the manager's certificate." >> .\upgrade\upgrade.log
-        return $false
+        write-output "$(Get-Date -format u) - Certificate trust check not possible: Invoke-WebRequest is not available (PowerShell $($PSVersionTable.PSVersion))." >> .\upgrade\upgrade.log
+        return "unknown"
     }
 
     $saved_callback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
@@ -711,22 +809,30 @@ function probe_server_verified($server, $port, $endpoint) {
         $uri = "https://$($host_part):$($port)$($path)"
         [System.Net.ServicePointManager]::FindServicePoint([Uri]$uri).CloseConnectionGroup("") | Out-Null
 
-        $response = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 5
-        return ($response.StatusCode -eq 200)
+        $null = Invoke-WebRequest -Uri $uri -UseBasicParsing -TimeoutSec 5
+        return "verified"
     } catch {
-        # Both a real cert-trust failure and an unrelated hiccup (DNS, timeout) land here as
-        # the same $false, since probe_server() already confirmed reachability moments ago
-        # and this function's only job is the trust decision -- but log which one it was, so
-        # upgrade.log doesn't read "certificate not trusted" for a transient network blip.
-        # TrustFailure covers any certificate validation error (chain or name); SecureChannelFailure a failed handshake.
-        if ($_.Exception -is [System.Net.WebException] -and
-            ($_.Exception.Status -eq [System.Net.WebExceptionStatus]::TrustFailure -or
-             $_.Exception.Status -eq [System.Net.WebExceptionStatus]::SecureChannelFailure)) {
-            write-output "$(Get-Date -format u) - Certificate trust check failed: the manager's certificate does not validate against the system trust store (untrusted issuer, or a name that does not match the address) ($($_.Exception.Message))." >> .\upgrade\upgrade.log
-        } else {
-            write-output "$(Get-Date -format u) - Certificate trust check failed for a reason other than certificate trust ($($_.Exception.GetType().Name): $($_.Exception.Message)); treating as not verified." >> .\upgrade\upgrade.log
+        $status = $null
+        if ($_.Exception -is [System.Net.WebException]) {
+            $status = $_.Exception.Status
         }
-        return $false
+        # TrustFailure covers any certificate validation error (chain or name). An HTTP error
+        # status only comes after a verified handshake.
+        if ($status -eq [System.Net.WebExceptionStatus]::TrustFailure) {
+            write-output "$(Get-Date -format u) - Certificate trust check failed: the manager's certificate does not validate against the system trust store (untrusted issuer, or a name that does not match the address) ($($_.Exception.Message))." >> .\upgrade\upgrade.log
+            return "not_verified"
+        }
+        if ($status -eq [System.Net.WebExceptionStatus]::ProtocolError) {
+            return "verified"
+        }
+        # A failed handshake is the certificate only if the same handshake worked without
+        # verification in probe_server(); otherwise this host cannot negotiate it (no TLS 1.3).
+        if ($status -eq [System.Net.WebExceptionStatus]::SecureChannelFailure -and $script:probe_handshake_ok) {
+            write-output "$(Get-Date -format u) - Certificate trust check failed: the handshake works without verification but not with it, so the system trust store does not verify the manager's certificate ($($_.Exception.Message))." >> .\upgrade\upgrade.log
+            return "not_verified"
+        }
+        write-output "$(Get-Date -format u) - Certificate trust check not possible: the HTTPS request failed before any verdict on the certificate ($($_.Exception.GetType().Name): $($_.Exception.Message)); this is not the same as an untrusted certificate." >> .\upgrade\upgrade.log
+        return "unknown"
     } finally {
         [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $saved_callback
     }
@@ -914,61 +1020,69 @@ if ([string]::IsNullOrEmpty($ssl_verification_mode)) {
         # to parse.
         write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is present but empty, interrupting upgrade." >> .\upgrade\upgrade.log
         abort_upgrade "2"
-    } elseif ([string]::IsNullOrEmpty($ssl_ca)) {
-        $ssl_verification_mode = "system"
-    } else {
+    } elseif (-Not [string]::IsNullOrEmpty($ssl_ca)) {
         $ssl_verification_mode = "certificate"
     }
+    # Unset with no <certificate_authorities>: resolved further down, once it is known whether
+    # an anchor will be in place.
 }
-
-# Same path as AGENT_ANCHOR_CA (src/shared/include/defs.h), which the agent now reads
-# directly: a present, readable file here supplies the verification state for anything
-# <ssl> left unsaid, so the resolution this gate mirrors above is no longer the one the
-# upgraded binary applies: an unset <verification_mode> resolves to 'full' with the anchor
-# present and 'none' without it, never to this gate's 'system'. An explicit mode is
-# honoured unchanged, 'none' included, so the divergence is in the unset and
-# no-readable-CA rows only. Reconciling the rest is still open; no verdict below was
-# changed for it, but the state that drives the divergence is logged.
 
 # One already on disk and one validated this run but not yet written reach the same
 # post-upgrade state, so the checks below ask this instead of testing the file.
 $anchor_available = (Test-Path -PathType Leaf $default_ca_file) -or $ca_validated
 
+# Same path as AGENT_ANCHOR_MARKER (src/shared/include/defs.h): left by an agent that has held an
+# anchor.
+$anchor_marker_file = Join-Path (Split-Path $default_ca_file) ".anchor-committed"
+
 if ($anchor_available) {
     write-output "$(Get-Date -format u) - A trust anchor will be in place at $($default_ca_file) for the upgraded agent. It verifies with 'full' against that file when <ssl> names no <verification_mode>, and uses it as the default <certificate_authorities>. An explicit <verification_mode> is honoured unchanged." >> .\upgrade\upgrade.log
 } else {
-    # No anchor at all -- neither delivered this run nor left over from a previous
-    # one -- and <ssl> left unset resolves to unverified without it. Say so plainly,
-    # since this is the one remaining path to an unverified 5.0 agent and it must be
-    # obvious, not silent.
-    write-output "$(Get-Date -format u) - No trust anchor is present at $($default_ca_file); the upgraded agent will run unverified unless <ssl><verification_mode> and <certificate_authorities> are configured explicitly. To enable verification: place the manager's CA at $($default_ca_file) and re-run the upgrade, or configure <certificate_authorities> explicitly and restart the agent." >> .\upgrade\upgrade.log
+    # No anchor at all, neither delivered this run nor left over from a previous one. Said
+    # plainly, with the way to install one: an unset <ssl> runs unverified without it.
+    $ca_token_cmd = "wazuh-manager-authd --create-enrollment-token --address $($server_address) --port $($server_port)"
+    if (-Not [string]::IsNullOrEmpty($server_endpoint)) {
+        $ca_token_cmd = "$($ca_token_cmd) --prefix $($server_endpoint)"
+    } else {
+        # Unprefixed endpoint: without an explicit '/' the token takes the master's global_prefix.
+        $ca_token_cmd = "$($ca_token_cmd) --prefix /"
+    }
+    $no_anchor_outcome = "the upgraded agent will run unverified unless <ssl><verification_mode> and <certificate_authorities> are configured explicitly"
+    if ((Test-Path -PathType Leaf $anchor_marker_file) -and [string]::IsNullOrEmpty($ssl_verification_mode)) {
+        $no_anchor_outcome = "$($anchor_marker_file) shows this agent held one, so with no <ssl><verification_mode> the upgraded agent refuses to start instead of running unverified"
+    }
+    write-output "$(Get-Date -format u) - No trust anchor is present at $($default_ca_file); $($no_anchor_outcome). To enable verification, mint a token on the master ($($ca_token_cmd) --no-credential), then stop the agent, run wazuh-agent-auth.exe --token-file <file> --certs-only from $($normalizedWazuhDir) and start the agent." >> .\upgrade\upgrade.log
 }
 
-# Whether the currently-installed (pre-upgrade) agent predates 5.0, read from
-# $current_version above (captured before the MSI replaces VERSION.json). A genuine
-# 4.x config is always <client>-only -- Read_Legacy_Client() (config.c) never
-# reads <ssl> under <client> -- so that agent cannot express TLS verification via
-# ossec.conf, edit or not. It also does not need to for safety: under implicit
-# 'system' mode, w_agent_validate_ssl_ca() (config.c) only refuses to start when no OS
-# CA bundle exists at all, never when that bundle simply fails to verify this
-# particular manager -- so letting a legacy upgrade proceed past that specific failure
-# below does not risk the fail-closed outage this gate exists to prevent. An
-# already-5.x agent gets no such pass: it has had every chance to be configured
-# correctly, so the strict check remains in force for it. Mirrors pkg_installer.sh's
-# IS_LEGACY_AGENT.
-$is_legacy_agent = $false
-try {
-    $current_ver_parsed = [Version]($current_version -replace '^v', '')
-    if ($current_ver_parsed.Major -lt 5) {
-        $is_legacy_agent = $true
+# The recovery is spelled out once, on the line above; the gate's lines below point back to it.
+$ca_hint_ref = "See the 'No trust anchor' line above for how to install the anchor."
+
+# An unset <verification_mode> with no <certificate_authorities> resolves the way the agent
+# resolves it (w_agent_resolve_ssl_posture() in config.c): 'full' against the anchor, 'none'
+# without one. In that 'none' the agent refuses to start when the marker says it held an anchor.
+if ([string]::IsNullOrEmpty($ssl_verification_mode)) {
+    if ($anchor_available) {
+        $ssl_verification_mode = "full"
+    } elseif (Test-Path -PathType Leaf $anchor_marker_file) {
+        write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is unset and no trust anchor is present at $($default_ca_file), but $($anchor_marker_file) shows this agent held one: the upgraded agent refuses to start this way, so as not to fall back to 'none' silently. Reinstall the anchor and retry, or set <ssl><verification_mode> explicitly. $($ca_hint_ref) Interrupting upgrade." >> .\upgrade\upgrade.log
+        abort_upgrade "2"
+    } else {
+        $ssl_verification_mode = "none"
+        write-output "$(Get-Date -format u) - <ssl><verification_mode> is unset and no trust anchor is present, so the upgraded agent resolves to 'none' and runs unverified; proceeding. $($ca_hint_ref)" >> .\upgrade\upgrade.log
     }
-} catch {
-    # Unparsable -- never assume legacy from a guess.
 }
 
 if ($ssl_verification_mode -ceq "full" -or $ssl_verification_mode -ceq "certificate") {
-    if ([string]::IsNullOrEmpty($ssl_ca) -or -Not (Test-Path -PathType Leaf $ssl_ca)) {
-        write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is '$($ssl_verification_mode)' but <certificate_authorities> ('$($ssl_ca)') is missing or unreadable, interrupting upgrade." >> .\upgrade\upgrade.log
+    # A configured <certificate_authorities> must be usable on its own terms: the agent refuses
+    # to start on a path it cannot read, and the anchor does not substitute for one the operator
+    # named. With no path configured the anchor is the CA.
+    if (-Not [string]::IsNullOrEmpty($ssl_ca)) {
+        if (-Not (Test-Path -PathType Leaf $ssl_ca)) {
+            write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is '$($ssl_verification_mode)' but <certificate_authorities> ('$($ssl_ca)') is missing or unreadable, interrupting upgrade." >> .\upgrade\upgrade.log
+            abort_upgrade "2"
+        }
+    } elseif (-Not $anchor_available) {
+        write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is '$($ssl_verification_mode)' but no <certificate_authorities> is configured and no trust anchor is present at $($default_ca_file). $($ca_hint_ref) Interrupting upgrade." >> .\upgrade\upgrade.log
         abort_upgrade "2"
     }
 } elseif ($ssl_verification_mode -ceq "system") {
@@ -982,49 +1096,42 @@ if ($ssl_verification_mode -ceq "full" -or $ssl_verification_mode -ceq "certific
         abort_upgrade "2"
     }
 
-    # 'system' trusts the OS store, not a configured CA -- probe_server() above cannot
-    # tell us whether that store actually trusts THIS manager's certificate, since it
-    # deliberately accepts any certificate so the plain reachability check never
-    # depends on TLS trust. Find out for real before assuming the freshly-upgraded
-    # agent will still be able to connect.
+    # Only an explicit 'system' gets here. probe_server() above accepts any certificate, so ask
+    # whether the OS trust store verifies this manager's certificate.
     if ($env:WAZUH_UPGRADE_TEST_SKIP_MANAGER_CHECK -eq "1") {
         write-output "$(Get-Date -format u) - System CA trust check skipped (test mode)." >> .\upgrade\upgrade.log
-    } elseif (probe_server_verified $server_address $server_port $server_endpoint) {
-        write-output "$(Get-Date -format u) - The system trust store already verifies the manager's certificate; proceeding under verify_mode=system." >> .\upgrade\upgrade.log
-    } elseif ($ssl_verification_mode_explicit -and $anchor_available) {
-        # Under 'system' the agent falls back to the anchor when the OS trust store fails.
-        write-output "$(Get-Date -format u) - <ssl><verification_mode> is explicitly 'system' and the system trust store does not verify the manager's certificate at $($server_address):$($server_port), but a trust anchor is present at $($default_ca_file) -- the upgraded agent falls back to it when the OS trust store fails, so proceeding." >> .\upgrade\upgrade.log
-    } elseif ($ssl_verification_mode_explicit) {
-        # Explicit 'system' with no anchor to fall back to. A <certificate_authorities> pin is
-        # rejected alongside 'system', so the fix is the operator's.
-        write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is explicitly 'system' but the system trust store does not verify the manager's certificate at $($server_address):$($server_port), and no trust anchor is present at $($default_ca_file) to fall back to. Import the manager's CA into the OS trust store, place it at $($default_ca_file) and retry, or switch to <verification_mode>certificate</verification_mode> with a <certificate_authorities> path, interrupting upgrade." >> .\upgrade\upgrade.log
-        abort_upgrade "2"
-    } elseif ($anchor_available) {
-        # <verification_mode> was left unset (not explicit), so the new binary resolves
-        # purely from anchor presence -- 'full' against $default_ca_file -- regardless
-        # of what this gate's own 'system' resolution or the OS trust store say. A
-        # usable anchor is available (validated this run and installed once the gates
-        # pass, or left over from a previous delivery), which is a different, equally
-        # sufficient path to a working post-upgrade connection -- this is precisely the
-        # scenario this feature exists for. Checked ahead of $is_legacy_agent since an
-        # already-5.x agent needs this path too: without it, a 5.x agent receiving its
-        # manager's CA for the first time would have the anchor installed and then
-        # abort anyway, never reaching a state where it takes effect.
-        write-output "$(Get-Date -format u) - The system trust store does not verify the manager's certificate at $($server_address):$($server_port), but a trust anchor is present at $($default_ca_file) and <ssl><verification_mode> is unset -- the upgraded agent resolves to 'full' against that anchor regardless of the OS trust store, so proceeding." >> .\upgrade\upgrade.log
-    } elseif ($is_legacy_agent) {
-        # The currently-installed agent (pre-upgrade) predates 5.0: its <client>-only
-        # config cannot express TLS verification regardless of what this script does
-        # (see $is_legacy_agent above), and 'system' mode's real fail-closed condition
-        # -- no OS CA bundle at all -- does not apply here. Proceed rather than block
-        # a legacy migration over a check that agent was never able to pass in the
-        # first place.
-        write-output "$(Get-Date -format u) - The system trust store does not verify the manager's certificate at $($server_address):$($server_port), but the currently-installed agent ($($current_version)) predates 5.0 and its config cannot express TLS verification either way -- proceeding unverified. No trust anchor is present at $($default_ca_file); place one there and re-run the upgrade, or configure <certificate_authorities> explicitly after the upgrade, to enable verification." >> .\upgrade\upgrade.log
     } else {
-        # Reached only when no usable anchor is present at all (the branch above
-        # already handles the case where one is) -- ossec.conf is never modified by
-        # this script, so there is genuinely nothing more it can do here.
-        write-output "$(Get-Date -format u) - Upgrade failed: the system trust store does not verify the manager's certificate at $($server_address):$($server_port), and no trust anchor is present at $($default_ca_file). Place the manager's CA there and retry, or configure <certificate_authorities> explicitly; interrupting upgrade." >> .\upgrade\upgrade.log
-        abort_upgrade "2"
+        $system_store = probe_server_verified $server_address $server_port $server_endpoint
+        $system_store_state = "does not verify the manager's certificate at $($server_address):$($server_port)"
+        if ($system_store -eq "unknown") {
+            $system_store_state = "could not be checked against the manager's certificate at $($server_address):$($server_port)"
+        }
+        if ($system_store -eq "verified") {
+            write-output "$(Get-Date -format u) - The system trust store already verifies the manager's certificate; proceeding under verify_mode=system." >> .\upgrade\upgrade.log
+        } elseif ($anchor_available) {
+            # Under 'system' the agent falls back to the anchor when the OS trust store fails.
+            write-output "$(Get-Date -format u) - <ssl><verification_mode> is explicitly 'system' and the system trust store $($system_store_state), but a trust anchor is present at $($default_ca_file) -- the upgraded agent falls back to it when the OS trust store fails, so proceeding." >> .\upgrade\upgrade.log
+        } elseif ($system_store -eq "unknown") {
+            # A WPK only reaches a connected agent, which under an explicit 'system' already
+            # verifies the manager against that store, as long as it runs the <ssl> the upgraded
+            # agent will read from ossec.conf.
+            $agent_ssl = agent_runs_current_ssl
+            if ($agent_ssl -eq "yes") {
+                write-output "$(Get-Date -format u) - <ssl><verification_mode> is explicitly 'system' and the system trust store $($system_store_state) from this host, and no trust anchor is present at $($default_ca_file). The running agent started after ossec.conf last changed, and the upgrade changes neither <ssl> nor the OS trust store, so the upgraded agent verifies the manager as the running agent does; proceeding." >> .\upgrade\upgrade.log
+            } else {
+                $agent_ssl_state = "no running wazuh-agent process was found to show that this <ssl> already connects"
+                if ($agent_ssl -eq "changed") {
+                    $agent_ssl_state = "ossec.conf changed after the running agent started, so the upgraded agent may not verify the manager as the running one does"
+                } elseif ($agent_ssl -eq "unknown") {
+                    $agent_ssl_state = "the installer could not tell whether ossec.conf changed after the running agent started"
+                }
+                write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is explicitly 'system' and the system trust store $($system_store_state) from this host, no trust anchor is present at $($default_ca_file), and $($agent_ssl_state). Restart the agent so it reads ossec.conf, check that it connects, and retry the upgrade, or install the anchor. $($ca_hint_ref) Interrupting upgrade." >> .\upgrade\upgrade.log
+                abort_upgrade "2"
+            }
+        } else {
+            write-output "$(Get-Date -format u) - Upgrade failed: <ssl><verification_mode> is explicitly 'system' but the system trust store $($system_store_state), and no trust anchor is present at $($default_ca_file) to fall back to. Import the manager's CA into the OS trust store or install the anchor and retry, or switch to <verification_mode>certificate</verification_mode> with a <certificate_authorities> path. $($ca_hint_ref) Interrupting upgrade." >> .\upgrade\upgrade.log
+            abort_upgrade "2"
+        }
     }
 } elseif ($ssl_verification_mode -ceq "none") {
     # Nothing for this gate to check: 'none' needs no CA and reaches no trust store, and the

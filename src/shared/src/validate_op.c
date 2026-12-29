@@ -539,6 +539,18 @@ int getDefine_Int_nonfatal(const char *high_name, const char *low_name, int min,
     return 1;
 }
 
+/* Get an integer definition, or default_val when it is absent, empty, non-numeric or out of range. Never exits */
+int getDefine_Int_noexit(const char *high_name, const char *low_name, int min, int max, int default_val)
+{
+    int value = default_val;
+
+    if (getDefine_Int_nonfatal(high_name, low_name, min, max, &value) != 1) {
+        return default_val;
+    }
+
+    return value;
+}
+
 /* Whether the entry can be compared against an address of the given family.
  * "any" is stored as a zeroed os_ipv6 with is_ipv6 unset and matches both families.
  */

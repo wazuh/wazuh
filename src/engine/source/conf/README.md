@@ -95,9 +95,9 @@ Parsing rules:
 - String lists use comma-separated values (bracket notation `[...]` is rejected)
 - Whitespace around keys and values is trimmed
 - Duplicate keys: last value wins
-- A line with no `=`, or with no `.` before the `=`, is logged by its number (`Invalid configuration line <n> ignored`), never its content, and skipped
-- The file is read as root from a directory the service account can write, so it is opened without following a symbolic link and accepted only as a regular file with a single link, owned by root (or the reading user) and not writable by group or others
-- A missing file is only a warning (`Failed to load configuration: …`); a refused or unreadable one is logged as an error (`Ignoring configuration file …`, `Cannot open configuration file …` or `Cannot read configuration file …`). Either way the engine starts on environment variables and defaults, so a planted file cannot block a restart
+- A line with no `=`, or with no `.` before the `=`, is logged as `Invalid configuration line <n> ignored` (the line number, never its content) and skipped
+- A missing file is only a warning (`Failed to load configuration: …`); the engine starts on environment variables and defaults
+- The file is opened without following a symbolic link and read only when it is a regular file with a single link, owned by root (or by the running user) and not writable by group or others; any other file, or one that cannot be opened or read, is ignored with an error (`Ignoring configuration file …`, `Cannot open configuration file: …`, `Cannot read configuration file: …`), its content is never logged, and the engine starts on environment variables and defaults
 - An `analysisd.*` key that matches no registered unit is kept in the map but never validated nor read, so a misspelled key is silently ignored
 
 ### Standalone Mode
@@ -131,7 +131,7 @@ conf/
         │   ├── mockFileLoader.hpp  # GMock for IFileLoader
         │   └── utils.hpp           # Test helpers (setEnv/unsetEnv)
         └── component/
-            └── fileLoader_test.cpp # FileLoader component tests (parsing and file refusal)
+            └── fileLoader_test.cpp # FileLoader component tests (22 parsing cases, 10 file-refusal tests)
 ```
 
 ## Public Interface
@@ -198,9 +198,15 @@ Then, for every unit registered with a `Range`, `load()` resolves the effective 
 (environment variable, else file, else default) and throws `std::runtime_error` when it is outside the range:
 `Invalid value for key '<key>' from the <source>: '<value>'. Allowed range: <min> to <max>.`, `<source>` being
 `internal options file` or `environment variable '<VAR>'`. The ranges are registered once, in the `Conf`
-constructor, and are the only copy: `main.cpp` does not check them, and both a start and `wazuh-manager-analysisd -t`
-call `load()`, so `-t` (and `wazuh-manager-control check`, which runs it) refuses every value a start would refuse.
-A range is checked even when the module that reads the key is disabled.
+constructor, and both a start and `wazuh-manager-analysisd -t` call `load()`, so `-t` (and
+`wazuh-manager-control check`, which runs it) refuses every value outside them. A range is checked even when the
+module that reads the key is disabled.
+
+Three keys have no `Range` here and are bounded by their consumer instead, when `main.cpp` builds the agent metadata
+cache (only with event processing enabled): `analysisd.agent_metadata_cache_max_entries` and
+`analysisd.agent_metadata_cache_max_bytes` (the `AgentMetadataCache` constructor, `agentcache::Limits`) and
+`analysisd.agent_metadata_cache_clean_interval` (`agentcache::validateCleanInterval()`, 1 to 86400). `-t` does not
+build the cache, so it accepts an out-of-range value that the start then refuses.
 
 ### Environment Variable Parsing
 
@@ -224,7 +230,7 @@ A range is checked even when the module that reads the key is disabled.
 | Effective value outside its range | `load()` throws `std::runtime_error`, handled as above |
 | Bad range at registration (empty, negative for `size_t`, default outside) | `addUnit` throws `std::logic_error` |
 | Missing file | `FileLoader` logs a warning and returns an empty map |
-| Refused or unreadable file (link, hard link, not regular, foreign owner, group/world-writable) | `FileLoader` logs an error and returns an empty map; `-t` prints it on stderr and still exits `0` |
+| Refused or unreadable file | `FileLoader` logs an error and returns an empty map |
 | Invalid env var at `get()` time (only without `load()`) | Warning logged, falls through to next source |
 | Invalid file value at `get()` time (only without `load()`) | Warning logged, falls through to default |
 | Unknown key at `get()` time | Throws `std::runtime_error` |
@@ -235,7 +241,7 @@ A range is checked even when the module that reads the key is disabled.
 |--------|------|-------------|
 | `conf` | STATIC | Main library (Conf + FileLoader) |
 | `conf_utest` | EXECUTABLE | Unit tests (configuration + unit conf) |
-| `conf_ctest` | EXECUTABLE | Component tests (file loader parsing and file refusal) |
+| `conf_ctest` | EXECUTABLE | Component tests (file loader parsing) |
 
 **Dependencies:**
 
@@ -262,7 +268,5 @@ isolate from the filesystem. New environment regressions restore the caller's or
 - Invalid lines, non-`analysisd` sections, empty files, whitespace-only lines
 - Special characters, very long values, missing newlines at EOF
 
-`FileLoaderRefusalTest` covers the file checks: a symlink, a hard-linked file, a FIFO, a directory and a group- or
-world-writable file are refused with no line of them in the log; a missing file stays a warning; a file of root and
-the caller's own file are read, and an invalid line is logged by number. The foreign-owner case runs without root too: `FileLoader` takes the
-reader's uid as an optional argument, so the test can claim to be another user.
+10 `FileLoaderRefusalTest` cases pin which files are read: a missing file is a warning; a symbolic link, a
+hard-linked file, a FIFO, a directory, a group- or world-writable file and a file of another user are refused.

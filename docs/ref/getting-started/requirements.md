@@ -58,6 +58,11 @@ the agent ID alone, while every cluster numbers its agents from `001`. Two manag
 indexer therefore overwrite and delete each other's documents for the same agent IDs: give each manager cluster its
 own indexer.
 
+### Building from sources
+
+Building the manager from sources needs its toolchain (compilers, CMake and the other tools); see
+[Development Environment Setup](../../dev/setup.md#requirements).
+
 ## Agent
 
 ### Operating System Requirements

@@ -5,7 +5,7 @@
 An agent goes through enrollment and startup once, then runs its lanes and its keepalive loop
 concurrently until its lanes finish or the run drains. In `uds` mode enrollment, startup,
 keepalives and shutdown are all skipped — there is no remoted in the path, and the agent id is
-`first_id + i`. In `agent` mode the whole fleet is enrolled first, one agent at a time, and the
+`first_id + i`, zero-padded to three digits. In `agent` mode the whole fleet is enrolled first, one agent at a time, and the
 first failure aborts the run (exit `2`).
 
 Two timing rules the transitions depend on, both learned against a real manager:

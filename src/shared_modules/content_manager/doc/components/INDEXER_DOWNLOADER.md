@@ -183,4 +183,4 @@ The context fields related to this stage are:
 - `spStopCondition`: Checked between pages and during every wait and retry loop to abort cleanly on shutdown.
 - `data["cursor"]`: Set to the highest offset seen after each cycle, removed when a stop request skips the completion signal. Read by `UpdateIndexerCursor` to persist the final cursor value.
 - `fileProcessingCallback`: Called once per page with an `"indexer"` JSON object, and once at the end with an `"indexer_complete"` JSON object. Messages are passed as `nlohmann::json` to avoid overhead.
-- `updateCallbacks`: `onStart` at the start of every download attempt, `onFailure` after a failed initial-load attempt and after a rejected completion signal.
+- `updateCallbacks`: `onStart` at the start of every download attempt, `onFailure` after an initial-load attempt that failed or found no document, and after a rejected completion signal. `ActionOrchestrator` also calls `onFailure` when the chain throws (a failed incremental update, a cursor that cannot be stored).

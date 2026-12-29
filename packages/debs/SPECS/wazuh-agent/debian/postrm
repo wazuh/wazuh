@@ -65,6 +65,8 @@ case "$1" in
             # when it is present with no anchor beside it -- which is exactly what a reinstall
             # that enrolls by password would leave behind if this survived the removal.
             rm -f ${DIR}/etc/certs/.anchor-committed
+            # Server API credentials that authorized this removal: not to be kept as .save
+            rm -f ${DIR}/etc/uninstall_validation.env
         fi
 
         # Installed by postinst on hosts without systemd, not shipped by the package

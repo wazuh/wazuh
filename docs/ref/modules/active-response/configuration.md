@@ -38,6 +38,9 @@ Enable or disable active response execution on this agent.
   queue. The agent still receives `active_response` tasks — they are marked delivered on the
   manager — and drops them (`active_response task <id> dropped: execd queue not available.` at debug
   level)
+- **Note:** the deprecated `<disable-active-response>` of the `<agent>` block is a different option;
+  on Windows it drops every response. See
+  [Client configuration](../client/configuration.md#disable-active-response)
 
 ### repeated_offenders
 

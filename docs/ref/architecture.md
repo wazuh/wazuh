@@ -223,7 +223,7 @@ when the configuration cannot be read at all, `status` lists those two only whil
 | ------ | --------- |
 | `start` | Runs the four pre-start checks below, empties `tmp/`, then starts each daemon that is not already running. `wazuh-manager-analysisd` counts as started once its API answers on `queue/sockets/engine-api-http.sock`. The script gives the engine a single 120-second deadline (`ENGINE_START_BUDGET`) that three waits share: the launch, which waits for the engine's own start-up verdict (`wazuh-manager-analysisd did not finish starting after <n> seconds.` when the deadline runs out first, `wazuh-manager-analysisd failed to start (exit status <n>).` when the engine reports a failure); the pid file, looked for every 0.1 seconds for about 10 seconds (`Failed to obtain PID for wazuh-manager-analysisd` when it never appears); and the API probes, a second apart, each giving the engine 5 seconds to answer, with at least one probe however little time is left, until `wazuh-manager-analysisd did not become ready within 120 seconds.` An engine that exits meanwhile ends the wait at once with `wazuh-manager-analysisd died during the readiness check.`. The deadline is checked before each wait, not enforced on it, so it can be overrun: by the last probe, which can start up to a second after the deadline and still get its 5 seconds; by a launch that does not exit on the deadline's `SIGTERM`, which gets another 5 seconds before `SIGKILL`; and by the cleanup of a failed launch. A daemon that fails to start stops the sequence with `<daemon> did not start correctly.` and exit status `1`, after stopping that daemon and every one this `start` had already launched, so a failed start leaves nothing of its own running (a daemon that was running before the command stays). A daemon counts as started only while its process is still there: each one this `start` launched is given up to 10 seconds to write its pid file and is looked up once more two seconds after the last of them was seen, so a daemon that exits right after its launch (a listener port that is taken, for example) fails the start the same way. The check is on the process, not on its listeners: a daemon that stays up without the port it wanted is not caught, and neither is one that leaves later (`wazuh-manager-apid` retries a taken port for about a minute before it exits, so the start passes and `status` tells afterwards). With `-j` the command prints one document, once the start is over: `{"error":0,"data":[…]}` with an entry per daemon, `"status":"running"` for each but the one that failed, which is `"status":"error"`: it ends the list when its launch fails, and when it exits after its launch the daemons launched after it are listed too. The document describes the start, not what is left: `"error"` stays `0`, the daemons listed `running` are stopped by the time it is printed, and the exit status `1` carries the verdict; the stop prints nothing. |
 | `stop` | Stops every daemon: `SIGTERM`, then up to 30 seconds for each before `SIGKILL` (`Process <daemon> couldn't be terminated. It will be killed.`). Only a process that runs as `wazuh-manager` is signaled: one that a pid file under `var/run` names and that runs as another user (a daemon started by hand with `-r`) is left running, with the line `<daemon>: Process <pid> does not run as wazuh-manager, left running.` (not printed with `-j`). |
-| `restart` | Runs the first three pre-start checks **while the manager is still running** (a refusal leaves it up), stops every daemon, resolves credentials, and starts them again; a daemon that fails to start leaves the manager stopped, as `start` does. |
+| `restart` | Runs the first three pre-start checks **while the manager is still running** (a refusal leaves it up), takes the start-script lock, stops every daemon, runs step 4, and starts them again. A refusal by step 4 comes **after** the stop and leaves the manager stopped, and so does a daemon that fails to start, as on `start`. |
 | `reload` | `restart` for every daemon except `wazuh-manager-remoted`, which keeps running, so agent connections stay up (also when a daemon fails to start: the reload stops the daemons it started, and remoted is left running alone). Its checks still include `wazuh-manager-remoted -t`: remoted reads the configuration at its next restart, so a `remote` change it would refuse is refused now, while the manager is up. |
 | `check` | Runs the first three pre-start checks and nothing else: no daemon is stopped or started, no lock is taken, and the `var/run/<daemon>.failed` verdicts of the last start are left alone. Exits `0` when a start would pass them (`Configuration and credentials checks passed.`, or `{"error":0,"data":[]}` with `-j`) and `1` otherwise, with the same message, `-j` error code (`20`, `21` or `22`) and log lines the start would print. Run it as `root`, like `start`: `wazuh-manager-control` is `root:root 0750`, so any other user gets `Permission denied` (shell exit `126`) and no check runs. Step 4 is not part of it — it opens the keystore, which must not happen while the manager is up — so what only step 4 refuses (an indexer password in neither the keystore nor any source, the resolver's lock held for over 60 seconds) passes the check and still refuses the start that follows. |
 | `status` | Prints `<daemon> is running...` or `<daemon> not running...` per daemon (`refused its configuration...` or `failed to start...` when the last `start` left that verdict in `var/run/<daemon>.failed`), and exits `1` when any daemon is down. A daemon that does not run as `wazuh-manager` counts as not running, with the same `left running` line as `stop`. The check is on the process (its pid file and that the pid is alive), not on what the daemon does: one that is alive but stuck (stopped with `SIGSTOP`, or hung) is reported `is running...` with exit status `0`. The Server API reads the same pid files, and a request that needs the stuck daemon can end in `500` *Timeout executing API request* (error `3021`) instead. |
@@ -244,12 +244,17 @@ refuses the command:
    here (`Unable to open /etc/wazuh-manager/client.keys (key file) … It must be owned by
    wazuh-manager:wazuh-manager with mode 0660.`) until the owner is restored.
 4. `bin/wazuh-manager-resolve-credentials --prestart`, which completes what it can and refuses what it
-   cannot. On `restart` and `reload` it runs after the stop; it is skipped while
-   `wazuh-manager-modulesd` is running.
+   cannot. It is skipped while `wazuh-manager-modulesd` is running. On `start` it runs before the lock is
+   taken; on `restart` and `reload` it runs **after the stop**, because it opens the keystore that
+   `wazuh-manager-modulesd` serves. `check` does not run it, so what only this step refuses (an indexer
+   password in neither the keystore nor any source, for example) passes `check`, and a `restart` or `reload`
+   then leaves the manager stopped (on `reload`, `wazuh-manager-remoted` alone keeps running), with
+   `Unresolved credentials. Exiting` (`-j` error `21`) and the `MISSING|INVALID <subject>` lines of the
+   resolver in `logs/wazuh-manager.log`.
 
 Every refusal prints one line ending in `Exiting` (for example `wazuh-manager.conf: Configuration error.
-Exiting` or `Unresolved credentials. Exiting`), records the reason in `logs/wazuh-manager.log` (except
-when the engine's own `-t` refuses, which prints its reason on stderr only), and exits
+Exiting` or `Unresolved credentials. Exiting`), records the reason in `logs/wazuh-manager.log` (for a daemon's own `-t`, `<daemon>: Configuration error:` and
+the last line that test printed; its full output goes to standard error), and exits
 `1`. The error codes (`20` for the configuration, `21` for an unresolved credential, `22` for an unsafe or
 invalid one or a check that could not run, `1` for anything else — another invocation holding the lock, a
 daemon that did not start) appear only in the `-j` output, as
@@ -290,7 +295,10 @@ verdict. A run killed while holding the lock leaves the marker, and its `<daemon
 `lock()` removes them, so whatever command takes the lock next does. Until then the API ignores the marker
 once the pid in the lock names no live process; a pid that another process has reused since still counts.
 
-The start-script lock, `var/start-script-lock`, belongs to the run that writes its pid into it. The pid is
+`start`, `restart` and `reload` (after their checks), `stop`, `status` and `enable`/`disable` take the
+start-script lock, a directory `var/start-script-lock` holding the holder's `pid`; `check` and `info` never do.
+A command waits up to 40 seconds for it, then gives up with `ERROR: Another instance is locking this process.`
+(`-j` error `1`). The lock belongs to the run that writes its pid into it. The pid is
 written exclusively and read back, so of two runs that both believe they created the lock only one owns it,
 and only the owner releases it: a command refused by its checks, before it takes the lock, leaves the lock and
 the markers of the run that holds it. A lock whose holder is gone is reclaimed, at once for a dead pid and
@@ -357,10 +365,10 @@ running...` (or `failed to start...`) and exits `1`, and `GET /cluster/{node_id}
 before any check, so a refused start leaves it down; see above), or relaunch only the dead daemon with `wazuh-manager-control start` (it
 runs outside the unit until the next `systemctl restart` or API restart; see above). `systemctl start` of the
 `active` unit does nothing, so it does not relaunch a dead daemon. While one of
-the core daemons the Server API depends on is down, the API keeps answering login, its status queries and the
-restart endpoints, so the manager can still be inspected and restarted remotely; every other call answers
+the core daemons the Server API depends on is down, the API keeps answering login and logout, its status and
+health queries, and the restart and reload endpoints, so the manager can still be inspected and restarted remotely; every other call answers
 error `1017` (*Some Wazuh daemons are not ready yet*) until the daemon is back. The core daemons are
-`wazuh-manager-modulesd`, `-remoted`, `-analysisd` and `-db`. The restart endpoints work with
+`wazuh-manager-modulesd`, `-remoted`, `-analysisd` and `-db`. The restart and reload endpoints work with
 `wazuh-manager-modulesd` down too: when its control socket is gone, the API asks systemd for the action itself when
 it runs in `wazuh-manager.service` or the helper has no setuid bit, or runs `wazuh-manager-service-control` otherwise ([Control](modules/control/README.md#manager-restart-and-reload)); only `wazuh-manager-apid` has to be
 running. With `wazuh-manager-clusterd` down on the master the API reaches no other node: the master's own

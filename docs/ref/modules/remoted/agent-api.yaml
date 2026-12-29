@@ -29,8 +29,9 @@ info:
     untouched: a rewritten path reaches no route and is answered `404` (the token does not bind it).
 
     `POST /enroll` is the exception: an enrolling agent has no key yet, so it uses the sibling
-    `wazuh-enroll+jwt` bearer keyed by the enrollment password (or no credential at all, depending
-    on the manager's configuration). `GET /cacerts` is the other: it hands out the CA that signs
+    `wazuh-enroll+jwt` bearer keyed by the enrollment password, by an enrollment token or, for an
+    agent re-enrolling under its existing id, by its re-enrollment secret (or no credential at all,
+    depending on the manager's configuration). `GET /cacerts` is the other: it hands out the CA that signs
     the listener's own certificate, so an agent can bootstrap trust in the manager before it holds
     any credential at all -- by construction it cannot require one.
 
