@@ -91,6 +91,16 @@ const wchar_t *installer_pending_conflict(const wchar_t *entries, size_t len, co
  */
 int installer_is_drive_root(const wchar_t *dir);
 
+/* Full control for SYSTEM and Administrators, read for Authenticated Users on the folder itself. Nothing is inherited. */
+#define INSTALLER_FOLDER_SDDL L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1200a9;;;AU)"
+
+/**
+ * @brief Replace the ACL of the install folder with INSTALLER_FOLDER_SDDL. Its contents are not changed.
+ * @param dir Folder.
+ * @return 0 on success, -1 on failure.
+ */
+int installer_secure_folder(const wchar_t *dir);
+
 /**
  * @brief Keep installer.log as installer.log.save and delete everything else in the install folder.
  *
