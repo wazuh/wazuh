@@ -3141,16 +3141,25 @@ checks:
     description: "chrony is a daemon which implements the Network Time Protocol (NTP) and is designed to synchronize system clocks across a variety of systems and use a source that is highly accurate. More information on chrony can be found at http://chrony.tuxfamily.org/. chrony can be configured to be a client and/or a server."
     rationale: "If chrony is in use on the system proper configuration is vital to ensuring time synchronization is working properly."
     remediation: |
-      Add or edit server or pool lines to `/etc/chrony.conf` as appropriate:
+      Add a `server` or `pool` line for an authorized time source to a file ending in `.sources` in `/etc/chrony.d/`, or to `/etc/chrony.conf`:
 
       ```
-      server <remote-server>
+      server <remote-server> iburst
       ```
 
-      Add or edit the OPTIONS in `/etc/sysconfig/chronyd` to include `-u chrony`:
+      If chronyd is set to run as root, delete that setting: `-u root` in `/etc/sysconfig/chronyd`, or a `user root` line in the chrony configuration. The default user is chrony.
+
+      Then apply the change:
 
       ```
-      OPTIONS=" -u chrony"
+      # systemctl restart chronyd
+      ```
+
+      If the restart fails because `/run/chrony.d/ntp-pool.sources` exists:
+
+      ```
+      # rm /run/chrony.d/ntp-pool.sources
+      # systemctl start chronyd
       ```
     compliance:
       cmmc: ["AU.L2-3.3.7"]
@@ -3197,8 +3206,10 @@ checks:
           - "Clear Linux or Mac System Logs"
     condition: all
     rules:
-      - "f:/etc/chrony.conf -> r:^server.+$|^pool.+$"
-      - 'f:/etc/sysconfig/chronyd -> r:^OPTIONS\s*=\s* && r:-u chrony'
+      - 'f:/etc/chrony.conf -> r:^\s*(server|pool|refclock|sourcedir|confdir)\s+\S+'
+      - 'c:grep -Rhs --include=*.conf --include=*.sources . /etc/chrony.conf /etc/chrony.d /run/chrony.d -> r:^\s*(server|pool|refclock)\s+\S+'
+      - 'not c:grep -hs OPTIONS /etc/sysconfig/chronyd -> r:^\s*OPTIONS\s*=([^#]*[\s"''])?-\w*u\s*root\b'
+      - 'not c:grep -Rhs --include=*.conf . /etc/chrony.conf /etc/chrony.d -> r:^\s*user\s+root\b'
 
   # 2.2.1 Ensure xorg-x11-server-common is not installed. (Automated)
   - id: 31057

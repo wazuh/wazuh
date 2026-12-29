@@ -63,6 +63,7 @@
 | [#42681](https://github.com/wazuh/wazuh/issues/42681) | Fixed the agent logging that it keeps retrying when the manager refuses the signature of its enrollment token, although the token enrollment stops there. |
 | [#42511](https://github.com/wazuh/wazuh/issues/42511) | Fixed FIM skipping new files for a whole scan cycle when the file database was full at `file_limit` and the same scan freed room by removing stale entries, such as deleted files or a directory dropped from the configuration. |
 | [#42513](https://github.com/wazuh/wazuh/issues/42513) | Fixed agents never applying group files over 64 MiB in total: the limit is now 1 GiB, set by `agent.https_config_max_download_bytes`, and the agent logs a warning when it is exceeded. |
+| [#43099](https://github.com/wazuh/wazuh/issues/43099) | Fixed the Amazon Linux 2023 SCA check for chrony (31056) failing on a default host: it now also reads the time sources in `/etc/chrony.d` and `/run/chrony.d`, and no longer requires `-u chrony`, which is already the default user. |
 | [#42522](https://github.com/wazuh/wazuh/issues/42522) | Fixed SCA stopping for good when none of its policy files loads at a scan. |
 
 ## Prior versions
