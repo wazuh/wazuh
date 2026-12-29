@@ -19,6 +19,15 @@ is_shipped_file() {
     [ -n "${SHIPPED_SUM}" ] && [ "$(timeout 5 md5sum -- "$1" 2> /dev/null | cut -d' ' -f1)" = "${SHIPPED_SUM}" ]
 }
 
+# differs_from_shipped FILE: true only when both checksums were obtained and differ. A file that
+# could not be hashed, or that the package does not list, is not known to differ.
+differs_from_shipped() {
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -f "${MD5SUMS}" ] || return 1
+    SHIPPED_SUM=$(awk -v p="${1#/}" '$2 == p { print $1; exit }' "${MD5SUMS}")
+    FILE_SUM=$(timeout 5 md5sum -- "$1" 2> /dev/null | cut -d' ' -f1)
+    [ ${#SHIPPED_SUM} -eq 32 ] && [ ${#FILE_SUM} -eq 32 ] && [ "${FILE_SUM}" != "${SHIPPED_SUM}" ]
+}
+
 case "$1" in
     failed-upgrade|abort-upgrade)
         # dpkg is rolling back to the previously installed package after a
@@ -43,10 +52,9 @@ case "$1" in
         # On abort-upgrade etc/ holds the files of the package dpkg rolled back to, so a copy whose file
         # there is not that package's own is older than it: kept, the next upgrade would restore it
         # over any change the admin makes before then.
-        if [ "$1" = "abort-upgrade" ] && [ -f "${MD5SUMS}" ]; then
+        if [ "$1" = "abort-upgrade" ]; then
             for CONF_FILE in client.keys local_internal_options.conf ossec.conf; do
-                if [ -f ${WAZUH_TMP_DIR}/${CONF_FILE} ] && [ -f ${DIR}/etc/${CONF_FILE} ] \
-                    && [ ! -L ${DIR}/etc/${CONF_FILE} ] && ! is_shipped_file ${DIR}/etc/${CONF_FILE}; then
+                if [ -f ${WAZUH_TMP_DIR}/${CONF_FILE} ] && differs_from_shipped ${DIR}/etc/${CONF_FILE}; then
                     rm -f ${WAZUH_TMP_DIR}/${CONF_FILE}
                 fi
             done
