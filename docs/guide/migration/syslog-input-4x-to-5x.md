@@ -2,7 +2,7 @@
 
 In previous Wazuh versions (4.x), the manager's `remoted` module accepted raw syslog messages from network devices (firewalls, routers, switches) on port 514, configured via `<connection>syslog</connection>` in the manager's `ossec.conf`.
 
-Starting with Wazuh 5.0, this syslog input capability has been removed from `wazuh-manager-remoted`, which now only handles agent connections, and the manager configuration (`wazuh-manager.conf`) has no option for it: a `<connection>`, `<allowed-ips>` or `<denied-ips>` element under `<remote>` is an unknown option, and the manager refuses to start with it. To continue collecting syslog from network devices, you must deploy rsyslog on a collection host to receive the messages, and install a Wazuh agent on that host to forward them to the Wazuh server.
+Starting with Wazuh 5.0, this syslog input capability has been removed from `wazuh-manager-remoted`, which now only handles agent connections, and the manager configuration (`wazuh-manager.yml`) has no option for it: a `connection`, `allowed-ips` or `denied-ips` option under `remote` is an unknown option, and the manager refuses to start with it. To continue collecting syslog from network devices, you must deploy rsyslog on a collection host to receive the messages, and install a Wazuh agent on that host to forward them to the Wazuh server.
 
 This guide covers two approaches for the rsyslog-to-Wazuh pipeline:
 

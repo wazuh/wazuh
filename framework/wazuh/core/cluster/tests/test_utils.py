@@ -37,7 +37,7 @@ default_cluster_config = {
 
 
 def test_read_cluster_config():
-    """read_cluster_config() returns the effective `cluster` section of etc/wazuh-manager.conf and maps read errors to 3006."""
+    """read_cluster_config() returns the effective `cluster` section of etc/wazuh-manager.yml and maps read errors to 3006."""
     effective = dict(default_cluster_config, hidden=False)
 
     with patch('wazuh.core.cluster.utils.get_manager_conf', side_effect=WazuhError(1001)):
@@ -634,7 +634,7 @@ def test_get_cluster_items():
                 "extra_valid": False,
                 "description": "shared configuration files",
             },
-            "excluded_files": ["wazuh-manager.conf"],
+            "excluded_files": ["wazuh-manager.yml", "wazuh-manager.conf", "wazuh-manager.conf.deprecated_backup"],
             "excluded_extensions": ["~", ".tmp", ".lock", ".swp"],
         },
         "intervals": {

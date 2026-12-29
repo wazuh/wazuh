@@ -1,11 +1,11 @@
 - name: "registration_time_0"
   description: "Check that an agent can be replaced no matter the registration time, if registration_time is 0"
   configuration_parameters:
-    AFTER_REGISTRATION_TIME: '0'
-    DISCONNECTED_TIME: '0'
-    DISCONNECTED_TIME_ENABLED: 'no'
-    FORCE_ENABLED: 'yes'
-    KEY_MISMATCH: 'no'
+    AFTER_REGISTRATION_TIME: 0
+    DISCONNECTED_TIME: 0
+    DISCONNECTED_TIME_ENABLED: false
+    FORCE_ENABLED: true
+    KEY_MISMATCH: false
   metadata:
     pre_existent_agents:
     -
@@ -69,11 +69,11 @@
 - name: "registration_time_valid_time"
   description: "Check that authd only replace agents that match the registration time from the configuration"
   configuration_parameters:
-    AFTER_REGISTRATION_TIME: '100'
-    DISCONNECTED_TIME: '0'
-    DISCONNECTED_TIME_ENABLED: 'no'
-    FORCE_ENABLED: 'yes'
-    KEY_MISMATCH: 'no'
+    AFTER_REGISTRATION_TIME: 100
+    DISCONNECTED_TIME: 0
+    DISCONNECTED_TIME_ENABLED: false
+    FORCE_ENABLED: true
+    KEY_MISMATCH: false
   metadata:
     pre_existent_agents:
       -

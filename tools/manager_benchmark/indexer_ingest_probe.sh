@@ -23,8 +23,8 @@
 #   indexer_ingest_probe.sh --dry-run ...                         # print the plan, touch nothing
 #   indexer_ingest_probe.sh --print-url                           # print the indexer URL it would use
 #
-# Environment: INDEXER_URL (default: the first <host> of <indexer><hosts> in WAZUH_MANAGER_CONF,
-#   /etc/wazuh-manager/wazuh-manager.conf, the address the manager itself writes to; without one,
+# Environment: INDEXER_URL (default: the first indexer.hosts entry of WAZUH_MANAGER_CONF,
+#   /etc/wazuh-manager/wazuh-manager.yml, the address the manager itself writes to; without one,
 #   https://127.0.0.1:9200 -- never `localhost`: the e2e node's certificate names IP:127.0.0.1 and
 #   DNS:wazuh-indexer only, so a verified request to localhost fails). The credentials and the TLS
 #   trust come from indexer_credentials.sh: INDEXER_USER + INDEXER_PASSWORD (or INDEXER_PASS), else

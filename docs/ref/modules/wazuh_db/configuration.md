@@ -9,19 +9,19 @@ For the daemon overview, socket protocol and database tables, see [Wazuh DB](REA
 
 ## Manager Configuration
 
-**Configuration file:** `/etc/wazuh-manager/wazuh-manager.conf`
+**Configuration file:** `/etc/wazuh-manager/wazuh-manager.yml`
 
-**XML Section:** `<wdb>`
+**YAML Section:** `wdb`
 
 **Internal Options:** `wazuh_db.*`
 
-The `<wdb>` section configures the periodic backups of `global.db`. The installer writes no `<wdb>`
+The `wdb` section configures the periodic backups of `global.db`. The installer writes no `wdb`
 section, so the defaults below apply until you add one.
 
 ### backup
 
-Backup block. The `database` attribute names the database it configures, and `global` is the only
-value the schema accepts (any other is rejected when the configuration is validated). In the effective
+Backups, one mapping per database: the key names the database it configures, and `global` is the only
+key the schema accepts (any other is rejected when the configuration is validated). In the file and the effective
 configuration the block is `wdb.backup.global`.
 
 - **Sub-options:** `enabled`, `interval`, `max_files`
@@ -30,9 +30,9 @@ configuration the block is `wdb.backup.global`.
 
 Enable periodic backups of the global database.
 
-- **Default value:** `yes`
-- **Allowed values:** `yes`, `no`
-- **Note:** When `no`, the backup thread is not started. On-demand backups (`global backup create` on
+- **Default value:** `true`
+- **Allowed values:** `true`, `false`
+- **Note:** When `false`, the backup thread is not started. On-demand backups (`global backup create` on
   `wdb.sock`, see [the socket protocol](README.md#socket-protocol)) still work.
 
 #### interval
@@ -122,59 +122,47 @@ been vacuumed or has grown more than `fragmentation_delta` points since the last
 
 ### Default Configuration
 
-The effective configuration when no `<wdb>` section is present:
+The effective configuration when no `wdb` section is present:
 
-```xml
-<wazuh_config>
-  <wdb>
-    <backup database="global">
-      <enabled>yes</enabled>
-      <interval>1d</interval>
-      <max_files>3</max_files>
-    </backup>
-  </wdb>
-</wazuh_config>
+```yaml
+wdb:
+  backup:
+    global:
+      enabled: true
+      interval: "1d"
+      max_files: 3
 ```
 
 ### Frequent Backups
 
-```xml
-<wazuh_config>
-  <wdb>
-    <backup database="global">
-      <interval>6h</interval>
-      <max_files>8</max_files>
-    </backup>
-  </wdb>
-</wazuh_config>
+```yaml
+wdb:
+  backup:
+    global:
+      interval: "6h"
+      max_files: 8
 ```
 
 ### Extended Retention
 
-```xml
-<wazuh_config>
-  <wdb>
-    <backup database="global">
-      <interval>1d</interval>
-      <max_files>30</max_files>
-    </backup>
-  </wdb>
-</wazuh_config>
+```yaml
+wdb:
+  backup:
+    global:
+      interval: "1d"
+      max_files: 30
 ```
 
 ### Disable Backups
 
-```xml
-<wazuh_config>
-  <wdb>
-    <backup database="global">
-      <enabled>no</enabled>
-    </backup>
-  </wdb>
-</wazuh_config>
+```yaml
+wdb:
+  backup:
+    global:
+      enabled: false
 ```
 
-These examples show only the `<wdb>` section; a real `wazuh-manager.conf` also carries the required
+These examples show only the `wdb` section; a real `wazuh-manager.yml` also carries the required
 `cluster` and `indexer` sections.
 
 ---

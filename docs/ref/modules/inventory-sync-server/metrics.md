@@ -152,7 +152,7 @@ to 0 when the `Client` is rebuilt (the query and PIT counters are process-wide a
 | Prefix | What it counts |
 |---|---|
 | `indexer_client.runtime.*` | Threads, clients, the global queue charge against `global_quota_bytes`, usage errors |
-| `indexer_client.node.<i>.*` | One family per configured indexer host, `<i>` = its position in `<indexer><hosts>` (state, window, throttling, failures, latency) |
+| `indexer_client.node.<i>.*` | One family per configured indexer host, `<i>` = its position in `indexer.hosts` (state, window, throttling, failures, latency) |
 | `indexer_client.query.*` | Every query of the process (searches, by-query calls, PIT pages): attempts, failovers, throttles, `conflict_retries`, response bytes in flight |
 | `indexer_client.pit.*` | Point-in-time contexts: open, reserved, created, deletes pending/confirmed/expired |
 

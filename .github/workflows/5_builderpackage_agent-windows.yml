@@ -71,7 +71,8 @@ on:
       # etc/wpk_root.pem and ruleset/sca (src/win32/wazuh-installer.wxs). etc/ is also staged for the
       # integration tests (5_testintegration_windows-integration-tests.yml, "Copy integration tests").
       - "etc/**"
-      - "!etc/wazuh-manager.conf"
+      - "!etc/wazuh-manager.yml"
+      - "!etc/templates/config/generic/manager/**"
       - "!etc/wazuh-manager-internal-options.conf"
       - "!etc/agent.conf"
       - "ruleset/sca/**"

@@ -3,6 +3,9 @@
 # The manager configuration directory is fixed, outside the installation home.
 CONF_DIR=/etc/wazuh-manager
 
+# A failure below is recorded here, where the test session reads it and stops with its text.
+rm -f /entrypoint_error
+
 # Copy a fixture tree laid out like the installed manager: its etc/ is the configuration directory, the
 # rest goes under the installation home.
 copy_manager_tree() {
@@ -19,21 +22,29 @@ copy_manager_tree() {
 # Apply API configuration
 copy_manager_tree /tmp_volume/config && chown -R wazuh-manager:wazuh-manager /var/wazuh-manager/api
 
-# Modify wazuh configuration file
-for conf_file in /tmp_volume/configuration_files/*.conf; do
-  python3 /tools/xml_parser.py $CONF_DIR/wazuh-manager.conf $conf_file
-done
-
-  sed -i "s:<node>127.0.0.1</node>:<node>$1</node>:g" $CONF_DIR/wazuh-manager.conf
-  sed -i "s:<node_name>node01</node_name>:<node_name>$2</node_name>:g" $CONF_DIR/wazuh-manager.conf
-  sed -i "s:validate_responses=False:validate_responses=True:g" /var/wazuh-manager/api/scripts/wazuh_manager_apid.py
-  sed -i "s:<bind_addr>127.0.0.1</bind_addr>:<bind_addr>0.0.0.0</bind_addr>:g" $CONF_DIR/wazuh-manager.conf
-  sed -i "s:<local_ip>127.0.0.1</local_ip>:<local_ip>0.0.0.0</local_ip>:g" $CONF_DIR/wazuh-manager.conf
-  sed -i "/<cluster>/,/<\/cluster>/s:<key>.*</key>:<key>9d273b53510fef702b54a92e9cffc82e</key>:" $CONF_DIR/wazuh-manager.conf
-
-if [ "$3" != "master" ]; then
-    sed -i "s:<node_type>master</node_type>:<node_type>worker</node_type>:g" $CONF_DIR/wazuh-manager.conf
+# Modify wazuh configuration file: the test set's fragments, then this node's identity ($1 the master's
+# address, $2 the node name, $3 master or worker).
+NODE_FRAGMENT=/tmp/node-wazuh-manager.yml
+if [ "$3" = "master" ]; then NODE_TYPE=master; else NODE_TYPE=worker; fi
+cat > $NODE_FRAGMENT <<EOF
+cluster:
+  name: "wazuh"
+  node_name: "$2"
+  node_type: "$NODE_TYPE"
+  key: "9d273b53510fef702b54a92e9cffc82e"
+  bind_addr: "0.0.0.0"
+  nodes:
+    - "$1"
+remote:
+  legacy:
+    local_ip: "0.0.0.0"
+EOF
+if ! /var/wazuh-manager/framework/python/bin/python3 /tools/merge_manager_conf.py $CONF_DIR/wazuh-manager.yml \
+    /tmp_volume/configuration_files/*.yml $NODE_FRAGMENT; then
+  echo "Could not merge the test configuration into $CONF_DIR/wazuh-manager.yml" > /entrypoint_error
 fi
+
+sed -i "s:validate_responses=False:validate_responses=True:g" /var/wazuh-manager/api/scripts/wazuh_manager_apid.py
 
 copy_manager_tree /tmp_volume/configuration_files/config
 chown root:wazuh-manager $CONF_DIR/client.keys
@@ -75,7 +86,6 @@ if [ "$3" == "master" ]; then
   done
 
   exit_flag=0
-  [ -e /entrypoint_error ] && rm -f /entrypoint_error
   # Wait until Wazuh API is ready
   elapsed_time=0
   while [[ $(grep -c 'Listening on' /var/wazuh-manager/logs/api.log)  -eq 0 ]] && [[ $exit_flag -eq 0 ]]

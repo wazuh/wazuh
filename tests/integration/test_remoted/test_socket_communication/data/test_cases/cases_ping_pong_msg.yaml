@@ -3,8 +3,8 @@
   - name: Command config wazuh manager for send the #pong message
     description: Command config wazuh manager for send the #pong message
     configuration_parameters:
-      PORT: '1514'
-      PROTOCOL: 'UDP'
+      PORT: 1514
+      PROTOCOL: [udp]
     metadata:
       port: '1514'
       valid_protocol: ['UDP']
@@ -14,8 +14,8 @@
   - name: Command config wazuh manager for send the #pong message
     description: Command config wazuh manager for send the #pong message
     configuration_parameters:
-      PORT: '56000'
-      PROTOCOL: 'UDP'
+      PORT: 56000
+      PROTOCOL: [udp]
     metadata:
       port: '56000'
       valid_protocol: ['UDP']
@@ -25,8 +25,8 @@
   - name: Command config wazuh manager for send the #pong message
     description: Command config wazuh manager for send the #pong message
     configuration_parameters:
-      PORT: '1514'
-      PROTOCOL: 'TCP'
+      PORT: 1514
+      PROTOCOL: [tcp]
     metadata:
       port: '1514'
       valid_protocol: ['TCP']
@@ -35,8 +35,8 @@
   - name: Command config wazuh manager for send the #pong message
     description: Command config wazuh manager for send the #pong message
     configuration_parameters:
-      PORT: '56000'
-      PROTOCOL: 'TCP'
+      PORT: 56000
+      PROTOCOL: [tcp]
     metadata:
       port: '56000'
       valid_protocol: ['TCP']
@@ -45,8 +45,8 @@
   - name: Command config wazuh manager for send the #pong message
     description: Command config wazuh manager for send the #pong message
     configuration_parameters:
-      PORT: '1514'
-      PROTOCOL: 'UDP,TCP'
+      PORT: 1514
+      PROTOCOL: [udp, tcp]
     metadata:
       port: '1514'
       valid_protocol: ['UDP','TCP']
@@ -56,8 +56,8 @@
   - name: Command config wazuh manager for send the #pong message
     description: Command config wazuh manager for send the #pong message
     configuration_parameters:
-      PORT: '56000'
-      PROTOCOL: 'UDP,TCP'
+      PORT: 56000
+      PROTOCOL: [udp, tcp]
     metadata:
       port: '56000'
       valid_protocol: ['UDP','TCP']
@@ -66,8 +66,8 @@
   - name: Command config wazuh manager for send the #pong message
     description: Command config wazuh manager for send the #pong message
     configuration_parameters:
-      PORT: '1514'
-      PROTOCOL: 'TCP,UDP'
+      PORT: 1514
+      PROTOCOL: [tcp, udp]
     metadata:
       port: '1514'
       valid_protocol: ['TCP','UDP']
@@ -76,95 +76,9 @@
   - name: Command config wazuh manager for send the #pong message
     description: Command config wazuh manager for send the #pong message
     configuration_parameters:
-      PORT: '56000'
-      PROTOCOL: 'TCP,UDP'
+      PORT: 56000
+      PROTOCOL: [tcp, udp]
     metadata:
       port: '56000'
       valid_protocol: ['TCP','UDP']
-      multiple_pings: true
-
-
-  - name: Command config wazuh manager for send the #pong message
-    description: Command config wazuh manager for send the #pong message
-    configuration_parameters:
-      PORT: '1514'
-      PROTOCOL: 'tcp'
-    metadata:
-      port: '1514'
-      valid_protocol: ['tcp']
-      multiple_pings: false
-
-
-  - name: Command config wazuh manager for send the #pong message
-    description: Command config wazuh manager for send the #pong message
-    configuration_parameters:
-      PORT: '56000'
-      PROTOCOL: 'tcp'
-    metadata:
-      port: '56000'
-      valid_protocol: ['tcp']
-      multiple_pings: false
-
-
-  - name: Command config wazuh manager for send the #pong message
-    description: Command config wazuh manager for send the #pong message
-    configuration_parameters:
-      PORT: '1514'
-      PROTOCOL: 'udp'
-    metadata:
-      port: '1514'
-      valid_protocol: ['udp']
-      multiple_pings: false
-
-  - name: Command config wazuh manager for send the #pong message
-    description: Command config wazuh manager for send the #pong message
-    configuration_parameters:
-      PORT: '56000'
-      PROTOCOL: 'udp'
-    metadata:
-      port: '56000'
-      valid_protocol: ['udp']
-      multiple_pings: false
-
-
-  - name: Command config wazuh manager for send the #pong message
-    description: Command config wazuh manager for send the #pong message
-    configuration_parameters:
-      PORT: '1514'
-      PROTOCOL: 'udp,tcp'
-    metadata:
-      port: '1514'
-      valid_protocol: ['udp','tcp']
-      multiple_pings: true
-
-
-  - name: Command config wazuh manager for send the #pong message
-    description: Command config wazuh manager for send the #pong message
-    configuration_parameters:
-      PORT: '56000'
-      PROTOCOL: 'udp,tcp'
-    metadata:
-      port: '56000'
-      valid_protocol: ['udp','tcp']
-      multiple_pings: true
-
-
-  - name: Command config wazuh manager for send the #pong message
-    description: Command config wazuh manager for send the #pong message
-    configuration_parameters:
-      PORT: '1514'
-      PROTOCOL: 'tcp,udp'
-    metadata:
-      port: '1514'
-      valid_protocol: ['tcp','udp']
-      multiple_pings: true
-
-  - name: Command config wazuh manager for send the #pong message
-    description: Command config wazuh manager for send the #pong message
-    configuration_parameters:
-      PORT: '56000'
-      PROTOCOL: 'tcp,udp'
-    metadata:
-      port: '56000'
-      valid_protocol: ['tcp','udp']
       multiple_pings: true

@@ -122,7 +122,7 @@ http {
         # This side may be permissive: it is a different connection from the backend one.
         ssl_protocols TLSv1.2 TLSv1.3;
 
-        # [!] At or above remoted's `<remote><https><max_body_size>`, 10 MiB by default; NGINX defaults to 1 MB -- see 3.2.
+        # [!] At or above remoted's `remote.https.max_body_size`, 10 MiB by default; NGINX defaults to 1 MB -- see 3.2.
         client_max_body_size 10m;
 
         location / {

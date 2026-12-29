@@ -25,7 +25,7 @@ enum class Level; // Defined in base/logging.hpp, which includes this header.
  * Files are opened per line with O_APPEND, so a rename/rotation of the file is picked up by the next line. A newly
  * created file gets mode 0660 and, only when the process runs as root, the group in ManagerLogOptions::groupName.
  *
- * Life cycle: main() calls initManager() in manager mode right after loading /etc/wazuh-manager/wazuh-manager.conf,
+ * Life cycle: main() calls initManager() in manager mode right after loading /etc/wazuh-manager/wazuh-manager.yml,
  * before the RLIMIT warnings and before goDaemon(). The mutex crosses the fork()s of goDaemon() only because no other
  * thread exists yet. The state (options, dependencies, mutex) is never destroyed, so lines emitted by the exit handlers
  * or by late threads after main() returns never touch a destroyed mutex.

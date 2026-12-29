@@ -40,14 +40,15 @@ def restart_wazuh_expect_error() -> None:
     services.control_service("stop")
 
 
-def _case_value_matches_effective(template_value, effective_value):
-    """Compare a raw template string against the effective (native-typed) value the loader produced."""
-    if isinstance(effective_value, list):
-        expected = sorted(item.strip().lower() for item in str(template_value).split(','))
-        return expected == sorted(str(item).lower() for item in effective_value)
-    if isinstance(effective_value, bool):
-        return str(template_value).lower() in (('yes', 'true') if effective_value else ('no', 'false'))
-    return str(effective_value) == str(template_value)
+def _assert_case_values_in_effective(case_values, effective, path='remote'):
+    """Every option the case sets is in the effective configuration with the same value."""
+    for key, value in case_values.items():
+        assert key in effective, f"'{path}.{key}' missing from the effective configuration: {effective}"
+        if isinstance(value, dict):
+            _assert_case_values_in_effective(value, effective[key], f"{path}.{key}")
+        else:
+            assert effective[key] == value, \
+                f"{path}.{key}: case value '{value}' not reflected in effective '{effective[key]}'"
 
 
 @pytest.fixture
@@ -90,22 +91,7 @@ def get_real_configuration(test_configuration):
     else:
         pytest.fail(f"The cluster API never became ready for the configuration comparison: {last_error}")
 
-    for element in test_configuration.get("sections", {})[0]["elements"]:
-        for key, content in element.items():
-            if key == "legacy":
-                for child in content.get("elements", []):
-                    for child_key, child_content in child.items():
-                        template_value = child_content["value"]
-                        assert child_key in effective["legacy"], \
-                            f"'{child_key}' missing from the effective legacy block: {effective['legacy']}"
-                        assert _case_value_matches_effective(template_value, effective["legacy"][child_key]), \
-                            f"legacy.{child_key}: template '{template_value}' not reflected in " \
-                            f"effective '{effective['legacy'][child_key]}'"
-            else:
-                template_value = content["value"]
-                assert key in effective, f"'{key}' missing from the effective remote section: {effective}"
-                assert _case_value_matches_effective(template_value, effective[key]), \
-                    f"{key}: template '{template_value}' not reflected in effective '{effective[key]}'"
+    _assert_case_values_in_effective(test_configuration["sections"]["remote"], effective)
 
     return effective
 

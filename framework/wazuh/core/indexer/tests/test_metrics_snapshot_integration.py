@@ -6,7 +6,7 @@
 Integration and regression tests for the manager metrics snapshot indexing pipeline.
 
 Integration tests require a real OpenSearch instance reachable with the credentials the
-manager itself would use (TLS + basic auth, matching indexer.ssl in wazuh-manager.conf;
+manager itself would use (TLS + basic auth, matching indexer.ssl in wazuh-manager.yml;
 plain HTTP OpenSearch is not a config this pipeline ever runs against). They write into the
 real wazuh-metrics-* data streams, so they only run when OPENSEARCH_URL is set explicitly;
 with it unset they are skipped, whatever is listening on localhost. Configure via:

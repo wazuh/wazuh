@@ -1,0 +1,18 @@
+cluster:
+  name: "wazuh"
+  node_name: "node01"
+  node_type: "master"
+  port: 1516
+  bind_addr: "0.0.0.0"
+  nodes:
+    - "127.0.0.1"
+  hidden: false
+
+vulnerability-detection:
+  enabled: false
+  feed-update-interval: "60m"
+
+# A repository that never resolves (RFC 2606), so repository upgrades fail with 1822 whatever
+# packages.wazuh.com publishes. No scheme, so a request with use_http is still refused (1829).
+task-manager:
+  wpk_repository: "wpk-repository.invalid/wpk/"

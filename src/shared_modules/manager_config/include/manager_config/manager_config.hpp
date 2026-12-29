@@ -1,5 +1,6 @@
 /*
- * Wazuh manager configuration loader (/etc/wazuh-manager/wazuh-manager.conf, strict XML; or a YAML text).
+ * Wazuh manager configuration loader (/etc/wazuh-manager/wazuh-manager.yml; the previous version's XML file is
+ * still read by the converter).
  * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it and/or modify it
@@ -39,15 +40,25 @@ namespace manager_config
         Yaml
     };
 
+    /// Name of the manager configuration file, inside /etc/wazuh-manager.
+    inline constexpr std::string_view CONFIG_FILE_NAME = "wazuh-manager.yml";
+    /// Name of the previous version's XML configuration file, which only the converter (migrate-to-yml) reads.
+    inline constexpr std::string_view LEGACY_CONFIG_FILE_NAME = "wazuh-manager.conf";
+
     struct LoadOptions
     {
         /// Check that the certificate/key files named in the document exist (relative paths resolve against `home`).
         bool checkFiles {true};
         /// Manager home used to resolve relative paths; empty = current working directory.
         std::filesystem::path home {};
-        /// Language of the text or file to load.
-        Format format {Format::Xml};
+        /// Language of the text or file to load. XML is the previous version's language, kept for the converter.
+        Format format {Format::Yaml};
     };
+
+    /// When `missing` is a CONFIG_FILE_NAME that does not exist and the previous version's LEGACY_CONFIG_FILE_NAME is
+    /// beside it, the sentence that tells how to convert that file; nothing otherwise. The file loaders append it to
+    /// their not-found error.
+    std::optional<std::string> legacyConfigHint(const std::filesystem::path& missing);
 
     /// Effective configuration: parsed text, validated against the embedded schema, defaults filled, semantics checked.
     class Document

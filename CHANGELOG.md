@@ -6,7 +6,7 @@
 
 | Issue | Comment |
 |-------|---------|
-| [#41974](https://github.com/wazuh/wazuh/issues/41974) | Added YAML support to the manager configuration library and the `wazuh-manager-conf migrate-to-yml` command, which converts `wazuh-manager.conf` to YAML (to standard output, to a new file, as a check, or as the upgrade step that writes `wazuh-manager.yml` and keeps the original as `wazuh-manager.conf.deprecated_backup`). The library also reports where each value sits in a YAML text, for masking secrets. The manager still reads `wazuh-manager.conf` |
+| [#41974](https://github.com/wazuh/wazuh/issues/41974) | Added YAML support to the manager configuration library and the `wazuh-manager-conf migrate-to-yml` command, which converts `wazuh-manager.conf` to YAML (to standard output, to a new file, as a check, or as the upgrade step that writes `wazuh-manager.yml` and keeps the original as `wazuh-manager.conf.deprecated_backup`). The library also reports where each value sits in a YAML text, for masking secrets |
 
 #### Changed
 
@@ -18,6 +18,7 @@
 | [#42058](https://github.com/wazuh/wazuh/issues/42058) | Updated the bundled libyaml to 0.2.5. |
 | [#41984](https://github.com/wazuh/wazuh/issues/41984) | Logged the ids of the agents the disconnected-agent vulnerability rescan could not scan, with the indexer cause of each when there is one, up to 20 ids. |
 | [#41994](https://github.com/wazuh/wazuh/issues/41994) | The Vulnerability Scanner no longer writes the content of the reports it sends to the Engine to the log; the log quotes at most the first 512 bytes of the Engine's answer, with control characters escaped |
+| [#41974](https://github.com/wazuh/wazuh/issues/41974) | Changed the manager configuration to `/etc/wazuh-manager/wazuh-manager.yml` (YAML). Fresh installations generate it; an upgrade from 5.0 converts `wazuh-manager.conf`, keeps the original as `wazuh-manager.conf.deprecated_backup` and leaves the manager stopped when the conversion fails. Every daemon, the engine and `wazuh-manager-conf` read the YAML file; the Server API exchanges it as `application/yaml` and masks the cluster key in the raw file by position |
 
 #### Removed
 

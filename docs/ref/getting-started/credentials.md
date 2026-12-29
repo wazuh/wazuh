@@ -326,7 +326,7 @@ itself cannot run" covers a caller that is not root, when the resolver runs (thr
 
 On `start`, `restart` and `reload`, `wazuh-manager-control` checks in this order, and refuses on the first failure:
 
-1. the configuration file itself — XML, schema and cross-field rules (`wazuh-manager-conf --skip-file-checks
+1. the configuration file itself — YAML syntax, schema and cross-field rules (`wazuh-manager-conf --skip-file-checks
    validate`), so a configuration mistake is reported with the validator's `(1244)` verdict and the JSON pointer of
    the option, not as a credentials problem: `--check` reads the [configured file names](#configured-file-names)
    from that file;
@@ -337,7 +337,7 @@ On `start`, `restart` and `reload`, `wazuh-manager-control` checks in this order
    also refuses an out-of-range internal option and a `/etc/wazuh-manager/client.keys` the service user cannot
    open (`wazuh-manager-authd -t`).
 
-A refusal at step 1 or 3 prints `wazuh-manager.conf: Configuration error. Exiting` (or
+A refusal at step 1 or 3 prints `wazuh-manager.yml: Configuration error. Exiting` (or
 `<daemon>: Configuration error. Exiting` for a daemon's own test), `{"error":20,…}` with `-j`, and writes the
 validator's verdict to `logs/wazuh-manager.log`. When `bin/wazuh-manager-resolve-credentials` is missing or not
 executable, step 2 and `--prestart` are skipped and the start goes on with no credential check at all.
@@ -459,32 +459,32 @@ The resolver checks the files the daemons are configured to serve, under whateve
 
 | Options | Set in | Default | A relative value |
 |---------|--------|---------|------------------|
-| `remote.https.certificate`, `remote.https.key` (agent listener) | `/etc/wazuh-manager/wazuh-manager.conf` | `/etc/wazuh-manager/certs/remoted.pem`, `/etc/wazuh-manager/certs/remoted-key.pem` | resolves against `/var/wazuh-manager`, so it is outside `certs/` and refused |
-| `auth.ssl_manager_cert`, `auth.ssl_manager_key` (enrollment) | `/etc/wazuh-manager/wazuh-manager.conf` | the agent listener's pair | same |
-| `remote.https.ca_certificate` (the agents' bundle, `GET /cacerts`) | `/etc/wazuh-manager/wazuh-manager.conf` | `/etc/wazuh-manager/certs/root-ca.pem` | same |
+| `remote.https.certificate`, `remote.https.key` (agent listener) | `/etc/wazuh-manager/wazuh-manager.yml` | `/etc/wazuh-manager/certs/remoted.pem`, `/etc/wazuh-manager/certs/remoted-key.pem` | resolves against `/var/wazuh-manager`, so it is outside `certs/` and refused |
+| `auth.ssl_manager_cert`, `auth.ssl_manager_key` (enrollment) | `/etc/wazuh-manager/wazuh-manager.yml` | the agent listener's pair | same |
+| `remote.https.ca_certificate` (the agents' bundle, `GET /cacerts`) | `/etc/wazuh-manager/wazuh-manager.yml` | `/etc/wazuh-manager/certs/root-ca.pem` | same |
 | `https.cert`, `https.key` (Server API) | `/var/wazuh-manager/api/configuration/api.yaml` | `apid.pem`, `apid-key.pem` | resolves against `/etc/wazuh-manager/certs`, so a bare file name is the usual form |
-| `indexer.ssl.certificate_authorities` (the indexer's CAs) | `/etc/wazuh-manager/wazuh-manager.conf` | none (an empty list); the generated configuration lists `/etc/wazuh-manager/certs/indexer-ca.pem` | resolves against `/var/wazuh-manager`, so it is refused |
-| `indexer.ssl.certificate`, `indexer.ssl.key` (the client pair) | `/etc/wazuh-manager/wazuh-manager.conf` | none (no client pair), as in the generated configuration | same |
+| `indexer.ssl.certificate_authorities` (the indexer's CAs) | `/etc/wazuh-manager/wazuh-manager.yml` | none (an empty list); the generated configuration lists `/etc/wazuh-manager/certs/indexer-ca.pem` | resolves against `/var/wazuh-manager`, so it is refused |
+| `indexer.ssl.certificate`, `indexer.ssl.key` (the client pair) | `/etc/wazuh-manager/wazuh-manager.yml` | none (no client pair), as in the generated configuration | same |
 
 - **Only directly in `/etc/wazuh-manager/certs`.** The service account can edit both configuration files, so a name
   anywhere else, or one with a `.` or `..` component, is refused and never opened:
-  `INVALID remote.https.certificate: /etc/ssl/listener.pem is outside /etc/wazuh-manager/certs, the only place the resolver checks (set in /etc/wazuh-manager/wazuh-manager.conf)`.
+  `INVALID remote.https.certificate: /etc/ssl/listener.pem is outside /etc/wazuh-manager/certs, the only place the resolver checks (set in /etc/wazuh-manager/wazuh-manager.yml)`.
 - **The same checks** as for the default names: owner and mode (`root:wazuh-manager 0640`) and content. authd's
   pair, like remoted's, must chain to the agents' bundle on its own.
 - **Only the default names are issued.** A pair under another name is yours to stage; at `--prestart` an absent one is
-  `MISSING /etc/wazuh-manager/certs/listener.pem: configured as remote.https.certificate in /etc/wazuh-manager/wazuh-manager.conf; stage the pair (the resolver issues only remoted.pem, remoted-key.pem, apid.pem, apid-key.pem)`.
+  `MISSING /etc/wazuh-manager/certs/listener.pem: configured as remote.https.certificate in /etc/wazuh-manager/wazuh-manager.yml; stage the pair (the resolver issues only remoted.pem, remoted-key.pem, apid.pem, apid-key.pem)`.
   While authd keeps the default names, `remoted.pem` is still issued for it. A bundle under another name is
   never created either (`… stage the agents' CA bundle there`).
-- **A turned-off listener** (`auth.disabled` set to `yes`, `https.enabled: false` in `api.yaml`, or `no` in any
+- **A turned-off listener** (`auth.disabled` set to `true`, `https.enabled: false` in `api.yaml`, or `no` in any
   case, quoted or not, as the Server API reads it) has its pair's files neither judged nor reported missing, but its
   configured names still obey the location rule above: a name outside `/etc/wazuh-manager/certs` is `INVALID` and
   refuses the start (error 22) even while that listener is off. `--install` still issues the default pairs whose
   names are configured.
-- **Reading the configuration.** Every mode, `--check` included, reads `wazuh-manager.conf` through
+- **Reading the configuration.** Every mode, `--check` included, reads `wazuh-manager.yml` through
   `wazuh-manager-conf --skip-file-checks dump` and parses `api.yaml`; an absent `api.yaml`, or an option it does
   not set, means the Server API's default. When either cannot be read (the reader fails, does not answer within 60
   seconds and is stopped, or prints something other than a JSON object), the default names are checked and the start
-  is refused: `INVALID /etc/wazuh-manager/wazuh-manager.conf: cannot read the TLS paths (wazuh-manager-conf exited with 1); run wazuh-manager-conf validate`,
+  is refused: `INVALID /etc/wazuh-manager/wazuh-manager.yml: cannot read the TLS paths (wazuh-manager-conf exited with 1); run wazuh-manager-conf validate`,
   `INVALID /var/wazuh-manager/api/configuration/api.yaml: not valid YAML (line 3)`. An `api.yaml` replaced by a
   symbolic link is `UNSAFE`.
 
@@ -494,7 +494,7 @@ For the indexer connection:
   `certificate_authorities` lists it, and the client pair only while `certificate` and `key` name
   `indexer-connector.pem` and `indexer-connector-key.pem` ([Indexer trust](#indexer-trust)). Any other listed or
   configured file is yours to stage: checked, never written, and at `--prestart` an absent one is
-  `MISSING /etc/wazuh-manager/certs/manager-client.pem: configured as indexer.ssl.certificate in /etc/wazuh-manager/wazuh-manager.conf; stage a pair issued by the indexer's CA for this node (the resolver imports only indexer-connector.pem and indexer-connector-key.pem)`
+  `MISSING /etc/wazuh-manager/certs/manager-client.pem: configured as indexer.ssl.certificate in /etc/wazuh-manager/wazuh-manager.yml; stage a pair issued by the indexer's CA for this node (the resolver imports only indexer-connector.pem and indexer-connector-key.pem)`
   or `MISSING …: configured in indexer.ssl.certificate_authorities in …; stage the indexer's CA there`.
 - **Every listed CA file counts.** The connector merges them, so the client pair may chain to any of them, and each
   must hold only CA certificates.
@@ -503,9 +503,9 @@ For the indexer connection:
 - **No client pair** (`certificate` and `key` both empty, the default) means none is wanted or imported: the connector
   authenticates with the `wazuh-manager` user and the indexer password alone. Set both for an indexer that requires
   client certificates. One set without the other is refused:
-  `INVALID indexer.ssl.key: must be set together with indexer.ssl.certificate (set in /etc/wazuh-manager/wazuh-manager.conf)`.
-- A configuration with no `<ssl>` block takes the schema's defaults, an empty CA list and no client pair, so nothing
-  is imported or required; the generated configuration always has the block.
+  `INVALID indexer.ssl.key: must be set together with indexer.ssl.certificate (set in /etc/wazuh-manager/wazuh-manager.yml)`.
+- A configuration without `indexer.ssl` takes the schema's defaults, an empty CA list and no client pair, so nothing
+  is imported or required; the generated configuration always has the section.
 
 ### Subject alternative names
 
@@ -584,7 +584,7 @@ An export that holds any file root may not trust is refused as a whole: nothing 
 An import interrupted halfway, with the marker written but not every file, is recognised: `--check` lets the start
 through, and the `--prestart` that follows finishes it.
 
-`<indexer><ssl><certificate_authorities><ca>` in the generated configuration names
+`indexer.ssl.certificate_authorities` in the generated configuration lists
 `/etc/wazuh-manager/certs/indexer-ca.pem` and sets no client pair.
 
 ### Using certificates issued elsewhere
@@ -612,13 +612,13 @@ Every node resolves credentials for itself. The cluster synchronizes `client.key
 - **Back up each node's credentials with it.** The cluster does not restore them: a worker's backup must carry
   `ca/`, `export/`, `local.env` and `certs/` together, since the start checks the pairs against that CA. See the
   [worker node backup](../backup-restore.md#worker-node-backup).
-- **Only a node configured as master seeds `rbac.db`**, and every node is one until you edit its `<cluster>`
-  block: a fresh install generates the configuration with `node_type` `master`, so a worker seeds `rbac.db` and
+- **Only a node configured as master seeds `rbac.db`**, and every node is one until you edit its `cluster`
+  section: a fresh install generates the configuration with `node_type` `master`, so a worker seeds `rbac.db` and
   publishes `export/credentials.env` at install, like the master. Once the node is configured as a worker, the
   resolver seeds and publishes nothing more, and the Server API does not run there: the worker's `rbac.db` and
   `export/credentials.env` authenticate nothing while it stays a worker. Read the passwords on the master. The role
   is read with every other setting (`wazuh-manager-conf --skip-file-checks dump`); when the configuration cannot be
-  read, nothing is seeded and the start refuses (`INVALID /etc/wazuh-manager/wazuh-manager.conf: cannot read the TLS paths (…)`).
+  read, nothing is seeded and the start refuses (`INVALID /etc/wazuh-manager/wazuh-manager.yml: cannot read the TLS paths (…)`).
 - **`rbac.db` is not replicated**, and an existing one is never touched. A node promoted to master serves its own
   database: the one it seeded at install, or one seeded at its first start as master when it holds none. Supply
   the same `WAZUH_MANAGER_API_PASSWORD` and `WAZUH_MANAGER_WUI_PASSWORD` in every node's `local.env` **before

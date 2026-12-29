@@ -6,7 +6,7 @@ Active Response (AR) is rebuilt in 5.x. The 4.x XML in `ossec.conf`, the agent-s
 
 ## Breaking changes at a glance
 
-- The 4.x **manager's** `<command>` / `<active-response>` blocks have no 5.x equivalent: the manager reads `/etc/wazuh-manager/wazuh-manager.conf`, where an unknown section such as `<active-response>` is a configuration error that stops the start. `ar.conf` is gone.
+- The 4.x **manager's** `<command>` / `<active-response>` blocks have no 5.x equivalent: the manager reads `/etc/wazuh-manager/wazuh-manager.yml`, where an unknown section such as `active-response` is a configuration error that stops the start. `ar.conf` is gone.
 - The **agent's** local `ossec.conf` keeps an `<active-response>` block: `wazuh-execd` still reads `<disabled>` and `<repeated_offenders>` from it, plus the new `<allowlist>` (see the [agent configuration reference](../../ref/modules/active-response/configuration.md#agent-configuration)). A `<command>` block left in an agent's `ossec.conf` or `agent.conf` is ignored with `(1223): 'command' is no longer supported and will be ignored. Active Response commands are not defined in the configuration file.`
 - AR is created under **Explore → Active Responses**. Each channel carries `name`, `description`, `enabled`, `executable`, `extra_arguments` (a single string, not an array), `type` (`stateful` / `stateless`), `stateful_timeout` (seconds), `location` (`local` / `defined-agent` / `all`), `agent_id`.
 - Matching (`<rules_id>` / `<level>` / `<rules_group>`) moves to the query of an Alerting monitor of type **Active Response**.
@@ -708,7 +708,7 @@ Pick the rows that match your 4.14 inventory and validate those scenarios before
 
 - Every 4.x `<active-response>` block has a matching entity in **Explore → Active Responses** with the values from the inventory.
 - Custom scripts under `/var/ossec/active-response/bin/` use the 5.x JSON contract (no references to `parameters.alert.data.*` or the `add` / `delete` inbound commands).
-- `wazuh-manager.conf` passes `/var/wazuh-manager/bin/wazuh-manager-conf validate` (no 4.x `<command>` or `<active-response>` section carried over). Agents keep only `<disabled>`, `<repeated_offenders>` and `<allowlist>` (plus the installer's `<ca_store>` / `<ca_verification>`) in their `<active-response>` block.
+- `wazuh-manager.yml` passes `/var/wazuh-manager/bin/wazuh-manager-conf validate` (no 4.x `<command>` or `<active-response>` section carried over). Agents keep only `<disabled>`, `<repeated_offenders>` and `<allowlist>` (plus the installer's `<ca_store>` / `<ca_verification>`) in their `<active-response>` block.
 - The smoke test from [Migration steps](#migration-steps) (step 5) passes for at least one migrated AR.
 
 ---

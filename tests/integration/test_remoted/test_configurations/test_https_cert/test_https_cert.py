@@ -108,7 +108,7 @@ def test_https_cert_chain(test_configuration, test_metadata, configure_local_int
     parameters:
         - test_configuration
             type: dict
-            brief: Configuration applied to wazuh-manager.conf.
+            brief: Configuration applied to wazuh-manager.yml.
         - test_metadata:
             type: dict
             brief: Test case metadata.
@@ -120,7 +120,7 @@ def test_https_cert_chain(test_configuration, test_metadata, configure_local_int
             brief: Truncate all the log files and json alerts files before and after the test execution.
         - set_wazuh_configuration:
             type: fixture
-            brief: Apply changes to the wazuh-manager.conf configuration.
+            brief: Apply changes to the wazuh-manager.yml configuration.
         - daemons_handler:
             type: fixture
             brief: Starts/Restarts the daemons indicated in `daemons_handler_configuration` before each test,
@@ -159,7 +159,7 @@ def test_https_cert_foreign_ca_rejected(test_configuration, test_metadata, confi
     parameters:
         - test_configuration
             type: dict
-            brief: Configuration applied to wazuh-manager.conf.
+            brief: Configuration applied to wazuh-manager.yml.
         - test_metadata:
             type: dict
             brief: Test case metadata.
@@ -171,7 +171,7 @@ def test_https_cert_foreign_ca_rejected(test_configuration, test_metadata, confi
             brief: Truncate all the log files and json alerts files before and after the test execution.
         - set_wazuh_configuration:
             type: fixture
-            brief: Apply changes to the wazuh-manager.conf configuration.
+            brief: Apply changes to the wazuh-manager.yml configuration.
         - daemons_handler:
             type: fixture
             brief: Starts/Restarts the daemons indicated in `daemons_handler_configuration` before each test,

@@ -3,7 +3,7 @@
 #
 # 4.x (the package ships bin/agent-auth): <client><server> address/port from MANAGER_HOST/MANAGER_PORT,
 #      enrollment through authd on AUTHD_PORT with the shared password AUTHD_PASSWORD — the manager
-#      ships <auth><use_password>yes</use_password>, so without it authd answers "Invalid password".
+#      ships auth.use_password: true, so without it authd answers "Invalid password".
 # 5.x (no agent-auth in the package): enrollment ONLY through POST /enroll on the HTTPS listener with
 #      an enrollment token (WAZUH_ENROLLMENT_TOKEN, minted on the manager by create_token.sh). The
 #      packaged register_configure_agent.sh is the official implementation: it decodes the token with

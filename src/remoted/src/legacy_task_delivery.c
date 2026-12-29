@@ -915,7 +915,7 @@ STATIC void legacy_task_deliver_ca(const char *agent_id, const char *task_id, co
         // Before any file read and any wire step: with the option off, this push is byte-for-byte
         // what it was before CA delivery existed.
         mdebug1("legacy_task_delivery: agent '%s': CA delivery is disabled "
-                "(<remote><legacy><ca_delivery>), not sending the manager CA for task '%s'",
+                "(remote.legacy.ca_delivery), not sending the manager CA for task '%s'",
                 agent_id, task_id);
         return;
     }

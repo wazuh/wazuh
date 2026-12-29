@@ -122,7 +122,7 @@ Built as the `inventory_sync_server_testtool` CMake target (into `src/build/bin/
 
 ```text
 inventory_sync_server_testtool <input.json>|<directory>
-                               [--config <file>]        # module config: clusterName + <indexer> block
+                               [--config <file>]        # module config: clusterName + indexer object
                                [--logFile <file>]       # scanner log lines, "function():message" format
                                [--wait <seconds>]       # settle time after the last session (default 3)
                                [--feed-timeout <secs>]  # how long to retry 503 feed-not-ready (default 300)
@@ -198,7 +198,7 @@ Set it explicitly only to deliberately exercise the mismatch path.
 
 The `--config` file is the same JSON the QA suite uses (`qa/config.json`): a
 `clusterName` (which the driver stamps into every session's `Start.cluster_name`, since the server
-answers `403` on a cluster mismatch; `cluster01` when absent), the `<indexer>` block with the hosts the module and the
+answers `403` on a cluster mismatch; `cluster01` when absent), the `indexer` object with the hosts the module and the
 scanner should reach, `username`/`password` for the indexer, and an optional `internal_options`
 string of `key=value` lines handed to the indexer client's runtime as its internal options (for
 example `"wazuh_modules.indexer_client_request_timeout_ms=2000"`, which the sweep IT uses to shorten

@@ -1,11 +1,6 @@
 - sections:
-    - section: remote
-      elements:
-        - https:
-            elements:
-              - certificate:
-                  value: 'CERTIFICATE'
-              - key:
-                  value: 'KEY'
-              - ca_certificate:
-                  value: 'CA_CERTIFICATE'
+    remote:
+      https:
+        certificate: CERTIFICATE
+        key: KEY
+        ca_certificate: CA_CERTIFICATE

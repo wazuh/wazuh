@@ -1,15 +1,15 @@
 # Inventory Sync Server Configuration
 
-The Inventory Sync Server module has no XML configuration block of its own. It is registered
-unconditionally and reads the `<indexer>` block for its connection to the indexer; everything else is
+The Inventory Sync Server module has no configuration section of its own. It is registered
+unconditionally and reads the `indexer` section for its connection to the indexer; everything else is
 tuned through internal options.
 
 ## Configuration Sources
 
 | Source | What it provides |
 |---|---|
-| `<indexer>` in the manager configuration | Indexer hosts and TLS material |
-| `<cluster>` in the manager configuration | The cluster name stamped onto every document |
+| `indexer` in the manager configuration | Indexer hosts and TLS material |
+| `cluster.name` in the manager configuration | The cluster name stamped onto every document |
 | Internal options | Every transport and indexer-bucket tunable listed below, plus the `indexer_client_*` family of the shared runtime |
 
 Three values are deliberately NOT configurable:
@@ -40,7 +40,7 @@ configuration, before the daemon forks, so `wazuh-manager-modulesd -t` reports i
 `wazuh-manager-control check` and every start, restart or reload refuse it (error 20). Values are
 parsed as decimal; a leading zero does not mean octal.
 
-These options and the `<indexer>` block are read once, when `wazuh-manager-modulesd` starts: a change
+These options and the `indexer` section are read once, when `wazuh-manager-modulesd` starts: a change
 takes effect at the next restart (or `reload`, which restarts modulesd). The module also reads
 [`vulnerability-detection.enabled`](../vulnerability-scanner/configuration.md#enabled) at start, to
 know whether this node's scanner will serve the vulnerability-detection lane before the scanner
@@ -750,7 +750,7 @@ The path is fixed, so the fault is always on disk. Check `/var/wazuh-manager/que
 
 ### `/stats` and `/config` answer 503
 
-Either no configured indexer host is healthy (check the `<indexer>` hosts and that the indexer is
+Either no configured indexer host is healthy (check `indexer.hosts` and that the indexer is
 running; expected while the indexer starts up after the manager), or the `agent-state` bucket refused
 the report because its quota is full or the module is stopping. Before 5.x a report the queue could not
 take was acknowledged with `200` and lost; it is now a `503` and the agent re-sends. Raise

@@ -8,9 +8,9 @@
  */
 
 /*
- * Manager configuration (/etc/wazuh-manager/wazuh-manager.conf) for the C daemons.
+ * Manager configuration (/etc/wazuh-manager/wazuh-manager.yml) for the C daemons.
  *
- * Thin C layer over the manager_config library (src/shared_modules/manager_config): the XML file is
+ * Thin C layer over the manager_config library (src/shared_modules/manager_config): the YAML file is
  * loaded, validated against the embedded schema and completed with its defaults once per process; the
  * daemons then read their sections as cJSON through w_mconf_section() and fill their structs with the
  * Read_*_JSON() readers of this library. Manager only: never compiled for the agent.
@@ -32,7 +32,7 @@ struct cJSON;
  * with a different path (`-c`) replaces the document -- libwazuh's readers (cluster_utils.c,
  * debug_op.c, see mconf_hook.h) may have made libconfig load the default file before main() got here.
  *
- * @param cfgfile Path of the XML file (WAZUHCONF or the `-c` argument).
+ * @param cfgfile Path of the configuration file (WAZUHCONF or the `-c` argument).
  * @return 0 on success, -1 otherwise (the reason is logged with CONFIG_INVALID).
  */
 int w_mconf_load(const char *cfgfile);
@@ -77,8 +77,8 @@ long w_mconf_json_time(const struct cJSON *item);
  */
 long w_mconf_json_size(const struct cJSON *item);
 
-/** @brief Log XML_VALUEERR for `element` with the item printed as text. */
-void w_mconf_json_invalid(const char *element, const struct cJSON *item);
+/** @brief Log MCONF_VALUEERR for `option` with the item printed as text. */
+void w_mconf_json_invalid(const char *option, const struct cJSON *item);
 
 #endif /* CLIENT */
 

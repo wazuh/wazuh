@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Global endpoint prefix (<remote><https><global_prefix>) support.
+// Global endpoint prefix (remote.https.global_prefix) support.
 //
 // The prefix is part of the request target the manager ROUTES on; it plays no part in
 // authentication (the wazuh-agent+jwt bearer binds the agent's identity, not the URL).

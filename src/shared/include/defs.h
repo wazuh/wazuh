@@ -443,7 +443,7 @@ https://www.gnu.org/licenses/gpl.html\n"
 #ifdef CLIENT
 #define WAZUHCONF "etc/ossec.conf"
 #else
-#define WAZUHCONF WAZUH_MANAGER_CONF_DIR "/wazuh-manager.conf"
+#define WAZUHCONF WAZUH_MANAGER_CONF_DIR "/wazuh-manager.yml"
 #endif
 #else
 #define WAZUHCONF "ossec.conf"

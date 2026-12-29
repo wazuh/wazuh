@@ -1,7 +1,7 @@
 - name: 'Use source ip yes, Let manager decide, use_source_ip enabled'
   description: 'Let manager decide, use_source_ip enabled: register'
   configuration_parameters:
-    USE_SOURCE_IP: 'yes'
+    USE_SOURCE_IP: true
   metadata:
     use_source_ip: 'yes'
     input: "OSSEC A:'user1' IP:'src'\n"
@@ -15,7 +15,7 @@
 - name: 'Use source ip yes, Override use_source_ip'
   description: 'Setting IP overrides the setting'
   configuration_parameters:
-    USE_SOURCE_IP: 'yes'
+    USE_SOURCE_IP: true
   metadata:
     use_source_ip: 'yes'
     input: "OSSEC A:'user1' IP:'10.10.10.10'\n"
@@ -29,7 +29,7 @@
 - name: 'Use source ip yes, Not specific IP'
   description: 'Not specific IP'
   configuration_parameters:
-    USE_SOURCE_IP: 'yes'
+    USE_SOURCE_IP: true
   metadata:
     use_source_ip: 'yes'
     input: "OSSEC A:'user1' \n"
@@ -43,7 +43,7 @@
 - name: 'Use source ip yes, Let manager decide - IPv6'
   description: 'Let manager decide'
   configuration_parameters:
-    USE_SOURCE_IP: 'yes'
+    USE_SOURCE_IP: true
   metadata:
     use_source_ip: 'yes'
     input: "OSSEC A:'user1' IP:'src'\n"
@@ -57,7 +57,7 @@
 - name: 'Use source ip yes, Not specific IPv6'
   description: 'Not specific IPv6'
   configuration_parameters:
-    USE_SOURCE_IP: 'yes'
+    USE_SOURCE_IP: true
   metadata:
     use_source_ip: 'yes'
     input: "OSSEC A:'user1' \n"
@@ -71,7 +71,7 @@
 - name: 'Use source ip no, Let manager decide, use_source_ip enabled'
   description: 'Let manager decide, use_source_ip enabled: register'
   configuration_parameters:
-    USE_SOURCE_IP: 'no'
+    USE_SOURCE_IP: false
   metadata:
     use_source_ip: 'no'
     input: "OSSEC A:'user1' IP:'src'\n"
@@ -85,7 +85,7 @@
 - name: 'Use source ip no, Override use_source_ip'
   description: 'Setting IP overrides the setting'
   configuration_parameters:
-    USE_SOURCE_IP: 'no'
+    USE_SOURCE_IP: false
   metadata:
     use_source_ip: 'no'
     input: "OSSEC A:'user1' IP:'10.10.10.10'\n"
@@ -99,7 +99,7 @@
 - name: 'Use source ip no, Not specific IP'
   description: 'Not specific IP'
   configuration_parameters:
-    USE_SOURCE_IP: 'no'
+    USE_SOURCE_IP: false
   metadata:
     use_source_ip: 'no'
     input: "OSSEC A:'user1' \n"
@@ -113,7 +113,7 @@
 - name: 'Use source ip no, Let manager decide - IPv6'
   description: 'Let manager decide'
   configuration_parameters:
-    USE_SOURCE_IP: 'no'
+    USE_SOURCE_IP: false
   metadata:
     use_source_ip: 'no'
     input: "OSSEC A:'user1' IP:'src'\n"
@@ -127,7 +127,7 @@
 - name: 'Use source ip no, Not specific IPv6'
   description: 'Not specific IPv6'
   configuration_parameters:
-    USE_SOURCE_IP: 'no'
+    USE_SOURCE_IP: false
   metadata:
     use_source_ip: 'no'
     input: "OSSEC A:'user1' \n"

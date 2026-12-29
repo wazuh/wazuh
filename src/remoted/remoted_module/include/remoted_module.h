@@ -102,7 +102,7 @@ extern "C"
      */
     typedef struct remoted_module_config_t
     {
-        int port;                        ///< HTTPS listening port. Regular remote setting (wazuh-manager.conf),
+        int port;                        ///< HTTPS listening port. Regular remote setting (wazuh-manager.yml),
                                          ///< not an internal option. <=0 -> module default.
         bool worker_node;                ///< true if this manager is a cluster worker node.
         char cluster_name[256];          ///< Cluster name.
@@ -112,7 +112,7 @@ extern "C"
         int http_worker_threads;         ///< HTTPS handler worker-pool size. <=0 -> module default
                                          ///< (see remoted.http_worker_threads).
         long http_max_body_size;         ///< Transport body cap, bytes. Regular remote.https setting
-                                         ///< (wazuh-manager.conf), not an internal option. <=0 -> module
+                                         ///< (wazuh-manager.yml), not an internal option. <=0 -> module
                                          ///< default.
         int http_read_timeout;           ///< Seconds to wait for a full request on a connection (also covers
                                          ///< the TLS handshake window). <=0 -> module default
@@ -209,7 +209,7 @@ extern "C"
         int dual_stack;                ///< REMOTED_MODULE_HTTPS_DUAL_STACK_*; only applies to an IPv6 bind address.
 
         // Rate limits of the two UNAUTHENTICATED routes. Regular remote.https settings
-        // (wazuh-manager.conf), not internal options: an enrolling agent has no client.keys entry
+        // (wazuh-manager.yml), not internal options: an enrolling agent has no client.keys entry
         // and a trust-bootstrapping one has no anchor yet, so neither route can sit behind the
         // bearer-token gateway that bounds every other one. What they bound is the WORK BEHIND the
         // route (an authd round trip, and on a worker a cluster round trip to the master), not the

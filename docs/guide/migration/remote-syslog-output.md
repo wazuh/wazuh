@@ -2,7 +2,7 @@
 
 In previous Wazuh versions (4.x), forwarding alerts to remote log servers via Syslog was managed directly in the Wazuh manager's `ossec.conf` file using `<syslog_output>` configuration blocks handled by the `wazuh-csyslogd` daemon.
 
-Starting with Wazuh 5.0, these legacy backend Syslog forwarding capabilities have been removed from the manager: there is no `wazuh-csyslogd` daemon, and `<syslog_output>` is not a section of the manager's `wazuh-manager.conf`. Leaving the block in place is a startup error (`(1244): Invalid configuration at '/syslog_output': unknown option ...`, however many blocks there are), so remove it. Alert forwarding logic must now be configured directly through the Wazuh dashboard using the **Notifications** and **Alerting** dashboard plugins via webhooks.
+Starting with Wazuh 5.0, these legacy backend Syslog forwarding capabilities have been removed from the manager: there is no `wazuh-csyslogd` daemon, and `syslog_output` is not a section of the manager's `wazuh-manager.yml`. Carrying the 4.x block over as a `syslog_output` section is a startup error (`(1244): Invalid configuration at '/syslog_output': unknown option ...`), so leave it out. Alert forwarding logic must now be configured directly through the Wazuh dashboard using the **Notifications** and **Alerting** dashboard plugins via webhooks.
 
 The manager has no syslog output of its own: the engine writes events only to the Wazuh Indexer or to a local file (see the [`file` output](../../ref/modules/engine/ref-output.md#file); the shipped `file-output-integrations` output is disabled by default). Findings are produced by the indexer, not by the manager, so a file output never contains them.
 

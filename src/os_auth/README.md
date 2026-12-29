@@ -695,7 +695,7 @@ Things that follow from this, worth knowing when reading a log or a trace:
 
 ## Configuration
 
-The `<auth>` block and the `authd.*` internal options are documented in
+The `auth` section and the `authd.*` internal options are documented in
 [`docs/ref/modules/authd/configuration.md`](../../docs/ref/modules/authd/configuration.md).
 The ones that shape the behaviour described here:
 
@@ -726,7 +726,7 @@ store and re-enrollment — are catalogued, with their meaning, in the operator 
 | `unit_tests/os_auth/test_auth.c` | password handling |
 | `unit_tests/os_auth/test_auth_parse.c` | the enrollment message parser |
 | `unit_tests/os_auth/test_main-server.c` | `main-server.c` compiled on its own: the port-1515 idle-connection sweep, request reads split across TLS records or overflowing the buffer, `enqueue_pending_key()`'s insert and rollback, and `process_message()` on a duplicate name (`wdb_get_agent_info` and `w_request_agent_add_clustered` wrapped): the holder's row read with `mutex_keys` free, an unreadable row, a holder replaced once or on every read, and the worker branch, which judges nothing; and what `-t` judges of the start: the TLS material, `authd.debug`, and `client.keys` opened as the start opens it (read/write or read-only, an absent file judged by its directory) |
-| `unit_tests/os_auth/test_authd-config.c` | the `<auth>` block |
+| `unit_tests/os_auth/test_authd-config.c` | the `auth` section |
 | `unit_tests/os_auth/test_local-server.c` | the local-socket `add`/`remove`/`get` protocol: malformed key/id rejection (`9019`/`9020`), clustered forwarding; the `deadline_ms` refusals (`9032`) on both shapes and both node roles, the tolerance only applying to a deadline that exists, and the fail-safe readings of an absent or absurd value; the `token_*` verbs and `add` with `token_id`/`reenroll`, including that a re-enrollment keeps the record's groups while a first enrollment queues the ones it names (`w_mconf_section`, `wdb_get_agent_info`, `w_reenroll_verify` and `opendir`/`closedir` wrapped; the store and the X509 checks run for real on temporary files) |
 | `unit_tests/os_auth/test_enrollment_token_store.c` | the store on real temporary files: mode, atomicity, what the file never contains, consume/release/revoke, reload, the purge (what it removes, what it leaves and the file it does not rewrite when there is nothing to remove) and both limits: the cap of 5000 with its automatic purge, and the byte ceiling that undoes the entry instead of writing a store remoted would refuse |
 | `unit_tests/os_auth/test_enrollment_token_concurrency.c` | the store under real threads: a token with `max_uses` N admits exactly N concurrent enrollments (links the real logger, since cmocka's log expectations are thread-local) |

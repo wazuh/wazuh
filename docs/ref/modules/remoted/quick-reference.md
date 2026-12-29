@@ -8,7 +8,7 @@ links to the reference page that explains it.
 | Channel | Port | Serves | Enabled |
 |---|---|---|---|
 | HTTPS agent API | `1517` ([`remote.https.port`](configuration.md#httpsport)) | 5.x agents | always |
-| Legacy encrypted channel | `1514` TCP ([`remote.legacy.port`](configuration.md#legacyport), [`protocol`](configuration.md#legacyprotocol)) | 4.x agents | when [`remote.legacy.enabled`](configuration.md#legacyenabled) is `yes` — as the installer writes it |
+| Legacy encrypted channel | `1514` TCP ([`remote.legacy.port`](configuration.md#legacyport), [`protocol`](configuration.md#legacyprotocol)) | 4.x agents | when [`remote.legacy.enabled`](configuration.md#legacyenabled) is `true` — as the installer writes it |
 
 Every HTTPS route is served under [`https.global_prefix`](configuration.md#httpsglobal_prefix)
 (`/wazuh-manager/` by default); the routes are listed in [Architecture](architecture.md#endpoints)
@@ -45,7 +45,7 @@ Through the Server API, per cluster node:
 GET /cluster/{node_id}/daemons/stats?daemons_list=wazuh-manager-remoted   # both channels' counters
 GET /cluster/{node_id}/status                                            # readiness, from /status
 GET /cluster/{node_id}/daemons/remoted/tls                               # the /tls resource
-GET /cluster/{node_id}/configuration/request/remote                      # effective <remote>
+GET /cluster/{node_id}/configuration/request/remote                      # effective remote section
 ```
 
 ## What to watch
@@ -68,7 +68,7 @@ GET /cluster/{node_id}/configuration/request/remote                      # effec
 | Enrolling a large fleet at once | [`remote.https.enroll_rate_limit`](configuration.md#httpsenroll_rate_limit) (100 per second by default, for `POST /enroll`; at the default, 10 000 agents need at least ~100 s) |
 | Slow agent links | [`remoted.http_read_timeout`](configuration.md#remotedhttp_read_timeout) together with the agent's own budget — [Connection timing tuning](timing-tuning.md) |
 | Agents with unsynchronized clocks get `401 stale_token` | fix NTP; [`remoted.jwt_clock_skew`](configuration.md#remotedjwt_clock_skew) only as a stopgap |
-| No 4.x agent left | [`remote.legacy.enabled`](configuration.md#legacyenabled) `no` |
+| No 4.x agent left | [`remote.legacy.enabled`](configuration.md#legacyenabled) `false` |
 
 ## Protocol Example
 

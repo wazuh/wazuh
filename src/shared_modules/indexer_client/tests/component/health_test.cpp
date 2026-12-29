@@ -800,7 +800,7 @@ TEST_F(HealthTest, AllNodesTlsHintPerEpisode)
     EXPECT_EQ(stateOf(0), State::Down);
     EXPECT_EQ(stateOf(1), State::Down);
     EXPECT_EQ(reasonOf(0), "tls (curl 60)");
-    EXPECT_EQ(m_logs->count(LEVEL_WARN, {TLS_HINT, "(curl 60)", "check <indexer><ssl>", "and restart the manager"}), 1u)
+    EXPECT_EQ(m_logs->count(LEVEL_WARN, {TLS_HINT, "(curl 60)", "check indexer.ssl", "and restart the manager"}), 1u)
         << m_logs->dump();
 
     const auto before = nodes()->generation();

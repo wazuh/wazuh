@@ -305,7 +305,7 @@ def test_check_passes_without_starting_anything(manager):
 
 
 @pytest.mark.parametrize("env, document", [
-    ({"FAIL_VALIDATE": "1"}, {"error": 20, "message": "wazuh-manager.conf: Configuration error."}),
+    ({"FAIL_VALIDATE": "1"}, {"error": 20, "message": "wazuh-manager.yml: Configuration error."}),
     ({"UNSAFE": "1"}, {"error": 22, "message": "Unsafe credentials."}),
     ({"FAIL_T": "remoted"}, {"error": 20, "message": "wazuh-manager-remoted: Configuration error."}),
 ])

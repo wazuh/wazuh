@@ -7,12 +7,12 @@ AES, carried over UDP or a persistent TCP connection on port `1514` — has been
 **HTTPS API on port 1517**. A 5.x agent enrolls, reports and receives work over that API
 exclusively; it has no legacy code path at all.
 
-The manager keeps serving 4.x agents on the old channel while `<remote><legacy>` is enabled. An
-absent `<legacy>` block leaves it off, but the configuration the installer generates enables it, so a freshly installed
+The manager keeps serving 4.x agents on the old channel while `remote.legacy` is enabled. An
+absent `remote.legacy` section leaves it off, but the configuration the installer generates enables it, so a freshly installed
 manager serves both channels until you [retire the legacy one](#retiring-the-legacy-channel).
 
 This guide covers the **channel**: which listeners exist, what moved where on the wire, and what an
-operator has to change around the manager. For the `wazuh-manager.conf` edits themselves, see
+operator has to change around the manager. For the `wazuh-manager.yml` edits themselves, see
 [Manager configuration migration](manager-configuration-migration.md#remote-section). For the agent's
 side of the configuration, see [Agent configuration](../../ref/modules/client/configuration.md).
 
@@ -32,21 +32,21 @@ to**. Anything that relied on that mapping is gone or reworked.
 | Port | Listener | 5.0 status |
 | --- | --- | --- |
 | `1517` | Remoted HTTPS agent API | **Default.** Always enabled. Serves 5.x agents, enrollment included. |
-| `1514` | Remoted legacy AES TCP/UDP | Bound only when `<remote><legacy>` is present and enabled. Absent from the configuration it is off, but the installer writes `<legacy><enabled>yes</enabled>` (`WAZUH_REMOTE_LEGACY_ENABLED=no` at install time writes `no`). Serves 4.x agents. |
-| `1515` | `authd` TLS enrollment | Follows `<remote><legacy>` unless `<auth><legacy_enrollment>` sets it explicitly, so it is open on an installed manager too. Only needed by 4.x agents. |
+| `1514` | Remoted legacy AES TCP/UDP | Bound only when `remote.legacy` is present and enabled. Absent from the configuration it is off, but the installer writes `remote.legacy.enabled: true` (`WAZUH_REMOTE_LEGACY_ENABLED=no` at install time writes `false`). Serves 4.x agents. |
+| `1515` | `authd` TLS enrollment | Follows `remote.legacy` unless `auth.legacy_enrollment` sets it explicitly, so it is open on an installed manager too. Only needed by 4.x agents. |
 
 Open `1517/tcp` on the manager before migrating any agent. If your fleet is fully on 5.x, `1514` and
 `1515` can both be closed — see [Retiring the legacy channel](#retiring-the-legacy-channel).
 
-> Both listeners default to every IPv4 interface: `<remote><https><bind_addr>` and
-> `<remote><legacy><local_ip>` are `0.0.0.0` unless set (`::` for `local_ip` when `<legacy><ipv6>` is
-> `yes`), so a fresh manager accepts agents from other hosts out of the box. Set a specific address to restrict a listener -- see
+> Both listeners default to every IPv4 interface: `remote.https.bind_addr` and
+> `remote.legacy.local_ip` are `0.0.0.0` unless set (`::` for `local_ip` when `remote.legacy.ipv6` is
+> `true`), so a fresh manager accepts agents from other hosts out of the box. Set a specific address to restrict a listener -- see
 > [Manager configuration migration](manager-configuration-migration.md#remote-section).
 
 ## Message mapping
 
 Everything the legacy channel carried now maps onto a route. Routes are written here by their
-logical path; on the wire every one is served under `<remote><https><global_prefix>`, `/wazuh-manager/`
+logical path; on the wire every one is served under `remote.https.global_prefix`, `/wazuh-manager/`
 by default (`POST /wazuh-manager/control`). Full contracts in
 [HTTPS Agent API](../../ref/modules/remoted/https-events-api.md#endpoints).
 
@@ -109,7 +109,7 @@ Three differences worth knowing before reading logs:
 
 ## What the legacy channel still carries
 
-With `<remote><legacy>` enabled, a 4.x agent keeps working for events, keep-alives, centralized
+With `remote.legacy` enabled, a 4.x agent keeps working for events, keep-alives, centralized
 configuration and remote upgrade. It does **not** get:
 
 - **Active response.** There is no delivery path for agents below 5.0.0; a task targeting one is
@@ -131,18 +131,18 @@ parity. See [Remote agent upgrade](remote-agent-upgrade.md) for the upgrade path
 
 Three distinct categories, which are easy to conflate:
 
-**Moved** — same meaning, new location. Leaving them directly under `<remote>` is a startup error;
+**Moved** — same meaning, new location. Leaving them directly under `remote` is a startup error;
 there is no automatic migration.
 
 | 4.x | 5.0 |
 | --- | --- |
-| `<remote><port>` | `<remote><legacy><port>` |
-| `<remote><protocol>` | `<remote><legacy><protocol>` |
-| `<remote><ipv6>` | `<remote><legacy><ipv6>` |
-| `<remote><local_ip>` | `<remote><legacy><local_ip>` — default `0.0.0.0` (any IPv4 interface), as an unset 4.x `<local_ip>` behaved |
-| `<remote><queue_size>` | `<remote><legacy><queue_size>` — legacy channel only; the HTTPS channel uses back-pressure instead |
-| `<remote><rids_closing_time>` | `<remote><legacy><rids_closing_time>` |
-| `<remote><connection_overtake_time>` | `<remote><legacy><connection_overtake_time>` |
+| `<remote><port>` | `remote.legacy.port` |
+| `<remote><protocol>` | `remote.legacy.protocol` |
+| `<remote><ipv6>` | `remote.legacy.ipv6` |
+| `<remote><local_ip>` | `remote.legacy.local_ip` — default `0.0.0.0` (any IPv4 interface), as an unset 4.x `<local_ip>` behaved |
+| `<remote><queue_size>` | `remote.legacy.queue_size` — legacy channel only; the HTTPS channel uses back-pressure instead |
+| `<remote><rids_closing_time>` | `remote.legacy.rids_closing_time` |
+| `<remote><connection_overtake_time>` | `remote.legacy.connection_overtake_time` |
 
 **Removed** — rejected outright; the manager will not start.
 
@@ -152,10 +152,10 @@ there is no automatic migration.
 | `<remote><allowed-ips>` | Use the `ip` column in `client.keys` |
 | `<remote><denied-ips>` | Same |
 
-**New** — the HTTPS listener's own block, `<remote><https>`: `port`, `bind_addr`, `global_prefix`,
+**New** — the HTTPS listener's own section, `remote.https`: `port`, `bind_addr`, `global_prefix`,
 `certificate`, `key`, `ca`, `ca_certificate`, `verification_mode`, `ciphers`, `groups`, `max_body_size`,
-`dual_stack`, `enroll_rate_limit`, `cacerts_rate_limit`; and `<remote><legacy><enabled>` and
-`<ca_delivery>` for the legacy channel. `<remote><agents>` is unchanged. See
+`dual_stack`, `enroll_rate_limit`, `cacerts_rate_limit`; and `remote.legacy.enabled` and
+`remote.legacy.ca_delivery` for the legacy channel. `remote.agents` is unchanged. See
 [Remoted configuration](../../ref/modules/remoted/configuration.md#https-configuration).
 
 On the agent side, a 4.x `ossec.conf` still starts a 5.x agent, so an in-place upgrade works: the
@@ -178,15 +178,15 @@ the pair `wazuh-manager-control start` refuses before any daemon runs (`MISSING 
 run --install to issue it, or stage the pair`, then `Unresolved credentials. Exiting`), and a pair the service user cannot read stops `wazuh-manager-remoted` at startup (`Cannot start
 the HTTPS agent listener: …`) rather than letting it come up without the listener.
 
-`wazuh-manager-authd` and `wazuh-manager-remoted` share that one pair: `<auth><ssl_manager_cert>` and
-`<ssl_manager_key>` default to the same two files. A 4.x configuration that pointed them at its own pair (the 4.x
+`wazuh-manager-authd` and `wazuh-manager-remoted` share that one pair: `auth.ssl_manager_cert` and
+`auth.ssl_manager_key` default to the same two files. A 4.x configuration that pointed them at its own pair (the 4.x
 default was `etc/sslmanager.cert`/`etc/sslmanager.key`) should be repointed, or the overrides dropped so the
 defaults apply. See [Manager configuration migration](manager-configuration-migration.md#auth-section).
 
-Client-certificate validation is optional and configured with `<remote><https><verification_mode>`: `none`,
+Client-certificate validation is optional and configured with `remote.https.verification_mode`: `none`,
 `certificate`, or `full` (which additionally requires the address the peer connects from to appear in its
 certificate's SAN). The option has no schema default: left unset it resolves to `certificate` when
-`<remote><https><ca>` is set (with a warning saying so) and to `none` otherwise. Any mode other than `none`
+`remote.https.ca` is set (with a warning saying so) and to `none` otherwise. Any mode other than `none`
 also makes remote upgrades to 5.x refuse unless forced; see
 [`https.verification_mode`](../../ref/modules/remoted/configuration.md#httpsverification_mode).
 
@@ -207,10 +207,10 @@ split or retry it partially.
 
 Once no 4.x agents remain:
 
-1. Remove the `<remote><legacy>` block (or set `<enabled>no</enabled>`). The legacy listener, keystore,
+1. Remove the `remote.legacy` section (or set `remote.legacy.enabled: false`). The legacy listener, keystore,
    metadata cache, event queue and dispatcher threads are then never created.
-2. Port `1515` closes with it: an unset `<auth><legacy_enrollment>` follows `<remote><legacy>`. If your
-   configuration sets `<legacy_enrollment>yes</legacy_enrollment>` explicitly, remove it or set it to `no`.
+2. Port `1515` closes with it: an unset `auth.legacy_enrollment` follows `remote.legacy`. If your
+   configuration sets `auth.legacy_enrollment: true` explicitly, remove it or set it to `false`.
 3. Close `1514` and `1515` on the firewall.
 
 Verify with `wazuh-manager-remoted`'s startup line in `/var/wazuh-manager/logs/wazuh-manager.log`:
@@ -246,7 +246,7 @@ for reading them.
 
 - [HTTPS Agent API](../../ref/modules/remoted/https-events-api.md) — the protocol and all ten agent-facing routes
 - [Remoted architecture](../../ref/modules/remoted/architecture.md) — how the two channels sit side by side
-- [Remoted configuration](../../ref/modules/remoted/configuration.md) — every `<remote>` option and internal option
-- [Manager configuration migration](manager-configuration-migration.md) — the `wazuh-manager.conf` edits
+- [Remoted configuration](../../ref/modules/remoted/configuration.md) — every `remote` option and internal option
+- [Manager configuration migration](manager-configuration-migration.md) — the `wazuh-manager.yml` edits
 - [Remote agent upgrade](remote-agent-upgrade.md) — upgrading 4.x agents to 5.x
 - [Authd](../../ref/modules/authd/README.md) — enrollment logic and the `remote_enrollment` / `legacy_enrollment` matrix

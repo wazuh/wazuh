@@ -1,0 +1,16 @@
+cluster:
+  name: "wazuh"
+  node_name: "master-node"
+  node_type: "master"
+  key: "9d273b53510fef702b54a92e9cffc82e"
+  port: 1516
+  bind_addr: "0.0.0.0"
+  hidden: false
+indexer:
+  hosts:
+    - "https://wazuh.indexer:9200"
+  ssl:
+    certificate_authorities:
+      - "/etc/wazuh-manager/certs/root-ca.pem"
+    certificate: "/etc/wazuh-manager/certs/wazuh.manager.pem"
+    key: "/etc/wazuh-manager/certs/wazuh.manager-key.pem"

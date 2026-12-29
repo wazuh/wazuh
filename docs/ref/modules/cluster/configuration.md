@@ -2,9 +2,9 @@
 
 Complete configuration reference for the Wazuh manager cluster.
 
-**Configuration file:** `/etc/wazuh-manager/wazuh-manager.conf`
+**Configuration file:** `/etc/wazuh-manager/wazuh-manager.yml`
 
-**XML Section:** `<cluster>`
+**YAML Section:** `cluster`
 
 **Daemon:** `wazuh-manager-clusterd` (manager only)
 
@@ -12,11 +12,11 @@ Complete configuration reference for the Wazuh manager cluster.
 
 For module overview and architecture, see [Cluster Module](README.md).
 
-`wazuh-manager-clusterd` also reads the [`<indexer>`](../indexer_client/configuration.md) section,
+`wazuh-manager-clusterd` also reads the [`indexer`](../indexer_client/configuration.md) section,
 read-only, to reach the indexer from the master and worker tasks that use it.
 
-> **Important: how `<cluster>` is validated**
-> The `<cluster>` section is part of the manager configuration schema
+> **Important: how `cluster` is validated**
+> The `cluster` section is part of the manager configuration schema
 > (`/etc/wazuh-manager/wazuh-manager.schema.json`) and is **mandatory**: a configuration without
 > it is rejected (`(1244): Invalid configuration at '/': missing mandatory option
 > (does not satisfy 'required'): cluster …`). Every consumer — the C daemons, the engine,
@@ -76,16 +76,16 @@ Defines the key used to encrypt the communication between the nodes. This key mu
   a worker with a different key: the master logs error `3025` (`Could not decrypt message`) and closes
   the connection, and the worker logs only that the master closed it, with a WARNING after 3 such
   attempts in a row (see [How it works](README.md#how-it-works)). Because every
-  installation generates its own random key, copy the master's `<key>` into each worker's
+  installation generates its own random key, copy the master's `cluster.key` into each worker's
   configuration.
 
 > **Security Warning**
-> `<key>` is **required**: the schema rejects a `<cluster>` block without an
+> `cluster.key` is **required**: the schema rejects a `cluster` section without an
 > explicit key (`(1244): Invalid configuration at '/cluster': missing
 > mandatory option (does not satisfy 'required'): key [schema /properties/cluster].`), so the manager does not
 > start with one. No daemon has a built-in default key: the packages and `install.sh` always
 > generate the configuration with a random key, and `install.sh` stops with an error rather than
-> install a configuration it could not generate. The `etc/wazuh-manager.conf` in the source tree is
+> install a configuration it could not generate. The `etc/wazuh-manager.yml` in the source tree is
 > never installed, but it carries the publicly known placeholder key `0123456789abcdef0123456789abcdef`,
 > and the Python framework reads it when run from a source checkout; replace that key before running
 > a cluster node from the checkout. When writing the block by hand, generate your own 32-character
@@ -127,25 +127,25 @@ so they ignore it.
 
 ### nodes
 
-The address of the master node, in a `<node>` element. Workers connect to it, on their own
+The address of the master node, as a list entry. Workers connect to it, on their own
 [`port`](#port); the master reports it as its own address in cluster listings.
 
 - **Default value:** `127.0.0.1`
 - **Allowed values:** One or more non-empty strings (IP address or DNS name). `localhost`,
   `0.0.0.0` and `127.0.1.1` are refused by `wazuh-manager-clusterd` at start (error `3004`,
   `Invalid elements in node fields`).
-- **Note:** Only one master is allowed. If more elements are found, the first one is used and a
+- **Note:** Only one master is allowed. If more entries are found, the first one is used and a
   warning is logged.
 
 ### hidden
 
 Has no effect; kept for schema compatibility only.
 
-- **Default value:** `no`
-- **Allowed values:** `yes`, `no`
+- **Default value:** `false`
+- **Allowed values:** `true`, `false`
 - **Note:** The schema accepts and defaults the option, but no current code path
   reads it, so it has no effect on cluster listings or on any other output. The
-  installer's template still writes `<hidden>no</hidden>`.
+  installer's template still writes `hidden: false`.
 
 ---
 
@@ -158,18 +158,16 @@ must be the same value in every node's block.
 
 Standard master node configuration:
 
-```xml
-<cluster>
-  <name>wazuh</name>
-  <node_name>master-node</node_name>
-  <node_type>master</node_type>
-  <key>9d273b53510fef702b54a92e9cffc82e</key>
-  <port>1516</port>
-  <bind_addr>MASTER_NODE_IP</bind_addr>
-  <nodes>
-    <node>MASTER_NODE_IP</node>
-  </nodes>
-</cluster>
+```yaml
+cluster:
+  name: "wazuh"
+  node_name: "master-node"
+  node_type: "master"
+  key: "9d273b53510fef702b54a92e9cffc82e"
+  port: 1516
+  bind_addr: "MASTER_NODE_IP"
+  nodes:
+    - "MASTER_NODE_IP"
 ```
 
 `MASTER_NODE_IP` is the master's address on the management network. Only the master listens on the cluster port,
@@ -180,17 +178,15 @@ on `bind_addr`: avoid `0.0.0.0` on a host whose other interfaces face agents or 
 
 Standard worker node configuration:
 
-```xml
-<cluster>
-  <name>wazuh</name>
-  <node_name>worker-node-01</node_name>
-  <node_type>worker</node_type>
-  <key>9d273b53510fef702b54a92e9cffc82e</key>
-  <port>1516</port>
-  <nodes>
-    <node>MASTER_NODE_IP</node>
-  </nodes>
-</cluster>
+```yaml
+cluster:
+  name: "wazuh"
+  node_name: "worker-node-01"
+  node_type: "worker"
+  key: "9d273b53510fef702b54a92e9cffc82e"
+  port: 1516
+  nodes:
+    - "MASTER_NODE_IP"
 ```
 
 `bind_addr` is left out: a worker does not listen, so it ignores the option.
@@ -200,18 +196,16 @@ Standard worker node configuration:
 Use a custom port for cluster communications. A worker dials the master on its own `port`, so every
 worker's block must carry the same value:
 
-```xml
-<cluster>
-  <name>wazuh</name>
-  <node_name>master-node</node_name>
-  <node_type>master</node_type>
-  <key>9d273b53510fef702b54a92e9cffc82e</key>
-  <port>5516</port>
-  <bind_addr>MASTER_NODE_IP</bind_addr>
-  <nodes>
-    <node>MASTER_NODE_IP</node>
-  </nodes>
-</cluster>
+```yaml
+cluster:
+  name: "wazuh"
+  node_name: "master-node"
+  node_type: "master"
+  key: "9d273b53510fef702b54a92e9cffc82e"
+  port: 5516
+  bind_addr: "MASTER_NODE_IP"
+  nodes:
+    - "MASTER_NODE_IP"
 ```
 
 ---

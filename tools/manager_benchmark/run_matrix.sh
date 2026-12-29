@@ -35,10 +35,8 @@ cd "$SCRIPT_DIR"
 # Empty means "let run_benchmark.sh read it from the manager's own config"; pass
 # --cluster only for a remote manager, or to override what the config says.
 CLUSTER=""
-# The manager's <remote><https><global_prefix>. Empty lets run_benchmark.sh read it from a
-# local manager's config, like the cluster name; when the tag is absent there the manager
-# still serves under its default '/wazuh-manager/' while the run sends no prefix, so pass
-# it explicitly (or every agent-mode run in the matrix 404s).
+# The manager's remote.https.global_prefix. Empty lets run_benchmark.sh read it from a
+# local manager's config, like the cluster name (its default '/wazuh-manager/' when unset).
 GLOBAL_PREFIX=""
 SOCKET="/var/wazuh-manager/queue/sockets/inventory-sync-http.sock"
 SEED=4242

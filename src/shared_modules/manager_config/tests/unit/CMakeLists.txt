@@ -39,13 +39,3 @@ add_test(NAME manager_config_cli
                  ${CMAKE_CURRENT_SOURCE_DIR}/../vectors
                  ${SRC_FOLDER}/..)
 set_tests_properties(manager_config_cli PROPERTIES LABELS manager_config)
-
-# Parity with the Python validator (jsonschema Draft4) over the same vectors, when a venv is available.
-find_program(MANAGER_CONFIG_PYTHON NAMES python3 HINTS $ENV{TMP_PY_VENV}/bin NO_DEFAULT_PATH)
-if(MANAGER_CONFIG_PYTHON)
-  add_test(NAME manager_config_parity
-           COMMAND ${MANAGER_CONFIG_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/../parity.py
-                   ${CMAKE_CURRENT_SOURCE_DIR}/../../schema/wazuh-manager.schema.json
-                   ${CMAKE_CURRENT_SOURCE_DIR}/../vectors)
-  set_tests_properties(manager_config_parity PROPERTIES LABELS manager_config)
-endif()

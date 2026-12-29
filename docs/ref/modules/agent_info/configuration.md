@@ -20,7 +20,7 @@ For module overview and architecture, see [Agent Info Module](README.md).
 
 The module runs on every agent, with or without an `<agent-info>` block: without one, the defaults below apply. It has no option to disable it.
 
-The manager has no `agent-info` section. Its configuration, `/etc/wazuh-manager/wazuh-manager.conf`, is validated against a schema that accepts no unknown element, so an `<agent-info>` block there is rejected as `unknown option (does not satisfy 'additionalProperties')`.
+The manager has no `agent-info` section. Its configuration, `/etc/wazuh-manager/wazuh-manager.yml`, is validated against a schema that accepts no unknown key, so an `agent-info` section there is rejected as `unknown option (does not satisfy 'additionalProperties')`.
 
 ### interval
 

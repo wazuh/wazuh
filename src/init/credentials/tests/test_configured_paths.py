@@ -3,7 +3,7 @@
 # This program is free software; you can redistribute it and/or modify it under the terms of GPLv2
 
 """The files the daemons are configured to serve are the files checked: remoted's and authd's pairs and the agents'
-bundle from wazuh-manager.conf, the Server API's pair from api.yaml. Both files are writable by the service account,
+bundle from wazuh-manager.yml, the Server API's pair from api.yaml. Both files are writable by the service account,
 so a configured name is followed only directly inside <CONF>/certs."""
 
 import io
@@ -28,7 +28,7 @@ def certs(sandbox, name):
 
 
 def conf_file(sandbox):
-    return os.path.join(sandbox.conf, "wazuh-manager.conf")
+    return os.path.join(sandbox.conf, "wazuh-manager.yml")
 
 
 def api_file(sandbox):

@@ -77,7 +77,7 @@ one that stresses the manager's cross-lane paths (see [07](07-scenario-schema.md
 - **It does not tune the manager.** Preparing the manager (remote enrollment reachable, a token
   minted, indexer reachable) belongs to the orchestration scripts, and every setting used is
   recorded with the run. Nor does it weaken the manager: the default bootstrap runs against the
-  installed `<use_password>` policy.
+  installed `use_password` policy.
 
 ## Command line
 
@@ -95,7 +95,7 @@ from `cmd/benchmark_sender/main.go`:
 | `--reg-port` | `1515` | authd's legacy enrollment port, used only by `--bootstrap 1515` |
 | `--bootstrap` | `enroll-token` | `agent` mode: `enroll-token` (`POST /enroll` with the enrollment token) or `1515` (authd's legacy listener); anything else → exit `2`. See [16](16-enroll-https.md) |
 | `--enroll-token-file` | `""` | File holding the enrollment token (trimmed); falls back to the `WAZUH_ENROLLMENT_TOKEN` environment variable. An unreadable file → exit `2` |
-| `--global-prefix` | `""` | `agent` mode: the manager's `<remote><https><global_prefix>` ([04](04-wire-protocol.md#https-to-remoted-agent-mode)) |
+| `--global-prefix` | `""` | `agent` mode: the manager's `remote.https.global_prefix` ([04](04-wire-protocol.md#https-to-remoted-agent-mode)) |
 | `--cluster` | `""` | Cluster name every session declares; overrides `defaults.cluster_name` |
 | `--compression` | `""` | `zstd` or `none`; overrides `defaults.compression`. `zstd` outside `agent` mode, or any other value → exit `2` |
 | `--vd-feed-offset` | `0` | `Start.feed_offset` / `scan_vd` offset override; `0` means no override ([05](05-flatbuffers-messages.md#start)) |

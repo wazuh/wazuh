@@ -6,7 +6,7 @@ Section 4.4 of docs/ref/modules/remoted/load-balancers/README.md says the proxy 
 The manager has two caps that must fire in this order:
 
   remoted.auth_max_body_size          -> clean 413, counted in remoted.auth.reject.body_too_large
-  <remote><https><max_body_size>      -> RESTinio closes the connection, no HTTP response at all
+  remote.https.max_body_size          -> RESTinio closes the connection, no HTTP response at all
 
 Shipped defaults are 5 MiB and 10 MiB respectively; both are configurable, so the probe
 reports what it observes rather than asserting a fixed boundary.

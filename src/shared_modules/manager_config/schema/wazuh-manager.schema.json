@@ -1,7 +1,7 @@
 {
   "$schema": "http://json-schema.org/draft-04/schema#",
   "id": "wazuh-manager.schema.json",
-  "title": "Wazuh manager configuration (/etc/wazuh-manager/wazuh-manager.conf)",
+  "title": "Wazuh manager configuration (/etc/wazuh-manager/wazuh-manager.yml)",
   "description": "Single source of truth for the manager configuration: types, ranges, defaults and documentation of every option. Consumed by the manager_config C++ module (embedded) and by the Python framework (installed copy).",
   "type": "object",
   "additionalProperties": false,

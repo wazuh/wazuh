@@ -174,7 +174,7 @@ previous `beginStop()` runs both phases; each phase runs once.
 
 ### Configuration
 
-`Config` is the standalone `<indexer>` section (`hosts`, `ssl`); `toJson()` serialises it as the indexer client reads
+`Config` is the standalone `indexer` section (`hosts`, `ssl`); `toJson()` serialises it as the indexer client reads
 it, always with `ssl.verify_certificates` (`analysisd.indexer_ssl_verify_certificates`, env
 `WAZUH_INDEXER_SSL_VERIFY_CERTIFICATES`, default `true`). Credentials are not part of it: the Client's credentials come from the keystore (`indexer` / `username`,
 `password`) through `keystoreCredentials()` (an injectable `CredentialsProvider`; `Keystore::get` comes from
@@ -189,14 +189,14 @@ engine's: an engine sanitizer build does not instrument it.
 `analysisd.indexer_client_` (the Engine's prefix, in standalone too). Each key resolves from the environment variable
 `WAZUH_<key without "analysisd.", upper case>` (the convention of `conf`), then, in manager mode only, from the internal
 options file; otherwise it is unset and the library default applies. Standalone never reads the file. `keysWithPrefix` also
-enumerates the environment, so an unknown `WAZUH_INDEXER_CLIENT_*` variable is rejected like an unknown file key. The `<indexer>`
+enumerates the environment, so an unknown `WAZUH_INDEXER_CLIENT_*` variable is rejected like an unknown file key. The `indexer`
 section is the manager's (`hosts`, `ssl`); standalone builds it from `analysisd.indexer_hosts|ssl_*` (including `ssl_verify_certificates`) through the environment only.
 
 `checkEngineIndexerConfig()` runs the configuration checks of a start alone — `RuntimeConfig::from()` over the source,
 then `engineBucketSpecs()` — with nothing started and the source's credentials never read. `EngineIndexerRuntime::start()`
 runs the same checks first, and `wazuh-manager-analysisd -t` calls it, so an option or a bucket the start would refuse
 is refused by the restart check with the same reason. What the start also refuses as `invalid_config` once it reads
-them — the TLS material of the `<indexer>` section and missing credentials — is outside this check: `-t` reads neither
+them — the TLS material of the `indexer` section and missing credentials — is outside this check: `-t` reads neither
 the certificate files' contents nor the keystore.
 
 Two v1 keys feed their v2 equivalent when that one is not set: `analysisd.indexer_request_timeout` (s) →

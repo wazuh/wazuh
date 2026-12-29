@@ -1,7 +1,7 @@
 - name: Command config wazuh manager for rids closing time
   description: Command config wazuh manager for rids closing time
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
     PROTOCOL: 'TCP'
     RIDS_CLOSING_TIME: '1s'
   metadata:
@@ -11,7 +11,7 @@
 - name: Command config wazuh manager for rids closing time
   description: Command config wazuh manager for rids closing time
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
     PROTOCOL: 'TCP'
     RIDS_CLOSING_TIME: '30s'
   metadata:
@@ -21,7 +21,7 @@
 - name: Command config wazuh manager for rids closing time
   description: Command config wazuh manager for rids closing time
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
     PROTOCOL: 'TCP'
     RIDS_CLOSING_TIME: '1m'
   metadata:
@@ -31,7 +31,7 @@
 - name: Command config wazuh manager for rids closing time
   description: Command config wazuh manager for rids closing time
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
     PROTOCOL: 'TCP'
     RIDS_CLOSING_TIME: '30m'
   metadata:
@@ -41,7 +41,7 @@
 - name: Command config wazuh manager for rids closing time
   description: Command config wazuh manager for rids closing time
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
     PROTOCOL: 'TCP'
     RIDS_CLOSING_TIME: '1h'
   metadata:
@@ -51,7 +51,7 @@
 - name: Command config wazuh manager for rids closing time
   description: Command config wazuh manager for rids closing time
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
     PROTOCOL: 'TCP'
     RIDS_CLOSING_TIME: '30h'
   metadata:
@@ -61,7 +61,7 @@
 - name: Command config wazuh manager for rids closing time
   description: Command config wazuh manager for rids closing time
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
     PROTOCOL: 'TCP'
     RIDS_CLOSING_TIME: '1d'
   metadata:
@@ -71,7 +71,7 @@
 - name: Command config wazuh manager for rids closing time
   description: Command config wazuh manager for rids closing time
   configuration_parameters:
-    PORT: '1514'
+    PORT: 1514
     PROTOCOL: 'TCP'
     RIDS_CLOSING_TIME: '30d'
   metadata:

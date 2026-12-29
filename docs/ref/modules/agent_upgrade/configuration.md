@@ -6,7 +6,7 @@ This is the **agent-side** configuration: whether the agent accepts remote upgra
 validates the WPK it is given.
 
 **Manager-side upgrade options live in
-[`<task-manager>`](../task_manager/configuration.md#agent-upgrades)** — the manager serves upgrades
+[`task-manager`](../task_manager/configuration.md#agent-upgrades)** — the manager serves upgrades
 from the Task Manager, and this module is not part of a manager at all.
 
 For module overview and architecture, see [Agent Upgrade Module](README.md).

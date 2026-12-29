@@ -42,7 +42,7 @@ Configuration reference for Wazuh agent components.
 | [Office 365](../../modules/integrations/office365.md) | `<office365>` | - |
 
 The integrations run on the agent only: the manager reads no integration section, and an integration
-block in `wazuh-manager.conf` is rejected as an unknown option (`(1244)`). They are modules of
+section in `wazuh-manager.yml` is rejected as an unknown option (`(1244)`). They are modules of
 `wazuh-modulesd`, so the shared `wazuh_modules.*` options apply to them as well (GitHub, MS Graph and
 Office 365 pace their events on `wazuh_modules.max_eps`); see [Common Internal Options](#common-internal-options).
 

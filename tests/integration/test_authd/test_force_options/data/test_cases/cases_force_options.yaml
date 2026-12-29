@@ -1,11 +1,11 @@
 - name: force_options_enabled
   description: Check that an agent can be replaced when force is enabled
   configuration_parameters:
-    AFTER_REGISTRATION_TIME: '0'
-    DISCONNECTED_TIME: '0'
-    DISCONNECTED_TIME_ENABLED: 'no'
-    FORCE_ENABLED: 'yes'
-    KEY_MISMATCH: 'no'
+    AFTER_REGISTRATION_TIME: 0
+    DISCONNECTED_TIME: 0
+    DISCONNECTED_TIME_ENABLED: false
+    FORCE_ENABLED: true
+    KEY_MISMATCH: false
   metadata:
     pre_existent_agents:
       -
@@ -37,11 +37,11 @@
 - name: force_options_disabled
   description: Check that an agent cannot be replaced when force is disabled
   configuration_parameters:
-    AFTER_REGISTRATION_TIME: '0'
-    DISCONNECTED_TIME: '0'
-    DISCONNECTED_TIME_ENABLED: 'no'
-    FORCE_ENABLED: 'no'
-    KEY_MISMATCH: 'no'
+    AFTER_REGISTRATION_TIME: 0
+    DISCONNECTED_TIME: 0
+    DISCONNECTED_TIME_ENABLED: false
+    FORCE_ENABLED: false
+    KEY_MISMATCH: false
   metadata:
     pre_existent_agents:
       -

@@ -78,7 +78,7 @@ stages:
       headers:
         Authorization: "Bearer {test_login_token}"
         Content-Type: application/octet-stream
-      data: "<wazuh_config><!-- {oversized_auth_context_padding:s} --></wazuh_config>"
+      data: "# {oversized_auth_context_padding:s}\n"
     response:
       <<: *too_large
 
