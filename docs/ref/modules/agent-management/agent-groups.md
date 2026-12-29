@@ -214,6 +214,6 @@ do not run until the configuration is applied.
 In a cluster, the workers get `merged.mg` from the master, which does not send files over 1 GiB
 (`File too large to be synced` in the master's cluster log). Raising
 `agent.https_config_max_download_bytes` over that only helps the agents that connect to the master, or to
-a manager without a cluster. The files a worker is missing must also stay under 1 GiB in total once
-decompressed, counting each group's files, its `merged.mg` and the one of each combination of groups;
-otherwise the worker can reject the whole synchronization.
+a manager without a cluster. When the files a worker is missing exceed 1 GiB in total once
+decompressed, counting each group's files, its `merged.mg` and the one of each combination of groups,
+the master sends them over several synchronizations.
