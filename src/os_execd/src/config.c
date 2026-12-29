@@ -190,6 +190,11 @@ int ExecdConfig(const char *cfgfile)
             }
 
             repeated_offenders_timeout[j] = atoi(tmpt);
+            if (repeated_offenders_timeout[j] == 0)
+            {
+                /* A 0 ends the list: the values after it are never used */
+                break;
+            }
             minfo("Adding offenders timeout: %d (for #%d)",
                 repeated_offenders_timeout[j], j + 1);
             j++;

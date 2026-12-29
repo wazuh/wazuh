@@ -588,7 +588,7 @@ Debug lines need `execd.debug` for execd and `agent.debug` for agentd (`windows.
 | WARNING | `Active response key exceeds maximum size (4096). Truncating keys.` | the keys do not fit in the entry key |
 | WARNING | `(1308): Tracking the maximum of 10000 repeated offenders. New offenders get the base timeout until older entries expire.` | `repeated_offenders` is set and its table is full; at most once a minute (see [repeated_offenders](configuration.md#repeated_offenders)) |
 | INFO | `(1350): Active response disabled.` | `<disabled>yes</disabled>`; nothing is executed |
-| INFO | `Adding offenders timeout: <n> (for #<k>)` | one `repeated_offenders` value read at start |
+| INFO | `Adding offenders timeout: <n> (for #<k>)` | one `repeated_offenders` value in use, logged at start |
 | INFO | `(1314): Shutdown received. Deleting responses.` | execd is stopping and reverts every pending entry |
 | DEBUG | `Stateful AR '<name>' has timeout value of 0. AR will be treated as stateless.` | stateful with no usable `stateful_timeout` |
 | DEBUG | `Executing command '<path> <message>'` | an enable is starting |

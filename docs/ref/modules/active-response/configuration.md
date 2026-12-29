@@ -60,7 +60,8 @@ Longer timeouts for stateful responses that recur for the same keys.
 - **Note:** execd tracks at most 10,000 keys. While the table is full, a key it has not seen gets
   the plain `stateful_timeout` and execd logs, at most once a minute,
   `(1308): Tracking the maximum of 10000 repeated offenders. New offenders get the base timeout until older entries expire.`
-- **Note:** execd logs `Adding offenders timeout: <n> (for #<k>)` for each value it reads
+- **Note:** execd logs `Adding offenders timeout: <n> (for #<k>)` for each value it uses; a `0` that
+  ends the list and the values after it are not logged
 
 ### allowlist
 
