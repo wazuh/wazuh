@@ -279,9 +279,11 @@ During a 5.x to 5.x agent upgrade the package scripts apply a **preserve / resto
 | `etc/ossec.conf`, `etc/client.keys`, `etc/local_internal_options.conf` (and, on DEB, the group files under `etc/shared/`) | Preserved from the previous installation. |
 | `bin/`, libraries | Replaced by the new package. |
 
+On DEB, a file still identical to the one the installed package shipped is not preserved: the new package's version is kept. In practice this applies to a `local_internal_options.conf` that was never edited, and to the empty `client.keys` of an agent that never enrolled.
+
 On DEB upgrades an `ossec.conf.new` side-file is written with the new default config for comparison.
 
-File contents are preserved for the paths listed above; ownership and modes are not. `ossec.conf`, `client.keys` and `local_internal_options.conf` come back `root:wazuh` `0640`, and the DEB `postinst` then re-applies the package's own permissions (`restore-permissions.sh`).
+File contents are preserved for the paths listed above; ownership and modes are not. Preserved copies of `ossec.conf`, `client.keys` and `local_internal_options.conf` come back `root:wazuh` `0640`, and the DEB `postinst` then re-applies the package's own permissions (`restore-permissions.sh`).
 
 Preserve directory locations for recovery:
 
