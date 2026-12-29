@@ -9,6 +9,7 @@
 
 #include "shared.h"
 #include "json_line.h"
+#include "json_integers.h"
 
 /* Configured labels take precedence over members of the same name in the log line */
 static void set_labels(cJSON * object, const wlabel_t * labels) {
@@ -27,6 +28,7 @@ char * w_json_line_to_event(const char * line, const wlabel_t * labels) {
     cJSON * object = cJSON_ParseWithOpts(line, &json_err, 0);
 
     if (cJSON_IsObject(object)) {
+        w_json_keep_integers(object, line);
         set_labels(object, labels);
         event = cJSON_PrintUnformatted(object);
     }

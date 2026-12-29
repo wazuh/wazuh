@@ -47,10 +47,72 @@ void test_labels_added(void **state) {
 
     check_event("{\"a\":1,\"ENV\":\"test\"}", labels, "{\"a\":1,\"env\":\"prod\"}");
 }
+
+void test_long_integers_exact(void **state) {
+    check_unchanged("{\"id\":9007199254740991}");
+    check_unchanged("{\"id\":9007199254740993}");
+    check_unchanged("{\"id\":-9007199254740993}");
+    check_unchanged("{\"id\":1000000000000000}");
+    check_unchanged("{\"ts\":1767015153123456789}");
+    check_unchanged("{\"id\":9223372036854775807}");
+    check_unchanged("{\"id\":-9223372036854775808}");
+    check_unchanged("{\"id\":18446744073709551615}");
+    check_unchanged("{\"id\":12345678901234567890}");
+}
+
+void test_long_integers_among_other_values(void **state) {
+    check_event("{\"a\":[1, 9007199254740993, {\"b\": 9007199254740995}, []], \"c\":{}, \"d\":true, \"e\":9007199254740997, "
+                "\"f\":2} 9007199254740999",
+                NULL,
+                "{\"a\":[1,9007199254740993,{\"b\":9007199254740995},[]],\"c\":{},\"d\":true,\"e\":9007199254740997,"
+                "\"f\":2}");
+}
+
+/* Digits in names and strings are not numbers, nor is what follows an escaped quote */
+void test_long_integers_after_digits_in_strings(void **state) {
+    check_unchanged("{\"9007199254740991\":\"-1 \\\" 2\",\"\\\\\":\"\\\\\",\"id\":9007199254740993,\"n\":3}");
+}
+
+/* Only integers that JSON allows are kept as written */
+void test_other_long_numbers_not_kept(void **state) {
+    check_event("{\"n\":[9007199254740993.0,9007199254740993e0,0009007199254740993]}", NULL,
+                "{\"n\":[9.00719925474099e+15,9.00719925474099e+15,9.00719925474099e+15]}");
+}
+
+/* cJSON reads up to 63 characters of a number, and rejects the line when there are more */
+void test_integer_length_limit(void **state) {
+    char line[128];
+
+    snprintf(line, sizeof(line), "{\"n\":%063d}", 0);
+    memset(line + 5, '9', 63);
+    check_unchanged(line);
+
+    snprintf(line, sizeof(line), "{\"n\":%064d}", 0);
+    memset(line + 5, '9', 64);
+    assert_null(w_json_line_to_event(line, NULL));
+}
+
+/* The labels are applied to the parsed line: a removed member and an added array do not move the integers */
+void test_long_integers_with_labels(void **state) {
+    const wlabel_t labels[] = {
+        { .key = "id", .value = "x" },
+        { .key = "tags.list", .value = "[1,2]" },
+        { .key = NULL }
+    };
+
+    check_event("{\"id\":9007199254740991,\"tags\":{\"n\":9007199254740993},\"z\":9007199254740995}", labels,
+                "{\"tags\":{\"n\":9007199254740993,\"list\":[1,2]},\"z\":9007199254740995,\"id\":\"x\"}");
+}
 int main(void) {
     const struct CMUnitTest tests[] = {
         cmocka_unit_test(test_not_an_object),
         cmocka_unit_test(test_labels_added),
+        cmocka_unit_test(test_long_integers_exact),
+        cmocka_unit_test(test_long_integers_among_other_values),
+        cmocka_unit_test(test_long_integers_after_digits_in_strings),
+        cmocka_unit_test(test_other_long_numbers_not_kept),
+        cmocka_unit_test(test_integer_length_limit),
+        cmocka_unit_test(test_long_integers_with_labels),
     };
 
     return cmocka_run_group_tests(tests, NULL, NULL);
