@@ -193,7 +193,8 @@ inline constexpr unsigned SCAN_SETTLED_ONLY = 1u << 31;
 int RunSyscollectorDbsyncBaseline(const std::string&         connector_socket_path,
                                   const DbsyncRowSink&       sink,
                                   const ContainerStatusSink& status_sink = {},
-                                  const ContainerContextSink&      context_sink = {});
+                                  const ContainerContextSink&      context_sink = {},
+                                  unsigned                   classes = SCAN_ALL);
 
 /// @brief Container identity as the orchestrator consumes it. Declared here
 /// (rather than only in baseline_rows.hpp) so the seam below can be described

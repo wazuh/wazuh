@@ -1228,7 +1228,8 @@ void Syscollector::init(const std::shared_ptr<ISysInfo>& spInfo,
     // Initialize document counts from database
     initializeDocumentCounts();
 
-    m_allCollectorsDisabled = !(m_hardware || m_os || m_network || m_packages || m_ports || m_processes || m_hotfixes || m_groups || m_users || m_services || m_browserExtensions || m_containerBaseline);
+    // Container inventory reads only what these collectors enable, so it does not count as one.
+    m_allCollectorsDisabled = !(m_hardware || m_os || m_network || m_packages || m_ports || m_processes || m_hotfixes || m_groups || m_users || m_services || m_browserExtensions);
     m_dataCleanRetries = 1;  // Default retries for data clean
 
     // Check disabled collectors with existing data
@@ -3861,8 +3862,9 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
         // across passes and would keep genuinely departed containers forever.
         std::set<std::string> observedIds;
         // The tables walked for each container; null for a whole-node pass,
-        // which walks all of them.
+        // which walks all the enabled ones.
         const ContainerTables* walked{nullptr};
+        unsigned enabledClasses{0};
         std::size_t rowCount{0};
         std::size_t partialContainers{0};
         std::size_t hostNetnsContainers{0};
@@ -3874,7 +3876,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
         {
             if (walked == nullptr)
             {
-                return CB_CLASS_ALL;
+                return enabledClasses;
             }
 
             const auto it = walked->find(containerId);
@@ -3942,7 +3944,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
             // A container's very first sync is forced quiet (no stateless
             // alert), matching the original one-shot baseline's seed
             // behaviour; every sync after that follows m_notify normally. Only
-            // a walk of every table makes it known: the tables a partial one
+            // a walk of every enabled table makes it known: the tables a partial one
             // skipped would otherwise be seeded loudly later. The same goes
             // for each table that could not be read.
             unsigned quietTables {CB_CLASS_ALL};
@@ -3955,7 +3957,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                     quietTables = known->second;
                     known->second &= ~classes | absence.unreadableTables;
                 }
-                else if (classes == CB_CLASS_ALL)
+                else if ((classes & enabledClasses) == enabledClasses)
                 {
                     self->m_knownContainerIds.emplace(current, absence.unreadableTables);
                 }
@@ -3963,7 +3965,8 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
 
             for (const auto& table : CONTAINER_BASELINE_TABLES)
             {
-                if ((containerTableClass(table) & classes) == 0)
+                // Users and groups are read together, so one may be disabled here.
+                if ((containerTableClass(table) & classes) == 0 || !self->isCollectorEnabledForTable(table))
                 {
                     continue;
                 }
@@ -4090,6 +4093,7 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
 
     Accumulator acc;
     acc.self = this;
+    acc.enabledClasses = enabledContainerClasses();
 
     const auto sink = [](const char* containerId, const char* table, const char* rowJson, void* userData)
     {
@@ -4147,20 +4151,26 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
     // Outlives the final flush below, which still reads it through `acc`.
     ContainerTables targets {only_these};
 
-    if (only_these.empty())
+    if (acc.enabledClasses == 0)
     {
-        baselined = cbaseline_run_syscollector_dbsync(CB_DEFAULT_CONNECTOR_SOCKET_PATH, sink, contextSink, statusSink, &acc);
+        // The scanner takes a mask of 0 as every table.
+        m_logFunction(LOG_DEBUG_VERBOSE, "Container inventory: every collector is disabled, nothing to read.");
+    }
+    else if (only_these.empty())
+    {
+        baselined = cbaseline_run_syscollector_dbsync(CB_DEFAULT_CONNECTOR_SOCKET_PATH, acc.enabledClasses, sink, contextSink, statusSink, &acc);
     }
     else
     {
-        // A container's first walk reads every table: it seeds them quietly.
-        // So does a mask of 0 or with a bit outside CB_CLASS_ALL, for the
-        // scanner, and the flush must compare what it read.
+        // A container's first walk reads every enabled table: it seeds them
+        // quietly. So does a mask of 0 or with a bit outside CB_CLASS_ALL, for
+        // the scanner, and the flush must compare what it read.
         {
             std::lock_guard<std::mutex> lock {m_containerContextMutex};
 
-            for (auto& target : targets)
+            for (auto it = targets.begin(); it != targets.end();)
             {
+                ContainerTables::value_type& target = *it;
                 const unsigned tables = target.second & ~CB_SCAN_SETTLED_ONLY;
                 const bool readsAll = tables == 0 || (tables & ~CB_CLASS_ALL) != 0;
 
@@ -4168,6 +4178,9 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
                 {
                     target.second = CB_CLASS_ALL;
                 }
+
+                target.second &= acc.enabledClasses | CB_SCAN_SETTLED_ONLY;
+                it = (target.second & CB_CLASS_ALL) == 0 ? targets.erase(it) : std::next(it);
             }
         }
 
@@ -4183,14 +4196,18 @@ void Syscollector::scanContainerBaseline(const ContainerTables& only_these, bool
         }
 
         acc.walked = &targets;
-        baselined = cbaseline_run_syscollector_dbsync_for(CB_DEFAULT_CONNECTOR_SOCKET_PATH,
-                                                          ids.data(),
-                                                          classes.data(),
-                                                          static_cast<int>(ids.size()),
-                                                          sink,
-                                                          contextSink,
-                                                          statusSink,
-                                                          &acc);
+
+        if (!ids.empty())
+        {
+            baselined = cbaseline_run_syscollector_dbsync_for(CB_DEFAULT_CONNECTOR_SOCKET_PATH,
+                                                              ids.data(),
+                                                              classes.data(),
+                                                              static_cast<int>(ids.size()),
+                                                              sink,
+                                                              contextSink,
+                                                              statusSink,
+                                                              &acc);
+        }
     }
 
     acc.flush(Accumulator::Absence {}); // defensive: nothing should remain pending
@@ -9015,6 +9032,23 @@ bool Syscollector::recoveryIntervalHasEllapsed(const std::string& tableName, int
 
     int64_t elapsedTime = currentTime - lastSyncTime;
     return (elapsedTime >= integrityInterval);
+}
+
+unsigned Syscollector::enabledContainerClasses() const
+{
+    unsigned classes {0};
+#if defined(__linux__)
+
+    for (const auto& table : CONTAINER_BASELINE_TABLES)
+    {
+        if (isCollectorEnabledForTable(table))
+        {
+            classes |= containerTableClass(table);
+        }
+    }
+
+#endif
+    return classes;
 }
 
 bool Syscollector::isCollectorEnabledForTable(const std::string& tableName) const

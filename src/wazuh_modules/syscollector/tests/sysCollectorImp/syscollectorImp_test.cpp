@@ -87,10 +87,13 @@ namespace
     // can answer a targeted walk with rows. Takes precedence when set.
     std::function<int(const ContainerTables&, cb_dbsync_row_sink_t, cb_container_status_sink_t, void*)>
     containerScanForTablesHook;
+
+    // The tables the last whole-node walk was asked for.
+    unsigned containerScanClasses {0};
 } // namespace
 
 extern "C" int __real_cbaseline_run_syscollector_dbsync(
-    const char*, cb_dbsync_row_sink_t, cb_container_context_sink_t, cb_container_status_sink_t, void*);
+    const char*, unsigned int, cb_dbsync_row_sink_t, cb_container_context_sink_t, cb_container_status_sink_t, void*);
 extern "C" int __real_cbaseline_list_containers_ex(const char*, cb_container_id_sink_t, void*, cb_list_status_t*);
 extern "C" int __real_cbaseline_lifecycle_since(
     const char*, unsigned long long*, unsigned long long*, cb_lifecycle_sink_t, void*);
@@ -106,13 +109,15 @@ extern "C" int __wrap_cbaseline_lifecycle_since(const char* socket,
 }
 
 extern "C" int __wrap_cbaseline_run_syscollector_dbsync(const char* socket,
+                                                        unsigned int classes,
                                                         cb_dbsync_row_sink_t sink,
                                                         cb_container_context_sink_t context,
                                                         cb_container_status_sink_t status,
                                                         void* ctx)
 {
+    containerScanClasses = classes;
     return containerScanHook ? containerScanHook(sink, status, ctx)
-           : __real_cbaseline_run_syscollector_dbsync(socket, sink, context, status, ctx);
+           : __real_cbaseline_run_syscollector_dbsync(socket, classes, sink, context, status, ctx);
 }
 
 extern "C" int __real_cbaseline_run_syscollector_dbsync_for(const char*,
@@ -8056,6 +8061,7 @@ TEST_F(SyscollectorImpTest, BaselineSweepKeepsContainersObservedAfterThePoll)
     false,
     false);
     module.m_containerBaseline = true;
+    module.m_processes = true;
     module.m_containerRowsPurged = false;
     module.m_containerDocumentCounts.clear();
     module.m_containerDocumentLimits.clear();
@@ -8848,6 +8854,7 @@ TEST_F(SyscollectorImpTest, ContainerBaselineAdmissionAndCleanup)
     false,
     false);
     module.m_containerBaseline = true;
+    module.m_processes = true;
     module.m_containerRowsPurged = false;
     module.m_containerDocumentCounts.clear();
     module.m_knownContainerIds.clear();
@@ -9036,6 +9043,7 @@ TEST_F(SyscollectorImpTest, RetractionSeesRowsReportedInTheSamePass)
     false,
     false);
     module.m_containerBaseline = true;
+    module.m_processes = true;
     module.m_containerRowsPurged = false;
     module.m_containerDocumentCounts.clear();
     module.m_knownContainerIds.clear();
@@ -9239,6 +9247,7 @@ TEST_F(SyscollectorImpTest, APartialListingNeitherSweepsNorDeAdmits)
     false,
     false);
     module.m_containerBaseline = true;
+    module.m_processes = true;
     module.m_containerRowsPurged = false;
     module.m_containerDocumentCounts.clear();
     module.m_containerDocumentLimits.clear();
@@ -9381,6 +9390,7 @@ TEST_F(SyscollectorImpTest, LoweringTheCapRetractsOnADeltaTickThatRewalksNothing
     false,
     false);
     module.m_containerBaseline = true;
+    module.m_processes = true;
     module.m_containerRowsPurged = false;
     module.m_containerDocumentCounts.clear();
 
@@ -9506,7 +9516,7 @@ TEST_F(SyscollectorImpTest, ARefreshIsWalkedOnceWithTheDeltaAndCoveredByAFullPas
     EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
     auto& module = Syscollector::instance();
     module.init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
-                false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+                false, false, false, false, true, false, false, false, false, false, false, false, false, false);
     module.m_containerBaseline = true;
     module.m_containerRowsPurged = false;
 
@@ -9647,6 +9657,8 @@ TEST_F(SyscollectorImpTest, ATableFirstReadOnALaterWalkIsSeededQuietly)
     logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
     false, false, false, false, false, false, false, false, false, false, false, false, false, false);
     module.m_containerBaseline = true;
+    module.m_packages = true;
+    module.m_users = true;
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
     module.m_admittedContainers.clear();
@@ -9727,7 +9739,7 @@ TEST_F(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone)
         events.emplace_back(op, index);
     },
     logFunction, SYSCOLLECTOR_DB_PATH, "", "", 3600,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, false);
+    false, true, true, true, true, true, true, true, false, true, true, true, false, false);
     module.m_containerBaseline = true;
     module.m_containerRowsPurged = false;
     module.m_knownContainerIds.clear();
@@ -9841,6 +9853,289 @@ TEST_F(SyscollectorImpTest, ATableRefreshLeavesTheContainersOtherTablesAlone)
 }
 
 #if defined(__linux__)
+// Which collectors are enabled decides what a container pass reads and stores.
+class SyscollectorContainerCollectorsTest : public SyscollectorImpTest
+{
+    protected:
+        static constexpr auto DB_PATH {"container_collectors.db"};
+
+        struct Enabled
+        {
+            bool packages {false};
+            bool ports {false};
+            bool processes {false};
+            bool groups {false};
+            bool users {false};
+        };
+
+        void SetUp() override
+        {
+            SyscollectorImpTest::SetUp();
+            std::remove(DB_PATH);
+            containerListHook = [](cb_container_id_sink_t sink, void* ctx)
+            {
+                sink("c1", 1, ctx);
+                return 1;
+            };
+            containerLifecycleHook = [](cb_lifecycle_sink_t, void*)
+            {
+                return 0;
+            };
+            containerScanHook = [this](cb_dbsync_row_sink_t sink, cb_container_status_sink_t status, void* ctx)
+            {
+                m_asked["*"] = containerScanClasses;
+                return answer(sink, status, ctx);
+            };
+            containerScanForTablesHook = [this](const ContainerTables & targets, cb_dbsync_row_sink_t sink,
+                                                cb_container_status_sink_t status, void* ctx)
+            {
+                m_asked = targets;
+                return answer(sink, status, ctx);
+            };
+        }
+
+        void TearDown() override
+        {
+            stop();
+            containerScanHook = {};
+            containerScanForTablesHook = {};
+            containerListHook = {};
+            containerLifecycleHook = {};
+            std::remove(DB_PATH);
+            SyscollectorImpTest::TearDown();
+        }
+
+        void start(const Enabled& enabled)
+        {
+            const auto info = std::make_shared<MockSysInfo>();
+            EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
+            m_module.init(info, [this](const std::string&)
+            {
+                ++m_alerts;
+            },
+            [](const std::string&, Operation_t, const std::string&, const std::string&, uint64_t) {},
+            logFunction, DB_PATH, "", "", 3600, false, false, false, false, enabled.packages, enabled.ports, false,
+            enabled.processes, false, enabled.groups, enabled.users, false, false, false, true);
+            resetContainerState();
+            m_module.m_notify = true;
+        }
+
+        void stop()
+        {
+            m_module.destroy();
+            m_module.m_notify = false;
+            resetContainerState();
+        }
+
+        /// Runs the module until it exits by itself, or for 5 seconds.
+        void runModule(LogCapture& logs)
+        {
+            m_module.m_logFunction = [&logs](modules_log_level_t level, const std::string & message)
+            {
+                logs.capture(level, message);
+            };
+            std::future<void> run = std::async(std::launch::async, [this] { m_module.start(); });
+            const bool exited = run.wait_for(std::chrono::seconds {5}) == std::future_status::ready;
+            m_module.destroy();
+            run.wait();
+            m_module.m_logFunction = logFunction;
+            EXPECT_TRUE(exited);
+        }
+
+        /// Walks the whole node, or only `targets`, and returns the number of alerts it raised.
+        int walk(const ContainerTables& targets = {})
+        {
+            m_alerts = 0;
+            m_asked.clear();
+            m_module.runContainerBaselinePass(!targets.empty(), targets);
+            return m_alerts;
+        }
+
+        bool stored(const std::string& table)
+        {
+            return m_module.hasDataInTable(table);
+        }
+
+        std::vector<std::string> indicesToClean() const
+        {
+            return m_module.m_disabledCollectorsIndicesWithData;
+        }
+
+        void cleanDisabledCollectors()
+        {
+            m_module.deleteDisableCollectorsData();
+        }
+
+        // What the container holds; the scanner answers with all of it whatever it is asked for.
+        std::vector<std::string> m_packages;
+        std::vector<std::string> m_users;
+        bool m_hasPort {false};
+        bool m_hasGroup {false};
+
+        // What the last walk asked for; "*" is a whole-node walk, and empty is no walk.
+        ContainerTables m_asked;
+
+    private:
+        int answer(cb_dbsync_row_sink_t sink, cb_container_status_sink_t status, void* ctx) const
+        {
+            for (const auto& name : m_packages)
+            {
+                const nlohmann::json row = {{"container_id", "c1"}, {"name", name}, {"version_", "1"},
+                    {"architecture", "amd64"}, {"type", "deb"}, {"path", " "}
+                };
+                sink("c1", PACKAGES_TABLE, row.dump().c_str(), ctx);
+            }
+
+            for (const auto& name : m_users)
+            {
+                sink("c1", USERS_TABLE, nlohmann::json {{"container_id", "c1"}, {"user_name", name}}.dump().c_str(), ctx);
+            }
+
+            if (m_hasPort)
+            {
+                sink("c1", PORTS_TABLE, R"({"container_id":"c1","network_transport":"tcp","source_ip":"1.1.1.1",)"
+                     R"("source_port":80,"file_inode":5})", ctx);
+            }
+
+            if (m_hasGroup)
+            {
+                sink("c1", GROUPS_TABLE, R"({"container_id":"c1","group_name":"wheel","group_id":10})", ctx);
+            }
+
+            cb_container_status_t outcome {};
+            outcome.container_id = "c1";
+            status(&outcome, ctx);
+            return 1;
+        }
+
+        void resetContainerState()
+        {
+            m_module.m_containerRowsPurged = false;
+            m_module.m_knownContainerIds.clear();
+            m_module.m_admittedContainers.clear();
+            m_module.m_admissionKnown = false;
+        }
+
+        Syscollector& m_module {Syscollector::instance()};
+        int m_alerts {0};
+};
+
+TEST_F(SyscollectorContainerCollectorsTest, ADisabledCollectorIsNeitherReadNorStored)
+{
+    Enabled enabled;
+    enabled.packages = true;
+    start(enabled);
+    m_packages = {"a"};
+    m_hasPort = true;
+
+    EXPECT_EQ(walk(), 0) << "the first walk is quiet";
+    EXPECT_EQ(m_asked, (ContainerTables {{"*", CB_CLASS_PACKAGES}}));
+    EXPECT_TRUE(stored(PACKAGES_TABLE));
+    EXPECT_FALSE(stored(PORTS_TABLE));
+
+    m_packages.push_back("b");
+    EXPECT_EQ(walk(), 1) << "the enabled tables still raise alerts";
+
+    m_packages.push_back("c");
+    EXPECT_EQ(walk({{"c1", CB_CLASS_PACKAGES | CB_CLASS_PORTS}}), 1);
+    EXPECT_EQ(m_asked, (ContainerTables {{"c1", CB_CLASS_PACKAGES}}));
+
+    walk({{"c1", CB_CLASS_PORTS}});
+    EXPECT_TRUE(m_asked.empty()) << "nothing enabled was asked for";
+    EXPECT_TRUE(stored(PACKAGES_TABLE));
+}
+
+TEST_F(SyscollectorContainerCollectorsTest, ANewContainerIsKnownOnceItsEnabledTablesAreRead)
+{
+    Enabled enabled;
+    enabled.packages = true;
+    enabled.processes = true;
+    start(enabled);
+    m_packages = {"a"};
+
+    EXPECT_EQ(walk({{"c1", CB_CLASS_PACKAGES}}), 0);
+    EXPECT_EQ(m_asked, (ContainerTables {{"c1", CB_CLASS_PACKAGES | CB_CLASS_PROCESSES}}));
+
+    m_packages.push_back("b");
+    EXPECT_EQ(walk({{"c1", CB_CLASS_PACKAGES}}), 1);
+
+    walk({{"c1", CB_CLASS_PROCESSES | CB_SCAN_SETTLED_ONLY}});
+    EXPECT_EQ(m_asked, (ContainerTables {{"c1", CB_CLASS_PROCESSES | CB_SCAN_SETTLED_ONLY}}));
+}
+
+TEST_F(SyscollectorContainerCollectorsTest, NothingIsReadWithEveryCollectorDisabled)
+{
+    start({});
+    m_packages = {"a"};
+
+    walk();
+    EXPECT_TRUE(m_asked.empty());
+    walk({{"c1", CB_CLASS_ALL}});
+    EXPECT_TRUE(m_asked.empty());
+    walk({{"c1", 0u}});
+    EXPECT_TRUE(m_asked.empty());
+    EXPECT_FALSE(stored(PACKAGES_TABLE));
+}
+
+TEST_F(SyscollectorContainerCollectorsTest, TheModuleDoesNotRunForContainersAlone)
+{
+    start({});
+    LogCapture logs;
+    runModule(logs);
+    EXPECT_TRUE(logs.contains(LOG_INFO, "All collectors are disabled. Exiting..."));
+}
+
+TEST_F(SyscollectorContainerCollectorsTest, UsersAreReadWithoutStoringGroups)
+{
+    Enabled enabled;
+    enabled.users = true;
+    start(enabled);
+    m_users = {"root"};
+    m_hasGroup = true;
+
+    walk();
+    EXPECT_EQ(m_asked, (ContainerTables {{"*", CB_CLASS_ACCOUNTS}}));
+    EXPECT_TRUE(stored(USERS_TABLE));
+    EXPECT_FALSE(stored(GROUPS_TABLE));
+
+    m_users.push_back("eve");
+    EXPECT_EQ(walk(), 1);
+}
+
+TEST_F(SyscollectorContainerCollectorsTest, StoredRowsAreCleanedOnceWhenTheirCollectorIsDisabled)
+{
+    Enabled enabled;
+    enabled.packages = true;
+    enabled.ports = true;
+    m_packages = {"a"};
+    m_hasPort = true;
+    start(enabled);
+    walk();
+    ASSERT_TRUE(stored(PORTS_TABLE));
+    stop();
+
+    enabled.ports = false;
+    start(enabled);
+    EXPECT_EQ(indicesToClean(), (std::vector<std::string> {"wazuh-states-inventory-ports"}));
+    walk();
+    EXPECT_TRUE(stored(PORTS_TABLE)) << "the rows are kept for the clean-up, which also tells the manager";
+    cleanDisabledCollectors();
+    walk();
+    EXPECT_FALSE(stored(PORTS_TABLE)) << "the walk does not fill the table again";
+    stop();
+
+    start(enabled);
+    EXPECT_TRUE(indicesToClean().empty()) << "a restart has nothing left to clean";
+    stop();
+
+    enabled.ports = true;
+    start(enabled);
+    EXPECT_EQ(walk(), 0) << "the ports are quiet when they are enabled again";
+    EXPECT_TRUE(stored(PORTS_TABLE));
+}
+#endif
+
+#if defined(__linux__)
 namespace
 {
     struct RefreshRun
@@ -9902,10 +10197,12 @@ namespace
         const auto info = std::make_shared<MockSysInfo>();
         EXPECT_CALL(*info, releaseThreadResources()).Times(testing::AnyNumber());
 
+        // Hardware is on because a pass needs a collector, and it is one that
+        // does not start the eBPF engine.
         // init() here, start() on the worker: a request made before init()
         // would be cleared by it, and the test would prove nothing.
         Syscollector::instance().init(info, reportFunction, persistFunction, logFunction, SYSCOLLECTOR_DB_PATH, "", "",
-                                      100, false, false, false, false, false, false, false, false, false, false, false,
+                                      100, false, true, false, false, false, false, false, false, false, false, false,
                                       false, false, false, true, containerInterval);
 
         std::thread worker {[] { Syscollector::instance().start(); }};
@@ -10552,6 +10849,7 @@ TEST_F(SyscollectorImpTest, APendingVerdictLeavesTheStoredAdmissionAlone)
     false,
     false);
     module.m_containerBaseline = true;
+    module.m_processes = true;
     module.m_containerRowsPurged = false;
     module.m_containerDocumentCounts.clear();
 
@@ -11190,6 +11488,7 @@ TEST_F(SyscollectorImpTest, AnUnkeyableContainerKeepsItsRowsWithoutBlockingClean
     false,
     false);
     module.m_containerBaseline = true;
+    module.m_processes = true;
     module.m_containerRowsPurged = false;
     module.m_containerDocumentCounts.clear();
     module.m_containerDocumentLimits.clear();

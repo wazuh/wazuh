@@ -168,6 +168,12 @@ runtime in use. Rows are written to the same tables as the host's own,
 distinguished by `container_id`, through one scoped DBSync transaction per
 container — so change detection and deletion are per container, not per node.
 
+The collectors enabled in the `<wodle name="syscollector">` block apply to
+containers too: with `<ports>no</ports>`, for example, container ports are not
+read or reported. The ones already stored are removed when the agent starts,
+once the manager confirms the clean-up, as the host's are. With every collector
+disabled, there is no container inventory.
+
 Container rows use the same names and formats as the host's, but hold less:
 ports have no queue sizes, the operating system has no hostname and only the
 release of the kernel, users have no password or login data, network protocols

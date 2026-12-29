@@ -427,8 +427,8 @@ class EXPORTED Syscollector final
         /// deltas and emits stateless + stateful events exactly as for host rows.
         /// See container_baseline_scanner.hpp.
         /// @param only_these   Containers to inventory, each for the tables
-        ///                     named; empty means every table of the whole
-        ///                     node. A delta pass names what changed.
+        ///                     named; empty means the whole node. Tables with
+        ///                     their collector disabled are skipped.
         /// @param sweep_absent Whether absence from the connector's list may be
         ///                     read as removal. Only true for a whole-node
         ///                     pass: on a partial one, every container not
@@ -918,6 +918,9 @@ class EXPORTED Syscollector final
         /// @param tableName dbsync table to check.
         /// @return false when its collector is switched off, so callers iterating INDEX_MAP skip it.
         bool isCollectorEnabledForTable(const std::string& tableName) const;
+
+        /// @brief The groups of container tables (CB_CLASS_*) with a collector enabled; 0 for none.
+        unsigned enabledContainerClasses() const;
 
         /// @brief Re-sends every table when this agent's id has changed since the last sync.
         ///

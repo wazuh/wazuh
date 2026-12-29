@@ -246,8 +246,10 @@ EXPORTED int cbaseline_run_fim_dbsync_container(const char*                conne
  * route + service + hardware inventory for every container currently known to
  * the container-connector module, as raw dbsync rows.
  *
- * `status_sink` may be NULL. Same return semantics as above. */
+ * `classes` names the tables to read (CB_CLASS_*, 0 for all). `status_sink`
+ * may be NULL. Same return semantics as above. */
 EXPORTED int cbaseline_run_syscollector_dbsync(const char*                connector_socket_path,
+                                               unsigned int               classes,
                                                cb_dbsync_row_sink_t       sink,
                                                cb_container_context_sink_t context_sink,
                                                cb_container_status_sink_t status_sink,
