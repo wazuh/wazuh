@@ -14,6 +14,12 @@
 
 #ifdef WIN32
 
+#include "utf8_winapi_wrapper.h"
+
+#ifdef WAZUH_UNIT_TESTING
+#include "../../unit_tests/wrappers/windows/eventlog_wrappers.h"
+#endif
+
 #define localtime_r(x, y) localtime_s(y, x)
 
 #define BUFFER_SIZE 2048*256
@@ -43,9 +49,11 @@ void *dll_hash = NULL;
 int startEL(char *app, os_el *el)
 {
     DWORD NumberOfRecords = 0;
+    wchar_t *wide_app = auto_to_wide(app);
 
     /* Open the event log */
-    el->h = OpenEventLog(NULL, app);
+    el->h = OpenEventLogW(NULL, wide_app);
+    os_free(wide_app);
     if (!el->h) {
         merror(EVTLOG_OPEN, app);
         return (-1);
@@ -112,16 +120,19 @@ char *el_getCategory(int category_id)
     return (cat);
 }
 
-/* Returns the event */
-char *el_getEventDLL(char *evt_name, char *source, char *event)
+/* Returns the event. event must have room for MAX_PATH + 1 characters */
+wchar_t *el_getEventDLL(char *evt_name, char *source, wchar_t *event)
 {
-    char *ret_str;
+    wchar_t *ret_str;
     HKEY key;
     DWORD ret;
-    char keyname[512] = {'\0'};
-    char *skey = NULL, *sval = NULL;
+    LONG result;
+    char keyname[OS_SIZE_2048] = {'\0'};
+    wchar_t *wide_keyname;
+    char *skey = NULL;
+    wchar_t *sval = NULL;
 
-    snprintf(keyname, 510,
+    snprintf(keyname, sizeof(keyname),
              "System\\CurrentControlSet\\Services\\EventLog\\%s\\%s",
              evt_name,
              source);
@@ -133,21 +144,26 @@ char *el_getEventDLL(char *evt_name, char *source, char *event)
     }
 
     /* Open Registry */
-    if (RegOpenKeyEx(HKEY_LOCAL_MACHINE, keyname, 0,
-                     KEY_ALL_ACCESS, &key) != ERROR_SUCCESS) {
+    wide_keyname = auto_to_wide(keyname);
+    result = RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide_keyname, 0,
+                           KEY_ALL_ACCESS, &key);
+    os_free(wide_keyname);
+
+    if (result != ERROR_SUCCESS) {
         return (NULL);
     }
 
-    ret = MAX_PATH - 1;
-    if (RegQueryValueEx(key, "EventMessageFile", NULL,
-                        NULL, (LPBYTE)event, &ret) != ERROR_SUCCESS) {
-        event[0] = '\0';
+    /* In bytes, unlike the size of the array */
+    ret = (MAX_PATH - 1) * sizeof(wchar_t);
+    if (RegQueryValueExW(key, L"EventMessageFile", NULL,
+                         NULL, (LPBYTE)event, &ret) != ERROR_SUCCESS) {
+        event[0] = L'\0';
         RegCloseKey(key);
         return (NULL);
     } else {
         /* Adding to memory */
         skey = strdup(keyname + 42);
-        sval = strdup(event);
+        sval = wcsdup(event);
 
         if (skey != NULL && sval != NULL) {
             if (OSHash_Add(dll_hash, skey, sval) != 2) free(sval);
@@ -166,12 +182,23 @@ char *el_getEventDLL(char *evt_name, char *source, char *event)
     return (event);
 }
 
-/* Returns a descriptive message of the event - Vista only */
-char *el_vista_getMessage(int evt_id_int, LPTSTR *el_sstring)
+/* Converts to UTF-8, and frees, a message that FormatMessageW() allocated */
+static char *el_messageToUTF8(LPWSTR message)
+{
+    char *utf8_message = wide_to_utf8(message);
+
+    LocalFree(message);
+    return (utf8_message);
+}
+
+/* Returns a descriptive message of the event - Vista only. The caller must free it */
+char *el_vista_getMessage(int evt_id_int, LPWSTR *el_sstring)
 {
     DWORD fm_flags = 0;
-    LPSTR message = NULL;
+    LPWSTR message = NULL;
     char *desc_string;
+    wchar_t *wide_desc;
+    DWORD result;
     char evt_id[16];
 
     /* Flags for format event */
@@ -188,30 +215,35 @@ char *el_vista_getMessage(int evt_id_int, LPTSTR *el_sstring)
         return (NULL);
     }
 
-    if (!FormatMessage(fm_flags, desc_string, 0, 0,
-                       (LPTSTR) &message, 0, el_sstring)) {
+    /* The descriptions file is encoded in UTF-8 */
+    wide_desc = auto_to_wide(desc_string);
+    if (!wide_desc) {
         return (NULL);
     }
 
-    return (message);
+    result = FormatMessageW(fm_flags, wide_desc, 0, 0,
+                            (LPWSTR) &message, 0, (va_list *) el_sstring);
+    os_free(wide_desc);
+
+    if (!result) {
+        return (NULL);
+    }
+
+    return (el_messageToUTF8(message));
 }
 
-/* Returns a descriptive message of the event */
+/* Returns a descriptive message of the event. The caller must free it */
 char *el_getMessage(EVENTLOGRECORD *er,  char *name,
-                    char *source, LPTSTR *el_sstring)
+                    char *source, LPWSTR *el_sstring)
 {
     DWORD fm_flags = 0;
-    char tmp_str[257];
-    char event[MAX_PATH + 1];
-    char *curr_str;
-    char *next_str;
-    LPSTR message = NULL;
+    wchar_t tmp_str[257] = {L'\0'};
+    wchar_t event[MAX_PATH + 1] = {L'\0'};
+    wchar_t *curr_str;
+    wchar_t *next_str;
+    LPWSTR message = NULL;
 
     HMODULE hevt;
-
-    /* Initialize variables */
-    event[MAX_PATH] = '\0';
-    tmp_str[256] = '\0';
 
     /* Flags for format event */
     fm_flags |= FORMAT_MESSAGE_FROM_HMODULE;
@@ -224,28 +256,28 @@ char *el_getMessage(EVENTLOGRECORD *er,  char *name,
     }
 
     /* If our event has multiple libraries, try each one of them */
-    while ((next_str = strchr(curr_str, ';'))) {
-        *next_str = '\0';
+    while ((next_str = wcschr(curr_str, L';'))) {
+        *next_str = L'\0';
 
-        ExpandEnvironmentStrings(curr_str, tmp_str, 255);
+        ExpandEnvironmentStringsW(curr_str, tmp_str, 255);
 
         /* Revert back old value */
-        *next_str = ';';
+        *next_str = L';';
 
         /* Load library */
-        hevt = LoadLibraryEx(tmp_str, NULL,
-                             DONT_RESOLVE_DLL_REFERENCES |
-                             LOAD_LIBRARY_AS_DATAFILE);
+        hevt = LoadLibraryExW(tmp_str, NULL,
+                              DONT_RESOLVE_DLL_REFERENCES |
+                              LOAD_LIBRARY_AS_DATAFILE);
         if (hevt) {
-            if (!FormatMessage(fm_flags, hevt, er->EventID, 0,
-                               (LPTSTR) &message, 0, el_sstring)) {
+            if (!FormatMessageW(fm_flags, hevt, er->EventID, 0,
+                                (LPWSTR) &message, 0, (va_list *) el_sstring)) {
                 message = NULL;
             }
             FreeLibrary(hevt);
 
             /* If we have a message, we can return it */
             if (message) {
-                return (message);
+                return (el_messageToUTF8(message));
             }
         }
 
@@ -253,22 +285,22 @@ char *el_getMessage(EVENTLOGRECORD *er,  char *name,
     }
 
     /* Get last value */
-    ExpandEnvironmentStrings(curr_str, tmp_str, 255);
-    hevt = LoadLibraryEx(tmp_str, NULL,
-                         DONT_RESOLVE_DLL_REFERENCES |
-                         LOAD_LIBRARY_AS_DATAFILE);
+    ExpandEnvironmentStringsW(curr_str, tmp_str, 255);
+    hevt = LoadLibraryExW(tmp_str, NULL,
+                          DONT_RESOLVE_DLL_REFERENCES |
+                          LOAD_LIBRARY_AS_DATAFILE);
     if (hevt) {
         int hr;
-        if (hr = FormatMessage(fm_flags, hevt, er->EventID,
-                               0,
-                               (LPTSTR) &message, 0, el_sstring), !hr) {
+        if (hr = FormatMessageW(fm_flags, hevt, er->EventID,
+                                0,
+                                (LPWSTR) &message, 0, (va_list *) el_sstring), !hr) {
             message = NULL;
         }
         FreeLibrary(hevt);
 
         /* If we have a message, we can return it */
         if (message) {
-            return (message);
+            return (el_messageToUTF8(message));
         }
     }
 
@@ -283,33 +315,42 @@ void readel(os_el *el, int printit)
     DWORD user_size;
     DWORD domain_size;
     DWORD read, needed;
-    int size_left;
-    int str_size;
+    size_t el_string_len;
+    size_t str_size;
+    size_t header_len;
     int id;
     static int counter = 0;
 
     char mbuffer[BUFFER_SIZE + 1];
-    LPSTR sstr = NULL;
+    LPWSTR sstr = NULL;
 
-    char *tmp_str = NULL;
+    char *utf8_str = NULL;
     char *category;
+    LPWSTR wide_source;
     char *source;
     char *computer_name;
     char *descriptive_msg;
+    const char *msg_body;
 
-    char el_user[OS_FLSIZE + 1];
-    char el_domain[OS_FLSIZE + 1];
+    wchar_t el_user[OS_FLSIZE + 1];
+    wchar_t el_domain[OS_FLSIZE + 1];
+    char *user;
+    char *domain;
     char el_string[OS_MAXSTR + 1];
     char final_msg[OS_MAXSTR + 1];
-    LPSTR el_sstring[OS_FLSIZE + 1] = {0};
+    LPWSTR el_sstring[OS_FLSIZE + 1] = {0};
+
+    /* Limits, in bytes, of the strings of an event put together and of the whole message */
+    const size_t el_string_max = OS_MAXSTR - OS_SIZE_1024;
+    const size_t final_msg_max = OS_MAXSTR - OS_LOG_HEADER - 2;
 
     /* er must point to the mbuffer */
     el->er = (EVENTLOGRECORD *) &mbuffer;
 
     /* Zero the values */
     el_string[OS_MAXSTR] = '\0';
-    el_user[OS_FLSIZE] = '\0';
-    el_domain[OS_FLSIZE] = '\0';
+    el_user[OS_FLSIZE] = L'\0';
+    el_domain[OS_FLSIZE] = L'\0';
     final_msg[OS_MAXSTR] = '\0';
 
     /* Event log is not open */
@@ -318,11 +359,12 @@ void readel(os_el *el, int printit)
         return;
     }
 
-    /* Read the event log */
-    while (ReadEventLog(el->h,
-                        EVENTLOG_FORWARDS_READ | EVENTLOG_SEQUENTIAL_READ,
-                        0,
-                        el->er, BUFFER_SIZE - 1, &read, &needed)) {
+    /* Read the event log. The text of the records is UTF-16: the ANSI version of
+     * this function loses the characters that the code page of the host lacks */
+    while (ReadEventLogW(el->h,
+                         EVENTLOG_FORWARDS_READ | EVENTLOG_SEQUENTIAL_READ,
+                         0,
+                         el->er, BUFFER_SIZE - 1, &read, &needed)) {
         if (!printit) {
             /* Set er to the beginning of the buffer */
             el->er = (EVENTLOGRECORD *)&mbuffer;
@@ -333,8 +375,9 @@ void readel(os_el *el, int printit)
         while (read > 0) {
             /* We need to initialize every variable before the loop */
             category = el_getCategory(el->er->EventType);
-            source = (LPSTR) ((LPBYTE) el->er + sizeof(EVENTLOGRECORD));
-            computer_name = source + strlen(source) + 1;
+            wide_source = (LPWSTR) ((LPBYTE) el->er + sizeof(EVENTLOGRECORD));
+            source = wide_to_utf8(wide_source);
+            computer_name = wide_to_utf8(wide_source + wcslen(wide_source) + 1);
             descriptive_msg = NULL;
 
             /* Get event id */
@@ -343,41 +386,37 @@ void readel(os_el *el, int printit)
             /* Initialize domain/user size */
             user_size = 255;
             domain_size = 255;
-            el_domain[0] = '\0';
-            el_user[0] = '\0';
+            el_domain[0] = L'\0';
+            el_user[0] = L'\0';
 
             /* We must have some description */
             if (el->er->NumStrings) {
-                size_left = OS_MAXSTR - OS_SIZE_1024;
-
-                sstr = (LPSTR)((LPBYTE)el->er + el->er->StringOffset);
+                sstr = (LPWSTR)((LPBYTE)el->er + el->er->StringOffset);
                 el_string[0] = '\0';
+                el_string_len = 0;
 
-                for (nstr = 0; nstr < el->er->NumStrings && sstr; nstr++) {
-                    str_size = strlen(sstr);
-                    if (size_left > 1) {
-                        strncat(el_string, sstr, size_left);
-                    }
+                for (nstr = 0; nstr < el->er->NumStrings; nstr++) {
+                    /* Each string is followed by a space, which must fit too */
+                    if (el_string_len + 1 < el_string_max) {
+                        utf8_str = wide_to_utf8(sstr);
 
-                    tmp_str = strchr(el_string, '\0');
-                    if (tmp_str) {
-                        *tmp_str = ' ';
-                        tmp_str++;
-                        *tmp_str = '\0';
-                    } else {
-                        merror("Invalid application string (size+)");
+                        if (utf8_str) {
+                            str_size = w_utf8_truncate_len(utf8_str, el_string_max - el_string_len - 1);
+                            memcpy(el_string + el_string_len, utf8_str, str_size);
+                            el_string_len += str_size;
+                            os_free(utf8_str);
+                        }
+
+                        el_string[el_string_len++] = ' ';
+                        el_string[el_string_len] = '\0';
                     }
-                    size_left -= str_size + 2;
 
                     if (nstr <= 92) {
-                        el_sstring[nstr] = (LPSTR)sstr;
+                        el_sstring[nstr] = sstr;
                         el_sstring[nstr + 1] = NULL;
                     }
 
-                    sstr = strchr( (LPSTR)sstr, '\0');
-                    if (sstr) {
-                        sstr++;
-                    }
+                    sstr += wcslen(sstr) + 1;
                 }
 
                 /* Get a more descriptive message (if available) */
@@ -403,16 +442,16 @@ void readel(os_el *el, int printit)
             /* Get username */
             if (el->er->UserSidLength) {
                 SID_NAME_USE account_type;
-                if (!LookupAccountSid(NULL,
-                                      (SID *)((LPSTR)el->er +
-                                              el->er->UserSidOffset),
-                                      el_user,
-                                      &user_size,
-                                      el_domain,
-                                      &domain_size,
-                                      &account_type)) {
-                    strncpy(el_user, "(no user)", 255);
-                    strncpy(el_domain, "no domain", 255);
+                if (!LookupAccountSidW(NULL,
+                                       (SID *)((LPSTR)el->er +
+                                               el->er->UserSidOffset),
+                                       el_user,
+                                       &user_size,
+                                       el_domain,
+                                       &domain_size,
+                                       &account_type)) {
+                    wcsncpy(el_user, L"(no user)", 255);
+                    wcsncpy(el_domain, L"no domain", 255);
                 }
             }
 
@@ -437,37 +476,46 @@ void readel(os_el *el, int printit)
                 if ((uid_array_id >= 0) &&
                         el_sstring[uid_array_id] &&
                         el_sstring[uid_array_id + 1]) {
-                    strncpy(el_user, el_sstring[uid_array_id], OS_FLSIZE);
-                    strncpy(el_domain, el_sstring[uid_array_id + 1], OS_FLSIZE);
+                    wcsncpy(el_user, el_sstring[uid_array_id], OS_FLSIZE);
+                    wcsncpy(el_domain, el_sstring[uid_array_id + 1], OS_FLSIZE);
                 } else {
-                    strncpy(el_user, "(no user)", 255);
-                    strncpy(el_domain, "no domain", 255);
+                    wcsncpy(el_user, L"(no user)", 255);
+                    wcsncpy(el_domain, L"no domain", 255);
                 }
             }
 
             else {
-                strncpy(el_user, "(no user)", 255);
-                strncpy(el_domain, "no domain", 255);
+                wcsncpy(el_user, L"(no user)", 255);
+                wcsncpy(el_domain, L"no domain", 255);
             }
 
             if (printit) {
                 DWORD _evtid = 65535;
                 int id = (int)el->er->EventID & _evtid;
 
-                final_msg[OS_MAXSTR - OS_LOG_HEADER] = '\0';
-                final_msg[OS_MAXSTR - OS_LOG_HEADER - 1] = '\0';
+                user = wide_to_utf8(el_user);
+                domain = wide_to_utf8(el_domain);
 
-                snprintf(final_msg, OS_MAXSTR - OS_LOG_HEADER - 1,
-                         "%s WinEvtLog: %s: %s(%d): %s: %s: %s: %s: %s",
+                snprintf(final_msg, final_msg_max + 1,
+                         "%s WinEvtLog: %s: %s(%d): %s: %s: %s: %s: ",
                          epoch_to_human((int)el->er->TimeGenerated),
                          el->name,
                          category,
                          id,
-                         source,
-                         el_user,
-                         el_domain,
-                         computer_name,
-                         descriptive_msg != NULL ? descriptive_msg : el_string);
+                         source ? source : "",
+                         user ? user : "",
+                         domain ? domain : "",
+                         computer_name ? computer_name : "");
+
+                os_free(user);
+                os_free(domain);
+
+                /* Cut the message, if it does not fit, between two characters */
+                msg_body = descriptive_msg != NULL ? descriptive_msg : el_string;
+                header_len = strlen(final_msg);
+                str_size = w_utf8_truncate_len(msg_body, final_msg_max - header_len);
+                memcpy(final_msg + header_len, msg_body, str_size);
+                final_msg[header_len + str_size] = '\0';
 
                 w_logcollector_state_update_file(el->name, strlen(final_msg));
 
@@ -479,9 +527,9 @@ void readel(os_el *el, int printit)
                 }
             }
 
-            if (descriptive_msg != NULL) {
-                LocalFree(descriptive_msg);
-            }
+            os_free(descriptive_msg);
+            os_free(source);
+            os_free(computer_name);
 
             /* Change the point to the er */
             read -= el->er->Length;
