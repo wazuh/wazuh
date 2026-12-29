@@ -5,6 +5,10 @@ All notable changes to this project will be documented in this file.
 
 ### Manager
 
+#### Changed
+
+- Updated the embedded Python dependency `pip` to 26.2.2. ([#42988](https://github.com/wazuh/wazuh/pull/42988))
+
 #### Fixed
 
 - Fixed `wazuh-modulesd` stopping when the vulnerability scanner parsed a package version or matched a package name tens of thousands of characters long. ([#42887](https://github.com/wazuh/wazuh/pull/42887))
@@ -21,6 +25,10 @@ All notable changes to this project will be documented in this file.
 - Aligned the reserved API user rules of `PUT /security/users/{user_id}` and `PUT /security/users/{user_id}/run_as` with 5.0. ([#42994](https://github.com/wazuh/wazuh/pull/42994))
 - Fixed password validation not being enforced for empty passwords in the `update_user` API endpoint. ([#42994](https://github.com/wazuh/wazuh/pull/42994))
 - Fixed RBAC policies on numeric resource ids not applying to other spellings of the same id, such as `01` for role 1 or `0005` for agent 005. ([#43014](https://github.com/wazuh/wazuh/pull/43014))
+
+#### Removed
+
+- Removed the unused `docutils` package from the embedded Python. ([#42988](https://github.com/wazuh/wazuh/pull/42988))
 
 ### Agent
 
