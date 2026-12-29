@@ -1273,6 +1273,14 @@ class MigrationToolTest(unittest.TestCase):
                       tool.CUSTOM_RULESET_REVIEW,
                       "a 4.x manager can load its ruleset from other paths too")
 
+    def test_the_reminder_asks_for_a_backup_and_a_manual_migration(self):
+        code, out, _ = self.output_of(self.export, "--dry-run")
+        self.assertEqual(0, code)
+        reminder = self.review_of(out)[-1]
+        self.assertIn("Back them up before removing the 4.x installation", reminder,
+                      "nothing else keeps them once 4.x is gone")
+        self.assertIn("migrate them manually to 5.x", reminder, "no tool converts them")
+
     def test_a_version_2_bundle_is_imported_with_a_notice(self):
         self.assertEqual(0, self.export())
         path = os.path.join(self.bundle, "manifest.json")
