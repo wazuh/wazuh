@@ -1,5 +1,5 @@
 /*
- * Wazuh remoted module (C++ worker bridge)
+ * Wazuh shared UDS HTTP server library
  * Copyright (C) Wazuh Inc.
  *
  * This program is free software; you can redistribute it
@@ -8,7 +8,7 @@
  * Foundation.
  */
 
-#include "http_server/inFlightBudget.hpp"
+#include <uds_http_server/inFlightBudget.hpp>
 
 #include <gtest/gtest.h>
 
@@ -20,7 +20,7 @@
 #include <utility>
 #include <vector>
 
-using remoted::http::InFlightBudget;
+using wazuh::uds_http::InFlightBudget;
 
 TEST(InFlightBudget, ReserveDecrementsAndReleaseRestores)
 {

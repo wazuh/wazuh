@@ -22,7 +22,7 @@
  * definition. Every other route is already bounded by what the presented agent key permits.
  *
  * What it bounds is the WORK BEHIND the route, not the transport. The in-flight byte budget
- * (inFlightBudget.hpp) and max_parallel_connections already bound memory server-wide, and they shed
+ * (<uds_http_server/inFlightBudget.hpp>) and max_parallel_connections already bound memory server-wide, and they shed
  * with a 503 because the server ran out of a shared resource. This bounds the rate at which a route
  * may spend a downstream service -- for `/enroll`, an authd round trip and, on a worker, a cluster
  * round trip to the master -- and refuses the excess with a 429 and a Retry-After.

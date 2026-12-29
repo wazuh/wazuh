@@ -61,12 +61,13 @@ class ServerClient:
             # http.client's connection.request(), which sends them as two separate
             # sendall() calls. The server decides 404/405/411/413/503 at
             # headers-complete and closes WITHOUT draining the body (see the INTEROP
-            # NOTE in asioUdsHttpServer.cpp: draining a refused body would let a peer
-            # dictate how long the server spends on it). With two writes, that close
-            # can beat the body write and the peer gets EPIPE instead of the status;
-            # with one write a body this size is already in the socket buffer, so the
-            # status is always readable. This is also what the C++ transport tests do
-            # (peerRequest()/sendRaw() in udsHttpServer_test.cpp).
+            # NOTE in uds_http_server's src/session.hpp: draining a refused body
+            # would let a peer dictate how long the server spends on it). With two
+            # writes, that close can beat the body write and the peer gets EPIPE
+            # instead of the status; with one write a body this size is already in
+            # the socket buffer, so the status is always readable. This is also what
+            # the C++ transport tests do (peerRequest()/sendRaw() in
+            # udsHttpServer_test.cpp).
             connection.connect()
             head = f"{method} {path} HTTP/1.1\r\n" + "".join(f"{name}: {value}\r\n"
                                                              for name, value in headers.items())

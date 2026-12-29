@@ -8,7 +8,7 @@
  * Foundation.
  */
 
-#include "inFlightBudget.hpp"
+#include <uds_http_server/inFlightBudget.hpp>
 
 #include <gtest/gtest.h>
 

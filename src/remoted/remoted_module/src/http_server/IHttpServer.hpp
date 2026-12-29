@@ -13,9 +13,10 @@
 
 #include "caCertificateSource.hpp"
 #include "caRecordEvents.hpp"
-#include "inFlightBudget.hpp"
 #include "tlsCertificateStatus.hpp"
 #include "tlsInventory.hpp"
+
+#include <uds_http_server/inFlightBudget.hpp>
 
 #include <chrono>
 #include <cstddef>
@@ -30,6 +31,9 @@
 
 namespace remoted::http
 {
+
+    /// The in-flight byte budget is the shared library's class; this module names it through this alias.
+    using InFlightBudget = wazuh::uds_http::InFlightBudget;
 
     /**
      * @brief HTTP verbs supported by the server abstraction.

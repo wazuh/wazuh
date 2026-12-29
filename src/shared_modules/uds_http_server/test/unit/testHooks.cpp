@@ -31,8 +31,8 @@ namespace wazuh::uds_http::test_hooks
 namespace wazuh::uds_http::detail
 {
     // Strong definition: replaces the library's weak production default (always "write at once") in
-    // this binary only. The signature must match the one in src/asioUdsHttpServer.cpp; if it drifted,
-    // the weak default would win and the overlap tests would fail waiting for a held write.
+    // this binary only. The signature must match the one in src/session.cpp; if it drifted, the
+    // weak default would win and the overlap tests would fail waiting for a held write.
     bool interceptInterimWrite(const std::function<void()>& startWrite)
     {
         test_hooks::InterimWriteHook hook;

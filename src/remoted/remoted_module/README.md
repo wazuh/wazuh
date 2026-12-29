@@ -104,7 +104,8 @@ Metrics: the transport's backpressure state is published as the `remoted.server.
 src/http_server/
 ├── IHttpServer.hpp          # neutral interface + types (Method/HttpRequest/HttpResponse/
 │                            #   IHttpResponder/HttpServerConfig). No transport types leak here.
-├── inFlightBudget.hpp       # global in-flight byte budget + RAII Reservation (backpressure/503)
+│                            #   The in-flight byte budget (backpressure/503) is uds_http_server's class,
+│                            #   <uds_http_server/inFlightBudget.hpp>, named here by an alias.
 ├── tlsCertificateStatus.hpp/.cpp # served-leaf expiry + chain verdict + TlsCertificateMonitor (pure
 │                            #   functions over X509); re-exports ca_bundle's X509Ptr,
 │                            #   serializeCertificates() and leafChainsToAnyCa() into remoted::http
@@ -3044,8 +3045,9 @@ listener, while a foreign CA does not; prefixed vs bare target; a foreign CA con
 `caCertificatePath` is caught by the real start-time evaluation and answered 503; the CA moved away
 is a 404 without a restart; the fixture's CA file is a stamped bundle, so what the route answers is
 the certificate this process reserialised and never the file's `##` lines),
-`inFlightBudget_test.cpp` (reserve/release accounting, exhaustion, RAII move-once, disabled mode,
-concurrency), `handshakeLedger_test.cpp` (a connection counted from handshake to close, a close
+`inFlightBudgetAlias_test.cpp` (the alias is the library's class; the budget's own cases
+(reserve/release accounting, exhaustion, RAII move-once, disabled mode, concurrency) run in
+`uds_http_server_utest`), `handshakeLedger_test.cpp` (a connection counted from handshake to close, a close
 while handshaking leaving both levels at zero, repeated or unknown notices as no-ops, the per-source
 cap refusing only the excess, freeing one share on a partial release while the others still count,
 0 disabling it, reset()
@@ -3194,7 +3196,7 @@ the decoded body hashes to the file, no offer or a WPK is plain, error bodies ar
 without the offer, the response flag off serves plain and still accepts `zstd` requests, the compressor's memory
 is charged while streaming and released after, an empty config is a valid empty frame, compressed
 downloads never take more than half of the budget while others are active, an aborted transfer
-leaves a truncated frame), and in the existing files: `inFlightBudget_test.cpp` (`tryReserveUncountedKeeping` and
+leaves a truncated frame), and in the existing files: `uds_http_server_utest`'s `inFlightBudgetOperations_test.cpp` (`tryReserveUncountedKeeping` and
 its floor), `httpServer_test.cpp` (`HttpServerConfigTest.ResponseContentEncoding*` and `CompressionWiringTest`, including the budget at its minimum, just above the floor, the half-budget limit, an agent share above half and repeated `Accept-Encoding` lines;
 `testTlsServer.hpp` takes an `extraHeaders` parameter to send `Accept-Encoding`).
 

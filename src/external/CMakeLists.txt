@@ -1297,15 +1297,23 @@ if(IS_LINUX AND NOT IS_AGENT)
 endif()
 # deps-entry llhttp: end
 
+# deps-entry asio: begin
+# ------------------------------------------------------------------------------
+# Asio (Linux server only)
+# ------------------------------------------------------------------------------
+
+if(IS_LINUX AND NOT IS_AGENT)
+  add_library(ext_asio INTERFACE)
+  target_include_directories(ext_asio SYSTEM INTERFACE ${EXTERNAL_DIR}/asio/include)
+endif()
+
+# deps-entry asio: end
 # deps-entry restinio: begin
 # ------------------------------------------------------------------------------
 # RESTinio (Linux server only)
 # ------------------------------------------------------------------------------
 
 if(IS_LINUX AND NOT IS_AGENT)
-  add_library(ext_asio INTERFACE)
-  target_include_directories(ext_asio SYSTEM INTERFACE ${EXTERNAL_DIR}/asio/include)
-
   add_library(ext_expected_lite INTERFACE)
   target_include_directories(ext_expected_lite SYSTEM
                              INTERFACE ${EXTERNAL_DIR}/expected-lite/include)

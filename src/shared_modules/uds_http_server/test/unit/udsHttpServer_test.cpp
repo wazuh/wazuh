@@ -299,7 +299,7 @@ TEST(UdsHttpServerTest, StopUnlinksTheSocketFile)
  * is read. The body here is small enough to fit in the socket buffer, so the peer's write completes
  * and it reads the status normally -- which is the realistic case.
  *
- * See the INTEROP NOTE in asioUdsHttpServer.cpp for what happens when the rejected body is large
+ * See the INTEROP NOTE in src/session.hpp for what happens when the rejected body is large
  * enough that the peer is still writing when we close: it sees a transport failure instead of this
  * status. That is deliberate, and it is why remoted caps the body on its own inbound side.
  */

@@ -10,7 +10,7 @@ endif()
 # One definition, two archives: the plain one every consumer links and, under the engine's
 # ThreadSanitizer build, an instrumented copy for the engine (below).
 function(wazuh_uds_http_server_library name)
-  add_library(${name} STATIC src/asioUdsHttpServer.cpp src/requestParser.cpp)
+  add_library(${name} STATIC src/asioUdsHttpServer.cpp src/httpWire.cpp src/session.cpp src/requestParser.cpp src/unixStream.cpp)
 
   # Minimum 17 (the consumers include a strict-C++17 module: remoted_module); compiles unchanged
   # under the tree-wide 20. The PUBLIC compile-feature is a FLOOR for consumers -- their own TUs

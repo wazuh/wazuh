@@ -13,7 +13,6 @@
 
 #include "common/zstdEncoder.hpp"
 #include "http_server/IHttpServer.hpp"
-#include "http_server/inFlightBudget.hpp"
 
 #include <cstddef>
 #include <cstdint>

@@ -11,7 +11,6 @@
 #include "common/zstdDecoder.hpp"
 #include "common/zstdEncoder.hpp"
 #include "http_server/compressingResponder.hpp"
-#include "http_server/inFlightBudget.hpp"
 
 #include <gtest/gtest.h>
 
