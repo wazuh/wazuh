@@ -44,9 +44,9 @@
 #include <unistd.h>
 #include <netinet/in.h>
 
-#if defined(__APPLE__) || defined(ALPINE)
+#if defined(__APPLE__) || (defined(__linux__) && !defined(__GLIBC__))
 
-/* For some reason darwin does not have that */
+/* Neither darwin nor musl has <a.out.h> */
 struct exec {
     unsigned long a_info;         /* Use macros N_MAGIC, etc for access */
     unsigned char   a_machtype;   /* machine type */

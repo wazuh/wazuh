@@ -743,7 +743,7 @@ if(IS_LINUX AND IS_AGENT)
       libdb_external
       SOURCE_DIR ${EXTERNAL_DIR}/libdb/build_unix
       CONFIGURE_COMMAND
-        ${CMAKE_COMMAND} -E env ${DEPS_CFLAGS_ENV} CPPFLAGS=-fPIC
+        ${CMAKE_COMMAND} -E env ${DEPS_CFLAGS_ENV} "CPPFLAGS=-fPIC -std=gnu99"
         ${EXTERNAL_DIR}/libdb/dist/configure --with-cryptography=no
         --disable-queue --disable-heap --disable-partition
         --disable-mutexsupport --disable-replication --disable-verify
@@ -1535,7 +1535,14 @@ if(IS_LINUX AND IS_AGENT)
       "-L${EXTERNAL_DIR}/openssl" "-L${EXTERNAL_DIR}/zlib"
       "-L${EXTERNAL_DIR}/popt/build/output/src/.libs"
       "-L${EXTERNAL_DIR}/sqlite" "-L${EXTERNAL_DIR}/lua")
-  string(JOIN " " RPM_CFLAGS_STR "-fPIC" ${DEPS_CFLAGS_LIST} ${RPM_INC_PATHS} ${RPM_LIB_PATHS})
+  # GLOB_BRACE is a GNU extension that musl does not have.
+  include(CheckSymbolExists)
+  check_symbol_exists(GLOB_BRACE "glob.h" HAVE_GLOB_BRACE)
+  set(RPM_COMPAT_FLAGS)
+  if(NOT HAVE_GLOB_BRACE)
+    set(RPM_COMPAT_FLAGS "-DGLOB_BRACE=0")
+  endif()
+  string(JOIN " " RPM_CFLAGS_STR "-fPIC" ${DEPS_CFLAGS_LIST} ${RPM_COMPAT_FLAGS} ${RPM_INC_PATHS} ${RPM_LIB_PATHS})
 
   if(EXISTS ${EXTERNAL_DIR}/rpm/builddir/librpm.a)
     message(STATUS "Using precompiled RPM library")

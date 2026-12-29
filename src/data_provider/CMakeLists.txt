@@ -234,6 +234,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             services
             dbus-1
             browser_extensions)
+
+  # With libdb built from source in the same build, wait for its header and library.
+  if(TARGET libdb_external)
+    add_dependencies(sysinfo libdb_external)
+  endif()
 endif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 
 if(APPLE)
