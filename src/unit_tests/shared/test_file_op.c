@@ -272,45 +272,6 @@ void test_w_is_compressed_gz_file_uncompressed(void **state) {
     assert_int_equal(ret, 0);
 }
 
-// w_is_compressed_bz2_file
-
-void test_w_is_compressed_bz2_file_compressed(void **state) {
-
-    char * path = "/test/file.bz2";
-    int ret = 0;
-
-    expect_string(__wrap_fopen, path, "/test/file.bz2");
-    expect_string(__wrap_fopen, mode, "rb");
-    will_return(__wrap_fopen, 1);
-
-    // BZh is 0x42 0x5a 0x68
-    will_return(__wrap_fread, "BZh");
-    will_return(__wrap_fread, 3);
-    expect_value(__wrap_fclose, _File, 1);
-    will_return(__wrap_fclose, 0);
-
-    ret = w_is_compressed_bz2_file(path);
-    assert_int_equal(ret, 1);
-}
-
-void test_w_is_compressed_bz2_file_uncompressed(void **state) {
-
-    char * path = "/test/file.bz2";
-    int ret = 0;
-
-    expect_string(__wrap_fopen, path, "/test/file.bz2");
-    expect_string(__wrap_fopen, mode, "rb");
-    will_return(__wrap_fopen, 1);
-
-    will_return(__wrap_fread, "fake");
-    will_return(__wrap_fread, 3);
-    expect_value(__wrap_fclose, _File, 1);
-    will_return(__wrap_fclose, 0);
-
-    ret = w_is_compressed_bz2_file(path);
-    assert_int_equal(ret, 0);
-}
-
 // is_program_available
 
 void test_is_program_available_success(void **state) {
@@ -376,39 +337,7 @@ void test_is_program_available_not_found(void **state) {
     assert_int_equal(ret, 0);
 }
 
-// w_uncompress_bz2_gz_file
-
 #ifdef TEST_SERVER
-
-void test_w_uncompress_bz2_gz_file_bz2(void **state) {
-
-    char * path = "/test/file.bz2";
-    char * dest = "/test/file";
-    int ret;
-
-    expect_string(__wrap_fopen, path, "/test/file.bz2");
-    expect_string(__wrap_fopen, mode, "rb");
-    will_return(__wrap_fopen, 1);
-
-    will_return(__wrap_fread, "BZh");
-    will_return(__wrap_fread, 3);
-
-    expect_string(__wrap_bzip2_uncompress, filebz2, "/test/file.bz2");
-    expect_string(__wrap_bzip2_uncompress, file, "/test/file");
-    will_return(__wrap_bzip2_uncompress, 0);
-
-    expect_string(__wrap_fopen, path, "/test/file.bz2");
-    expect_string(__wrap_fopen, mode, "rb");
-    will_return(__wrap_fopen, 0);
-
-    expect_string(__wrap__mdebug1, formatted_msg, "The file '/test/file.bz2' was successfully uncompressed into '/test/file'");
-
-    expect_value(__wrap_fclose, _File, 1);
-    will_return(__wrap_fclose, 0);
-
-    ret = w_uncompress_bz2_gz_file(path, dest);
-    assert_int_equal(ret, 0);
-}
 
 void test_MergeAppendFile_open_fail(void **state) {
 
@@ -3904,14 +3833,11 @@ int main(void) {
         cmocka_unit_test(test_DeletePID_success),
         cmocka_unit_test(test_DeletePID_failure),
         cmocka_unit_test(test_w_is_compressed_gz_file_uncompressed),
-        cmocka_unit_test(test_w_is_compressed_bz2_file_compressed),
-        cmocka_unit_test(test_w_is_compressed_bz2_file_uncompressed),
         cmocka_unit_test(test_is_program_available_success),
         cmocka_unit_test(test_is_program_available_failure),
         cmocka_unit_test(test_is_program_available_null),
         cmocka_unit_test(test_is_program_available_not_found),
 #ifdef TEST_SERVER
-        cmocka_unit_test(test_w_uncompress_bz2_gz_file_bz2),
         // MergeAppendFile
         cmocka_unit_test(test_MergeAppendFile_open_fail),
         cmocka_unit_test(test_MergeAppendFile_fseek_fail),

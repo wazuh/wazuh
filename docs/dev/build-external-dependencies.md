@@ -248,7 +248,7 @@ A ref no branch uses stays in the pool. A weekly job runs `deps.py orphans`, whi
 | Dependency | La | Lm | Ma | Wa | Pool |
 |------------|----|----|----|----|------|
 | cJSON, openssl, zlib, sqlite, libyaml, curl, libpcre2, flatbuffers, zstd | x | x | x | x | bin |
-| bzip2 | x | x | x | x | bin on linux and darwin; Windows uses only the header |
+| bzip2 | x | x | x | x | bin on linux and darwin; only the manager uses it (rocksdb) |
 | brotli | x | x | - | - | bin; Linux only, curl links it |
 | nlohmann, jwt-cpp, rapidjson | x | x | x | x | src (header-only) |
 | googletest, benchmark | x | x | x | x | src (built only for tests) |
@@ -295,7 +295,7 @@ The precompiled rules never fail `make deps`. The generic rule prints `[!] Preco
 
 `deps.py mirror` downloads only `sources/` and the given platform from the pool and checks every file against its manifest; a ref taken from `--local` is copied whole once its `inputs_hash` matches. It accepts `agent`, `manager` and `winagent` as `--target`, and stops if the lock is stale.
 
-A dependency is downloaded for the targets that compile it, with three exceptions downloaded more widely for their headers: bzip2 (every target), audit-userspace and procps (every Linux target, because the unit-test wrappers in `src/unit_tests/wrappers/externals/` include their headers), and the test frameworks (every target, because `make deps` does not get `TEST=1`).
+A dependency is downloaded for the targets that compile it, with three exceptions downloaded more widely: bzip2 (every target, although only the manager uses it), audit-userspace and procps (every Linux target, because the unit-test wrappers in `src/unit_tests/wrappers/externals/` include their headers), and the test frameworks (every target, because `make deps` does not get `TEST=1`).
 
 </details>
 

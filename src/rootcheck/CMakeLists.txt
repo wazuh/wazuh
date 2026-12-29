@@ -7,7 +7,6 @@ if(NOT DEFINED WAZUH_MAIN_PROJECT)
 endif()
 
 include_directories(${SRC_FOLDER}/shared/include/)
-include_directories(${SRC_FOLDER}/external/bzip2/)
 include_directories(${SRC_FOLDER}/external/curl/include/curl/)
 include_directories(${SRC_FOLDER}/external/libpcre2/include/)
 include_directories(${SRC_FOLDER}/external/libyaml/include/)

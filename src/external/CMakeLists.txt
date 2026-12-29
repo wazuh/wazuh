@@ -1707,8 +1707,7 @@ endif()
 
 # Non-Windows additions
 if(NOT IS_WINDOWS)
-  # bzip2 is shared: the agent links it via shared/src/bzip2_op.c and the server
-  # additionally builds rocksdb WITH_BZ2, so it stays in every non-Windows leg.
+  # Only the server needs bzip2, to build rocksdb WITH_BZ2. No agent code uses it.
   list(APPEND WAZUHEXT_WHOLE_LIBS ext_bzip2)
   if(NOT IS_AGENT)
     list(APPEND WAZUHEXT_WHOLE_LIBS ext_libffi)

@@ -14,7 +14,6 @@ include_directories(
   ${SRC_FOLDER}/external/sqlite/
   ${SRC_FOLDER}/external/libyaml/include
   ${SRC_FOLDER}/external/libplist/bin/include/
-  ${SRC_FOLDER}/external/bzip2/
   ${SRC_FOLDER}/external/zlib/
   ${SRC_FOLDER}/active-response/include
   ${SRC_FOLDER}/client-agent/include
@@ -113,8 +112,6 @@ if(UNIT_TEST)
   file(GLOB WRAPPERS_COMMON_SRC "${SRC_FOLDER}/unit_tests/wrappers/*.c")
   file(GLOB WRAPPERS_EXTERNALS_SRC
        "${SRC_FOLDER}/unit_tests/wrappers/externals/*.c")
-  file(GLOB WRAPPERS_EXTERNALS_BZIP2_SRC
-       "${SRC_FOLDER}/unit_tests/wrappers/externals/bzip2/*.c")
   file(GLOB WRAPPERS_EXTERNALS_ZLIB_SRC
        "${SRC_FOLDER}/unit_tests/wrappers/externals/zlib/*.c")
   file(GLOB WRAPPERS_EXTERNALS_CJSON_SRC
@@ -183,7 +180,6 @@ if(UNIT_TEST)
     set(UNIT_TEST_WRAPPERS_SRC
         ${WRAPPERS_COMMON_SRC}
         ${WRAPPERS_EXTERNALS_SRC}
-        ${WRAPPERS_EXTERNALS_BZIP2_SRC}
         ${WRAPPERS_EXTERNALS_ZLIB_SRC}
         ${WRAPPERS_EXTERNALS_CJSON_SRC}
         ${WRAPPERS_EXTERNALS_OPENSSL_SRC}
@@ -224,7 +220,6 @@ if(UNIT_TEST)
     set(UNIT_TEST_WRAPPERS_SRC
         ${WRAPPERS_COMMON_SRC}
         ${WRAPPERS_EXTERNALS_SRC}
-        ${WRAPPERS_EXTERNALS_BZIP2_SRC}
         ${WRAPPERS_EXTERNALS_ZLIB_SRC}
         ${WRAPPERS_EXTERNALS_CJSON_SRC}
         ${WRAPPERS_EXTERNALS_OPENSSL_SRC}
@@ -265,7 +260,6 @@ if(UNIT_TEST)
     set(UNIT_TEST_WRAPPERS_SRC
         ${WRAPPERS_COMMON_SRC}
         ${WRAPPERS_EXTERNALS_SRC}
-        ${WRAPPERS_EXTERNALS_BZIP2_SRC}
         ${WRAPPERS_EXTERNALS_ZLIB_SRC}
         ${WRAPPERS_EXTERNALS_CJSON_SRC}
         ${WRAPPERS_EXTERNALS_OPENSSL_SRC}

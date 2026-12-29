@@ -23,7 +23,6 @@ include_directories(
   ${SRC_FOLDER}/external/curl/include/curl/
   ${SRC_FOLDER}/external/libpcre2/include/
   ${SRC_FOLDER}/external/libyaml/include/
-  ${SRC_FOLDER}/external/bzip2/
   ${SRC_FOLDER}/external/sqlite/
   ${SRC_FOLDER}/external/openssl/include/
   ${SRC_FOLDER}/external/zlib/
