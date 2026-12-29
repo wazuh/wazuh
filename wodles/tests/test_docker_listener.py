@@ -140,7 +140,7 @@ def test_send_msg_connects_and_sends(mock_socket_cls):
 @patch('DockerListener.socket.socket')
 @patch('sys.stderr')
 def test_send_msg_warns_when_event_exceeds_max_size(mock_stderr, mock_socket_cls):
-    """send_msg writes a WARNING to stderr when the encoded message exceeds MAX_EVENT_SIZE."""
+    """send_msg writes a warning to stderr when the encoded message exceeds MAX_EVENT_SIZE."""
     listener = DockerListener()
     mock_sock = MagicMock()
     mock_socket_cls.return_value = mock_sock
@@ -152,7 +152,7 @@ def test_send_msg_warns_when_event_exceeds_max_size(mock_stderr, mock_socket_cls
     listener.send_msg(msg)
 
     warning_written = any(
-        'WARNING' in str(c) and 'maximum allowed limit' in str(c)
+        c.args[0].startswith('WARN ') and 'maximum allowed limit' in str(c)
         for c in mock_stderr.write.call_args_list
     )
     logger.info("stderr.write calls => %s", mock_stderr.write.call_args_list)
@@ -162,7 +162,7 @@ def test_send_msg_warns_when_event_exceeds_max_size(mock_stderr, mock_socket_cls
 @patch('DockerListener.socket.socket')
 @patch('sys.stderr')
 def test_send_msg_no_warning_when_event_within_max_size(mock_stderr, mock_socket_cls):
-    """send_msg does NOT write a WARNING when the message is within MAX_EVENT_SIZE."""
+    """send_msg does NOT write a warning when the message is within MAX_EVENT_SIZE."""
     listener = DockerListener()
     mock_sock = MagicMock()
     mock_socket_cls.return_value = mock_sock
@@ -171,7 +171,7 @@ def test_send_msg_no_warning_when_event_within_max_size(mock_stderr, mock_socket
     listener.send_msg(msg)
 
     warning_written = any(
-        'WARNING' in str(c)
+        c.args[0].startswith('WARN ')
         for c in mock_stderr.write.call_args_list
     )
     logger.info("stderr.write calls => %s", mock_stderr.write.call_args_list)

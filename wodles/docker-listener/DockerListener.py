@@ -24,6 +24,9 @@ try:
 finally:
     sys.path.remove(WODLES_DIR)
 
+# Docker can encode one ASCII byte as a six-byte JSON escape (e.g. \u0026).
+MAX_INPUT_SIZE = 6 * MAX_EVENT_SIZE
+
 DOCKER_MISSING = "'docker' module needs to be installed. Execute 'pip3 install docker' to do it.\n"
 
 try:
@@ -117,15 +120,33 @@ class DockerListener:
             return False
 
     def listen(self):
-        """
-        Listens Docker events
+        """Read newline-delimited Docker events across HTTP chunk boundaries."""
+        pending = bytearray()
+        discarding = False
+        for chunk in self.client.events():
+            start = 0
+            while start < len(chunk):
+                newline = chunk.find(b'\n', start)
+                end = len(chunk) if newline == -1 else newline
+                # Check before copying, even if a single chunk contains a very long line.
+                if not discarding:
+                    if len(pending) + (end - start) > MAX_INPUT_SIZE:
+                        sys.stderr.write(f"WARN Skipping Docker event larger than {MAX_INPUT_SIZE} input bytes.\n")
+                        pending.clear()
+                        discarding = True
+                    else:
+                        pending.extend(chunk[start:end])
+                if newline == -1:
+                    break
+                if pending:
+                    self.process(bytes(pending))
+                    pending.clear()
+                # Resume at the next record, which may start in this same chunk.
+                discarding = False
+                start = newline + 1
+        if pending:
+            self.process(bytes(pending))
 
-        """
-        try:
-            for event in self.client.events():
-                self.process(event)
-        except Exception as e:
-            raise e
         log("Docker service was stopped.\n")
         self.connect()
 
@@ -135,7 +156,12 @@ class DockerListener:
 
         :param event: Docker event.
         """
-        self.send_msg(event.decode("utf-8"))
+        if not event.strip():
+            return
+        try:
+            self.send_msg(event.decode('utf-8'))
+        except ValueError as exc:
+            sys.stderr.write(f"WARN Skipping invalid Docker event: {exc}\n")
 
     def format_msg(self, msg):
         """
@@ -152,17 +178,22 @@ class DockerListener:
 
         :param msg: message to be sent.
         """
+        event = self.format_msg(msg)
+        encoded_msg = (self.msg_header + json.dumps(event)).encode()
+        # Preserve the usual wire format whenever it fits. Escaping Unicode can
+        # otherwise push a valid event over the queue limit.
+        if len(encoded_msg) > MAX_EVENT_SIZE:
+            compact = json.dumps(event, ensure_ascii=False, separators=(',', ':'))
+            encoded_msg = (self.msg_header + compact).encode('utf-8', errors='backslashreplace')
+
+        if len(encoded_msg) > MAX_EVENT_SIZE:
+            sys.stderr.write(f"WARN Event size exceeds the maximum allowed limit of {MAX_EVENT_SIZE} bytes. "
+                             "Skipping Docker event.\n")
+            return
+
         try:
-            json_msg = json.dumps(self.format_msg(msg))
             s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
             s.connect(self.wazuh_queue)
-
-            encoded_msg = "{header}{msg}".format(header=self.msg_header,
-                                                 msg=json_msg).encode()
-            # Logs warning if event is bigger than max size
-            if len(encoded_msg) > MAX_EVENT_SIZE:
-                sys.stderr.write(f"WARNING: Event size exceeds the maximum allowed limit of {MAX_EVENT_SIZE} bytes.")
-
             s.send(encoded_msg)
             s.close()
         except socket.error as e:
