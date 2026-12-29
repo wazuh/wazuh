@@ -45,6 +45,12 @@ All notable changes to this project will be documented in this file.
 - Fixed `wazuh-modulesd` crashing or hanging on some malformed `/var/lib/dpkg/status` files. ([#42405](https://github.com/wazuh/wazuh/pull/42405))
 - Fixed the Windows agent reading one byte before empty or blank `windows_registry` entries of the FIM configuration while removing their trailing spaces. ([#42933](https://github.com/wazuh/wazuh/pull/42933))
 
+### Other
+
+#### Fixed
+
+- Fixed the indexer rejecting Office 365 alerts when `data.office365.Parameters` or `data.office365.ModifiedProperties` arrive as text on a day the field was first indexed as a list of objects, or the other way round. The Filebeat alerts and archives ingest pipelines now move the text form of these fields to `data.office365.ParametersText` and `data.office365.ModifiedPropertiesText`. The new pipelines are loaded with `filebeat setup --pipelines`. ([#43106](https://github.com/wazuh/wazuh/pull/43106))
+
 ## [v4.14.13]
 
 ### Manager
